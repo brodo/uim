@@ -1,0 +1,789 @@
+//! Reads a machine file (docs/ux/ui-machine-format.md) into a `machine.Machine`.
+//!
+//! Loading checks what a well-formed table needs: the structure of the file,
+//! name patterns, unique names, targets, conditions, forms, `then` only after
+//! an operation, `validForm` only with a form, `requires.otherwise`, task
+//! operations and `$ref`s.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Value = std.json.Value;
+const ObjectMap = std.json.ObjectMap;
+const m = @import("machine.zig");
+
+pub const format_name = "gitdesk-ui-machine/1";
+
+/// Problems found in a machine file, each as "location: message".
+pub const Diagnostics = struct {
+    gpa: Allocator,
+    messages: std.ArrayList([]u8) = .empty,
+
+    pub fn init(gpa: Allocator) Diagnostics {
+        return .{ .gpa = gpa };
+    }
+
+    pub fn deinit(d: *Diagnostics) void {
+        for (d.messages.items) |msg| d.gpa.free(msg);
+        d.messages.deinit(d.gpa);
+        d.* = undefined;
+    }
+
+    pub fn add(d: *Diagnostics, comptime fmt: []const u8, args: anytype) Allocator.Error!void {
+        const message = try d.gpa.print(fmt, args);
+        errdefer d.gpa.free(message);
+        try d.messages.append(d.gpa, message);
+    }
+};
+
+pub const Error = error{ InvalidMachine, OutOfMemory };
+
+/// Loads the machine in `json_text`. Everything it returns is allocated in
+/// `arena`. On `error.InvalidMachine` the problems are in `diags`.
+pub fn load(arena: Allocator, json_text: []const u8, source_name: []const u8, diags: *Diagnostics) Error!m.Machine {
+    const root = std.json.parseFromSliceLeaky(Value, arena, json_text, .{
+        .duplicate_field_behavior = .@"error",
+    }) catch |err| {
+        try diags.add("{s}: not valid JSON ({t})", .{ source_name, err });
+        return error.InvalidMachine;
+    };
+    const before = diags.messages.items.len;
+    var l: Loader = .{ .arena = arena, .diags = diags, .source_name = source_name };
+    const result = try l.run(root);
+    if (diags.messages.items.len != before) return error.InvalidMachine;
+    return result;
+}
+
+const Namespace = enum { view, route, operation };
+
+const NameRef = struct { ns: Namespace, index: usize };
+
+const top_level_keys = [_][]const u8{
+    "$schema",    "format",     "comment", "start", "state",  "$defs",
+    "errors",     "invariants", "global",  "views", "routes", "tasks",
+    "operations",
+};
+const view_keys = [_][]const u8{ "kind", "comment", "form", "global", "params", "requires", "actions" };
+const action_keys = [_][]const u8{ "do", "then", "when", "validForm", "payload", "params", "drop", "comment" };
+const route_keys = [_][]const u8{ "comment", "cases", "otherwise" };
+const operation_keys = [_][]const u8{
+    "comment", "then", "errors", "mode", "params", "cancellable", "request", "result",
+};
+const task_keys = [_][]const u8{ "comment", "op", "when" };
+const invariant_keys = [_][]const u8{ "comment", "holds" };
+
+const Operand = enum { string, number, boolean };
+
+const comparisons = [_]struct { json: []const u8, tag: std.meta.Tag(m.Test), operand: Operand }{
+    .{ .json = "StringEquals", .tag = .string_equals, .operand = .string },
+    .{ .json = "StringMatches", .tag = .string_matches, .operand = .string },
+    .{ .json = "NumericEquals", .tag = .numeric_equals, .operand = .number },
+    .{ .json = "NumericLessThan", .tag = .numeric_less_than, .operand = .number },
+    .{ .json = "NumericLessThanEquals", .tag = .numeric_less_than_equals, .operand = .number },
+    .{ .json = "NumericGreaterThan", .tag = .numeric_greater_than, .operand = .number },
+    .{ .json = "NumericGreaterThanEquals", .tag = .numeric_greater_than_equals, .operand = .number },
+    .{ .json = "BooleanEquals", .tag = .boolean_equals, .operand = .boolean },
+    .{ .json = "IsPresent", .tag = .is_present, .operand = .boolean },
+    .{ .json = "IsNull", .tag = .is_null, .operand = .boolean },
+    .{ .json = "IsString", .tag = .is_string, .operand = .boolean },
+    .{ .json = "IsNumeric", .tag = .is_numeric, .operand = .boolean },
+    .{ .json = "IsBoolean", .tag = .is_boolean, .operand = .boolean },
+};
+
+const Loader = struct {
+    arena: Allocator,
+    diags: *Diagnostics,
+    source_name: []const u8,
+
+    views: ObjectMap = .empty,
+    routes: ObjectMap = .empty,
+    operations: ObjectMap = .empty,
+    tasks: ObjectMap = .empty,
+    invariants: ObjectMap = .empty,
+    defs: ObjectMap = .empty,
+    /// The whole machine file; `$ref`s outside `state` resolve against it.
+    doc: Value = .null,
+    names: std.StringArrayHashMapUnmanaged(NameRef) = .empty,
+    actions: std.StringArrayHashMapUnmanaged(void) = .empty,
+    forms: std.StringArrayHashMapUnmanaged(void) = .empty,
+
+    fn fail(l: *Loader, at: []const u8, comptime fmt: []const u8, args: anytype) Allocator.Error!void {
+        const message = try l.arena.print(fmt, args);
+        try l.diags.add("{s}: {s}: {s}", .{ l.source_name, at, message });
+    }
+
+    fn sub(l: *Loader, at: []const u8, key: []const u8) Allocator.Error![]const u8 {
+        return l.arena.print("{s}.{s}", .{ at, key });
+    }
+
+    fn run(l: *Loader, root: Value) Error!m.Machine {
+        var result: m.Machine = .{
+            .format = format_name,
+            .start = .quit,
+            .errors = &.{},
+            .views = &.{},
+            .routes = &.{},
+            .operations = &.{},
+            .tasks = &.{},
+            .invariants = &.{},
+            .global = &.{},
+            .action_names = &.{},
+            .form_names = &.{},
+            .state_schema = "{}",
+            .defs = "{}",
+        };
+        if (root != .object) {
+            try l.fail("$", "the machine must be a JSON object", .{});
+            return result;
+        }
+        const top = root.object;
+        l.doc = root;
+        try l.checkKeys(top, "$", &top_level_keys);
+
+        const format = top.get("format") orelse Value.null;
+        if (format != .string or !std.mem.eql(u8, format.string, format_name))
+            try l.fail("$.format", "must be \"{s}\"", .{format_name});
+
+        l.views = try l.objectAt(top, "views", "$", true);
+        l.routes = try l.objectAt(top, "routes", "$", false);
+        l.operations = try l.objectAt(top, "operations", "$", true);
+        l.tasks = try l.objectAt(top, "tasks", "$", false);
+        l.invariants = try l.objectAt(top, "invariants", "$", false);
+        l.defs = try l.objectAt(top, "$defs", "$", false);
+        const global = try l.objectAt(top, "global", "$", false);
+        const errors = try l.objectAt(top, "errors", "$", false);
+        var state = top.get("state") orelse blk: {
+            try l.fail("$", "missing \"state\"", .{});
+            break :blk Value{ .object = .empty };
+        };
+        if (state != .object) {
+            try l.fail("$.state", "must be a JSON Schema object", .{});
+            state = .{ .object = .empty };
+        }
+
+        try l.collectNames();
+        try l.collectForms(state);
+        try l.collectActions(global);
+
+        if (top.get("start")) |start| {
+            result.start = try l.target(start, "$.start");
+        } else try l.fail("$", "missing \"start\"", .{});
+        result.errors = try l.errorMap(errors, "$.errors");
+
+        const views = try l.arena.alloc(m.View, l.views.count());
+        for (views, l.views.keys(), l.views.values()) |*v, name, value| v.* = try l.view(name, value);
+        result.views = views;
+
+        const routes = try l.arena.alloc(m.Route, l.routes.count());
+        for (routes, l.routes.keys(), l.routes.values()) |*r, name, value| r.* = try l.route(name, value);
+        result.routes = routes;
+
+        const operations = try l.arena.alloc(m.Operation, l.operations.count());
+        for (operations, l.operations.keys(), l.operations.values()) |*o, name, value|
+            o.* = try l.operation(name, value);
+        result.operations = operations;
+
+        const tasks = try l.arena.alloc(m.Task, l.tasks.count());
+        for (tasks, l.tasks.keys(), l.tasks.values()) |*t, name, value| t.* = try l.task(name, value);
+        result.tasks = tasks;
+
+        const invariants = try l.arena.alloc(m.Invariant, l.invariants.count());
+        for (invariants, l.invariants.keys(), l.invariants.values()) |*i, name, value|
+            i.* = try l.invariant(name, value);
+        result.invariants = invariants;
+
+        result.global = try l.actionList(global, "$.global", null);
+        result.action_names = l.actions.keys();
+        result.form_names = l.forms.keys();
+        try l.checkRefs(state, state, "$.state");
+        result.state_schema = try l.json(state);
+        try l.checkRefs(.{ .object = l.defs }, l.doc, "$.$defs");
+        result.defs = try l.json(.{ .object = l.defs });
+        return result;
+    }
+
+    // ---- collecting ----
+
+    fn objectAt(l: *Loader, obj: ObjectMap, key: []const u8, at: []const u8, required: bool) Error!ObjectMap {
+        const v = obj.get(key) orelse {
+            if (required) try l.fail(at, "missing \"{s}\"", .{key});
+            return .empty;
+        };
+        if (v != .object) {
+            try l.fail(try l.sub(at, key), "must be an object", .{});
+            return .empty;
+        }
+        return v.object;
+    }
+
+    fn checkKeys(l: *Loader, obj: ObjectMap, at: []const u8, allowed: []const []const u8) Error!void {
+        outer: for (obj.keys()) |key| {
+            for (allowed) |a| if (std.mem.eql(u8, a, key)) continue :outer;
+            try l.fail(at, "unknown key \"{s}\"", .{key});
+        }
+    }
+
+    fn collectNames(l: *Loader) Error!void {
+        const groups = [_]struct { ns: Namespace, map: ObjectMap, path: []const u8 }{
+            .{ .ns = .view, .map = l.views, .path = "$.views" },
+            .{ .ns = .route, .map = l.routes, .path = "$.routes" },
+            .{ .ns = .operation, .map = l.operations, .path = "$.operations" },
+        };
+        for (groups) |group| {
+            for (group.map.keys(), 0..) |name, i| {
+                if (!isName(name)) try l.fail(group.path, "\"{s}\" is not a PascalCase dotted name", .{name});
+                const entry = try l.names.getOrPut(l.arena, name);
+                if (entry.found_existing) {
+                    try l.fail(group.path, "\"{s}\" is already defined as a {t}", .{ name, entry.value_ptr.ns });
+                } else entry.value_ptr.* = .{ .ns = group.ns, .index = i };
+            }
+        }
+        for (l.tasks.keys()) |name| if (!isName(name))
+            try l.fail("$.tasks", "\"{s}\" is not a PascalCase dotted name", .{name});
+        for (l.invariants.keys()) |name| if (!isName(name))
+            try l.fail("$.invariants", "\"{s}\" is not a PascalCase dotted name", .{name});
+    }
+
+    fn collectForms(l: *Loader, state: Value) Error!void {
+        const props = state.object.get("properties") orelse return;
+        if (props != .object) return;
+        const forms = props.object.get("forms") orelse return;
+        if (forms != .object) return;
+        const form_props = forms.object.get("properties") orelse return;
+        if (form_props != .object) return;
+        for (form_props.object.keys()) |name| try l.forms.put(l.arena, name, {});
+    }
+
+    fn collectActions(l: *Loader, global: ObjectMap) Error!void {
+        try l.collectActionNames(global, "$.global");
+        for (l.views.keys(), l.views.values()) |name, v| {
+            if (v != .object) continue;
+            const actions = v.object.get("actions") orelse continue;
+            if (actions != .object) continue;
+            try l.collectActionNames(actions.object, try l.arena.print("$.views.{s}.actions", .{name}));
+        }
+    }
+
+    fn collectActionNames(l: *Loader, actions: ObjectMap, at: []const u8) Error!void {
+        for (actions.keys()) |name| {
+            if (!isActionName(name)) try l.fail(at, "\"{s}\" is not a lowerCamel dotted action name", .{name});
+            try l.actions.put(l.arena, name, {});
+        }
+    }
+
+    // ---- building ----
+
+    fn view(l: *Loader, name: []const u8, v: Value) Error!m.View {
+        const at = try l.arena.print("$.views.{s}", .{name});
+        var result: m.View = .{ .name = name, .kind = .main };
+        if (v != .object) {
+            try l.fail(at, "must be an object", .{});
+            return result;
+        }
+        const obj = v.object;
+        try l.checkKeys(obj, at, &view_keys);
+
+        if (obj.get("kind")) |k| {
+            if (k == .string) if (std.meta.stringToEnum(m.Kind, k.string)) |kind| {
+                result.kind = kind;
+            };
+            if (k != .string or std.meta.stringToEnum(m.Kind, k.string) == null)
+                try l.fail(at, "\"kind\" must be main, dialog, foldout, popover or menu", .{});
+        } else try l.fail(at, "missing \"kind\"", .{});
+
+        result.global = try l.boolAt(obj, "global", at);
+
+        if (obj.get("form")) |f| {
+            if (f != .string) {
+                try l.fail(at, "\"form\" must be a string", .{});
+            } else if (l.forms.getIndex(f.string)) |i| {
+                result.form = @intCast(i);
+            } else try l.fail(at, "form \"{s}\" is not declared under state.properties.forms.properties", .{f.string});
+        }
+
+        if (obj.get("params")) |p| result.params = try l.schema(p, try l.sub(at, "params"));
+        if (obj.get("requires")) |r|
+            result.requires = try l.requires(r, try l.sub(at, "requires"), result.kind == .main);
+
+        const actions = obj.get("actions") orelse Value{ .object = .empty };
+        if (actions != .object) {
+            try l.fail(at, "\"actions\" must be an object", .{});
+        } else {
+            if (actions.object.count() == 0 and result.kind != .main)
+                try l.fail(at, "a {t} needs at least one action, so it can be left", .{result.kind});
+            result.actions = try l.actionList(actions.object, try l.sub(at, "actions"), result.form != null);
+        }
+        return result;
+    }
+
+    fn requires(l: *Loader, v: Value, at: []const u8, is_main: bool) Error!?m.Requires {
+        if (v != .object) {
+            try l.fail(at, "must be an object", .{});
+            return null;
+        }
+        try l.checkKeys(v.object, at, &.{ "holds", "otherwise" });
+        const holds = v.object.get("holds") orelse {
+            try l.fail(at, "missing \"holds\"", .{});
+            return null;
+        };
+        const otherwise = v.object.get("otherwise") orelse {
+            try l.fail(at, "missing \"otherwise\"", .{});
+            return null;
+        };
+        if (otherwise != .string) {
+            try l.fail(at, "\"otherwise\" must be a string", .{});
+            return null;
+        }
+        const o = otherwise.string;
+        if (std.mem.eql(u8, o, "back") or std.mem.eql(u8, o, "home")) {
+            if (is_main) try l.fail(at, "a main view's \"otherwise\" must name a view", .{});
+        } else if (l.names.get(o)) |ref| {
+            if (ref.ns != .view)
+                try l.fail(at, "\"otherwise\" must be back, home or a view, not the {t} \"{s}\"", .{ ref.ns, o });
+        } else try l.fail(at, "\"otherwise\" must be back, home or a view, not \"{s}\"", .{o});
+
+        return .{
+            .holds = try l.condition(holds, try l.sub(at, "holds")),
+            .otherwise = try l.target(otherwise, try l.sub(at, "otherwise")),
+        };
+    }
+
+    /// `has_form` is null for global actions, which may use `validForm` on any view.
+    fn actionList(l: *Loader, actions: ObjectMap, at: []const u8, has_form: ?bool) Error![]const m.Action {
+        const result = try l.arena.alloc(m.Action, actions.count());
+        for (result, actions.keys(), actions.values()) |*a, name, v| {
+            const a_at = try l.sub(at, name);
+            a.* = .{ .action = @intCast(l.actions.getIndex(name).?), .do = .stay };
+            if (v != .object) {
+                try l.fail(a_at, "must be an object", .{});
+                continue;
+            }
+            const obj = v.object;
+            try l.checkKeys(obj, a_at, &action_keys);
+
+            if (obj.get("do")) |do| {
+                a.do = try l.target(do, try l.sub(a_at, "do"));
+            } else try l.fail(a_at, "missing \"do\"", .{});
+
+            if (obj.get("then")) |then| {
+                if (a.do != .operation) try l.fail(a_at, "\"then\" is only allowed when \"do\" is an operation", .{});
+                a.then = try l.target(then, try l.sub(a_at, "then"));
+            }
+            if (obj.get("when")) |when| a.when = try l.condition(when, try l.sub(a_at, "when"));
+            if (try l.boolAt(obj, "validForm", a_at)) {
+                if (has_form == false) try l.fail(a_at, "\"validForm\" is used on a view without a form", .{});
+                a.valid_form = true;
+            }
+            if (obj.get("payload")) |p| a.payload = try l.schema(p, try l.sub(a_at, "payload"));
+            if (obj.get("params")) |p| {
+                if (p != .object) try l.fail(a_at, "\"params\" must be an object", .{});
+                a.params = try l.json(p);
+            }
+            if (obj.get("drop")) |d| {
+                if (d != .array or d.array.items.len == 0) {
+                    try l.fail(a_at, "\"drop\" must be a non-empty list of param names", .{});
+                } else {
+                    const drop = try l.arena.alloc([]const u8, d.array.items.len);
+                    for (drop, d.array.items) |*out, item| {
+                        out.* = if (item == .string and item.string.len != 0) item.string else blk: {
+                            try l.fail(a_at, "\"drop\" must list param names", .{});
+                            break :blk "";
+                        };
+                    }
+                    a.drop = drop;
+                }
+            }
+        }
+        return result;
+    }
+
+    fn route(l: *Loader, name: []const u8, v: Value) Error!m.Route {
+        const at = try l.arena.print("$.routes.{s}", .{name});
+        var result: m.Route = .{ .name = name, .cases = &.{}, .otherwise = .stay };
+        if (v != .object) {
+            try l.fail(at, "must be an object", .{});
+            return result;
+        }
+        const obj = v.object;
+        try l.checkKeys(obj, at, &route_keys);
+        const cases = obj.get("cases") orelse Value.null;
+        if (cases != .array or cases.array.items.len == 0) {
+            try l.fail(at, "\"cases\" must be a non-empty list", .{});
+        } else {
+            var list: std.ArrayList(m.Case) = .empty;
+            for (cases.array.items, 0..) |c, i| {
+                const c_at = try l.arena.print("{s}.cases[{d}]", .{ at, i });
+                if (c != .object) {
+                    try l.fail(c_at, "must be an object", .{});
+                    continue;
+                }
+                try l.checkKeys(c.object, c_at, &.{ "when", "do" });
+                const when = c.object.get("when") orelse {
+                    try l.fail(c_at, "missing \"when\"", .{});
+                    continue;
+                };
+                const do = c.object.get("do") orelse {
+                    try l.fail(c_at, "missing \"do\"", .{});
+                    continue;
+                };
+                try list.append(l.arena, .{
+                    .when = try l.condition(when, try l.sub(c_at, "when")),
+                    .do = try l.target(do, try l.sub(c_at, "do")),
+                });
+            }
+            result.cases = list.items;
+        }
+        if (obj.get("otherwise")) |o| {
+            result.otherwise = try l.target(o, try l.sub(at, "otherwise"));
+        } else try l.fail(at, "missing \"otherwise\"", .{});
+        return result;
+    }
+
+    fn operation(l: *Loader, name: []const u8, v: Value) Error!m.Operation {
+        const at = try l.arena.print("$.operations.{s}", .{name});
+        var result: m.Operation = .{ .name = name, .then = .stay };
+        if (v != .object) {
+            try l.fail(at, "must be an object", .{});
+            return result;
+        }
+        const obj = v.object;
+        try l.checkKeys(obj, at, &operation_keys);
+        if (obj.get("then")) |t| {
+            result.then = try l.target(t, try l.sub(at, "then"));
+        } else try l.fail(at, "missing \"then\"", .{});
+        if (obj.get("errors")) |e| {
+            if (e == .object) {
+                result.errors = try l.errorMap(e.object, try l.sub(at, "errors"));
+            } else try l.fail(at, "\"errors\" must be an object", .{});
+        }
+        if (obj.get("mode")) |mode| {
+            const parsed = if (mode == .string) std.meta.stringToEnum(m.Mode, mode.string) else null;
+            if (parsed) |p| {
+                result.mode = p;
+            } else try l.fail(at, "\"mode\" must be blocking, detached or concurrent", .{});
+        }
+        result.cancellable = try l.boolAt(obj, "cancellable", at);
+        if (obj.get("params")) |s| result.params = try l.schema(s, try l.sub(at, "params"));
+        if (obj.get("request")) |s| result.request = try l.schema(s, try l.sub(at, "request"));
+        if (obj.get("result")) |s| result.result = try l.schema(s, try l.sub(at, "result"));
+        return result;
+    }
+
+    fn task(l: *Loader, name: []const u8, v: Value) Error!m.Task {
+        const at = try l.arena.print("$.tasks.{s}", .{name});
+        var result: m.Task = .{ .name = name, .operation = 0 };
+        if (v != .object) {
+            try l.fail(at, "must be an object", .{});
+            return result;
+        }
+        const obj = v.object;
+        try l.checkKeys(obj, at, &task_keys);
+        const op = obj.get("op") orelse Value.null;
+        const ref = if (op == .string) l.names.get(op.string) else null;
+        if (ref != null and ref.?.ns == .operation) {
+            result.operation = @intCast(ref.?.index);
+        } else try l.fail(at, "\"op\" must name an operation", .{});
+        if (obj.get("when")) |when| result.when = try l.condition(when, try l.sub(at, "when"));
+        return result;
+    }
+
+    fn invariant(l: *Loader, name: []const u8, v: Value) Error!m.Invariant {
+        const at = try l.arena.print("$.invariants.{s}", .{name});
+        if (v != .object) {
+            try l.fail(at, "must be an object", .{});
+            return .{ .name = name, .holds = .{ .all = &.{} } };
+        }
+        try l.checkKeys(v.object, at, &invariant_keys);
+        const holds = v.object.get("holds") orelse {
+            try l.fail(at, "missing \"holds\"", .{});
+            return .{ .name = name, .holds = .{ .all = &.{} } };
+        };
+        return .{ .name = name, .holds = try l.condition(holds, try l.sub(at, "holds")) };
+    }
+
+    fn errorMap(l: *Loader, map: ObjectMap, at: []const u8) Error![]const m.ErrorRoute {
+        const result = try l.arena.alloc(m.ErrorRoute, map.count());
+        for (result, map.keys(), map.values()) |*r, name, target_value| r.* = .{
+            .error_name = if (std.mem.eql(u8, name, "*")) null else name,
+            .target = try l.target(target_value, try l.sub(at, name)),
+        };
+        return result;
+    }
+
+    fn target(l: *Loader, v: Value, at: []const u8) Error!m.Target {
+        switch (v) {
+            .string => |s| {
+                if (reserved(s)) |r| return r;
+                const ref = l.names.get(s) orelse {
+                    try l.fail(at, "unknown target \"{s}\"", .{s});
+                    return .stay;
+                };
+                const index: m.Index = @intCast(ref.index);
+                return switch (ref.ns) {
+                    .view => .{ .view = index },
+                    .route => .{ .route = index },
+                    .operation => .{ .operation = index },
+                };
+            },
+            .object => |obj| {
+                const inner = obj.get("replace");
+                if (obj.count() != 1 or inner == null or inner.? != .string) {
+                    try l.fail(at, "an object target must be {{\"replace\": \"<name>\"}}", .{});
+                    return .stay;
+                }
+                if (reserved(inner.?.string) != null) {
+                    try l.fail(at, "\"replace\" needs a view, route or operation, not \"{s}\"", .{inner.?.string});
+                    return .stay;
+                }
+                const boxed = try l.arena.create(m.Target);
+                boxed.* = try l.target(inner.?, try l.sub(at, "replace"));
+                return .{ .replace = boxed };
+            },
+            else => {
+                try l.fail(at, "a target must be a name or {{\"replace\": \"<name>\"}}", .{});
+                return .stay;
+            },
+        }
+    }
+
+    fn condition(l: *Loader, v: Value, at: []const u8) Error!m.Condition {
+        const empty: m.Condition = .{ .all = &.{} };
+        if (v != .object) {
+            try l.fail(at, "a condition must be an object", .{});
+            return empty;
+        }
+        const obj = v.object;
+        inline for (.{ .{ "And", "all" }, .{ "Or", "any" } }) |pair| {
+            if (obj.get(pair[0])) |list| {
+                if (obj.count() != 1) try l.fail(at, "\"" ++ pair[0] ++ "\" can't be combined with other keys", .{});
+                if (list != .array or list.array.items.len == 0) {
+                    try l.fail(at, "\"" ++ pair[0] ++ "\" needs a non-empty list of conditions", .{});
+                    return empty;
+                }
+                const items = try l.arena.alloc(m.Condition, list.array.items.len);
+                for (items, list.array.items, 0..) |*out, item, i|
+                    out.* = try l.condition(item, try l.arena.print("{s}.{s}[{d}]", .{ at, pair[0], i }));
+                return @unionInit(m.Condition, pair[1], items);
+            }
+        }
+        if (obj.get("Not")) |inner| {
+            if (obj.count() != 1) try l.fail(at, "\"Not\" can't be combined with other keys", .{});
+            const boxed = try l.arena.create(m.Condition);
+            boxed.* = try l.condition(inner, try l.sub(at, "Not"));
+            return .{ .not = boxed };
+        }
+
+        const variable = obj.get("Variable") orelse {
+            try l.fail(at, "a condition needs \"Variable\", \"And\", \"Or\" or \"Not\"", .{});
+            return empty;
+        };
+        if (variable != .string or !isVariable(variable.string)) {
+            try l.fail(at, "\"Variable\" must be a path like \"$.repo.hasChanges\"", .{});
+            return empty;
+        }
+        if (obj.count() != 2) {
+            try l.fail(at, "a comparison needs exactly one operator", .{});
+            return empty;
+        }
+        var path: std.ArrayList([]const u8) = .empty;
+        var it = std.mem.splitScalar(u8, variable.string[2..], '.');
+        while (it.next()) |seg| try path.append(l.arena, seg);
+
+        inline for (comparisons) |c| {
+            if (obj.get(c.json)) |operand| {
+                const t: m.Test = switch (c.operand) {
+                    .string => if (operand == .string)
+                        @unionInit(m.Test, @tagName(c.tag), operand.string)
+                    else blk: {
+                        try l.fail(at, "\"" ++ c.json ++ "\" needs a string", .{});
+                        break :blk @unionInit(m.Test, @tagName(c.tag), "");
+                    },
+                    .number => @unionInit(m.Test, @tagName(c.tag), switch (operand) {
+                        .integer => |n| @floatFromInt(n),
+                        .float => |f| f,
+                        else => blk: {
+                            try l.fail(at, "\"" ++ c.json ++ "\" needs a number", .{});
+                            break :blk 0;
+                        },
+                    }),
+                    .boolean => if (operand == .bool)
+                        @unionInit(m.Test, @tagName(c.tag), operand.bool)
+                    else blk: {
+                        try l.fail(at, "\"" ++ c.json ++ "\" needs a boolean", .{});
+                        break :blk @unionInit(m.Test, @tagName(c.tag), false);
+                    },
+                };
+                return .{ .compare = .{ .path = path.items, .test_ = t } };
+            }
+        }
+        try l.fail(at, "unknown comparison operator", .{});
+        return empty;
+    }
+
+    fn schema(l: *Loader, v: Value, at: []const u8) Error!?m.Schema {
+        if (v != .object) {
+            try l.fail(at, "must be a JSON Schema object", .{});
+            return null;
+        }
+        try l.checkRefs(v, l.doc, at);
+        try l.checkSupported(v, at);
+        var result: m.Schema = .{ .json = try l.json(v) };
+        const resolved = resolveRef(l.doc, v);
+        if (resolved == .object) {
+            if (resolved.object.get("properties")) |props| if (props == .object) {
+                result.properties = props.object.keys();
+            };
+            if (resolved.object.get("required")) |req| if (req == .array) {
+                var names: std.ArrayList([]const u8) = .empty;
+                for (req.array.items) |item| if (item == .string) try names.append(l.arena, item.string);
+                result.required = names.items;
+            };
+        }
+        return result;
+    }
+
+    fn json(l: *Loader, v: Value) Error![]const u8 {
+        return std.json.Stringify.valueAlloc(l.arena, v, .{});
+    }
+
+    /// Reports every `$ref` inside `v` that doesn't resolve against `root`.
+    /// The live-state schema is its own root; every other schema has the machine file.
+    fn checkRefs(l: *Loader, v: Value, root: Value, at: []const u8) Error!void {
+        switch (v) {
+            .object => |obj| for (obj.keys(), obj.values()) |key, child| {
+                if (std.mem.eql(u8, key, "$ref")) {
+                    if (child != .string or lookupRef(root, child.string) == null)
+                        try l.fail(at, "can't resolve $ref {f}", .{std.json.fmt(child, .{})});
+                } else try l.checkRefs(child, root, at);
+            },
+            .array => |arr| for (arr.items) |child| try l.checkRefs(child, root, at),
+            else => {},
+        }
+    }
+
+    /// The runtime's validator doesn't support `pattern`; a schema that uses it is refused.
+    fn checkSupported(l: *Loader, v: Value, at: []const u8) Error!void {
+        switch (v) {
+            .object => |obj| for (obj.keys(), obj.values()) |key, child| {
+                if (std.mem.eql(u8, key, "pattern")) try l.fail(at, "\"pattern\" is not supported in schemas", .{});
+                if (!std.mem.eql(u8, key, "properties") or child != .object) {
+                    try l.checkSupported(child, at);
+                } else for (child.object.values()) |prop| try l.checkSupported(prop, at);
+            },
+            .array => |arr| for (arr.items) |child| try l.checkSupported(child, at),
+            else => {},
+        }
+    }
+
+    fn boolAt(l: *Loader, obj: ObjectMap, key: []const u8, at: []const u8) Error!bool {
+        const v = obj.get(key) orelse return false;
+        if (v != .bool) {
+            try l.fail(at, "\"{s}\" must be true or false", .{key});
+            return false;
+        }
+        return v.bool;
+    }
+};
+
+fn reserved(s: []const u8) ?m.Target {
+    if (std.mem.eql(u8, s, "back")) return .back;
+    if (std.mem.eql(u8, s, "home")) return .home;
+    if (std.mem.eql(u8, s, "stay")) return .stay;
+    if (std.mem.eql(u8, s, "quit")) return .quit;
+    return null;
+}
+
+/// Resolves a local JSON pointer such as `#/$defs/Path` against `root`.
+pub fn lookupRef(root: Value, ref: []const u8) ?Value {
+    if (!std.mem.startsWith(u8, ref, "#/")) return null;
+    var node = root;
+    var it = std.mem.splitScalar(u8, ref[2..], '/');
+    while (it.next()) |part| {
+        if (node != .object) return null;
+        node = node.object.get(part) orelse return null;
+    }
+    return node;
+}
+
+/// Follows top-level `$ref`s. Returns `v` itself if it has none or a reference
+/// doesn't resolve.
+pub fn resolveRef(root: Value, v: Value) Value {
+    var cur = v;
+    for (0..32) |_| {
+        if (cur != .object) return cur;
+        const ref = cur.object.get("$ref") orelse return cur;
+        if (ref != .string) return cur;
+        cur = lookupRef(root, ref.string) orelse return cur;
+    }
+    return cur;
+}
+
+/// `^[A-Z][A-Za-z0-9]*(\.[A-Z][A-Za-z0-9]*)*$`
+fn isName(s: []const u8) bool {
+    return isDotted(std.ascii.isUpper, s);
+}
+
+/// `^[a-z][A-Za-z0-9]*(\.[a-z][A-Za-z0-9]*)*$`
+fn isActionName(s: []const u8) bool {
+    return isDotted(std.ascii.isLower, s);
+}
+
+fn isDotted(comptime first: fn (u8) bool, s: []const u8) bool {
+    var it = std.mem.splitScalar(u8, s, '.');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or !first(seg[0])) return false;
+        for (seg[1..]) |c| if (!std.ascii.isAlphanumeric(c)) return false;
+    }
+    return true;
+}
+
+/// `^\$(\.[A-Za-z_][A-Za-z0-9_-]*)+$`
+fn isVariable(s: []const u8) bool {
+    if (s.len < 3 or s[0] != '$' or s[1] != '.') return false;
+    var it = std.mem.splitScalar(u8, s[2..], '.');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or !(std.ascii.isAlphabetic(seg[0]) or seg[0] == '_')) return false;
+        for (seg[1..]) |c| if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '-')) return false;
+    }
+    return true;
+}
+
+test "reports unknown targets, missing forms and misplaced then" {
+    const bad =
+        \\{
+        \\  "format": "gitdesk-ui-machine/1",
+        \\  "start": "Nowhere",
+        \\  "state": {},
+        \\  "views": { "D": { "kind": "dialog", "form": "Missing", "actions": {
+        \\    "go": { "do": "back", "then": "back", "validForm": true } } } },
+        \\  "operations": {}
+        \\}
+    ;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var diags: Diagnostics = .init(std.testing.allocator);
+    defer diags.deinit();
+    try std.testing.expectError(error.InvalidMachine, load(arena.allocator(), bad, "test.json", &diags));
+    const expected = [_][]const u8{
+        "unknown target \"Nowhere\"",
+        "form \"Missing\" is not declared",
+        "\"then\" is only allowed",
+        "\"validForm\" is used on a view without a form",
+    };
+    for (expected) |e| {
+        var found = false;
+        for (diags.messages.items) |msg| found = found or std.mem.indexOf(u8, msg, e) != null;
+        if (!found) {
+            std.debug.print("missing diagnostic: {s}\n", .{e});
+            return error.TestExpectedDiagnostic;
+        }
+    }
+}
+
+test "name patterns" {
+    try std.testing.expect(isName("Op.LoadAppState"));
+    try std.testing.expect(!isName("op.Load"));
+    try std.testing.expect(isActionName("commit.submit"));
+    try std.testing.expect(!isActionName("Commit"));
+    try std.testing.expect(isVariable("$.repo.has-changes"));
+    try std.testing.expect(!isVariable("$repo"));
+}

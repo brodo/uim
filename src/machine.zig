@@ -1,0 +1,169 @@
+//! The tables a UI machine is compiled into. `uim-gen` turns a machine file
+//! (docs/ux/ui-machine-format.md) into a Zig source file that declares one
+//! `Machine` value built from these types, plus enums that name its views,
+//! routes, operations, actions, forms, tasks and invariants.
+//!
+//! Indices (`u16`) point into the slices of the same `Machine`; the generated
+//! enums have the same order, so `@backingInt(View.X)` is the index of view X.
+
+pub const Index = u16;
+
+pub const Machine = struct {
+    format: []const u8,
+    start: Target,
+    /// Error routes that apply to every operation, after its own.
+    errors: []const ErrorRoute,
+    views: []const View,
+    routes: []const Route,
+    operations: []const Operation,
+    tasks: []const Task,
+    invariants: []const Invariant,
+    /// Actions offered by every view with `global = true`.
+    global: []const Action,
+    /// Every action name used anywhere, in the order of the generated `Action` enum.
+    action_names: []const []const u8,
+    /// Form ids from `state.properties.forms.properties`, in the order of the generated `Form` enum.
+    form_names: []const []const u8,
+    /// JSON Schema of the live state, as JSON text. Its `$ref`s point into itself.
+    state_schema: []const u8,
+    /// The machine's `$defs`, as one JSON object. `$ref`s in every other schema
+    /// are JSON pointers into the machine file, such as `#/$defs/Path`.
+    defs: []const u8,
+};
+
+pub const Kind = enum {
+    main,
+    dialog,
+    foldout,
+    popover,
+    menu,
+
+    /// Stack rank of a transient view; 0 for main views and dialogs.
+    pub fn rank(kind: Kind) u2 {
+        return switch (kind) {
+            .main, .dialog => 0,
+            .foldout => 1,
+            .popover => 2,
+            .menu => 3,
+        };
+    }
+};
+
+pub const View = struct {
+    name: []const u8,
+    kind: Kind,
+    global: bool = false,
+    form: ?Index = null,
+    params: ?Schema = null,
+    requires: ?Requires = null,
+    actions: []const Action = &.{},
+};
+
+pub const Requires = struct {
+    holds: Condition,
+    otherwise: Target,
+};
+
+pub const Action = struct {
+    /// Index into `Machine.action_names`.
+    action: Index,
+    do: Target,
+    then: ?Target = null,
+    when: ?Condition = null,
+    valid_form: bool = false,
+    payload: ?Schema = null,
+    /// Constant params added to the action's context, as a JSON object.
+    params: ?[]const u8 = null,
+    drop: []const []const u8 = &.{},
+};
+
+pub const Route = struct {
+    name: []const u8,
+    cases: []const Case,
+    otherwise: Target,
+};
+
+pub const Case = struct {
+    when: Condition,
+    do: Target,
+};
+
+pub const Mode = enum { blocking, detached, concurrent };
+
+pub const Operation = struct {
+    name: []const u8,
+    then: Target,
+    errors: []const ErrorRoute = &.{},
+    mode: Mode = .blocking,
+    params: ?Schema = null,
+    cancellable: bool = false,
+    request: ?Schema = null,
+    result: ?Schema = null,
+};
+
+pub const Task = struct {
+    name: []const u8,
+    operation: Index,
+    when: ?Condition = null,
+};
+
+pub const Invariant = struct {
+    name: []const u8,
+    holds: Condition,
+};
+
+pub const ErrorRoute = struct {
+    /// An error name, or null for `"*"`.
+    error_name: ?[]const u8,
+    target: Target,
+};
+
+pub const Target = union(enum) {
+    view: Index,
+    route: Index,
+    operation: Index,
+    back,
+    home,
+    stay,
+    quit,
+    /// Close the top view unless it is a main view, then continue with the target.
+    replace: *const Target,
+};
+
+/// A JSON Schema, kept as JSON text for the runtime's validator, with what the
+/// runtime needs most often taken out of it.
+pub const Schema = struct {
+    json: []const u8,
+    /// Property names of an object schema (after resolving a top-level `$ref`).
+    properties: []const []const u8 = &.{},
+    required: []const []const u8 = &.{},
+};
+
+pub const Condition = union(enum) {
+    compare: Comparison,
+    all: []const Condition,
+    any: []const Condition,
+    not: *const Condition,
+};
+
+pub const Comparison = struct {
+    /// The variable's path without the leading `$`: `$.repo.hasChanges` is `{"repo", "hasChanges"}`.
+    path: []const []const u8,
+    test_: Test,
+};
+
+pub const Test = union(enum) {
+    string_equals: []const u8,
+    string_matches: []const u8,
+    numeric_equals: f64,
+    numeric_less_than: f64,
+    numeric_less_than_equals: f64,
+    numeric_greater_than: f64,
+    numeric_greater_than_equals: f64,
+    boolean_equals: bool,
+    is_present: bool,
+    is_null: bool,
+    is_string: bool,
+    is_numeric: bool,
+    is_boolean: bool,
+};

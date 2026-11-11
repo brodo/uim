@@ -1,0 +1,21 @@
+//! UI machine library: the tables a machine file compiles into, the loader and
+//! generator that produce them, and the runtime that runs them
+//! (docs/ux/ui-machine-format.md).
+
+pub const machine = @import("machine.zig");
+pub const load = @import("load.zig");
+pub const gen = @import("gen.zig");
+pub const json = @import("json.zig");
+pub const condition = @import("condition.zig");
+pub const runtime = @import("runtime.zig");
+pub const Runtime = runtime.Runtime;
+pub const App = runtime.App;
+
+test {
+    _ = machine;
+    _ = load;
+    _ = gen;
+    _ = json;
+    _ = condition;
+    _ = runtime;
+}

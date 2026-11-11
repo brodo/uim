@@ -1,0 +1,64 @@
+# uim – UI machine library in Zig
+
+The Zig side of the UI machine library ([format](../docs/ux/ui-machine-format.md),
+[architecture](../docs/architecture.md)). It needs Zig 0.17.1. The generic parts contain no
+git-specific names.
+
+| File | Purpose |
+|---|---|
+| `src/machine.zig` | The tables a machine compiles into: `Machine`, `View`, `Action`, `Route`, `Operation`, `Task`, `Invariant`, `Target`, `Condition`, `Schema` |
+| `src/load.zig` | Reads a machine file into a `Machine` and checks it |
+| `src/gen.zig` | Writes a loaded `Machine` as Zig source with one `machine` value and the enums `View`, `Route`, `Operation`, `Task`, `Invariant`, `Action` and `Form` |
+| `src/gen_main.zig` | `uim-gen <machine.json> <out.zig>`, the command-line front end |
+| `src/runtime.zig` | `Runtime`, which runs a `Machine` against an `App` (format section 10); `App.of(&impl)` wraps the project's hooks |
+| `src/condition.zig` | Evaluates conditions against the live state, `$.view`, `$.params`, `$.payload` and `$.error` |
+| `src/json.zig` | Deep copies and equality for `std.json.Value`, and the JSON Schema subset the runtime checks with |
+| `test/runtime_test.zig` | Runtime behaviour on small machines; the test acts as the host and resolves requests |
+| `test/gitdesk_machine_test.zig` | Checks the machine generated from `docs/ux/gitdesk-ui.json` |
+
+The build runs `uim-gen` on the machine file and exposes the result as the module
+`gitdesk_machine`, which imports `uim`. Indices in the tables follow the enums, so
+`@backingInt(View.ChangesView)` is that view's index in `machine.views`. Schemas are kept as JSON
+text, together with their property and required names. `$ref`s in the live-state schema point into
+that schema; all others point into the machine file, whose `$defs` are in `machine.defs`.
+
+The loader checks what a well-formed table needs: the structure of the file, name patterns, unique
+names, targets, conditions, forms, `then` only after an operation, `validForm` only with a form,
+`requires.otherwise`, task operations and `$ref`s. It refuses schemas that use `pattern`, which the
+runtime's validator doesn't support. The remaining checks of the format (section 9) are only in the
+Python checker.
+
+## Runtime
+
+The runtime has the API of format section 10 in Zig names: `start`, `send`, `edit`, `resolve`,
+`progress`, `cancel`, `notify`, `refresh`, `startTask`, `takeStarted`, `slice`,
+`availableActions`, `isAvailable` and `violatedInvariants`. It is pure and single-threaded; the host
+runs the requests it hands out and reports back with `resolve`.
+
+- **Data.** Payloads, params, the live state, results and view models are `std.json.Value`.
+- **The app core.** `App.of(&impl)` takes any type and uses the hooks it declares: `state`,
+  `prepare`, `subject`, `apply`, `applyError`, `onProgress`, `viewModel`, `slice`, `edit`,
+  `onOpen`, `onClose`, `onExternal`. A hook returns an error instead of raising: in `prepare`,
+  `apply` and `applyError` it is the error `Internal` of that operation, in any other hook it fails
+  the machine. `prepare` returns a `Prepared`: a request payload, `none`, or an early `fail`.
+- **Memory.** An `Event` and what it points to stay valid until the next call that changes the
+  runtime. Values passed to a hook are valid during the hook; values a hook returns are allocated
+  with the allocator it is given.
+- **Started requests.** `takeStarted` returns the detached and concurrent requests started since
+  the last call that are still in flight; one a newer request already replaced isn't included.
+- **Contract errors.** Calling `start` twice, sending after the session finished, or naming a
+  request that was never made returns an error (`AlreadyStarted`, `NotRunning`, `UnknownRequest`,
+  `NotCancellable`).
+
+## Build
+
+```bash
+cd uim; zig build test
+```
+
+```bash
+cd uim; zig build gen
+```
+
+`zig build gen` writes the generated machine to `zig-out/src/gitdesk_machine.zig`.
+`-Dmachine=<path>` compiles a different machine file.
