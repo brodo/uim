@@ -12,12 +12,15 @@ The Zig side of the UI machine library ([format](docs/ui-machine-format.md)). It
   `App.of(&impl)` wraps the project's hooks
 - `src/condition.zig`: Evaluates conditions against the live state, `$.view`, `$.params`,
   `$.payload` and `$.error`
+- `src/sim.zig`: `Simulator`, which sends random messages from one seed and checks invariants
+  after each; `World.of(&impl)` wraps what the project tells it; `simulate`, `replay` and `shrink`
 - `src/json.zig`: Deep copies and equality for `std.json.Value`, and the JSON Schema subset the
   runtime checks with
 - `test/load_test.zig`: What the loader checks: machines with one mistake each, and the problem
   reported for it
 - `test/runtime_test.zig`: Runtime behaviour on small machines; the test acts as the host and
   resolves requests
+- `test/sim_test.zig`: Random sessions on small machines, and planted bugs the simulator must find
 - `build.zig`: Builds the module `uim` and `uim-gen`; `addMachine` compiles a machine file in the
   build of a project that uses the package
 
@@ -63,6 +66,41 @@ runs the requests it hands out and reports back with `resolve`.
   `refresh`, `edit` and `progress` return `finished` and call no hook.
 - **Unknown lists.** `slice` for a list the view model doesn't have returns `NoSuchList`, the
   error the `slice` hook returns for it. The machine doesn't change.
+
+## Simulation
+
+`sim.Simulator` drives a `Runtime` with random messages and checks invariants after each one. It
+acts as the host: it runs the requests the runtime hands out, and keeps some in flight to finish,
+fail or cancel them later.
+
+- **Messages.** User actions with payloads generated from their schemas, form edits, results and
+  failures of held requests in any order, progress, cancelling, tasks and changes from outside. It
+  also sends what a correct shell wouldn't (an unavailable action, a stale revision, a payload
+  with an unknown field) and checks that those are rejected and change nothing.
+- **Invariants.** The generic ones are built in: an available action is never rejected, the
+  machine never fails, no operation ends in `Internal`, the stack is one main view with others on
+  top, every other view can be left, an open view's form is published, a request in flight is
+  held, and nothing runs once every request finished. The machine's `invariants` are checked with
+  `violatedInvariants`, and the project's with its `check` hook.
+- **The world.** `World.of(&impl)` takes any type and uses the hooks it declares: `execute` (the
+  executor; it runs when the request finishes), `candidates` (the values a user could pick for a
+  payload or form field), `disturb` (a change from outside), `fail` (the error an executor would
+  report) and `check`.
+- **Violations.** `run` and `replay` return a `Violation` or null. It owns its memory (`deinit`)
+  and prints as the seed, the problem and the last messages. Its `steps` replay without the seed.
+- **One seed.** `simulate(gpa, &maker, seed, steps)` runs a seed twice on fresh cores and reports
+  runs that differ. `maker.make()` returns a pointer to a value with `runtime`, `world` and
+  `destroy()`. `shrink` replays a violation's steps with chunks left out, then single ones, and
+  returns the shortest sequence it finds that still violates in the same way.
+
+```zig
+for (0..50) |seed| if (try uim.sim.simulate(gpa, &maker, seed, 300)) |found| {
+    const short = try uim.sim.shrink(gpa, &maker, found, 400);
+    defer short.deinit();
+    std.debug.print("{f}\n", .{short});
+    return error.Violation;
+};
+```
 
 ## Build
 

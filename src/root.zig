@@ -8,6 +8,7 @@ pub const gen = @import("gen.zig");
 pub const json = @import("json.zig");
 pub const condition = @import("condition.zig");
 pub const runtime = @import("runtime.zig");
+pub const sim = @import("sim.zig");
 pub const Runtime = runtime.Runtime;
 pub const App = runtime.App;
 
@@ -18,4 +19,5 @@ test {
     _ = json;
     _ = condition;
     _ = runtime;
+    _ = sim;
 }

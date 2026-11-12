@@ -1291,7 +1291,7 @@ fn actionInfo(a: Allocator, root: Value, machine: *const m.Machine, act: *const 
 
 /// A payload or params schema: always an object, with `additionalProperties`
 /// false unless set otherwise. A top-level `$ref` is merged in.
-fn objectSchema(a: Allocator, root: Value, schema: ?m.Schema) !Value {
+pub fn objectSchema(a: Allocator, root: Value, schema: ?m.Schema) !Value {
     var out: ObjectMap = .empty;
     try out.put(a, "type", .{ .string = "object" });
     try out.put(a, "additionalProperties", .{ .bool = false });
