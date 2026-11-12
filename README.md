@@ -1,6 +1,7 @@
 # uim – UI machine library in Zig
 
-The Zig side of the UI machine library ([format](docs/ui-machine-format.md)). It needs Zig 0.17.1.
+The Zig side of the UI machine library ([architecture](docs/architecture.md),
+[format](docs/ui-machine-format.md)). It needs Zig 0.17.1.
 
 - `src/machine.zig`: The tables a machine compiles into: `Machine`, `View`, `Action`, `Route`,
   `Operation`, `Task`, `Invariant`, `Target`, `Condition`, `Schema`

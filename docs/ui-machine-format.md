@@ -8,6 +8,8 @@ specifies the file format.
 The examples are taken from a notes app that syncs with a server. They are illustrations; the
 format gives no name a special meaning beyond the reserved words in section 2.
 
+- [architecture.md](architecture.md): How an app is built around a machine: the layers, the
+  message cycle, threads, the host and the C ABI
 - [ui-machine.schema.json](ui-machine.schema.json): JSON Schema of the file format. Gives editors
   completion and structural checks
 - [prototype/uim/uim.py](../../prototype/uim/uim.py): Reference checker and runtime. Where this text
