@@ -707,6 +707,7 @@ pub const Runtime = struct {
         params: Value,
     ) Err!Event {
         const a = rt.scratch.allocator();
+        rt.err = null; // it points into the arena
         _ = rt.err_arena.reset(.retain_capacity);
         rt.err = .{
             .name = try rt.err_arena.allocator().dupe(u8, err.name),

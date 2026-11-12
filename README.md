@@ -52,6 +52,9 @@ runs the requests it hands out and reports back with `resolve`.
 - **Memory.** An `Event` and what it points to stay valid until the next call that changes the
   runtime. Values passed to a hook are valid during the hook; values a hook returns are allocated
   with the allocator it is given.
+- **Out of memory.** A call that returns `error.OutOfMemory` may have handled part of its
+  message. The runtime can still be queried and destroyed, and it leaks nothing, but the session
+  can't be relied on to continue.
 - **Started requests.** `takeStarted` returns the detached and concurrent requests started since
   the last call that are still in flight; one a newer request already replaced isn't included.
 - **Contract errors.** Calling `start` twice, sending a message before `start` or an action after

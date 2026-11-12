@@ -29,8 +29,9 @@ pub fn generate(
 
     const machine = try load.load(arena, json_text, source_name, diags);
 
+    // A writer into memory fails only when memory runs out.
     var raw: Writer.Allocating = .init(arena);
-    try emit(machine, source_name, &raw.writer);
+    emit(machine, source_name, &raw.writer) catch return error.OutOfMemory;
 
     // Format the output the way `zig fmt` would; this also proves it parses.
     const source = try raw.toOwnedSliceSentinel(0);
@@ -40,16 +41,16 @@ pub fn generate(
         const parse_error = tree.errors[0];
         const loc = tree.tokenLocation(0, parse_error.token);
         var msg: Writer.Allocating = .init(arena);
-        try tree.renderError(parse_error, &msg.writer);
+        tree.renderError(parse_error, &msg.writer) catch return error.OutOfMemory;
         try diags.add("{s}: internal error, generated code does not parse: {s} at line {d}: {s}", .{
             source_name, msg.written(), loc.line + 1, source[loc.line_start..loc.line_end],
         });
         return error.InvalidMachine;
     }
-    tree.render(gpa, out, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.WriteFailed,
-    };
+    // Rendered into memory first, so that `WriteFailed` is only ever about `out`.
+    var formatted: Writer.Allocating = .init(arena);
+    tree.render(gpa, &formatted.writer, .{}) catch return error.OutOfMemory;
+    try out.writeAll(formatted.written());
 }
 
 /// Writes `machine` as Zig source, unformatted.
