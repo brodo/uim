@@ -1,4 +1,4 @@
-//! Reads a machine file (docs/ux/ui-machine-format.md) into a `machine.Machine`.
+//! Reads a machine file (uim/docs/ui-machine-format.md) into a `machine.Machine`.
 //!
 //! Loading checks what a well-formed table needs: the structure of the file,
 //! name patterns, unique names, targets, conditions, forms, `then` only after

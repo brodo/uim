@@ -1,21 +1,25 @@
 # uim – UI machine library in Zig
 
-The Zig side of the UI machine library ([format](../docs/ux/ui-machine-format.md),
-[architecture](../docs/architecture.md)). It needs Zig 0.17.1. The generic parts contain no
-git-specific names.
+The Zig side of the UI machine library ([format](docs/ui-machine-format.md)). It needs Zig 0.17.1.
 
-| File | Purpose |
-|---|---|
-| `src/machine.zig` | The tables a machine compiles into: `Machine`, `View`, `Action`, `Route`, `Operation`, `Task`, `Invariant`, `Target`, `Condition`, `Schema` |
-| `src/load.zig` | Reads a machine file into a `Machine` and checks it |
-| `src/gen.zig` | Writes a loaded `Machine` as Zig source with one `machine` value and the enums `View`, `Route`, `Operation`, `Task`, `Invariant`, `Action` and `Form` |
-| `src/gen_main.zig` | `uim-gen <machine.json> <out.zig>`, the command-line front end |
-| `src/runtime.zig` | `Runtime`, which runs a `Machine` against an `App` (format section 10); `App.of(&impl)` wraps the project's hooks |
-| `src/condition.zig` | Evaluates conditions against the live state, `$.view`, `$.params`, `$.payload` and `$.error` |
-| `src/json.zig` | Deep copies and equality for `std.json.Value`, and the JSON Schema subset the runtime checks with |
-| `test/load_test.zig` | What the loader checks: machines with one mistake each, and the problem reported for it |
-| `test/runtime_test.zig` | Runtime behaviour on small machines; the test acts as the host and resolves requests |
-| `build.zig` | Builds the module `uim` and `uim-gen`; `addMachine` compiles a machine file in the build of a project that uses the package |
+- `src/machine.zig`: The tables a machine compiles into: `Machine`, `View`, `Action`, `Route`,
+  `Operation`, `Task`, `Invariant`, `Target`, `Condition`, `Schema`
+- `src/load.zig`: Reads a machine file into a `Machine` and checks it
+- `src/gen.zig`: Writes a loaded `Machine` as Zig source with one `machine` value and the enums
+  `View`, `Route`, `Operation`, `Task`, `Invariant`, `Action` and `Form`
+- `src/gen_main.zig`: `uim-gen <machine.json> <out.zig>`, the command-line front end
+- `src/runtime.zig`: `Runtime`, which runs a `Machine` against an `App` (format section 10);
+  `App.of(&impl)` wraps the project's hooks
+- `src/condition.zig`: Evaluates conditions against the live state, `$.view`, `$.params`,
+  `$.payload` and `$.error`
+- `src/json.zig`: Deep copies and equality for `std.json.Value`, and the JSON Schema subset the
+  runtime checks with
+- `test/load_test.zig`: What the loader checks: machines with one mistake each, and the problem
+  reported for it
+- `test/runtime_test.zig`: Runtime behaviour on small machines; the test acts as the host and
+  resolves requests
+- `build.zig`: Builds the module `uim` and `uim-gen`; `addMachine` compiles a machine file in the
+  build of a project that uses the package
 
 `uim-gen` writes a machine as one Zig file, which imports `uim`. Indices in the tables follow the
 enums, so `@backingInt(View.ChangesView)` is that view's index in `machine.views`. Schemas are kept as JSON
@@ -76,6 +80,3 @@ exe.root_module.addImport("app_machine", machine.module);
 ```
 
 `machine.module` is the generated file as a module, and `machine.source` is the file itself.
-GitDesk does this in the [build.zig](../build.zig) at the root of the repository: there
-`zig build test` checks the machine generated from `docs/ux/gitdesk-ui.json`, and `zig build gen`
-writes it to `zig-out/src/gitdesk_machine.zig`.

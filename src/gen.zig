@@ -1,4 +1,4 @@
-//! Compiles a UI machine file (docs/ux/ui-machine-format.md) into a Zig source
+//! Compiles a UI machine file (uim/docs/ui-machine-format.md) into a Zig source
 //! file. The output declares enums that name the machine's views, routes,
 //! operations, actions, forms, tasks and invariants, and one `machine` value
 //! of type `uim.machine.Machine` that the runtime runs.

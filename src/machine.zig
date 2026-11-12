@@ -1,5 +1,5 @@
 //! The tables a UI machine is compiled into. `uim-gen` turns a machine file
-//! (docs/ux/ui-machine-format.md) into a Zig source file that declares one
+//! (uim/docs/ui-machine-format.md) into a Zig source file that declares one
 //! `Machine` value built from these types, plus enums that name its views,
 //! routes, operations, actions, forms, tasks and invariants.
 //!

@@ -1,6 +1,6 @@
 //! UI machine library: the tables a machine file compiles into, the loader and
 //! generator that produce them, and the runtime that runs them
-//! (docs/ux/ui-machine-format.md).
+//! (uim/docs/ui-machine-format.md).
 
 pub const machine = @import("machine.zig");
 pub const load = @import("load.zig");
