@@ -436,7 +436,7 @@ listed under `state.properties.forms.properties`.
 
 ## 9. Checks
 
-`uim.py check` and `Machine(...)` reject a machine that has any of these problems:
+`uim.py check`, `Machine(...)` and `uim-gen` reject a machine that has any of these problems:
 - It doesn't match `ui-machine.schema.json`.
 - A name is defined twice, or uses a reserved target word.
 - A target is unknown, or `{"replace": …}` is given a reserved word.

@@ -344,7 +344,8 @@ test "generates a parseable table for a minimal machine" {
         \\{
         \\  "format": "ui-machine/1",
         \\  "start": "Op.Load",
-        \\  "state": { "type": "object", "properties": { "forms": { "properties": { "F": {} } } } },
+        \\  "state": { "type": "object", "properties": {
+        \\    "app": { "type": "object" }, "forms": { "properties": { "F": {} } } } },
         \\  "views": {
         \\    "Main": { "kind": "main", "actions": { "open": { "do": "Prompt.Ask" } } },
         \\    "Dialog": { "kind": "dialog", "form": "F", "actions": {

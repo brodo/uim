@@ -1,15 +1,18 @@
 //! Reads a machine file (uim/docs/ui-machine-format.md) into a `machine.Machine`.
 //!
-//! Loading checks what a well-formed table needs: the structure of the file,
+//! Loading checks everything the format asks of a machine (section 9). This
+//! file checks what a well-formed table needs: the structure of the file,
 //! name patterns, unique names, targets, conditions, forms, `then` only after
 //! an operation, `validForm` only with a form, `requires.otherwise`, task
-//! operations, `$ref`s, schema keywords and the names the runtime reserves in the live state.
+//! operations, `$ref`s, schema keywords and the names the runtime reserves in
+//! the live state. `check.zig` checks what needs the whole machine.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 const ObjectMap = std.json.ObjectMap;
 const m = @import("machine.zig");
+const check = @import("check.zig");
 
 pub const format_name = "ui-machine/1";
 
@@ -49,6 +52,7 @@ pub fn load(arena: Allocator, json_text: []const u8, source_name: []const u8, di
     const before = diags.messages.items.len;
     var l: Loader = .{ .arena = arena, .diags = diags, .source_name = source_name };
     const result = try l.run(root);
+    if (root == .object) try check.run(arena, root, result, source_name, diags, before);
     if (diags.messages.items.len != before) return error.InvalidMachine;
     return result;
 }

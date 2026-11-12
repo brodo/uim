@@ -4,6 +4,7 @@
 
 pub const machine = @import("machine.zig");
 pub const load = @import("load.zig");
+pub const check = @import("check.zig");
 pub const gen = @import("gen.zig");
 pub const json = @import("json.zig");
 pub const condition = @import("condition.zig");
@@ -18,6 +19,7 @@ pub const Host = host.Host;
 test {
     _ = machine;
     _ = load;
+    _ = check;
     _ = gen;
     _ = json;
     _ = condition;

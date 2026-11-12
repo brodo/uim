@@ -5,6 +5,8 @@ The Zig side of the UI machine library ([format](docs/ui-machine-format.md)). It
 - `src/machine.zig`: The tables a machine compiles into: `Machine`, `View`, `Action`, `Route`,
   `Operation`, `Task`, `Invariant`, `Target`, `Condition`, `Schema`
 - `src/load.zig`: Reads a machine file into a `Machine` and checks it
+- `src/check.zig`: The checks that need the whole machine: variables and their scope, dropped
+  params, reachability, detached operations, and required params and their types
 - `src/gen.zig`: Writes a loaded `Machine` as Zig source with one `machine` value and the enums
   `View`, `Route`, `Operation`, `Task`, `Invariant`, `Action` and `Form`
 - `src/gen_main.zig`: `uim-gen <machine.json> <out.zig>`, the command-line front end
@@ -21,6 +23,8 @@ The Zig side of the UI machine library ([format](docs/ui-machine-format.md)). It
   runtime checks with
 - `test/load_test.zig`: What the loader checks: machines with one mistake each, and the problem
   reported for it
+- `test/check_test.zig`: The same for the checks that need the whole machine, with machines
+  close to a mistake that are accepted
 - `test/runtime_test.zig`: Runtime behaviour on small machines; the test acts as the host and
   resolves requests
 - `test/sim_test.zig`: Random sessions on small machines, and planted bugs the simulator must find
@@ -34,12 +38,21 @@ enums, so `@backingInt(View.ChangesView)` is that view's index in `machine.views
 text, together with their property and required names. `$ref`s in the live-state schema point into
 that schema; all others point into the machine file, whose `$defs` are in `machine.defs`.
 
-The loader checks what a well-formed table needs: the structure of the file, name patterns, unique
-names, targets, conditions, forms, `then` only after an operation, `validForm` only with a form,
-`requires.otherwise`, task operations, `$ref`s and the names the runtime reserves in the live state
-(`view`, `params`, `payload`, `error`). It refuses a schema that uses a keyword the runtime's
-validator doesn't check, such as `pattern` or `maxLength`. The remaining checks of the format
-(section 9) are only in the Python checker.
+The loader runs every check of the format (section 9), so `uim-gen` refuses a machine that has
+one of those problems and prints all it found as `file: location: message`. The checks come in
+steps, and each step only runs on a machine without problems so far:
+
+1. What a well-formed table needs: the structure of the file, name patterns, unique names,
+   targets, conditions, forms, `then` only after an operation, `validForm` only with a form,
+   `requires.otherwise`, task operations, `$ref`s, schema keywords the runtime's validator checks,
+   and the names the runtime reserves in the live state (`view`, `params`, `payload`, `error`).
+   Together with these: every variable of a condition is in the state schema or available where
+   the condition stands, and an action only drops params its view declares.
+2. Every view, route and operation can be reached from `start` or a task.
+3. A detached operation doesn't continue with a blocking or detached one, and its error routes
+   don't close a view.
+4. Every required param is supplied on every way to a view or operation, with a type the receiver
+   declares.
 
 ## Runtime
 

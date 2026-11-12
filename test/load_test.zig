@@ -1,5 +1,6 @@
 //! What the loader checks in a machine file (README.md): every case is a
-//! machine with one mistake and the problem the loader reports for it.
+//! machine with one mistake and the problem the loader reports for it. The
+//! checks that need the whole machine are in check_test.zig.
 
 const std = @import("std");
 const uim = @import("uim");
@@ -393,7 +394,8 @@ test "a well-formed machine becomes tables" {
         \\"errors": {"E.Known": "Err", "*": "stay"},
         \\"global": {"app.quit": {"do": "quit"}},
         \\"views": {
-        \\  "Home": {"kind": "main", "global": true, "actions": {
+        \\  "Home": {"kind": "main", "global": true, "params": {"properties": {"id": {"type": "string"}}},
+        \\    "actions": {
         \\    "open": {"do": "Dlg", "payload": {"$ref": "#/$defs/Item"}, "params": {"mode": "new"}},
         \\    "run": {"do": "Op.A", "then": {"replace": "Home"}, "drop": ["id"],
         \\            "when": {"And": [{"Variable": "$.ok", "BooleanEquals": true},

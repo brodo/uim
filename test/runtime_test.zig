@@ -626,11 +626,12 @@ test "nothing moves while a blocking request is awaited" {
 // ---- failures ----
 
 test "a param of the wrong type is a machine bug" {
+    // The payload says nothing about the type of `id`, so only the runtime can tell.
     const s = try Session.create(doc(
         \\"views": {
         \\  "Home": {"kind": "main", "actions": {
-        \\    "open": {"do": "Item", "payload": {"properties": {"id": {"type": "string"}}}},
-        \\    "run": {"do": "Op.X", "payload": {"properties": {"id": {"type": "string"}}}}}},
+        \\    "open": {"do": "Item", "payload": {"properties": {"id": {}}}},
+        \\    "run": {"do": "Op.X", "payload": {"properties": {"id": {}}}}}},
         \\  "Item": {"kind": "dialog", "params": {"properties": {"id": {"type": "integer"}}},
         \\      "actions": {"close": {"do": "back"}}},
         \\  "Err": {"kind": "dialog", "actions": {"close": {"do": "back"}}}
@@ -701,7 +702,7 @@ test "a `requires` that leads to a view that can't open fails the machine" {
         \\  "Dlg": {"kind": "dialog", "actions": {"close": {"do": "back"}},
         \\    "requires": {"holds": {"Variable": "$.ok", "BooleanEquals": true}, "otherwise": "Item"}},
         \\  "Item": {"kind": "dialog", "actions": {"close": {"do": "back"}},
-        \\    "params": {"properties": {"id": {"type": "string"}}, "required": ["id"]}}
+        \\    "params": {"properties": {"id": {"type": "string"}}, "minProperties": 1}}
         \\},
         \\"operations": {}
     ));
