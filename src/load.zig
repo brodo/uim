@@ -3,7 +3,7 @@
 //! Loading checks what a well-formed table needs: the structure of the file,
 //! name patterns, unique names, targets, conditions, forms, `then` only after
 //! an operation, `validForm` only with a form, `requires.otherwise`, task
-//! operations, `$ref`s and schema keywords.
+//! operations, `$ref`s, schema keywords and the names the runtime reserves in the live state.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -168,6 +168,12 @@ const Loader = struct {
             state = .{ .object = .empty };
         }
 
+        // `$.view`, `$.params`, `$.payload` and `$.error` are the runtime's; the live state can't have them.
+        if (state.object.get("properties")) |props| if (props == .object) {
+            inline for (.{ "view", "params", "payload", "error" }) |name| if (props.object.contains(name))
+                try l.fail("$.state.properties", "\"" ++ name ++ "\" is reserved for the runtime", .{});
+        };
+
         try l.collectNames();
         try l.collectForms(state);
         try l.collectActions(global);
@@ -312,7 +318,7 @@ const Loader = struct {
 
         if (obj.get("params")) |p| result.params = try l.schema(p, try l.sub(at, "params"));
         if (obj.get("requires")) |r|
-            result.requires = try l.requires(r, try l.sub(at, "requires"), result.kind == .main);
+            result.requires = try l.requires(r, try l.sub(at, "requires"), name, result.kind == .main);
 
         const actions = obj.get("actions") orelse Value{ .object = .empty };
         if (actions != .object) {
@@ -325,7 +331,7 @@ const Loader = struct {
         return result;
     }
 
-    fn requires(l: *Loader, v: Value, at: []const u8, is_main: bool) Error!?m.Requires {
+    fn requires(l: *Loader, v: Value, at: []const u8, view_name: []const u8, is_main: bool) Error!?m.Requires {
         if (v != .object) {
             try l.fail(at, "must be an object", .{});
             return null;
@@ -346,6 +352,8 @@ const Loader = struct {
         const o = otherwise.string;
         if (std.mem.eql(u8, o, "back") or std.mem.eql(u8, o, "home")) {
             if (is_main) try l.fail(at, "a main view's \"otherwise\" must name a view", .{});
+        } else if (std.mem.eql(u8, o, view_name)) {
+            try l.fail(at, "\"otherwise\" can't be the view itself", .{});
         } else if (l.names.get(o)) |ref| {
             if (ref.ns != .view)
                 try l.fail(at, "\"otherwise\" must be back, home or a view, not the {t} \"{s}\"", .{ ref.ns, o });
@@ -831,6 +839,27 @@ test "refuses schema keywords the validator doesn't check" {
             return error.TestExpectedDiagnostic;
         }
     }
+}
+
+test "refuses reserved state names and a view that requires itself" {
+    const bad =
+        \\{
+        \\  "format": "gitdesk-ui-machine/1",
+        \\  "start": "Main",
+        \\  "state": { "type": "object", "properties": { "ok": { "type": "boolean" }, "error": {} } },
+        \\  "views": { "Main": { "kind": "main",
+        \\    "requires": { "holds": { "Variable": "$.ok", "BooleanEquals": true }, "otherwise": "Main" } } },
+        \\  "operations": {}
+        \\}
+    ;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var diags: Diagnostics = .init(std.testing.allocator);
+    defer diags.deinit();
+    try std.testing.expectError(error.InvalidMachine, load(arena.allocator(), bad, "test.json", &diags));
+    try std.testing.expectEqual(2, diags.messages.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, diags.messages.items[0], "\"error\" is reserved") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diags.messages.items[1], "can't be the view itself") != null);
 }
 
 test "name patterns" {

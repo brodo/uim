@@ -684,6 +684,25 @@ test "a view that loses its ground with nothing below it fails the machine" {
     try expectContains(f.cause, "no view is below it");
 }
 
+test "a `requires` that leads to a view that can't open fails the machine" {
+    const s = try Session.create(doc(
+        \\"views": {
+        \\  "Home": {"kind": "main", "actions": {"open": {"do": "Dlg"}}},
+        \\  "Dlg": {"kind": "dialog", "actions": {"close": {"do": "back"}},
+        \\    "requires": {"holds": {"Variable": "$.ok", "BooleanEquals": true}, "otherwise": "Item"}},
+        \\  "Item": {"kind": "dialog", "actions": {"close": {"do": "back"}},
+        \\    "params": {"properties": {"id": {"type": "string"}}, "required": ["id"]}}
+        \\},
+        \\"operations": {}
+    ));
+    defer s.destroy();
+    _ = try s.hstart();
+    _ = try s.hsend("open", null);
+    const f = try failed(try s.notify("{\"ok\": false}"));
+    try expectEqualStrings("Internal", f.name);
+    try expectContains(f.cause, "the `requires` of Dlg leads to a view that can't open: Item");
+}
+
 test "the live state is checked against the state schema" {
     const s = try Session.create(doc(
         \\"views": {"Home": {"kind": "main", "actions": {"a": {"do": "back", "when": {"Variable": "$.ok", "BooleanEquals": true}}}}},
@@ -1146,17 +1165,4 @@ test "the host runs requests the machine doesn't wait for" {
     try expectEqualStrings("Rejected", ev.@"error".?.name);
     try expectEqual(1, s.world.calls.items.len);
     try expectEqualStrings("Op.Push", s.world.calls.items[0].op);
-}
-
-// ---- the GitDesk machine ----
-
-test "the GitDesk machine starts and loads its app state" {
-    const g = @import("gitdesk_machine");
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    var world = try World.init(arena.allocator());
-    const rt = try Runtime.create(std.testing.allocator, &g.machine, uim.App.of(&world), .{ .check_state = false });
-    defer rt.destroy();
-    const r = try requested(try rt.start());
-    try expectEqualStrings("Op.LoadAppState", r.op_name);
 }

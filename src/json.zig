@@ -204,7 +204,12 @@ fn hasType(v: Value, name: []const u8) bool {
     if (eq(u8, name, "boolean")) return v == .bool;
     if (eq(u8, name, "null")) return v == .null;
     if (eq(u8, name, "number")) return number(v) != null;
-    if (eq(u8, name, "integer")) return v == .integer;
+    if (eq(u8, name, "integer")) return switch (v) {
+        .integer => true,
+        // A number without a fractional part is an integer, however it is written.
+        .float, .number_string => if (number(v)) |x| std.math.isFinite(x) and @floor(x) == x else false,
+        else => false,
+    };
     return false;
 }
 
@@ -231,6 +236,8 @@ test "validate" {
     try std.testing.expectEqual(1, (try check(a, obj, "{}")).len);
     try std.testing.expectEqual(1, (try check(a, obj, "{\"p\":\"x\",\"q\":1}")).len);
     try std.testing.expectEqual(2, (try check(a, obj, "{\"p\":\"\",\"n\":-1}")).len);
+    try std.testing.expectEqual(0, (try check(a, obj, "{\"p\":\"x\",\"n\":3.0}")).len);
+    try std.testing.expectEqual(1, (try check(a, obj, "{\"p\":\"x\",\"n\":3.5}")).len);
     const refs =
         \\{"$defs":{"P":{"enum":["a","b"]}},"anyOf":[{"$ref":"#/$defs/P"},{"type":"null"}]}
     ;

@@ -575,10 +575,10 @@ pub const Runtime = struct {
         if (try rt.stale(revision)) |reason| return rt.reject(action, reason);
         const frame = rt.top() orelse return rt.reject(action, "no view is open yet");
         const info = rt.findAction(frame.view, action);
-        if (try rt.busyReason(info)) |reason| return rt.reject(action, reason);
         const a = rt.scratch.allocator();
+        if (try rt.busyReason(a, info)) |reason| return rt.reject(action, reason);
         if (info == null) return rt.reject(action, try a.print("{s} has no action '{s}'", .{ frame.name, action }));
-        if (try rt.unavailableReason(info.?, null)) |reason| return rt.reject(action, reason);
+        if (try rt.unavailableReason(a, info.?, null)) |reason| return rt.reject(action, reason);
         var problems: json.Problems = .{ .arena = a };
         try json.validate(&problems, info.?.payload, payload, rt.compiled.doc, "payload");
         if (!problems.ok()) return rt.reject(action, try a.print("invalid payload: {s}", .{try problems.summary(100)}));
@@ -949,7 +949,9 @@ pub const Runtime = struct {
             switch (requires.otherwise) {
                 .back => try rt.pop(),
                 .home => while (rt.stack.items.len > 1) try rt.pop(),
-                .view => |v| _ = try rt.show(v, json.emptyObject()),
+                .view => |v| if (try rt.show(v, json.emptyObject())) |problem| return rt.broken(
+                    try a.print("the `requires` of {s} leads to a view that can't open: {s}", .{ frame.name, problem }),
+                ),
                 else => unreachable, // the loader allows only back, home or a view
             }
         }
@@ -1005,7 +1007,7 @@ pub const Runtime = struct {
         const live = try rt.liveState(a);
         var out: std.ArrayList([]const u8) = .empty;
         for (rt.compiled.view_actions[frame.view]) |*info| {
-            if (try rt.unavailableReason(info, live) == null) try out.append(a, info.name);
+            if (try rt.unavailableReason(a, info, live) == null) try out.append(a, info.name);
         }
         return out.items;
     }
@@ -1015,21 +1017,22 @@ pub const Runtime = struct {
         return null;
     }
 
-    /// Why an action can't run beside the request that holds the slot.
-    fn busyReason(rt: *Runtime, info: ?*const ActionInfo) Err!?[]const u8 {
+    /// Why an action can't run beside the request that holds the slot. The reason is allocated in `a`.
+    fn busyReason(rt: *Runtime, a: Allocator, info: ?*const ActionInfo) Err!?[]const u8 {
         const p = rt.pending orelse return null;
         const blocked = if (rt.waiting() != null)
             info == null or info.?.def.do != .quit
         else
             info != null and info.?.exclusive;
         if (!blocked) return null;
-        return try rt.scratch.allocator().print("busy: waiting for {s}", .{p.request.op_name});
+        return try a.print("busy: waiting for {s}", .{p.request.op_name});
     }
 
-    fn unavailableReason(rt: *Runtime, info: *const ActionInfo, live_in: ?Value) Err!?[]const u8 {
-        if (try rt.busyReason(info)) |reason| return reason;
+    /// Why an action of the top view can't run now, or null if it can. The reason is allocated in `a`.
+    fn unavailableReason(rt: *Runtime, a: Allocator, info: *const ActionInfo, live_in: ?Value) Err!?[]const u8 {
+        if (try rt.busyReason(a, info)) |reason| return reason;
         const frame = rt.top().?;
-        const live = live_in orelse try rt.liveState(rt.scratch.allocator());
+        const live = live_in orelse try rt.liveState(a);
         if (info.def.when) |when| {
             const ctx: condition.Context = .{ .live = live, .view = .{ .string = frame.name }, .params = frame.params };
             if (!condition.evaluate(when, ctx)) return "not available in the current state";
@@ -1039,7 +1042,7 @@ pub const Runtime = struct {
             const name = rt.machine.form_names[form];
             const valid = json.lookup(live, &.{ "forms", name, "valid" });
             if (valid == null or valid.? != .bool or !valid.?.bool)
-                return try rt.scratch.allocator().print("form {s} is not valid", .{name});
+                return try a.print("form {s} is not valid", .{name});
         }
         return null;
     }
