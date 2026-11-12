@@ -14,19 +14,19 @@ git-specific names.
 | `src/condition.zig` | Evaluates conditions against the live state, `$.view`, `$.params`, `$.payload` and `$.error` |
 | `src/json.zig` | Deep copies and equality for `std.json.Value`, and the JSON Schema subset the runtime checks with |
 | `test/runtime_test.zig` | Runtime behaviour on small machines; the test acts as the host and resolves requests |
-| `test/gitdesk_machine_test.zig` | Checks the machine generated from `docs/ux/gitdesk-ui.json` |
+| `build.zig` | Builds the module `uim` and `uim-gen`; `addMachine` compiles a machine file in the build of a project that uses the package |
 
-The build runs `uim-gen` on the machine file and exposes the result as the module
-`gitdesk_machine`, which imports `uim`. Indices in the tables follow the enums, so
-`@backingInt(View.ChangesView)` is that view's index in `machine.views`. Schemas are kept as JSON
+`uim-gen` writes a machine as one Zig file, which imports `uim`. Indices in the tables follow the
+enums, so `@backingInt(View.ChangesView)` is that view's index in `machine.views`. Schemas are kept as JSON
 text, together with their property and required names. `$ref`s in the live-state schema point into
 that schema; all others point into the machine file, whose `$defs` are in `machine.defs`.
 
 The loader checks what a well-formed table needs: the structure of the file, name patterns, unique
 names, targets, conditions, forms, `then` only after an operation, `validForm` only with a form,
-`requires.otherwise`, task operations and `$ref`s. It refuses a schema that uses a keyword the runtime's validator doesn't
-check, such as `pattern` or `maxLength`. The remaining checks of the format (section 9) are only in the
-Python checker.
+`requires.otherwise`, task operations, `$ref`s and the names the runtime reserves in the live state
+(`view`, `params`, `payload`, `error`). It refuses a schema that uses a keyword the runtime's
+validator doesn't check, such as `pattern` or `maxLength`. The remaining checks of the format
+(section 9) are only in the Python checker.
 
 ## Runtime
 
@@ -57,9 +57,21 @@ runs the requests it hands out and reports back with `resolve`.
 cd uim; zig build test
 ```
 
-```bash
-cd uim; zig build gen
+`zig build` installs `uim-gen` to `zig-out/bin`.
+
+## Use in a project
+
+The project lists the package in its `build.zig.zon` and compiles its machine file in its
+`build.zig`:
+
+```zig
+const uim_dep = b.dependency("uim", .{ .target = target, .optimize = optimize });
+const machine = @import("uim").addMachine(b, uim_dep, "app_machine", b.path("ui.json"));
+exe.root_module.addImport("uim", uim_dep.module("uim"));
+exe.root_module.addImport("app_machine", machine.module);
 ```
 
-`zig build gen` writes the generated machine to `zig-out/src/gitdesk_machine.zig`.
-`-Dmachine=<path>` compiles a different machine file.
+`machine.module` is the generated file as a module, and `machine.source` is the file itself.
+GitDesk does this in the [build.zig](../build.zig) at the root of the repository: there
+`zig build test` checks the machine generated from `docs/ux/gitdesk-ui.json`, and `zig build gen`
+writes it to `zig-out/src/gitdesk_machine.zig`.
