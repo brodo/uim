@@ -3,7 +3,7 @@
 //! Loading checks what a well-formed table needs: the structure of the file,
 //! name patterns, unique names, targets, conditions, forms, `then` only after
 //! an operation, `validForm` only with a form, `requires.otherwise`, task
-//! operations and `$ref`s.
+//! operations, `$ref`s and schema keywords.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -70,6 +70,14 @@ const operation_keys = [_][]const u8{
 };
 const task_keys = [_][]const u8{ "comment", "op", "when" };
 const invariant_keys = [_][]const u8{ "comment", "holds" };
+
+/// What a schema may contain: the keywords `json.validate` checks, and annotations.
+const schema_keywords = [_][]const u8{
+    "type",          "const",         "enum",     "properties", "required", "additionalProperties",
+    "propertyNames", "items",         "minItems", "minLength",  "minimum",  "maximum",
+    "minProperties", "maxProperties", "anyOf",    "$ref",       "$defs",    "$schema",
+    "title",         "description",   "comment",  "$comment",   "default",  "examples",
+};
 
 const Operand = enum { string, number, boolean };
 
@@ -195,8 +203,10 @@ const Loader = struct {
         result.action_names = l.actions.keys();
         result.form_names = l.forms.keys();
         try l.checkRefs(state, state, "$.state");
+        try l.checkSupported(state, "$.state");
         result.state_schema = try l.json(state);
         try l.checkRefs(.{ .object = l.defs }, l.doc, "$.$defs");
+        for (l.defs.keys(), l.defs.values()) |name, def| try l.checkSupported(def, try l.sub("$.$defs", name));
         result.defs = try l.json(.{ .object = l.defs });
         return result;
     }
@@ -660,17 +670,27 @@ const Loader = struct {
         }
     }
 
-    /// The runtime's validator doesn't support `pattern`; a schema that uses it is refused.
+    /// Refuses a schema that uses a keyword the runtime's validator doesn't
+    /// know, so that no rule is written down and then not enforced.
     fn checkSupported(l: *Loader, v: Value, at: []const u8) Error!void {
-        switch (v) {
-            .object => |obj| for (obj.keys(), obj.values()) |key, child| {
-                if (std.mem.eql(u8, key, "pattern")) try l.fail(at, "\"pattern\" is not supported in schemas", .{});
-                if (!std.mem.eql(u8, key, "properties") or child != .object) {
-                    try l.checkSupported(child, at);
-                } else for (child.object.values()) |prop| try l.checkSupported(prop, at);
-            },
-            .array => |arr| for (arr.items) |child| try l.checkSupported(child, at),
-            else => {},
+        if (v != .object) return;
+        const eql = std.mem.eql;
+        for (v.object.keys(), v.object.values()) |key, child| {
+            const known = for (schema_keywords) |k| {
+                if (eql(u8, k, key)) break true;
+            } else false;
+            if (!known) {
+                try l.fail(at, "\"{s}\" is not supported in schemas", .{key});
+            } else if (eql(u8, key, "properties") or eql(u8, key, "$defs")) {
+                if (child == .object) for (child.object.keys(), child.object.values()) |name, s|
+                    try l.checkSupported(s, try l.sub(at, name));
+            } else if (eql(u8, key, "anyOf")) {
+                if (child == .array) for (child.array.items) |s| try l.checkSupported(s, at);
+            } else if (eql(u8, key, "items") or eql(u8, key, "additionalProperties") or
+                eql(u8, key, "propertyNames"))
+            {
+                try l.checkSupported(child, at);
+            }
         }
     }
 
@@ -768,6 +788,40 @@ test "reports unknown targets, missing forms and misplaced then" {
         "form \"Missing\" is not declared",
         "\"then\" is only allowed",
         "\"validForm\" is used on a view without a form",
+    };
+    for (expected) |e| {
+        var found = false;
+        for (diags.messages.items) |msg| found = found or std.mem.indexOf(u8, msg, e) != null;
+        if (!found) {
+            std.debug.print("missing diagnostic: {s}\n", .{e});
+            return error.TestExpectedDiagnostic;
+        }
+    }
+}
+
+test "refuses schema keywords the validator doesn't check" {
+    const bad =
+        \\{
+        \\  "format": "gitdesk-ui-machine/1",
+        \\  "start": "Main",
+        \\  "state": { "type": "object", "properties": { "n": { "type": "string", "pattern": "^a" } } },
+        \\  "$defs": { "Name": { "type": "string", "maxLength": 3 } },
+        \\  "views": { "Main": { "kind": "main", "actions": { "go": { "do": "stay", "payload": {
+        \\    "properties": { "pattern": { "type": "string" }, "list": { "items": { "oneOf": [] } } } } } } } },
+        \\  "operations": {}
+        \\}
+    ;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var diags: Diagnostics = .init(std.testing.allocator);
+    defer diags.deinit();
+    try std.testing.expectError(error.InvalidMachine, load(arena.allocator(), bad, "test.json", &diags));
+    // A property may be called "pattern"; only the three keywords are reported.
+    try std.testing.expectEqual(3, diags.messages.items.len);
+    const expected = [_][]const u8{
+        "$.state.n: \"pattern\" is not supported",
+        "$.$defs.Name: \"maxLength\" is not supported",
+        "payload.list: \"oneOf\" is not supported",
     };
     for (expected) |e| {
         var found = false;

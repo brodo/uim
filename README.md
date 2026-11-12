@@ -24,8 +24,8 @@ that schema; all others point into the machine file, whose `$defs` are in `machi
 
 The loader checks what a well-formed table needs: the structure of the file, name patterns, unique
 names, targets, conditions, forms, `then` only after an operation, `validForm` only with a form,
-`requires.otherwise`, task operations and `$ref`s. It refuses schemas that use `pattern`, which the
-runtime's validator doesn't support. The remaining checks of the format (section 9) are only in the
+`requires.otherwise`, task operations and `$ref`s. It refuses a schema that uses a keyword the runtime's validator doesn't
+check, such as `pattern` or `maxLength`. The remaining checks of the format (section 9) are only in the
 Python checker.
 
 ## Runtime
@@ -46,9 +46,10 @@ runs the requests it hands out and reports back with `resolve`.
   with the allocator it is given.
 - **Started requests.** `takeStarted` returns the detached and concurrent requests started since
   the last call that are still in flight; one a newer request already replaced isn't included.
-- **Contract errors.** Calling `start` twice, sending after the session finished, or naming a
-  request that was never made returns an error (`AlreadyStarted`, `NotRunning`, `UnknownRequest`,
-  `NotCancellable`).
+- **Contract errors.** Calling `start` twice, sending a message before `start` or an action after
+  the session finished, or naming a request that was never made returns an error (`AlreadyStarted`,
+  `NotRunning`, `UnknownRequest`, `NotCancellable`). After the session finished, `notify`,
+  `refresh`, `edit` and `progress` return `finished` and call no hook.
 
 ## Build
 

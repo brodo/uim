@@ -659,6 +659,31 @@ test "an unrouted error and a loop fail the machine" {
     try expectEqualStrings("Machine.Loop", (try failed(try s2.hsend("loop", null))).name);
 }
 
+test "an error route that leads back to the failing operation fails the machine" {
+    const s = try Session.create(doc(
+        \\"views": {"Home": {"kind": "main", "actions": {"go": {"do": "Op.A"}}}},
+        \\"operations": {"Op.A": {"then": "stay"}},
+        \\"errors": {"*": "Op.A"}
+    ));
+    defer s.destroy();
+    _ = try s.hstart();
+    s.world.prepare_fails = .{ .name = "E.X" };
+    try expectEqualStrings("Machine.Loop", (try failed(try s.send("go", null))).name);
+}
+
+test "a view that loses its ground with nothing below it fails the machine" {
+    const s = try Session.create(doc(
+        \\"views": {"Home": {"kind": "dialog", "actions": {"x": {"do": "stay"}},
+        \\  "requires": {"holds": {"Variable": "$.ok", "BooleanEquals": true}, "otherwise": "back"}}},
+        \\"operations": {}
+    ));
+    defer s.destroy();
+    try s.world.set(&.{"ok"}, "false");
+    const f = try failed(try s.rt.start());
+    try expectEqualStrings("Internal", f.name);
+    try expectContains(f.cause, "no view is below it");
+}
+
 test "the live state is checked against the state schema" {
     const s = try Session.create(doc(
         \\"views": {"Home": {"kind": "main", "actions": {"a": {"do": "back", "when": {"Variable": "$.ok", "BooleanEquals": true}}}}},
@@ -728,6 +753,24 @@ test "quit" {
     _ = try s.hstart();
     try expect(try s.hsend("q", null) == .finished);
     try std.testing.expectError(error.NotRunning, s.send("q", null));
+}
+
+test "nothing happens before start or after quit" {
+    const s = try Session.create(doc(
+        \\"views": {"Home": {"kind": "main", "form": "F", "actions": {"q": {"do": "quit"}}}}, "operations": {}
+    ));
+    defer s.destroy();
+    try std.testing.expectError(error.NotRunning, s.rt.refresh());
+    try std.testing.expectError(error.NotRunning, s.notify("{\"ok\": false}"));
+    try std.testing.expectError(error.NotRunning, s.rt.edit("F", .null, null));
+    try std.testing.expectError(error.NotRunning, s.rt.progress(1, .null));
+    try expectEqualStrings("Home", (try shown(try s.hstart())).view); // the session can still start
+    try expect(try s.hsend("q", null) == .finished);
+    try expect(try s.notify("{\"ok\": false}") == .finished);
+    try expect(try s.rt.edit("F", .null, null) == .finished);
+    try expect(try s.rt.refresh() == .finished);
+    try expectJson("true", s.world.live.object.get("ok").?); // the hooks weren't called
+    try expectEqual(0, s.world.edits.items.len);
 }
 
 // ---- requests and resolve ----

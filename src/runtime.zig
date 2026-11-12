@@ -19,7 +19,8 @@ const json = @import("json.zig");
 const condition = @import("condition.zig");
 const load = @import("load.zig");
 
-/// A resolve, view or route chain longer than this fails the machine.
+/// A message that takes more steps than this through routes, operations and
+/// error routes without showing a view fails the machine.
 pub const max_steps = 1000;
 
 /// A failed operation. `name` selects the error route, e.g. "Git.MergeConflict".
@@ -321,6 +322,8 @@ pub const Runtime = struct {
     /// Holds query results; reset with each query.
     query: ArenaAllocator,
     broken_cause: []const u8 = "",
+    /// Steps the current message has taken in `resolveTarget`.
+    steps: usize = 0,
 
     /// Creates a runtime for `machine`, which must outlive it.
     pub fn create(gpa: Allocator, machine: *const m.Machine, app: App, options: Options) !*Runtime {
@@ -421,7 +424,7 @@ pub const Runtime = struct {
 
     /// A request in flight reports progress. Returns a fresh `Shown`.
     pub fn progress(rt: *Runtime, request_id: u64, data: Value) Error!Event {
-        if (rt.status == .failed) return .{ .failed = rt.failed };
+        if (try rt.gate()) |ev| return ev;
         rt.begin();
         const request = try rt.inFlight(request_id);
         return rt.guard(blk: {
@@ -443,7 +446,7 @@ pub const Runtime = struct {
 
     /// Reports a change from outside, such as a file watcher. Returns a fresh `Shown`.
     pub fn notify(rt: *Runtime, kind: []const u8, data: Value) Error!Event {
-        if (rt.status == .failed) return .{ .failed = rt.failed };
+        if (try rt.gate()) |ev| return ev;
         rt.begin();
         return rt.guard(blk: {
             rt.hook("onExternal", rt.app.vtable.onExternal(rt.app.ptr, kind, data)) catch |e| break :blk e;
@@ -453,7 +456,7 @@ pub const Runtime = struct {
 
     /// Shows the top view again.
     pub fn refresh(rt: *Runtime) Error!Event {
-        if (rt.status == .failed) return .{ .failed = rt.failed };
+        if (try rt.gate()) |ev| return ev;
         rt.begin();
         return rt.guard(rt.snapshot());
     }
@@ -461,7 +464,7 @@ pub const Runtime = struct {
     /// Reports edited form fields (not an action: nothing navigates). Rejected
     /// if stale or no open view has the form.
     pub fn edit(rt: *Runtime, form: []const u8, fields: Value, revision: ?u64) Error!Event {
-        if (rt.status == .failed) return .{ .failed = rt.failed };
+        if (try rt.gate()) |ev| return ev;
         rt.begin();
         const a = rt.scratch.allocator();
         const name = try a.print("edit:{s}", .{form});
@@ -544,8 +547,20 @@ pub const Runtime = struct {
 
     // ---- message handling ----
 
+    /// What `progress`, `notify`, `refresh` and `edit` return without doing
+    /// anything, or null while the session runs.
+    fn gate(rt: *const Runtime) Error!?Event {
+        return switch (rt.status) {
+            .new => error.NotRunning,
+            .running => null,
+            .finished => .finished,
+            .failed => .{ .failed = rt.failed },
+        };
+    }
+
     fn begin(rt: *Runtime) void {
         _ = rt.scratch.reset(.retain_capacity);
+        rt.steps = 0;
     }
 
     /// A broken app core fails the machine.
@@ -721,7 +736,9 @@ pub const Runtime = struct {
         const a = rt.scratch.allocator();
         var target = first;
         var then_override = first_then;
-        for (0..max_steps) |_| {
+        // The count is the message's, not this call's: an error route can lead back here.
+        while (rt.steps < max_steps) {
+            rt.steps += 1;
             switch (target) {
                 .replace => |inner| {
                     if (rt.top()) |f| if (rt.machine.views[f.view].kind != .main) try rt.pop();
@@ -925,6 +942,10 @@ pub const Runtime = struct {
                 .params = frame.params,
             };
             if (condition.evaluate(requires.holds, ctx)) return;
+            if (requires.otherwise != .view and rt.stack.items.len == 1) return rt.broken(try a.print(
+                "the `requires` of {s} does not hold and no view is below it",
+                .{frame.name},
+            ));
             switch (requires.otherwise) {
                 .back => try rt.pop(),
                 .home => while (rt.stack.items.len > 1) try rt.pop(),
