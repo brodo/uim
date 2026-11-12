@@ -30,15 +30,17 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run tests");
     const lib_tests = b.addTest(.{ .root_module = uim });
     test_step.dependOn(&b.addRunArtifact(lib_tests).step);
-    const runtime_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("test/runtime_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{.{ .name = "uim", .module = uim }},
-        }),
-    });
-    test_step.dependOn(&b.addRunArtifact(runtime_tests).step);
+    for ([_][]const u8{ "test/load_test.zig", "test/runtime_test.zig" }) |path| {
+        const tests = b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(path),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "uim", .module = uim }},
+            }),
+        });
+        test_step.dependOn(&b.addRunArtifact(tests).step);
+    }
 }
 
 /// A machine file compiled to Zig.

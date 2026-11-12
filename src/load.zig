@@ -114,7 +114,7 @@ const Loader = struct {
     actions: std.StringArrayHashMapUnmanaged(void) = .empty,
     forms: std.StringArrayHashMapUnmanaged(void) = .empty,
 
-    fn fail(l: *Loader, at: []const u8, comptime fmt: []const u8, args: anytype) Allocator.Error!void {
+    fn fail(l: *Loader, comptime fmt: []const u8, args: anytype, at: []const u8) Allocator.Error!void {
         const message = try l.arena.print(fmt, args);
         try l.diags.add("{s}: {s}: {s}", .{ l.source_name, at, message });
     }
@@ -140,7 +140,7 @@ const Loader = struct {
             .defs = "{}",
         };
         if (root != .object) {
-            try l.fail("$", "the machine must be a JSON object", .{});
+            try l.fail("the machine must be a JSON object", .{}, "$");
             return result;
         }
         const top = root.object;
@@ -149,7 +149,7 @@ const Loader = struct {
 
         const format = top.get("format") orelse Value.null;
         if (format != .string or !std.mem.eql(u8, format.string, format_name))
-            try l.fail("$.format", "must be \"{s}\"", .{format_name});
+            try l.fail("must be \"{s}\"", .{format_name}, "$.format");
 
         l.views = try l.objectAt(top, "views", "$", true);
         l.routes = try l.objectAt(top, "routes", "$", false);
@@ -160,18 +160,18 @@ const Loader = struct {
         const global = try l.objectAt(top, "global", "$", false);
         const errors = try l.objectAt(top, "errors", "$", false);
         var state = top.get("state") orelse blk: {
-            try l.fail("$", "missing \"state\"", .{});
+            try l.fail("missing \"state\"", .{}, "$");
             break :blk Value{ .object = .empty };
         };
         if (state != .object) {
-            try l.fail("$.state", "must be a JSON Schema object", .{});
+            try l.fail("must be a JSON Schema object", .{}, "$.state");
             state = .{ .object = .empty };
         }
 
         // `$.view`, `$.params`, `$.payload` and `$.error` are the runtime's; the live state can't have them.
         if (state.object.get("properties")) |props| if (props == .object) {
             inline for (.{ "view", "params", "payload", "error" }) |name| if (props.object.contains(name))
-                try l.fail("$.state.properties", "\"" ++ name ++ "\" is reserved for the runtime", .{});
+                try l.fail("\"" ++ name ++ "\" is reserved for the runtime", .{}, "$.state.properties");
         };
 
         try l.collectNames();
@@ -180,7 +180,7 @@ const Loader = struct {
 
         if (top.get("start")) |start| {
             result.start = try l.target(start, "$.start");
-        } else try l.fail("$", "missing \"start\"", .{});
+        } else try l.fail("missing \"start\"", .{}, "$");
         result.errors = try l.errorMap(errors, "$.errors");
 
         const views = try l.arena.alloc(m.View, l.views.count());
@@ -221,11 +221,11 @@ const Loader = struct {
 
     fn objectAt(l: *Loader, obj: ObjectMap, key: []const u8, at: []const u8, required: bool) Error!ObjectMap {
         const v = obj.get(key) orelse {
-            if (required) try l.fail(at, "missing \"{s}\"", .{key});
+            if (required) try l.fail("missing \"{s}\"", .{key}, at);
             return .empty;
         };
         if (v != .object) {
-            try l.fail(try l.sub(at, key), "must be an object", .{});
+            try l.fail("must be an object", .{}, try l.sub(at, key));
             return .empty;
         }
         return v.object;
@@ -234,7 +234,7 @@ const Loader = struct {
     fn checkKeys(l: *Loader, obj: ObjectMap, at: []const u8, allowed: []const []const u8) Error!void {
         outer: for (obj.keys()) |key| {
             for (allowed) |a| if (std.mem.eql(u8, a, key)) continue :outer;
-            try l.fail(at, "unknown key \"{s}\"", .{key});
+            try l.fail("unknown key \"{s}\"", .{key}, at);
         }
     }
 
@@ -246,17 +246,17 @@ const Loader = struct {
         };
         for (groups) |group| {
             for (group.map.keys(), 0..) |name, i| {
-                if (!isName(name)) try l.fail(group.path, "\"{s}\" is not a PascalCase dotted name", .{name});
+                if (!isName(name)) try l.fail("\"{s}\" is not a PascalCase dotted name", .{name}, group.path);
                 const entry = try l.names.getOrPut(l.arena, name);
                 if (entry.found_existing) {
-                    try l.fail(group.path, "\"{s}\" is already defined as a {t}", .{ name, entry.value_ptr.ns });
+                    try l.fail("\"{s}\" is already defined as a {t}", .{ name, entry.value_ptr.ns }, group.path);
                 } else entry.value_ptr.* = .{ .ns = group.ns, .index = i };
             }
         }
         for (l.tasks.keys()) |name| if (!isName(name))
-            try l.fail("$.tasks", "\"{s}\" is not a PascalCase dotted name", .{name});
+            try l.fail("\"{s}\" is not a PascalCase dotted name", .{name}, "$.tasks");
         for (l.invariants.keys()) |name| if (!isName(name))
-            try l.fail("$.invariants", "\"{s}\" is not a PascalCase dotted name", .{name});
+            try l.fail("\"{s}\" is not a PascalCase dotted name", .{name}, "$.invariants");
     }
 
     fn collectForms(l: *Loader, state: Value) Error!void {
@@ -281,7 +281,7 @@ const Loader = struct {
 
     fn collectActionNames(l: *Loader, actions: ObjectMap, at: []const u8) Error!void {
         for (actions.keys()) |name| {
-            if (!isActionName(name)) try l.fail(at, "\"{s}\" is not a lowerCamel dotted action name", .{name});
+            if (!isActionName(name)) try l.fail("\"{s}\" is not a lowerCamel dotted action name", .{name}, at);
             try l.actions.put(l.arena, name, {});
         }
     }
@@ -292,7 +292,7 @@ const Loader = struct {
         const at = try l.arena.print("$.views.{s}", .{name});
         var result: m.View = .{ .name = name, .kind = .main };
         if (v != .object) {
-            try l.fail(at, "must be an object", .{});
+            try l.fail("must be an object", .{}, at);
             return result;
         }
         const obj = v.object;
@@ -303,17 +303,17 @@ const Loader = struct {
                 result.kind = kind;
             };
             if (k != .string or std.meta.stringToEnum(m.Kind, k.string) == null)
-                try l.fail(at, "\"kind\" must be main, dialog, foldout, popover or menu", .{});
-        } else try l.fail(at, "missing \"kind\"", .{});
+                try l.fail("\"kind\" must be main, dialog, foldout, popover or menu", .{}, at);
+        } else try l.fail("missing \"kind\"", .{}, at);
 
         result.global = try l.boolAt(obj, "global", at);
 
         if (obj.get("form")) |f| {
             if (f != .string) {
-                try l.fail(at, "\"form\" must be a string", .{});
+                try l.fail("\"form\" must be a string", .{}, at);
             } else if (l.forms.getIndex(f.string)) |i| {
                 result.form = @intCast(i);
-            } else try l.fail(at, "form \"{s}\" is not declared under state.properties.forms.properties", .{f.string});
+            } else try l.fail("form \"{s}\" is not declared under state.properties.forms.properties", .{f.string}, at);
         }
 
         if (obj.get("params")) |p| result.params = try l.schema(p, try l.sub(at, "params"));
@@ -322,10 +322,10 @@ const Loader = struct {
 
         const actions = obj.get("actions") orelse Value{ .object = .empty };
         if (actions != .object) {
-            try l.fail(at, "\"actions\" must be an object", .{});
+            try l.fail("\"actions\" must be an object", .{}, at);
         } else {
             if (actions.object.count() == 0 and result.kind != .main)
-                try l.fail(at, "a {t} needs at least one action, so it can be left", .{result.kind});
+                try l.fail("a {t} needs at least one action, so it can be left", .{result.kind}, at);
             result.actions = try l.actionList(actions.object, try l.sub(at, "actions"), result.form != null);
         }
         return result;
@@ -333,31 +333,31 @@ const Loader = struct {
 
     fn requires(l: *Loader, v: Value, at: []const u8, view_name: []const u8, is_main: bool) Error!?m.Requires {
         if (v != .object) {
-            try l.fail(at, "must be an object", .{});
+            try l.fail("must be an object", .{}, at);
             return null;
         }
         try l.checkKeys(v.object, at, &.{ "holds", "otherwise" });
         const holds = v.object.get("holds") orelse {
-            try l.fail(at, "missing \"holds\"", .{});
+            try l.fail("missing \"holds\"", .{}, at);
             return null;
         };
         const otherwise = v.object.get("otherwise") orelse {
-            try l.fail(at, "missing \"otherwise\"", .{});
+            try l.fail("missing \"otherwise\"", .{}, at);
             return null;
         };
         if (otherwise != .string) {
-            try l.fail(at, "\"otherwise\" must be a string", .{});
+            try l.fail("\"otherwise\" must be a string", .{}, at);
             return null;
         }
         const o = otherwise.string;
         if (std.mem.eql(u8, o, "back") or std.mem.eql(u8, o, "home")) {
-            if (is_main) try l.fail(at, "a main view's \"otherwise\" must name a view", .{});
+            if (is_main) try l.fail("a main view's \"otherwise\" must name a view", .{}, at);
         } else if (std.mem.eql(u8, o, view_name)) {
-            try l.fail(at, "\"otherwise\" can't be the view itself", .{});
+            try l.fail("\"otherwise\" can't be the view itself", .{}, at);
         } else if (l.names.get(o)) |ref| {
             if (ref.ns != .view)
-                try l.fail(at, "\"otherwise\" must be back, home or a view, not the {t} \"{s}\"", .{ ref.ns, o });
-        } else try l.fail(at, "\"otherwise\" must be back, home or a view, not \"{s}\"", .{o});
+                try l.fail("\"otherwise\" must be back, home or a view, not the {t} \"{s}\"", .{ ref.ns, o }, at);
+        } else try l.fail("\"otherwise\" must be back, home or a view, not \"{s}\"", .{o}, at);
 
         return .{
             .holds = try l.condition(holds, try l.sub(at, "holds")),
@@ -372,7 +372,7 @@ const Loader = struct {
             const a_at = try l.sub(at, name);
             a.* = .{ .action = @intCast(l.actions.getIndex(name).?), .do = .stay };
             if (v != .object) {
-                try l.fail(a_at, "must be an object", .{});
+                try l.fail("must be an object", .{}, a_at);
                 continue;
             }
             const obj = v.object;
@@ -380,30 +380,30 @@ const Loader = struct {
 
             if (obj.get("do")) |do| {
                 a.do = try l.target(do, try l.sub(a_at, "do"));
-            } else try l.fail(a_at, "missing \"do\"", .{});
+            } else try l.fail("missing \"do\"", .{}, a_at);
 
             if (obj.get("then")) |then| {
-                if (a.do != .operation) try l.fail(a_at, "\"then\" is only allowed when \"do\" is an operation", .{});
+                if (a.do != .operation) try l.fail("\"then\" is only allowed when \"do\" is an operation", .{}, a_at);
                 a.then = try l.target(then, try l.sub(a_at, "then"));
             }
             if (obj.get("when")) |when| a.when = try l.condition(when, try l.sub(a_at, "when"));
             if (try l.boolAt(obj, "validForm", a_at)) {
-                if (has_form == false) try l.fail(a_at, "\"validForm\" is used on a view without a form", .{});
+                if (has_form == false) try l.fail("\"validForm\" is used on a view without a form", .{}, a_at);
                 a.valid_form = true;
             }
             if (obj.get("payload")) |p| a.payload = try l.schema(p, try l.sub(a_at, "payload"));
             if (obj.get("params")) |p| {
-                if (p != .object) try l.fail(a_at, "\"params\" must be an object", .{});
+                if (p != .object) try l.fail("\"params\" must be an object", .{}, a_at);
                 a.params = try l.json(p);
             }
             if (obj.get("drop")) |d| {
                 if (d != .array or d.array.items.len == 0) {
-                    try l.fail(a_at, "\"drop\" must be a non-empty list of param names", .{});
+                    try l.fail("\"drop\" must be a non-empty list of param names", .{}, a_at);
                 } else {
                     const drop = try l.arena.alloc([]const u8, d.array.items.len);
                     for (drop, d.array.items) |*out, item| {
                         out.* = if (item == .string and item.string.len != 0) item.string else blk: {
-                            try l.fail(a_at, "\"drop\" must list param names", .{});
+                            try l.fail("\"drop\" must list param names", .{}, a_at);
                             break :blk "";
                         };
                     }
@@ -418,29 +418,29 @@ const Loader = struct {
         const at = try l.arena.print("$.routes.{s}", .{name});
         var result: m.Route = .{ .name = name, .cases = &.{}, .otherwise = .stay };
         if (v != .object) {
-            try l.fail(at, "must be an object", .{});
+            try l.fail("must be an object", .{}, at);
             return result;
         }
         const obj = v.object;
         try l.checkKeys(obj, at, &route_keys);
         const cases = obj.get("cases") orelse Value.null;
         if (cases != .array or cases.array.items.len == 0) {
-            try l.fail(at, "\"cases\" must be a non-empty list", .{});
+            try l.fail("\"cases\" must be a non-empty list", .{}, at);
         } else {
             var list: std.ArrayList(m.Case) = .empty;
             for (cases.array.items, 0..) |c, i| {
                 const c_at = try l.arena.print("{s}.cases[{d}]", .{ at, i });
                 if (c != .object) {
-                    try l.fail(c_at, "must be an object", .{});
+                    try l.fail("must be an object", .{}, c_at);
                     continue;
                 }
                 try l.checkKeys(c.object, c_at, &.{ "when", "do" });
                 const when = c.object.get("when") orelse {
-                    try l.fail(c_at, "missing \"when\"", .{});
+                    try l.fail("missing \"when\"", .{}, c_at);
                     continue;
                 };
                 const do = c.object.get("do") orelse {
-                    try l.fail(c_at, "missing \"do\"", .{});
+                    try l.fail("missing \"do\"", .{}, c_at);
                     continue;
                 };
                 try list.append(l.arena, .{
@@ -452,7 +452,7 @@ const Loader = struct {
         }
         if (obj.get("otherwise")) |o| {
             result.otherwise = try l.target(o, try l.sub(at, "otherwise"));
-        } else try l.fail(at, "missing \"otherwise\"", .{});
+        } else try l.fail("missing \"otherwise\"", .{}, at);
         return result;
     }
 
@@ -460,24 +460,24 @@ const Loader = struct {
         const at = try l.arena.print("$.operations.{s}", .{name});
         var result: m.Operation = .{ .name = name, .then = .stay };
         if (v != .object) {
-            try l.fail(at, "must be an object", .{});
+            try l.fail("must be an object", .{}, at);
             return result;
         }
         const obj = v.object;
         try l.checkKeys(obj, at, &operation_keys);
         if (obj.get("then")) |t| {
             result.then = try l.target(t, try l.sub(at, "then"));
-        } else try l.fail(at, "missing \"then\"", .{});
+        } else try l.fail("missing \"then\"", .{}, at);
         if (obj.get("errors")) |e| {
             if (e == .object) {
                 result.errors = try l.errorMap(e.object, try l.sub(at, "errors"));
-            } else try l.fail(at, "\"errors\" must be an object", .{});
+            } else try l.fail("\"errors\" must be an object", .{}, at);
         }
         if (obj.get("mode")) |mode| {
             const parsed = if (mode == .string) std.meta.stringToEnum(m.Mode, mode.string) else null;
             if (parsed) |p| {
                 result.mode = p;
-            } else try l.fail(at, "\"mode\" must be blocking, detached or concurrent", .{});
+            } else try l.fail("\"mode\" must be blocking, detached or concurrent", .{}, at);
         }
         result.cancellable = try l.boolAt(obj, "cancellable", at);
         if (obj.get("params")) |s| result.params = try l.schema(s, try l.sub(at, "params"));
@@ -490,7 +490,7 @@ const Loader = struct {
         const at = try l.arena.print("$.tasks.{s}", .{name});
         var result: m.Task = .{ .name = name, .operation = 0 };
         if (v != .object) {
-            try l.fail(at, "must be an object", .{});
+            try l.fail("must be an object", .{}, at);
             return result;
         }
         const obj = v.object;
@@ -499,7 +499,7 @@ const Loader = struct {
         const ref = if (op == .string) l.names.get(op.string) else null;
         if (ref != null and ref.?.ns == .operation) {
             result.operation = @intCast(ref.?.index);
-        } else try l.fail(at, "\"op\" must name an operation", .{});
+        } else try l.fail("\"op\" must name an operation", .{}, at);
         if (obj.get("when")) |when| result.when = try l.condition(when, try l.sub(at, "when"));
         return result;
     }
@@ -507,12 +507,12 @@ const Loader = struct {
     fn invariant(l: *Loader, name: []const u8, v: Value) Error!m.Invariant {
         const at = try l.arena.print("$.invariants.{s}", .{name});
         if (v != .object) {
-            try l.fail(at, "must be an object", .{});
+            try l.fail("must be an object", .{}, at);
             return .{ .name = name, .holds = .{ .all = &.{} } };
         }
         try l.checkKeys(v.object, at, &invariant_keys);
         const holds = v.object.get("holds") orelse {
-            try l.fail(at, "missing \"holds\"", .{});
+            try l.fail("missing \"holds\"", .{}, at);
             return .{ .name = name, .holds = .{ .all = &.{} } };
         };
         return .{ .name = name, .holds = try l.condition(holds, try l.sub(at, "holds")) };
@@ -532,7 +532,7 @@ const Loader = struct {
             .string => |s| {
                 if (reserved(s)) |r| return r;
                 const ref = l.names.get(s) orelse {
-                    try l.fail(at, "unknown target \"{s}\"", .{s});
+                    try l.fail("unknown target \"{s}\"", .{s}, at);
                     return .stay;
                 };
                 const index: m.Index = @intCast(ref.index);
@@ -545,11 +545,11 @@ const Loader = struct {
             .object => |obj| {
                 const inner = obj.get("replace");
                 if (obj.count() != 1 or inner == null or inner.? != .string) {
-                    try l.fail(at, "an object target must be {{\"replace\": \"<name>\"}}", .{});
+                    try l.fail("an object target must be {{\"replace\": \"<name>\"}}", .{}, at);
                     return .stay;
                 }
                 if (reserved(inner.?.string) != null) {
-                    try l.fail(at, "\"replace\" needs a view, route or operation, not \"{s}\"", .{inner.?.string});
+                    try l.fail("\"replace\" needs a view, route or operation, not \"{s}\"", .{inner.?.string}, at);
                     return .stay;
                 }
                 const boxed = try l.arena.create(m.Target);
@@ -557,7 +557,7 @@ const Loader = struct {
                 return .{ .replace = boxed };
             },
             else => {
-                try l.fail(at, "a target must be a name or {{\"replace\": \"<name>\"}}", .{});
+                try l.fail("a target must be a name or {{\"replace\": \"<name>\"}}", .{}, at);
                 return .stay;
             },
         }
@@ -566,15 +566,15 @@ const Loader = struct {
     fn condition(l: *Loader, v: Value, at: []const u8) Error!m.Condition {
         const empty: m.Condition = .{ .all = &.{} };
         if (v != .object) {
-            try l.fail(at, "a condition must be an object", .{});
+            try l.fail("a condition must be an object", .{}, at);
             return empty;
         }
         const obj = v.object;
         inline for (.{ .{ "And", "all" }, .{ "Or", "any" } }) |pair| {
             if (obj.get(pair[0])) |list| {
-                if (obj.count() != 1) try l.fail(at, "\"" ++ pair[0] ++ "\" can't be combined with other keys", .{});
+                if (obj.count() != 1) try l.fail("\"" ++ pair[0] ++ "\" can't be combined with other keys", .{}, at);
                 if (list != .array or list.array.items.len == 0) {
-                    try l.fail(at, "\"" ++ pair[0] ++ "\" needs a non-empty list of conditions", .{});
+                    try l.fail("\"" ++ pair[0] ++ "\" needs a non-empty list of conditions", .{}, at);
                     return empty;
                 }
                 const items = try l.arena.alloc(m.Condition, list.array.items.len);
@@ -584,22 +584,22 @@ const Loader = struct {
             }
         }
         if (obj.get("Not")) |inner| {
-            if (obj.count() != 1) try l.fail(at, "\"Not\" can't be combined with other keys", .{});
+            if (obj.count() != 1) try l.fail("\"Not\" can't be combined with other keys", .{}, at);
             const boxed = try l.arena.create(m.Condition);
             boxed.* = try l.condition(inner, try l.sub(at, "Not"));
             return .{ .not = boxed };
         }
 
         const variable = obj.get("Variable") orelse {
-            try l.fail(at, "a condition needs \"Variable\", \"And\", \"Or\" or \"Not\"", .{});
+            try l.fail("a condition needs \"Variable\", \"And\", \"Or\" or \"Not\"", .{}, at);
             return empty;
         };
         if (variable != .string or !isVariable(variable.string)) {
-            try l.fail(at, "\"Variable\" must be a path like \"$.repo.hasChanges\"", .{});
+            try l.fail("\"Variable\" must be a path like \"$.repo.hasChanges\"", .{}, at);
             return empty;
         }
         if (obj.count() != 2) {
-            try l.fail(at, "a comparison needs exactly one operator", .{});
+            try l.fail("a comparison needs exactly one operator", .{}, at);
             return empty;
         }
         var path: std.ArrayList([]const u8) = .empty;
@@ -612,34 +612,34 @@ const Loader = struct {
                     .string => if (operand == .string)
                         @unionInit(m.Test, @tagName(c.tag), operand.string)
                     else blk: {
-                        try l.fail(at, "\"" ++ c.json ++ "\" needs a string", .{});
+                        try l.fail("\"" ++ c.json ++ "\" needs a string", .{}, at);
                         break :blk @unionInit(m.Test, @tagName(c.tag), "");
                     },
                     .number => @unionInit(m.Test, @tagName(c.tag), switch (operand) {
                         .integer => |n| @floatFromInt(n),
                         .float => |f| f,
                         else => blk: {
-                            try l.fail(at, "\"" ++ c.json ++ "\" needs a number", .{});
+                            try l.fail("\"" ++ c.json ++ "\" needs a number", .{}, at);
                             break :blk 0;
                         },
                     }),
                     .boolean => if (operand == .bool)
                         @unionInit(m.Test, @tagName(c.tag), operand.bool)
                     else blk: {
-                        try l.fail(at, "\"" ++ c.json ++ "\" needs a boolean", .{});
+                        try l.fail("\"" ++ c.json ++ "\" needs a boolean", .{}, at);
                         break :blk @unionInit(m.Test, @tagName(c.tag), false);
                     },
                 };
                 return .{ .compare = .{ .path = path.items, .test_ = t } };
             }
         }
-        try l.fail(at, "unknown comparison operator", .{});
+        try l.fail("unknown comparison operator", .{}, at);
         return empty;
     }
 
     fn schema(l: *Loader, v: Value, at: []const u8) Error!?m.Schema {
         if (v != .object) {
-            try l.fail(at, "must be a JSON Schema object", .{});
+            try l.fail("must be a JSON Schema object", .{}, at);
             return null;
         }
         try l.checkRefs(v, l.doc, at);
@@ -670,7 +670,7 @@ const Loader = struct {
             .object => |obj| for (obj.keys(), obj.values()) |key, child| {
                 if (std.mem.eql(u8, key, "$ref")) {
                     if (child != .string or lookupRef(root, child.string) == null)
-                        try l.fail(at, "can't resolve $ref {f}", .{std.json.fmt(child, .{})});
+                        try l.fail("can't resolve $ref {f}", .{std.json.fmt(child, .{})}, at);
                 } else try l.checkRefs(child, root, at);
             },
             .array => |arr| for (arr.items) |child| try l.checkRefs(child, root, at),
@@ -688,7 +688,7 @@ const Loader = struct {
                 if (eql(u8, k, key)) break true;
             } else false;
             if (!known) {
-                try l.fail(at, "\"{s}\" is not supported in schemas", .{key});
+                try l.fail("\"{s}\" is not supported in schemas", .{key}, at);
             } else if (eql(u8, key, "properties") or eql(u8, key, "$defs")) {
                 if (child == .object) for (child.object.keys(), child.object.values()) |name, s|
                     try l.checkSupported(s, try l.sub(at, name));
@@ -705,7 +705,7 @@ const Loader = struct {
     fn boolAt(l: *Loader, obj: ObjectMap, key: []const u8, at: []const u8) Error!bool {
         const v = obj.get(key) orelse return false;
         if (v != .bool) {
-            try l.fail(at, "\"{s}\" must be true or false", .{key});
+            try l.fail("\"{s}\" must be true or false", .{key}, at);
             return false;
         }
         return v.bool;

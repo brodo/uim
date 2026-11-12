@@ -10,6 +10,7 @@
 //! allocated with the allocator it is given.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const ArenaAllocator = std.heap.ArenaAllocator;
 const Value = std.json.Value;
@@ -54,21 +55,18 @@ pub const OpCall = struct {
     id: u64,
 };
 
-/// One effect request. The app core builds `payload`; `subject` is what the
+/// One effect request. `call` says which operation it is for, under which id
+/// and in which mode. The app core builds `payload`; `subject` is what the
 /// request acts on, as the app core named it. The runtime only passes it on.
 pub const Request = struct {
-    id: u64,
-    op: m.Index,
-    op_name: []const u8,
-    payload: Value,
     call: OpCall,
-    mode: m.Mode,
+    payload: Value,
     cancellable: bool,
     subject: Value,
 
     /// The outcome never navigates: a concurrent operation, or a task.
     pub fn background(r: *const Request) bool {
-        return r.mode == .concurrent;
+        return r.call.mode == .concurrent;
     }
 };
 
@@ -94,7 +92,7 @@ pub const Running = struct {
     id: u64,
     op_name: []const u8,
     mode: m.Mode,
-    background: bool,
+    /// The background task it belongs to, if any.
     task: ?[]const u8,
     cancellable: bool,
     cancelling: bool,
@@ -161,14 +159,14 @@ pub const App = struct {
     vtable: *const VTable,
 
     pub const VTable = struct {
-        state: *const fn (*anyopaque, Allocator) anyerror!Value,
-        prepare: *const fn (*anyopaque, Allocator, *const OpCall) anyerror!Prepared,
-        subject: *const fn (*anyopaque, Allocator, *const OpCall) anyerror!Value,
+        state: *const fn (Allocator, *anyopaque) anyerror!Value,
+        prepare: *const fn (Allocator, *anyopaque, *const OpCall) anyerror!Prepared,
+        subject: *const fn (Allocator, *anyopaque, *const OpCall) anyerror!Value,
         apply: *const fn (*anyopaque, *const OpCall, Value) anyerror!void,
         applyError: *const fn (*anyopaque, *const OpCall, OpError) anyerror!void,
         onProgress: *const fn (*anyopaque, *const OpCall, Value) anyerror!void,
-        viewModel: *const fn (*anyopaque, Allocator, Frame) anyerror!Value,
-        slice: *const fn (*anyopaque, Allocator, Frame, []const u8, usize, usize) anyerror!Value,
+        viewModel: *const fn (Allocator, *anyopaque, Frame) anyerror!Value,
+        slice: *const fn (Allocator, *anyopaque, Frame, []const u8, usize, usize) anyerror!Value,
         edit: *const fn (*anyopaque, []const u8, Value) anyerror!void,
         onOpen: *const fn (*anyopaque, Frame) anyerror!void,
         onClose: *const fn (*anyopaque, Frame) anyerror!void,
@@ -190,13 +188,13 @@ pub const App = struct {
             fn self(p: *anyopaque) *T {
                 return @ptrCast(@alignCast(p));
             }
-            fn state(p: *anyopaque, a: Allocator) anyerror!Value {
+            fn state(a: Allocator, p: *anyopaque) anyerror!Value {
                 return if (@hasDecl(T, "state")) self(p).state(a) else json.emptyObject();
             }
-            fn prepare(p: *anyopaque, a: Allocator, call: *const OpCall) anyerror!Prepared {
+            fn prepare(a: Allocator, p: *anyopaque, call: *const OpCall) anyerror!Prepared {
                 return if (@hasDecl(T, "prepare")) self(p).prepare(a, call) else .{ .request = json.emptyObject() };
             }
-            fn subject(p: *anyopaque, a: Allocator, call: *const OpCall) anyerror!Value {
+            fn subject(a: Allocator, p: *anyopaque, call: *const OpCall) anyerror!Value {
                 return if (@hasDecl(T, "subject")) self(p).subject(a, call) else .null;
             }
             fn apply(p: *anyopaque, call: *const OpCall, result: Value) anyerror!void {
@@ -208,10 +206,10 @@ pub const App = struct {
             fn onProgress(p: *anyopaque, call: *const OpCall, data: Value) anyerror!void {
                 if (@hasDecl(T, "onProgress")) return self(p).onProgress(call, data);
             }
-            fn viewModel(p: *anyopaque, a: Allocator, frame: Frame) anyerror!Value {
+            fn viewModel(a: Allocator, p: *anyopaque, frame: Frame) anyerror!Value {
                 return if (@hasDecl(T, "viewModel")) self(p).viewModel(a, frame) else json.emptyObject();
             }
-            fn slice(p: *anyopaque, a: Allocator, frame: Frame, list: []const u8, offset: usize, limit: usize) !Value {
+            fn slice(a: Allocator, p: *anyopaque, frame: Frame, list: []const u8, offset: usize, limit: usize) !Value {
                 return if (@hasDecl(T, "slice")) self(p).slice(a, frame, list, offset, limit) else error.NoSuchList;
             }
             fn edit(p: *anyopaque, form: []const u8, fields: Value) anyerror!void {
@@ -246,8 +244,9 @@ pub const App = struct {
 };
 
 pub const Options = struct {
-    /// Check the live state against the machine's `state` schema each time it is read.
-    check_state: bool = true,
+    /// Check the live state against the machine's `state` schema each time it
+    /// is read. On in debug builds unless set.
+    check_state: bool = builtin.mode == .debug,
 };
 
 /// An action as the runtime looks it up: compiled once per view.
@@ -291,7 +290,8 @@ const FrameBox = struct {
 /// The app core broke its contract where no operation can take the blame.
 const Broken = error{Broken};
 
-const Io = enum { request, result };
+/// Which side of an operation a schema describes.
+const Side = enum { request, result };
 const Err = Allocator.Error || Broken;
 
 pub const Runtime = struct {
@@ -392,7 +392,7 @@ pub const Runtime = struct {
     /// The blocking request the machine waits for, if any.
     pub fn waiting(rt: *const Runtime) ?*const Request {
         const p = rt.pending orelse return null;
-        return if (p.request.mode == .blocking) &p.request else null;
+        return if (p.request.call.mode == .blocking) &p.request else null;
     }
 
     /// Delivers a user action. `revision` is that of the `Shown` event the
@@ -487,7 +487,7 @@ pub const Runtime = struct {
         if (rt.status != .running) return null;
         const frame = rt.top() orelse return null;
         _ = rt.query.reset(.retain_capacity);
-        return rt.app.vtable.slice(rt.app.ptr, rt.query.allocator(), frame, list, offset, limit) catch |e| {
+        return rt.app.vtable.slice(rt.query.allocator(), rt.app.ptr, frame, list, offset, limit) catch |e| {
             if (e == error.OutOfMemory) return error.OutOfMemory;
             _ = try rt.fail("Internal", try rt.scratch.allocator().print("slice: {t}", .{e}));
             return null;
@@ -501,7 +501,7 @@ pub const Runtime = struct {
         for (rt.started.items) |id| {
             if (rt.background.get(id)) |b| {
                 try out.append(rt.scratch.allocator(), &b.request);
-            } else if (rt.pending) |p| if (p.request.id == id) try out.append(rt.scratch.allocator(), &p.request);
+            } else if (rt.pending) |p| if (p.request.call.id == id) try out.append(rt.scratch.allocator(), &p.request);
         }
         rt.started.clearRetainingCapacity();
         return out.items;
@@ -627,7 +627,7 @@ pub const Runtime = struct {
             .id = rt.next_id,
         };
         const call = &box.request.call;
-        const prepared = rt.app.vtable.prepare(rt.app.ptr, ba, call) catch |e| {
+        const prepared = rt.app.vtable.prepare(ba, rt.app.ptr, call) catch |e| {
             if (e == error.OutOfMemory) return error.OutOfMemory;
             return rt.settle(call, .null, try internal(a, e));
         };
@@ -635,9 +635,9 @@ pub const Runtime = struct {
             .fail => |err| return rt.settle(call, .null, err),
             .none => return rt.settle(call, .null, null),
             .request => |payload| {
-                if (try rt.checkIo(op, .request, payload)) |err| return rt.settle(call, .null, err);
-                try rt.fillRequest(box, payload, .concurrent);
-                try rt.background.put(rt.gpa, box.request.id, box);
+                if (try rt.checkIo(.request, op, payload)) |err| return rt.settle(call, .null, err);
+                try rt.fillRequest(box, payload);
+                try rt.background.put(rt.gpa, box.request.call.id, box);
                 keep = true;
                 return .{ .requested = &box.request };
             },
@@ -653,17 +653,17 @@ pub const Runtime = struct {
             const call = &box.request.call;
             return switch (outcome) {
                 .failure => |err| rt.settle(call, .null, err),
-                .result => |result| rt.settle(call, result, try rt.checkIo(call.op, .result, result)),
+                .result => |result| rt.settle(call, result, try rt.checkIo(.result, call.op, result)),
             };
         }
         const box = rt.pending orelse return rt.snapshot(); // late: a newer request replaced it
-        if (box.request.id != request_id) return rt.snapshot();
+        if (box.request.call.id != request_id) return rt.snapshot();
         rt.pending = null;
         defer rt.freeBox(box);
         const call = &box.request.call;
         var err: ?OpError = switch (outcome) {
             .failure => |e| e,
-            .result => |result| try rt.checkIo(call.op, .result, result),
+            .result => |result| try rt.checkIo(.result, call.op, result),
         };
         if (err == null) {
             rt.app.vtable.apply(rt.app.ptr, call, outcome.result) catch |e| {
@@ -672,7 +672,7 @@ pub const Runtime = struct {
             };
         }
         if (err) |e| return rt.onError(call.op, e, call, box.action, box.payload, box.params);
-        if (box.request.mode == .detached) return rt.snapshot();
+        if (box.request.call.mode == .detached) return rt.snapshot();
         const target = box.then_override orelse rt.machine.operations[call.op].then;
         return rt.resolveTarget(target, box.action, box.payload, box.params, null);
     }
@@ -799,7 +799,8 @@ pub const Runtime = struct {
         const scoped = try rt.scope(&problems, rt.compiled.op_params[op], params);
         if (!problems.ok()) {
             const cause = try a.print("{s} params: {s}", .{ def.name, try problems.summary(3) });
-            return try rt.onError(op, .{ .name = "Internal", .cause = cause }, null, action, payload, params);
+            const event = try rt.onError(op, .{ .name = "Internal", .cause = cause }, null, action, payload, params);
+            return event;
         }
         const mode = def.mode;
         const box = try rt.newBox();
@@ -818,9 +819,10 @@ pub const Runtime = struct {
             .id = rt.next_id,
         };
         const call = &box.request.call;
-        const prepared = rt.app.vtable.prepare(rt.app.ptr, ba, call) catch |e| {
+        const prepared = rt.app.vtable.prepare(ba, rt.app.ptr, call) catch |e| {
             if (e == error.OutOfMemory) return error.OutOfMemory;
-            return try rt.onError(op, try internal(a, e), null, action, payload, params);
+            const event = try rt.onError(op, try internal(a, e), null, action, payload, params);
+            return event;
         };
         switch (prepared) {
             .fail => |err| {
@@ -835,36 +837,36 @@ pub const Runtime = struct {
                 return null;
             },
             .request => |request_payload| {
-                if (try rt.checkIo(op, .request, request_payload)) |err|
+                if (try rt.checkIo(.request, op, request_payload)) |err|
                     return try rt.onError(op, err, call, action, payload, params);
                 if (mode != .concurrent) if (rt.pending) |p| {
-                    const cause = try a.print("waiting for {s}", .{p.request.op_name});
+                    const cause = try a.print("waiting for {s}", .{p.request.call.op_name});
                     const busy: OpError = .{ .name = "Busy", .cause = cause };
                     return try rt.onError(op, busy, call, action, payload, params);
                 };
-                try rt.fillRequest(box, request_payload, mode);
+                try rt.fillRequest(box, request_payload);
                 if (mode == .concurrent) {
                     // The latest request for an operation wins; tasks' requests aren't replaced.
                     var i: usize = 0;
                     while (i < rt.background.count()) {
                         const old = rt.background.values()[i];
-                        if (old.request.op != op or old.request.call.task != null) {
+                        if (old.request.call.op != op or old.request.call.task != null) {
                             i += 1;
                             continue;
                         }
                         rt.background.orderedRemoveAt(i);
-                        _ = rt.cancelling.remove(old.request.id);
+                        _ = rt.cancelling.remove(old.request.call.id);
                         defer rt.freeBox(old);
                         const superseded: OpError = .{
                             .name = "Superseded",
-                            .cause = try a.print("request {d} replaced it", .{box.request.id}),
+                            .cause = try a.print("request {d} replaced it", .{box.request.call.id}),
                         };
                         rt.app.vtable.applyError(rt.app.ptr, &old.request.call, superseded) catch |e| {
                             if (e == error.OutOfMemory) return error.OutOfMemory;
                             return try rt.fail("Internal", try a.print("applyError for {s}: {t}", .{ def.name, e }));
                         };
                     }
-                    try rt.background.put(rt.gpa, box.request.id, box);
+                    try rt.background.put(rt.gpa, box.request.call.id, box);
                 } else {
                     box.then_override = then_override;
                     box.action = action;
@@ -874,7 +876,7 @@ pub const Runtime = struct {
                 }
                 keep = true;
                 if (mode == .blocking) return .{ .requested = &box.request };
-                try rt.started.append(rt.gpa, box.request.id);
+                try rt.started.append(rt.gpa, box.request.call.id);
                 return null;
             },
         }
@@ -887,7 +889,10 @@ pub const Runtime = struct {
         const a = rt.scratch.allocator();
         var problems: json.Problems = .{ .arena = a };
         const params = try rt.scope(&problems, rt.compiled.view_params[view], context);
-        if (!problems.ok()) return try a.print("{s}: {s}", .{ rt.machine.views[view].name, try problems.summary(3) });
+        if (!problems.ok()) {
+            const problem = try a.print("{s}: {s}", .{ rt.machine.views[view].name, try problems.summary(3) });
+            return problem;
+        }
         const kind = rt.machine.views[view].kind;
         switch (kind) {
             .main => while (rt.stack.items.len != 0) try rt.pop(),
@@ -964,7 +969,7 @@ pub const Runtime = struct {
         _ = rt.shown_arenas[next].reset(.retain_capacity);
         const a = rt.shown_arenas[next].allocator();
         const frame = rt.top().?;
-        const view_model = rt.app.vtable.viewModel(rt.app.ptr, a, frame) catch |e| {
+        const view_model = rt.app.vtable.viewModel(a, rt.app.ptr, frame) catch |e| {
             if (e == error.OutOfMemory) return error.OutOfMemory;
             return rt.broken(try rt.scratch.allocator().print("viewModel: {t}", .{e}));
         };
@@ -977,7 +982,7 @@ pub const Runtime = struct {
             .@"error" = if (rt.err) |e| .{ .name = try a.dupe(u8, e.name), .cause = try a.dupe(u8, e.cause) } else null,
             .view_model = view_model,
             .actions = try rt.available(a),
-            .busy = if (rt.waiting()) |w| w.op_name else null,
+            .busy = if (rt.waiting()) |w| w.call.op_name else null,
             .running = try rt.runningList(a),
             .revision = rt.revision,
         };
@@ -1025,7 +1030,8 @@ pub const Runtime = struct {
         else
             info != null and info.?.exclusive;
         if (!blocked) return null;
-        return try a.print("busy: waiting for {s}", .{p.request.op_name});
+        const reason = try a.print("busy: waiting for {s}", .{p.request.call.op_name});
+        return reason;
     }
 
     /// Why an action of the top view can't run now, or null if it can. The reason is allocated in `a`.
@@ -1041,8 +1047,10 @@ pub const Runtime = struct {
             const form = rt.machine.views[frame.view].form orelse return "the view has no form";
             const name = rt.machine.form_names[form];
             const valid = json.lookup(live, &.{ "forms", name, "valid" });
-            if (valid == null or valid.? != .bool or !valid.?.bool)
-                return try a.print("form {s} is not valid", .{name});
+            if (valid == null or valid.? != .bool or !valid.?.bool) {
+                const reason = try a.print("form {s} is not valid", .{name});
+                return reason;
+            }
         }
         return null;
     }
@@ -1050,7 +1058,9 @@ pub const Runtime = struct {
     fn stale(rt: *Runtime, revision: ?u64) Allocator.Error!?[]const u8 {
         const r = revision orelse return null;
         if (r == rt.revision) return null;
-        return try rt.scratch.allocator().print("stale: sent for revision {d}, now at {d}", .{ r, rt.revision });
+        const a = rt.scratch.allocator();
+        const reason = try a.print("stale: sent for revision {d}, now at {d}", .{ r, rt.revision });
+        return reason;
     }
 
     fn reject(rt: *Runtime, action: []const u8, reason: []const u8) Event {
@@ -1080,7 +1090,7 @@ pub const Runtime = struct {
     }
 
     fn liveState(rt: *Runtime, a: Allocator) Err!Value {
-        const live = rt.app.vtable.state(rt.app.ptr, a) catch |e| {
+        const live = rt.app.vtable.state(a, rt.app.ptr) catch |e| {
             if (e == error.OutOfMemory) return error.OutOfMemory;
             return rt.broken(try a.print("state: {t}", .{e}));
         };
@@ -1123,7 +1133,7 @@ pub const Runtime = struct {
         return result;
     }
 
-    fn checkIo(rt: *Runtime, op: m.Index, comptime which: Io, value: Value) Allocator.Error!?OpError {
+    fn checkIo(rt: *Runtime, comptime which: Side, op: m.Index, value: Value) Allocator.Error!?OpError {
         const schemas = if (which == .request) rt.compiled.op_request else rt.compiled.op_result;
         const schema = schemas[op] orelse return null;
         const a = rt.scratch.allocator();
@@ -1137,7 +1147,7 @@ pub const Runtime = struct {
 
     fn inFlight(rt: *Runtime, request_id: u64) Error!?*const Request {
         if (rt.background.get(request_id)) |b| return &b.request;
-        if (rt.pending) |p| if (p.request.id == request_id) return &p.request;
+        if (rt.pending) |p| if (p.request.call.id == request_id) return &p.request;
         if (request_id > 0 and request_id < rt.next_id) return null;
         return error.UnknownRequest;
     }
@@ -1151,13 +1161,12 @@ pub const Runtime = struct {
 
     fn running(rt: *Runtime, r: *const Request) Running {
         return .{
-            .id = r.id,
-            .op_name = r.op_name,
-            .mode = r.mode,
-            .background = r.background(),
+            .id = r.call.id,
+            .op_name = r.call.op_name,
+            .mode = r.call.mode,
             .task = r.call.task,
             .cancellable = r.cancellable,
-            .cancelling = rt.cancelling.contains(r.id),
+            .cancelling = rt.cancelling.contains(r.call.id),
         };
     }
 
@@ -1174,22 +1183,15 @@ pub const Runtime = struct {
     }
 
     /// Completes the request of `box`, whose `call` is set.
-    fn fillRequest(rt: *Runtime, box: *Box, payload: Value, mode: m.Mode) Err!void {
-        const call = box.request.call;
-        const subject = rt.app.vtable.subject(rt.app.ptr, box.arena.allocator(), &box.request.call) catch |e| {
+    fn fillRequest(rt: *Runtime, box: *Box, payload: Value) Err!void {
+        const call = &box.request.call;
+        const subject = rt.app.vtable.subject(box.arena.allocator(), rt.app.ptr, call) catch |e| {
             if (e == error.OutOfMemory) return error.OutOfMemory;
             return rt.broken(try rt.scratch.allocator().print("subject: {t}", .{e}));
         };
-        box.request = .{
-            .id = call.id,
-            .op = call.op,
-            .op_name = call.op_name,
-            .payload = payload,
-            .call = call,
-            .mode = mode,
-            .cancellable = rt.machine.operations[call.op].cancellable,
-            .subject = subject,
-        };
+        box.request.payload = payload;
+        box.request.cancellable = rt.machine.operations[call.op].cancellable;
+        box.request.subject = subject;
         rt.next_id = call.id + 1;
     }
 

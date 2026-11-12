@@ -13,6 +13,7 @@ git-specific names.
 | `src/runtime.zig` | `Runtime`, which runs a `Machine` against an `App` (format section 10); `App.of(&impl)` wraps the project's hooks |
 | `src/condition.zig` | Evaluates conditions against the live state, `$.view`, `$.params`, `$.payload` and `$.error` |
 | `src/json.zig` | Deep copies and equality for `std.json.Value`, and the JSON Schema subset the runtime checks with |
+| `test/load_test.zig` | What the loader checks: machines with one mistake each, and the problem reported for it |
 | `test/runtime_test.zig` | Runtime behaviour on small machines; the test acts as the host and resolves requests |
 | `build.zig` | Builds the module `uim` and `uim-gen`; `addMachine` compiles a machine file in the build of a project that uses the package |
 
@@ -41,6 +42,9 @@ runs the requests it hands out and reports back with `resolve`.
   `onOpen`, `onClose`, `onExternal`. A hook returns an error instead of raising: in `prepare`,
   `apply` and `applyError` it is the error `Internal` of that operation, in any other hook it fails
   the machine. `prepare` returns a `Prepared`: a request payload, `none`, or an early `fail`.
+- **State check.** The runtime checks the live state against the machine's `state` schema each
+  time it reads it. `Options.check_state` turns this on or off; it is on in debug builds unless
+  set.
 - **Memory.** An `Event` and what it points to stay valid until the next call that changes the
   runtime. Values passed to a hook are valid during the hook; values a hook returns are allocated
   with the allocator it is given.
