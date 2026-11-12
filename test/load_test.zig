@@ -121,6 +121,10 @@ test "names" {
             .problem = "\"Op.A\" is already defined as a route",
         },
         .{
+            .machine = with("\"tasks\": {\"Op.A\": {\"op\": \"Op.A\"}}"),
+            .problem = "$.tasks: \"Op.A\" is already defined as an operation",
+        },
+        .{
             .machine = with("\"tasks\": {\"tick\": {\"op\": \"Op.A\"}}"),
             .problem = "$.tasks: \"tick\" is not a PascalCase",
         },
@@ -227,6 +231,13 @@ test "forms, actions and schemas" {
         .{
             .machine = home(", \"actions\": {\"go\": {\"do\": \"stay\", \"validForm\": true}}"),
             .problem = "\"validForm\" is used on a view without a form",
+        },
+        .{
+            // Also on a global action, whichever views it is sent in.
+            .machine = doc("\"global\": {\"all\": {\"do\": \"stay\", \"validForm\": true}}, " ++
+                "\"views\": {\"Home\": {\"kind\": \"main\", \"global\": true, \"form\": \"F\"}}, " ++
+                "\"operations\": {}"),
+            .problem = "$.global.all: \"validForm\" is used on a view without a form",
         },
         .{ .machine = home(", \"actions\": []"), .problem = "\"actions\" must be an object" },
         .{ .machine = home(", \"actions\": {\"go\": \"stay\"}"), .problem = "actions.go: must be an object" },

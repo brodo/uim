@@ -438,7 +438,8 @@ listed under `state.properties.forms.properties`.
 
 `uim.py check`, `Machine(...)` and `uim-gen` reject a machine that has any of these problems:
 - It doesn't match `ui-machine.schema.json`.
-- A name is defined twice, or uses a reserved target word.
+- A name is defined twice, or uses a reserved target word. A task can't have the name of a view,
+  route or operation either.
 - A target is unknown, or `{"replace": …}` is given a reserved word.
 - A condition reads a variable that isn't in the state schema, or reads `$.payload` or `$.error`
   where they aren't available (in `when`).
@@ -455,7 +456,7 @@ listed under `state.properties.forms.properties`.
 - An action drops a param that its view doesn't declare.
 - A view's `requires.otherwise` isn't `back`, `home` or another view; it is `back` or `home` on a
   main view; or it names a view with required params.
-- `validForm` is used on a view without a form, or a view's `form` isn't declared under
+- `validForm` is used on a view without a form or on a global action, or a view's `form` isn't declared under
   `state.properties.forms`.
 - `then` is used on an action whose `do` isn't an operation.
 - A view other than a main view has no actions.
@@ -471,6 +472,12 @@ listed under `state.properties.forms.properties`.
   `$ref`; annotations such as `title`, `description` and `default` are allowed. A number without a
   fractional part, such as `3.0`, is an `integer`.
 - A view, route or operation can't be reached from `start` or from a task.
+
+Both checkers report a problem as `location: message`, where the location is a path into the
+machine file such as `$.views.Home.actions.open`, and they use the same text for it. The
+exceptions are a file that doesn't have the structure of the format, and the reason a constant
+doesn't match a schema: there each checker words its own message. Reachability is only checked on
+a machine without other problems, detached operations after that, and params last.
 
 ## 10. Runtime contract
 

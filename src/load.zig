@@ -57,7 +57,19 @@ pub fn load(arena: Allocator, json_text: []const u8, source_name: []const u8, di
     return result;
 }
 
-const Namespace = enum { view, route, operation };
+const Namespace = enum {
+    view,
+    route,
+    operation,
+
+    fn phrase(ns: Namespace) []const u8 {
+        return switch (ns) {
+            .view => "a view",
+            .route => "a route",
+            .operation => "an operation",
+        };
+    }
+};
 
 const NameRef = struct { ns: Namespace, index: usize };
 
@@ -209,7 +221,7 @@ const Loader = struct {
             i.* = try l.invariant(name, value);
         result.invariants = invariants;
 
-        result.global = try l.actionList(global, "$.global", null);
+        result.global = try l.actionList(global, "$.global", false);
         result.action_names = l.actions.keys();
         result.form_names = l.forms.keys();
         try l.checkRefs(state, state, "$.state");
@@ -253,12 +265,15 @@ const Loader = struct {
                 if (!isName(name)) try l.fail("\"{s}\" is not a PascalCase dotted name", .{name}, group.path);
                 const entry = try l.names.getOrPut(l.arena, name);
                 if (entry.found_existing) {
-                    try l.fail("\"{s}\" is already defined as a {t}", .{ name, entry.value_ptr.ns }, group.path);
+                    try l.fail("\"{s}\" is already defined as {s}", .{ name, entry.value_ptr.ns.phrase() }, group.path);
                 } else entry.value_ptr.* = .{ .ns = group.ns, .index = i };
             }
         }
-        for (l.tasks.keys()) |name| if (!isName(name))
-            try l.fail("\"{s}\" is not a PascalCase dotted name", .{name}, "$.tasks");
+        for (l.tasks.keys()) |name| {
+            if (!isName(name)) try l.fail("\"{s}\" is not a PascalCase dotted name", .{name}, "$.tasks");
+            if (l.names.get(name)) |ref|
+                try l.fail("\"{s}\" is already defined as {s}", .{ name, ref.ns.phrase() }, "$.tasks");
+        }
         for (l.invariants.keys()) |name| if (!isName(name))
             try l.fail("\"{s}\" is not a PascalCase dotted name", .{name}, "$.invariants");
     }
@@ -369,8 +384,8 @@ const Loader = struct {
         };
     }
 
-    /// `has_form` is null for global actions, which may use `validForm` on any view.
-    fn actionList(l: *Loader, actions: ObjectMap, at: []const u8, has_form: ?bool) Error![]const m.Action {
+    /// `has_form` is false for global actions: the views they are sent in need not have a form.
+    fn actionList(l: *Loader, actions: ObjectMap, at: []const u8, has_form: bool) Error![]const m.Action {
         const result = try l.arena.alloc(m.Action, actions.count());
         for (result, actions.keys(), actions.values()) |*a, name, v| {
             const a_at = try l.sub(at, name);
@@ -392,7 +407,7 @@ const Loader = struct {
             }
             if (obj.get("when")) |when| a.when = try l.condition(when, try l.sub(a_at, "when"));
             if (try l.boolAt(obj, "validForm", a_at)) {
-                if (has_form == false) try l.fail("\"validForm\" is used on a view without a form", .{}, a_at);
+                if (!has_form) try l.fail("\"validForm\" is used on a view without a form", .{}, a_at);
                 a.valid_form = true;
             }
             if (obj.get("payload")) |p| a.payload = try l.schema(p, try l.sub(a_at, "payload"));
