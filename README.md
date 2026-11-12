@@ -61,6 +61,8 @@ runs the requests it hands out and reports back with `resolve`.
   the session finished, or naming a request that was never made returns an error (`AlreadyStarted`,
   `NotRunning`, `UnknownRequest`, `NotCancellable`). After the session finished, `notify`,
   `refresh`, `edit` and `progress` return `finished` and call no hook.
+- **Unknown lists.** `slice` for a list the view model doesn't have returns `NoSuchList`, the
+  error the `slice` hook returns for it. The machine doesn't change.
 
 ## Build
 

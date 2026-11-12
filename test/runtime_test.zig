@@ -103,8 +103,9 @@ const World = struct {
         return .{ .object = obj };
     }
 
-    pub fn slice(w: *World, a: Allocator, _: Frame, _: []const u8, _: usize, _: usize) !Value {
+    pub fn slice(w: *World, a: Allocator, _: Frame, list: []const u8, _: usize, _: usize) !Value {
         try w.check("slice");
+        if (!std.mem.eql(u8, list, "rows")) return error.NoSuchList;
         return parse(a, "{\"rows\": []}");
     }
 
@@ -774,6 +775,18 @@ test "an error in a hook fails the machine" {
         try expectEqual(0, (try s.rt.availableActions()).len);
         try expect(try s.rt.slice("rows", 0, 1, null) == null);
     }
+}
+
+test "a slice for a list the view doesn't have is refused for that call only" {
+    const s = try Session.create(doc(
+        \\"views": {"Home": {"kind": "main", "actions": {"q": {"do": "quit"}}}},
+        \\"operations": {}
+    ));
+    defer s.destroy();
+    _ = try s.rt.start();
+    try std.testing.expectError(error.NoSuchList, s.rt.slice("nope", 0, 1, null));
+    try expect(try s.rt.slice("rows", 0, 1, null) != null);
+    _ = try shown(try s.rt.refresh()); // the machine runs on
 }
 
 test "quit" {

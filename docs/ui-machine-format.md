@@ -447,6 +447,11 @@ listed under `state.properties.forms.properties`.
 - A view or operation can be reached without one of its required params. A param counts as
   supplied if the view the action is sent in requires it and the action doesn't drop it, if the
   action sets it in `params`, or if the action's payload requires it. `start` and tasks supply none.
+- A param reaches a view or operation with a type it doesn't declare: a constant in the action's
+  `params` that doesn't match the receiver's schema, or a payload field or param of the view whose
+  schema admits a type the receiver's schema refuses. A payload field overrides a constant, which
+  overrides a param of the view. Where a schema names no `type`, `const` or `enum`, only the
+  runtime can tell (the error `Internal`).
 - An action drops a param that its view doesn't declare.
 - A view's `requires.otherwise` isn't `back`, `home` or another view; it is `back` or `home` on a
   main view; or it names a view with required params.
@@ -460,6 +465,11 @@ listed under `state.properties.forms.properties`.
   routes closes a view (section 5.2).
 - A `$ref` in a schema (`state`, a payload, `params`, or an operation's `request` or `result`)
   can't be resolved.
+- A schema uses a keyword the runtime's validator doesn't check. The validator checks `type`,
+  `const`, `enum`, `properties`, `required`, `additionalProperties`, `propertyNames`, `items`,
+  `minItems`, `minLength`, `minimum`, `maximum`, `minProperties`, `maxProperties`, `anyOf` and
+  `$ref`; annotations such as `title`, `description` and `default` are allowed. A number without a
+  fractional part, such as `3.0`, is an `integer`.
 - A view, route or operation can't be reached from `start` or from a task.
 
 ## 10. Runtime contract
@@ -477,16 +487,19 @@ These are the events the runtime produces, in the reference runtime's names:
   an invalid payload, busy, or stale. `shown` is the last view shown
 - `Finished`: `quit` was reached
 - `Failed(error, cause)`: The machine is broken: an error with no route, a view opened with a param
-  of the wrong type, more than 1000 steps without showing a view, or an app core that broke its
-  contract (below). Every later message returns the same event
+  of the wrong type, more than 1000 steps through routes and operations in one message (also when
+  an error route leads back to the operation that failed), a view whose `requires` doesn't hold
+  with no view below it to go back to, or an app core that broke its contract (below). Every later
+  message returns the same event
 
 The runtime has this API:
 - `start()` begins.
 - `send(action, payload, revision)` delivers a user action.
 - `edit(form, fields, revision)` reports edited form fields and shows the top view again.
 - `resolve(request_id, result=… | error=…)` reports an effect's outcome.
-- `take_started()` returns the detached and concurrent requests started since the last call. The
-  driver runs them like a `Requested` one. Over the C ABI they are pushed like every other event.
+- `take_started()` returns the detached and concurrent requests started since the last call that
+  are still in flight; one that a newer request already replaced isn't included. The driver runs
+  them like a `Requested` one. Over the C ABI they are pushed like every other event.
 - `notify(kind, data)` reports a change from outside, such as a file watcher.
 - `refresh()` shows the top view again.
 - `available_actions()` and `is_available(action)` report what can be done in the top view.
@@ -495,8 +508,13 @@ The runtime has this API:
 - `progress(request_id, data)` reports progress for a request in flight.
 - `cancel(request_id)` marks a cancellable request as cancelling; the host then tells its executor.
 - `slice(list, offset, limit, revision)` returns a window of a long list in the top view's view
-  model, or nothing if it is stale. It is a view-model call, so it does no IO and the machine
-  doesn't change state.
+  model, or nothing if it is stale. A list the view model doesn't have is refused for that call
+  only (`NoSuchList`): the shell may ask by a name that is out of date. It is a view-model call, so
+  it does no IO and the machine doesn't change state.
+
+**Outside a session.** A message before `start` is a bug in the caller (`NotRunning`), and so is
+an action or a task after `quit`. After `quit`, `notify`, `refresh`, `edit` and `progress` return
+`Finished` and call no hook. `slice` returns nothing outside a session.
 
 **Stale messages.** `send`, `edit` and `slice` take the `revision` of the `Shown` event the shell
 acted on. If the view stack has changed since, the message may be meant for a view that is no
@@ -508,8 +526,8 @@ the runtime:
 - In `prepare`, `apply` and `apply_error` an exception is the error `Internal` of that operation.
   If `apply_error` raises while handling an error, the machine fails.
 - In every other hook an exception fails the machine: `Failed` with the error `Internal`. So does
-  a live state that doesn't match the `state` schema, and a `slice` for a list the app core
-  doesn't have.
+  a live state that doesn't match the `state` schema. The one exception is `NoSuchList` from
+  `slice`, which the runtime passes to the caller of `slice`.
 
 Calls and requests:
 - A call carries the id of the request it makes (`call.id`), so the app core can keep what it
@@ -532,6 +550,6 @@ The hooks:
 - `on_close(frame)`
 - `on_external(kind, data)`
 - `on_progress(call, data)`
-- `slice(frame, list, offset, limit)`
+- `slice(frame, list, offset, limit)`: raises `NoSuchList` if the view has no such list
 
 The [Zig library](../README.md) implements this contract in Zig names.

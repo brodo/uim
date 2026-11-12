@@ -148,6 +148,9 @@ pub const Error = error{
     UnknownRequest,
     /// `cancel` for a request whose operation isn't cancellable.
     NotCancellable,
+    /// `slice` for a list the top view's view model doesn't have. The app
+    /// core's `slice` hook returns it; the machine doesn't change.
+    NoSuchList,
 };
 
 /// The project-specific, side-effect-free part of the core. Build one with
@@ -180,7 +183,8 @@ pub const App = struct {
     /// - `apply(call, result) !void`, `applyError(call, err) !void`: the reducers.
     /// - `onProgress(call, data) !void`, `edit(form, fields) !void`, `onExternal(kind, data) !void`.
     /// - `viewModel(arena, frame) !Value`: what the shell renders. Default: `{}`.
-    /// - `slice(arena, frame, list, offset, limit) !Value`: a window of a long list.
+    /// - `slice(arena, frame, list, offset, limit) !Value`: a window of a long list, or
+    ///   `error.NoSuchList` if the view has no such list. Default: `error.NoSuchList`.
     /// - `onOpen(frame) !void`, `onClose(frame) !void`: set up and discard per-view state.
     pub fn of(impl: anytype) App {
         const T = @typeInfo(@TypeOf(impl)).pointer.child;
@@ -481,7 +485,8 @@ pub const Runtime = struct {
     }
 
     /// A window into a long list of the top view's view model. Null if the
-    /// request is stale, or if the app core has no such list (that fails the machine).
+    /// request is stale. `error.NoSuchList` if the app core has no such list;
+    /// any other error of the hook fails the machine.
     pub fn slice(rt: *Runtime, list: []const u8, offset: usize, limit: usize, revision: ?u64) Error!?Value {
         if (revision != null and revision.? != rt.revision) return null;
         if (rt.status != .running) return null;
@@ -489,6 +494,7 @@ pub const Runtime = struct {
         _ = rt.query.reset(.retain_capacity);
         return rt.app.vtable.slice(rt.query.allocator(), rt.app.ptr, frame, list, offset, limit) catch |e| {
             if (e == error.OutOfMemory) return error.OutOfMemory;
+            if (e == error.NoSuchList) return error.NoSuchList;
             _ = try rt.fail("Internal", try rt.scratch.allocator().print("slice: {t}", .{e}));
             return null;
         };
