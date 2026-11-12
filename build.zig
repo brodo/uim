@@ -30,7 +30,7 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run tests");
     const lib_tests = b.addTest(.{ .root_module = uim });
     test_step.dependOn(&b.addRunArtifact(lib_tests).step);
-    for ([_][]const u8{ "test/load_test.zig", "test/runtime_test.zig", "test/oom_test.zig", "test/sim_test.zig" }) |path| {
+    for ([_][]const u8{ "test/load_test.zig", "test/runtime_test.zig", "test/oom_test.zig", "test/sim_test.zig", "test/host_test.zig" }) |path| {
         const tests = b.addTest(.{
             .root_module = b.createModule(.{
                 .root_source_file = b.path(path),

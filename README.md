@@ -14,6 +14,9 @@ The Zig side of the UI machine library ([format](docs/ui-machine-format.md)). It
   `$.payload` and `$.error`
 - `src/sim.zig`: `Simulator`, which sends random messages from one seed and checks invariants
   after each; `World.of(&impl)` wraps what the project tells it; `simulate`, `replay` and `shrink`
+- `src/host.zig`: `Host`, the core thread: a mailbox for messages from any thread, callbacks for
+  events and shell effects, `Executor`s on the threads of an `Io`, and timers for tasks
+- `src/abi.zig`: The C ABI of a core built on `Host`; `Abi(Project)` and `exportAll`
 - `src/json.zig`: Deep copies and equality for `std.json.Value`, and the JSON Schema subset the
   runtime checks with
 - `test/load_test.zig`: What the loader checks: machines with one mistake each, and the problem
@@ -21,6 +24,8 @@ The Zig side of the UI machine library ([format](docs/ui-machine-format.md)). It
 - `test/runtime_test.zig`: Runtime behaviour on small machines; the test acts as the host and
   resolves requests
 - `test/sim_test.zig`: Random sessions on small machines, and planted bugs the simulator must find
+- `test/host_test.zig`: The host and the C ABI on real threads: executors, shell effects,
+  cancelling, timers, queries, and messages from many threads at once
 - `build.zig`: Builds the module `uim` and `uim-gen`; `addMachine` compiles a machine file in the
   build of a project that uses the package
 
@@ -40,8 +45,8 @@ validator doesn't check, such as `pattern` or `maxLength`. The remaining checks 
 
 The runtime has the API of format section 10 in Zig names: `start`, `send`, `edit`, `resolve`,
 `progress`, `cancel`, `notify`, `refresh`, `startTask`, `takeStarted`, `slice`,
-`availableActions`, `isAvailable` and `violatedInvariants`. It is pure and single-threaded; the host
-runs the requests it hands out and reports back with `resolve`.
+`availableActions`, `isAvailable`, `isInFlight` and `violatedInvariants`. It is pure and
+single-threaded; the host runs the requests it hands out and reports back with `resolve`.
 
 - **Data.** Payloads, params, the live state, results and view models are `std.json.Value`.
 - **The app core.** `App.of(&impl)` takes any type and uses the hooks it declares: `state`,
@@ -101,6 +106,38 @@ for (0..50) |seed| if (try uim.sim.simulate(gpa, &maker, seed, 300)) |found| {
     return error.Violation;
 };
 ```
+
+## Host
+
+`Host.create(gpa, io, runtime, options)` starts a core thread that owns the runtime. Its message
+functions (`start`, `send`, `edit`, `resolve`, `progress`, `cancel`, `notify`, `startTask`) copy
+their data, queue it and return; they are safe from any thread, also from inside a callback.
+
+- **Data.** JSON goes in as `Data`: text, which the core thread parses, or a `std.json.Value`.
+- **Events.** `Options.onEvent` gets every `shown`, `rejected`, `finished` and `failed` event on
+  the core thread. What it is handed is valid only during the call. While the machine waits for a
+  blocking request, it gets a `shown` with `busy` set instead of `requested`.
+- **Executors.** `Options.routes` names the executor of an operation. `Executor.of(&impl)` takes
+  any type with `run(job) !Outcome`, which runs on a thread of the `Io` and may block, and
+  optionally `cancel(job)`. A `Job` has the request's `id`, `op`, `payload` and `subject`, an
+  `arena` for the outcome, `progress(data)` and `isCancelled()`. An error from `run` is the error
+  `Internal`; `error.Canceled` is `Cancelled`.
+- **Shell effects.** An operation without a route goes to `Options.onEffect`. The shell reports
+  with `resolve`: `{"result": …}` or `{"error": {"name": …, "cause": …, "data": …}}`.
+- **Timers.** `Options.timers` starts a task at an interval.
+- **Queries.** `slice` waits for the core thread and returns JSON text. Inside a callback it
+  returns `error.WouldDeadlock`.
+- **Wrong calls** end in a `rejected` event; late results, progress and cancels are dropped.
+- **Out of memory.** A message function returns `error.OutOfMemory` and queues nothing. If the
+  core thread runs out, or the caller reports a lost message with `reportOutOfMemory`, the host
+  pushes `failed` with the error `OutOfMemory` once and handles nothing after that.
+- **The allocator** must be thread-safe.
+
+`destroy` handles what is queued, tells the executors to stop and waits for them.
+
+`abi.Abi(Project)` has the same messages as C functions with JSON strings, and
+`abi.exportAll(Project, "app")` exports them as `app_create`, `app_send` and so on. `Project` declares
+`machine`, `create(gpa, io)`, `destroy`, `app`, and optionally `routes`, `timers` and `allocator`.
 
 ## Build
 

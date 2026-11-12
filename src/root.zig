@@ -9,8 +9,11 @@ pub const json = @import("json.zig");
 pub const condition = @import("condition.zig");
 pub const runtime = @import("runtime.zig");
 pub const sim = @import("sim.zig");
+pub const host = @import("host.zig");
+pub const abi = @import("abi.zig");
 pub const Runtime = runtime.Runtime;
 pub const App = runtime.App;
+pub const Host = host.Host;
 
 test {
     _ = machine;
@@ -20,4 +23,6 @@ test {
     _ = condition;
     _ = runtime;
     _ = sim;
+    _ = host;
+    _ = abi;
 }

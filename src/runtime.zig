@@ -399,6 +399,14 @@ pub const Runtime = struct {
         return if (p.request.call.mode == .blocking) &p.request else null;
     }
 
+    /// Is the request still in flight? False once it was resolved or replaced,
+    /// and outside a running session.
+    pub fn isInFlight(rt: *const Runtime, request_id: u64) bool {
+        if (rt.status != .running) return false;
+        if (rt.background.contains(request_id)) return true;
+        return if (rt.pending) |p| p.request.call.id == request_id else false;
+    }
+
     /// Delivers a user action. `revision` is that of the `Shown` event the
     /// user acted on; an action sent for an older view stack is rejected as stale.
     pub fn send(rt: *Runtime, action: []const u8, payload: ?Value, revision: ?u64) Error!Event {

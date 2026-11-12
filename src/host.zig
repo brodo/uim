@@ -1,0 +1,704 @@
+//! The host: drives a `Runtime` from one core thread. Messages from any
+//! thread are queued in a mailbox and handled in arrival order. Events are
+//! pushed to a callback on the core thread, requests go to executors on the
+//! threads of an `Io`, or to the shell as effects.
+//!
+//! Threads: every function of `Host` except `create` and `destroy` may be
+//! called from any thread, also from inside a callback; `slice` waits for the
+//! core thread, so it must not be called from inside one. The allocator must
+//! be thread-safe. Between `create` and `destroy` only the core thread touches
+//! the runtime and the app core.
+//!
+//! Memory: what a callback is handed is valid only during the callback.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const ArenaAllocator = std.heap.ArenaAllocator;
+const Io = std.Io;
+const Value = std.json.Value;
+const m = @import("machine.zig");
+const json = @import("json.zig");
+const rt_mod = @import("runtime.zig");
+const Runtime = rt_mod.Runtime;
+const Event = rt_mod.Event;
+const Request = rt_mod.Request;
+const Outcome = rt_mod.Outcome;
+const OpError = rt_mod.OpError;
+
+/// JSON that crosses into the core thread: as text, which the core thread
+/// parses, or as a value. Either is copied when the message is queued.
+pub const Data = union(enum) {
+    none,
+    text: []const u8,
+    value: Value,
+
+    fn copy(data: Data, a: Allocator) Allocator.Error!Data {
+        return switch (data) {
+            .none => .none,
+            .text => |t| .{ .text = try a.dupe(u8, t) },
+            .value => |v| .{ .value = try json.clone(a, v) },
+        };
+    }
+
+    /// Null for `none`. Text is parsed into `a`.
+    fn parse(data: Data, a: Allocator) error{ OutOfMemory, InvalidJson }!?Value {
+        return switch (data) {
+            .none => null,
+            .value => |v| v,
+            .text => |t| std.json.parseFromSliceLeaky(Value, a, t, .{}) catch |e| switch (e) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.InvalidJson,
+            },
+        };
+    }
+};
+
+/// One request on its way through an executor. `run` gets it on a worker
+/// thread and may use every field but `host`'s internals.
+pub const Job = struct {
+    id: u64,
+    op: []const u8,
+    payload: Value,
+    /// What the request acts on, as the app core named it.
+    subject: Value,
+    /// Lives as long as the job. The outcome `run` returns is allocated here.
+    arena: Allocator,
+    io: Io,
+    host: *Host,
+    executor: ?Executor,
+    cancelled: std.atomic.Value(bool) = .init(false),
+    outcome: Outcome = undefined,
+    done: Message,
+    arena_state: ArenaAllocator,
+
+    /// The request was cancelled or replaced, or the host is shutting down.
+    /// The executor should stop and return; what it returns is then ignored,
+    /// except after `cancel`, where it resolves the request.
+    pub fn isCancelled(job: *const Job) bool {
+        return job.cancelled.load(.acquire);
+    }
+
+    /// Reports progress. A report is dropped if memory runs out.
+    pub fn progress(job: *Job, data: Value) void {
+        job.host.progress(job.id, .{ .value = data }) catch return;
+    }
+
+    fn cancel(job: *Job) void {
+        if (job.cancelled.swap(true, .acq_rel)) return;
+        if (job.executor) |e| e.vtable.cancel(e.ptr, job);
+    }
+};
+
+/// Runs requests. `run` is called on a worker thread and may block. `cancel`
+/// is called from another thread while `run` is running, at most once per
+/// job, and must not block.
+pub const Executor = struct {
+    ptr: *anyopaque,
+    vtable: *const VTable,
+
+    pub const VTable = struct {
+        run: *const fn (*anyopaque, *Job) Outcome,
+        cancel: *const fn (*anyopaque, *Job) void,
+    };
+
+    /// Wraps a pointer to an implementation. It declares
+    /// `run(job: *Job) !Outcome`, and may declare `cancel(job: *Job) void`.
+    /// An error from `run` is the error `Internal` of the operation;
+    /// `error.Canceled` is the error `Cancelled`.
+    pub fn of(impl: anytype) Executor {
+        const T = @typeInfo(@TypeOf(impl)).pointer.child;
+        const Wrap = struct {
+            fn self(p: *anyopaque) *T {
+                return @ptrCast(@alignCast(p));
+            }
+            fn run(p: *anyopaque, job: *Job) Outcome {
+                return self(p).run(job) catch |e| .{ .failure = if (e == error.Canceled)
+                    .{ .name = "Cancelled" }
+                else
+                    .{ .name = "Internal", .cause = @errorName(e) } };
+            }
+            fn cancel(p: *anyopaque, job: *Job) void {
+                if (@hasDecl(T, "cancel")) self(p).cancel(job);
+            }
+            const vtable: VTable = .{ .run = run, .cancel = cancel };
+        };
+        return .{ .ptr = impl, .vtable = &Wrap.vtable };
+    }
+};
+
+/// The executor for an operation.
+pub const Route = struct {
+    op: []const u8,
+    executor: Executor,
+};
+
+/// Starts a task every so often, for as long as the host lives.
+pub const Timer = struct {
+    task: []const u8,
+    every: Io.Duration,
+};
+
+pub const Options = struct {
+    /// Operations without a route are shell effects.
+    routes: []const Route = &.{},
+    timers: []const Timer = &.{},
+    /// Passed to the callbacks.
+    ctx: ?*anyopaque = null,
+    /// Called on the core thread with `shown`, `rejected`, `finished` and
+    /// `failed` events, never with `requested`.
+    onEvent: *const fn (ctx: ?*anyopaque, event: Event) void,
+    /// Called on the core thread with a shell effect to run. The shell
+    /// reports back with `resolve`. Without it, a shell effect fails as
+    /// `Internal`.
+    onEffect: ?*const fn (ctx: ?*anyopaque, request: *const Request) void = null,
+};
+
+const Message = struct {
+    next: ?*Message = null,
+    body: Body,
+    /// Owns the message and what its body points to. Null for a message that
+    /// is part of something else.
+    arena: ?ArenaAllocator = null,
+
+    const Body = union(enum) {
+        start,
+        send: struct { action: []const u8, payload: Data, revision: ?u64 },
+        edit: struct { form: []const u8, fields: Data, revision: ?u64 },
+        resolve: struct { id: u64, outcome: Data },
+        progress: struct { id: u64, data: Data },
+        cancel: u64,
+        notify: struct { kind: []const u8, data: Data },
+        start_task: m.Index,
+        done: *Job,
+        slice: *Query,
+        out_of_memory,
+        stop,
+    };
+};
+
+const Query = struct {
+    list: []const u8,
+    offset: usize,
+    limit: usize,
+    revision: ?u64,
+    gpa: Allocator,
+    result: Allocator.Error!?[:0]u8 = null,
+    done: Io.Event = .unset,
+    message: Message,
+};
+
+/// Messages in arrival order. Queuing never fails and never waits for the
+/// core thread.
+const Mailbox = struct {
+    mutex: Io.Mutex = .init,
+    filled: Io.Condition = .init,
+    head: ?*Message = null,
+    tail: ?*Message = null,
+
+    fn push(mb: *Mailbox, io: Io, msg: *Message) void {
+        msg.next = null;
+        mb.mutex.lockUncancelable(io);
+        if (mb.tail) |t| t.next = msg else mb.head = msg;
+        mb.tail = msg;
+        mb.mutex.unlock(io);
+        mb.filled.signal(io);
+    }
+
+    /// Waits for a message.
+    fn pop(mb: *Mailbox, io: Io) *Message {
+        mb.mutex.lockUncancelable(io);
+        defer mb.mutex.unlock(io);
+        while (mb.head == null) mb.filled.waitUncancelable(io, &mb.mutex);
+        return mb.take().?;
+    }
+
+    /// The next message if there is one. The caller holds the mutex or is the only thread left.
+    fn take(mb: *Mailbox) ?*Message {
+        const msg = mb.head orelse return null;
+        mb.head = msg.next;
+        if (mb.head == null) mb.tail = null;
+        return msg;
+    }
+};
+
+/// The host whose core thread this is.
+threadlocal var on_core_thread_of: ?*const Host = null;
+
+pub const Host = struct {
+    gpa: Allocator,
+    io: Io,
+    runtime: *Runtime,
+    options: Options,
+    /// The executor of each operation, by its index; null for a shell effect.
+    executors: []const ?Executor,
+    mailbox: Mailbox = .{},
+    /// Requests an executor is running, by id. Core thread only.
+    jobs: std.AutoArrayHashMapUnmanaged(u64, *Job) = .empty,
+    /// The executors' and the timers' threads.
+    group: Io.Group = .init,
+    core: Io.Future(void) = undefined,
+    /// Holds what one message needs; reset when the next one starts.
+    scratch: ArenaAllocator,
+    /// Memory ran out: nothing is handled any more.
+    dead: bool = false,
+    lost_a_message: std.atomic.Value(bool) = .init(false),
+    out_of_memory: Message = .{ .body = .out_of_memory },
+    stop: Message = .{ .body = .stop },
+
+    pub const CreateError = Allocator.Error || Io.ConcurrentError || error{ UnknownOperation, UnknownTask };
+
+    /// Starts the core thread and the timers. `runtime` must not have been
+    /// started, and must outlive the host.
+    pub fn create(gpa: Allocator, io: Io, runtime: *Runtime, options: Options) CreateError!*Host {
+        const machine = runtime.machine;
+        const executors = try gpa.alloc(?Executor, machine.operations.len);
+        errdefer gpa.free(executors);
+        @memset(executors, null);
+        for (options.routes) |route| {
+            const op = indexOf(machine.operations, route.op) orelse return error.UnknownOperation;
+            executors[op] = route.executor;
+        }
+        for (options.timers) |timer| _ = indexOf(machine.tasks, timer.task) orelse return error.UnknownTask;
+
+        const host = try gpa.create(Host);
+        errdefer gpa.destroy(host);
+        host.* = .{
+            .gpa = gpa,
+            .io = io,
+            .runtime = runtime,
+            .options = options,
+            .executors = executors,
+            .scratch = .init(gpa),
+        };
+        host.core = try io.concurrent(run, .{host});
+        errdefer host.shutDown();
+        for (options.timers) |timer| {
+            const task = indexOf(machine.tasks, timer.task).?;
+            try host.group.concurrent(io, tick, .{ host, task, timer.every });
+        }
+        return host;
+    }
+
+    /// Stops the core thread once it has handled the messages queued so far,
+    /// then waits for the executors, which are told to stop. No callback runs
+    /// after it returns.
+    pub fn destroy(host: *Host) void {
+        host.shutDown();
+        host.gpa.free(host.executors);
+        host.gpa.destroy(host);
+    }
+
+    fn shutDown(host: *Host) void {
+        host.mailbox.push(host.io, &host.stop);
+        host.core.await(host.io);
+        for (host.jobs.values()) |job| job.cancel();
+        host.group.cancel(host.io);
+        while (host.mailbox.take()) |msg| switch (msg.body) {
+            .slice => |q| q.done.set(host.io),
+            else => host.release(msg),
+        };
+        for (host.jobs.values()) |job| host.freeJob(job);
+        host.jobs.deinit(host.gpa);
+        host.scratch.deinit();
+    }
+
+    // ---- messages; safe from any thread ----
+
+    /// Begins the session.
+    pub fn start(host: *Host) Allocator.Error!void {
+        const msg, _ = try host.newMessage();
+        host.post(msg, .start);
+    }
+
+    /// Delivers a user action. `revision` is that of the `shown` event the user acted on.
+    pub fn send(host: *Host, action: []const u8, payload: Data, revision: ?u64) Allocator.Error!void {
+        const msg, const a = try host.newMessage();
+        errdefer host.release(msg);
+        host.post(msg, .{ .send = .{
+            .action = try a.dupe(u8, action),
+            .payload = try payload.copy(a),
+            .revision = revision,
+        } });
+    }
+
+    /// Reports edited form fields.
+    pub fn edit(host: *Host, form: []const u8, fields: Data, revision: ?u64) Allocator.Error!void {
+        const msg, const a = try host.newMessage();
+        errdefer host.release(msg);
+        host.post(msg, .{ .edit = .{
+            .form = try a.dupe(u8, form),
+            .fields = try fields.copy(a),
+            .revision = revision,
+        } });
+    }
+
+    /// Reports the outcome of a shell effect: `{"result": …}` or
+    /// `{"error": {"name": …, "cause": …, "data": …}}`. Anything else fails
+    /// the request as `Internal`.
+    pub fn resolve(host: *Host, request_id: u64, outcome: Data) Allocator.Error!void {
+        const msg, const a = try host.newMessage();
+        errdefer host.release(msg);
+        host.post(msg, .{ .resolve = .{ .id = request_id, .outcome = try outcome.copy(a) } });
+    }
+
+    /// Reports progress of a request in flight.
+    pub fn progress(host: *Host, request_id: u64, data: Data) Allocator.Error!void {
+        const msg, const a = try host.newMessage();
+        errdefer host.release(msg);
+        host.post(msg, .{ .progress = .{ .id = request_id, .data = try data.copy(a) } });
+    }
+
+    /// Asks to cancel a request in flight. Its executor is told.
+    pub fn cancel(host: *Host, request_id: u64) Allocator.Error!void {
+        const msg, _ = try host.newMessage();
+        host.post(msg, .{ .cancel = request_id });
+    }
+
+    /// Reports a change from outside, such as a file watcher.
+    pub fn notify(host: *Host, kind: []const u8, data: Data) Allocator.Error!void {
+        const msg, const a = try host.newMessage();
+        errdefer host.release(msg);
+        host.post(msg, .{ .notify = .{ .kind = try a.dupe(u8, kind), .data = try data.copy(a) } });
+    }
+
+    /// Starts a background task. Nothing is reported if it can't start now.
+    pub fn startTask(host: *Host, task: []const u8) (Allocator.Error || error{UnknownTask})!void {
+        const index = indexOf(host.runtime.machine.tasks, task) orelse return error.UnknownTask;
+        const msg, _ = try host.newMessage();
+        host.post(msg, .{ .start_task = index });
+    }
+
+    /// For a caller that can't report a failed message call: the host fails
+    /// with `OutOfMemory`, as it does when the core thread runs out of memory.
+    pub fn reportOutOfMemory(host: *Host) void {
+        if (host.lost_a_message.swap(true, .acq_rel)) return;
+        host.mailbox.push(host.io, &host.out_of_memory);
+    }
+
+    // ---- queries; they wait for the core thread ----
+
+    pub const SliceError = Allocator.Error || error{WouldDeadlock};
+
+    /// A window into a long list of the top view's view model, as JSON text
+    /// allocated with `gpa`. Null if the request is stale, the view has no
+    /// such list or no session runs. `error.WouldDeadlock` inside a callback.
+    pub fn slice(
+        host: *Host,
+        gpa: Allocator,
+        list: []const u8,
+        offset: usize,
+        limit: usize,
+        revision: ?u64,
+    ) SliceError!?[:0]u8 {
+        if (on_core_thread_of == host) return error.WouldDeadlock;
+        var query: Query = .{
+            .list = list,
+            .offset = offset,
+            .limit = limit,
+            .revision = revision,
+            .gpa = gpa,
+            .message = .{ .body = undefined },
+        };
+        query.message.body = .{ .slice = &query };
+        host.mailbox.push(host.io, &query.message);
+        query.done.waitUncancelable(host.io);
+        return query.result;
+    }
+
+    // ---- the core thread ----
+
+    fn run(host: *Host) void {
+        on_core_thread_of = host;
+        defer on_core_thread_of = null;
+        while (true) {
+            const msg = host.mailbox.pop(host.io);
+            const last = msg.body == .stop;
+            _ = host.scratch.reset(.retain_capacity);
+            // Handling a message that is part of a job or a query may free it.
+            const owned = msg.arena != null;
+            host.handle(msg) catch host.die();
+            if (owned) host.release(msg);
+            if (last) return;
+        }
+    }
+
+    fn die(host: *Host) void {
+        if (host.dead) return;
+        host.dead = true;
+        host.options.onEvent(host.options.ctx, .{ .failed = .{
+            .name = "OutOfMemory",
+            .cause = "the host ran out of memory",
+        } });
+    }
+
+    fn handle(host: *Host, msg: *Message) Allocator.Error!void {
+        const rt = host.runtime;
+        const a = host.scratch.allocator();
+        if (host.dead) return switch (msg.body) {
+            .slice => |q| q.done.set(host.io),
+            .done => |job| host.forget(job),
+            else => {},
+        };
+        switch (msg.body) {
+            .stop => return,
+            .out_of_memory => return host.die(),
+            .start => try host.deliver("start", rt.start()),
+            .send => |s| {
+                const payload = s.payload.parse(a) catch |e| return host.refuse(s.action, e);
+                try host.deliver(s.action, rt.send(s.action, payload, s.revision));
+            },
+            .edit => |e| {
+                const label = try a.print("edit:{s}", .{e.form});
+                const fields = e.fields.parse(a) catch |err| return host.refuse(label, err);
+                try host.deliver(label, rt.edit(e.form, fields orelse json.emptyObject(), e.revision));
+            },
+            .notify => |n| {
+                const label = try a.print("notify:{s}", .{n.kind});
+                const data = n.data.parse(a) catch |e| return host.refuse(label, e);
+                try host.deliver(label, rt.notify(n.kind, data orelse .null));
+            },
+            .progress => |p| {
+                if (!rt.isInFlight(p.id)) return;
+                // A report that isn't JSON is dropped; the request goes on.
+                const data = p.data.parse(a) catch |e| switch (e) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.InvalidJson => return,
+                };
+                try host.deliver("progress", rt.progress(p.id, data orelse .null));
+            },
+            .resolve => |r| {
+                if (!rt.isInFlight(r.id)) return;
+                const label = try a.print("resolve:{d}", .{r.id});
+                if (host.jobs.contains(r.id)) return host.reject(label, "an executor runs this request");
+                try host.deliver(label, rt.resolve(r.id, try outcomeOf(a, r.outcome)));
+            },
+            .cancel => |id| {
+                const label = try a.print("cancel:{d}", .{id});
+                const request = rt.cancel(id) catch |e| switch (e) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return host.reject(label, reasonOf(e)),
+                };
+                if (request == null) return;
+                if (host.jobs.get(id)) |job| job.cancel();
+                try host.deliver(label, rt.refresh());
+            },
+            .start_task => |task| {
+                // A task that can't start now is not the shell's business.
+                const event = rt.startTask(task) catch |e| switch (e) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return,
+                };
+                if (event != .rejected) try host.emit(event);
+            },
+            .done => |job| {
+                defer host.forget(job);
+                if (rt.isInFlight(job.id)) try host.deliver("resolve", rt.resolve(job.id, job.outcome));
+            },
+            .slice => |q| {
+                defer q.done.set(host.io);
+                q.result = host.answer(q);
+            },
+        }
+        // Work nobody waits for any more is told to stop.
+        for (host.jobs.values()) |job| if (!rt.isInFlight(job.id)) job.cancel();
+    }
+
+    /// Hands on what the runtime made of a message. A call that broke the
+    /// runtime's contract is rejected.
+    fn deliver(host: *Host, label: []const u8, result: rt_mod.Error!Event) Allocator.Error!void {
+        const event = result catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return host.reject(label, reasonOf(e)),
+        };
+        try host.emit(event);
+    }
+
+    /// Runs the requests the message made and pushes its event. A request the
+    /// machine waits for becomes a `shown` event with `busy` set.
+    fn emit(host: *Host, first: Event) Allocator.Error!void {
+        const rt = host.runtime;
+        var event = first;
+        if (event == .requested) {
+            try host.dispatch(event.requested);
+            event = rt.refresh() catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => unreachable, // a session that made a request has started
+            };
+        }
+        const started = rt.takeStarted() catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => unreachable, // it only allocates
+        };
+        for (started) |request| try host.dispatch(request);
+        // With no view open yet, there is nothing to show while it waits.
+        if (event != .requested) host.options.onEvent(host.options.ctx, event);
+    }
+
+    fn reject(host: *Host, label: []const u8, reason: []const u8) void {
+        host.options.onEvent(host.options.ctx, .{ .rejected = .{
+            .action = label,
+            .reason = reason,
+            .shown = host.runtime.last_shown,
+        } });
+    }
+
+    fn refuse(host: *Host, label: []const u8, e: error{ OutOfMemory, InvalidJson }) Allocator.Error!void {
+        switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidJson => host.reject(label, "invalid JSON"),
+        }
+    }
+
+    fn answer(host: *Host, q: *const Query) Allocator.Error!?[:0]u8 {
+        const rt = host.runtime;
+        const failed_before = rt.status == .failed;
+        const window = rt.slice(q.list, q.offset, q.limit, q.revision) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+        // A `slice` hook that broke its contract fails the machine.
+        if (!failed_before and rt.status == .failed) host.options.onEvent(host.options.ctx, .{ .failed = rt.failed });
+        var out: Io.Writer.Allocating = .init(q.gpa);
+        defer out.deinit();
+        std.json.Stringify.value(window orelse return null, .{}, &out.writer) catch return error.OutOfMemory;
+        const text = try out.toOwnedSliceSentinel(0);
+        return text;
+    }
+
+    // ---- requests ----
+
+    /// Passes a request on: to its executor on a worker thread, or to the shell.
+    fn dispatch(host: *Host, request: *const Request) Allocator.Error!void {
+        const executor = host.executors[request.call.op] orelse {
+            if (host.options.onEffect) |onEffect| return onEffect(host.options.ctx, request);
+            return host.failLater(request, "no executor and no shell runs this operation");
+        };
+        const job = try host.newJob(request, executor);
+        host.group.concurrent(host.io, work, .{job}) catch {
+            job.outcome = .{ .failure = .{ .name = "Internal", .cause = "no thread to run the executor on" } };
+            host.mailbox.push(host.io, &job.done);
+        };
+    }
+
+    /// Fails a request once the current message is handled.
+    fn failLater(host: *Host, request: *const Request, cause: []const u8) Allocator.Error!void {
+        const job = try host.newJob(request, null);
+        job.outcome = .{ .failure = .{ .name = "Internal", .cause = cause } };
+        host.mailbox.push(host.io, &job.done);
+    }
+
+    /// On a worker thread.
+    fn work(job: *Job) void {
+        const executor = job.executor.?;
+        job.outcome = executor.vtable.run(executor.ptr, job);
+        // The core thread may free the job as soon as it is queued.
+        job.host.mailbox.push(job.io, &job.done);
+    }
+
+    /// On a timer's thread.
+    fn tick(host: *Host, task: m.Index, every: Io.Duration) Io.Cancelable!void {
+        while (true) {
+            try host.io.sleep(every, .awake);
+            // A tick is skipped if memory runs out.
+            const msg, _ = host.newMessage() catch continue;
+            host.post(msg, .{ .start_task = task });
+        }
+    }
+
+    /// The executor works on a copy: the runtime frees a request that a newer one replaced.
+    fn newJob(host: *Host, request: *const Request, executor: ?Executor) Allocator.Error!*Job {
+        const job = try host.gpa.create(Job);
+        job.* = .{
+            .id = request.call.id,
+            .op = request.call.op_name, // the machine's, which outlives the host
+            .payload = undefined,
+            .subject = undefined,
+            .arena = undefined,
+            .io = host.io,
+            .host = host,
+            .executor = executor,
+            .done = .{ .body = .{ .done = job } },
+            .arena_state = .init(host.gpa),
+        };
+        errdefer host.freeJob(job);
+        job.arena = job.arena_state.allocator();
+        job.payload = try json.clone(job.arena, request.payload);
+        job.subject = try json.clone(job.arena, request.subject);
+        try host.jobs.put(host.gpa, job.id, job);
+        return job;
+    }
+
+    fn forget(host: *Host, job: *Job) void {
+        _ = host.jobs.swapRemove(job.id);
+        host.freeJob(job);
+    }
+
+    fn freeJob(host: *Host, job: *Job) void {
+        job.arena_state.deinit();
+        host.gpa.destroy(job);
+    }
+
+    // ---- message memory ----
+
+    /// A message and the allocator for what its body points to.
+    fn newMessage(host: *Host) Allocator.Error!struct { *Message, Allocator } {
+        const msg = try host.gpa.create(Message);
+        msg.* = .{ .body = undefined, .arena = .init(host.gpa) };
+        return .{ msg, msg.arena.?.allocator() };
+    }
+
+    fn post(host: *Host, msg: *Message, body: Message.Body) void {
+        msg.body = body;
+        host.mailbox.push(host.io, msg);
+    }
+
+    fn release(host: *Host, msg: *Message) void {
+        if (msg.arena) |*arena| {
+            arena.deinit();
+            host.gpa.destroy(msg);
+        }
+    }
+};
+
+/// The index of the operation or task called `name`.
+fn indexOf(items: anytype, name: []const u8) ?m.Index {
+    for (items, 0..) |item, i| if (std.mem.eql(u8, item.name, name)) return @intCast(i);
+    return null;
+}
+
+fn reasonOf(e: rt_mod.Error) []const u8 {
+    return switch (e) {
+        error.OutOfMemory => unreachable, // handled by the caller
+        error.AlreadyStarted => "the session has already started",
+        error.NotRunning => "no session is running",
+        error.UnknownRequest => "no such request",
+        error.NotCancellable => "the operation can't be cancelled",
+        error.NoSuchList => "no such list",
+    };
+}
+
+/// Reads the outcome a shell reports for an effect.
+fn outcomeOf(a: Allocator, data: Data) Allocator.Error!Outcome {
+    const malformed: Outcome = .{ .failure = .{
+        .name = "Internal",
+        .cause = "the outcome is neither {\"result\": …} nor {\"error\": {\"name\": …}}",
+    } };
+    const doc = data.parse(a) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidJson => return malformed,
+    } orelse return malformed;
+    if (doc != .object) return malformed;
+    if (doc.object.get("error")) |err| {
+        if (err != .object or doc.object.count() != 1) return malformed;
+        const name = err.object.get("name") orelse return malformed;
+        const cause = err.object.get("cause") orelse Value{ .string = "" };
+        if (name != .string or cause != .string) return malformed;
+        return .{ .failure = .{
+            .name = name.string,
+            .cause = cause.string,
+            .data = err.object.get("data") orelse .null,
+        } };
+    }
+    if (doc.object.count() != 1) return malformed;
+    return .{ .result = doc.object.get("result") orelse return malformed };
+}
