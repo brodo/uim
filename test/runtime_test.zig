@@ -23,7 +23,7 @@ const expectEqualStrings = std.testing.expectEqualStrings;
 /// A machine file with the standard live state and `start: Home`; `body` adds the rest.
 fn doc(comptime body: []const u8) []const u8 {
     return
-    \\{"format": "gitdesk-ui-machine/1", "start": "Home",
+    \\{"format": "ui-machine/1", "start": "Home",
     \\ "state": {"type": "object", "properties": {
     \\   "ok": {"type": "boolean"},
     \\   "forms": {"type": "object", "properties": {"F": {"type": "object"}}}}},

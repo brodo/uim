@@ -11,7 +11,7 @@ const Value = std.json.Value;
 const ObjectMap = std.json.ObjectMap;
 const m = @import("machine.zig");
 
-pub const format_name = "gitdesk-ui-machine/1";
+pub const format_name = "ui-machine/1";
 
 /// Problems found in a machine file, each as "location: message".
 pub const Diagnostics = struct {
@@ -778,7 +778,7 @@ fn isVariable(s: []const u8) bool {
 test "reports unknown targets, missing forms and misplaced then" {
     const bad =
         \\{
-        \\  "format": "gitdesk-ui-machine/1",
+        \\  "format": "ui-machine/1",
         \\  "start": "Nowhere",
         \\  "state": {},
         \\  "views": { "D": { "kind": "dialog", "form": "Missing", "actions": {
@@ -810,7 +810,7 @@ test "reports unknown targets, missing forms and misplaced then" {
 test "refuses schema keywords the validator doesn't check" {
     const bad =
         \\{
-        \\  "format": "gitdesk-ui-machine/1",
+        \\  "format": "ui-machine/1",
         \\  "start": "Main",
         \\  "state": { "type": "object", "properties": { "n": { "type": "string", "pattern": "^a" } } },
         \\  "$defs": { "Name": { "type": "string", "maxLength": 3 } },
@@ -844,7 +844,7 @@ test "refuses schema keywords the validator doesn't check" {
 test "refuses reserved state names and a view that requires itself" {
     const bad =
         \\{
-        \\  "format": "gitdesk-ui-machine/1",
+        \\  "format": "ui-machine/1",
         \\  "start": "Main",
         \\  "state": { "type": "object", "properties": { "ok": { "type": "boolean" }, "error": {} } },
         \\  "views": { "Main": { "kind": "main",

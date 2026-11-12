@@ -341,7 +341,7 @@ fn writeQuoted(bytes: []const u8, w: *Writer) Writer.Error!void {
 test "generates a parseable table for a minimal machine" {
     const minimal =
         \\{
-        \\  "format": "gitdesk-ui-machine/1",
+        \\  "format": "ui-machine/1",
         \\  "start": "Op.Load",
         \\  "state": { "type": "object", "properties": { "forms": { "properties": { "F": {} } } } },
         \\  "views": {
