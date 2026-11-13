@@ -6,6 +6,8 @@
 //! Indices (`u16`) point into the slices of the same `Machine`; the generated
 //! enums have the same order, so `@backingInt(View.X)` is the index of view X.
 
+const cstruct = @import("cstruct.zig");
+
 pub const Index = u16;
 
 pub const Machine = struct {
@@ -137,6 +139,10 @@ pub const Schema = struct {
     /// Property names of an object schema (after resolving a top-level `$ref`).
     properties: []const []const u8 = &.{},
     required: []const []const u8 = &.{},
+    /// The C struct its values cross the C ABI as. Null if they cross as JSON
+    /// text: the schema is outside what `uim-gen` makes structs of, or the
+    /// machine was loaded rather than generated.
+    layout: ?*const cstruct.Struct = null,
 };
 
 pub const Condition = union(enum) {

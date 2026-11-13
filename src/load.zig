@@ -11,6 +11,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 const ObjectMap = std.json.ObjectMap;
+const ziggy = @import("ziggy");
 const m = @import("machine.zig");
 const check = @import("check.zig");
 
@@ -40,22 +41,106 @@ pub const Diagnostics = struct {
 
 pub const Error = error{ InvalidMachine, OutOfMemory };
 
-/// Loads the machine in `json_text`. Everything it returns is allocated in
-/// `arena`. On `error.InvalidMachine` the problems are in `diags`.
-pub fn load(arena: Allocator, json_text: []const u8, source_name: []const u8, diags: *Diagnostics) Error!m.Machine {
-    const root = std.json.parseFromSliceLeaky(Value, arena, json_text, .{
-        .duplicate_field_behavior = .@"error",
-    }) catch |err| {
-        try diags.add("{s}: not valid JSON ({t})", .{ source_name, err });
-        return error.InvalidMachine;
-    };
+/// Loads the machine in `text`, which is Ziggy. Everything it returns is
+/// allocated in `arena`. On `error.InvalidMachine` the problems are in `diags`.
+pub fn load(arena: Allocator, text: []const u8, source_name: []const u8, diags: *Diagnostics) Error!m.Machine {
     const before = diags.messages.items.len;
+    const root = try parse(arena, text, source_name, diags);
+    if (diags.messages.items.len != before) return error.InvalidMachine;
     var l: Loader = .{ .arena = arena, .diags = diags, .source_name = source_name };
     const result = try l.run(root);
     if (root == .object) try check.run(arena, root, result, source_name, diags, before);
     if (diags.messages.items.len != before) return error.InvalidMachine;
     return result;
 }
+
+/// Parses the Ziggy document `text` into the tree the loader and the checker
+/// walk. A struct and a dictionary both become an object. At the root `defs`
+/// stands for `$defs`, which a struct field can't be called. On
+/// `error.InvalidMachine` the problems are in `diags`.
+pub fn parse(arena: Allocator, text: []const u8, source_name: []const u8, diags: *Diagnostics) Error!Value {
+    const src = try arena.allocSentinel(u8, text.len, 0);
+    @memcpy(src, text);
+    var meta: ziggy.Deserializer.Meta = .{
+        .error_loc = .zero,
+        .missing_field_name = "",
+        .doc = .{ .lines = 0, .end = 0 },
+    };
+    const doc = ziggy.deserializeLeaky(ziggy.Dynamic, arena, src, &meta, .{}) catch |err| {
+        const what = switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.UnexpectedToken, error.UnexpectedValue => "unexpected",
+            error.DuplicateField => "duplicate key",
+            error.Overflow => "integer out of range",
+            error.InvalidEscapeSequence => "invalid escape sequence",
+            error.InvalidControlByte => "control character in a string",
+            error.InvalidUtf8 => "invalid UTF-8",
+            else => @errorName(err),
+        };
+        const at = meta.error_loc.getSelection(src).start;
+        const token = meta.error_loc.slice(src);
+        if (token.len == 0) {
+            try diags.add("{s}:{d}:{d}: not valid Ziggy: {s} end of file", .{ source_name, at.line, at.col, what });
+        } else {
+            try diags.add("{s}:{d}:{d}: not valid Ziggy: {s} '{s}'", .{ source_name, at.line, at.col, what, token });
+        }
+        return error.InvalidMachine;
+    };
+    var c: Converter = .{ .arena = arena, .diags = diags, .source_name = source_name };
+    return c.value(doc, "$", true);
+}
+
+/// Turns a Ziggy value into a JSON value and reports what JSON can't hold.
+const Converter = struct {
+    arena: Allocator,
+    diags: *Diagnostics,
+    source_name: []const u8,
+
+    fn fail(c: *Converter, comptime fmt: []const u8, args: anytype, at: []const u8) Allocator.Error!void {
+        const message = try c.arena.print(fmt, args);
+        try c.diags.add("{s}: {s}: {s}", .{ c.source_name, at, message });
+    }
+
+    fn value(c: *Converter, v: ziggy.Dynamic, at: []const u8, is_root: bool) Error!Value {
+        switch (v) {
+            .null => return .null,
+            .bool => |b| return .{ .bool = b },
+            .integer => |n| return .{ .integer = n },
+            .float => |f| {
+                if (!std.math.isFinite(f)) try c.fail("a number can't be nan or inf", .{}, at);
+                return .{ .float = f };
+            },
+            .bytes => |s| return .{ .string = s },
+            .array => |items| {
+                var list: std.json.Array = try .initCapacity(c.arena, items.len);
+                for (items, 0..) |item, i|
+                    list.appendAssumeCapacity(try c.value(item, try c.arena.print("{s}[{d}]", .{ at, i }), false));
+                return .{ .array = list };
+            },
+            .kv => |kv| {
+                var obj: ObjectMap = .empty;
+                try obj.ensureTotalCapacity(c.arena, kv.fields.count());
+                for (kv.fields.keys(), kv.fields.values()) |name, child| {
+                    const key = if (is_root and std.mem.eql(u8, name, "defs")) "$defs" else name;
+                    if (obj.contains(key)) try c.fail("\"defs\" and \"$defs\" are the same key", .{}, at);
+                    // Ziggy hands out a dictionary's keys as they are written.
+                    if (std.mem.indexOfScalar(u8, key, '\\') != null)
+                        try c.fail("the key \"{s}\" has an escape sequence; keys can't have them", .{key}, at);
+                    obj.putAssumeCapacity(key, try c.value(child, try c.arena.print("{s}.{s}", .{ at, key }), false));
+                }
+                return .{ .object = obj };
+            },
+            .@"enum" => |tag| {
+                try c.fail("the enum literal .{s} is not supported; write \"{s}\"", .{ tag, tag }, at);
+                return .null;
+            },
+            .@"union" => |u| {
+                try c.fail("the tagged union .{s}(...) is not supported", .{u.tag}, at);
+                return .null;
+            },
+        }
+    }
+};
 
 const Namespace = enum {
     view,
@@ -74,9 +159,8 @@ const Namespace = enum {
 const NameRef = struct { ns: Namespace, index: usize };
 
 const top_level_keys = [_][]const u8{
-    "$schema",    "format",     "comment", "start", "state",  "$defs",
-    "errors",     "invariants", "global",  "views", "routes", "tasks",
-    "operations",
+    "format",     "comment", "start", "state",  "$defs", "errors",
+    "invariants", "global",  "views", "routes", "tasks", "operations",
 };
 const view_keys = [_][]const u8{ "kind", "comment", "form", "global", "params", "requires", "actions" };
 const action_keys = [_][]const u8{ "do", "then", "when", "validForm", "payload", "params", "drop", "comment" };
@@ -156,7 +240,7 @@ const Loader = struct {
             .defs = "{}",
         };
         if (root != .object) {
-            try l.fail("the machine must be a JSON object", .{}, "$");
+            try l.fail("the machine must be an object", .{}, "$");
             return result;
         }
         const top = root.object;
@@ -796,20 +880,18 @@ fn isVariable(s: []const u8) bool {
 
 test "reports unknown targets, missing forms and misplaced then" {
     const bad =
-        \\{
-        \\  "format": "ui-machine/1",
-        \\  "start": "Nowhere",
-        \\  "state": {},
-        \\  "views": { "D": { "kind": "dialog", "form": "Missing", "actions": {
-        \\    "go": { "do": "back", "then": "back", "validForm": true } } } },
-        \\  "operations": {}
-        \\}
+        \\.format = "ui-machine/1",
+        \\.start = "Nowhere",
+        \\.state = {},
+        \\.views = { "D": .{ .kind = "dialog", .form = "Missing", .actions = {
+        \\  "go": .{ .do = "back", .then = "back", .validForm = true } } } },
+        \\.operations = {}
     ;
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var diags: Diagnostics = .init(std.testing.allocator);
     defer diags.deinit();
-    try std.testing.expectError(error.InvalidMachine, load(arena.allocator(), bad, "test.json", &diags));
+    try std.testing.expectError(error.InvalidMachine, load(arena.allocator(), bad, "test.ziggy", &diags));
     const expected = [_][]const u8{
         "unknown target \"Nowhere\"",
         "form \"Missing\" is not declared",
@@ -828,21 +910,19 @@ test "reports unknown targets, missing forms and misplaced then" {
 
 test "refuses schema keywords the validator doesn't check" {
     const bad =
-        \\{
-        \\  "format": "ui-machine/1",
-        \\  "start": "Main",
-        \\  "state": { "type": "object", "properties": { "n": { "type": "string", "pattern": "^a" } } },
-        \\  "$defs": { "Name": { "type": "string", "maxLength": 3 } },
-        \\  "views": { "Main": { "kind": "main", "actions": { "go": { "do": "stay", "payload": {
-        \\    "properties": { "pattern": { "type": "string" }, "list": { "items": { "oneOf": [] } } } } } } } },
-        \\  "operations": {}
-        \\}
+        \\.format = "ui-machine/1",
+        \\.start = "Main",
+        \\.state = { "type": "object", "properties": { "n": { "type": "string", "pattern": "^a" } } },
+        \\.defs = { "Name": { "type": "string", "maxLength": 3 } },
+        \\.views = { "Main": .{ .kind = "main", .actions = { "go": .{ .do = "stay", .payload = {
+        \\  "properties": { "pattern": { "type": "string" }, "list": { "items": { "oneOf": [] } } } } } } } },
+        \\.operations = {}
     ;
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var diags: Diagnostics = .init(std.testing.allocator);
     defer diags.deinit();
-    try std.testing.expectError(error.InvalidMachine, load(arena.allocator(), bad, "test.json", &diags));
+    try std.testing.expectError(error.InvalidMachine, load(arena.allocator(), bad, "test.ziggy", &diags));
     // A property may be called "pattern"; only the three keywords are reported.
     try std.testing.expectEqual(3, diags.messages.items.len);
     const expected = [_][]const u8{
@@ -862,20 +942,18 @@ test "refuses schema keywords the validator doesn't check" {
 
 test "refuses reserved state names and a view that requires itself" {
     const bad =
-        \\{
-        \\  "format": "ui-machine/1",
-        \\  "start": "Main",
-        \\  "state": { "type": "object", "properties": { "ok": { "type": "boolean" }, "error": {} } },
-        \\  "views": { "Main": { "kind": "main",
-        \\    "requires": { "holds": { "Variable": "$.ok", "BooleanEquals": true }, "otherwise": "Main" } } },
-        \\  "operations": {}
-        \\}
+        \\.format = "ui-machine/1",
+        \\.start = "Main",
+        \\.state = { "type": "object", "properties": { "ok": { "type": "boolean" }, "error": {} } },
+        \\.views = { "Main": .{ .kind = "main",
+        \\  .requires = .{ .holds = { "Variable": "$.ok", "BooleanEquals": true }, .otherwise = "Main" } } },
+        \\.operations = {}
     ;
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var diags: Diagnostics = .init(std.testing.allocator);
     defer diags.deinit();
-    try std.testing.expectError(error.InvalidMachine, load(arena.allocator(), bad, "test.json", &diags));
+    try std.testing.expectError(error.InvalidMachine, load(arena.allocator(), bad, "test.ziggy", &diags));
     try std.testing.expectEqual(2, diags.messages.items.len);
     try std.testing.expect(std.mem.indexOf(u8, diags.messages.items[0], "\"error\" is reserved") != null);
     try std.testing.expect(std.mem.indexOf(u8, diags.messages.items[1], "can't be the view itself") != null);

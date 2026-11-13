@@ -23,11 +23,11 @@ const expectEqualStrings = std.testing.expectEqualStrings;
 /// A machine file with the standard live state and `start: Home`; `body` adds the rest.
 fn doc(comptime body: []const u8) []const u8 {
     return
-    \\{"format": "ui-machine/1", "start": "Home",
-    \\ "state": {"type": "object", "properties": {
-    \\   "ok": {"type": "boolean"},
-    \\   "forms": {"type": "object", "properties": {"F": {"type": "object"}}}}},
-    ++ body ++ "}";
+    \\.format = "ui-machine/1", .start = "Home",
+    \\.state = {"type": "object", "properties": {
+    \\  "ok": {"type": "boolean"},
+    \\  "forms": {"type": "object", "properties": {"F": {"type": "object"}}}}},
+    ++ body;
 }
 
 const Failure = union(enum) { op_error: OpError, crash };
@@ -149,7 +149,7 @@ const Session = struct {
     world: World,
     rt: *Runtime,
 
-    fn create(comptime machine_json: []const u8) !*Session {
+    fn create(comptime machine_text: []const u8) !*Session {
         const gpa = std.testing.allocator;
         const s = try gpa.create(Session);
         errdefer gpa.destroy(s);
@@ -158,7 +158,7 @@ const Session = struct {
         const a = s.arena.allocator();
         var diags: uim.load.Diagnostics = .init(gpa);
         defer diags.deinit();
-        s.machine = uim.load.load(a, machine_json, "test.json", &diags) catch |e| {
+        s.machine = uim.load.load(a, machine_text, "test.ziggy", &diags) catch |e| {
             for (diags.messages.items) |msg| std.debug.print("{s}\n", .{msg});
             return e;
         };
@@ -331,24 +331,25 @@ fn count(list: []const []const u8, item: []const u8) usize {
 // ---- navigation ----
 
 const navigation = doc(
-    \\"views": {
-    \\  "Home": {"kind": "main", "actions": {"open": {"do": "Dlg"}, "menu": {"do": "Menu"}, "fold": {"do": "Fold"},
-    \\           "other": {"do": "Other"}}},
-    \\  "Other": {"kind": "main", "actions": {"home": {"do": "Home"}}},
-    \\  "Dlg": {"kind": "dialog", "actions": {"inner": {"do": "Dlg2"}, "close": {"do": "back"},
-    \\      "run": {"do": "Op.Done"},
-    \\          "fail": {"do": "Op.Fails"}}},
-    \\  "Dlg2": {"kind": "dialog", "actions": {"close": {"do": "back"}, "home": {"do": "home"}}},
-    \\  "Fold": {"kind": "foldout", "actions": {"menu": {"do": "Menu"}, "dlg": {"do": "Dlg"}, "close": {"do": "back"}}},
-    \\  "Menu": {"kind": "menu", "actions": {"close": {"do": "back"}, "fold": {"do": "Fold"}}},
-    \\  "Err": {"kind": "dialog", "actions": {"close": {"do": "back"}}},
-    \\  "Swap": {"kind": "dialog", "actions": {"close": {"do": "back"}}}
+    \\.views = {
+    \\  "Home": .{ .kind = "main", .actions = {"open": .{ .do = "Dlg" }, "menu": .{ .do = "Menu" },
+    \\           "fold": .{ .do = "Fold" }, "other": .{ .do = "Other" }} },
+    \\  "Other": .{ .kind = "main", .actions = {"home": .{ .do = "Home" }} },
+    \\  "Dlg": .{ .kind = "dialog", .actions = {"inner": .{ .do = "Dlg2" }, "close": .{ .do = "back" },
+    \\      "run": .{ .do = "Op.Done" },
+    \\          "fail": .{ .do = "Op.Fails" }} },
+    \\  "Dlg2": .{ .kind = "dialog", .actions = {"close": .{ .do = "back" }, "home": .{ .do = "home" }} },
+    \\  "Fold": .{ .kind = "foldout", .actions = {"menu": .{ .do = "Menu" }, "dlg": .{ .do = "Dlg" },
+    \\           "close": .{ .do = "back" }} },
+    \\  "Menu": .{ .kind = "menu", .actions = {"close": .{ .do = "back" }, "fold": .{ .do = "Fold" }} },
+    \\  "Err": .{ .kind = "dialog", .actions = {"close": .{ .do = "back" }} },
+    \\  "Swap": .{ .kind = "dialog", .actions = {"close": .{ .do = "back" }} }
     \\},
-    \\"operations": {
-    \\  "Op.Done": {"then": "back"},
-    \\  "Op.Fails": {"then": "stay", "errors": {"E.Swap": {"replace": "Swap"}, "E.Stay": "stay"}}
+    \\.operations = {
+    \\  "Op.Done": .{ .then = "back" },
+    \\  "Op.Fails": .{ .then = "stay", .errors = {"E.Swap": .{ .replace = "Swap" }, "E.Stay": "stay"} }
     \\},
-    \\"errors": {"*": "Err"}
+    \\.errors = {"*": "Err"}
 );
 
 test "dialogs stack and back pops one" {
@@ -441,25 +442,26 @@ test "an executor crash becomes the error Internal" {
 // ---- actions ----
 
 const actions = doc(
-    \\"views": {
-    \\  "Home": {"kind": "main", "global": true, "actions": {
-    \\    "guarded": {"do": "Op.A", "when": {"Variable": "$.ok", "BooleanEquals": true}},
-    \\    "notHere": {"do": "Op.A", "when": {"Not": {"Variable": "$.view", "StringEquals": "Home"}}},
-    \\    "typed": {"do": "R", "payload": {"required": ["n"], "properties": {"n": {"type": "integer"}}}},
-    \\    "withParams": {"do": "D", "params": {"mode": "squash"}, "payload": {"properties": {"x": {"type": "string"}}}},
-    \\    "override": {"do": "Op.A", "then": "D"}}},
-    \\  "D": {"kind": "dialog", "form": "F",
-    \\        "params": {"properties": {"mode": {"type": "string"}, "x": {"type": "string"}}}, "actions": {
-    \\    "submit": {"do": "Op.A", "validForm": true}, "close": {"do": "back"},
-    \\    "onX": {"do": "Home", "when": {"Variable": "$.params.x", "IsPresent": true}},
-    \\    "again": {"do": {"replace": "D"}}, "fresh": {"do": {"replace": "D"}, "drop": ["x"]}}},
-    \\  "Big": {"kind": "main", "actions": {}},
-    \\  "Small": {"kind": "main", "actions": {}}
+    \\.views = {
+    \\  "Home": .{ .kind = "main", .global = true, .actions = {
+    \\    "guarded": .{ .do = "Op.A", .when = {"Variable": "$.ok", "BooleanEquals": true} },
+    \\    "notHere": .{ .do = "Op.A", .when = {"Not": {"Variable": "$.view", "StringEquals": "Home"}} },
+    \\    "typed": .{ .do = "R", .payload = {"required": ["n"], "properties": {"n": {"type": "integer"}}} },
+    \\    "withParams": .{ .do = "D", .params = {"mode": "squash"},
+    \\                    .payload = {"properties": {"x": {"type": "string"}}} },
+    \\    "override": .{ .do = "Op.A", .then = "D" }} },
+    \\  "D": .{ .kind = "dialog", .form = "F",
+    \\        .params = {"properties": {"mode": {"type": "string"}, "x": {"type": "string"}}}, .actions = {
+    \\    "submit": .{ .do = "Op.A", .validForm = true }, "close": .{ .do = "back" },
+    \\    "onX": .{ .do = "Home", .when = {"Variable": "$.params.x", "IsPresent": true} },
+    \\    "again": .{ .do = .{ .replace = "D" } }, "fresh": .{ .do = .{ .replace = "D" }, .drop = ["x"] }} },
+    \\  "Big": .{ .kind = "main", .actions = {} },
+    \\  "Small": .{ .kind = "main", .actions = {} }
     \\},
-    \\"operations": {"Op.A": {"then": "back", "params": {"properties": {"mode": {"type": "string"}}}}},
-    \\"routes": {"R": {"cases": [{"when": {"Variable": "$.payload.n", "NumericGreaterThan": 10},
-    \\    "do": "Big"}], "otherwise": "Small"}},
-    \\"global": {"g": {"do": "Op.A"}, "guarded": {"do": "Op.A"}}
+    \\.operations = {"Op.A": .{ .then = "back", .params = {"properties": {"mode": {"type": "string"}}} }},
+    \\.routes = {"R": .{ .cases = [.{ .when = {"Variable": "$.payload.n", "NumericGreaterThan": 10},
+    \\    .do = "Big" }], .otherwise = "Small" }},
+    \\.global = {"g": .{ .do = "Op.A" }, "guarded": .{ .do = "Op.A" }}
 );
 
 test "when follows the live state and the view" {
@@ -557,16 +559,16 @@ test "an action's then overrides the operation's" {
 // ---- requires ----
 
 const requires = doc(
-    \\"views": {
-    \\  "Home": {"kind": "main", "actions": {"extra": {"do": "Extra"}, "ask": {"do": "Ask"}}},
-    \\  "Extra": {"kind": "main", "actions": {"ask": {"do": "Ask"}, "run": {"do": "Op.Slow"}},
-    \\            "requires": {"holds": {"Variable": "$.ok", "BooleanEquals": true}, "otherwise": "Home"}},
-    \\  "Ask": {"kind": "dialog", "actions": {"close": {"do": "back"}, "more": {"do": "More"}},
-    \\          "requires": {"holds": {"Variable": "$.ok", "BooleanEquals": true}, "otherwise": "back"}},
-    \\  "More": {"kind": "dialog", "actions": {"close": {"do": "back"}},
-    \\           "requires": {"holds": {"Variable": "$.ok", "BooleanEquals": true}, "otherwise": "home"}}
+    \\.views = {
+    \\  "Home": .{ .kind = "main", .actions = {"extra": .{ .do = "Extra" }, "ask": .{ .do = "Ask" }} },
+    \\  "Extra": .{ .kind = "main", .actions = {"ask": .{ .do = "Ask" }, "run": .{ .do = "Op.Slow" }},
+    \\            .requires = .{ .holds = {"Variable": "$.ok", "BooleanEquals": true}, .otherwise = "Home" } },
+    \\  "Ask": .{ .kind = "dialog", .actions = {"close": .{ .do = "back" }, "more": .{ .do = "More" }},
+    \\          .requires = .{ .holds = {"Variable": "$.ok", "BooleanEquals": true}, .otherwise = "back" } },
+    \\  "More": .{ .kind = "dialog", .actions = {"close": .{ .do = "back" }},
+    \\           .requires = .{ .holds = {"Variable": "$.ok", "BooleanEquals": true}, .otherwise = "home" } }
     \\},
-    \\"operations": {"Op.Slow": {"then": "stay"}}
+    \\.operations = {"Op.Slow": .{ .then = "stay" }}
 );
 
 test "a view is left when its ground is gone" {
@@ -628,16 +630,16 @@ test "nothing moves while a blocking request is awaited" {
 test "a param of the wrong type is a machine bug" {
     // The payload says nothing about the type of `id`, so only the runtime can tell.
     const s = try Session.create(doc(
-        \\"views": {
-        \\  "Home": {"kind": "main", "actions": {
-        \\    "open": {"do": "Item", "payload": {"properties": {"id": {}}}},
-        \\    "run": {"do": "Op.X", "payload": {"properties": {"id": {}}}}}},
-        \\  "Item": {"kind": "dialog", "params": {"properties": {"id": {"type": "integer"}}},
-        \\      "actions": {"close": {"do": "back"}}},
-        \\  "Err": {"kind": "dialog", "actions": {"close": {"do": "back"}}}
+        \\.views = {
+        \\  "Home": .{ .kind = "main", .actions = {
+        \\    "open": .{ .do = "Item", .payload = {"properties": {"id": {}}} },
+        \\    "run": .{ .do = "Op.X", .payload = {"properties": {"id": {}}} }} },
+        \\  "Item": .{ .kind = "dialog", .params = {"properties": {"id": {"type": "integer"}}},
+        \\      .actions = {"close": .{ .do = "back" }} },
+        \\  "Err": .{ .kind = "dialog", .actions = {"close": .{ .do = "back" }} }
         \\},
-        \\"operations": {"Op.X": {"then": "back", "params": {"properties": {"id": {"type": "integer"}}}}},
-        \\"errors": {"*": "Err"}
+        \\.operations = {"Op.X": .{ .then = "back", .params = {"properties": {"id": {"type": "integer"}}} }},
+        \\.errors = {"*": "Err"}
     ));
     defer s.destroy();
     _ = try s.hstart();
@@ -651,8 +653,8 @@ test "a param of the wrong type is a machine bug" {
 
 test "an unrouted error and a loop fail the machine" {
     const s = try Session.create(doc(
-        \\"views": {"Home": {"kind": "main", "actions": {"a": {"do": "Op.X"}}}},
-        \\"operations": {"Op.X": {"then": "back"}}
+        \\.views = {"Home": .{ .kind = "main", .actions = {"a": .{ .do = "Op.X" }} }},
+        \\.operations = {"Op.X": .{ .then = "back" }}
     ));
     defer s.destroy();
     _ = try s.hstart();
@@ -660,10 +662,10 @@ test "an unrouted error and a loop fail the machine" {
     try expectEqualStrings("Unrouted", (try failed(try s.hsend("a", null))).name);
 
     const s2 = try Session.create(doc(
-        \\"views": {"Home": {"kind": "main", "actions": {"loop": {"do": "R"}}}},
-        \\"operations": {},
-        \\"routes": {"R": {"cases": [{"when": {"Variable": "$.ok", "BooleanEquals": true}, "do": "R"}],
-        \\    "otherwise": "Home"}}
+        \\.views = {"Home": .{ .kind = "main", .actions = {"loop": .{ .do = "R" }} }},
+        \\.operations = {},
+        \\.routes = {"R": .{ .cases = [.{ .when = {"Variable": "$.ok", "BooleanEquals": true}, .do = "R" }],
+        \\    .otherwise = "Home" }}
     ));
     defer s2.destroy();
     _ = try s2.hstart();
@@ -672,9 +674,9 @@ test "an unrouted error and a loop fail the machine" {
 
 test "an error route that leads back to the failing operation fails the machine" {
     const s = try Session.create(doc(
-        \\"views": {"Home": {"kind": "main", "actions": {"go": {"do": "Op.A"}}}},
-        \\"operations": {"Op.A": {"then": "stay"}},
-        \\"errors": {"*": "Op.A"}
+        \\.views = {"Home": .{ .kind = "main", .actions = {"go": .{ .do = "Op.A" }} }},
+        \\.operations = {"Op.A": .{ .then = "stay" }},
+        \\.errors = {"*": "Op.A"}
     ));
     defer s.destroy();
     _ = try s.hstart();
@@ -684,9 +686,9 @@ test "an error route that leads back to the failing operation fails the machine"
 
 test "a view that loses its ground with nothing below it fails the machine" {
     const s = try Session.create(doc(
-        \\"views": {"Home": {"kind": "dialog", "actions": {"x": {"do": "stay"}},
-        \\  "requires": {"holds": {"Variable": "$.ok", "BooleanEquals": true}, "otherwise": "back"}}},
-        \\"operations": {}
+        \\.views = {"Home": .{ .kind = "dialog", .actions = {"x": .{ .do = "stay" }},
+        \\  .requires = .{ .holds = {"Variable": "$.ok", "BooleanEquals": true}, .otherwise = "back" } }},
+        \\.operations = {}
     ));
     defer s.destroy();
     try s.world.set(&.{"ok"}, "false");
@@ -697,14 +699,14 @@ test "a view that loses its ground with nothing below it fails the machine" {
 
 test "a `requires` that leads to a view that can't open fails the machine" {
     const s = try Session.create(doc(
-        \\"views": {
-        \\  "Home": {"kind": "main", "actions": {"open": {"do": "Dlg"}}},
-        \\  "Dlg": {"kind": "dialog", "actions": {"close": {"do": "back"}},
-        \\    "requires": {"holds": {"Variable": "$.ok", "BooleanEquals": true}, "otherwise": "Item"}},
-        \\  "Item": {"kind": "dialog", "actions": {"close": {"do": "back"}},
-        \\    "params": {"properties": {"id": {"type": "string"}}, "minProperties": 1}}
+        \\.views = {
+        \\  "Home": .{ .kind = "main", .actions = {"open": .{ .do = "Dlg" }} },
+        \\  "Dlg": .{ .kind = "dialog", .actions = {"close": .{ .do = "back" }},
+        \\    .requires = .{ .holds = {"Variable": "$.ok", "BooleanEquals": true}, .otherwise = "Item" } },
+        \\  "Item": .{ .kind = "dialog", .actions = {"close": .{ .do = "back" }},
+        \\    .params = {"properties": {"id": {"type": "string"}}, "minProperties": 1} }
         \\},
-        \\"operations": {}
+        \\.operations = {}
     ));
     defer s.destroy();
     _ = try s.hstart();
@@ -716,9 +718,9 @@ test "a `requires` that leads to a view that can't open fails the machine" {
 
 test "the live state is checked against the state schema" {
     const s = try Session.create(doc(
-        \\"views": {"Home": {"kind": "main", "actions": {"a": {"do": "back", "when": {"Variable": "$.ok",
-        \\    "BooleanEquals": true}}}}},
-        \\"operations": {}
+        \\.views = {"Home": .{ .kind = "main", .actions = {"a": .{ .do = "back", .when = {"Variable": "$.ok",
+        \\    "BooleanEquals": true} }} }},
+        \\.operations = {}
     ));
     defer s.destroy();
     try s.world.set(&.{"ok"}, "\"yes\""); // wrong type: the state schema says boolean
@@ -733,10 +735,10 @@ test "an error in a hook fails the machine" {
     };
     for (hooks) |hook| {
         const s = try Session.create(doc(
-            \\"views": {"Home": {"kind": "main", "actions": {"open": {"do": "Dlg"}}},
-            \\          "Dlg": {"kind": "dialog", "form": "F", "actions": {"close": {"do": "back"}}}},
-            \\"operations": {"Op.Bg": {"then": "stay"}},
-            \\"tasks": {"Tick": {"op": "Op.Bg"}}
+            \\.views = {"Home": .{ .kind = "main", .actions = {"open": .{ .do = "Dlg" }} },
+            \\          "Dlg": .{ .kind = "dialog", .form = "F", .actions = {"close": .{ .do = "back" }} }},
+            \\.operations = {"Op.Bg": .{ .then = "stay" }},
+            \\.tasks = {"Tick": .{ .op = "Op.Bg" }}
         ));
         defer s.destroy();
         _ = try s.rt.start();
@@ -780,8 +782,8 @@ test "an error in a hook fails the machine" {
 
 test "a slice for a list the view doesn't have is refused for that call only" {
     const s = try Session.create(doc(
-        \\"views": {"Home": {"kind": "main", "actions": {"q": {"do": "quit"}}}},
-        \\"operations": {}
+        \\.views = {"Home": .{ .kind = "main", .actions = {"q": .{ .do = "quit" }} }},
+        \\.operations = {}
     ));
     defer s.destroy();
     _ = try s.rt.start();
@@ -792,7 +794,7 @@ test "a slice for a list the view doesn't have is refused for that call only" {
 
 test "quit" {
     const s = try Session.create(doc(
-        \\"views": {"Home": {"kind": "main", "actions": {"q": {"do": "quit"}}}}, "operations": {}
+        \\.views = {"Home": .{ .kind = "main", .actions = {"q": .{ .do = "quit" }} }}, .operations = {}
     ));
     defer s.destroy();
     _ = try s.hstart();
@@ -802,7 +804,7 @@ test "quit" {
 
 test "nothing happens before start or after quit" {
     const s = try Session.create(doc(
-        \\"views": {"Home": {"kind": "main", "form": "F", "actions": {"q": {"do": "quit"}}}}, "operations": {}
+        \\.views = {"Home": .{ .kind = "main", .form = "F", .actions = {"q": .{ .do = "quit" }} }}, .operations = {}
     ));
     defer s.destroy();
     try std.testing.expectError(error.NotRunning, s.rt.refresh());
@@ -821,15 +823,16 @@ test "nothing happens before start or after quit" {
 // ---- requests and resolve ----
 
 const requests = doc(
-    \\"views": {
-    \\  "Home": {"kind": "main", "actions": {"run": {"do": "Op.A"}, "pure": {"do": "Op.P"}, "check": {"do": "Op.Check"},
-    \\           "guarded": {"do": "Op.A", "when": {"Variable": "$.ok", "BooleanEquals": true}}}},
-    \\  "Err": {"kind": "dialog", "actions": {"close": {"do": "back"}}},
-    \\  "Done": {"kind": "main", "actions": {"home": {"do": "Home"}}}
+    \\.views = {
+    \\  "Home": .{ .kind = "main", .actions = {"run": .{ .do = "Op.A" }, "pure": .{ .do = "Op.P" },
+    \\           "check": .{ .do = "Op.Check" },
+    \\           "guarded": .{ .do = "Op.A", .when = {"Variable": "$.ok", "BooleanEquals": true} }} },
+    \\  "Err": .{ .kind = "dialog", .actions = {"close": .{ .do = "back" }} },
+    \\  "Done": .{ .kind = "main", .actions = {"home": .{ .do = "Home" }} }
     \\},
-    \\"operations": {"Op.A": {"then": "Done"}, "Op.P": {"then": "Done"}, "Op.Check": {"then": "Done",
-    \\    "errors": {"Form.Invalid": "stay"}}},
-    \\"errors": {"*": "Err"}
+    \\.operations = {"Op.A": .{ .then = "Done" }, "Op.P": .{ .then = "Done" }, "Op.Check": .{ .then = "Done",
+    \\    .errors = {"Form.Invalid": "stay"} }},
+    \\.errors = {"*": "Err"}
 );
 
 test "an operation becomes one request, and resolve continues" {
@@ -913,17 +916,17 @@ test "notify updates the app and shows the view again" {
 // ---- tasks, progress, cancel, typed requests ----
 
 const tasks = doc(
-    \\"views": {"Home": {"kind": "main", "actions": {"run": {"do": "Op.A"}, "slow": {"do": "Op.Slow"}}},
-    \\          "Err": {"kind": "dialog", "actions": {"close": {"do": "back"}}}, "Elsewhere": {"kind": "main",
-    \\              "actions": {}}},
-    \\"operations": {
-    \\  "Op.A": {"then": "Elsewhere", "request": {"type": "object", "required": ["op"]},
-    \\      "result": {"type": "object", "required": ["done"]}},
-    \\  "Op.Slow": {"then": "Elsewhere", "cancellable": true},
-    \\  "Op.Bg": {"then": "Elsewhere"}
+    \\.views = {"Home": .{ .kind = "main", .actions = {"run": .{ .do = "Op.A" }, "slow": .{ .do = "Op.Slow" }} },
+    \\          "Err": .{ .kind = "dialog", .actions = {"close": .{ .do = "back" }} }, "Elsewhere": .{ .kind = "main",
+    \\              .actions = {} }},
+    \\.operations = {
+    \\  "Op.A": .{ .then = "Elsewhere", .request = {"type": "object", "required": ["op"]},
+    \\      .result = {"type": "object", "required": ["done"]} },
+    \\  "Op.Slow": .{ .then = "Elsewhere", .cancellable = true },
+    \\  "Op.Bg": .{ .then = "Elsewhere" }
     \\},
-    \\"errors": {"Cancelled": "stay", "*": "Err"},
-    \\"tasks": {"Tick": {"op": "Op.Bg", "when": {"Variable": "$.ok", "BooleanEquals": true}}}
+    \\.errors = {"Cancelled": "stay", "*": "Err"},
+    \\.tasks = {"Tick": .{ .op = "Op.Bg", .when = {"Variable": "$.ok", "BooleanEquals": true} }}
 );
 
 test "a task never navigates and runs beside a blocking request" {
@@ -1022,10 +1025,11 @@ test "typed request and result" {
 // ---- revisions ----
 
 const revisions = doc(
-    \\"views": {"Home": {"kind": "main", "actions": {"open": {"do": "Ask"}}},
-    \\          "Ask": {"kind": "dialog", "form": "F", "actions": {"submit": {"do": "Op.A"}, "cancel": {"do": "back"}}},
-    \\          "Sure": {"kind": "dialog", "actions": {"submit": {"do": "Op.B"}, "cancel": {"do": "back"}}}},
-    \\"operations": {"Op.A": {"then": "Sure"}, "Op.B": {"then": "home"}}
+    \\.views = {"Home": .{ .kind = "main", .actions = {"open": .{ .do = "Ask" }} },
+    \\          "Ask": .{ .kind = "dialog", .form = "F",
+    \\                    .actions = {"submit": .{ .do = "Op.A" }, "cancel": .{ .do = "back" }} },
+    \\          "Sure": .{ .kind = "dialog", .actions = {"submit": .{ .do = "Op.B" }, "cancel": .{ .do = "back" }} }},
+    \\.operations = {"Op.A": .{ .then = "Sure" }, "Op.B": .{ .then = "home" }}
 );
 
 test "the revision changes with the view stack only" {
@@ -1072,22 +1076,22 @@ test "edits reach the app core unless stale or the form is gone" {
 // ---- modes ----
 
 const modes = doc(
-    \\"views": {
-    \\  "Home": {"kind": "main", "actions": {"load": {"do": "Op.Load",
-    \\      "payload": {"properties": {"n": {"type": "integer"}}}},
-    \\           "save": {"do": "Op.Save"}, "maybeSave": {"do": "R"}, "loadThenSave": {"do": "Op.Load",
-    \\               "then": "Op.Save"},
-    \\           "open": {"do": "Dlg"}, "quit": {"do": "quit"}}},
-    \\  "Dlg": {"kind": "dialog", "actions": {"push": {"do": "Op.Push"}, "close": {"do": "back"}}},
-    \\  "Other": {"kind": "main", "actions": {"home": {"do": "Home"}}},
-    \\  "Err": {"kind": "dialog", "actions": {"close": {"do": "back"}}}
+    \\.views = {
+    \\  "Home": .{ .kind = "main", .actions = {"load": .{ .do = "Op.Load",
+    \\      .payload = {"properties": {"n": {"type": "integer"}}} },
+    \\           "save": .{ .do = "Op.Save" }, "maybeSave": .{ .do = "R" }, "loadThenSave": .{ .do = "Op.Load",
+    \\               .then = "Op.Save" },
+    \\           "open": .{ .do = "Dlg" }, "quit": .{ .do = "quit" }} },
+    \\  "Dlg": .{ .kind = "dialog", .actions = {"push": .{ .do = "Op.Push" }, "close": .{ .do = "back" }} },
+    \\  "Other": .{ .kind = "main", .actions = {"home": .{ .do = "Home" }} },
+    \\  "Err": .{ .kind = "dialog", .actions = {"close": .{ .do = "back" }} }
     \\},
-    \\"operations": {"Op.Load": {"mode": "concurrent", "then": "stay"},
-    \\               "Op.Push": {"mode": "detached", "then": "back", "cancellable": true},
-    \\               "Op.Save": {"then": "Other"}},
-    \\"routes": {"R": {"cases": [{"when": {"Variable": "$.ok", "BooleanEquals": true}, "do": "Other"}],
-    \\    "otherwise": "Op.Save"}},
-    \\"errors": {"*": "Err"}
+    \\.operations = {"Op.Load": .{ .mode = "concurrent", .then = "stay" },
+    \\               "Op.Push": .{ .mode = "detached", .then = "back", .cancellable = true },
+    \\               "Op.Save": .{ .then = "Other" }},
+    \\.routes = {"R": .{ .cases = [.{ .when = {"Variable": "$.ok", "BooleanEquals": true}, .do = "Other" }],
+    \\    .otherwise = "Op.Save" }},
+    \\.errors = {"*": "Err"}
 );
 
 test "a detached operation continues at once and keeps other operations out" {

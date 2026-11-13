@@ -5,12 +5,18 @@ The Zig side of the UI machine library ([architecture](docs/architecture.md),
 
 - `src/machine.zig`: The tables a machine compiles into: `Machine`, `View`, `Action`, `Route`,
   `Operation`, `Task`, `Invariant`, `Target`, `Condition`, `Schema`
-- `src/load.zig`: Reads a machine file into a `Machine` and checks it
+- `src/load.zig`: Parses a machine file, which is [Ziggy](https://ziggy-lang.io), into a `Machine`
+  and checks it
 - `src/check.zig`: The checks that need the whole machine: variables and their scope, dropped
   params, reachability, detached operations, and required params and their types
 - `src/gen.zig`: Writes a loaded `Machine` as Zig source with one `machine` value and the enums
-  `View`, `Route`, `Operation`, `Task`, `Invariant`, `Action` and `Form`
-- `src/gen_main.zig`: `uim-gen <machine.json> <out.zig>`, the command-line front end
+  `View`, `Route`, `Operation`, `Task`, `Invariant`, `Action` and `Form`; writes a machine file as
+  JSON; writes the C header of a machine's ABI
+- `src/gen_c.zig`: Plans which schemas of a machine become C structs, and writes them as Zig
+  `extern struct`s with their layouts and as the C header
+- `src/cstruct.zig`: The layout of such a struct (`Struct`); `read` makes a `std.json.Value` of a
+  struct, and `Buffer` writes a value as one
+- `src/gen_main.zig`: `uim-gen`, the command-line front end
 - `src/runtime.zig`: `Runtime`, which runs a `Machine` against an `App` (format section 10);
   `App.of(&impl)` wraps the project's hooks
 - `src/condition.zig`: Evaluates conditions against the live state, `$.view`, `$.params`,
@@ -19,7 +25,8 @@ The Zig side of the UI machine library ([architecture](docs/architecture.md),
   after each; `World.of(&impl)` wraps what the project tells it; `simulate`, `replay` and `shrink`
 - `src/host.zig`: `Host`, the core thread: a mailbox for messages from any thread, callbacks for
   events and shell effects, `Executor`s on the threads of an `Io`, and timers for tasks
-- `src/abi.zig`: The C ABI of a core built on `Host`; `Abi(Project)` and `exportAll`
+- `src/abi.zig`: The C ABI of a core built on `Host`: the event structs, `Abi(Project)` and
+  `exportAll`
 - `src/json.zig`: Deep copies and equality for `std.json.Value`, and the JSON Schema subset the
   runtime checks with
 - `test/load_test.zig`: What the loader checks: machines with one mistake each, and the problem
@@ -30,14 +37,21 @@ The Zig side of the UI machine library ([architecture](docs/architecture.md),
   resolves requests
 - `test/sim_test.zig`: Random sessions on small machines, and planted bugs the simulator must find
 - `test/host_test.zig`: The host and the C ABI on real threads: executors, shell effects,
-  cancelling, timers, queries, and messages from many threads at once
+  cancelling, timers, queries, and messages from many threads at once; the event structs
+- `test/gen_c_test.zig`: Which schemas become C structs and which cross as JSON text, and the
+  names the header gives them
+- `test/typed_test.zig`: Values as structs and back on the machine in `test/typed.ziggy`, the
+  header of that machine compared with the Zig structs, and a session through the header
 - `build.zig`: Builds the module `uim` and `uim-gen`; `addMachine` compiles a machine file in the
-  build of a project that uses the package
+  build of a project that uses the package, `addMachineHeader` writes the C header of its ABI
+  there, and `addMachineJson` its JSON form
 
-`uim-gen` writes a machine as one Zig file, which imports `uim`. Indices in the tables follow the
-enums, so `@backingInt(View.ChangesView)` is that view's index in `machine.views`. Schemas are kept as JSON
+`uim-gen <machine.ziggy> <out.zig>` writes a machine as one Zig file, which imports `uim`.
+Indices in the tables follow the enums, so `@backingInt(View.ChangesView)` is that view's index in `machine.views`. Schemas are kept as JSON
 text, together with their property and required names. `$ref`s in the live-state schema point into
-that schema; all others point into the machine file, whose `$defs` are in `machine.defs`.
+that schema; all others point into the machine file, whose `$defs` are in `machine.defs`. A schema
+whose values cross the C ABI as a struct also has a `layout`; the structs themselves are in the
+file's namespace `c`.
 
 The loader runs every check of the format (section 9), so `uim-gen` refuses a machine that has
 one of those problems and prints all it found as `file: location: message`. The checks come in
@@ -127,7 +141,8 @@ for (0..50) |seed| if (try uim.sim.simulate(gpa, &maker, seed, 300)) |found| {
 functions (`start`, `send`, `edit`, `resolve`, `progress`, `cancel`, `notify`, `startTask`) copy
 their data, queue it and return; they are safe from any thread, also from inside a callback.
 
-- **Data.** JSON goes in as `Data`: text, which the core thread parses, or a `std.json.Value`.
+- **Data.** JSON goes in as `Data`: text, which the core thread parses, a `std.json.Value`, or a
+  C struct with its layout, which is read into a value when the message is queued.
 - **Events.** `Options.onEvent` gets every `shown`, `rejected`, `finished` and `failed` event on
   the core thread. What it is handed is valid only during the call. While the machine waits for a
   blocking request, it gets a `shown` with `busy` set instead of `requested`.
@@ -137,7 +152,10 @@ their data, queue it and return; they are safe from any thread, also from inside
   `arena` for the outcome, `progress(data)` and `isCancelled()`. An error from `run` is the error
   `Internal`; `error.Canceled` is `Cancelled`.
 - **Shell effects.** An operation without a route goes to `Options.onEffect`. The shell reports
-  with `resolve`: `{"result": …}` or `{"error": {"name": …, "cause": …, "data": …}}`.
+  with `resolve`, which takes a `Reported`: a `result`, or a `failure` with a name, a cause and
+  data.
+- **Actions for a view.** `sendFrom` is `send` with the index of the view the action was sent
+  for. It is rejected unless that view is the top one.
 - **Timers.** `Options.timers` starts a task at an interval.
 - **Queries.** `slice` waits for the core thread and returns JSON text. Inside a callback it
   returns `error.WouldDeadlock`.
@@ -149,9 +167,45 @@ their data, queue it and return; they are safe from any thread, also from inside
 
 `destroy` handles what is queued, tells the executors to stop and waits for them.
 
-`abi.Abi(Project)` has the same messages as C functions with JSON strings, and
-`abi.exportAll(Project, "app")` exports them as `app_create`, `app_send` and so on. `Project` declares
-`machine`, `create(gpa, io)`, `destroy`, `app`, and optionally `routes`, `timers` and `allocator`.
+## C ABI
+
+`abi.Abi(Project)` has the same messages as C functions, and `abi.exportAll(Project, "app")`
+exports them as `app_create`, `app_send` and so on. `Project` declares `machine`,
+`create(gpa, io)`, `destroy`, `app`, and optionally `routes`, `timers` and `allocator`.
+[Architecture section 6.5](docs/architecture.md#65-c-abi) describes the ABI from the shell's side.
+
+- **Events** are `extern struct`s: an `Event` with a `type` and a pointer to a `Shown`, a
+  `Rejected` or a `Failed`. Strings end with a zero byte, an array is a pointer and a count, an
+  enum is a `u32` and a flag a `u8`.
+- **Values with a schema** (the params of a view, the payload of an action, the payload and the
+  result of an effect) are a `Shaped`, a `?*const anyopaque`. `abi.Slot` says what one points to:
+  the C struct of the schema, JSON text, or nothing. `Shown.view_id` and the `op_id` of the effect
+  callback are the indices of the view and the operation, which select the slot. `send` takes the
+  `view_id` and `resolve` the `op_id` and an `Outcome`.
+- **Structs.** `uim-gen` makes a struct of a schema that is an object of strings, booleans,
+  integers, numbers, string enums, nested objects, arrays of those and `$ref`s to `$defs`
+  (`src/gen_c.zig`). A property that is not required or may be null has a `has_x` flag in front
+  of it. A schema with anything else crosses as JSON text as a whole, and so does every schema of
+  a machine that was loaded rather than generated.
+- **Without a schema**, a view has no params and an action no payload (null), and the payload and
+  the result of an effect are JSON text.
+- **JSON text**: the view model, the subject of an effect, the data of an error, the fields of
+  `edit`, the data of `notify` and what `slice` returns. The machine has no schema for them.
+- **Memory.** What a callback is passed is valid only during the callback. It is written into
+  buffers the core keeps and reuses (`abi.EventBuffer`, `cstruct.Buffer`), so a callback allocates
+  nothing once they have grown. What a function is passed is copied before it returns: a struct
+  is read into a `std.json.Value`, which the runtime checks against its schema as it checks JSON
+  text. The string `slice` returns belongs to the caller, who frees it with `free`.
+- **Inside the core** nothing changes with the ABI: the runtime, the `App` hooks and the
+  executors work on `std.json.Value`.
+
+`uim-gen --header --prefix=<prefix> <machine.ziggy> <out.h>` writes the C header of that ABI:
+the functions, the event structs, `<PREFIX>_VIEW_*` and `<PREFIX>_OP_*` constants for `view_id`
+and `op_id`, and the structs of the machine's schemas. The prefix is the one passed to
+`exportAll`. Next to each constant the header says what the view's params and the operation's
+payload and result point to. For each schema that crosses as JSON text because of what it holds,
+`uim-gen` prints a note with the reason. The tests read the header with `translate-c` and compare
+the size and the field offsets of every struct, and the constants, with the Zig side.
 
 ## Build
 
@@ -168,9 +222,28 @@ The project lists the package in its `build.zig.zon` and compiles its machine fi
 
 ```zig
 const uim_dep = b.dependency("uim", .{ .target = target, .optimize = optimize });
-const machine = @import("uim").addMachine(b, uim_dep, "app_machine", b.path("ui.json"));
+const machine = @import("uim").addMachine(b, uim_dep, "app_machine", b.path("ui.ziggy"));
 exe.root_module.addImport("uim", uim_dep.module("uim"));
 exe.root_module.addImport("app_machine", machine.module);
 ```
 
 `machine.module` is the generated file as a module, and `machine.source` is the file itself.
+
+`addMachineHeader` returns the C header of the ABI that `uim.abi.exportAll` exports under the
+prefix given last:
+
+```zig
+const header = @import("uim").addMachineHeader(b, uim_dep, "app.h", b.path("ui.ziggy"), "app");
+b.getInstallStep().dependOn(&b.addInstallHeaderFile(header, "app.h").step);
+```
+
+`uim-gen --json [--schema=<ref>] <machine.ziggy> <out.json>` writes the machine's JSON form
+(format section 1.2) for tools that don't read Ziggy; `--schema` gives it a root `$schema`. In a
+build script it is `addMachineJson`, which returns the JSON file:
+
+```zig
+const json = @import("uim").addMachineJson(b, uim_dep, "ui.json", b.path("ui.ziggy"), null);
+```
+
+The package depends on [ziggy](https://github.com/kristoff-it/ziggy) 0.3.0, which the loader
+parses machine files with.

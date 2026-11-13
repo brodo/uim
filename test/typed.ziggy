@@ -1,0 +1,52 @@
+// A machine whose schemas become C structs, for typed_test.zig: every shape
+// that has a C type, and some that have none.
+.format = "ui-machine/1",
+.start = "Home",
+.state = {"type": "object", "properties": {"forms": {"type": "object"}}},
+.defs = {
+  "Path": {"type": "object", "required": ["path"], "additionalProperties": false, "properties": {
+    "path": {"type": "string", "minLength": 1}}},
+  "Item": {"type": "object", "required": ["name", "tags"], "additionalProperties": false, "properties": {
+    "name": {"type": "string"},
+    "tags": {"type": "array", "items": {"type": "string"}},
+    "size": {"type": ["integer", "null"]}}},
+  "Pick": {"type": "object", "required": ["count", "note"], "additionalProperties": false, "properties": {
+    "count": {"type": "integer", "minimum": 1},
+    "ratio": {"type": "number"},
+    "flag": {"type": "boolean"},
+    "mode": {"enum": ["fast", "slow", "very-slow"]},
+    "note": {"type": ["string", "null"]},
+    "items": {"type": "array", "items": {"$ref": "#/$defs/Item"}},
+    "where": {"type": "object", "required": ["x"], "properties": {
+      "x": {"type": "integer"},
+      "label": {"type": "string"}}},
+    "sizes": {"type": "array", "items": {"type": "integer"}},
+    "modes": {"type": "array", "items": {"enum": ["a", "b"]}}}},
+  "Tree": {"type": "object", "properties": {
+    "children": {"type": "array", "items": {"$ref": "#/$defs/Tree"}}}}
+},
+.views = {
+  "Home": .{ .kind = "main", .actions = {
+    "open": .{ .do = "Detail", .payload = {"$ref": "#/$defs/Path"} },
+    "pick": .{ .do = "Op.Pick", .payload = {"$ref": "#/$defs/Pick"} },
+    "loose": .{ .do = "Op.Loose", .payload = {"properties": {"any": {"anyOf": [{"type": "string"}, {"type": "integer"}]}}} },
+    "plain": .{ .do = "Op.Plain" },
+    "quit": .{ .do = "quit" }} },
+  "Detail": .{ .kind = "dialog", .params = {"$ref": "#/$defs/Path"}, .actions = {
+    "close": .{ .do = "back" },
+    "pick": .{ .do = "back", .payload = {"required": ["sure"], "properties": {"sure": {"type": "boolean"}}} }} },
+  "Err": .{ .kind = "dialog", .actions = {"close": .{ .do = "back" }} }
+},
+.operations = {
+  "Op.Pick": .{ .then = "stay",
+    .request = {"$ref": "#/$defs/Pick"},
+    .result = {"type": "object", "required": ["items", "total"], "properties": {
+      "items": {"type": "array", "items": {"$ref": "#/$defs/Item"}},
+      "total": {"type": "integer", "minimum": 0},
+      "mode": {"enum": [null, "fast", "slow"]}}} },
+  "Op.Loose": .{ .then = "stay",
+    .request = {"type": "object", "additionalProperties": {"type": "string"}},
+    .result = {"$ref": "#/$defs/Tree"} },
+  "Op.Plain": .{ .then = "stay" }
+},
+.errors = {"*": "Err"}

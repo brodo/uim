@@ -1,48 +1,51 @@
 # UI machine format (`ui-machine/1`)
 
-A UI machine is a JSON file, edited by hand, that describes an app's user interface: its views,
-the actions each view accepts, and the routes and operations between them. The app core runs the
-machine; the shells use it to know what to render and which controls to enable. This document
-specifies the file format.
+A UI machine is a [Ziggy](https://ziggy-lang.io) file, edited by hand, that describes an app's
+user interface: its views, the actions each view accepts, and the routes and operations between
+them. The app core runs the machine; the shells use it to know what to render and which controls
+to enable. This document specifies the file format.
 
 The examples are taken from a notes app that syncs with a server. They are illustrations; the
 format gives no name a special meaning beyond the reserved words in section 2.
 
 - [architecture.md](architecture.md): How an app is built around a machine: the layers, the
   message cycle, threads, the host and the C ABI
-- [ui-machine.schema.json](ui-machine.schema.json): JSON Schema of the file format. Gives editors
-  completion and structural checks
-- [prototype/uim/uim.py](../../prototype/uim/uim.py): Reference checker and runtime. Where this text
-  and the code disagree, the code wins until one of them is fixed
+- [ui-machine.schema.json](ui-machine.schema.json): JSON Schema of a machine's JSON form
+  (section 1.2)
+- [prototype/uim/uim.py](../../prototype/uim/uim.py): Reference checker and runtime. It reads the
+  JSON form. Where this text and the code disagree, the code wins until one of them is fixed
 - [uim/](../README.md): The Zig library: `uim-gen` compiles a machine into Zig tables at build time,
   and `Runtime` runs them
 
-A machine file has a checker and a canonical layout:
+`uim-gen` checks a machine file whenever it reads one (section 9):
+
+```bash
+uim-gen machine.ziggy machine.zig
+```
+
+The reference checker checks the JSON form:
+
+```bash
+uim-gen --json machine.ziggy machine.json
+```
 
 ```bash
 python3 prototype/uim/uim.py check machine.json
 ```
 
-```bash
-python3 prototype/uim/uim.py fmt machine.json
-```
-
 ## 1. Top level
 
-```json
-{
-  "$schema": "./ui-machine.schema.json",
-  "format": "ui-machine/1",
-  "comment": "…",
-  "start": "Op.LoadAppState",
-  "errors": { "*": "ErrorDialog" },
-  "state": { "…JSON Schema of the live state…" },
-  "$defs": { "…reusable JSON Schemas, e.g. payloads…" },
-  "global": { "…actions…" },
-  "views": { "…" },
-  "routes": { "…" },
-  "operations": { "…" }
-}
+```ziggy
+.format = "ui-machine/1",
+.comment = "…",
+.start = "Op.LoadAppState",
+.errors = { "*": "ErrorDialog" },
+.state = { … }, // JSON Schema of the live state
+.defs = { … }, // reusable JSON Schemas, e.g. payloads
+.global = { … }, // actions
+.views = { … },
+.routes = { … },
+.operations = { … },
 ```
 
 - `format` (required): Always `"ui-machine/1"`. Incompatible changes bump the number
@@ -53,12 +56,59 @@ python3 prototype/uim/uim.py fmt machine.json
 - `operations` (required): Work done by the core: IO, network (section 5)
 - `routes` (optional): Decision points without side effects (section 4)
 - `tasks` (optional): Background tasks the host starts, e.g. on a timer (section 5.1)
-- `global` (optional): Actions offered by every view marked `"global": true`: the menu bar, toolbar
+- `global` (optional): Actions offered by every view marked `.global = true`: the menu bar, toolbar
   and shortcuts
 - `invariants` (optional): Conditions that must hold after every message (section 7.1)
 - `errors` (optional): Default error routing for all operations
-- `$defs` (optional): Reusable JSON Schemas, referenced as `{"$ref": "#/$defs/Name"}`
-- `comment`, `$schema` (optional): Documentation and editor support
+- `$defs` (optional): Reusable JSON Schemas, referenced as `{ "$ref": "#/$defs/Name" }`. The file
+  spells the key `.defs` (section 1.1)
+- `comment` (optional): Documentation. It is part of the machine, unlike a `//` comment
+
+### 1.1 Syntax
+
+A machine file is a Ziggy document. It uses two of Ziggy's containers, and which one depends on
+who chose the keys:
+
+- **A struct, `.{ .key = value }`,** is an object whose keys the format defines: a view, an
+  action, `requires`, a route, a case, an operation, a task, an invariant and the
+  `.{ .replace = "X" }` target. The root is a struct too, written without its braces.
+- **A dictionary, `{ "key": value }`,** is a map whose keys the machine chooses: `views`,
+  `actions`, `global`, `routes`, `operations`, `tasks`, `invariants`, `errors` and an action's
+  constant `params`. JSON Schemas and conditions are dictionaries all the way down, so they read
+  as they do in JSON.
+
+```ziggy
+.views = {
+    "NotesView": .{
+        .kind = "main",
+        .global = true,
+        .actions = {
+            // The trash is a main view of its own.
+            "trash.open": .{ .do = "TrashView" },
+        },
+    },
+},
+```
+
+- **`defs`.** A struct key consists of letters, digits and `_`, so the root's `$defs` is written
+  `.defs`. Everywhere else it is `$defs`: in `$ref`s (`#/$defs/Name`), in the locations of
+  problems and in the JSON form.
+- **Empty objects** are written `{}`.
+- **Strings** are quoted; a string over several lines can be written as lines that start with
+  `\\`. Names, kinds, modes and reserved targets are strings: `.kind = "main"`, not `.kind = .main`.
+- **Comments** start with `//`. Trailing commas are allowed.
+- **Not allowed:** enum literals, tagged unions, `nan` and `inf`, a backslash in a dictionary key,
+  and a root `$schema`.
+- **Not checked:** the loader accepts a struct where this section asks for a dictionary and the
+  other way round.
+
+### 1.2 The JSON form
+
+`uim-gen --json` writes a machine file as JSON: the same keys in the same order, with `$defs` at
+the root and without the `//` comments. `--schema=<ref>` adds a root `$schema`, so that an editor
+finds [ui-machine.schema.json](ui-machine.schema.json). The JSON form is for tools that don't
+read Ziggy, such as the reference checker. It is generated; the machine is edited in the Ziggy
+file.
 
 ## 2. Names and targets
 
@@ -76,21 +126,21 @@ A **target** says where to go next. It can be any of these:
 - `"home"`: Close everything above the main view
 - `"stay"`: Show the top view again (for example after an operation that changed its data)
 - `"quit"`: End the session
-- `{"replace": T}`: Close the top view unless it's a main view, then continue with `T`. Used when a
-  result dialog takes the place of the dialog that caused it (a sync conflict)
+- `.{ .replace = T }`: Close the top view unless it's a main view, then continue with `T`. Used
+  when a result dialog takes the place of the dialog that caused it (a sync conflict)
 
 ## 3. Views and the view stack
 
-```json
-"CreateNoteDialog": {
-  "kind": "dialog",
-  "comment": "New note in the current folder.",
-  "form": "CreateNoteDialog",
-  "actions": {
-    "dialog.submit": { "do": "Op.CreateNote", "validForm": true },
-    "dialog.cancel": { "do": "back" }
-  }
-}
+```ziggy
+"CreateNoteDialog": .{
+    .kind = "dialog",
+    .comment = "New note in the current folder.",
+    .form = "CreateNoteDialog",
+    .actions = {
+        "dialog.submit": .{ .do = "Op.CreateNote", .validForm = true },
+        "dialog.cancel": .{ .do = "back" },
+    },
+},
 ```
 
 - `kind`: `main`, `dialog`, `foldout`, `popover` or `menu`. Determines the stack behaviour (below)
@@ -100,7 +150,7 @@ A **target** says where to go next. It can be any of these:
   same action, the view's version wins
 - `form`: A form id. While the view is open, the core publishes `$.forms.<id>` (section 8)
 - `params`: JSON Schema of the params the view holds (section 3.2). Without it the view holds none
-- `requires`: `{"holds": condition, "otherwise": target}`: the view is shown only while the
+- `requires`: `.{ .holds = condition, .otherwise = target }`: the view is shown only while the
   condition holds (section 3.3)
 - `comment`: Free text
 
@@ -119,12 +169,12 @@ uses these to set up and discard per-view state, such as a dialog's form.
 
 ### 3.1 Actions
 
-```json
-"notes.item.select": {
-  "do": "Op.LoadNote",
-  "when": { "Variable": "$.notebook.isOpen", "BooleanEquals": true },
-  "payload": { "$ref": "#/$defs/NoteId" }
-}
+```ziggy
+"notes.item.select": .{
+    .do = "Op.LoadNote",
+    .when = { "Variable": "$.notebook.isOpen", "BooleanEquals": true },
+    .payload = { "$ref": "#/$defs/NoteId" },
+},
 ```
 
 - `do`: Required. The target to go to
@@ -134,7 +184,7 @@ uses these to set up and discard per-view state, such as a dialog's form.
   A missing form counts as invalid
 - `payload`: JSON Schema of the action's payload. It's always an object, and `additionalProperties`
   is `false` unless set otherwise. Without `payload`, the payload must be empty
-- `params`: Constant fields added to the action's context (section 3.2), e.g. `{"format": "pdf"}`.
+- `params`: Constant fields added to the action's context (section 3.2), e.g. `{ "format": "pdf" }`.
   Lets two actions share a dialog
 - `drop`: Names of the view's params that this action leaves out of its context (section 3.2)
 - `then`: Only allowed when `do` is an operation. Replaces that operation's `then` for this action,
@@ -160,13 +210,13 @@ check, `Runtime.is_available(action)`, or read `actions` from the `Shown` event.
 
 Params carry context from one view to the next, such as the note a context menu was opened on.
 
-```json
-"NoteContextMenu": { "kind": "menu", "params": { "$ref": "#/$defs/NoteId" }, "actions": { "…" } },
-"ConfirmDeleteNoteDialog": {
-  "kind": "dialog",
-  "params": { "properties": { "id": { "type": "string" }, "title": { "type": "string" } } },
-  "actions": { "…" }
-}
+```ziggy
+"NoteContextMenu": .{ .kind = "menu", .params = { "$ref": "#/$defs/NoteId" }, .actions = { … } },
+"ConfirmDeleteNoteDialog": .{
+    .kind = "dialog",
+    .params = { "properties": { "id": { "type": "string" }, "title": { "type": "string" } } },
+    .actions = { … },
+},
 ```
 
 - **Context.** Each action has a context: the top view's params without the ones the action lists
@@ -184,7 +234,7 @@ Params carry context from one view to the next, such as the note a context menu 
   level, not inside that one.
 - **Required params.** The checker makes sure every `required` param is supplied on every way that
   leads to the view or operation (section 9). An action that only makes sense with an optional
-  param says so in its `when`, e.g. `{"Variable": "$.params.folder", "IsPresent": true}`.
+  param says so in its `when`, e.g. `{ "Variable": "$.params.folder", "IsPresent": true }`.
 - **A wrong type** is a bug in the machine that the checker can't see. An operation then fails
   with the error `Internal` before the app core sees it; a view fails the session with
   `Machine.Params`.
@@ -198,12 +248,15 @@ doesn't declare it.
 
 A view can name what it rests on. When that is gone, the machine leaves the view by itself:
 
-```json
-"TrashView": {
-  "kind": "main",
-  "requires": { "holds": { "Variable": "$.notebook.hasTrash", "BooleanEquals": true }, "otherwise": "NotesView" },
-  "actions": { "…" }
-}
+```ziggy
+"TrashView": .{
+    .kind = "main",
+    .requires = .{
+        .holds = { "Variable": "$.notebook.hasTrash", "BooleanEquals": true },
+        .otherwise = "NotesView",
+    },
+    .actions = { … },
+},
 ```
 
 - `holds` is a condition (section 6). It may read the live state, `$.view` and `$.params`.
@@ -224,14 +277,14 @@ another device.
 A route is a decision with no side effects. Confirmation prompts and buttons whose effect depends
 on the state or the settings are routes.
 
-```json
-"CloseNote.Route": {
-  "cases": [
-    { "when": { "Variable": "$.editor.hasUnsavedChanges", "BooleanEquals": false }, "do": "Op.CloseNote" },
-    { "when": { "Variable": "$.settings.closeBehavior", "StringEquals": "ask" }, "do": "UnsavedChangesDialog" }
-  ],
-  "otherwise": "Op.SaveAndCloseNote"
-}
+```ziggy
+"CloseNote.Route": .{
+    .cases = [
+        .{ .when = { "Variable": "$.editor.hasUnsavedChanges", "BooleanEquals": false }, .do = "Op.CloseNote" },
+        .{ .when = { "Variable": "$.settings.closeBehavior", "StringEquals": "ask" }, .do = "UnsavedChangesDialog" },
+    ],
+    .otherwise = "Op.SaveAndCloseNote",
+},
 ```
 
 Cases are checked in order, and the first one that matches wins; if none matches, `otherwise`
@@ -240,12 +293,12 @@ applies. A route's conditions can read more than an action's `when`: the live st
 
 ## 5. Operations and errors
 
-```json
-"Op.Sync": {
-  "comment": "Upload local changes and download the server's.",
-  "then": "back",
-  "errors": { "Sync.Conflict": "SyncConflictDialog", "Auth.Required": "SignInDialog" }
-}
+```ziggy
+"Op.Sync": .{
+    .comment = "Upload local changes and download the server's.",
+    .then = "back",
+    .errors = { "Sync.Conflict": "SyncConflictDialog", "Auth.Required": "SignInDialog" },
+},
 ```
 
 The runtime is pure, so it doesn't run operations itself. When it reaches one, it builds an
@@ -294,13 +347,13 @@ models. `progress`, `cancel` and `resolve` for a request that is no longer in fl
 
 ### 5.1 Tasks
 
-```json
-"tasks": {
-  "AutoSync": {
-    "op": "Op.Sync",
-    "when": { "Variable": "$.account.signedIn", "BooleanEquals": true }
-  }
-}
+```ziggy
+.tasks = {
+    "AutoSync": .{
+        .op = "Op.Sync",
+        .when = { "Variable": "$.account.signedIn", "BooleanEquals": true },
+    },
+},
 ```
 
 - **Starting.** The host starts a task with `start_task(name)`, typically from a timer. The task
@@ -315,9 +368,9 @@ models. `progress`, `cancel` and `resolve` for a request that is no longer in fl
 
 ### 5.2 Modes
 
-```json
-"Op.Sync": { "mode": "detached", "then": "back", "errors": { "Sync.Conflict": "SyncConflictDialog" } },
-"Op.LoadNote": { "mode": "concurrent", "then": "back" }
+```ziggy
+"Op.Sync": .{ .mode = "detached", .then = "back", .errors = { "Sync.Conflict": "SyncConflictDialog" } },
+"Op.LoadNote": .{ .mode = "concurrent", .then = "back" },
 ```
 
 An operation's `mode` says what the machine does while its request runs:
@@ -352,11 +405,11 @@ An operation's `mode` says what the machine does while its request runs:
 
 A detached operation's origin view may be gone when it ends, so the checker restricts it
 (section 9): its `then` can't lead to another blocking or detached operation, and its error
-routes, including the top-level `errors`, can't be `back`, `home` or `{"replace": …}`.
+routes, including the top-level `errors`, can't be `back`, `home` or `.{ .replace = … }`.
 
 ## 6. Conditions
 
-A condition is a JSON object. It is either a **comparison** or a **combinator**.
+A condition is a dictionary. It is either a **comparison** or a **combinator**.
 
 A comparison has a `Variable` (a path such as `$.sync.status`) and exactly one operator:
 
@@ -377,11 +430,13 @@ A combinator holds a list or a single condition:
 | `Or: [ … ]`  | at least one holds                |
 | `Not: { … }` | the condition doesn't hold        |
 
-```json
-{ "And": [
-  { "Variable": "$.account.signedIn", "BooleanEquals": true },
-  { "Not": { "Variable": "$.sync.status", "StringEquals": "busy" } }
-] }
+```ziggy
+{
+    "And": [
+        { "Variable": "$.account.signedIn", "BooleanEquals": true },
+        { "Not": { "Variable": "$.sync.status", "StringEquals": "busy" } },
+    ],
+}
 ```
 
 A value of the wrong type never matches. For example, `StringEquals` on a boolean is false. A
@@ -400,16 +455,18 @@ crashing the UI. The live-state schema check (section 7) catches the bugs this c
 
 ### 7.1 Invariants
 
-```json
-"invariants": {
-  "ConflictsNeedAccount": {
-    "comment": "Conflicted notes exist only while signed in.",
-    "holds": { "Or": [
-      { "Not": { "Variable": "$.notebook.conflictedNotes", "NumericGreaterThan": 0 } },
-      { "Variable": "$.account.signedIn", "BooleanEquals": true }
-    ] }
-  }
-}
+```ziggy
+.invariants = {
+    "ConflictsNeedAccount": .{
+        .comment = "Conflicted notes exist only while signed in.",
+        .holds = {
+            "Or": [
+                { "Not": { "Variable": "$.notebook.conflictedNotes", "NumericGreaterThan": 0 } },
+                { "Variable": "$.account.signedIn", "BooleanEquals": true },
+            ],
+        },
+    },
+},
 ```
 
 An invariant is a named condition (section 6) that must hold after every message the core
@@ -439,10 +496,12 @@ listed under `state.properties.forms.properties`.
 ## 9. Checks
 
 `uim.py check`, `Machine(...)` and `uim-gen` reject a machine that has any of these problems:
-- It doesn't match `ui-machine.schema.json`.
+- It doesn't have the structure this document describes; for the JSON form that is
+  `ui-machine.schema.json`. `uim-gen` also rejects a file that isn't valid Ziggy or that uses what
+  section 1.1 doesn't allow.
 - A name is defined twice, or uses a reserved target word. A task can't have the name of a view,
   route or operation either.
-- A target is unknown, or `{"replace": …}` is given a reserved word.
+- A target is unknown, or `.{ .replace = … }` is given a reserved word.
 - A condition reads a variable that isn't in the state schema, or reads `$.payload` or `$.error`
   where they aren't available (in `when`).
 - A `when` reads a `$.params` name that the view doesn't declare. For a global action, at least
@@ -561,4 +620,7 @@ The hooks:
 - `on_progress(call, data)`
 - `slice(frame, list, offset, limit)`: raises `NoSuchList` if the view has no such list
 
-The [Zig library](../README.md) implements this contract in Zig names.
+The [Zig library](../README.md) implements this contract in Zig names. Over its C ABI the
+params of a view, the payload of an action and the `request` and `result` of an operation are C
+structs made of their schemas. [architecture.md](architecture.md), section 6.5, says what a
+schema may hold to become a struct; the values of any other schema are JSON text.

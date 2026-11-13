@@ -15,58 +15,58 @@ const expectEqual = std.testing.expectEqual;
 const expectEqualStrings = std.testing.expectEqualStrings;
 
 const head =
-    \\{"format": "ui-machine/1", "start": "Home",
-    \\ "state": {"type": "object", "properties": {
-    \\   "ok": {"type": "boolean"},
-    \\   "forms": {"type": "object", "properties": {"F": {"type": "object"}}}}},
+    \\.format = "ui-machine/1", .start = "Home",
+    \\.state = {"type": "object", "properties": {
+    \\  "ok": {"type": "boolean"},
+    \\  "forms": {"type": "object", "properties": {"F": {"type": "object"}}}}},
 ;
 
 /// A main view, a dialog that runs a blocking operation, and a concurrent
 /// operation without a request. `close_when` guards the dialog's way out.
 fn planted(comptime close_when: []const u8, comptime more: []const u8) []const u8 {
     return head ++
-        \\"views": {
-        \\  "Home": {"kind": "main", "actions": {"open": {"do": "Dlg"}, "flip": {"do": "Op.Flip"}}},
-        \\  "Dlg": {"kind": "dialog", "actions": {"run": {"do": "Op.Run"}, "close": {"do": "back"
+        \\.views = {
+        \\  "Home": .{ .kind = "main", .actions = {"open": .{ .do = "Dlg" }, "flip": .{ .do = "Op.Flip" }} },
+        \\  "Dlg": .{ .kind = "dialog", .actions = {"run": .{ .do = "Op.Run" }, "close": .{ .do = "back"
     ++ close_when ++
-        \\}}},
-        \\  "Err": {"kind": "dialog", "actions": {"close": {"do": "back"}}}},
-        \\"operations": {"Op.Run": {"then": "back"}, "Op.Flip": {"mode": "concurrent", "then": "stay"}},
-        \\"errors": {"*": "Err"}
-    ++ more ++ "}";
+        \\ }} },
+        \\  "Err": .{ .kind = "dialog", .actions = {"close": .{ .do = "back" }} }},
+        \\.operations = {"Op.Run": .{ .then = "back" }, "Op.Flip": .{ .mode = "concurrent", .then = "stay" }},
+        \\.errors = {"*": "Err"}
+    ++ more;
 }
 
 const plain = planted("", "");
 const with_invariant = planted("",
-    \\, "invariants": {"AlwaysOk": {"holds": {"Variable": "$.ok", "BooleanEquals": true}}}
+    \\, .invariants = {"AlwaysOk": .{ .holds = {"Variable": "$.ok", "BooleanEquals": true} }}
 );
-const no_way_out = planted(", \"when\": {\"Variable\": \"$.ok\", \"BooleanEquals\": false}", "");
+const no_way_out = planted(", .when = {\"Variable\": \"$.ok\", \"BooleanEquals\": false}", "");
 
 /// Every kind of message has something to do here: a form, payloads with
 /// values to pick, all three operation modes, cancelling and a task.
 const busy = head ++
-    \\"views": {
-    \\  "Home": {"kind": "main", "actions": {
-    \\    "open": {"do": "Dlg"}, "ask": {"do": "Ask"}, "flip": {"do": "Op.Flip"},
-    \\    "pick": {"do": "Op.Pick", "payload": {"required": ["path"], "properties": {
+    \\.views = {
+    \\  "Home": .{ .kind = "main", .actions = {
+    \\    "open": .{ .do = "Dlg" }, "ask": .{ .do = "Ask" }, "flip": .{ .do = "Op.Flip" },
+    \\    "pick": .{ .do = "Op.Pick", .payload = {"required": ["path"], "properties": {
     \\       "path": {"type": "string"}, "deep": {"type": "boolean"}, "depth": {"type": "integer", "minimum": 1},
-    \\       "tags": {"type": "array", "items": {"enum": ["a", "b"]}}}}},
-    \\    "slow": {"do": "Op.Slow"}, "push": {"do": "Op.Push"}, "q": {"do": "quit"}}},
-    \\  "Dlg": {"kind": "dialog", "actions": {"run": {"do": "Op.Run"}, "close": {"do": "back"}}},
-    \\  "Ask": {"kind": "dialog", "form": "F", "actions": {
-    \\    "submit": {"do": "Op.Run", "validForm": true}, "cancel": {"do": "back"}}},
-    \\  "Err": {"kind": "dialog", "actions": {"close": {"do": "back"}}}},
-    \\"operations": {
-    \\  "Op.Run": {"then": "back"},
-    \\  "Op.Flip": {"mode": "concurrent", "then": "stay"},
-    \\  "Op.Pick": {"mode": "concurrent", "then": "stay"},
-    \\  "Op.Slow": {"then": "stay", "cancellable": true, "errors": {"E.Slow": "stay"}},
-    \\  "Op.Push": {"mode": "detached", "then": "stay", "cancellable": true},
-    \\  "Op.Bg": {"mode": "concurrent", "then": "stay"}},
-    \\"tasks": {"Tick": {"op": "Op.Bg"}},
-    \\"errors": {"*": "Err"},
-    \\"invariants": {"Sane": {"holds": {"Variable": "$.ok", "IsBoolean": true}}}
-++ "}";
+    \\       "tags": {"type": "array", "items": {"enum": ["a", "b"]}}}} },
+    \\    "slow": .{ .do = "Op.Slow" }, "push": .{ .do = "Op.Push" }, "q": .{ .do = "quit" }} },
+    \\  "Dlg": .{ .kind = "dialog", .actions = {"run": .{ .do = "Op.Run" }, "close": .{ .do = "back" }} },
+    \\  "Ask": .{ .kind = "dialog", .form = "F", .actions = {
+    \\    "submit": .{ .do = "Op.Run", .validForm = true }, "cancel": .{ .do = "back" }} },
+    \\  "Err": .{ .kind = "dialog", .actions = {"close": .{ .do = "back" }} }},
+    \\.operations = {
+    \\  "Op.Run": .{ .then = "back" },
+    \\  "Op.Flip": .{ .mode = "concurrent", .then = "stay" },
+    \\  "Op.Pick": .{ .mode = "concurrent", .then = "stay" },
+    \\  "Op.Slow": .{ .then = "stay", .cancellable = true, .errors = {"E.Slow": "stay"} },
+    \\  "Op.Push": .{ .mode = "detached", .then = "stay", .cancellable = true },
+    \\  "Op.Bg": .{ .mode = "concurrent", .then = "stay" }},
+    \\.tasks = {"Tick": .{ .op = "Op.Bg" }},
+    \\.errors = {"*": "Err"},
+    \\.invariants = {"Sane": .{ .holds = {"Variable": "$.ok", "IsBoolean": true} }}
+;
 
 const Bug = enum {
     none,
@@ -179,7 +179,7 @@ const Maker = struct {
         errdefer c.arena.deinit();
         var diags: uim.load.Diagnostics = .init(gpa);
         defer diags.deinit();
-        c.machine = uim.load.load(c.arena.allocator(), mk.machine, "test.json", &diags) catch |e| {
+        c.machine = uim.load.load(c.arena.allocator(), mk.machine, "test.ziggy", &diags) catch |e| {
             for (diags.messages.items) |msg| std.debug.print("{s}\n", .{msg});
             return e;
         };

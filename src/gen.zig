@@ -1,24 +1,29 @@
 //! Compiles a UI machine file (uim/docs/ui-machine-format.md) into a Zig source
 //! file. The output declares enums that name the machine's views, routes,
 //! operations, actions, forms, tasks and invariants, and one `machine` value
-//! of type `uim.machine.Machine` that the runtime runs.
+//! of type `uim.machine.Machine` that the runtime runs, and the C structs of
+//! its schemas (gen_c.zig). `generateHeader` writes the C header of the ABI
+//! for the machine, and `generateJson` the machine as JSON, for tools that
+//! don't read Ziggy.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
+const Value = std.json.Value;
 const m = @import("machine.zig");
 const load = @import("load.zig");
+const gen_c = @import("gen_c.zig");
 
 pub const Diagnostics = load.Diagnostics;
 
 pub const Error = error{ InvalidMachine, OutOfMemory, WriteFailed };
 
-/// Generates the Zig source for the machine in `json_text` and writes it to
+/// Generates the Zig source for the machine in `text` and writes it to
 /// `out`. `source_name` appears in the header comment. On `error.InvalidMachine`
 /// the problems are in `diags` and nothing has been written.
 pub fn generate(
     gpa: Allocator,
-    json_text: []const u8,
+    text: []const u8,
     source_name: []const u8,
     out: *Writer,
     diags: *Diagnostics,
@@ -27,11 +32,12 @@ pub fn generate(
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const machine = try load.load(arena, json_text, source_name, diags);
+    const machine = try load.load(arena, text, source_name, diags);
+    const plan = try gen_c.plan(arena, machine, diags);
 
     // A writer into memory fails only when memory runs out.
     var raw: Writer.Allocating = .init(arena);
-    emit(machine, source_name, &raw.writer) catch return error.OutOfMemory;
+    emit(machine, plan, source_name, &raw.writer) catch return error.OutOfMemory;
 
     // Format the output the way `zig fmt` would; this also proves it parses.
     const source = try raw.toOwnedSliceSentinel(0);
@@ -53,13 +59,171 @@ pub fn generate(
     try out.writeAll(formatted.written());
 }
 
-/// Writes `machine` as Zig source, unformatted.
-pub fn emit(machine: m.Machine, source_name: []const u8, w: *Writer) Writer.Error!void {
-    const e: Emitter = .{ .machine = machine, .w = w };
+/// Writes the C header of the ABI that `abi.exportAll` exports under `prefix`
+/// for the machine in `text` to `out`. Each schema that crosses as JSON text
+/// rather than as a struct adds a line to `notes` that says why. On
+/// `error.InvalidMachine` the problems are in `diags` and nothing has been
+/// written.
+pub fn generateHeader(
+    gpa: Allocator,
+    text: []const u8,
+    source_name: []const u8,
+    prefix: []const u8,
+    out: *Writer,
+    diags: *Diagnostics,
+    notes: *Diagnostics,
+) Error!void {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const machine = try load.load(arena, text, source_name, diags);
+    const plan = try gen_c.plan(arena, machine, diags);
+    // Written into memory first, so that `WriteFailed` is only ever about `out`.
+    var header: Writer.Allocating = .init(arena);
+    gen_c.emitHeader(arena, machine, plan, prefix, source_name, &header.writer, diags) catch |e| switch (e) {
+        error.InvalidMachine => return error.InvalidMachine,
+        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+    };
+    for (plan.fallbacks) |line| try notes.add("{s}", .{line});
+    try out.writeAll(header.written());
+}
+
+/// Writes the machine in `text` to `out` as JSON with the same keys in the
+/// same order. `schema`, if given, becomes the root's first key, `$schema`. An
+/// object or array that fits on a line of `json_width` characters stays on one
+/// line. On `error.InvalidMachine` the problems are in `diags` and nothing has
+/// been written.
+pub fn generateJson(
+    gpa: Allocator,
+    text: []const u8,
+    source_name: []const u8,
+    schema: ?[]const u8,
+    out: *Writer,
+    diags: *Diagnostics,
+) Error!void {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    _ = try load.load(arena, text, source_name, diags);
+    var root = try load.parse(arena, text, source_name, diags);
+    if (schema) |ref| {
+        var with_schema: std.json.ObjectMap = .empty;
+        try with_schema.ensureTotalCapacity(arena, root.object.count() + 1);
+        with_schema.putAssumeCapacity("$schema", .{ .string = ref });
+        for (root.object.keys(), root.object.values()) |key, child| with_schema.putAssumeCapacity(key, child);
+        root = .{ .object = with_schema };
+    }
+
+    // Rendered into memory first, so that `WriteFailed` is only ever about `out`.
+    var rendered: Writer.Allocating = .init(arena);
+    writeJson(arena, root, 0, &rendered.writer) catch return error.OutOfMemory;
+    rendered.writer.writeByte('\n') catch return error.OutOfMemory;
+    try out.writeAll(rendered.written());
+}
+
+/// The longest line `generateJson` puts an object or array on.
+pub const json_width = 110;
+
+const JsonError = Writer.Error || Allocator.Error;
+
+/// Writes `v`, whose first line starts at column `indent`.
+fn writeJson(arena: Allocator, v: Value, indent: usize, w: *Writer) JsonError!void {
+    var flat: Writer.Allocating = .init(arena);
+    try writeJsonFlat(v, &flat.writer);
+    const line = flat.written();
+    const fits = indent + (std.unicode.utf8CountCodepoints(line) catch line.len) <= json_width;
+    switch (v) {
+        .object => |obj| if (!fits) {
+            try w.writeAll("{\n");
+            for (obj.keys(), obj.values(), 0..) |key, child, i| {
+                if (i != 0) try w.writeAll(",\n");
+                try w.splatByteAll(' ', indent + 2);
+                try writeJsonString(key, w);
+                try w.writeAll(": ");
+                try writeJson(arena, child, indent + 2, w);
+            }
+            try w.writeByte('\n');
+            try w.splatByteAll(' ', indent);
+            return w.writeByte('}');
+        },
+        .array => |arr| if (!fits) {
+            try w.writeAll("[\n");
+            for (arr.items, 0..) |child, i| {
+                if (i != 0) try w.writeAll(",\n");
+                try w.splatByteAll(' ', indent + 2);
+                try writeJson(arena, child, indent + 2, w);
+            }
+            try w.writeByte('\n');
+            try w.splatByteAll(' ', indent);
+            return w.writeByte(']');
+        },
+        else => {},
+    }
+    try w.writeAll(line);
+}
+
+/// Writes `v` on one line.
+fn writeJsonFlat(v: Value, w: *Writer) Writer.Error!void {
+    switch (v) {
+        .null => try w.writeAll("null"),
+        .bool => |b| try w.writeAll(if (b) "true" else "false"),
+        .integer => |n| try w.print("{d}", .{n}),
+        .float => |f| {
+            // A float keeps a fraction, so that it reads back as a float.
+            var buf: [64]u8 = undefined;
+            const digits = std.fmt.bufPrint(&buf, "{d}", .{f}) catch unreachable;
+            try w.writeAll(digits);
+            if (std.mem.indexOfAny(u8, digits, ".e") == null) try w.writeAll(".0");
+        },
+        .number_string => |s| try w.writeAll(s),
+        .string => |s| try writeJsonString(s, w),
+        .array => |arr| {
+            try w.writeByte('[');
+            for (arr.items, 0..) |child, i| {
+                if (i != 0) try w.writeAll(", ");
+                try writeJsonFlat(child, w);
+            }
+            try w.writeByte(']');
+        },
+        .object => |obj| {
+            try w.writeByte('{');
+            for (obj.keys(), obj.values(), 0..) |key, child, i| {
+                if (i != 0) try w.writeAll(", ");
+                try writeJsonString(key, w);
+                try w.writeAll(": ");
+                try writeJsonFlat(child, w);
+            }
+            try w.writeByte('}');
+        },
+    }
+}
+
+/// Writes `bytes` as a JSON string. Only what JSON requires is escaped.
+fn writeJsonString(bytes: []const u8, w: *Writer) Writer.Error!void {
+    try w.writeByte('"');
+    for (bytes) |c| switch (c) {
+        '"' => try w.writeAll("\\\""),
+        '\\' => try w.writeAll("\\\\"),
+        '\n' => try w.writeAll("\\n"),
+        '\r' => try w.writeAll("\\r"),
+        '\t' => try w.writeAll("\\t"),
+        0x08 => try w.writeAll("\\b"),
+        0x0c => try w.writeAll("\\f"),
+        else => if (c < 0x20) try w.print("\\u{x:0>4}", .{c}) else try w.writeByte(c),
+    };
+    try w.writeByte('"');
+}
+
+/// Writes `machine` as Zig source, unformatted. `plan` is `gen_c.plan` of it.
+pub fn emit(machine: m.Machine, plan: gen_c.Plan, source_name: []const u8, w: *Writer) Writer.Error!void {
+    const e: Emitter = .{ .machine = machine, .plan = plan, .w = w };
     try w.print(
         \\//! Generated by uim-gen from {s}. Do not edit; change the machine file and rebuild.
         \\
         \\const m = @import("uim").machine;
+        \\const cs = @import("uim").cstruct;
         \\
         \\
     , .{source_name});
@@ -70,6 +234,7 @@ pub fn emit(machine: m.Machine, source_name: []const u8, w: *Writer) Writer.Erro
     try e.enumOf("Invariant", "Conditions that must hold after every message.", machine.invariants);
     try e.enumOfNames("Action", "Every action name used in the machine.", machine.action_names);
     try e.enumOfNames("Form", "Form ids declared under `state.properties.forms`.", machine.form_names);
+    try gen_c.emitZig(plan, w);
 
     try w.writeAll("pub const machine: m.Machine = .{\n");
     try w.print(".format = {f},\n.start = ", .{quoted(machine.format)});
@@ -77,11 +242,11 @@ pub fn emit(machine: m.Machine, source_name: []const u8, w: *Writer) Writer.Erro
     try w.writeAll(",\n.errors = ");
     try e.errorRoutes(machine.errors);
     try w.writeAll(",\n.views = &.{\n");
-    for (machine.views) |v| try e.view(v);
+    for (machine.views, 0..) |v, i| try e.view(v, i);
     try w.writeAll("},\n.routes = &.{\n");
     for (machine.routes) |r| try e.route(r);
     try w.writeAll("},\n.operations = &.{\n");
-    for (machine.operations) |o| try e.operation(o);
+    for (machine.operations, 0..) |o, i| try e.operation(o, i);
     try w.writeAll("},\n.tasks = &.{\n");
     for (machine.tasks) |t| {
         try w.print(".{{ .name = {f}, .operation = ", .{quoted(t.name)});
@@ -99,7 +264,7 @@ pub fn emit(machine: m.Machine, source_name: []const u8, w: *Writer) Writer.Erro
         try w.writeAll(" },\n");
     }
     try w.writeAll("},\n.global = ");
-    try e.actions(machine.global);
+    try e.actions(machine.global, plan.global_payloads);
     try w.writeAll(",\n.action_names = ");
     try e.strings(machine.action_names);
     try w.writeAll(",\n.form_names = ");
@@ -111,6 +276,7 @@ pub fn emit(machine: m.Machine, source_name: []const u8, w: *Writer) Writer.Erro
 
 const Emitter = struct {
     machine: m.Machine,
+    plan: gen_c.Plan,
     w: *Writer,
 
     fn enumOf(e: Emitter, type_name: []const u8, doc: []const u8, items: anytype) Writer.Error!void {
@@ -135,7 +301,7 @@ const Emitter = struct {
         try e.w.writeAll("}");
     }
 
-    fn view(e: Emitter, v: m.View) Writer.Error!void {
+    fn view(e: Emitter, v: m.View, number: usize) Writer.Error!void {
         const w = e.w;
         try w.print(".{{\n.name = {f},\n.kind = .{t},\n", .{ quoted(v.name), v.kind });
         if (v.global) try w.writeAll(".global = true,\n");
@@ -146,7 +312,7 @@ const Emitter = struct {
         }
         if (v.params) |p| {
             try w.writeAll(".params = ");
-            try e.schema(p);
+            try e.schema(p, e.plan.params[number]);
             try w.writeAll(",\n");
         }
         if (v.requires) |r| {
@@ -157,14 +323,14 @@ const Emitter = struct {
             try w.writeAll(" },\n");
         }
         try w.writeAll(".actions = ");
-        try e.actions(v.actions);
+        try e.actions(v.actions, e.plan.payloads[number]);
         try w.writeAll(",\n},\n");
     }
 
-    fn actions(e: Emitter, list: []const m.Action) Writer.Error!void {
+    fn actions(e: Emitter, list: []const m.Action, payloads: []const gen_c.Slot) Writer.Error!void {
         const w = e.w;
         try w.writeAll("&.{\n");
-        for (list) |a| {
+        for (list, payloads) |a, payload| {
             try w.writeAll(".{\n.action = ");
             try e.index("Action", e.machine.action_names[a.action]);
             try w.writeAll(",\n.do = ");
@@ -183,7 +349,7 @@ const Emitter = struct {
             if (a.valid_form) try w.writeAll(".valid_form = true,\n");
             if (a.payload) |p| {
                 try w.writeAll(".payload = ");
-                try e.schema(p);
+                try e.schema(p, payload);
                 try w.writeAll(",\n");
             }
             if (a.params) |p| try w.print(".params = {f},\n", .{quoted(p)});
@@ -212,7 +378,7 @@ const Emitter = struct {
         try w.writeAll(",\n},\n");
     }
 
-    fn operation(e: Emitter, o: m.Operation) Writer.Error!void {
+    fn operation(e: Emitter, o: m.Operation, number: usize) Writer.Error!void {
         const w = e.w;
         try w.print(".{{\n.name = {f},\n.then = ", .{quoted(o.name)});
         try e.target(o.then);
@@ -224,10 +390,11 @@ const Emitter = struct {
         }
         if (o.mode != .blocking) try w.print(".mode = .{t},\n", .{o.mode});
         if (o.cancellable) try w.writeAll(".cancellable = true,\n");
-        inline for (.{ "params", "request", "result" }) |key| {
+        const slots: [3]gen_c.Slot = .{ .none, e.plan.requests[number], e.plan.results[number] };
+        inline for (.{ "params", "request", "result" }, slots) |key, slot| {
             if (@field(o, key)) |s| {
                 try w.writeAll("." ++ key ++ " = ");
-                try e.schema(s);
+                try e.schema(s, slot);
                 try w.writeAll(",\n");
             }
         }
@@ -314,8 +481,9 @@ const Emitter = struct {
         }
     }
 
-    fn schema(e: Emitter, s: m.Schema) Writer.Error!void {
+    fn schema(e: Emitter, s: m.Schema, slot: gen_c.Slot) Writer.Error!void {
         try e.w.print(".{{ .json = {f}", .{quoted(s.json)});
+        if (slot == .@"struct") try e.w.print(", .layout = &layouts.{s}", .{slot.@"struct".layout});
         if (s.properties.len != 0) {
             try e.w.writeAll(", .properties = ");
             try e.strings(s.properties);
@@ -341,34 +509,66 @@ fn writeQuoted(bytes: []const u8, w: *Writer) Writer.Error!void {
 
 test "generates a parseable table for a minimal machine" {
     const minimal =
-        \\{
-        \\  "format": "ui-machine/1",
-        \\  "start": "Op.Load",
-        \\  "state": { "type": "object", "properties": {
-        \\    "app": { "type": "object" }, "forms": { "properties": { "F": {} } } } },
-        \\  "views": {
-        \\    "Main": { "kind": "main", "actions": { "open": { "do": "Prompt.Ask" } } },
-        \\    "Dialog": { "kind": "dialog", "form": "F", "actions": {
-        \\      "dialog.submit": { "do": "Op.Load", "validForm": true, "then": "back" },
-        \\      "dialog.cancel": { "do": "back" } } }
-        \\  },
-        \\  "routes": {
-        \\    "Prompt.Ask": {
-        \\      "cases": [ { "when": { "Variable": "$.app.ask", "BooleanEquals": true }, "do": "Dialog" } ],
-        \\                    "otherwise": { "replace": "Main" } }
-        \\  },
-        \\  "operations": { "Op.Load": { "then": "Main", "errors": { "*": "stay" } } }
-        \\}
+        \\.format = "ui-machine/1",
+        \\.start = "Op.Load",
+        \\.state = { "type": "object", "properties": {
+        \\  "app": { "type": "object" }, "forms": { "properties": { "F": {} } } } },
+        \\.views = {
+        \\  "Main": .{ .kind = "main", .actions = { "open": .{ .do = "Prompt.Ask" } } },
+        \\  "Dialog": .{ .kind = "dialog", .form = "F", .actions = {
+        \\    "dialog.submit": .{ .do = "Op.Load", .validForm = true, .then = "back" },
+        \\    "dialog.cancel": .{ .do = "back" } } }
+        \\},
+        \\.routes = {
+        \\  "Prompt.Ask": .{
+        \\    .cases = [ .{ .when = { "Variable": "$.app.ask", "BooleanEquals": true }, .do = "Dialog" } ],
+        \\                  .otherwise = .{ .replace = "Main" } }
+        \\},
+        \\.operations = { "Op.Load": .{ .then = "Main", .errors = { "*": "stay" } } }
     ;
     var diags: Diagnostics = .init(std.testing.allocator);
     defer diags.deinit();
     var out: Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
-    try generate(std.testing.allocator, minimal, "test.json", &out.writer, &diags);
+    try generate(std.testing.allocator, minimal, "test.ziggy", &out.writer, &diags);
     const src = out.written();
     const view_enum = "pub const View = enum(m.Index) {\n    Main,\n    Dialog,\n};";
     try std.testing.expect(std.mem.indexOf(u8, src, view_enum) != null);
     try std.testing.expect(std.mem.indexOf(u8, src, "@\"Prompt.Ask\"") != null);
     const replace = ".otherwise = .{ .replace = &.{ .view = @backingInt(View.Main) } }";
     try std.testing.expect(std.mem.indexOf(u8, src, replace) != null);
+}
+
+test "writes a machine as JSON, short containers on one line" {
+    const machine =
+        \\// The app.
+        \\.format = "ui-machine/1",
+        \\.start = "Main",
+        \\.state = { "type": "object", "properties": { "name": { "type": "string" }, "count": { "type": "integer" },
+        \\  "enabled": { "type": "boolean" } } },
+        \\.defs = { "Id": { "type": "string" } },
+        \\.views = { "Main": .{ .kind = "main", .comment = "a \"quoted\" word", .actions = {} } },
+        \\.operations = {},
+    ;
+    const expected =
+        \\{
+        \\  "$schema": "ui-machine.schema.json",
+        \\  "format": "ui-machine/1",
+        \\  "start": "Main",
+        \\  "state": {
+        \\    "type": "object",
+        \\    "properties": {"name": {"type": "string"}, "count": {"type": "integer"}, "enabled": {"type": "boolean"}}
+        \\  },
+        \\  "$defs": {"Id": {"type": "string"}},
+        \\  "views": {"Main": {"kind": "main", "comment": "a \"quoted\" word", "actions": {}}},
+        \\  "operations": {}
+        \\}
+        \\
+    ;
+    var diags: Diagnostics = .init(std.testing.allocator);
+    defer diags.deinit();
+    var out: Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try generateJson(std.testing.allocator, machine, "test.ziggy", "ui-machine.schema.json", &out.writer, &diags);
+    try std.testing.expectEqualStrings(expected, out.written());
 }

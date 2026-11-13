@@ -4,11 +4,15 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    // Machine files are written in Ziggy.
+    const ziggy = b.dependency("ziggy", .{}).module("ziggy");
+
     // The library: machine tables, loader, generator and runtime.
     const uim = b.addModule("uim", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
+        .imports = &.{.{ .name = "ziggy", .module = ziggy }},
     });
 
     // uim-gen runs at build time, so it is built for the host.
@@ -22,6 +26,7 @@ pub fn build(b: *std.Build) void {
                 .root_source_file = b.path("src/root.zig"),
                 .target = b.graph.host,
                 .optimize = optimize,
+                .imports = &.{.{ .name = "ziggy", .module = ziggy }},
             }) }},
         }),
     });
@@ -30,9 +35,37 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run tests");
     const lib_tests = b.addTest(.{ .root_module = uim });
     test_step.dependOn(&b.addRunArtifact(lib_tests).step);
+
+    // A machine whose schemas become C structs, and the header of its ABI as
+    // a C compiler reads it. The test calls the core through that header.
+    const typed_file = b.path("test/typed.ziggy");
+    const typed = machineOf(b, gen_exe, uim, "typed_machine", typed_file);
+    const typed_header = b.addTranslateC(.{
+        .root_source_file = headerOf(b, gen_exe, "typed.h", typed_file, "t", &.{
+            "uim-gen: note: JSON text: Home \"loose\" payload.any: \"anyOf\" has no C type",
+            "uim-gen: note: JSON text: $defs.Tree.children[]: $defs.Tree refers to itself, which has no C type",
+        }),
+        .target = target,
+        .optimize = optimize,
+    });
+    const typed_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/typed_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "uim", .module = uim },
+                .{ .name = "typed_machine", .module = typed.module },
+                .{ .name = "typed_h", .module = typed_header.createModule() },
+            },
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(typed_tests).step);
+
     for ([_][]const u8{
-        "test/load_test.zig", "test/check_test.zig", "test/runtime_test.zig",
-        "test/oom_test.zig",  "test/sim_test.zig",   "test/host_test.zig",
+        "test/load_test.zig",  "test/check_test.zig", "test/runtime_test.zig",
+        "test/oom_test.zig",   "test/sim_test.zig",   "test/host_test.zig",
+        "test/gen_c_test.zig",
     }) |path| {
         const tests = b.addTest(.{
             .root_module = b.createModule(.{
@@ -59,7 +92,7 @@ pub const Machine = struct {
 /// file, `<name>.zig`.
 ///
 ///     const uim_dep = b.dependency("uim", .{ .target = target, .optimize = optimize });
-///     const machine = @import("uim").addMachine(b, uim_dep, "app_machine", b.path("ui.json"));
+///     const machine = @import("uim").addMachine(b, uim_dep, "app_machine", b.path("ui.ziggy"));
 ///     exe.root_module.addImport("app_machine", machine.module);
 pub fn addMachine(
     b: *std.Build,
@@ -67,14 +100,75 @@ pub fn addMachine(
     name: []const u8,
     machine_file: std.Build.LazyPath,
 ) Machine {
-    const run = b.addRunArtifact(uim_dep.artifact("uim-gen"));
+    return machineOf(b, uim_dep.artifact("uim-gen"), uim_dep.module("uim"), name, machine_file);
+}
+
+fn machineOf(
+    b: *std.Build,
+    gen_exe: *std.Build.Step.Compile,
+    uim: *std.Build.Module,
+    name: []const u8,
+    machine_file: std.Build.LazyPath,
+) Machine {
+    const run = b.addRunArtifact(gen_exe);
     run.addFileArg(machine_file);
     const source = run.addOutputFileArg(b.fmt("{s}.zig", .{name}));
     return .{
         .source = source,
         .module = b.createModule(.{
             .root_source_file = source,
-            .imports = &.{.{ .name = "uim", .module = uim_dep.module("uim") }},
+            .imports = &.{.{ .name = "uim", .module = uim }},
         }),
     };
+}
+
+/// For the build script of a project that depends on this package: runs
+/// `uim-gen --header` on `machine_file` whenever it changes and returns the C
+/// header, called `name`, of the ABI that `uim.abi.exportAll` exports under
+/// `prefix`.
+///
+///     const header = @import("uim").addMachineHeader(b, uim_dep, "app.h", b.path("ui.ziggy"), "app");
+///     b.getInstallStep().dependOn(&b.addInstallHeaderFile(header, "app.h").step);
+pub fn addMachineHeader(
+    b: *std.Build,
+    uim_dep: *std.Build.Dependency,
+    name: []const u8,
+    machine_file: std.Build.LazyPath,
+    prefix: []const u8,
+) std.Build.LazyPath {
+    return headerOf(b, uim_dep.artifact("uim-gen"), name, machine_file, prefix, &.{});
+}
+
+/// `notes` are lines the run must print: schemas that cross as JSON text.
+fn headerOf(
+    b: *std.Build,
+    gen_exe: *std.Build.Step.Compile,
+    name: []const u8,
+    machine_file: std.Build.LazyPath,
+    prefix: []const u8,
+    notes: []const []const u8,
+) std.Build.LazyPath {
+    const run = b.addRunArtifact(gen_exe);
+    run.addArg("--header");
+    run.addArg(b.fmt("--prefix={s}", .{prefix}));
+    run.addFileArg(machine_file);
+    for (notes) |note| run.expectStdErrMatch(note);
+    return run.addOutputFileArg(name);
+}
+
+/// For the build script of a project that depends on this package: runs
+/// `uim-gen --json` on `machine_file` whenever it changes and returns the JSON
+/// file, called `name`. `schema`, if given, becomes its root `$schema`.
+pub fn addMachineJson(
+    b: *std.Build,
+    uim_dep: *std.Build.Dependency,
+    name: []const u8,
+    machine_file: std.Build.LazyPath,
+    schema: ?[]const u8,
+) std.Build.LazyPath {
+    const run = b.addRunArtifact(uim_dep.artifact("uim-gen"));
+    run.addArg("--json");
+    if (schema) |ref| run.addArg(b.fmt("--schema={s}", .{ref}));
+    run.addFileArg(machine_file);
+    return run.addOutputFileArg(name);
 }

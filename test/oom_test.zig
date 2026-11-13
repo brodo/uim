@@ -14,47 +14,47 @@ const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
 
 /// A machine that uses every part of the format.
-const machine_json =
-    \\{"format": "ui-machine/1", "start": "Op.Init",
-    \\ "state": {"type": "object", "properties": {
-    \\   "ok": {"type": "boolean"},
-    \\   "forms": {"type": "object", "properties": {
-    \\     "F": {"type": "object", "properties": {"valid": {"type": "boolean"}}}}}}},
-    \\ "$defs": {"Id": {"type": "object", "required": ["id"],
-    \\                  "properties": {"id": {"type": "string", "minLength": 1}}}},
-    \\ "errors": {"*": "Err"},
-    \\ "invariants": {"Sane": {"holds": {"Variable": "$.ok", "IsBoolean": true}}},
-    \\ "global": {"quit": {"do": "quit"}},
-    \\ "views": {
-    \\   "Home": {"kind": "main", "global": true, "actions": {
-    \\     "open": {"do": "Dlg", "payload": {"$ref": "#/$defs/Id"}},
-    \\     "load": {"do": "Op.Load"}, "sync": {"do": "Op.Sync"},
-    \\     "pure": {"do": "Op.Pure"}, "bad": {"do": "Op.Bad"}}},
-    \\   "Dlg": {"kind": "dialog", "form": "F", "params": {"$ref": "#/$defs/Id"},
-    \\     "requires": {"holds": {"Variable": "$.ok", "BooleanEquals": true}, "otherwise": "back"},
-    \\     "actions": {"submit": {"do": "Pick", "validForm": true}, "close": {"do": "back"}}},
-    \\   "Err": {"kind": "dialog", "actions": {"close": {"do": "back"}}}},
-    \\ "routes": {"Pick": {
-    \\   "cases": [{"when": {"Variable": "$.params.id", "StringMatches": "x*"}, "do": "Op.Save"}],
-    \\   "otherwise": "back"}},
-    \\ "operations": {
-    \\   "Op.Init": {"then": "Home"},
-    \\   "Op.Save": {"then": "back", "cancellable": true, "params": {"$ref": "#/$defs/Id"},
-    \\               "result": {"type": "object"}},
-    \\   "Op.Load": {"then": "stay", "mode": "concurrent"},
-    \\   "Op.Sync": {"then": "stay", "mode": "detached"},
-    \\   "Op.Pure": {"then": "stay"},
-    \\   "Op.Bad": {"then": "stay"},
-    \\   "Op.Tick": {"then": "stay"}},
-    \\ "tasks": {"Tick": {"op": "Op.Tick", "when": {"Variable": "$.ok", "BooleanEquals": true}}}}
+const machine_text =
+    \\.format = "ui-machine/1", .start = "Op.Init",
+    \\.state = {"type": "object", "properties": {
+    \\  "ok": {"type": "boolean"},
+    \\  "forms": {"type": "object", "properties": {
+    \\    "F": {"type": "object", "properties": {"valid": {"type": "boolean"}}}}}}},
+    \\.defs = {"Id": {"type": "object", "required": ["id"],
+    \\                 "properties": {"id": {"type": "string", "minLength": 1}}}},
+    \\.errors = {"*": "Err"},
+    \\.invariants = {"Sane": .{ .holds = {"Variable": "$.ok", "IsBoolean": true} }},
+    \\.global = {"quit": .{ .do = "quit" }},
+    \\.views = {
+    \\  "Home": .{ .kind = "main", .global = true, .actions = {
+    \\    "open": .{ .do = "Dlg", .payload = {"$ref": "#/$defs/Id"} },
+    \\    "load": .{ .do = "Op.Load" }, "sync": .{ .do = "Op.Sync" },
+    \\    "pure": .{ .do = "Op.Pure" }, "bad": .{ .do = "Op.Bad" }} },
+    \\  "Dlg": .{ .kind = "dialog", .form = "F", .params = {"$ref": "#/$defs/Id"},
+    \\    .requires = .{ .holds = {"Variable": "$.ok", "BooleanEquals": true}, .otherwise = "back" },
+    \\    .actions = {"submit": .{ .do = "Pick", .validForm = true }, "close": .{ .do = "back" }} },
+    \\  "Err": .{ .kind = "dialog", .actions = {"close": .{ .do = "back" }} }},
+    \\.routes = {"Pick": .{
+    \\  .cases = [.{ .when = {"Variable": "$.params.id", "StringMatches": "x*"}, .do = "Op.Save" }],
+    \\  .otherwise = "back" }},
+    \\.operations = {
+    \\  "Op.Init": .{ .then = "Home" },
+    \\  "Op.Save": .{ .then = "back", .cancellable = true, .params = {"$ref": "#/$defs/Id"},
+    \\              .result = {"type": "object"} },
+    \\  "Op.Load": .{ .then = "stay", .mode = "concurrent" },
+    \\  "Op.Sync": .{ .then = "stay", .mode = "detached" },
+    \\  "Op.Pure": .{ .then = "stay" },
+    \\  "Op.Bad": .{ .then = "stay" },
+    \\  "Op.Tick": .{ .then = "stay" }},
+    \\.tasks = {"Tick": .{ .op = "Op.Tick", .when = {"Variable": "$.ok", "BooleanEquals": true} }}
 ;
 
 /// The same machine with mistakes, so that the loader also writes diagnostics.
-const broken_json =
-    \\{"format": "ui-machine/1", "start": "Nowhere", "state": {"properties": {"error": {}}},
-    \\ "views": {"home": {"kind": "window", "form": "G", "params": {"maxLength": 1},
-    \\   "actions": {"Go": {"do": {"replace": "back"}, "when": {"Variable": "x"}}}}},
-    \\ "operations": {"Op.A": {"mode": "slow"}}}
+const broken_text =
+    \\.format = "ui-machine/1", .start = "Nowhere", .state = {"properties": {"error": {}}},
+    \\.views = {"home": .{ .kind = "window", .form = "G", .params = {"maxLength": 1},
+    \\  .actions = {"Go": .{ .do = .{ .replace = "back" }, .when = {"Variable": "x"} }} }},
+    \\.operations = {"Op.A": .{ .mode = "slow" }}
 ;
 
 fn loadOnce(gpa: Allocator, text: []const u8, valid: bool) !void {
@@ -62,7 +62,7 @@ fn loadOnce(gpa: Allocator, text: []const u8, valid: bool) !void {
     defer arena.deinit();
     var diags: uim.load.Diagnostics = .init(gpa);
     defer diags.deinit();
-    if (uim.load.load(arena.allocator(), text, "test.json", &diags)) |_| {
+    if (uim.load.load(arena.allocator(), text, "test.ziggy", &diags)) |_| {
         try expect(valid);
     } else |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -71,8 +71,8 @@ fn loadOnce(gpa: Allocator, text: []const u8, valid: bool) !void {
 }
 
 test "the loader" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, loadOnce, .{ machine_json, true });
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, loadOnce, .{ broken_json, false });
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, loadOnce, .{ machine_text, true });
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, loadOnce, .{ broken_text, false });
 }
 
 fn generateOnce(gpa: Allocator) !void {
@@ -81,7 +81,7 @@ fn generateOnce(gpa: Allocator) !void {
     // The caller's writer is not under test: it has memory.
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
-    try uim.gen.generate(gpa, machine_json, "test.json", &out.writer, &diags);
+    try uim.gen.generate(gpa, machine_text, "test.ziggy", &out.writer, &diags);
     try expect(std.mem.indexOf(u8, out.written(), "pub const machine: m.Machine") != null);
 }
 
@@ -224,6 +224,6 @@ test "a runtime session" {
     defer arena.deinit();
     var diags: uim.load.Diagnostics = .init(std.testing.allocator);
     defer diags.deinit();
-    const machine = try uim.load.load(arena.allocator(), machine_json, "test.json", &diags);
+    const machine = try uim.load.load(arena.allocator(), machine_text, "test.ziggy", &diags);
     try std.testing.checkAllAllocationFailures(std.testing.allocator, session, .{&machine});
 }

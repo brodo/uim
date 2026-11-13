@@ -5,8 +5,8 @@ injected into it, and thin native shells that render. The design borrows from
 [Crux](https://github.com/redbadger/crux), with one big difference: Crux runs all IO in the
 shells, while this library lets the core's side run IO too, injected as **executors**.
 
-- [ui-machine-format.md](ui-machine-format.md): The machine file, and the runtime's contract
-  (section 10). This document uses that contract's names
+- [ui-machine-format.md](ui-machine-format.md): The machine file, which is written in Ziggy, and
+  the runtime's contract (section 10). This document uses that contract's names
 - [uim/](../README.md): The Zig library, which implements the contract in Zig names
 
 The examples are taken from a notes app that syncs with a server, as in the format.
@@ -16,7 +16,7 @@ The examples are taken from a notes app that syncs with a server, as in the form
 ```
  shells (one per platform) ──────── render view models, send actions and form edits,
         │                            run platform effects (clipboard, open URL, pickers)
-        │  C ABI: messages in (queued) · events out (callback)   (JSON, generated types)
+        │  C ABI: messages in (queued) · events out (callback)   (C structs, generated header)
  ┌──────┴────────────────────────────────────────────────────────────┐
  │ bridge / host: routes each effect request to an executor            │
  │   ├─ core executors: files, network, clock          ← injected       │
@@ -146,6 +146,11 @@ carries `actions`, the available actions, so shells enable controls without eval
     ABI; messages from many threads at once
   - Uses: `Host` + a toy `App` and executor, on real threads
   - Zig: `test/host_test.zig`
+- C header
+  - What: Which schemas become structs; the header declares every struct with the layout, and
+    every view and operation with the number, the core uses; a session through the header
+  - Uses: `uim-gen` on small machines; the header as a C compiler reads it (`translate-c`)
+  - Zig: `test/gen_c_test.zig`, `test/typed_test.zig`
 - Executors
   - What: Real IO against temporary files or a test server
   - Uses: The project's own tests
@@ -239,9 +244,10 @@ Many events don't answer a shell call. A background sync finishes, an upload rep
 file watcher reports a change. So the core delivers events through a **callback** instead of
 return values:
 
-- **Where it runs.** The callback runs on the core thread. Each shell immediately hands the event
-  to its UI thread: `DispatchQueue.main.async` on macOS, `DispatcherQueue.TryEnqueue` in WinUI 3,
-  `GLib.Idle.add` in GTK.
+- **Where it runs.** The callback runs on the core thread. Each shell copies the event into its
+  own types, because the event is valid only during the callback (§6.5), and immediately hands
+  the copy to its UI thread: `DispatchQueue.main.async` on macOS, `DispatcherQueue.TryEnqueue` in
+  WinUI 3, `GLib.Idle.add` in GTK.
 - **Dropping events.** `Shown` events are complete snapshots, so a shell that falls behind may
   drop all but the newest. It must not drop shell-effect requests.
 - **Stale messages.** A shell acts on the last `Shown` it rendered, and the core may be ahead of
@@ -249,7 +255,9 @@ return values:
   passes it back with `app_send`, `app_edit` and `app_slice`. A message sent for an older view
   stack is refused, so a second click on a dialog's button can't confirm the dialog that opened in
   between. The shell drops the refusal without telling the user. New data in the same views
-  doesn't change the revision, so progress reports never invalidate a click.
+  doesn't change the revision, so progress reports never invalidate a click. `app_send` also
+  names the view the action was sent for, and an action for a view that isn't on top is refused
+  (§6.5).
 - **No deadlocks.** Message calls (`app_send`, `app_edit`, …) only queue a message, so they are
   safe from anywhere, including inside the callback. Query calls like `app_slice` wait for the
   core thread, so they must be made from the UI thread, never from inside the callback.
@@ -272,9 +280,13 @@ timers and two callbacks, and it has one function per message of §6.2.
 - **Events.** Each message ends in at most one event for the callback: `shown`, `rejected`,
   `finished` or `failed`. While the machine waits for a blocking request, the event is a `shown`
   with `busy` set.
+- **Data.** A message carries its data as JSON text, as a `std.json.Value` or as a C struct with
+  its layout (§6.5). The host copies it when the message is queued, a struct as the value it
+  holds, so the runtime and the app core only see values.
 - **Wrong calls.** A message that breaks the runtime's contract (an action before `start`,
-  cancelling an operation that isn't cancellable, text that isn't JSON) ends in `rejected`. A
-  result, a progress report or a cancel for a request that is no longer in flight is dropped.
+  cancelling an operation that isn't cancellable, text that isn't JSON, an action sent for a view
+  that isn't on top) ends in `rejected`. A result, a progress report or a cancel for a request
+  that is no longer in flight is dropped.
 - **Out of memory.** If the host can't queue or handle a message, it reports `failed` with the
   error `OutOfMemory` once and handles nothing after that.
 - **Shutting down.** Destroying the host handles the messages queued so far, tells every executor
@@ -286,50 +298,174 @@ The functions are `abi.Abi(Project)` (`src/abi.zig`), generic over the project's
 and timers. `abi.exportAll(Project, "app")` exports them under a prefix, here `app`. The machine
 is compiled into the core, so the shell doesn't pass it.
 
-```c
-// All strings are UTF-8; payloads are JSON. Types for the shells' languages are generated from the machine file.
-typedef void (*app_event_fn)(void* ctx, const char* event_json);    // shown | rejected | finished | failed
-typedef void (*app_effect_fn)(void* ctx, uint64_t request_id,       // a shell effect to run, e.g.
-                              const char* op, const char* payload_json,  // Op.CopyToClipboard {"text": …}
-                              const char* subject_json);            // what it acts on (§7.1)
+The shells get the ABI as one C header, which `uim-gen --header --prefix=app` writes from the
+machine file. It declares the functions, the event structs, a constant for every view and
+operation, and a struct for every schema that has one. These are its parts that are the same for
+every machine:
 
-app_core* app_create(app_event_fn on_event, app_effect_fn on_effect, void* ctx);  // NULL if it fails
-void      app_destroy(app_core*);  // stops every thread; not from inside a callback
+```c
+typedef struct app_event {
+    app_event_type type;           // APP_EVENT_SHOWN | _REJECTED | _FINISHED | _FAILED
+    const app_shown *shown;        // the one that `type` names is set, the others are NULL;
+    const app_rejected *rejected;  // APP_EVENT_FINISHED sets none
+    const app_failed *failed;
+} app_event;
+
+typedef struct app_shown {
+    uint64_t revision;
+    const char *view;
+    uint32_t view_id;              // an APP_VIEW_ constant; it says what `params` points to
+    app_kind kind;                 // APP_KIND_MAIN, _DIALOG, _FOLDOUT, _POPOVER, _MENU
+    const void *params;
+    const char *const *stack;      // the open views, the top one last
+    size_t stack_len;
+    const app_error_info *error;   // {name, cause} of the error that led to this view, or NULL
+    const char *view_model;        // JSON text
+    const char *const *actions;
+    size_t actions_len;
+    const char *busy;              // the blocking operation the machine waits for, or NULL
+    const app_running *running;    // {id, op, task, mode, cancellable, cancelling} each
+    size_t running_len;
+} app_shown;
+
+typedef struct app_rejected { const char *action; const char *reason; } app_rejected;
+typedef struct app_failed { const char *error; const char *cause; } app_failed;
+
+// The outcome of a shell effect.
+typedef struct app_op_error {
+    const char *name;              // selects the error route
+    const char *cause;             // NULL is the empty string
+    const char *data;              // JSON text; NULL is null
+} app_op_error;
+typedef struct app_outcome {
+    const app_op_error *error;     // NULL if the effect succeeded
+    const void *result;            // if `error` is NULL
+} app_outcome;
+
+typedef void (*app_event_fn)(void *ctx, const app_event *event);
+typedef void (*app_effect_fn)(void *ctx, uint64_t request_id,       // a shell effect to run, e.g.
+                              uint32_t op_id, const char *op,       // APP_OP_Op_CopyToClipboard;
+                              const void *payload,                  // `op_id` says what this points to
+                              const char *subject_json);            // what it acts on (§7.1), JSON text
+
+app_core *app_create(app_event_fn on_event, app_effect_fn on_effect, void *ctx);  // NULL if it fails
+void      app_destroy(app_core *);  // stops every thread; not from inside a callback
 
 // Messages: queued for the core thread; they return immediately. Outcomes arrive via on_event.
-void app_start (app_core*);
-// `revision` is that of the shown event the user acted on; a stale message is refused (§6.3).
-void app_send  (app_core*, uint64_t revision, const char* action, const char* payload_json);
-void app_edit  (app_core*, uint64_t revision, const char* form, const char* fields_json);  // form field edits
-// The outcome of a shell effect: {"result": …} or {"error": {"name": …, "cause": …, "data": …}}
-void app_resolve(app_core*, uint64_t request_id, const char* outcome_json);
-void app_cancel(app_core*, uint64_t request_id);
-void app_notify(app_core*, const char* kind, const char* data_json);        // e.g. "appActivated"
+void app_start (app_core *);
+// `revision` and `view_id` are those of the shown event the user acted on; a stale message is
+// refused (§6.3). `view_id` and `action` say what `payload` points to.
+void app_send  (app_core *, uint64_t revision, uint32_t view_id, const char *action,
+                const void *payload);
+void app_edit  (app_core *, uint64_t revision, const char *form, const char *fields_json);
+// `op_id` is the one the effect callback was passed; it says what `outcome->result` points to.
+void app_resolve(app_core *, uint64_t request_id, uint32_t op_id, const app_outcome *outcome);
+void app_cancel(app_core *, uint64_t request_id);
+void app_notify(app_core *, const char *kind, const char *data_json);       // e.g. "appActivated"
 
 // Queries: answered by the core thread from memory (never IO). Call from the UI thread, not from a callback.
-char* app_slice(app_core*, uint64_t revision, const char* list,               // a window of a long list;
-                uint32_t offset, uint32_t limit);                             // NULL if the revision is stale
-                                                                              // or the view has no such list
-void  app_free (app_core*, char*);                                            // frees what app_slice returned
+char *app_slice(app_core *, uint64_t revision, const char *list,              // a window of a long list
+                uint32_t offset, uint32_t limit);                             // as JSON text; NULL if the
+                                                                              // revision is stale or the
+                                                                              // view has no such list
+void  app_free (app_core *, char *);                                          // frees what app_slice returned
 ```
 
-- **Strings.** A string passed to a callback is valid only during the callback; the shell copies
-  what it keeps. A string passed to a function is copied before the function returns. The string
-  `app_slice` returns belongs to the shell until it calls `app_free`. A payload may be `NULL`.
-- **Events** are one JSON object each, with a `type`:
-  - `shown`: `view`, `kind`, `params`, `stack`, `error`, `viewModel`, `actions`, `busy`, `running`
-    and `revision`
-  - `rejected`: `action` and `reason`
-  - `finished`
-  - `failed`: `error` and `cause`
+And these come from the machine, here for a view `NoteContextMenu` whose params are
+`$defs.NoteId`, an action `notes.item.select` with the same payload, and an operation
+`Op.CopyToClipboard` with a `request` schema and no `result`:
+
+```c
+enum {
+    APP_VIEW_NotesView = 0,          /* params: NULL */
+    APP_VIEW_NoteContextMenu = 1,    /* params: app_NoteContextMenu_params */
+    …
+};
+enum {
+    APP_OP_Op_CopyToClipboard = 0,   /* payload: app_Op_CopyToClipboard_request; result: JSON text */
+    …
+};
+
+/* $defs.NoteId */
+typedef struct app_NoteId { const char *id; } app_NoteId;
+/* NoteContextMenu params */
+typedef app_NoteId app_NoteContextMenu_params;
+/* NotesView "notes.item.select" payload */
+typedef app_NoteId app_NotesView_notes_item_select_payload;
+/* Op.CopyToClipboard request */
+typedef struct app_Op_CopyToClipboard_request { const char *text; } app_Op_CopyToClipboard_request;
+```
+
+- **Layout.** A string is UTF-8 and ends with a zero byte. An array is a pointer `x` and a count
+  `x_len`; the pointer must not be read when the count is 0. What can be absent is a `NULL`
+  pointer. An enum is a `uint32_t`, a flag a `uint8_t` that is 0 or 1.
+- **Events** are an `app_event`: `shown`, `rejected`, `finished` or `failed`.
+- **Values with a schema.** The machine has a schema for four kinds of values: the params of a
+  view, the payload of an action, the payload of an effect (the operation's `request`) and its
+  result. Each crosses as a `const void *`. What it points to is fixed per view, action and
+  operation, and the header says it next to each `APP_VIEW_` and `APP_OP_` constant:
+  - a struct, if the schema is one that becomes a struct (below)
+  - JSON text, a `const char *`, if the schema is not. The whole value is then text, never a part
+    of it, and `uim-gen` prints a note that names the schema and the reason
+  - without a schema, `NULL` for the params of a view and the payload of an action, since there is
+    nothing to pass, and JSON text for the payload and the result of an effect, since they may be
+    anything
+- **Ids.** `view_id` and `op_id` are the indices of the view and the operation in the machine. A
+  shell reads `params` by the `view_id` of the event and an effect's `payload` by its `op_id`. It
+  passes the `view_id` back with `app_send`, where it and the action name select the payload's
+  type, and the `op_id` back with `app_resolve`, where it selects the result's type. An action
+  sent for another view than the top one is rejected. A request resolved with an unknown `op_id`
+  or without an outcome fails as `Internal`.
+- **Structs from schemas.** A schema becomes a struct if it is an object, directly or through a
+  `$ref` to `#/$defs/Name`, and holds nothing but what this list names:
+  - an object with `properties` is a struct with one field per property, in the order of
+    `properties`; a nested object is a struct by value
+  - a string is a `const char *`, a boolean a `uint8_t`, an integer an `int64_t`, a number a
+    `double`
+  - an `enum` of strings is a `uint32_t`, the index of the string in the schema, with a constant
+    for each string
+  - an array with `items` is a pointer `x` and a `size_t x_len`. Its items can be anything in this
+    list except an array or a value that may be null
+  - a `$ref` to `#/$defs/Name` is that definition's struct, declared once. A definition that
+    refers to itself has none
+  - a property that is not required, or that may be null (`null` as a second `type` or as an
+    `enum` value), has a `uint8_t has_x` in front of it. With `has_x` 0 the value is absent and
+    `x` must not be read. A property that is both is absent in either case; the core reads it as
+    left out
+
+  Keywords that only restrict a value, such as `minimum`, don't change the struct; the runtime
+  checks them. Anything else (`anyOf`, `additionalProperties` as a schema, an object without
+  `properties`, …) makes the whole value JSON text.
+- **Names.** A struct is called after what it is for: `<view>_params`,
+  `<view>_<action>_payload` (`global_<action>_payload` for a global action), `<operation>_request`
+  and `<operation>_result`, or after its definition in `$defs`. A character that can't be part of
+  a C identifier becomes `_`. Two schemas that need the same C name fail the generation.
+- **JSON text.** The machine has no schema for the view model, the subject of an effect, the data
+  of an error, the fields of `app_edit`, the data of `app_notify` and what `app_slice` returns.
+  They are UTF-8 JSON text.
+- **Memory.** What a callback is passed, and everything that points to, is valid only during the
+  callback; the shell copies what it keeps. What a function is passed, and everything that points
+  to, is copied before the function returns. The string `app_slice` returns belongs to the shell
+  until it calls `app_free`.
+- **Out of the core.** The core thread writes each event, and each effect's strings and payload
+  struct, into buffers it keeps and reuses (`abi.EventBuffer`, `cstruct.Buffer`), so a callback
+  allocates nothing once they have grown. A struct's pointers are stored as offsets while it is
+  written, because the buffer moves when it grows, and become pointers when it is complete.
+- **Into the core.** A struct a function is passed is read into a `std.json.Value` before the
+  function returns (`cstruct.read`). From there it goes the way of JSON text: the runtime checks
+  it against its schema, so a struct that breaks a `minimum`, names an enum value out of range or
+  holds a `NULL` string is refused like any other invalid payload or result.
+- **Inside the core** nothing is a struct. The runtime, the `App` hooks and the executors work on
+  `std.json.Value`; structs exist only at the ABI.
+- **A machine loaded at run time** rather than generated has no struct layouts, so every value
+  with a schema crosses as JSON text.
 
 Several things stay inside the core and have no ABI functions:
 - the core executors, which return outcomes and report progress
 - watchers, which post `notify`
 - the timers, which start tasks
 
-The shells see only the events and the shell effects. JSON keeps the bridge easy to debug; a
-binary encoding can replace it later, behind the generated types.
+The shells see only the events and the shell effects.
 
 ## 7. Requests beside the user, cancelling, typed requests and long lists
 
@@ -412,8 +548,9 @@ It says what the machine does while the request runs:
 - **Results.** The runtime checks a result when it is resolved. A bad result is an executor bug: it
   becomes `Internal` and isn't applied.
 - **Errors** carry a name and optional data; their data isn't typed yet.
-- **Next.** The same schemas will drive code generation for typed executor interfaces in Zig and
-  typed results in the shells.
+- **Across the C ABI.** The same schemas are the structs a shell gets for an effect's payload and
+  passes for its result (§6.5).
+- **Next.** The same schemas will drive code generation for typed executor interfaces in Zig.
 
 ### 7.4 Long lists: pages in the core, windows for the shell
 
@@ -429,6 +566,8 @@ It says what the machine does while the request runs:
 
 ## 8. Open questions
 
-- Typed error data, and code generation from the schemas.
+- Typed error data, and typed executor interfaces in Zig generated from the schemas.
+- Schemas for view models, subjects, `notify` data, form fields and list windows. They have none
+  in the machine file, so they cross the C ABI as JSON text (§6.5).
 - How several windows share a core: one view stack per window or one core per window, and what
   they share (the model, requests in flight, settings).

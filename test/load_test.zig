@@ -14,28 +14,28 @@ const expectEqualStrings = std.testing.expectEqualStrings;
 /// and the form `F`; `body` adds the rest.
 fn doc(comptime body: []const u8) []const u8 {
     return
-    \\{"format": "ui-machine/1", "start": "Home",
-    \\ "state": {"type": "object", "properties": {
-    \\   "ok": {"type": "boolean"},
-    \\   "forms": {"type": "object", "properties": {"F": {"type": "object"}}}}},
-    ++ body ++ "}";
+    \\.format = "ui-machine/1", .start = "Home",
+    \\.state = {"type": "object", "properties": {
+    \\  "ok": {"type": "boolean"},
+    \\  "forms": {"type": "object", "properties": {"F": {"type": "object"}}}}},
+    ++ body;
 }
 
 /// A machine whose only view is Home, with `home` as the rest of that view.
 fn home(comptime rest: []const u8) []const u8 {
-    return doc("\"views\": {\"Home\": {\"kind\": \"main\"" ++ rest ++ "}}, " ++
-        "\"operations\": {\"Op.A\": {\"then\": \"stay\"}}");
+    return doc(".views = {\"Home\": .{ .kind = \"main\"" ++ rest ++ " }}, " ++
+        ".operations = {\"Op.A\": .{ .then = \"stay\" }}");
 }
 
 /// A machine whose view Home has the action `go` with `when` as its condition.
 fn when(comptime condition: []const u8) []const u8 {
-    return home(", \"actions\": {\"go\": {\"do\": \"stay\", \"when\": " ++ condition ++ "}}");
+    return home(", .actions = {\"go\": .{ .do = \"stay\", .when = " ++ condition ++ " }}");
 }
 
 /// A machine with Home and the operation Op.A, plus `rest` at the top level.
 fn with(comptime rest: []const u8) []const u8 {
-    return doc("\"views\": {\"Home\": {\"kind\": \"main\"}}, " ++
-        "\"operations\": {\"Op.A\": {\"then\": \"stay\"}}, " ++ rest);
+    return doc(".views = {\"Home\": .{ .kind = \"main\" }}, " ++
+        ".operations = {\"Op.A\": .{ .then = \"stay\" }}, " ++ rest);
 }
 
 const Case = struct { machine: []const u8, problem: []const u8 };
@@ -48,7 +48,7 @@ fn expectProblems(cases: []const Case) !void {
     var missing: usize = 0;
     for (cases) |case| {
         var diags: load.Diagnostics = .init(arena);
-        const result = load.load(arena, case.machine, "test.json", &diags);
+        const result = load.load(arena, case.machine, "test.ziggy", &diags);
         const found = for (diags.messages.items) |msg| {
             if (std.mem.indexOf(u8, msg, case.problem) != null) break true;
         } else false;
@@ -66,34 +66,55 @@ fn expectTarget(expected: m.Target, actual: m.Target) !void {
 
 test "the structure of the file" {
     try expectProblems(&.{
-        .{ .machine = "{", .problem = "not valid JSON" },
-        .{ .machine = "[]", .problem = "the machine must be a JSON object" },
-        .{ .machine = with("\"start\": \"Home\""), .problem = "not valid JSON (DuplicateField)" },
+        .{ .machine = "{", .problem = "test.ziggy:1:2: not valid Ziggy: unexpected end of file" },
         .{
-            .machine = "{\"format\": \"other/1\", \"start\": \"quit\", \"state\": {}, \"views\": {}, " ++
-                "\"operations\": {}}",
+            .machine = ".format = \"ui-machine/1\",\n.start = ]",
+            .problem = "test.ziggy:2:10: not valid Ziggy: unexpected ']'",
+        },
+        .{ .machine = "[]", .problem = "the machine must be an object" },
+        .{ .machine = with(".start = \"Home\""), .problem = "not valid Ziggy: duplicate key '.start'" },
+        .{
+            .machine = with(".routes = {\"R\": 1, \"R\": 2}"),
+            .problem = "not valid Ziggy: duplicate key '\"R\"'",
+        },
+        .{
+            .machine = doc(".views = {\"Home\": .{ .kind = .main }}, .operations = {}"),
+            .problem = "$.views.Home.kind: the enum literal .main is not supported; write \"main\"",
+        },
+        .{
+            .machine = home(", .actions = {\"go\": .{ .do = .replace(\"Home\") }}"),
+            .problem = "$.views.Home.actions.go.do: the tagged union .replace(...) is not supported",
+        },
+        .{
+            .machine = with(".defs = {\"A\": {\"minimum\": inf}}"),
+            .problem = "$.$defs.A.minimum: a number can't be nan or inf",
+        },
+        .{ .machine = with("\"$defs\": {}"), .problem = "not valid Ziggy" },
+        .{
+            .machine = ".format = \"other/1\", .start = \"quit\", .state = {}, .views = {}, " ++
+                ".operations = {}",
             .problem = "$.format: must be \"ui-machine/1\"",
         },
-        .{ .machine = "{\"format\": \"ui-machine/1\"}", .problem = "missing \"views\"" },
-        .{ .machine = "{\"format\": \"ui-machine/1\"}", .problem = "missing \"operations\"" },
-        .{ .machine = "{\"format\": \"ui-machine/1\"}", .problem = "missing \"state\"" },
-        .{ .machine = "{\"format\": \"ui-machine/1\"}", .problem = "missing \"start\"" },
-        .{ .machine = with("\"extra\": 1"), .problem = "$: unknown key \"extra\"" },
-        .{ .machine = with("\"routes\": []"), .problem = "$.routes: must be an object" },
-        .{ .machine = home(", \"colour\": \"red\""), .problem = "$.views.Home: unknown key \"colour\"" },
+        .{ .machine = ".format = \"ui-machine/1\"", .problem = "missing \"views\"" },
+        .{ .machine = ".format = \"ui-machine/1\"", .problem = "missing \"operations\"" },
+        .{ .machine = ".format = \"ui-machine/1\"", .problem = "missing \"state\"" },
+        .{ .machine = ".format = \"ui-machine/1\"", .problem = "missing \"start\"" },
+        .{ .machine = with(".extra = 1"), .problem = "$: unknown key \"extra\"" },
+        .{ .machine = with(".routes = []"), .problem = "$.routes: must be an object" },
+        .{ .machine = home(", .colour = \"red\""), .problem = "$.views.Home: unknown key \"colour\"" },
         .{
-            .machine = doc("\"views\": {\"Home\": 1}, \"operations\": {}"),
+            .machine = doc(".views = {\"Home\": 1}, .operations = {}"),
             .problem = "$.views.Home: must be an object",
         },
-        .{ .machine = doc("\"views\": {\"Home\": {}}, \"operations\": {}"), .problem = "missing \"kind\"" },
-        .{ .machine = home(", \"global\": \"yes\""), .problem = "\"global\" must be true or false" },
+        .{ .machine = doc(".views = {\"Home\": {}}, .operations = {}"), .problem = "missing \"kind\"" },
+        .{ .machine = home(", .global = \"yes\""), .problem = "\"global\" must be true or false" },
         .{
-            .machine = doc("\"views\": {\"Home\": {\"kind\": \"window\"}}, \"operations\": {}"),
+            .machine = doc(".views = {\"Home\": .{ .kind = \"window\" }}, .operations = {}"),
             .problem = "\"kind\" must be main, dialog, foldout, popover or menu",
         },
         .{
-            .machine = doc("\"views\": {\"Home\": {\"kind\": \"main\"}, \"Dlg\": {\"kind\": \"dialog\"}}, " ++
-                "\"operations\": {}"),
+            .machine = doc(".views = {\"Home\": .{ .kind = \"main\" }, \"Dlg\": .{ .kind = \"dialog\" }}, " ++
+                ".operations = {}"),
             .problem = "$.views.Dlg: a dialog needs at least one action, so it can be left",
         },
     });
@@ -102,43 +123,43 @@ test "the structure of the file" {
 test "names" {
     try expectProblems(&.{
         .{
-            .machine = doc("\"views\": {\"Home\": {\"kind\": \"main\"}, \"side\": {\"kind\": \"main\"}}, " ++
-                "\"operations\": {}"),
+            .machine = doc(".views = {\"Home\": .{ .kind = \"main\" }, \"side\": .{ .kind = \"main\" }}, " ++
+                ".operations = {}"),
             .problem = "$.views: \"side\" is not a PascalCase dotted name",
         },
         .{
-            .machine = doc("\"views\": {\"Home\": {\"kind\": \"main\"}}, " ++
-                "\"operations\": {\"Op.\": {\"then\": \"stay\"}}"),
+            .machine = doc(".views = {\"Home\": .{ .kind = \"main\" }}, " ++
+                ".operations = {\"Op.\": .{ .then = \"stay\" }}"),
             .problem = "$.operations: \"Op.\" is not a PascalCase dotted name",
         },
         .{
-            .machine = doc("\"views\": {\"Home\": {\"kind\": \"main\"}}, " ++
-                "\"operations\": {\"Home\": {\"then\": \"stay\"}}"),
+            .machine = doc(".views = {\"Home\": .{ .kind = \"main\" }}, " ++
+                ".operations = {\"Home\": .{ .then = \"stay\" }}"),
             .problem = "$.operations: \"Home\" is already defined as a view",
         },
         .{
-            .machine = with("\"routes\": {\"Op.A\": {\"cases\": [], \"otherwise\": \"stay\"}}"),
+            .machine = with(".routes = {\"Op.A\": .{ .cases = [], .otherwise = \"stay\" }}"),
             .problem = "\"Op.A\" is already defined as a route",
         },
         .{
-            .machine = with("\"tasks\": {\"Op.A\": {\"op\": \"Op.A\"}}"),
+            .machine = with(".tasks = {\"Op.A\": .{ .op = \"Op.A\" }}"),
             .problem = "$.tasks: \"Op.A\" is already defined as an operation",
         },
         .{
-            .machine = with("\"tasks\": {\"tick\": {\"op\": \"Op.A\"}}"),
+            .machine = with(".tasks = {\"tick\": .{ .op = \"Op.A\" }}"),
             .problem = "$.tasks: \"tick\" is not a PascalCase",
         },
         .{
-            .machine = with("\"invariants\": {\"no-loss\": {\"holds\": {\"Variable\": \"$.ok\", " ++
-                "\"IsPresent\": true}}}"),
+            .machine = with(".invariants = {\"no-loss\": .{ .holds = {\"Variable\": \"$.ok\", " ++
+                "\"IsPresent\": true} }}"),
             .problem = "$.invariants: \"no-loss\" is not a PascalCase",
         },
         .{
-            .machine = home(", \"actions\": {\"Go\": {\"do\": \"stay\"}}"),
+            .machine = home(", .actions = {\"Go\": .{ .do = \"stay\" }}"),
             .problem = "$.views.Home.actions: \"Go\" is not a lowerCamel dotted action name",
         },
         .{
-            .machine = with("\"global\": {\"app quit\": {\"do\": \"quit\"}}"),
+            .machine = with(".global = {\"app quit\": .{ .do = \"quit\" }}"),
             .problem = "$.global: \"app quit\" is not a lowerCamel dotted action name",
         },
     });
@@ -146,37 +167,37 @@ test "names" {
 
 test "targets" {
     try expectProblems(&.{
-        .{ .machine = home(", \"actions\": {\"go\": {}}"), .problem = "$.views.Home.actions.go: missing \"do\"" },
-        .{ .machine = home(", \"actions\": {\"go\": {\"do\": \"Nowhere\"}}"), .problem = "unknown target \"Nowhere\"" },
+        .{ .machine = home(", .actions = {\"go\": {}}"), .problem = "$.views.Home.actions.go: missing \"do\"" },
+        .{ .machine = home(", .actions = {\"go\": .{ .do = \"Nowhere\" }}"), .problem = "unknown target \"Nowhere\"" },
         .{
-            .machine = home(", \"actions\": {\"go\": {\"do\": 7}}"),
+            .machine = home(", .actions = {\"go\": .{ .do = 7 }}"),
             .problem = "a target must be a name or {\"replace\"",
         },
         .{
-            .machine = home(", \"actions\": {\"go\": {\"do\": {\"push\": \"Home\"}}}"),
+            .machine = home(", .actions = {\"go\": .{ .do = .{ .push = \"Home\" } }}"),
             .problem = "an object target must be {\"replace\": \"<name>\"}",
         },
         .{
-            .machine = home(", \"actions\": {\"go\": {\"do\": {\"replace\": \"back\"}}}"),
+            .machine = home(", .actions = {\"go\": .{ .do = .{ .replace = \"back\" } }}"),
             .problem = "\"replace\" needs a view, route or operation, not \"back\"",
         },
         .{
-            .machine = home(", \"actions\": {\"go\": {\"do\": {\"replace\": \"Nowhere\"}}}"),
+            .machine = home(", .actions = {\"go\": .{ .do = .{ .replace = \"Nowhere\" } }}"),
             .problem = "do.replace: unknown target \"Nowhere\"",
         },
         .{
-            .machine = home(", \"actions\": {\"go\": {\"do\": \"Home\", \"then\": \"back\"}}"),
+            .machine = home(", .actions = {\"go\": .{ .do = \"Home\", .then = \"back\" }}"),
             .problem = "\"then\" is only allowed when \"do\" is an operation",
         },
-        .{ .machine = with("\"errors\": {\"*\": \"Nowhere\"}"), .problem = "$.errors.*: unknown target \"Nowhere\"" },
+        .{ .machine = with(".errors = {\"*\": \"Nowhere\"}"), .problem = "$.errors.*: unknown target \"Nowhere\"" },
         .{
-            .machine = doc("\"views\": {\"Home\": {\"kind\": \"main\"}}, \"operations\": {\"Op.A\": {}}"),
+            .machine = doc(".views = {\"Home\": .{ .kind = \"main\" }}, .operations = {\"Op.A\": {}}"),
             .problem = "$.operations.Op.A: missing \"then\"",
         },
         .{
             .machine = doc(
-                \\"views": {"Home": {"kind": "main"}},
-                \\"operations": {"Op.A": {"then": "stay", "errors": {"E.X": "Gone"}}}
+                \\.views = {"Home": .{ .kind = "main" }},
+                \\.operations = {"Op.A": .{ .then = "stay", .errors = {"E.X": "Gone"} }}
             ),
             .problem = "$.operations.Op.A.errors.E.X: unknown target \"Gone\"",
         },
@@ -226,158 +247,158 @@ test "conditions" {
 
 test "forms, actions and schemas" {
     try expectProblems(&.{
-        .{ .machine = home(", \"form\": 1"), .problem = "\"form\" must be a string" },
-        .{ .machine = home(", \"form\": \"G\""), .problem = "form \"G\" is not declared under state.properties.forms" },
+        .{ .machine = home(", .form = 1"), .problem = "\"form\" must be a string" },
+        .{ .machine = home(", .form = \"G\""), .problem = "form \"G\" is not declared under state.properties.forms" },
         .{
-            .machine = home(", \"actions\": {\"go\": {\"do\": \"stay\", \"validForm\": true}}"),
+            .machine = home(", .actions = {\"go\": .{ .do = \"stay\", .validForm = true }}"),
             .problem = "\"validForm\" is used on a view without a form",
         },
         .{
             // Also on a global action, whichever views it is sent in.
-            .machine = doc("\"global\": {\"all\": {\"do\": \"stay\", \"validForm\": true}}, " ++
-                "\"views\": {\"Home\": {\"kind\": \"main\", \"global\": true, \"form\": \"F\"}}, " ++
-                "\"operations\": {}"),
+            .machine = doc(".global = {\"all\": .{ .do = \"stay\", .validForm = true }}, " ++
+                ".views = {\"Home\": .{ .kind = \"main\", .global = true, .form = \"F\" }}, " ++
+                ".operations = {}"),
             .problem = "$.global.all: \"validForm\" is used on a view without a form",
         },
-        .{ .machine = home(", \"actions\": []"), .problem = "\"actions\" must be an object" },
-        .{ .machine = home(", \"actions\": {\"go\": \"stay\"}"), .problem = "actions.go: must be an object" },
+        .{ .machine = home(", .actions = []"), .problem = "\"actions\" must be an object" },
+        .{ .machine = home(", .actions = {\"go\": \"stay\"}"), .problem = "actions.go: must be an object" },
         .{
-            .machine = home(", \"actions\": {\"go\": {\"do\": \"stay\", \"params\": []}}"),
+            .machine = home(", .actions = {\"go\": .{ .do = \"stay\", .params = [] }}"),
             .problem = "\"params\" must be an object",
         },
         .{
-            .machine = home(", \"actions\": {\"go\": {\"do\": \"stay\", \"drop\": []}}"),
+            .machine = home(", .actions = {\"go\": .{ .do = \"stay\", .drop = [] }}"),
             .problem = "\"drop\" must be a non-empty list of param names",
         },
         .{
-            .machine = home(", \"actions\": {\"go\": {\"do\": \"stay\", \"drop\": [1]}}"),
+            .machine = home(", .actions = {\"go\": .{ .do = \"stay\", .drop = [1] }}"),
             .problem = "\"drop\" must list param names",
         },
-        .{ .machine = home(", \"params\": true"), .problem = "$.views.Home.params: must be a JSON Schema object" },
+        .{ .machine = home(", .params = true"), .problem = "$.views.Home.params: must be a JSON Schema object" },
         .{
-            .machine = home(", \"params\": {\"$ref\": \"#/$defs/Missing\"}"),
+            .machine = home(", .params = {\"$ref\": \"#/$defs/Missing\"}"),
             .problem = "$.views.Home.params: can't resolve $ref \"#/$defs/Missing\"",
         },
         .{
-            .machine = home(", \"actions\": {\"go\": {\"do\": \"stay\", \"payload\": {\"$ref\": \"other.json#/x\"}}}"),
+            .machine = home(", .actions = {\"go\": .{ .do = \"stay\", .payload = {\"$ref\": \"other.json#/x\"} }}"),
             .problem = "payload: can't resolve $ref",
         },
         .{
-            .machine = with("\"$defs\": {\"A\": {\"items\": {\"$ref\": \"#/$defs/B\"}}}"),
+            .machine = with(".defs = {\"A\": {\"items\": {\"$ref\": \"#/$defs/B\"}}}"),
             .problem = "$.$defs: can't resolve $ref \"#/$defs/B\"",
         },
         .{
-            .machine = "{\"format\": \"ui-machine/1\", \"start\": \"quit\", \"views\": {}, \"operations\": {}," ++
-                " \"state\": {\"properties\": {\"a\": {\"$ref\": \"#/$defs/A\"}}}, \"$defs\": {\"A\": {}}}",
+            .machine = ".format = \"ui-machine/1\", .start = \"quit\", .views = {}, .operations = {}," ++
+                " .state = {\"properties\": {\"a\": {\"$ref\": \"#/$defs/A\"}}}, .defs = {\"A\": {}}",
             .problem = "$.state: can't resolve $ref \"#/$defs/A\"", // the state schema is its own root
         },
         .{
-            .machine = "{\"format\": \"ui-machine/1\", \"start\": \"quit\", \"views\": {}, " ++
-                "\"operations\": {}, \"state\": 1}",
+            .machine = ".format = \"ui-machine/1\", .start = \"quit\", .views = {}, " ++
+                ".operations = {}, .state = 1",
             .problem = "$.state: must be a JSON Schema object",
         },
     });
 }
 
 test "requires" {
-    const holds = "\"holds\": {\"Variable\": \"$.ok\", \"BooleanEquals\": true}";
+    const holds = ".holds = {\"Variable\": \"$.ok\", \"BooleanEquals\": true}";
     const dialog = struct {
         fn with(comptime requires: []const u8) []const u8 {
-            return doc("\"views\": {\"Home\": {\"kind\": \"main\"}, \"Dlg\": {\"kind\": \"dialog\"," ++
-                " \"actions\": {\"close\": {\"do\": \"back\"}}, \"requires\": " ++ requires ++ "}}," ++
-                " \"operations\": {\"Op.A\": {\"then\": \"stay\"}}");
+            return doc(".views = {\"Home\": .{ .kind = \"main\" }, \"Dlg\": .{ .kind = \"dialog\"," ++
+                " .actions = {\"close\": .{ .do = \"back\" }}, .requires = " ++ requires ++ " }}," ++
+                " .operations = {\"Op.A\": .{ .then = \"stay\" }}");
         }
     }.with;
     try expectProblems(&.{
         .{ .machine = dialog("\"back\""), .problem = "$.views.Dlg.requires: must be an object" },
-        .{ .machine = dialog("{\"otherwise\": \"back\"}"), .problem = "requires: missing \"holds\"" },
-        .{ .machine = dialog("{" ++ holds ++ "}"), .problem = "requires: missing \"otherwise\"" },
-        .{ .machine = dialog("{" ++ holds ++ ", \"otherwise\": 1}"), .problem = "\"otherwise\" must be a string" },
+        .{ .machine = dialog(".{ .otherwise = \"back\" }"), .problem = "requires: missing \"holds\"" },
+        .{ .machine = dialog(".{ " ++ holds ++ " }"), .problem = "requires: missing \"otherwise\"" },
+        .{ .machine = dialog(".{ " ++ holds ++ ", .otherwise = 1 }"), .problem = "\"otherwise\" must be a string" },
         .{
-            .machine = dialog("{" ++ holds ++ ", \"otherwise\": \"back\", \"else\": 1}"),
+            .machine = dialog(".{ " ++ holds ++ ", .otherwise = \"back\", .else = 1 }"),
             .problem = "unknown key \"else\"",
         },
         .{
-            .machine = dialog("{" ++ holds ++ ", \"otherwise\": \"Op.A\"}"),
+            .machine = dialog(".{ " ++ holds ++ ", .otherwise = \"Op.A\" }"),
             .problem = "\"otherwise\" must be back, home or a view, not the operation \"Op.A\"",
         },
         .{
-            .machine = dialog("{" ++ holds ++ ", \"otherwise\": \"stay\"}"),
+            .machine = dialog(".{ " ++ holds ++ ", .otherwise = \"stay\" }"),
             .problem = "\"otherwise\" must be back, home or a view, not \"stay\"",
         },
         .{
-            .machine = dialog("{" ++ holds ++ ", \"otherwise\": \"Dlg\"}"),
+            .machine = dialog(".{ " ++ holds ++ ", .otherwise = \"Dlg\" }"),
             .problem = "\"otherwise\" can't be the view itself",
         },
         .{
-            .machine = home(", \"requires\": {" ++ holds ++ ", \"otherwise\": \"home\"}"),
+            .machine = home(", .requires = .{ " ++ holds ++ ", .otherwise = \"home\" }"),
             .problem = "a main view's \"otherwise\" must name a view",
         },
     });
 }
 
 test "routes, operations, tasks and invariants" {
-    const case = "{\"when\": {\"Variable\": \"$.ok\", \"IsPresent\": true}, \"do\": \"Home\"}";
+    const case = ".{ .when = {\"Variable\": \"$.ok\", \"IsPresent\": true}, .do = \"Home\" }";
     try expectProblems(&.{
-        .{ .machine = with("\"routes\": {\"R\": 1}"), .problem = "$.routes.R: must be an object" },
+        .{ .machine = with(".routes = {\"R\": 1}"), .problem = "$.routes.R: must be an object" },
         .{
-            .machine = with("\"routes\": {\"R\": {\"cases\": [], \"otherwise\": \"Home\"}}"),
+            .machine = with(".routes = {\"R\": .{ .cases = [], .otherwise = \"Home\" }}"),
             .problem = "$.routes.R: \"cases\" must be a non-empty list",
         },
         .{
-            .machine = with("\"routes\": {\"R\": {\"cases\": [" ++ case ++ "]}}"),
+            .machine = with(".routes = {\"R\": .{ .cases = [" ++ case ++ "] }}"),
             .problem = "$.routes.R: missing \"otherwise\"",
         },
         .{
-            .machine = with("\"routes\": {\"R\": {\"cases\": [{\"do\": \"Home\"}], \"otherwise\": \"Home\"}}"),
+            .machine = with(".routes = {\"R\": .{ .cases = [.{ .do = \"Home\" }], .otherwise = \"Home\" }}"),
             .problem = "$.routes.R.cases[0]: missing \"when\"",
         },
         .{
-            .machine = with("\"routes\": {\"R\": {\"cases\": [" ++ case ++ ", {\"when\": {}}], " ++
-                "\"otherwise\": \"Home\"}}"),
+            .machine = with(".routes = {\"R\": .{ .cases = [" ++ case ++ ", .{ .when = {} }], " ++
+                ".otherwise = \"Home\" }}"),
             .problem = "$.routes.R.cases[1]: missing \"do\"",
         },
         .{
-            .machine = with("\"routes\": {\"R\": {\"cases\": [" ++ case ++ "], \"otherwise\": \"Home\", " ++
-                "\"default\": 1}}"),
+            .machine = with(".routes = {\"R\": .{ .cases = [" ++ case ++ "], .otherwise = \"Home\", " ++
+                ".default = 1 }}"),
             .problem = "$.routes.R: unknown key \"default\"",
         },
         .{
             .machine = doc(
-                \\"views": {"Home": {"kind": "main"}},
-                \\"operations": {"Op.A": {"then": "stay", "mode": "parallel"}}
+                \\.views = {"Home": .{ .kind = "main" }},
+                \\.operations = {"Op.A": .{ .then = "stay", .mode = "parallel" }}
             ),
             .problem = "\"mode\" must be blocking, detached or concurrent",
         },
         .{
             .machine = doc(
-                \\"views": {"Home": {"kind": "main"}},
-                \\"operations": {"Op.A": {"then": "stay", "cancellable": 1, "errors": []}}
+                \\.views = {"Home": .{ .kind = "main" }},
+                \\.operations = {"Op.A": .{ .then = "stay", .cancellable = 1, .errors = [] }}
             ),
             .problem = "\"cancellable\" must be true or false",
         },
         .{
             .machine = doc(
-                \\"views": {"Home": {"kind": "main"}},
-                \\"operations": {"Op.A": {"then": "stay", "cancellable": 1, "errors": []}}
+                \\.views = {"Home": .{ .kind = "main" }},
+                \\.operations = {"Op.A": .{ .then = "stay", .cancellable = 1, .errors = [] }}
             ),
             .problem = "\"errors\" must be an object",
         },
         .{
             .machine = doc(
-                \\"views": {"Home": {"kind": "main"}},
-                \\"operations": {"Op.A": {"then": "stay", "result": []}}
+                \\.views = {"Home": .{ .kind = "main" }},
+                \\.operations = {"Op.A": .{ .then = "stay", .result = [] }}
             ),
             .problem = "$.operations.Op.A.result: must be a JSON Schema object",
         },
-        .{ .machine = with("\"tasks\": {\"Tick\": {}}"), .problem = "$.tasks.Tick: \"op\" must name an operation" },
-        .{ .machine = with("\"tasks\": {\"Tick\": {\"op\": \"Home\"}}"), .problem = "\"op\" must name an operation" },
+        .{ .machine = with(".tasks = {\"Tick\": {}}"), .problem = "$.tasks.Tick: \"op\" must name an operation" },
+        .{ .machine = with(".tasks = {\"Tick\": .{ .op = \"Home\" }}"), .problem = "\"op\" must name an operation" },
         .{
-            .machine = with("\"tasks\": {\"Tick\": {\"op\": \"Op.A\", \"every\": 5}}"),
+            .machine = with(".tasks = {\"Tick\": .{ .op = \"Op.A\", .every = 5 }}"),
             .problem = "unknown key \"every\"",
         },
-        .{ .machine = with("\"invariants\": {\"Safe\": {}}"), .problem = "$.invariants.Safe: missing \"holds\"" },
-        .{ .machine = with("\"invariants\": {\"Safe\": []}"), .problem = "$.invariants.Safe: must be an object" },
+        .{ .machine = with(".invariants = {\"Safe\": {}}"), .problem = "$.invariants.Safe: missing \"holds\"" },
+        .{ .machine = with(".invariants = {\"Safe\": []}"), .problem = "$.invariants.Safe: must be an object" },
     });
 }
 
@@ -387,12 +408,30 @@ test "every problem of a file is reported, not only the first" {
     const arena = arena_state.allocator();
     var diags: load.Diagnostics = .init(arena);
     const machine = doc(
-        \\"views": {"Home": {"kind": "main", "form": "G", "actions": {"go": {"do": "Gone"}}}},
-        \\"operations": {"Op.A": {"mode": "slow"}}
+        \\.views = {"Home": .{ .kind = "main", .form = "G", .actions = {"go": .{ .do = "Gone" }} }},
+        \\.operations = {"Op.A": .{ .mode = "slow" }}
     );
-    try std.testing.expectError(error.InvalidMachine, load.load(arena, machine, "ui.json", &diags));
+    try std.testing.expectError(error.InvalidMachine, load.load(arena, machine, "ui.ziggy", &diags));
     try expectEqual(4, diags.messages.items.len);
-    for (diags.messages.items) |msg| try expect(std.mem.startsWith(u8, msg, "ui.json: $."));
+    for (diags.messages.items) |msg| try expect(std.mem.startsWith(u8, msg, "ui.ziggy: $."));
+}
+
+test "an object may be written as a struct or as a dictionary" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var diags: load.Diagnostics = .init(arena);
+    const machine = try load.load(arena,
+        \\// A machine written with dictionaries only.
+        \\{"format": "ui-machine/1", "start": "Home", "state": {},
+        \\ "$defs": {"Id": {"type": "string"}},
+        \\ "views": {"Home": {"kind": "main", "params": {"$ref": "#/$defs/Id"},
+        \\   "actions": {"again": {"do": .{ .replace = "Home" }}}}},
+        \\ "operations": {}}
+    , "test.ziggy", &diags);
+    try expectEqual(0, diags.messages.items.len);
+    try expectEqualStrings("{\"Id\":{\"type\":\"string\"}}", machine.defs);
+    try expect(machine.views[0].actions[0].do == .replace);
 }
 
 test "a well-formed machine becomes tables" {
@@ -401,29 +440,30 @@ test "a well-formed machine becomes tables" {
     const arena = arena_state.allocator();
     var diags: load.Diagnostics = .init(arena);
     const machine = try load.load(arena, doc(
-        \\"$defs": {"Item": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}},
-        \\"errors": {"E.Known": "Err", "*": "stay"},
-        \\"global": {"app.quit": {"do": "quit"}},
-        \\"views": {
-        \\  "Home": {"kind": "main", "global": true, "params": {"properties": {"id": {"type": "string"}}},
-        \\    "actions": {
-        \\    "open": {"do": "Dlg", "payload": {"$ref": "#/$defs/Item"}, "params": {"mode": "new"}},
-        \\    "run": {"do": "Op.A", "then": {"replace": "Home"}, "drop": ["id"],
-        \\            "when": {"And": [{"Variable": "$.ok", "BooleanEquals": true},
-        \\                             {"Not": {"Variable": "$.params.id", "StringMatches": "tmp-*"}}]}}}},
-        \\  "Dlg": {"kind": "dialog", "form": "F", "params": {"$ref": "#/$defs/Item"},
-        \\    "requires": {"holds": {"Variable": "$.ok", "BooleanEquals": true}, "otherwise": "back"},
-        \\    "actions": {"submit": {"do": "Pick", "validForm": true}, "close": {"do": "back"}}},
-        \\  "Err": {"kind": "dialog", "actions": {"close": {"do": "back"}}}
+        \\.defs = {"Item": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}},
+        \\.errors = {"E.Known": "Err", "*": "stay"},
+        \\.global = {"app.quit": .{ .do = "quit" }},
+        \\.views = {
+        \\  "Home": .{ .kind = "main", .global = true, .params = {"properties": {"id": {"type": "string"}}},
+        \\    .actions = {
+        \\    "open": .{ .do = "Dlg", .payload = {"$ref": "#/$defs/Item"}, .params = {"mode": "new"} },
+        \\    "run": .{ .do = "Op.A", .then = .{ .replace = "Home" }, .drop = ["id"],
+        \\            .when = {"And": [{"Variable": "$.ok", "BooleanEquals": true},
+        \\                             {"Not": {"Variable": "$.params.id", "StringMatches": "tmp-*"}}]} }} },
+        \\  "Dlg": .{ .kind = "dialog", .form = "F", .params = {"$ref": "#/$defs/Item"},
+        \\    .requires = .{ .holds = {"Variable": "$.ok", "BooleanEquals": true}, .otherwise = "back" },
+        \\    .actions = {"submit": .{ .do = "Pick", .validForm = true }, "close": .{ .do = "back" }} },
+        \\  "Err": .{ .kind = "dialog", .actions = {"close": .{ .do = "back" }} }
         \\},
-        \\"routes": {"Pick": {"cases": [{"when": {"Variable": "$.payload.n", "NumericGreaterThan": 1.5}, "do": "home"}],
-        \\                    "otherwise": "Op.A"}},
-        \\"operations": {"Op.A": {"then": "back", "mode": "detached", "cancellable": true,
-        \\                        "errors": {"E.Busy": "stay"}, "result": {"type": "object"}}},
-        \\"tasks": {"Tick": {"op": "Op.A", "when": {"Variable": "$.ok", "IsPresent": true}}},
-        \\"invariants": {"Safe": {"holds": {"Or": [{"Variable": "$.view", "StringEquals": "Home"},
-        \\                                         {"Variable": "$.ok", "IsBoolean": true}]}}}
-    ), "test.json", &diags);
+        \\.routes = {"Pick": .{
+        \\  .cases = [.{ .when = {"Variable": "$.payload.n", "NumericGreaterThan": 1.5}, .do = "home" }],
+        \\  .otherwise = "Op.A" }},
+        \\.operations = {"Op.A": .{ .then = "back", .mode = "detached", .cancellable = true,
+        \\                        .errors = {"E.Busy": "stay"}, .result = {"type": "object"} }},
+        \\.tasks = {"Tick": .{ .op = "Op.A", .when = {"Variable": "$.ok", "IsPresent": true} }},
+        \\.invariants = {"Safe": .{ .holds = {"Or": [{"Variable": "$.view", "StringEquals": "Home"},
+        \\                                         {"Variable": "$.ok", "IsBoolean": true}]} }}
+    ), "test.ziggy", &diags);
     try expectEqual(0, diags.messages.items.len);
 
     try expectEqualStrings("ui-machine/1", machine.format);

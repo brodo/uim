@@ -18,6 +18,7 @@ const Io = std.Io;
 const Value = std.json.Value;
 const m = @import("machine.zig");
 const json = @import("json.zig");
+const cstruct = @import("cstruct.zig");
 const rt_mod = @import("runtime.zig");
 const Runtime = rt_mod.Runtime;
 const Event = rt_mod.Event;
@@ -26,17 +27,20 @@ const Outcome = rt_mod.Outcome;
 const OpError = rt_mod.OpError;
 
 /// JSON that crosses into the core thread: as text, which the core thread
-/// parses, or as a value. Either is copied when the message is queued.
+/// parses, as a value, or as a C struct. Each is copied when the message is
+/// queued, a struct as the value it holds.
 pub const Data = union(enum) {
     none,
     text: []const u8,
     value: Value,
+    @"struct": struct { layout: *const cstruct.Struct, ptr: *const anyopaque },
 
     fn copy(data: Data, a: Allocator) Allocator.Error!Data {
         return switch (data) {
             .none => .none,
             .text => |t| .{ .text = try a.dupe(u8, t) },
             .value => |v| .{ .value = try json.clone(a, v) },
+            .@"struct" => |s| .{ .value = try cstruct.read(a, s.layout, s.ptr) },
         };
     }
 
@@ -45,10 +49,28 @@ pub const Data = union(enum) {
         return switch (data) {
             .none => null,
             .value => |v| v,
+            .@"struct" => unreachable, // copied as a value when it was queued
             .text => |t| std.json.parseFromSliceLeaky(Value, a, t, .{}) catch |e| switch (e) {
                 error.OutOfMemory => error.OutOfMemory,
                 else => error.InvalidJson,
             },
+        };
+    }
+};
+
+/// What a shell reports for an effect: its result, or the error it ended with.
+pub const Reported = union(enum) {
+    result: Data,
+    failure: struct { name: []const u8, cause: []const u8 = "", data: Data = .none },
+
+    fn copy(reported: Reported, a: Allocator) Allocator.Error!Reported {
+        return switch (reported) {
+            .result => |r| .{ .result = try r.copy(a) },
+            .failure => |f| .{ .failure = .{
+                .name = try a.dupe(u8, f.name),
+                .cause = try a.dupe(u8, f.cause),
+                .data = try f.data.copy(a),
+            } },
         };
     }
 };
@@ -162,9 +184,9 @@ const Message = struct {
 
     const Body = union(enum) {
         start,
-        send: struct { action: []const u8, payload: Data, revision: ?u64 },
+        send: struct { action: []const u8, payload: Data, revision: ?u64, view: ?usize = null },
         edit: struct { form: []const u8, fields: Data, revision: ?u64 },
-        resolve: struct { id: u64, outcome: Data },
+        resolve: struct { id: u64, outcome: Reported },
         progress: struct { id: u64, data: Data },
         cancel: u64,
         notify: struct { kind: []const u8, data: Data },
@@ -321,6 +343,19 @@ pub const Host = struct {
         } });
     }
 
+    /// Delivers a user action that was sent for the view with the index
+    /// `view`. It is rejected unless that view is the top one.
+    pub fn sendFrom(host: *Host, view: usize, action: []const u8, payload: Data, revision: ?u64) Allocator.Error!void {
+        const msg, const a = try host.newMessage();
+        errdefer host.release(msg);
+        host.post(msg, .{ .send = .{
+            .action = try a.dupe(u8, action),
+            .payload = try payload.copy(a),
+            .revision = revision,
+            .view = view,
+        } });
+    }
+
     /// Reports edited form fields.
     pub fn edit(host: *Host, form: []const u8, fields: Data, revision: ?u64) Allocator.Error!void {
         const msg, const a = try host.newMessage();
@@ -332,10 +367,9 @@ pub const Host = struct {
         } });
     }
 
-    /// Reports the outcome of a shell effect: `{"result": …}` or
-    /// `{"error": {"name": …, "cause": …, "data": …}}`. Anything else fails
-    /// the request as `Internal`.
-    pub fn resolve(host: *Host, request_id: u64, outcome: Data) Allocator.Error!void {
+    /// Reports the outcome of a shell effect. A result without data is null.
+    /// Text that is not JSON fails the request as `Internal`.
+    pub fn resolve(host: *Host, request_id: u64, outcome: Reported) Allocator.Error!void {
         const msg, const a = try host.newMessage();
         errdefer host.release(msg);
         host.post(msg, .{ .resolve = .{ .id = request_id, .outcome = try outcome.copy(a) } });
@@ -444,6 +478,9 @@ pub const Host = struct {
             .out_of_memory => return host.die(),
             .start => try host.deliver("start", rt.start()),
             .send => |s| {
+                if (s.view) |view| if (rt.top()) |frame| {
+                    if (frame.view != view) return host.reject(s.action, "sent for another view than the one shown");
+                };
                 const payload = s.payload.parse(a) catch |e| return host.refuse(s.action, e);
                 try host.deliver(s.action, rt.send(s.action, payload, s.revision));
             },
@@ -677,28 +714,18 @@ fn reasonOf(e: rt_mod.Error) []const u8 {
     };
 }
 
-/// Reads the outcome a shell reports for an effect.
-fn outcomeOf(a: Allocator, data: Data) Allocator.Error!Outcome {
-    const malformed: Outcome = .{ .failure = .{
-        .name = "Internal",
-        .cause = "the outcome is neither {\"result\": …} nor {\"error\": {\"name\": …}}",
-    } };
-    const doc = data.parse(a) catch |e| switch (e) {
+/// The outcome a shell reported for an effect.
+fn outcomeOf(a: Allocator, reported: Reported) Allocator.Error!Outcome {
+    const data, const what = switch (reported) {
+        .result => |r| .{ r, "the result is not JSON" },
+        .failure => |f| .{ f.data, "the data of the error is not JSON" },
+    };
+    const value = data.parse(a) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.InvalidJson => return malformed,
-    } orelse return malformed;
-    if (doc != .object) return malformed;
-    if (doc.object.get("error")) |err| {
-        if (err != .object or doc.object.count() != 1) return malformed;
-        const name = err.object.get("name") orelse return malformed;
-        const cause = err.object.get("cause") orelse Value{ .string = "" };
-        if (name != .string or cause != .string) return malformed;
-        return .{ .failure = .{
-            .name = name.string,
-            .cause = cause.string,
-            .data = err.object.get("data") orelse .null,
-        } };
-    }
-    if (doc.object.count() != 1) return malformed;
-    return .{ .result = doc.object.get("result") orelse return malformed };
+        error.InvalidJson => return .{ .failure = .{ .name = "Internal", .cause = what } },
+    } orelse .null;
+    return switch (reported) {
+        .result => .{ .result = value },
+        .failure => |f| .{ .failure = .{ .name = f.name, .cause = f.cause, .data = value } },
+    };
 }

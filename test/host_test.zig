@@ -13,31 +13,32 @@ const rt_mod = uim.runtime;
 const Runtime = uim.Runtime;
 const Host = uim.Host;
 const Job = uim.host.Job;
+const abi = uim.abi;
 const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
 const expectEqualStrings = std.testing.expectEqualStrings;
 const expectError = std.testing.expectError;
 
-const machine_json =
-    \\{"format": "ui-machine/1", "start": "Home",
-    \\ "state": {"type": "object", "properties": {"forms": {"type": "object"}}},
-    \\ "views": {
-    \\   "Home": {"kind": "main", "actions": {
-    \\     "save": {"do": "Op.Save"},
-    \\     "load": {"do": "Op.Load", "payload": {"properties": {"n": {"type": "integer"}}}},
-    \\     "push": {"do": "Op.Push"},
-    \\     "copy": {"do": "Op.Copy"},
-    \\     "quit": {"do": "quit"}}},
-    \\   "Saved": {"kind": "main", "actions": {"home": {"do": "Home"}}},
-    \\   "Err": {"kind": "dialog", "actions": {"close": {"do": "back"}}}},
-    \\ "operations": {
-    \\   "Op.Save": {"then": "Saved"},
-    \\   "Op.Load": {"mode": "concurrent", "then": "stay"},
-    \\   "Op.Push": {"mode": "detached", "then": "stay", "cancellable": true},
-    \\   "Op.Copy": {"then": "stay"},
-    \\   "Op.Bg": {"mode": "concurrent", "then": "stay"}},
-    \\ "errors": {"Cancelled": "stay", "*": "Err"},
-    \\ "tasks": {"Tick": {"op": "Op.Bg"}}}
+const machine_text =
+    \\.format = "ui-machine/1", .start = "Home",
+    \\.state = {"type": "object", "properties": {"forms": {"type": "object"}}},
+    \\.views = {
+    \\  "Home": .{ .kind = "main", .actions = {
+    \\    "save": .{ .do = "Op.Save" },
+    \\    "load": .{ .do = "Op.Load", .payload = {"properties": {"n": {"type": "integer"}}} },
+    \\    "push": .{ .do = "Op.Push" },
+    \\    "copy": .{ .do = "Op.Copy" },
+    \\    "quit": .{ .do = "quit" }} },
+    \\  "Saved": .{ .kind = "main", .actions = {"home": .{ .do = "Home" }} },
+    \\  "Err": .{ .kind = "dialog", .actions = {"close": .{ .do = "back" }} }},
+    \\.operations = {
+    \\  "Op.Save": .{ .then = "Saved" },
+    \\  "Op.Load": .{ .mode = "concurrent", .then = "stay" },
+    \\  "Op.Push": .{ .mode = "detached", .then = "stay", .cancellable = true },
+    \\  "Op.Copy": .{ .then = "stay" },
+    \\  "Op.Bg": .{ .mode = "concurrent", .then = "stay" }},
+    \\.errors = {"Cancelled": "stay", "*": "Err"},
+    \\.tasks = {"Tick": .{ .op = "Op.Bg" }}
 ;
 
 /// The app core. Only the core thread touches it; tests read it through view models.
@@ -129,10 +130,99 @@ const Gate = struct {
     }
 };
 
+/// Writes an event of the ABI as one JSON object with a `type`, for the tests to search:
+/// - `shown`: `view`, `kind`, `params`, `stack`, `error` (null or `name` and `cause`),
+///   `viewModel`, `actions`, `busy` (null or an operation), `running` (each with `id`, `op`,
+///   `mode`, `task`, `cancellable`, `cancelling`) and `revision`
+/// - `rejected`: `action` and `reason`
+/// - `finished`
+/// - `failed`: `error` and `cause`
+fn describe(w: *Io.Writer, event: *const abi.Event) Io.Writer.Error!void {
+    var s: std.json.Stringify = .{ .writer = w };
+    try s.beginObject();
+    try s.objectField("type");
+    try s.write(@tagName(event.type));
+    switch (event.type) {
+        .shown => {
+            const shown = event.shown.?;
+            try s.objectField("view");
+            try s.write(std.mem.span(shown.view));
+            try s.objectField("kind");
+            try s.write(@tagName(shown.kind));
+            try s.objectField("params");
+            if (shown.params) |params| try s.print("{s}", .{jsonText(params)}) else try s.write(null);
+            try s.objectField("stack");
+            try s.beginArray();
+            for (shown.stack[0..shown.stack_len]) |name| try s.write(std.mem.span(name));
+            try s.endArray();
+            try s.objectField("error");
+            if (shown.@"error") |e| {
+                try s.beginObject();
+                try s.objectField("name");
+                try s.write(std.mem.span(e.name));
+                try s.objectField("cause");
+                try s.write(std.mem.span(e.cause));
+                try s.endObject();
+            } else try s.write(null);
+            try s.objectField("viewModel");
+            try s.print("{s}", .{shown.view_model});
+            try s.objectField("actions");
+            try s.beginArray();
+            for (shown.actions[0..shown.actions_len]) |name| try s.write(std.mem.span(name));
+            try s.endArray();
+            try s.objectField("busy");
+            try s.write(if (shown.busy) |op| std.mem.span(op) else null);
+            try s.objectField("running");
+            try s.beginArray();
+            for (shown.running[0..shown.running_len]) |r| {
+                try s.beginObject();
+                try s.objectField("id");
+                try s.write(r.id);
+                try s.objectField("op");
+                try s.write(std.mem.span(r.op));
+                try s.objectField("mode");
+                try s.write(@tagName(r.mode));
+                try s.objectField("task");
+                try s.write(if (r.task) |task| std.mem.span(task) else null);
+                try s.objectField("cancellable");
+                try s.write(r.cancellable == 1);
+                try s.objectField("cancelling");
+                try s.write(r.cancelling == 1);
+                try s.endObject();
+            }
+            try s.endArray();
+            try s.objectField("revision");
+            try s.write(shown.revision);
+        },
+        .rejected => {
+            try s.objectField("action");
+            try s.write(std.mem.span(event.rejected.?.action));
+            try s.objectField("reason");
+            try s.write(std.mem.span(event.rejected.?.reason));
+        },
+        .finished => {},
+        .failed => {
+            try s.objectField("error");
+            try s.write(std.mem.span(event.failed.?.@"error"));
+            try s.objectField("cause");
+            try s.write(std.mem.span(event.failed.?.cause));
+        },
+    }
+    try s.endObject();
+}
+
+/// The JSON text a value of the ABI points to.
+fn jsonText(shaped: *const anyopaque) [*:0]const u8 {
+    return @ptrCast(shaped);
+}
+
 /// Collects what the callbacks are handed, as text, for the test thread.
+/// Events of the host go through the ABI's structs on the way.
 const Recorder = struct {
     gpa: Allocator,
     io: Io,
+    /// Core thread only.
+    buffer: ?abi.EventBuffer = null,
     mutex: Io.Mutex = .init,
     changed: Io.Condition = .init,
     events: std.ArrayList([]const u8) = .empty,
@@ -153,6 +243,7 @@ const Recorder = struct {
             r.gpa.free(e.payload);
         }
         r.effects.deinit(r.gpa);
+        if (r.buffer) |*b| b.deinit();
         r.* = undefined;
     }
 
@@ -162,8 +253,13 @@ const Recorder = struct {
             r.slice_from_callback = null;
             if (host.slice(r.gpa, "rows", 0, 1, null)) |_| {} else |e| r.slice_error = e;
         }
+        if (r.buffer == null) r.buffer = .init(r.gpa);
+        r.addEvent(r.buffer.?.fill(event, .{}) catch @panic("out of memory"));
+    }
+
+    fn addEvent(r: *Recorder, event: *const abi.Event) void {
         var out: Io.Writer.Allocating = .init(r.gpa);
-        uim.abi.writeEvent(&out.writer, event) catch @panic("out of memory");
+        describe(&out.writer, event) catch @panic("out of memory");
         r.add(out.toOwnedSlice() catch @panic("out of memory"));
     }
 
@@ -253,7 +349,7 @@ const Fixture = struct {
         const a = f.arena.allocator();
         var diags: uim.load.Diagnostics = .init(gpa);
         defer diags.deinit();
-        f.machine = uim.load.load(a, machine_json, "test.json", &diags) catch |e| {
+        f.machine = uim.load.load(a, machine_text, "test.ziggy", &diags) catch |e| {
             for (diags.messages.items) |msg| std.debug.print("{s}\n", .{msg});
             return e;
         };
@@ -414,28 +510,31 @@ test "an operation without a route is a shell effect, resolved by the shell" {
     try expectEqualStrings("Op.Copy", effect.op);
     try expectEqualStrings("{}", effect.payload);
     _ = try f.recorder.next("\"busy\":\"Op.Copy\"");
-    try f.host.resolve(effect.id, .{ .text = "{\"result\": {\"n\": 4}}" });
+    try f.host.resolve(effect.id, .{ .result = .{ .text = "{\"n\": 4}" } });
     const done = try f.recorder.next("\"busy\":null");
     try expectContains(done, "\"last\":[\"Op.Copy ok 4\"]");
     // Late: the effect was resolved already.
-    try f.host.resolve(effect.id, .{ .text = "{\"result\": null}" });
+    try f.host.resolve(effect.id, .{ .result = .none });
 
     try f.host.send("copy", .none, null);
     const second = try f.recorder.effect(1);
-    try f.host.resolve(second.id, .{ .text = "{\"error\": {\"name\": \"Clipboard.Denied\", \"cause\": \"no\"}}" });
+    try f.host.resolve(second.id, .{ .failure = .{ .name = "Clipboard.Denied", .cause = "no" } });
     const failed = try f.recorder.next("\"view\":\"Err\"");
     try expectContains(failed, "\"error\":{\"name\":\"Clipboard.Denied\",\"cause\":\"no\"}");
     try expectContains(failed, "\"stack\":[\"Home\",\"Err\"]");
 }
 
-test "an outcome that is neither a result nor an error fails the effect as Internal" {
+test "an outcome whose result or error data is not JSON fails the effect as Internal" {
     const f = try Fixture.started(.{});
     defer f.destroy();
-    const outcomes = [_][]const u8{ "{\"result\": 1, \"error\": {\"name\": \"X\"}}", "{\"error\": 3}", "[1]", "{nope" };
+    const outcomes = [_]uim.host.Reported{
+        .{ .result = .{ .text = "{nope" } },
+        .{ .failure = .{ .name = "Clipboard.Denied", .data = .{ .text = "[1" } } },
+    };
     for (outcomes, 0..) |outcome, i| {
         try f.host.send("copy", .none, null);
         const effect = try f.recorder.effect(i);
-        try f.host.resolve(effect.id, .{ .text = outcome });
+        try f.host.resolve(effect.id, outcome);
         const failed = try f.recorder.next("\"view\":\"Err\"");
         try expectContains(failed, "\"error\":{\"name\":\"Internal\"");
         try f.host.send("close", .none, null);
@@ -456,7 +555,7 @@ test "the shell can't resolve a request an executor runs" {
     f.gate.held.store(true, .release);
     try f.host.send("push", .none, null);
     const id = try runningId(try f.recorder.next("\"op\":\"Op.Push\""));
-    try f.host.resolve(id, .{ .text = "{\"result\": null}" });
+    try f.host.resolve(id, .{ .result = .none });
     const rejected = try f.recorder.next("\"type\":\"rejected\"");
     try expectContains(rejected, "an executor runs this request");
 }
@@ -635,24 +734,35 @@ const Project = struct {
     }
 };
 
-const C = uim.abi.Abi(Project);
+const C = abi.Abi(Project);
 
-fn cEvent(ctx: ?*anyopaque, text: [*:0]const u8) callconv(.c) void {
+fn cEvent(ctx: ?*anyopaque, event: *const abi.Event) callconv(.c) void {
     const r: *Recorder = @ptrCast(@alignCast(ctx.?));
-    r.add(r.gpa.dupe(u8, std.mem.span(text)) catch @panic("out of memory"));
+    r.addEvent(event);
 }
 
 fn cEffect(
     ctx: ?*anyopaque,
     id: u64,
+    op_id: u32,
     op: [*:0]const u8,
-    payload: [*:0]const u8,
+    payload: abi.Shaped,
     subject: [*:0]const u8,
 ) callconv(.c) void {
     const r: *Recorder = @ptrCast(@alignCast(ctx.?));
     expectEqualStrings("\"/repo\"", std.mem.span(subject)) catch @panic("wrong subject");
-    r.addEffect(id, std.mem.span(op), r.gpa.dupe(u8, std.mem.span(payload)) catch @panic("out of memory"));
+    expectEqual(opId(std.mem.span(op)), op_id) catch @panic("wrong operation id");
+    // The machine was loaded, so a payload is JSON text.
+    r.addEffect(id, std.mem.span(op), r.gpa.dupe(u8, std.mem.span(jsonText(payload.?))) catch @panic("out of memory"));
 }
+
+/// The index of an operation of the machine.
+fn opId(name: []const u8) u32 {
+    for (Project.machine.operations, 0..) |op, i| if (std.mem.eql(u8, op.name, name)) return @intCast(i);
+    unreachable;
+}
+
+const home = 0; // the index of the view Home
 
 test "the C ABI: a session through the exported functions" {
     const gpa = std.testing.allocator;
@@ -660,7 +770,7 @@ test "the C ABI: a session through the exported functions" {
     defer arena.deinit();
     var diags: uim.load.Diagnostics = .init(gpa);
     defer diags.deinit();
-    const machine = try uim.load.load(arena.allocator(), machine_json, "test.json", &diags);
+    const machine = try uim.load.load(arena.allocator(), machine_text, "test.ziggy", &diags);
     Project.machine = &machine;
 
     var recorder: Recorder = .{ .gpa = gpa, .io = std.testing.io };
@@ -670,18 +780,19 @@ test "the C ABI: a session through the exported functions" {
 
     C.start(core);
     try expectEqualStrings(
-        "{\"type\":\"shown\",\"view\":\"Home\",\"kind\":\"main\",\"params\":{},\"stack\":[\"Home\"],\"error\":null," ++
+        "{\"type\":\"shown\",\"view\":\"Home\",\"kind\":\"main\",\"params\":null,\"stack\":[\"Home\"]," ++
+            "\"error\":null," ++
             "\"viewModel\":{\"last\":[],\"settled\":0,\"progress\":0,\"external\":0}," ++
             "\"actions\":[\"save\",\"load\",\"push\",\"copy\",\"quit\"],\"busy\":null,\"running\":[],\"revision\":1}",
         try recorder.next("shown"),
     );
 
-    C.send(core, 0, "save", null);
+    C.send(core, 0, home, "save", null);
     try expectEqualStrings(
         "{\"type\":\"rejected\",\"action\":\"save\",\"reason\":\"stale: sent for revision 0, now at 1\"}",
         try recorder.next("rejected"),
     );
-    C.send(core, 1, "save", "{}");
+    C.send(core, 1, home, "save", null);
     try expectContains(
         try recorder.next("\"busy\":\"Op.Save\""),
         "{\"id\":1,\"op\":\"Op.Save\",\"mode\":\"blocking\",\"task\":null,\"cancellable\":false,\"cancelling\":false}",
@@ -694,25 +805,299 @@ test "the C ABI: a session through the exported functions" {
     try expectEqual(null, C.slice(core, 1, "rows", 1, 3));
     C.free(core, null);
 
-    C.send(core, 3, "home", null);
+    C.send(core, 3, 1, "home", null);
     C.notify(core, "appActivated", null);
     try expectContains(try recorder.next("\"external\":1"), "\"revision\":5");
     C.edit(core, 5, "F", "{\"name\": \"x\"}");
     try expectContains(try recorder.next("rejected"), "\"action\":\"edit:F\"");
 
-    C.send(core, 5, "copy", null);
+    C.send(core, 5, home, "copy", null);
     const effect = try recorder.effect(0);
     try expectEqualStrings("Op.Copy", effect.op);
     try expectEqualStrings("{}", effect.payload);
     C.cancel(core, effect.id);
     try expectContains(try recorder.next("rejected"), "the operation can't be cancelled");
-    C.resolve(core, effect.id, "{\"result\": {\"n\": 9}}");
+    C.resolve(core, effect.id, opId("Op.Copy"), &.{ .result = "{\"n\": 9}" });
     _ = try recorder.next("\"last\":[\"Op.Save ok\",\"Op.Copy ok 9\"]");
 
-    C.send(core, 5, "quit", null);
+    // A payload whose schema has no struct is JSON text. The view says which action is meant.
+    C.send(core, 5, home, "load", "{\"n\": 2}");
+    const load = try recorder.effect(1);
+    try expectEqualStrings("{\"n\":2}", load.payload);
+    C.resolve(core, load.id, opId("Op.Load"), &.{ .result = "{\"n\": 2}" });
+    _ = try recorder.next("\"last\":[\"Op.Save ok\",\"Op.Copy ok 9\",\"Op.Load ok 2\"]");
+    C.send(core, 5, 1, "load", "{\"n\": 2}"); // Saved has no such action
+    try expectContains(try recorder.next("rejected"), "sent for another view than the one shown");
+
+    C.send(core, 5, home, "copy", null);
+    const failing = try recorder.effect(2);
+    const denied: abi.OpError = .{ .name = "Clipboard.Denied", .cause = "no", .data = "{\"x\": 1}" };
+    C.resolve(core, failing.id, opId("Op.Copy"), &.{ .@"error" = &denied });
+    const refused = try recorder.next("\"view\":\"Err\"");
+    try expectContains(refused, "\"error\":{\"name\":\"Clipboard.Denied\",\"cause\":\"no\"}");
+    C.send(core, 6, 2, "close", null);
+    try expectContains(try recorder.next("\"view\":\"Home\""), "\"revision\":7");
+
+    // An outcome the core can't read fails the effect.
+    C.send(core, 7, home, "copy", null);
+    C.resolve(core, (try recorder.effect(3)).id, opId("Op.Copy"), null);
+    try expectContains(try recorder.next("\"view\":\"Err\""), "resolved without an outcome");
+    C.send(core, 8, 2, "close", null);
+    C.send(core, 9, home, "copy", null);
+    C.resolve(core, (try recorder.effect(4)).id, 99, &.{});
+    try expectContains(try recorder.next("\"view\":\"Err\""), "resolved with an unknown operation id");
+    C.send(core, 10, 2, "close", null);
+
+    C.send(core, 11, home, "quit", null);
     try expectEqualStrings("{\"type\":\"finished\"}", try recorder.next("finished"));
 }
 
 test "the C ABI: destroying a null core does nothing" {
     C.destroy(null);
+}
+
+// ---- the events of the C ABI ----
+
+test "the event structs are laid out as C lays them out" {
+    const word = @sizeOf(usize);
+    try expectEqual(4, @sizeOf(abi.EventType));
+    try expectEqual(4, @sizeOf(abi.Kind));
+    try expectEqual(4, @sizeOf(abi.Mode));
+    try expectEqual(.{ 1, 2, 3, 4 }, .{
+        @backingInt(abi.EventType.shown),    @backingInt(abi.EventType.rejected),
+        @backingInt(abi.EventType.finished), @backingInt(abi.EventType.failed),
+    });
+    try expectEqual(.{ 0, 1, 2, 3, 4 }, .{
+        @backingInt(abi.Kind.main),    @backingInt(abi.Kind.dialog), @backingInt(abi.Kind.foldout),
+        @backingInt(abi.Kind.popover), @backingInt(abi.Kind.menu),
+    });
+    try expectEqual(.{ 0, 1, 2 }, .{
+        @backingInt(abi.Mode.blocking), @backingInt(abi.Mode.detached), @backingInt(abi.Mode.concurrent),
+    });
+    try expectEqual(0, @offsetOf(abi.Event, "type"));
+    try expectEqual(word, @offsetOf(abi.Event, "shown"));
+    try expectEqual(2 * word, @offsetOf(abi.Event, "rejected"));
+    try expectEqual(3 * word, @offsetOf(abi.Event, "failed"));
+    try expectEqual(4 * word, @sizeOf(abi.Event));
+
+    try expectEqual(0, @offsetOf(abi.Shown, "revision"));
+    try expectEqual(8, @offsetOf(abi.Shown, "view"));
+    try expectEqual(8 + word, @offsetOf(abi.Shown, "view_id"));
+    try expectEqual(12 + word, @offsetOf(abi.Shown, "kind"));
+    try expectEqual(16 + word, @offsetOf(abi.Shown, "params"));
+    try expectEqual(16 + 2 * word, @offsetOf(abi.Shown, "stack"));
+    try expectEqual(16 + 3 * word, @offsetOf(abi.Shown, "stack_len"));
+    try expectEqual(16 + 4 * word, @offsetOf(abi.Shown, "error"));
+    try expectEqual(16 + 5 * word, @offsetOf(abi.Shown, "view_model"));
+    try expectEqual(16 + 6 * word, @offsetOf(abi.Shown, "actions"));
+    try expectEqual(16 + 7 * word, @offsetOf(abi.Shown, "actions_len"));
+    try expectEqual(16 + 8 * word, @offsetOf(abi.Shown, "busy"));
+    try expectEqual(16 + 9 * word, @offsetOf(abi.Shown, "running"));
+    try expectEqual(16 + 10 * word, @offsetOf(abi.Shown, "running_len"));
+    try expectEqual(16 + 11 * word, @sizeOf(abi.Shown));
+
+    try expectEqual(0, @offsetOf(abi.Running, "id"));
+    try expectEqual(8, @offsetOf(abi.Running, "op"));
+    try expectEqual(8 + word, @offsetOf(abi.Running, "task"));
+    try expectEqual(8 + 2 * word, @offsetOf(abi.Running, "mode"));
+    try expectEqual(12 + 2 * word, @offsetOf(abi.Running, "cancellable"));
+    try expectEqual(13 + 2 * word, @offsetOf(abi.Running, "cancelling"));
+    try expectEqual(16 + 2 * word, @sizeOf(abi.Running));
+
+    try expectEqual(.{ word, 2 * word }, .{ @offsetOf(abi.ErrorInfo, "cause"), @sizeOf(abi.ErrorInfo) });
+    try expectEqual(.{ word, 2 * word }, .{ @offsetOf(abi.Rejected, "reason"), @sizeOf(abi.Rejected) });
+    try expectEqual(.{ word, 2 * word }, .{ @offsetOf(abi.Failed, "cause"), @sizeOf(abi.Failed) });
+    try expectEqual(.{ word, 2 * word }, .{ @offsetOf(abi.Outcome, "result"), @sizeOf(abi.Outcome) });
+    try expectEqual(
+        .{ word, 2 * word, 3 * word },
+        .{ @offsetOf(abi.OpError, "cause"), @offsetOf(abi.OpError, "data"), @sizeOf(abi.OpError) },
+    );
+}
+
+fn object(a: Allocator, key: []const u8, value: Value) !Value {
+    var obj: ObjectMap = .empty;
+    try obj.put(a, key, value);
+    return .{ .object = obj };
+}
+
+fn inFlight(
+    id: u64,
+    op: []const u8,
+    mode: m.Mode,
+    task: ?[]const u8,
+    cancellable: bool,
+    cancelling: bool,
+) rt_mod.Running {
+    return .{
+        .id = id,
+        .op_name = op,
+        .mode = mode,
+        .task = task,
+        .cancellable = cancellable,
+        .cancelling = cancelling,
+    };
+}
+
+test "a shown event as a struct: strings, arrays, and what can be absent" {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var buffer: abi.EventBuffer = .init(gpa);
+    defer buffer.deinit();
+
+    const full: rt_mod.Shown = .{
+        .view = "Err",
+        .kind = .dialog,
+        .params = try object(arena.allocator(), "path", .{ .string = "a\"b" }),
+        .stack = &.{ "Home", "Err" },
+        .@"error" = .{ .name = "Git.Failed", .cause = "exit 1" },
+        .view_model = try object(arena.allocator(), "rows", .{ .integer = 3 }),
+        .actions = &.{ "close", "retry", "quit" },
+        .busy = "Op.Save",
+        .running = &.{
+            inFlight(7, "Op.Save", .blocking, null, false, false),
+            inFlight(8, "Op.Bg", .concurrent, "Tick", true, true),
+            inFlight(9, "Op.Push", .detached, null, true, false),
+        },
+        .revision = 12,
+    };
+    const event = try buffer.fill(.{ .shown = &full }, .{ .id = 2 });
+    try expectEqual(abi.EventType.shown, event.type);
+    try expectEqual(null, event.rejected);
+    try expectEqual(null, event.failed);
+    const shown = event.shown.?;
+    try expectEqual(12, shown.revision);
+    try expectEqualStrings("Err", std.mem.span(shown.view));
+    try expectEqual(abi.Kind.dialog, shown.kind);
+    try expectEqual(2, shown.view_id);
+    try expectEqualStrings("{\"path\":\"a\\\"b\"}", std.mem.span(jsonText(shown.params.?)));
+    try expectEqualStrings("{\"rows\":3}", std.mem.span(shown.view_model));
+    try expectEqual(2, shown.stack_len);
+    try expectEqualStrings("Home", std.mem.span(shown.stack[0]));
+    try expectEqualStrings("Err", std.mem.span(shown.stack[1]));
+    try expectEqualStrings("Git.Failed", std.mem.span(shown.@"error".?.name));
+    try expectEqualStrings("exit 1", std.mem.span(shown.@"error".?.cause));
+    try expectEqual(3, shown.actions_len);
+    try expectEqualStrings("close", std.mem.span(shown.actions[0]));
+    try expectEqualStrings("retry", std.mem.span(shown.actions[1]));
+    try expectEqualStrings("quit", std.mem.span(shown.actions[2]));
+    try expectEqualStrings("Op.Save", std.mem.span(shown.busy.?));
+    try expectEqual(3, shown.running_len);
+    const first = shown.running[0];
+    try expectEqual(7, first.id);
+    try expectEqualStrings("Op.Save", std.mem.span(first.op));
+    try expectEqual(null, first.task);
+    try expectEqual(abi.Mode.blocking, first.mode);
+    try expectEqual(.{ 0, 0 }, .{ first.cancellable, first.cancelling });
+    const second = shown.running[1];
+    try expectEqual(8, second.id);
+    try expectEqualStrings("Op.Bg", std.mem.span(second.op));
+    try expectEqualStrings("Tick", std.mem.span(second.task.?));
+    try expectEqual(abi.Mode.concurrent, second.mode);
+    try expectEqual(.{ 1, 1 }, .{ second.cancellable, second.cancelling });
+    const third = shown.running[2];
+    try expectEqualStrings("Op.Push", std.mem.span(third.op));
+    try expectEqual(abi.Mode.detached, third.mode);
+    try expectEqual(.{ 1, 0 }, .{ third.cancellable, third.cancelling });
+
+    // The same buffer, now with everything absent or empty.
+    const bare: rt_mod.Shown = .{
+        .view = "Home",
+        .kind = .menu,
+        .params = .null,
+        .stack = &.{},
+        .@"error" = null,
+        .view_model = .null,
+        .actions = &.{},
+        .busy = null,
+        .running = &.{},
+        .revision = 13,
+    };
+    const again = try buffer.fill(.{ .shown = &bare }, .{ .params = .none });
+    try expectEqual(event, again);
+    try expectEqualStrings("Home", std.mem.span(again.shown.?.view));
+    try expectEqual(abi.Kind.menu, again.shown.?.kind);
+    try expectEqual(null, again.shown.?.params); // a view without a params schema
+    try expectEqualStrings("null", std.mem.span(again.shown.?.view_model));
+    try expectEqual(null, again.shown.?.@"error");
+    try expectEqual(null, again.shown.?.busy);
+    try expectEqual(.{ 0, 0, 0 }, .{ again.shown.?.stack_len, again.shown.?.actions_len, again.shown.?.running_len });
+}
+
+test "rejected, finished and failed events as structs" {
+    var buffer: abi.EventBuffer = .init(std.testing.allocator);
+    defer buffer.deinit();
+
+    const rejected = try buffer.fill(.{ .rejected = .{ .action = "save", .reason = "stale", .shown = null } }, .{});
+    try expectEqual(abi.EventType.rejected, rejected.type);
+    try expectEqualStrings("save", std.mem.span(rejected.rejected.?.action));
+    try expectEqualStrings("stale", std.mem.span(rejected.rejected.?.reason));
+    try expectEqual(.{ null, null }, .{ rejected.shown, rejected.failed });
+
+    const finished = try buffer.fill(.finished, .{});
+    try expectEqual(abi.EventType.finished, finished.type);
+    try expectEqual(.{ null, null, null }, .{ finished.shown, finished.rejected, finished.failed });
+
+    const failed = try buffer.fill(.{ .failed = .{ .name = "Internal", .cause = "a hook failed" } }, .{});
+    try expectEqual(abi.EventType.failed, failed.type);
+    try expectEqualStrings("Internal", std.mem.span(failed.failed.?.@"error"));
+    try expectEqualStrings("a hook failed", std.mem.span(failed.failed.?.cause));
+    try expectEqual(.{ null, null }, .{ failed.shown, failed.rejected });
+}
+
+const sample_shown: rt_mod.Shown = .{
+    .view = "Home",
+    .kind = .main,
+    .params = .{ .string = "some params" },
+    .stack = &.{ "Home", "Home", "Home" },
+    .@"error" = .{ .name = "E", .cause = "because" },
+    .view_model = .{ .string = "a view model that is longer than the other strings" },
+    .actions = &.{ "save", "load" },
+    .busy = "Op.Save",
+    .running = &.{
+        inFlight(1, "Op.Save", .blocking, "Tick", false, false),
+    },
+    .revision = 1,
+};
+
+test "building an event allocates nothing once the buffer has grown" {
+    var counting: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
+    var buffer: abi.EventBuffer = .init(counting.allocator());
+    defer buffer.deinit();
+    const events = [_]rt_mod.Event{
+        .{ .shown = &sample_shown },
+        .{ .rejected = .{ .action = "save", .reason = "stale", .shown = null } },
+        .finished,
+        .{ .failed = .{ .name = "Internal", .cause = "a hook failed" } },
+    };
+    for (events) |event| _ = try buffer.fill(event, .{});
+    try expect(counting.allocations > 0);
+    const grown = .{ counting.alloc_index, counting.resize_index, counting.deallocations };
+    for (0..3) |_| for (events) |event| {
+        _ = try buffer.fill(event, .{});
+    };
+    try expectEqual(grown, .{ counting.alloc_index, counting.resize_index, counting.deallocations });
+}
+
+test "building an event reports every failed allocation, and the buffer stays usable" {
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = fail_index });
+        var buffer: abi.EventBuffer = .init(failing.allocator());
+        defer buffer.deinit();
+        if (buffer.fill(.{ .shown = &sample_shown }, .{})) |event| {
+            try expect(fail_index > 0);
+            try expectEqualStrings("Tick", std.mem.span(event.shown.?.running[0].task.?));
+            break;
+        } else |e| try expectEqual(error.OutOfMemory, e);
+        try expectEqual(abi.EventType.finished, (try buffer.fill(.finished, .{})).type);
+    }
+}
+
+test "the event for running out of memory is static" {
+    const event = &abi.out_of_memory_event;
+    try expectEqual(abi.EventType.failed, event.type);
+    try expectEqual(.{ null, null }, .{ event.shown, event.rejected });
+    try expectEqualStrings("OutOfMemory", std.mem.span(event.failed.?.@"error"));
+    try expectEqualStrings("the host ran out of memory", std.mem.span(event.failed.?.cause));
 }
