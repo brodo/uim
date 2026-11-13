@@ -563,11 +563,3 @@ It says what the machine does while the request runs:
   the executor, with `offset` and `limit` in its request.
 - **Keeping pages** is the app core's job: it decides when the pages loaded so far are still
   valid and when loading starts over.
-
-## 8. Open questions
-
-- Typed error data, and typed executor interfaces in Zig generated from the schemas.
-- Schemas for view models, subjects, `notify` data, form fields and list windows. They have none
-  in the machine file, so they cross the C ABI as JSON text (§6.5).
-- How several windows share a core: one view stack per window or one core per window, and what
-  they share (the model, requests in flight, settings).
