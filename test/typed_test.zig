@@ -1,6 +1,7 @@
 //! The C structs of a machine's schemas, on the machine in typed.ziggy:
 //! values as structs and back, the memory a struct is written into, and a
-//! session with a core through the C header that `uim-gen` writes for it.
+//! session with a core through the C header that `uim-gen` writes for it,
+//! whose operations the shell or an executor runs.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -45,12 +46,14 @@ test "a schema becomes a struct, JSON text or nothing" {
     try expectEqual(result_layout, abi.Slot.result(machine, 0).@"struct");
     try expectEqual(.{ abi.Slot.json, abi.Slot.json }, .{ abi.Slot.request(machine, 1), abi.Slot.result(machine, 1) });
     try expectEqual(.{ abi.Slot.json, abi.Slot.json }, .{ abi.Slot.request(machine, 2), abi.Slot.result(machine, 2) });
+    try expectEqual(pick_layout, abi.Slot.payload(machine, home, "run").@"struct");
 }
 
 test "a $ref names the struct of the definition" {
     try expectEqual(g.c.Path, g.c.Detail_params);
     try expectEqual(g.c.Path, g.c.Home_open_payload);
     try expectEqual(g.c.Pick, g.c.Op_Pick_request);
+    try expectEqual(g.c.Pick, g.c.Op_Run_request);
     try expect(!@hasDecl(g.c, "Tree"));
 }
 
@@ -319,6 +322,7 @@ test "the header numbers views, operations and enums as the machine does" {
     try expectEqual(@backingInt(g.Operation.@"Op.Pick"), h.T_OP_Op_Pick);
     try expectEqual(@backingInt(g.Operation.@"Op.Loose"), h.T_OP_Op_Loose);
     try expectEqual(@backingInt(g.Operation.@"Op.Plain"), h.T_OP_Op_Plain);
+    try expectEqual(@backingInt(g.Operation.@"Op.Run"), h.T_OP_Op_Run);
     try expectEqual(@backingInt(g.c.Pick_mode.@"very-slow"), h.T_Pick_mode_very_slow);
     try expectEqual(@backingInt(g.c.Op_Pick_result_mode.slow), h.T_Op_Pick_result_mode_slow);
     try expectEqual(@backingInt(abi.EventType.failed), h.T_EVENT_FAILED);
@@ -352,9 +356,18 @@ const Core = struct {
     }
 };
 
+/// Runs `Op.Run`: its result is the request it was handed.
+const Echo = struct {
+    pub fn run(_: *Echo, job: *uim.host.Job) !rt_mod.Outcome {
+        return .{ .result = try uim.json.clone(job.arena, job.payload) };
+    }
+};
+
 const Project = struct {
     arena: std.heap.ArenaAllocator,
     core: Core,
+    echo: Echo,
+    table: [1]uim.host.Route,
 
     pub const machine = &g.machine;
 
@@ -366,6 +379,8 @@ const Project = struct {
         const p = try gpa.create(Project);
         p.arena = .init(gpa);
         p.core = .{ .arena = p.arena.allocator() };
+        p.echo = .{};
+        p.table = .{.{ .op = "Op.Run", .executor = .of(&p.echo) }};
         return p;
     }
 
@@ -377,6 +392,10 @@ const Project = struct {
 
     pub fn app(p: *Project) uim.App {
         return .of(&p.core);
+    }
+
+    pub fn routes(p: *Project) []const uim.host.Route {
+        return &p.table;
     }
 };
 
@@ -639,6 +658,35 @@ test "a session through the C header: structs in, structs out" {
     _ = try log.next();
     h.t_resolve(core, log.request, h.T_OP_Op_Plain, &h.t_outcome{ .@"error" = null, .result = null });
     try expectEqualStrings("shown Home revision=7 busy=- params=NULL model=null", try log.next());
+
+    // A payload as a struct, for an operation an executor runs: the executor
+    // gets it as a value, and no effect reaches the shell.
+    pick = std.mem.zeroes(h.t_Pick);
+    pick.count = 2;
+    pick.has_mode = 1;
+    pick.mode = h.T_Pick_mode_slow;
+    pick.has_note = 1;
+    pick.note = "run";
+    pick.has_items = 1;
+    pick.items = &items;
+    pick.items_len = items.len;
+    pick.has_where = 1;
+    pick.where = .{ .x = -1, .has_label = 0, .label = null };
+    pick.has_modes = 1;
+    pick.modes = &modes;
+    pick.modes_len = modes.len;
+    h.t_send(core, 7, h.T_VIEW_Home, "run", &pick);
+    try expectEqualStrings("shown Home revision=7 busy=Op.Run params=NULL model=null", try log.next());
+    try expectEqualStrings(
+        "shown Home revision=7 busy=- params=NULL model={\"count\":2,\"mode\":\"slow\",\"note\":\"run\"," ++
+            "\"items\":[{\"name\":\"a\",\"tags\":[\"x\",\"y\"],\"size\":7},{\"name\":\"b\",\"tags\":[]}]," ++
+            "\"where\":{\"x\":-1},\"modes\":[\"b\",\"a\"]}",
+        try log.next(),
+    );
+    // It is checked against its schema before the executor runs.
+    pick.count = 0;
+    h.t_send(core, 7, h.T_VIEW_Home, "run", &pick);
+    try expectEqualStrings("rejected run: invalid payload: payload.count: below 1", try log.next());
 
     h.t_send(core, 7, h.T_VIEW_Home, "quit", null);
     try expectEqualStrings("finished", try log.next());

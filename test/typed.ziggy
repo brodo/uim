@@ -31,6 +31,7 @@
     "pick": .{ .do = "Op.Pick", .payload = {"$ref": "#/$defs/Pick"} },
     "loose": .{ .do = "Op.Loose", .payload = {"properties": {"any": {"anyOf": [{"type": "string"}, {"type": "integer"}]}}} },
     "plain": .{ .do = "Op.Plain" },
+    "run": .{ .do = "Op.Run", .payload = {"$ref": "#/$defs/Pick"} },
     "quit": .{ .do = "quit" }} },
   "Detail": .{ .kind = "dialog", .params = {"$ref": "#/$defs/Path"}, .actions = {
     "close": .{ .do = "back" },
@@ -47,6 +48,7 @@
   "Op.Loose": .{ .then = "stay",
     .request = {"type": "object", "additionalProperties": {"type": "string"}},
     .result = {"$ref": "#/$defs/Tree"} },
-  "Op.Plain": .{ .then = "stay" }
+  "Op.Plain": .{ .then = "stay" },
+  "Op.Run": .{ .then = "stay", .request = {"$ref": "#/$defs/Pick"}, .result = {"$ref": "#/$defs/Pick"} }
 },
 .errors = {"*": "Err"}
