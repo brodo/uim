@@ -8,6 +8,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Value = std.json.Value;
+const ObjectMap = std.json.ObjectMap;
 const uim = @import("uim");
 const rt_mod = uim.runtime;
 const Host = uim.Host;
@@ -128,8 +129,19 @@ const Core = struct {
         c.last = try uim.json.clone(c.arena, err.data);
     }
 
+    /// Op.Pick acts on a path; the other operations name no subject.
+    pub fn subject(_: *Core, a: Allocator, call: *const rt_mod.OpCall) !Value {
+        if (!std.mem.eql(u8, call.op_name, "Op.Pick")) return .null;
+        var obj: ObjectMap = .empty;
+        try obj.put(a, "path", .{ .string = "here" });
+        return .{ .object = obj };
+    }
+
+    /// The last outcome as JSON text, or nothing before the first.
     pub fn viewModel(c: *Core, a: Allocator, _: rt_mod.Frame) !Value {
-        return uim.json.clone(a, c.last);
+        var obj: ObjectMap = .empty;
+        if (c.last != .null) try obj.put(a, "last", .{ .string = try std.json.Stringify.valueAlloc(a, c.last, .{}) });
+        return .{ .object = obj };
     }
 };
 
@@ -158,12 +170,20 @@ const Recorder = struct {
             },
             else => return,
         };
+        // The view model holds the last outcome as text.
+        var arena: std.heap.ArenaAllocator = .init(r.gpa);
+        defer arena.deinit();
+        const last = shown.view_model.object.get("last");
+        const model: Value = if (last) |l|
+            std.json.parseFromSliceLeaky(Value, arena.allocator(), l.string, .{}) catch @panic("not JSON")
+        else
+            .null;
         const text = std.json.Stringify.valueAlloc(r.gpa, .{
             .view = shown.view,
             .busy = shown.busy,
             .@"error" = if (shown.@"error") |e| e.name else null,
             .cause = if (shown.@"error") |e| e.cause else null,
-            .model = shown.view_model,
+            .model = model,
         }, .{}) catch @panic("out of memory");
         r.mutex.lockUncancelable(r.io);
         r.shown.append(r.gpa, text) catch @panic("out of memory");
@@ -212,7 +232,7 @@ const Fixture = struct {
         };
         f.core = .{ .arena = f.arena.allocator() };
         errdefer f.arena.deinit();
-        f.rt = try uim.Runtime.create(gpa, &g.machine, uim.App.of(&f.core), .{ .check_state = true });
+        f.rt = try uim.Runtime.create(gpa, &g.machine, uim.App.of(&f.core), .{ .check_app = true });
         errdefer f.rt.destroy();
         f.host = try Host.create(gpa, io, f.rt, .{
             .routes = &.{

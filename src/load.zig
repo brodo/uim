@@ -121,14 +121,15 @@ const Shape = enum {
     invariants,
     /// `errors`: error names to targets.
     error_routes,
-    /// `errorData`: error names to schemas.
-    error_data,
+    /// Names the machine chooses to schemas: `errorData`, `notifications`,
+    /// `forms` and a view's `lists`.
+    schemas,
 
     fn isStruct(s: Shape) ?bool {
         return switch (s) {
             .unknown, .cases => null,
             .root, .view, .requires, .action, .route, .case, .operation, .task, .invariant, .target => true,
-            .data, .views, .actions, .routes, .operations, .tasks, .invariants, .error_routes, .error_data => false,
+            .data, .views, .actions, .routes, .operations, .tasks, .invariants, .error_routes, .schemas => false,
         };
     }
 
@@ -144,15 +145,19 @@ const Shape = enum {
             .tasks => return .task,
             .invariants => return .invariant,
             .error_routes => return .target,
-            .error_data => return .data,
+            .schemas => return .data,
             .cases => return .unknown,
             .root => &.{
-                .{ "state", .data },            .{ "$defs", .data },           .{ "start", .target },
-                .{ "errors", .error_routes },   .{ "global", .actions },       .{ "views", .views },
-                .{ "routes", .routes },         .{ "tasks", .tasks },          .{ "operations", .operations },
-                .{ "invariants", .invariants }, .{ "errorData", .error_data },
+                .{ "state", .data },            .{ "$defs", .data },        .{ "start", .target },
+                .{ "errors", .error_routes },   .{ "global", .actions },    .{ "views", .views },
+                .{ "routes", .routes },         .{ "tasks", .tasks },       .{ "operations", .operations },
+                .{ "invariants", .invariants }, .{ "errorData", .schemas }, .{ "notifications", .schemas },
+                .{ "forms", .schemas },
             },
-            .view => &.{ .{ "params", .data }, .{ "requires", .requires }, .{ "actions", .actions } },
+            .view => &.{
+                .{ "params", .data },       .{ "viewModel", .data },  .{ "lists", .schemas },
+                .{ "requires", .requires }, .{ "actions", .actions },
+            },
             .requires => &.{ .{ "holds", .data }, .{ "otherwise", .target } },
             .action => &.{
                 .{ "do", .target },    .{ "then", .target }, .{ "when", .data },
@@ -162,7 +167,7 @@ const Shape = enum {
             .case => &.{ .{ "when", .data }, .{ "do", .target } },
             .operation => &.{
                 .{ "then", .target },  .{ "errors", .error_routes }, .{ "params", .data },
-                .{ "request", .data }, .{ "result", .data },
+                .{ "request", .data }, .{ "result", .data },         .{ "subject", .data },
             },
             .task => &.{.{ "when", .data }},
             .invariant => &.{.{ "holds", .data }},
@@ -297,18 +302,20 @@ const Namespace = enum {
 const NameRef = struct { ns: Namespace, index: usize };
 
 const top_level_keys = [_][]const u8{
-    "format",     "comment",    "start",  "state", "$defs",  "errors",
-    "errorData",  "invariants", "global", "views", "routes", "tasks",
-    "operations",
+    "format",     "comment",       "start",  "state", "$defs",  "errors",
+    "errorData",  "invariants",    "global", "views", "routes", "tasks",
+    "operations", "notifications", "forms",
 };
 
 /// The errors the runtime and the host raise themselves. They carry no data.
 pub const own_errors = [_][]const u8{ "Internal", "Busy", "Superseded", "Cancelled" };
-const view_keys = [_][]const u8{ "kind", "comment", "form", "global", "params", "requires", "actions" };
+const view_keys = [_][]const u8{
+    "kind", "comment", "form", "global", "params", "viewModel", "lists", "requires", "actions",
+};
 const action_keys = [_][]const u8{ "do", "then", "when", "validForm", "payload", "params", "drop", "comment" };
 const route_keys = [_][]const u8{ "comment", "cases", "otherwise" };
 const operation_keys = [_][]const u8{
-    "comment", "then", "errors", "mode", "params", "cancellable", "request", "result",
+    "comment", "then", "errors", "mode", "params", "cancellable", "request", "result", "subject",
 };
 const task_keys = [_][]const u8{ "comment", "op", "when" };
 const invariant_keys = [_][]const u8{ "comment", "holds" };
@@ -378,6 +385,7 @@ const Loader = struct {
             .global = &.{},
             .action_names = &.{},
             .form_names = &.{},
+            .form_fields = &.{},
             .state_schema = "{}",
             .defs = "{}",
         };
@@ -402,6 +410,8 @@ const Loader = struct {
         const global = try l.objectAt(top, "global", "$", false);
         const errors = try l.objectAt(top, "errors", "$", false);
         const error_data = try l.objectAt(top, "errorData", "$", false);
+        const notification_map = try l.objectAt(top, "notifications", "$", false);
+        const form_map = try l.objectAt(top, "forms", "$", false);
         var state = top.get("state") orelse blk: {
             try l.fail("missing \"state\"", .{}, "$");
             break :blk Value{ .object = .empty };
@@ -426,6 +436,8 @@ const Loader = struct {
         } else try l.fail("missing \"start\"", .{}, "$");
         result.errors = try l.errorMap(errors, "$.errors");
         result.error_data = try l.errorData(error_data);
+        result.notifications = try l.notifications(notification_map);
+        result.form_fields = try l.formFields(form_map);
 
         const views = try l.arena.alloc(m.View, l.views.count());
         for (views, l.views.keys(), l.views.values()) |*v, name, value| v.* = try l.view(name, value);
@@ -564,6 +576,8 @@ const Loader = struct {
         }
 
         if (obj.get("params")) |p| result.params = try l.schema(p, try l.sub(at, "params"));
+        if (obj.get("viewModel")) |p| result.view_model = try l.schema(p, try l.sub(at, "viewModel"));
+        if (obj.get("lists")) |ls| result.lists = try l.lists(ls, try l.sub(at, "lists"));
         if (obj.get("requires")) |r|
             result.requires = try l.requires(r, try l.sub(at, "requires"), name, result.kind == .main);
 
@@ -730,6 +744,7 @@ const Loader = struct {
         if (obj.get("params")) |s| result.params = try l.schema(s, try l.sub(at, "params"));
         if (obj.get("request")) |s| result.request = try l.schema(s, try l.sub(at, "request"));
         if (obj.get("result")) |s| result.result = try l.schema(s, try l.sub(at, "result"));
+        if (obj.get("subject")) |s| result.subject = try l.schema(s, try l.sub(at, "subject"));
         return result;
     }
 
@@ -792,6 +807,52 @@ const Loader = struct {
             try list.append(l.arena, .{ .name = name, .schema = s });
         }
         return list.items;
+    }
+
+    fn lists(l: *Loader, v: Value, at: []const u8) Error![]const m.List {
+        if (v != .object) {
+            try l.fail("must be an object", .{}, at);
+            return &.{};
+        }
+        var list: std.ArrayList(m.List) = .empty;
+        for (v.object.keys(), v.object.values()) |name, item| {
+            if (!isActionName(name)) {
+                try l.fail("\"{s}\" is not a lowerCamel dotted list name", .{name}, at);
+                continue;
+            }
+            const s = try l.schema(item, try l.sub(at, name)) orelse continue;
+            try list.append(l.arena, .{ .name = name, .item = s });
+        }
+        return list.items;
+    }
+
+    fn notifications(l: *Loader, map: ObjectMap) Error![]const m.Notification {
+        var list: std.ArrayList(m.Notification) = .empty;
+        for (map.keys(), map.values()) |kind, v| {
+            if (!isActionName(kind)) {
+                try l.fail("\"{s}\" is not a lowerCamel dotted notification kind", .{kind}, "$.notifications");
+                continue;
+            }
+            const s = try l.schema(v, try l.sub("$.notifications", kind)) orelse continue;
+            try list.append(l.arena, .{ .kind = kind, .schema = s });
+        }
+        return list.items;
+    }
+
+    /// The fields of each form, in the order of `forms`.
+    fn formFields(l: *Loader, map: ObjectMap) Error![]const ?m.Schema {
+        const fields = try l.arena.alloc(?m.Schema, l.forms.count());
+        @memset(fields, null);
+        for (map.keys(), map.values()) |name, v| {
+            const s = try l.schema(v, try l.sub("$.forms", name));
+            if (l.forms.getIndex(name)) |i| {
+                fields[i] = s;
+            } else {
+                const why = "is not declared under state.properties.forms.properties";
+                try l.fail("form \"{s}\" {s}", .{ name, why }, "$.forms");
+            }
+        }
+        return fields;
     }
 
     fn target(l: *Loader, v: Value, at: []const u8) Error!m.Target {

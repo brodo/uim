@@ -21,31 +21,38 @@ const machine_text =
     \\  "forms": {"type": "object", "properties": {
     \\    "F": {"type": "object", "properties": {"valid": {"type": "boolean"}}}}}}},
     \\.defs = {"Id": {"type": "object", "required": ["id"],
-    \\                 "properties": {"id": {"type": "string", "minLength": 1}}}},
+    \\                 "properties": {"id": {"type": "string", "minLength": 1}}},
+    \\         "Title": {"properties": {"title": {"type": "string"}, "params": {"type": "object"}}},
+    \\         "Subject": {"type": "object", "required": ["op"], "properties": {"op": {"type": "string"}}}},
     \\.errors = {"*": "Err"},
+    \\.notifications = {"watcher": {"type": "boolean"}},
+    \\.forms = {"F": {"properties": {"name": {"type": "string"}}}},
     \\.invariants = {"Sane": .{ .holds = {"Variable": "$.ok", "IsBoolean": true} }},
     \\.global = {"quit": .{ .do = "quit" }},
     \\.views = {
-    \\  "Home": .{ .kind = "main", .global = true, .actions = {
+    \\  "Home": .{ .kind = "main", .global = true, .lists = {"rows": {"type": "string"}},
+    \\    .viewModel = {"$ref": "#/$defs/Title"}, .actions = {
     \\    "open": .{ .do = "Dlg", .payload = {"$ref": "#/$defs/Id"} },
     \\    "load": .{ .do = "Op.Load" }, "sync": .{ .do = "Op.Sync" },
     \\    "pure": .{ .do = "Op.Pure" }, "bad": .{ .do = "Op.Bad" }} },
     \\  "Dlg": .{ .kind = "dialog", .form = "F", .params = {"$ref": "#/$defs/Id"},
+    \\    .viewModel = {"$ref": "#/$defs/Title"},
     \\    .requires = .{ .holds = {"Variable": "$.ok", "BooleanEquals": true}, .otherwise = "back" },
     \\    .actions = {"submit": .{ .do = "Pick", .validForm = true }, "close": .{ .do = "back" }} },
-    \\  "Err": .{ .kind = "dialog", .actions = {"close": .{ .do = "back" }} }},
+    \\  "Err": .{ .kind = "dialog", .viewModel = {"$ref": "#/$defs/Title"}, .actions = {"close": .{ .do = "back" }} }},
     \\.routes = {"Pick": .{
     \\  .cases = [.{ .when = {"Variable": "$.params.id", "StringMatches": "x*"}, .do = "Op.Save" }],
     \\  .otherwise = "back" }},
     \\.operations = {
-    \\  "Op.Init": .{ .then = "Home" },
+    \\  "Op.Init": .{ .then = "Home", .subject = {"$ref": "#/$defs/Subject"} },
     \\  "Op.Save": .{ .then = "back", .cancellable = true, .params = {"$ref": "#/$defs/Id"},
+    \\              .subject = {"$ref": "#/$defs/Subject"},
     \\              .result = {"type": "object"} },
-    \\  "Op.Load": .{ .then = "stay", .mode = "concurrent" },
-    \\  "Op.Sync": .{ .then = "stay", .mode = "detached" },
+    \\  "Op.Load": .{ .then = "stay", .mode = "concurrent", .subject = {"$ref": "#/$defs/Subject"} },
+    \\  "Op.Sync": .{ .then = "stay", .mode = "detached", .subject = {"$ref": "#/$defs/Subject"} },
     \\  "Op.Pure": .{ .then = "stay" },
     \\  "Op.Bad": .{ .then = "stay" },
-    \\  "Op.Tick": .{ .then = "stay" }},
+    \\  "Op.Tick": .{ .then = "stay", .subject = {"$ref": "#/$defs/Subject"} }},
     \\.tasks = {"Tick": .{ .op = "Op.Tick", .when = {"Variable": "$.ok", "BooleanEquals": true} }}
 ;
 
@@ -109,7 +116,9 @@ const App = struct {
     }
 
     pub fn subject(_: *App, a: Allocator, call: *const rt_mod.OpCall) !Value {
-        return .{ .string = try a.dupe(u8, call.op_name) };
+        var obj: ObjectMap = .empty;
+        try obj.put(a, "op", .{ .string = try a.dupe(u8, call.op_name) });
+        return .{ .object = obj };
     }
 
     pub fn viewModel(_: *App, a: Allocator, frame: rt_mod.Frame) !Value {
@@ -157,7 +166,7 @@ fn session(gpa: Allocator, machine: *const m.Machine) !void {
     const empty = try parse(arena, "{}");
     const id = try parse(arena, "{\"id\": \"x1\"}");
 
-    const rt = try uim.Runtime.create(gpa, machine, uim.App.of(&app), .{ .check_state = true });
+    const rt = try uim.Runtime.create(gpa, machine, uim.App.of(&app), .{ .check_app = true });
     defer rt.destroy();
     // Whatever ran out of memory, the runtime can still be asked and destroyed.
     errdefer {

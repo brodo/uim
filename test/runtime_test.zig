@@ -20,13 +20,16 @@ const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
 const expectEqualStrings = std.testing.expectEqualStrings;
 
-/// A machine file with the standard live state and `start: Home`; `body` adds the rest.
+/// A machine file with the standard live state, the notification `watcher`,
+/// the form `F` with the field `name` and `start: Home`; `body` adds the rest.
 fn doc(comptime body: []const u8) []const u8 {
     return
     \\.format = "ui-machine/1", .start = "Home",
     \\.state = {"type": "object", "properties": {
     \\  "ok": {"type": "boolean"},
     \\  "forms": {"type": "object", "properties": {"F": {"type": "object"}}}}},
+    \\.notifications = {"watcher": {"type": "object"}},
+    \\.forms = {"F": {"properties": {"name": {"type": "string"}}}},
     ++ body;
 }
 
@@ -51,6 +54,12 @@ const World = struct {
     prepare_fails: ?OpError = null,
     /// The data of the last error `applyError` got, as JSON text.
     error_data: []const u8 = "",
+    /// Views whose view model names the view; every other view model is `{}`.
+    named_views: []const []const u8 = &.{},
+    /// What `slice` returns, as JSON text.
+    rows: []const u8 = "[]",
+    /// What `subject` returns, as JSON text.
+    subject_json: []const u8 = "null",
 
     fn init(a: Allocator) !World {
         return .{ .a = a, .live = try parse(a, "{\"ok\": true, \"forms\": {}}") };
@@ -99,17 +108,22 @@ const World = struct {
         try w.check("onProgress");
     }
 
+    pub fn subject(w: *World, a: Allocator, _: *const OpCall) !Value {
+        return parse(a, w.subject_json);
+    }
+
     pub fn viewModel(w: *World, a: Allocator, frame: Frame) !Value {
         try w.check("viewModel");
         var obj: ObjectMap = .empty;
-        try obj.put(a, "view", .{ .string = frame.name });
+        for (w.named_views) |name| if (std.mem.eql(u8, name, frame.name))
+            try obj.put(a, "view", .{ .string = frame.name });
         return .{ .object = obj };
     }
 
     pub fn slice(w: *World, a: Allocator, _: Frame, list: []const u8, _: usize, _: usize) !Value {
         try w.check("slice");
         if (!std.mem.eql(u8, list, "rows")) return error.NoSuchList;
-        return parse(a, "{\"rows\": []}");
+        return parse(a, w.rows);
     }
 
     pub fn edit(w: *World, form: []const u8, fields: Value) !void {
@@ -166,7 +180,7 @@ const Session = struct {
             return e;
         };
         s.world = try .init(a);
-        s.rt = try Runtime.create(gpa, &s.machine, uim.App.of(&s.world), .{ .check_state = true });
+        s.rt = try Runtime.create(gpa, &s.machine, uim.App.of(&s.world), .{ .check_app = true });
         return s;
     }
 
@@ -738,7 +752,7 @@ test "an error in a hook fails the machine" {
     };
     for (hooks) |hook| {
         const s = try Session.create(doc(
-            \\.views = {"Home": .{ .kind = "main", .actions = {"open": .{ .do = "Dlg" }} },
+            \\.views = {"Home": .{ .kind = "main", .lists = {"rows": {}}, .actions = {"open": .{ .do = "Dlg" }} },
             \\          "Dlg": .{ .kind = "dialog", .form = "F", .actions = {"close": .{ .do = "back" }} }},
             \\.operations = {"Op.Bg": .{ .then = "stay" }},
             \\.tasks = {"Tick": .{ .op = "Op.Bg" }}
@@ -753,7 +767,7 @@ test "an error in a hook fails the machine" {
         } else if (std.mem.eql(u8, hook, "edit")) {
             _ = try s.send("open", null);
             s.world.boom = hook;
-            ev = try s.rt.edit("F", .null, null);
+            ev = try s.rt.edit("F", uim.json.emptyObject(), null);
         } else if (std.mem.eql(u8, hook, "onClose")) {
             _ = try s.send("open", null);
             s.world.boom = hook;
@@ -785,14 +799,121 @@ test "an error in a hook fails the machine" {
 
 test "a slice for a list the view doesn't have is refused for that call only" {
     const s = try Session.create(doc(
-        \\.views = {"Home": .{ .kind = "main", .actions = {"q": .{ .do = "quit" }} }},
+        \\.views = {"Home": .{ .kind = "main", .lists = {"rows": {}, "cols": {}},
+        \\  .actions = {"q": .{ .do = "quit" }} }},
         \\.operations = {}
     ));
     defer s.destroy();
     _ = try s.rt.start();
-    try std.testing.expectError(error.NoSuchList, s.rt.slice("nope", 0, 1, null));
+    try std.testing.expectError(error.NoSuchList, s.rt.slice("nope", 0, 1, null)); // the view declares none
+    try std.testing.expectError(error.NoSuchList, s.rt.slice("cols", 0, 1, null)); // the app core has none
     try expect(try s.rt.slice("rows", 0, 1, null) != null);
     _ = try shown(try s.rt.refresh()); // the machine runs on
+}
+
+test "what slice returns is an array of items that match the list's schema" {
+    const s = try Session.create(doc(
+        \\.views = {"Home": .{ .kind = "main", .lists = {"rows": {"type": "object", "required": ["n"]}},
+        \\  .actions = {"q": .{ .do = "quit" }} }},
+        \\.operations = {}
+    ));
+    defer s.destroy();
+    _ = try s.rt.start();
+    s.world.rows = "[{\"n\": 1}, {\"n\": 2}]";
+    try expectEqual(2, (try s.rt.slice("rows", 0, 2, null)).?.array.items.len);
+    s.world.rows = "[{\"n\": 1}, {}]";
+    try expect(try s.rt.slice("rows", 0, 2, null) == null);
+    try expectContains((try failed(try s.rt.refresh())).cause, "an item of rows in Home does not match its schema");
+}
+
+test "slice returns an array" {
+    const s = try Session.create(doc(
+        \\.views = {"Home": .{ .kind = "main", .lists = {"rows": {}}, .actions = {"q": .{ .do = "quit" }} }},
+        \\.operations = {}
+    ));
+    defer s.destroy();
+    _ = try s.rt.start();
+    s.world.rows = "{\"rows\": []}";
+    try expect(try s.rt.slice("rows", 0, 2, null) == null);
+    try expectContains((try failed(try s.rt.refresh())).cause, "slice: rows is not an array");
+}
+
+test "a view model that doesn't match its schema fails the machine" {
+    const s = try Session.create(doc(
+        \\.views = {
+        \\  "Home": .{ .kind = "main", .viewModel = {"properties": {"view": {"type": "string"}}},
+        \\    .actions = {"open": .{ .do = "Bare" }} },
+        \\  "Bare": .{ .kind = "dialog", .actions = {"close": .{ .do = "back" }} }},
+        \\.operations = {}
+    ));
+    defer s.destroy();
+    s.world.named_views = &.{ "Home", "Bare" };
+    try expectJson("{\"view\": \"Home\"}", (try shown(try s.rt.start())).view_model);
+    // Without `viewModel` the view model is `{}`.
+    const cause = (try failed(try s.send("open", null))).cause;
+    try expectContains(cause, "the view model of Bare does not match its schema");
+}
+
+test "without check_app a view model is not checked" {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var diags: uim.load.Diagnostics = .init(gpa);
+    defer diags.deinit();
+    const machine = try uim.load.load(arena.allocator(), doc(
+        \\.views = {"Home": .{ .kind = "main", .actions = {"q": .{ .do = "quit" }} }}, .operations = {}
+    ), "test.ziggy", &diags);
+    var world: World = try .init(arena.allocator());
+    world.named_views = &.{"Home"};
+    const rt = try Runtime.create(gpa, &machine, uim.App.of(&world), .{ .check_app = false });
+    defer rt.destroy();
+    try expectJson("{\"view\": \"Home\"}", (try shown(try rt.start())).view_model);
+}
+
+test "a subject matches the operation's schema, and is null without one" {
+    const s = try Session.create(doc(
+        \\.views = {"Home": .{ .kind = "main",
+        \\  .actions = {"named": .{ .do = "Op.Named" }, "bare": .{ .do = "Op.Bare" }} }},
+        \\.operations = {
+        \\  "Op.Named": .{ .then = "stay", .subject = {"type": "object", "required": ["repo"]} },
+        \\  "Op.Bare": .{ .then = "stay" }}
+    ));
+    defer s.destroy();
+    _ = try s.rt.start();
+    s.world.subject_json = "{\"repo\": \"a\"}";
+    try expectJson("{\"repo\": \"a\"}", (try requested(try s.send("named", null))).subject);
+    _ = try s.rt.resolve(1, .{ .result = .null });
+    const cause = (try failed(try s.send("bare", null))).cause;
+    try expectContains(cause, "the subject of Op.Bare does not match its schema");
+}
+
+test "a notification of a kind the machine doesn't declare, or with data that doesn't match, is rejected" {
+    const s = try Session.create(doc(
+        \\.views = {"Home": .{ .kind = "main", .actions = {"q": .{ .do = "quit" }} }}, .operations = {}
+    ));
+    defer s.destroy();
+    _ = try s.rt.start();
+    const unknown = try rejected(try s.rt.notify("nobody", .null));
+    try expectEqualStrings("notify:nobody", unknown.action);
+    try expectContains(unknown.reason, "the machine declares no such notification");
+    try expectContains((try rejected(try s.rt.notify("watcher", .{ .bool = true }))).reason, "invalid data");
+    try expect(!s.world.live.object.contains("x"));
+    _ = try shown(try s.notify("{\"x\": 1}"));
+    try expect(s.world.live.object.contains("x"));
+}
+
+test "an edit whose fields don't match the form's schema is rejected" {
+    const s = try Session.create(doc(
+        \\.views = {"Home": .{ .kind = "main", .form = "F", .actions = {"q": .{ .do = "quit" }} }}, .operations = {}
+    ));
+    defer s.destroy();
+    _ = try s.rt.start();
+    const a = s.arena.allocator();
+    for ([_][]const u8{ "{\"name\": 1}", "{\"other\": \"x\"}" }) |fields|
+        try expectContains((try rejected(try s.rt.edit("F", try parse(a, fields), null))).reason, "invalid fields");
+    try expectEqual(0, s.world.edits.items.len);
+    _ = try shown(try s.rt.edit("F", try parse(a, "{\"name\": \"x\"}"), null));
+    try expectEqual(1, s.world.edits.items.len);
 }
 
 test "quit" {
@@ -812,12 +933,12 @@ test "nothing happens before start or after quit" {
     defer s.destroy();
     try std.testing.expectError(error.NotRunning, s.rt.refresh());
     try std.testing.expectError(error.NotRunning, s.notify("{\"ok\": false}"));
-    try std.testing.expectError(error.NotRunning, s.rt.edit("F", .null, null));
+    try std.testing.expectError(error.NotRunning, s.rt.edit("F", uim.json.emptyObject(), null));
     try std.testing.expectError(error.NotRunning, s.rt.progress(1, .null));
     try expectEqualStrings("Home", (try shown(try s.hstart())).view); // the session can still start
     try expect(try s.hsend("q", null) == .finished);
     try expect(try s.notify("{\"ok\": false}") == .finished);
-    try expect(try s.rt.edit("F", .null, null) == .finished);
+    try expect(try s.rt.edit("F", uim.json.emptyObject(), null) == .finished);
     try expect(try s.rt.refresh() == .finished);
     try expectJson("true", s.world.live.object.get("ok").?); // the hooks weren't called
     try expectEqual(0, s.world.edits.items.len);
@@ -827,7 +948,8 @@ test "nothing happens before start or after quit" {
 
 const requests = doc(
     \\.views = {
-    \\  "Home": .{ .kind = "main", .actions = {"run": .{ .do = "Op.A" }, "pure": .{ .do = "Op.P" },
+    \\  "Home": .{ .kind = "main", .viewModel = {"properties": {"view": {"type": "string"}}},
+    \\           .actions = {"run": .{ .do = "Op.A" }, "pure": .{ .do = "Op.P" },
     \\           "check": .{ .do = "Op.Check" },
     \\           "guarded": .{ .do = "Op.A", .when = {"Variable": "$.ok", "BooleanEquals": true} }} },
     \\  "Err": .{ .kind = "dialog", .actions = {"close": .{ .do = "back" }} },
@@ -900,6 +1022,7 @@ test "Shown carries the view model and the available actions" {
     defer s.destroy();
     _ = try s.rt.start();
     try s.world.set(&.{"ok"}, "false");
+    s.world.named_views = &.{"Home"};
     const ev = try shown(try s.rt.refresh());
     try expectJson("{\"view\": \"Home\"}", ev.view_model);
     try expectStrings(&.{ "run", "pure", "check" }, ev.actions);

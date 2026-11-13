@@ -20,6 +20,17 @@
       "propertyNames": { "$ref": "#/$defs/name" },
       "additionalProperties": { "type": "object" }
     },
+    "notifications": {
+      "type": "object",
+      "description": "JSON Schema of the data of each kind of notify. A kind that isn't listed is refused; data that doesn't match is refused.",
+      "propertyNames": { "$ref": "#/$defs/actionName" },
+      "additionalProperties": { "type": "object" }
+    },
+    "forms": {
+      "type": "object",
+      "description": "JSON Schema of the fields an edit of each form sends (object; additionalProperties defaults to false). A form it doesn't list takes no fields.",
+      "additionalProperties": { "type": "object" }
+    },
     "global": { "$ref": "#/$defs/actions", "description": "Actions offered by every view with \"global\": true (menu bar, toolbar, shortcuts)." },
     "invariants": {
       "type": "object",
@@ -79,6 +90,13 @@
         "form": { "type": "string", "description": "Form id; the core publishes $.forms.<id>.valid while the view is open." },
         "global": { "type": "boolean", "description": "Also offer the top-level global actions." },
         "params": { "type": "object", "description": "JSON Schema of the params this view holds (object; additionalProperties defaults to false). It takes only these from the action's context; without `params` it holds none." },
+        "viewModel": { "type": "object", "description": "JSON Schema of the view model (object; additionalProperties defaults to false). Without it the view model is {}." },
+        "lists": {
+          "type": "object",
+          "description": "The lists of the view model that slice reads, each with the JSON Schema of its items. Without it the view has none.",
+          "propertyNames": { "$ref": "#/$defs/actionName" },
+          "additionalProperties": { "type": "object" }
+        },
         "requires": {
           "type": "object",
           "required": ["holds", "otherwise"],
@@ -143,7 +161,8 @@
         "params": { "type": "object", "description": "JSON Schema of the params this operation holds (object; additionalProperties defaults to false). It takes only these from the action's context; without `params` it holds none." },
         "cancellable": { "type": "boolean", "description": "The user may cancel the request; the executor then fails it with the error Cancelled." },
         "request": { "type": "object", "description": "JSON Schema of the effect request's payload. Checked before the request leaves the core." },
-        "result": { "type": "object", "description": "JSON Schema of a successful result. Checked when the request is resolved." }
+        "result": { "type": "object", "description": "JSON Schema of a successful result. Checked when the request is resolved." },
+        "subject": { "type": "object", "description": "JSON Schema of the subject of the effect request. Without it the subject is null." }
       }
     },
     "task": {

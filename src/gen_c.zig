@@ -78,6 +78,9 @@ pub const Plan = struct {
     types: []const Named,
     /// By view.
     params: []const Slot,
+    view_models: []const Slot,
+    /// By view, then by list as in `View.lists`.
+    lists: []const []const Slot,
     /// By view, then by action as in `View.actions`.
     payloads: []const []const Slot,
     /// By action as in `Machine.global`.
@@ -85,8 +88,13 @@ pub const Plan = struct {
     /// By operation.
     requests: []const Slot,
     results: []const Slot,
+    subjects: []const Slot,
     /// By `Machine.error_data`.
     error_data: []const Slot,
+    /// By `Machine.notifications`.
+    notifications: []const Slot,
+    /// By form, as in `Machine.form_names`.
+    form_fields: []const Slot,
     /// One line for each schema that crosses as JSON text, and why.
     fallbacks: []const []const u8,
 
@@ -104,28 +112,53 @@ pub fn plan(arena: Allocator, machine: m.Machine, diags: *Diagnostics) Error!Pla
     var p: Planner = .{ .arena = arena, .defs = doc.get("$defs").? };
 
     const params = try arena.alloc(Slot, machine.views.len);
+    const view_models = try arena.alloc(Slot, machine.views.len);
+    const lists = try arena.alloc([]const Slot, machine.views.len);
     const payloads = try arena.alloc([]const Slot, machine.views.len);
-    for (machine.views, params, payloads) |v, *slot, *list| {
+    for (machine.views, params, view_models, lists, payloads) |v, *slot, *view_model, *items, *list| {
         const name = try ident(arena, v.name);
         const origin = try join(arena, &.{ v.name, " params" });
         slot.* = try p.slot(v.params, try join(arena, &.{ name, "_params" }), origin, .none);
+        const vm_origin = try join(arena, &.{ v.name, " view model" });
+        view_model.* = try p.slot(v.view_model, try join(arena, &.{ name, "_view_model" }), vm_origin, .none);
+        const item_slots = try arena.alloc(Slot, v.lists.len);
+        for (v.lists, item_slots) |l, *item| {
+            const item_name = try join(arena, &.{ name, "_", try ident(arena, l.name), "_item" });
+            const item_origin = try arena.print("{s} \"{s}\" item", .{ v.name, l.name });
+            item.* = try p.slot(l.item, item_name, item_origin, .{ .json = null });
+        }
+        items.* = item_slots;
         list.* = try p.actions(machine, v.actions, name, v.name);
     }
     const global_payloads = try p.actions(machine, machine.global, "global", "global");
     const requests = try arena.alloc(Slot, machine.operations.len);
     const results = try arena.alloc(Slot, machine.operations.len);
-    for (machine.operations, requests, results) |o, *request, *result| {
+    const subjects = try arena.alloc(Slot, machine.operations.len);
+    for (machine.operations, requests, results, subjects) |o, *request, *result, *subject| {
         const name = try ident(arena, o.name);
         const without: Slot = .{ .json = null };
         const request_origin = try join(arena, &.{ o.name, " request" });
         request.* = try p.slot(o.request, try join(arena, &.{ name, "_request" }), request_origin, without);
         const result_origin = try join(arena, &.{ o.name, " result" });
         result.* = try p.slot(o.result, try join(arena, &.{ name, "_result" }), result_origin, without);
+        const subject_origin = try join(arena, &.{ o.name, " subject" });
+        subject.* = try p.subject(o.subject, try join(arena, &.{ name, "_subject" }), subject_origin);
     }
     const error_data = try arena.alloc(Slot, machine.error_data.len);
     for (machine.error_data, error_data) |d, *slot| {
         const name = try join(arena, &.{ try ident(arena, d.name), "_data" });
         slot.* = try p.slot(d.schema, name, try join(arena, &.{ d.name, " data" }), .{ .json = null });
+    }
+    const notifications = try arena.alloc(Slot, machine.notifications.len);
+    for (machine.notifications, notifications) |n, *slot| {
+        const name = try join(arena, &.{ "notification_", try ident(arena, n.kind) });
+        const origin = try arena.print("notification \"{s}\" data", .{n.kind});
+        slot.* = try p.slot(n.schema, name, origin, .{ .json = null });
+    }
+    const form_fields = try arena.alloc(Slot, machine.form_names.len);
+    for (machine.form_names, machine.form_fields, form_fields) |form, fields, *slot| {
+        const name = try join(arena, &.{ try ident(arena, form), "_fields" });
+        slot.* = try p.slot(fields, name, try join(arena, &.{ "form ", form, " fields" }), .none);
     }
 
     var failed = false;
@@ -138,11 +171,16 @@ pub fn plan(arena: Allocator, machine: m.Machine, diags: *Diagnostics) Error!Pla
     return .{
         .types = p.types.items,
         .params = params,
+        .view_models = view_models,
+        .lists = lists,
         .payloads = payloads,
         .global_payloads = global_payloads,
         .requests = requests,
         .results = results,
+        .subjects = subjects,
         .error_data = error_data,
+        .notifications = notifications,
+        .form_fields = form_fields,
         .fallbacks = p.fallbacks.items,
     };
 }
@@ -250,6 +288,13 @@ const Planner = struct {
         if (!std.mem.eql(u8, layout, name))
             try p.add(name, origin, .{ .alias = layout }, owner);
         return .{ .@"struct" = .{ .name = name, .layout = layout } };
+    }
+
+    /// The slot of the subject of an operation: like that of a result, but
+    /// without a schema the subject is null.
+    fn subject(p: *Planner, schema: ?m.Schema, name: []const u8, origin: []const u8) Allocator.Error!Slot {
+        if (schema == null) return .none;
+        return p.slot(schema, name, origin, .{ .json = null });
     }
 
     /// The name of the struct a whole value is.
@@ -452,6 +497,27 @@ const Planner = struct {
     }
 };
 
+/// `<view> "<list>"` for each list of each view, in the order of `Plan.lists`.
+fn listNames(arena: Allocator, machine: m.Machine) Allocator.Error![]const []const u8 {
+    var names: std.ArrayList([]const u8) = .empty;
+    for (machine.views) |v| for (v.lists) |l| {
+        try names.append(arena, try arena.print("{s} \"{s}\"", .{ v.name, l.name }));
+    };
+    return names.items;
+}
+
+fn notificationNames(arena: Allocator, machine: m.Machine) Allocator.Error![]const []const u8 {
+    const names = try arena.alloc([]const u8, machine.notifications.len);
+    for (names, machine.notifications) |*name, n| name.* = try arena.print("\"{s}\"", .{n.kind});
+    return names;
+}
+
+fn flatten(arena: Allocator, lists: []const []const Slot) Allocator.Error![]const Slot {
+    var out: std.ArrayList(Slot) = .empty;
+    for (lists) |list| try out.appendSlice(arena, list);
+    return out.items;
+}
+
 fn isOneOf(key: []const u8, list: []const []const u8) bool {
     for (list) |item| if (std.mem.eql(u8, item, key)) return true;
     return false;
@@ -605,13 +671,13 @@ const fixed_types =
     \\typedef struct $p_shown {
     \\    uint64_t revision;
     \\    const char *view;
-    \\    uint32_t view_id; /* a $P_VIEW_ constant; it says what `params` points to */
+    \\    uint32_t view_id; /* a $P_VIEW_ constant; it says what `params` and `view_model` point to */
     \\    $p_kind kind;
     \\    const void *params;
     \\    const char *const *stack; /* the open views, the top one last */
     \\    size_t stack_len;
     \\    const $p_error_info *error; /* the error that led to this view, or NULL */
-    \\    const char *view_model; /* JSON text */
+    \\    const void *view_model;
     \\    const char *const *actions;
     \\    size_t actions_len;
     \\    const char *busy; /* the blocking operation the machine waits for, or NULL */
@@ -648,6 +714,14 @@ const fixed_types =
     \\    const void *data; /* NULL is null */
     \\} $p_op_error;
     \\
+    \\/* A window of a long list, from $p_slice. `items` points to `items_len`
+    \\ * items of the list one after another: structs of its item type, or JSON
+    \\ * text of the array if they cross as JSON text. */
+    \\typedef struct $p_window {
+    \\    const void *items;
+    \\    size_t items_len;
+    \\} $p_window;
+    \\
     \\/* The outcome of a shell effect, for $p_resolve. */
     \\typedef struct $p_outcome {
     \\    const $p_op_error *error; /* NULL if the effect succeeded */
@@ -658,10 +732,10 @@ const fixed_types =
     \\typedef void (*$p_event_fn)(void *ctx, const $p_event *event);
     \\
     \\/* Receives a shell effect to run, on the core thread. `op_id` is a $P_OP_
-    \\ * constant; it says what `payload` points to. `subject_json` is JSON text.
-    \\ * The shell reports the outcome with $p_resolve. */
+    \\ * constant; it says what `payload` and `subject` point to. The shell
+    \\ * reports the outcome with $p_resolve. */
     \\typedef void (*$p_effect_fn)(void *ctx, uint64_t request_id, uint32_t op_id, const char *op,
-    \\                             const void *payload, const char *subject_json);
+    \\                             const void *payload, const void *subject);
     \\
 ;
 
@@ -681,18 +755,20 @@ const fixed_functions =
     \\ * another view than the top one is rejected. */
     \\void $p_send($p_core *core, uint64_t revision, uint32_t view_id, const char *action,
     \\             const void *payload);
-    \\void $p_edit($p_core *core, uint64_t revision, const char *form, const char *fields_json);
+    \\/* `form` says what `fields` points to. */
+    \\void $p_edit($p_core *core, uint64_t revision, const char *form, const void *fields);
     \\/* `op_id` is the one the effect callback was passed. */
     \\void $p_resolve($p_core *core, uint64_t request_id, uint32_t op_id, const $p_outcome *outcome);
     \\void $p_cancel($p_core *core, uint64_t request_id);
-    \\void $p_notify($p_core *core, const char *kind, const char *data_json);
+    \\/* `kind` says what `data` points to. A kind the machine doesn't declare is refused. */
+    \\void $p_notify($p_core *core, const char *kind, const void *data);
     \\
     \\/* Queries: answered by the core thread; not from inside a callback. */
-    \\/* A window of a long list as JSON text, to be freed with $p_free. NULL if
-    \\ * the revision is stale, the view has no such list, or it is called from
-    \\ * inside a callback. */
-    \\char *$p_slice($p_core *core, uint64_t revision, const char *list, uint32_t offset, uint32_t limit);
-    \\void $p_free($p_core *core, char *text);
+    \\/* A window of a long list of the view shown at `revision`, to be freed with
+    \\ * $p_free. NULL if the revision is stale, the view has no such list, or it
+    \\ * is called from inside a callback. */
+    \\$p_window *$p_slice($p_core *core, uint64_t revision, const char *list, uint32_t offset, uint32_t limit);
+    \\void $p_free($p_core *core, $p_window *window);
     \\
 ;
 
@@ -700,6 +776,7 @@ const fixed_functions =
 const fixed_names = [_][]const u8{
     "core",     "event_type", "kind",  "mode",     "error_info", "running",  "shown",
     "rejected", "failed",     "event", "op_error", "outcome",    "event_fn", "effect_fn",
+    "window",
 } ++ abi.function_names;
 
 const fixed_constants = [_][]const u8{
@@ -739,32 +816,40 @@ pub fn emitHeader(
         \\ * Memory: what a callback is passed, and everything that points to, is
         \\ * valid only during the callback. What a function is passed, and
         \\ * everything that points to, is copied before the function returns. The
-        \\ * string {s}_slice returns belongs to the caller, who frees it with {s}_free.
+        \\ * window {s}_slice returns belongs to the caller, who frees it with {s}_free.
         \\ *
         \\ * A string is UTF-8 and ends with a zero byte. An array is a pointer `x`
         \\ * and a count `x_len`; the pointer must not be read when the count is 0.
         \\ * An enum is a uint32_t, a flag a uint8_t that is 0 or 1.
         \\ *
-        \\ * The params of a view, the payload of an action, the payload and the
-        \\ * result of an effect and the data of an error are `const void *`. What
-        \\ * one points to is fixed per view, action, operation and error name, and
-        \\ * written next to each below: a struct, JSON text (a `const char *`), or
-        \\ * nothing (NULL). In a struct, a property that is not required or may be
-        \\ * null has a `has_x` in front of it; with `has_x` 0 the value is absent
-        \\ * and `x` must not be read. Without a schema a view has no params and an
-        \\ * action no payload, and the payload and the result of an effect and the
-        \\ * data of an error are JSON text.
+        \\ * The values with a schema in the machine are `const void *`: the params
+        \\ * and the view model of a view, the items of its lists, the payload of an
+        \\ * action, the payload, the subject and the result of an effect, the data
+        \\ * of an error and of a notification, and the fields of a form. What one
+        \\ * points to is fixed per view, list, action, operation, error name,
+        \\ * notification kind and form, and written next to each below: a struct,
+        \\ * JSON text (a `const char *`), or nothing (NULL). In a struct, a property
+        \\ * that is not required or may be null has a `has_x` in front of it; with
+        \\ * `has_x` 0 the value is absent and `x` must not be read. Without a schema
+        \\ * a view has no params and an empty view model, an action no payload, an
+        \\ * effect no subject and a form no fields; the payload and the result of
+        \\ * an effect and the data of an error are JSON text.
         \\ *
         \\
     , .{ source_name, prefix, prefix });
     try h.count("params of views", &.{p.params});
+    try h.count("view models", &.{p.view_models});
+    try h.count("items of lists", p.lists);
     var all_payloads: std.ArrayList(Slot) = .empty;
     for (p.payloads) |list| try all_payloads.appendSlice(arena, list);
     try all_payloads.appendSlice(arena, p.global_payloads);
     try h.count("payloads of actions", &.{all_payloads.items});
     try h.count("payloads of effects", &.{p.requests});
+    try h.count("subjects of effects", &.{p.subjects});
     try h.count("results of effects", &.{p.results});
     try h.count("data of errors", &.{p.error_data});
+    try h.count("data of notifications", &.{p.notifications});
+    try h.count("fields of forms", &.{p.form_fields});
     try w.print(
         \\ */
         \\#ifndef {0s}_UIM_H
@@ -781,26 +866,34 @@ pub fn emitHeader(
     , .{upper});
     try h.fixed(fixed_types);
 
-    try w.print("\n/* The views: `view_id` of {s}_shown, and what its `params` points to. */\nenum {{\n", .{prefix});
-    for (machine.views, p.params, 0..) |v, slot, i| {
+    try w.print(
+        "\n/* The views: `view_id` of {s}_shown, and what its `params` and `view_model` point to. */\nenum {{\n",
+        .{prefix},
+    );
+    for (machine.views, p.params, p.view_models, 0..) |v, params, view_model, i| {
         const name = try join(arena, &.{ upper, "_VIEW_", try ident(arena, v.name) });
         try h.declare(name, v.name);
         try w.print("    {s} = {d}, /* params: ", .{ name, i });
-        try h.pointee(slot);
+        try h.pointee(params);
+        try w.writeAll("; view model: ");
+        try h.pointee(view_model);
         try w.writeAll(" */\n");
     }
     try w.writeAll(
         \\};
         \\
-        \\/* The operations: `op_id` of an effect, and what its `payload` and its `result` point to. */
+        \\/* The operations: `op_id` of an effect, and what its `payload`, its `subject`
+        \\ * and its `result` point to. */
         \\enum {
         \\
     );
-    for (machine.operations, p.requests, p.results, 0..) |o, request, result, i| {
+    for (machine.operations, p.requests, p.subjects, p.results, 0..) |o, request, subject, result, i| {
         const name = try join(arena, &.{ upper, "_OP_", try ident(arena, o.name) });
         try h.declare(name, o.name);
         try w.print("    {s} = {d}, /* payload: ", .{ name, i });
         try h.pointee(request);
+        try w.writeAll("; subject: ");
+        try h.pointee(subject);
         try w.writeAll("; result: ");
         try h.pointee(result);
         try w.writeAll(" */\n");
@@ -821,15 +914,35 @@ pub fn emitHeader(
         try h.pointee(slot);
         try w.writeAll(" */\n");
     }
+    try w.writeAll("};\n\n");
+    try h.byName(
+        "The lists of {s}_slice, by view, and what their items are:",
+        "the views have no lists",
+        try listNames(arena, machine),
+        try flatten(arena, p.lists),
+    );
+    try h.byName(
+        "The kinds of {s}_notify, and what its `data` points to:",
+        "the machine declares no notifications, so every kind is refused",
+        try notificationNames(arena, machine),
+        p.notifications,
+    );
+    try h.byName(
+        "The forms of {s}_edit, and what its `fields` point to:",
+        "the machine has no forms",
+        machine.form_names,
+        p.form_fields,
+    );
     try w.writeAll(
-        \\};
-        \\
-        \\/* The structs. A `..._params` is the params of that view, a `..._request`
-        \\ * and a `..._result` the payload and the result of that operation's effect,
-        \\ * a `..._data` the data of that error, and a `<view>_<action>_payload` the
-        \\ * payload of that action in that view; `global` stands for every view that
-        \\ * has the global actions. An action without a payload type here takes
-        \\ * none: pass NULL. */
+        \\/* The structs. A `..._params` and a `..._view_model` are the params and
+        \\ * the view model of that view, a `<view>_<list>_item` an item of that list,
+        \\ * a `..._request`, a `..._subject` and a `..._result` the payload, the
+        \\ * subject and the result of that operation's effect, a `..._data` the data
+        \\ * of that error, a `notification_<kind>` the data of that notification, a
+        \\ * `<form>_fields` the fields of an edit of that form, and a
+        \\ * `<view>_<action>_payload` the payload of that action in that view;
+        \\ * `global` stands for every view that has the global actions. An action
+        \\ * without a payload type here takes none: pass NULL. */
         \\
     );
     for (p.types) |t| try h.named(t);
@@ -897,6 +1010,26 @@ const Header = struct {
             " * {s}: {d} as structs, {d} as JSON text because of their schema, {d} without a schema\n",
             .{ what, structs, fallbacks, without },
         );
+    }
+
+    /// A comment that lists `names`, each with what a `const void *` of its
+    /// slot points to, or says `empty` if there are none.
+    fn byName(
+        h: *Header,
+        comptime title: []const u8,
+        empty: []const u8,
+        names: []const []const u8,
+        slots: []const Slot,
+    ) Writer.Error!void {
+        try h.w.print("/* " ++ title, .{h.prefix});
+        if (names.len == 0) try h.w.print(" {s}", .{empty});
+        for (names, slots) |name, slot| {
+            try h.w.writeAll("\n *   ");
+            try h.comment(name);
+            try h.w.writeAll(": ");
+            try h.pointee(slot);
+        }
+        try h.w.writeAll(" */\n\n");
     }
 
     /// What a `const void *` of `slot` points to.

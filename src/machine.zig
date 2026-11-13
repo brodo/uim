@@ -19,6 +19,9 @@ pub const Machine = struct {
     /// An error's id on the C ABI is its index here plus one; 0 is an error
     /// without declared data.
     error_data: []const ErrorData = &.{},
+    /// The schema of the data of each kind of `notify`, from the top-level
+    /// `notifications`. A kind it doesn't name is refused.
+    notifications: []const Notification = &.{},
     views: []const View,
     routes: []const Route,
     operations: []const Operation,
@@ -30,6 +33,10 @@ pub const Machine = struct {
     action_names: []const []const u8,
     /// Form ids from `state.properties.forms.properties`, in the order of the generated `Form` enum.
     form_names: []const []const u8,
+    /// The schema of the fields an edit of each form sends, in the order of
+    /// `form_names`, from the top-level `forms`. Null for a form it doesn't
+    /// list, which takes no fields.
+    form_fields: []const ?Schema,
     /// JSON Schema of the live state, as JSON text. Its `$ref`s point into itself.
     state_schema: []const u8,
     /// The machine's `$defs`, as one JSON object. `$ref`s in every other schema
@@ -61,8 +68,22 @@ pub const View = struct {
     global: bool = false,
     form: ?Index = null,
     params: ?Schema = null,
+    /// The schema of the view model. Without it the view model is `{}`.
+    view_model: ?Schema = null,
+    /// The lists `slice` reads in the view model, with the schema of their items.
+    lists: []const List = &.{},
     requires: ?Requires = null,
     actions: []const Action = &.{},
+};
+
+pub const List = struct {
+    name: []const u8,
+    item: Schema,
+};
+
+pub const Notification = struct {
+    kind: []const u8,
+    schema: Schema,
 };
 
 pub const Requires = struct {
@@ -105,6 +126,8 @@ pub const Operation = struct {
     cancellable: bool = false,
     request: ?Schema = null,
     result: ?Schema = null,
+    /// The schema of the subject of its request. Without it the subject is null.
+    subject: ?Schema = null,
 };
 
 pub const Task = struct {

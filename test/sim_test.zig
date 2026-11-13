@@ -19,6 +19,8 @@ const head =
     \\.state = {"type": "object", "properties": {
     \\  "ok": {"type": "boolean"},
     \\  "forms": {"type": "object", "properties": {"F": {"type": "object"}}}}},
+    \\.forms = {"F": {"properties": {"title": {"type": "string"}, "amend": {"type": "boolean"}}}},
+    \\.notifications = {"watcher": {"type": "null"}},
 ;
 
 /// A main view, a dialog that runs a blocking operation, and a concurrent
@@ -183,7 +185,7 @@ const Maker = struct {
             for (diags.messages.items) |msg| std.debug.print("{s}\n", .{msg});
             return e;
         };
-        c.runtime = try uim.Runtime.create(gpa, &c.machine, uim.App.of(c), .{ .check_state = true });
+        c.runtime = try uim.Runtime.create(gpa, &c.machine, uim.App.of(c), .{ .check_app = true });
         return c;
     }
 };

@@ -171,6 +171,15 @@ pub const Buffer = struct {
         return start;
     }
 
+    /// Writes the items of `values` as structs that `layout` describes, one
+    /// after another, and returns where the first is, for `at`.
+    pub fn writeArray(b: *Buffer, layout: *const Struct, values: []const Value) Allocator.Error!usize {
+        const stride = std.mem.alignForward(usize, layout.size, layout.alignment);
+        const start = try b.reserve(stride * values.len, layout.alignment);
+        for (values, 0..) |v, i| try b.fillStruct(start + i * stride, layout, v);
+        return start;
+    }
+
     /// Makes the offsets pointers. Nothing is written after it until `clear`.
     pub fn finish(b: *Buffer) void {
         const base = @intFromPtr(b.bytes.items.ptr);

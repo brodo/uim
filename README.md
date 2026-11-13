@@ -3,8 +3,8 @@
 The Zig side of the UI machine library ([architecture](docs/architecture.md),
 [format](docs/ui-machine-format.md)). It needs Zig 0.17.1.
 
-- `src/machine.zig`: The tables a machine compiles into: `Machine`, `View`, `Action`, `Route`,
-  `Operation`, `Task`, `Invariant`, `Target`, `Condition`, `Schema`
+- `src/machine.zig`: The tables a machine compiles into: `Machine`, `View`, `List`, `Action`,
+  `Route`, `Operation`, `Task`, `Invariant`, `Notification`, `Target`, `Condition`, `Schema`
 - `src/load.zig`: Parses a machine file, which is [Ziggy](https://ziggy-lang.io), into a `Machine`
   and checks it
 - `src/check.zig`: The checks that need the whole machine: variables and their scope, dropped
@@ -46,7 +46,8 @@ The Zig side of the UI machine library ([architecture](docs/architecture.md),
   names the header gives them
 - `test/typed_test.zig`: Values as structs and back on the machine in `test/typed.ziggy`, the
   header of that machine compared with the Zig structs, and sessions through the header: with
-  the shell and an executor running operations, and running out of memory
+  the shell and an executor running operations; view models, windows of a list, notifications
+  and form edits as structs; and running out of memory
 - `test/typed_executor_test.zig`: The Zig types of the executors of the same machine, and typed
   executors on them through a host: requests, results, typed errors, and schemas that stay
   `std.json.Value`
@@ -95,9 +96,13 @@ single-threaded; the host runs the requests it hands out and reports back with `
 - **Error data.** An error from an executor or from `prepare` whose name `errorData` declares
   carries data that matches that schema; otherwise it becomes `Internal`, as a result that doesn't
   match its schema does.
-- **State check.** The runtime checks the live state against the machine's `state` schema each
-  time it reads it. `Options.check_state` turns this on or off; it is on in debug builds unless
-  set.
+- **Checking the app core.** The runtime checks what the app core builds against the machine's
+  schemas: the live state each time it reads it, every view model, the items `slice` returns and
+  the subject of every request. A mismatch fails the machine. `Options.check_app` turns this on or
+  off; it is on in debug builds unless set, and the simulator turns it on.
+- **Checking what comes in.** Payloads, the fields of `edit` and the data of `notify` are always
+  checked: one that doesn't match its schema, or a notification kind the machine doesn't declare,
+  is `rejected`.
 - **Memory.** An `Event` and what it points to stay valid until the next call that changes the
   runtime. Values passed to a hook are valid during the hook; values a hook returns are allocated
   with the allocator it is given.
@@ -110,8 +115,9 @@ single-threaded; the host runs the requests it hands out and reports back with `
   the session finished, or naming a request that was never made returns an error (`AlreadyStarted`,
   `NotRunning`, `UnknownRequest`, `NotCancellable`). After the session finished, `notify`,
   `refresh`, `edit` and `progress` return `finished` and call no hook.
-- **Unknown lists.** `slice` for a list the view model doesn't have returns `NoSuchList`, the
-  error the `slice` hook returns for it. The machine doesn't change.
+- **Lists.** `slice` returns the items of the window, a JSON array. For a list the top view
+  doesn't declare in `lists`, or one the `slice` hook returns `NoSuchList` for, it returns
+  `NoSuchList`. The machine doesn't change.
 
 ## Simulation
 
@@ -119,14 +125,16 @@ single-threaded; the host runs the requests it hands out and reports back with `
 acts as the host: it runs the requests the runtime hands out, and keeps some in flight to finish,
 fail or cancel them later.
 
-- **Messages.** User actions with payloads generated from their schemas, form edits, results and
+- **Messages.** User actions with payloads generated from their schemas, form edits of the fields
+  the machine declares (text a validator may refuse for a string field), results and
   failures of held requests in any order, progress, cancelling, tasks and changes from outside. It
   also sends what a correct shell wouldn't (an unavailable action, a stale revision, a payload
   with an unknown field) and checks that those are rejected and change nothing.
 - **Invariants.** The generic ones are built in: an available action is never rejected, the
   machine never fails, no operation ends in `Internal`, the stack is one main view with others on
   top, every other view can be left, an open view's form is published, a request in flight is
-  held, and nothing runs once every request finished. The machine's `invariants` are checked with
+  held, nothing runs once every request finished, a notification from the world is accepted, and
+  what the app core builds matches its schemas (`check_app`). The machine's `invariants` are checked with
   `violatedInvariants`, and the project's with its `check` hook.
 - **The world.** `World.of(&impl)` takes any type and uses the hooks it declares: `execute` (the
   executor; it runs when the request finishes), `candidates` (the values a user could pick for a
@@ -178,7 +186,8 @@ their data, queue it and return; they are safe from any thread, also from inside
 - **Actions for a view.** `sendFrom` is `send` with the index of the view the action was sent
   for. It is rejected unless that view is the top one.
 - **Timers.** `Options.timers` starts a task at an interval.
-- **Queries.** `slice` waits for the core thread and returns JSON text. Inside a callback it
+- **Queries.** `slice` waits for the core thread and returns a `Host.Window`: the index of the view
+  and its items, copied into the caller's arena. Inside a callback it
   returns `error.WouldDeadlock`.
 - **Wrong calls** end in a `rejected` event; late results, progress and cancels are dropped.
 - **Out of memory.** A message function returns `error.OutOfMemory` and queues nothing. If the
@@ -198,11 +207,13 @@ exports them as `app_create`, `app_send` and so on. `Project` declares `machine`
 - **Events** are `extern struct`s: an `Event` with a `type` and a pointer to a `Shown`, a
   `Rejected` or a `Failed`. Strings end with a zero byte, an array is a pointer and a count, an
   enum is a `u32` and a flag a `u8`.
-- **Values with a schema** (the params of a view, the payload of an action, the payload and the
-  result of an effect, and the data of an error that `errorData` declares) are a `Shaped`, a
-  `?*const anyopaque`. `abi.Slot` says what one points to: the C struct of the schema, JSON text,
-  or nothing. `Shown.view_id` and the `op_id` of the effect callback are the indices of the view
-  and the operation, which select the slot. `send` takes the `view_id` and `resolve` the `op_id`
+- **Values with a schema** (the params and the view model of a view, the items of its lists, the
+  payload of an action, the payload, the subject and the result of an effect, the data of an
+  error that `errorData` declares, the data of a notification and the fields of a form) are a
+  `Shaped`, a `?*const anyopaque`. `abi.Slot` says what one points to: the C struct of the
+  schema, JSON text, or nothing. `Shown.view_id` and the `op_id` of the effect callback are the
+  indices of the view and the operation, which select the slot; the notification kind, the form
+  and the list name select the others. `send` takes the `view_id` and `resolve` the `op_id`
   and an `Outcome`. The `error_id` of an `OpError` is one more than the index of its name in
   `errorData`, or `abi.error_undeclared`, and selects the slot of its data.
 - **Structs.** `uim-gen` makes a struct of a schema that is an object of strings, booleans,
@@ -210,15 +221,16 @@ exports them as `app_create`, `app_send` and so on. `Project` declares `machine`
   (`src/gen_c.zig`). A property that is not required or may be null has a `has_x` flag in front
   of it. A schema with anything else crosses as JSON text as a whole, and so does every schema of
   a machine that was loaded rather than generated.
-- **Without a schema**, a view has no params and an action no payload (null), and the payload and
-  the result of an effect and the data of an error are JSON text.
-- **JSON text**: the view model, the subject of an effect, the fields of `edit`, the data of
-  `notify` and what `slice` returns. The machine has no schema for them.
+- **Without a schema**, a view has no params and an empty view model, an action no payload, an
+  effect no subject and a form no fields (null), and the payload and the result of an effect and
+  the data of an error are JSON text.
+- **Windows.** `slice` returns an `abi.Window`: its items, one struct after another, or JSON
+  text of the array.
 - **Memory.** What a callback is passed is valid only during the callback. It is written into
   buffers the core keeps and reuses (`abi.EventBuffer`, `cstruct.Buffer`), so a callback allocates
   nothing once they have grown. What a function is passed is copied before it returns: a struct
   is read into a `std.json.Value`, which the runtime checks against its schema as it checks JSON
-  text. The string `slice` returns belongs to the caller, who frees it with `free`.
+  text. The window `slice` returns belongs to the caller, who frees it with `free`.
 - **Inside the core** nothing changes with the ABI: the runtime, the `App` hooks and the
   executors work on `std.json.Value`, a typed executor on the Zig types of its operation.
 
@@ -226,7 +238,9 @@ exports them as `app_create`, `app_send` and so on. `Project` declares `machine`
 the functions, the event structs, `<PREFIX>_VIEW_*`, `<PREFIX>_OP_*` and `<PREFIX>_ERROR_*`
 constants for `view_id`, `op_id` and `error_id`, and the structs of the machine's schemas. The
 prefix is the one passed to `exportAll`. Next to each constant the header says what the view's
-params, the operation's payload and result, and the error's data point to. For each schema that
+params and view model, the operation's payload, subject and result, and the error's data point
+to, and it lists what the items of each list, the data of each notification kind and the fields
+of each form are. For each schema that
 crosses as JSON text because of what it holds, `uim-gen` prints a note with the reason. The tests
 read the header with `translate-c` and compare the size and the field offsets of every struct,
 and the constants, with the Zig side.

@@ -250,9 +250,10 @@ pub const App = struct {
 };
 
 pub const Options = struct {
-    /// Check the live state against the machine's `state` schema each time it
-    /// is read. On in debug builds unless set.
-    check_state: bool = builtin.mode == .debug,
+    /// Check what the app core builds against the machine's schemas: the live
+    /// state each time it is read, every view model, the items `slice`
+    /// returns and the subject of every request. On in debug builds unless set.
+    check_app: bool = builtin.mode == .debug,
 };
 
 /// An action as the runtime looks it up: compiled once per view.
@@ -278,6 +279,16 @@ const Compiled = struct {
     op_result: []const ?Value,
     /// By `Machine.error_data`.
     error_data: []const Value,
+    /// By view: the view model as an object schema.
+    view_models: []const Value,
+    /// By view, then by list as in `View.lists`.
+    list_items: []const []const Value,
+    /// By operation; `{"type": "null"}` for one without `subject`.
+    op_subject: []const Value,
+    /// By `Machine.notifications`.
+    notifications: []const Value,
+    /// By form: the fields as an object schema.
+    form_fields: []const Value,
 };
 
 /// A request in flight, with what the machine needs when it ends.
@@ -461,9 +472,21 @@ pub const Runtime = struct {
     }
 
     /// Reports a change from outside, such as a file watcher. Returns a fresh `Shown`.
+    /// A kind the machine doesn't declare, or data that doesn't match the
+    /// schema of its kind, is rejected.
     pub fn notify(rt: *Runtime, kind: []const u8, data: Value) Error!Event {
         if (try rt.gate()) |ev| return ev;
         rt.begin();
+        const a = rt.scratch.allocator();
+        const index = for (rt.machine.notifications, 0..) |n, i| {
+            if (std.mem.eql(u8, n.kind, kind)) break i;
+        } else return rt.reject(try a.print("notify:{s}", .{kind}), "the machine declares no such notification");
+        var problems: json.Problems = .{ .arena = a };
+        try json.validate(&problems, rt.compiled.notifications[index], data, rt.compiled.doc, "data");
+        if (!problems.ok()) {
+            const reason = try a.print("invalid data: {s}", .{try problems.summary(3)});
+            return rt.reject(try a.print("notify:{s}", .{kind}), reason);
+        }
         return rt.guard(blk: {
             rt.hook("onExternal", rt.app.vtable.onExternal(rt.app.ptr, kind, data)) catch |e| break :blk e;
             break :blk rt.snapshot();
@@ -478,7 +501,8 @@ pub const Runtime = struct {
     }
 
     /// Reports edited form fields (not an action: nothing navigates). Rejected
-    /// if stale or no open view has the form.
+    /// if stale, no open view has the form, or the fields don't match the
+    /// form's schema.
     pub fn edit(rt: *Runtime, form: []const u8, fields: Value, revision: ?u64) Error!Event {
         if (try rt.gate()) |ev| return ev;
         rt.begin();
@@ -487,29 +511,55 @@ pub const Runtime = struct {
         if (try rt.stale(revision)) |reason| return rt.reject(name, reason);
         const open = for (rt.stack.items) |f| {
             const form_index = rt.machine.views[f.frame.view].form orelse continue;
-            if (std.mem.eql(u8, rt.machine.form_names[form_index], form)) break true;
-        } else false;
-        if (!open) return rt.reject(name, try a.print("no open view has the form {s}", .{form}));
+            if (std.mem.eql(u8, rt.machine.form_names[form_index], form)) break form_index;
+        } else null;
+        const index = open orelse return rt.reject(name, try a.print("no open view has the form {s}", .{form}));
+        var problems: json.Problems = .{ .arena = a };
+        try json.validate(&problems, rt.compiled.form_fields[index], fields, rt.compiled.doc, "fields");
+        if (!problems.ok()) return rt.reject(name, try a.print("invalid fields: {s}", .{try problems.summary(3)}));
         return rt.guard(blk: {
             rt.hook("edit", rt.app.vtable.edit(rt.app.ptr, form, fields)) catch |e| break :blk e;
             break :blk rt.snapshot();
         });
     }
 
-    /// A window into a long list of the top view's view model. Null if the
-    /// request is stale. `error.NoSuchList` if the app core has no such list;
-    /// any other error of the hook fails the machine.
+    /// The items of a window into a long list of the top view's view model,
+    /// as a JSON array. Null if the request is stale. `error.NoSuchList` if
+    /// the top view declares no such list, or the app core has none; any
+    /// other error of the hook fails the machine, and so does a hook that
+    /// returns anything but an array.
     pub fn slice(rt: *Runtime, list: []const u8, offset: usize, limit: usize, revision: ?u64) Error!?Value {
         if (revision != null and revision.? != rt.revision) return null;
         if (rt.status != .running) return null;
         const frame = rt.top() orelse return null;
+        const index = for (rt.machine.views[frame.view].lists, 0..) |l, i| {
+            if (std.mem.eql(u8, l.name, list)) break i;
+        } else return error.NoSuchList;
         _ = rt.query.reset(.retain_capacity);
-        return rt.app.vtable.slice(rt.query.allocator(), rt.app.ptr, frame, list, offset, limit) catch |e| {
+        const a = rt.query.allocator();
+        const items = rt.app.vtable.slice(a, rt.app.ptr, frame, list, offset, limit) catch |e| {
             if (e == error.OutOfMemory) return error.OutOfMemory;
             if (e == error.NoSuchList) return error.NoSuchList;
             _ = try rt.fail("Internal", try rt.scratch.allocator().print("slice: {t}", .{e}));
             return null;
         };
+        if (items != .array) {
+            _ = try rt.fail("Internal", try rt.scratch.allocator().print("slice: {s} is not an array", .{list}));
+            return null;
+        }
+        if (rt.options.check_app) {
+            var problems: json.Problems = .{ .arena = a };
+            const schema = rt.compiled.list_items[frame.view][index];
+            for (items.array.items) |item| try json.validate(&problems, schema, item, rt.compiled.doc, "item");
+            if (!problems.ok()) {
+                _ = try rt.fail("Internal", try rt.scratch.allocator().print(
+                    "slice: an item of {s} in {s} does not match its schema: {s}",
+                    .{ list, frame.name, try problems.summary(3) },
+                ));
+                return null;
+            }
+        }
+        return items;
     }
 
     /// The detached and concurrent requests started since the last call that
@@ -993,6 +1043,14 @@ pub const Runtime = struct {
             if (e == error.OutOfMemory) return error.OutOfMemory;
             return rt.broken(try rt.scratch.allocator().print("viewModel: {t}", .{e}));
         };
+        if (rt.options.check_app) {
+            var problems: json.Problems = .{ .arena = a };
+            try json.validate(&problems, rt.compiled.view_models[frame.view], view_model, rt.compiled.doc, "viewModel");
+            if (!problems.ok()) return rt.broken(try rt.scratch.allocator().print(
+                "the view model of {s} does not match its schema: {s}",
+                .{ frame.name, try problems.summary(3) },
+            ));
+        }
         const shown = try a.create(Shown);
         shown.* = .{
             .view = frame.name,
@@ -1114,7 +1172,7 @@ pub const Runtime = struct {
             if (e == error.OutOfMemory) return error.OutOfMemory;
             return rt.broken(try a.print("state: {t}", .{e}));
         };
-        if (rt.options.check_state) {
+        if (rt.options.check_app) {
             var problems: json.Problems = .{ .arena = a };
             try json.validate(&problems, rt.compiled.state_schema, live, rt.compiled.state_schema, "$");
             if (!problems.ok()) return rt.broken(try a.print(
@@ -1224,6 +1282,15 @@ pub const Runtime = struct {
             if (e == error.OutOfMemory) return error.OutOfMemory;
             return rt.broken(try rt.scratch.allocator().print("subject: {t}", .{e}));
         };
+        if (rt.options.check_app) {
+            const a = rt.scratch.allocator();
+            var problems: json.Problems = .{ .arena = a };
+            try json.validate(&problems, rt.compiled.op_subject[call.op], subject, rt.compiled.doc, "subject");
+            if (!problems.ok()) return rt.broken(try a.print(
+                "the subject of {s} does not match its schema: {s}",
+                .{ call.op_name, try problems.summary(3) },
+            ));
+        }
         box.request.payload = payload;
         box.request.cancellable = rt.machine.operations[call.op].cancellable;
         box.request.subject = subject;
@@ -1281,6 +1348,25 @@ fn compile(a: Allocator, machine: *const m.Machine) !Compiled {
     for (error_data, machine.error_data) |*out, d|
         out.* = try std.json.parseFromSliceLeaky(Value, a, d.schema.json, .{});
 
+    const view_models = try a.alloc(Value, machine.views.len);
+    const list_items = try a.alloc([]const Value, machine.views.len);
+    for (view_models, list_items, machine.views) |*vm, *items, v| {
+        vm.* = try objectSchema(a, root, v.view_model);
+        const schemas = try a.alloc(Value, v.lists.len);
+        for (schemas, v.lists) |*out, l| out.* = try std.json.parseFromSliceLeaky(Value, a, l.item.json, .{});
+        items.* = schemas;
+    }
+    const op_subject = try a.alloc(Value, machine.operations.len);
+    for (op_subject, machine.operations) |*out, o| out.* = if (o.subject) |s|
+        try std.json.parseFromSliceLeaky(Value, a, s.json, .{})
+    else
+        try std.json.parseFromSliceLeaky(Value, a, "{\"type\": \"null\"}", .{});
+    const notifications = try a.alloc(Value, machine.notifications.len);
+    for (notifications, machine.notifications) |*out, n|
+        out.* = try std.json.parseFromSliceLeaky(Value, a, n.schema.json, .{});
+    const form_fields = try a.alloc(Value, machine.form_fields.len);
+    for (form_fields, machine.form_fields) |*out, f| out.* = try objectSchema(a, root, f);
+
     const view_actions = try a.alloc([]const ActionInfo, machine.views.len);
     for (view_actions, machine.views) |*out, v| {
         var list: std.ArrayList(ActionInfo) = .empty;
@@ -1306,6 +1392,11 @@ fn compile(a: Allocator, machine: *const m.Machine) !Compiled {
         .op_request = op_request,
         .op_result = op_result,
         .error_data = error_data,
+        .view_models = view_models,
+        .list_items = list_items,
+        .op_subject = op_subject,
+        .notifications = notifications,
+        .form_fields = form_fields,
     };
 }
 

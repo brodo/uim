@@ -22,21 +22,27 @@ const expectError = std.testing.expectError;
 const machine_text =
     \\.format = "ui-machine/1", .start = "Home",
     \\.state = {"type": "object", "properties": {"forms": {"type": "object"}}},
+    \\.defs = {"Model": {"properties": {
+    \\  "last": {"type": "array", "items": {"type": "string"}}, "settled": {"type": "integer"},
+    \\  "progress": {"type": "integer"}, "external": {"type": "integer"}}}},
+    \\.notifications = {"watcher": {}, "appActivated": {"type": "null"}},
     \\.views = {
-    \\  "Home": .{ .kind = "main", .actions = {
+    \\  "Home": .{ .kind = "main", .viewModel = {"$ref": "#/$defs/Model"},
+    \\    .lists = {"rows": {"type": "integer"}}, .actions = {
     \\    "save": .{ .do = "Op.Save" },
     \\    "load": .{ .do = "Op.Load", .payload = {"properties": {"n": {"type": "integer"}}} },
     \\    "push": .{ .do = "Op.Push" },
     \\    "copy": .{ .do = "Op.Copy" },
     \\    "quit": .{ .do = "quit" }} },
-    \\  "Saved": .{ .kind = "main", .actions = {"home": .{ .do = "Home" }} },
-    \\  "Err": .{ .kind = "dialog", .actions = {"close": .{ .do = "back" }} }},
+    \\  "Saved": .{ .kind = "main", .viewModel = {"$ref": "#/$defs/Model"},
+    \\    .lists = {"rows": {"type": "integer"}}, .actions = {"home": .{ .do = "Home" }} },
+    \\  "Err": .{ .kind = "dialog", .viewModel = {"$ref": "#/$defs/Model"}, .actions = {"close": .{ .do = "back" }} }},
     \\.operations = {
-    \\  "Op.Save": .{ .then = "Saved" },
-    \\  "Op.Load": .{ .mode = "concurrent", .then = "stay" },
-    \\  "Op.Push": .{ .mode = "detached", .then = "stay", .cancellable = true },
-    \\  "Op.Copy": .{ .then = "stay" },
-    \\  "Op.Bg": .{ .mode = "concurrent", .then = "stay" }},
+    \\  "Op.Save": .{ .then = "Saved", .subject = {"type": "string"} },
+    \\  "Op.Load": .{ .mode = "concurrent", .then = "stay", .subject = {"type": "string"} },
+    \\  "Op.Push": .{ .mode = "detached", .then = "stay", .cancellable = true, .subject = {"type": "string"} },
+    \\  "Op.Copy": .{ .then = "stay", .subject = {"type": "string"} },
+    \\  "Op.Bg": .{ .mode = "concurrent", .then = "stay", .subject = {"type": "string"} }},
     \\.errors = {"Cancelled": "stay", "*": "Err"},
     \\.tasks = {"Tick": .{ .op = "Op.Bg" }}
 ;
@@ -165,7 +171,7 @@ fn describe(w: *Io.Writer, event: *const abi.Event) Io.Writer.Error!void {
                 try s.endObject();
             } else try s.write(null);
             try s.objectField("viewModel");
-            try s.print("{s}", .{shown.view_model});
+            if (shown.view_model) |vm| try s.print("{s}", .{jsonText(vm)}) else try s.write(null);
             try s.objectField("actions");
             try s.beginArray();
             for (shown.actions[0..shown.actions_len]) |name| try s.write(std.mem.span(name));
@@ -356,7 +362,7 @@ const Fixture = struct {
         f.core = .{ .a = a };
         f.gate = .{ .io = io };
         f.recorder = .{ .gpa = gpa, .io = io };
-        f.rt = try Runtime.create(gpa, &f.machine, uim.App.of(&f.core), .{ .check_state = true });
+        f.rt = try Runtime.create(gpa, &f.machine, uim.App.of(&f.core), .{ .check_app = true });
         errdefer f.rt.destroy();
         const executor: uim.host.Executor = .of(&f.gate);
         f.host = try Host.create(gpa, io, f.rt, .{
@@ -604,11 +610,15 @@ test "slice answers from the core thread, and refuses to wait for itself" {
     const gpa = std.testing.allocator;
     const f = try Fixture.started(.{});
     defer f.destroy();
-    const rows = (try f.host.slice(gpa, "rows", 3, 2, 1)).?;
-    defer gpa.free(rows);
-    try expectEqualStrings("[3,4]", rows);
-    try expectEqual(null, try f.host.slice(gpa, "rows", 0, 1, 99)); // stale
-    try expectEqual(null, try f.host.slice(gpa, "nope", 0, 1, null));
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const window = (try f.host.slice(arena.allocator(), "rows", 3, 2, 1)).?;
+    try expectEqual(0, window.view); // Home
+    try expectEqual(2, window.items.len);
+    try expectEqual(3, window.items[0].integer);
+    try expectEqual(4, window.items[1].integer);
+    try expect(try f.host.slice(arena.allocator(), "rows", 0, 1, 99) == null); // stale
+    try expect(try f.host.slice(arena.allocator(), "nope", 0, 1, null) == null);
 
     f.recorder.slice_from_callback = f.host;
     try f.host.notify("watcher", .none);
@@ -747,10 +757,11 @@ fn cEffect(
     op_id: u32,
     op: [*:0]const u8,
     payload: abi.Shaped,
-    subject: [*:0]const u8,
+    subject: abi.Shaped,
 ) callconv(.c) void {
     const r: *Recorder = @ptrCast(@alignCast(ctx.?));
-    expectEqualStrings("\"/repo\"", std.mem.span(subject)) catch @panic("wrong subject");
+    // The machine was loaded, so a subject is JSON text.
+    expectEqualStrings("\"/repo\"", std.mem.span(jsonText(subject.?))) catch @panic("wrong subject");
     expectEqual(opId(std.mem.span(op)), op_id) catch @panic("wrong operation id");
     // The machine was loaded, so a payload is JSON text.
     r.addEffect(id, std.mem.span(op), r.gpa.dupe(u8, std.mem.span(jsonText(payload.?))) catch @panic("out of memory"));
@@ -799,8 +810,10 @@ test "the C ABI: a session through the exported functions" {
     );
     try expectContains(try recorder.next("\"view\":\"Saved\""), "\"revision\":3"); // one main view closed, one opened
 
+    // The machine was loaded, so the items are JSON text.
     const rows = C.slice(core, 3, "rows", 1, 3).?;
-    try expectEqualStrings("[1,2,3]", std.mem.span(rows));
+    try expectEqual(3, rows.items_len);
+    try expectEqualStrings("[1,2,3]", std.mem.span(jsonText(rows.items.?)));
     C.free(core, rows);
     try expectEqual(null, C.slice(core, 1, "rows", 1, 3));
     C.free(core, null);
@@ -808,7 +821,7 @@ test "the C ABI: a session through the exported functions" {
     C.send(core, 3, 1, "home", null);
     C.notify(core, "appActivated", null);
     try expectContains(try recorder.next("\"external\":1"), "\"revision\":5");
-    C.edit(core, 5, "F", "{\"name\": \"x\"}");
+    C.edit(core, 5, "F", @as([*:0]const u8, "{\"name\": \"x\"}"));
     try expectContains(try recorder.next("rejected"), "\"action\":\"edit:F\"");
 
     C.send(core, 5, home, "copy", null);
@@ -974,7 +987,7 @@ test "a shown event as a struct: strings, arrays, and what can be absent" {
     try expectEqual(abi.Kind.dialog, shown.kind);
     try expectEqual(2, shown.view_id);
     try expectEqualStrings("{\"path\":\"a\\\"b\"}", std.mem.span(jsonText(shown.params.?)));
-    try expectEqualStrings("{\"rows\":3}", std.mem.span(shown.view_model));
+    try expectEqualStrings("{\"rows\":3}", std.mem.span(jsonText(shown.view_model.?)));
     try expectEqual(2, shown.stack_len);
     try expectEqualStrings("Home", std.mem.span(shown.stack[0]));
     try expectEqualStrings("Err", std.mem.span(shown.stack[1]));
@@ -1016,12 +1029,12 @@ test "a shown event as a struct: strings, arrays, and what can be absent" {
         .running = &.{},
         .revision = 13,
     };
-    const again = try buffer.fill(.{ .shown = &bare }, .{ .params = .none });
+    const again = try buffer.fill(.{ .shown = &bare }, .{ .params = .none, .view_model = .none });
     try expectEqual(event, again);
     try expectEqualStrings("Home", std.mem.span(again.shown.?.view));
     try expectEqual(abi.Kind.menu, again.shown.?.kind);
     try expectEqual(null, again.shown.?.params); // a view without a params schema
-    try expectEqualStrings("null", std.mem.span(again.shown.?.view_model));
+    try expectEqual(null, again.shown.?.view_model); // a view without a view model schema
     try expectEqual(null, again.shown.?.@"error");
     try expectEqual(null, again.shown.?.busy);
     try expectEqual(.{ 0, 0, 0 }, .{ again.shown.?.stack_len, again.shown.?.actions_len, again.shown.?.running_len });

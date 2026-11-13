@@ -2,7 +2,7 @@
 // that has a C type, and some that have none.
 .format = "ui-machine/1",
 .start = "Home",
-.state = { "type": "object", "properties": { "forms": { "type": "object" } } },
+.state = { "type": "object", "properties": { "forms": { "type": "object", "properties": { "Rename": { "type": "object" } } } } },
 .defs = {
     "Path": { "type": "object", "required": ["path"], "additionalProperties": false, "properties": {
         "path": { "type": "string", "minLength": 1 },
@@ -26,12 +26,13 @@
         "sizes": { "type": "array", "items": { "type": "integer" } },
         "modes": { "type": "array", "items": { "enum": ["a", "b"] } },
     } },
+    "Model": { "type": "object", "properties": { "last": { "type": "string" } } },
     "Tree": { "type": "object", "properties": {
         "children": { "type": "array", "items": { "$ref": "#/$defs/Tree" } },
     } },
 },
 .views = {
-    "Home": .{ .kind = "main", .actions = {
+    "Home": .{ .kind = "main", .viewModel = { "$ref": "#/$defs/Model" }, .lists = { "items": { "$ref": "#/$defs/Item" } }, .actions = {
         "open": .{ .do = "Detail", .payload = { "$ref": "#/$defs/Path" } },
         "pick": .{ .do = "Op.Pick", .payload = { "$ref": "#/$defs/Pick" } },
         "loose": .{ .do = "Op.Loose", .payload = { "properties": { "any": { "anyOf": [{ "type": "string" }, { "type": "integer" }] } } } },
@@ -39,15 +40,16 @@
         "run": .{ .do = "Op.Run", .payload = { "$ref": "#/$defs/Pick" } },
         "quit": .{ .do = "quit" },
     } },
-    "Detail": .{ .kind = "dialog", .params = { "$ref": "#/$defs/Path" }, .actions = {
+    "Detail": .{ .kind = "dialog", .form = "Rename", .params = { "$ref": "#/$defs/Path" }, .viewModel = { "$ref": "#/$defs/Model" }, .actions = {
         "close": .{ .do = "back" },
         "pick": .{ .do = "back", .payload = { "required": ["sure"], "properties": { "sure": { "type": "boolean" } } } },
     } },
-    "Err": .{ .kind = "dialog", .actions = { "close": .{ .do = "back" } } },
+    "Err": .{ .kind = "dialog", .viewModel = { "$ref": "#/$defs/Model" }, .actions = { "close": .{ .do = "back" } } },
 },
 .operations = {
     "Op.Pick": .{
         .then = "stay",
+        .subject = { "$ref": "#/$defs/Path" },
         .request = { "$ref": "#/$defs/Pick" },
         .result = { "type": "object", "required": ["items", "total"], "properties": {
             "items": { "type": "array", "items": { "$ref": "#/$defs/Item" } },
@@ -64,6 +66,8 @@
     "Op.Run": .{ .then = "stay", .request = { "$ref": "#/$defs/Pick" }, .result = { "$ref": "#/$defs/Pick" } },
 },
 .errors = { "*": "Err" },
+.notifications = { "moved": { "$ref": "#/$defs/Path" } },
+.forms = { "Rename": { "properties": { "name": { "type": "string" }, "keep": { "type": "boolean" } } } },
 .errorData = {
     "Pick.Conflict": { "$ref": "#/$defs/Path" },
     "Pick.Odd": { "type": "array", "items": { "type": "string" } },

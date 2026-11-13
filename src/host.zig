@@ -259,8 +259,8 @@ const Query = struct {
     offset: usize,
     limit: usize,
     revision: ?u64,
-    gpa: Allocator,
-    result: Allocator.Error!?[:0]u8 = null,
+    arena: Allocator,
+    result: Allocator.Error!?Host.Window = null,
     done: Io.Event = .unset,
     message: Message,
 };
@@ -469,24 +469,31 @@ pub const Host = struct {
 
     pub const SliceError = Allocator.Error || error{WouldDeadlock};
 
-    /// A window into a long list of the top view's view model, as JSON text
-    /// allocated with `gpa`. Null if the request is stale, the view has no
-    /// such list or no session runs. `error.WouldDeadlock` inside a callback.
+    /// A window into a long list of the top view's view model.
+    pub const Window = struct {
+        /// The index of the view whose list it is.
+        view: m.Index,
+        items: []const Value,
+    };
+
+    /// A window into a long list of the top view's view model, allocated in
+    /// `arena`. Null if the request is stale, the view has no such list or no
+    /// session runs. `error.WouldDeadlock` inside a callback.
     pub fn slice(
         host: *Host,
-        gpa: Allocator,
+        arena: Allocator,
         list: []const u8,
         offset: usize,
         limit: usize,
         revision: ?u64,
-    ) SliceError!?[:0]u8 {
+    ) SliceError!?Window {
         if (on_core_thread_of == host) return error.WouldDeadlock;
         var query: Query = .{
             .list = list,
             .offset = offset,
             .limit = limit,
             .revision = revision,
-            .gpa = gpa,
+            .arena = arena,
             .message = .{ .body = undefined },
         };
         query.message.body = .{ .slice = &query };
@@ -642,20 +649,17 @@ pub const Host = struct {
         }
     }
 
-    fn answer(host: *Host, q: *const Query) Allocator.Error!?[:0]u8 {
+    fn answer(host: *Host, q: *const Query) Allocator.Error!?Window {
         const rt = host.runtime;
         const failed_before = rt.status == .failed;
-        const window = rt.slice(q.list, q.offset, q.limit, q.revision) catch |e| switch (e) {
+        const items = rt.slice(q.list, q.offset, q.limit, q.revision) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return null,
         };
         // A `slice` hook that broke its contract fails the machine.
         if (!failed_before and rt.status == .failed) host.options.onEvent(host.options.ctx, .{ .failed = rt.failed });
-        var out: Io.Writer.Allocating = .init(q.gpa);
-        defer out.deinit();
-        std.json.Stringify.value(window orelse return null, .{}, &out.writer) catch return error.OutOfMemory;
-        const text = try out.toOwnedSliceSentinel(0);
-        return text;
+        const array = try json.clone(q.arena, items orelse return null);
+        return .{ .view = rt.top().?.view, .items = array.array.items };
     }
 
     // ---- requests ----

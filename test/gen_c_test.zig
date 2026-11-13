@@ -74,6 +74,14 @@ const Machine = struct {
     views: []const u8 = "",
     /// The top-level `errorData`.
     error_data: []const u8 = "{}",
+    /// The view model and the lists of `Home`, if any.
+    view_model: ?[]const u8 = null,
+    lists: ?[]const u8 = null,
+    /// The subject of `Op.Run`, if any.
+    subject: ?[]const u8 = null,
+    /// The top-level `notifications` and `forms`; the live state declares the form `F`.
+    notifications: []const u8 = "{}",
+    forms: []const u8 = "{}",
 };
 
 fn generate(machine: Machine) !Output {
@@ -87,22 +95,29 @@ fn generateFor(machine: Machine, prefix: []const u8) !Output {
     const a = out.arena.allocator();
     const text = try quoted(a, try a.print(
         \\.format = "ui-machine/1", .start = "Home",
-        \\.state = {{"type": "object"}},
+        \\.state = {{"type": "object", "properties": {{"forms": {{"properties": {{"F": {{}}}}}}}}}},
         \\.defs = {s},
-        \\.views = {{ "Home": .{{ .kind = "main", {s} .actions = {{
+        \\.views = {{ "Home": .{{ .kind = "main", {s} {s} {s} .actions = {{
         \\  "go": .{{ .do = "Op.Run", {s} }} {s} }} }} {s} }},
-        \\.operations = {{ "Op.Run": .{{ .then = "stay", {s} {s} }} }},
+        \\.operations = {{ "Op.Run": .{{ .then = "stay", {s} {s} {s} }} }},
         \\.errors = {{"*": "stay"}},
-        \\.errorData = {s}
+        \\.errorData = {s},
+        \\.notifications = {s},
+        \\.forms = {s}
     , .{
         machine.defs,
         if (machine.params) |s| try a.print(".params = {s},", .{s}) else "",
+        if (machine.view_model) |s| try a.print(".viewModel = {s},", .{s}) else "",
+        if (machine.lists) |s| try a.print(".lists = {s},", .{s}) else "",
         if (machine.payload) |s| try a.print(".payload = {s},", .{s}) else "",
         machine.actions,
         machine.views,
         if (machine.request) |s| try a.print(".request = {s},", .{s}) else "",
         if (machine.result) |s| try a.print(".result = {s},", .{s}) else "",
+        if (machine.subject) |s| try a.print(".subject = {s},", .{s}) else "",
         machine.error_data,
+        machine.notifications,
+        machine.forms,
     }));
 
     var diags: gen.Diagnostics = .init(gpa);
@@ -200,7 +215,7 @@ test "every kind of schema that has a C type" {
         \\} t_Op_Run_request;
         \\
     );
-    try out.has("T_OP_Op_Run = 0, /* payload: t_Op_Run_request; result: JSON text */");
+    try out.has("T_OP_Op_Run = 0, /* payload: t_Op_Run_request; subject: NULL; result: JSON text */");
     try out.has(" * payloads of effects: 1 as structs, 0 as JSON text because of their schema, 0 without a schema\n");
 
     // The Zig side: the same structs, and the layout the schema points to.
@@ -228,7 +243,7 @@ test "params and payloads are objects whether or not they say so" {
     defer out.deinit();
     try out.has("typedef struct t_Home_params {\n    uint8_t has_path;\n    const char *path;\n} t_Home_params;");
     try out.has("/* Home \"go\" payload */\ntypedef struct t_Home_go_payload {\n    int64_t n;\n} t_Home_go_payload;");
-    try out.has("T_VIEW_Home = 0, /* params: t_Home_params */");
+    try out.has("T_VIEW_Home = 0, /* params: t_Home_params; view model: NULL */");
     try expectEqualStrings("Op.Run request: a schema without a type has no C type", out.notes);
 }
 
@@ -236,8 +251,8 @@ test "without a schema: no params, no payload, and JSON text for an effect" {
     var out = try generate(.{});
     defer out.deinit();
     try expectEqualStrings("", out.notes);
-    try out.has("T_VIEW_Home = 0, /* params: NULL */");
-    try out.has("T_OP_Op_Run = 0, /* payload: JSON text; result: JSON text */");
+    try out.has("T_VIEW_Home = 0, /* params: NULL; view model: NULL */");
+    try out.has("T_OP_Op_Run = 0, /* payload: JSON text; subject: NULL; result: JSON text */");
     try out.has(" * params of views: 0 as structs, 0 as JSON text because of their schema, 1 without a schema\n");
     try out.has(" * payloads of actions: 0 as structs, 0 as JSON text because of their schema, 1 without a schema\n");
     try out.lacks("_go_payload");
@@ -406,7 +421,7 @@ test "a schema without a C type crosses as JSON text, as a whole" {
         errdefer std.debug.print("for {s}\n", .{case.schema});
         try expectEqualStrings("", out.problems);
         try out.hasNote(case.why);
-        try out.has(try a.print("T_OP_Op_Run = 0, /* payload: JSON text ({s}); result: ", .{case.why}));
+        try out.has(try a.print("T_OP_Op_Run = 0, /* payload: JSON text ({s}); subject: NULL; result: ", .{case.why}));
         try out.lacks("t_Op_Run_request");
         // Nothing is left of a struct that was planned before the schema turned out to have none.
         try out.lacks("t_Loop");
@@ -452,7 +467,7 @@ test "names that are not C identifiers get one, and the header says which" {
         \\} t_Line_Range;
     );
     try out.has("    T_Line_Range_type_a_b = 0,\n    T_Line_Range_type_c_d = 1,\n");
-    try out.has("T_VIEW_File_Menu = 1, /* params: t_File_Menu_params */");
+    try out.has("T_VIEW_File_Menu = 1, /* params: t_File_Menu_params; view model: NULL */");
     try out.has("/* File.Menu 'file.open' payload */\ntypedef struct t_File_Menu_file_open_payload {");
     try out.has("T_OP_Op_Run = 0,");
     // In Zig a field keeps the C name, and the layout the name in JSON.
@@ -518,7 +533,7 @@ test "the prefix is a C identifier" {
     try expectEqualStrings("", out.problems);
     try out.has("#ifndef MY_APP_UIM_H\n");
     try out.has("typedef struct my_App_Home_params {");
-    try out.has("MY_APP_VIEW_Home = 0, /* params: my_App_Home_params */");
+    try out.has("MY_APP_VIEW_Home = 0, /* params: my_App_Home_params; view model: NULL */");
     try out.has("void my_App_send(my_App_core *core, uint64_t revision, uint32_t view_id, const char *action,");
     try out.lacks("$p");
     try out.lacks("$P");
@@ -540,4 +555,60 @@ test "the data of an error is a struct, selected by an error id" {
     try out.has("typedef t_Conflict t_Git_MergeConflict_data;\n");
     try out.zigHas(".{ .name = \"Git.MergeConflict\", .schema = .{ .json = ");
     try out.zigHas(", .layout = &layouts.Conflict");
+}
+
+test "view models, list items, subjects, notifications and form fields are structs too" {
+    var out = try generate(.{
+        .defs = "{'Path': {'type': 'object', 'required': ['path'], 'properties': {'path': {'type': 'string'}}}}",
+        .view_model = "{'properties': {'title': {'type': 'string'}}}",
+        .lists = "{'rows': {'$ref': '#/$defs/Path'}, 'odd': {'type': 'string'}}",
+        .subject = "{'$ref': '#/$defs/Path'}",
+        .notifications = "{'moved': {'$ref': '#/$defs/Path'}, 'any': {}}",
+        .forms = "{'F': {'properties': {'name': {'type': 'string'}}}}",
+    });
+    defer out.deinit();
+    try expectEqualStrings("", out.problems);
+    try expectEqualStrings(
+        "Home \"odd\" item: is not an object\nnotification \"any\" data: a schema without a type has no C type",
+        out.notes,
+    );
+    try out.has(" * view models: 1 as structs, 0 as JSON text because of their schema, 0 without a schema\n");
+    try out.has(" * items of lists: 1 as structs, 1 as JSON text because of their schema, 0 without a schema\n");
+    try out.has(" * subjects of effects: 1 as structs, 0 as JSON text because of their schema, 0 without a schema\n");
+    try out.has(" * data of notifications: 1 as structs, 1 as JSON text because of their schema, 0 without a schema\n");
+    try out.has(" * fields of forms: 1 as structs, 0 as JSON text because of their schema, 0 without a schema\n");
+    try out.has("T_VIEW_Home = 0, /* params: NULL; view model: t_Home_view_model */");
+    try out.has("T_OP_Op_Run = 0, /* payload: JSON text; subject: t_Op_Run_subject; result: JSON text */");
+    try out.has("/* The lists of t_slice, by view, and what their items are:\n" ++
+        " *   Home \"rows\": t_Home_rows_item\n" ++
+        " *   Home \"odd\": JSON text (Home \"odd\" item: is not an object) */");
+    try out.has("/* The kinds of t_notify, and what its `data` points to:\n" ++
+        " *   \"moved\": t_notification_moved\n" ++
+        " *   \"any\": JSON text (notification \"any\" data: a schema without a type has no C type) */");
+    try out.has("/* The forms of t_edit, and what its `fields` point to:\n *   F: t_F_fields */");
+    try out.has("typedef struct t_Home_view_model {");
+    try out.has("typedef t_Path t_Home_rows_item;");
+    try out.has("typedef t_Path t_Op_Run_subject;");
+    try out.has("typedef t_Path t_notification_moved;");
+    try out.has("typedef struct t_F_fields {");
+    try out.has("typedef struct t_window {");
+    try out.has("t_window *t_slice(t_core *core, uint64_t revision, const char *list, uint32_t offset, " ++
+        "uint32_t limit);");
+    try out.zigHas(".view_model = .{ .json = ");
+    try out.zigHas(".lists = &.{");
+    try out.zigHas(".subject = .{ .json = ");
+    try out.zigHas(".notifications = &.{");
+    try out.zigHas(".form_fields = &.{");
+}
+
+test "without these schemas there is nothing to pass" {
+    var out = try generate(.{});
+    defer out.deinit();
+    try expectEqualStrings("", out.notes);
+    try out.has("T_VIEW_Home = 0, /* params: NULL; view model: NULL */");
+    try out.has("T_OP_Op_Run = 0, /* payload: JSON text; subject: NULL; result: JSON text */");
+    try out.has("/* The lists of t_slice, by view, and what their items are: the views have no lists */");
+    try out.has("/* The kinds of t_notify, and what its `data` points to: the machine declares no " ++
+        "notifications, so every kind is refused */");
+    try out.has("/* The forms of t_edit, and what its `fields` point to:\n *   F: NULL */");
 }

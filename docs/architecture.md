@@ -83,13 +83,14 @@ Multi-step IO, such as writing a note, uploading it and reading the notebook aga
 one executor call, which returns one result.
 
 **Changes from outside the app** are reported with `notify(kind, data)`: a file watcher, or the
-app becoming active again. The app core folds them in (`App.on_external`), and the runtime shows
-the top view again. **Background work that needs IO**, such as a periodic sync, is a *task*
+app becoming active again. The machine declares each kind and the schema of its data; the runtime
+refuses any other kind and data that doesn't match. The app core folds them in
+(`App.on_external`), and the runtime shows the top view again. **Background work that needs IO**, such as a periodic sync, is a *task*
 (§7.1).
 
-**Form edits** go through `edit(form, fields)`, which the runtime hands to the app core
-(`App.edit`, §4). They are not actions: they change the model and re-validate it, and the shell
-re-renders.
+**Form edits** go through `edit(form, fields)`, which the runtime checks against the schema the
+machine declares for the form's fields and hands to the app core (`App.edit`, §4). They are not
+actions: they change the model and re-validate it, and the shell re-renders.
 
 ## 3. Executors and routing
 
@@ -118,8 +119,10 @@ reads it, or if it must survive a restart**. Everything else is visual and stays
   - Owner: core
   - The app core owns a **model**. Machine conditions read `App.state()`, a projection of that model
 that matches the `state` schema in the machine file. Each view gets its own **view model**
-(`App.view_model`), so shells render data without computing anything. Each `Shown` event also
-carries `actions`, the available actions, so shells enable controls without evaluating any rules.
+(`App.view_model`), so shells render data without computing anything. The machine has a schema
+for each view model; debug builds, tests and simulations check every view model against it. Each
+`Shown` event also carries `actions`, the available actions, so shells enable controls without
+evaluating any rules.
 
 ## 5. Testing
 
@@ -318,13 +321,13 @@ typedef struct app_event {
 typedef struct app_shown {
     uint64_t revision;
     const char *view;
-    uint32_t view_id;              // an APP_VIEW_ constant; it says what `params` points to
+    uint32_t view_id;              // an APP_VIEW_ constant; it says what `params` and `view_model` point to
     app_kind kind;                 // APP_KIND_MAIN, _DIALOG, _FOLDOUT, _POPOVER, _MENU
     const void *params;
     const char *const *stack;      // the open views, the top one last
     size_t stack_len;
     const app_error_info *error;   // {name, cause} of the error that led to this view, or NULL
-    const char *view_model;        // JSON text
+    const void *view_model;
     const char *const *actions;
     size_t actions_len;
     const char *busy;              // the blocking operation the machine waits for, or NULL
@@ -347,11 +350,14 @@ typedef struct app_outcome {
     const void *result;            // if `error` is NULL
 } app_outcome;
 
+// A window of a long list, from app_slice: `items_len` items of the list, one after another.
+typedef struct app_window { const void *items; size_t items_len; } app_window;
+
 typedef void (*app_event_fn)(void *ctx, const app_event *event);
 typedef void (*app_effect_fn)(void *ctx, uint64_t request_id,       // a shell effect to run, e.g.
                               uint32_t op_id, const char *op,       // APP_OP_Op_CopyToClipboard;
-                              const void *payload,                  // `op_id` says what this points to
-                              const char *subject_json);            // what it acts on (§7.1), JSON text
+                              const void *payload,                  // `op_id` says what this and
+                              const void *subject);                 // what it acts on (§7.1) point to
 
 app_core *app_create(app_event_fn on_event, app_effect_fn on_effect, void *ctx);  // NULL if it fails
 void      app_destroy(app_core *);  // stops every thread; not from inside a callback
@@ -362,33 +368,36 @@ void app_start (app_core *);
 // refused (§6.3). `view_id` and `action` say what `payload` points to.
 void app_send  (app_core *, uint64_t revision, uint32_t view_id, const char *action,
                 const void *payload);
-void app_edit  (app_core *, uint64_t revision, const char *form, const char *fields_json);
+void app_edit  (app_core *, uint64_t revision, const char *form,      // `form` says what `fields`
+                const void *fields);                                   // points to
 // `op_id` is the one the effect callback was passed; it says what `outcome->result` points to.
 void app_resolve(app_core *, uint64_t request_id, uint32_t op_id, const app_outcome *outcome);
 void app_cancel(app_core *, uint64_t request_id);
-void app_notify(app_core *, const char *kind, const char *data_json);       // e.g. "appActivated"
+void app_notify(app_core *, const char *kind, const void *data);     // e.g. "appActivated"; `kind`
+                                                                       // says what `data` points to
 
 // Queries: answered by the core thread from memory (never IO). Call from the UI thread, not from a callback.
-char *app_slice(app_core *, uint64_t revision, const char *list,              // a window of a long list
-                uint32_t offset, uint32_t limit);                             // as JSON text; NULL if the
-                                                                              // revision is stale or the
-                                                                              // view has no such list
-void  app_free (app_core *, char *);                                          // frees what app_slice returned
+app_window *app_slice(app_core *, uint64_t revision, const char *list,  // a window of a long list of
+                      uint32_t offset, uint32_t limit);                 // the view shown at `revision`;
+                                                                        // NULL if the revision is stale
+                                                                        // or the view has no such list
+void app_free(app_core *, app_window *);                                // frees what app_slice returned
 ```
 
 And these come from the machine, here for a view `NoteContextMenu` whose params are
-`$defs.NoteId`, an action `notes.item.select` with the same payload, an operation
-`Op.CopyToClipboard` with a `request` schema and no `result`, and an error `Sync.Conflict` whose
-data is `$defs.NoteId`:
+`$defs.NoteId` and whose view model is `$defs.Menu`, an action `notes.item.select` with the same
+payload, an operation `Op.CopyToClipboard` with a `request` schema, a `subject` and no `result`,
+an error `Sync.Conflict` whose data is `$defs.NoteId`, a list `notes` of `NotesView`, the
+notification kind `watcher` and the form `RenameNote`:
 
 ```c
 enum {
-    APP_VIEW_NotesView = 0,          /* params: NULL */
-    APP_VIEW_NoteContextMenu = 1,    /* params: app_NoteContextMenu_params */
+    APP_VIEW_NotesView = 0,          /* params: NULL; view model: app_NotesView_view_model */
+    APP_VIEW_NoteContextMenu = 1,    /* params: app_NoteContextMenu_params; view model: app_NoteContextMenu_view_model */
     …
 };
 enum {
-    APP_OP_Op_CopyToClipboard = 0,   /* payload: app_Op_CopyToClipboard_request; result: JSON text */
+    APP_OP_Op_CopyToClipboard = 0,   /* payload: app_Op_CopyToClipboard_request; subject: app_Op_CopyToClipboard_subject; result: JSON text */
     …
 };
 enum {
@@ -396,6 +405,12 @@ enum {
     APP_ERROR_Sync_Conflict = 1,     /* data: app_Sync_Conflict_data */
     …
 };
+/* The lists of app_slice, by view, and what their items are:
+ *   NotesView "notes": app_NotesView_notes_item */
+/* The kinds of app_notify, and what its `data` points to:
+ *   "watcher": app_notification_watcher */
+/* The forms of app_edit, and what its `fields` point to:
+ *   RenameNote: app_RenameNote_fields */
 
 /* $defs.NoteId */
 typedef struct app_NoteId { const char *id; } app_NoteId;
@@ -413,19 +428,26 @@ typedef app_NoteId app_Sync_Conflict_data;
   `x_len`; the pointer must not be read when the count is 0. What can be absent is a `NULL`
   pointer. An enum is a `uint32_t`, a flag a `uint8_t` that is 0 or 1.
 - **Events** are an `app_event`: `shown`, `rejected`, `finished` or `failed`.
-- **Values with a schema.** The machine has a schema for five kinds of values: the params of a
-  view, the payload of an action, the payload of an effect (the operation's `request`), its
-  result, and the data of an error whose name the machine's `errorData` declares. Each crosses as
-  a `const void *`. What it points to is fixed per view, action, operation and error name, and
-  the header says it next to each `APP_VIEW_`, `APP_OP_` and `APP_ERROR_` constant:
+- **Values with a schema.** Every value that crosses has a schema in the machine (ADR 0022): the
+  params and the view model of a view, the items of its lists, the payload of an action, the
+  payload of an effect (the operation's `request`), its subject and its result, the data of an
+  error whose name the machine's `errorData` declares, the data of a notification and the fields
+  of a form. Each crosses as a `const void *`. What it points to is fixed per view, list, action,
+  operation, error name, notification kind and form, and the header says it next to each
+  `APP_VIEW_`, `APP_OP_` and `APP_ERROR_` constant and in its lists of the lists, notification
+  kinds and forms:
   - a struct, if the schema is one that becomes a struct (below)
   - JSON text, a `const char *`, if the schema is not. The whole value is then text, never a part
     of it, and `uim-gen` prints a note that names the schema and the reason
-  - without a schema, `NULL` for the params of a view and the payload of an action, since there is
-    nothing to pass, and JSON text for the payload and the result of an effect and the data of an
-    error, since they may be anything
+  - without a schema, `NULL` for the params and the view model of a view, the payload of an
+    action, the subject of an effect and the fields of a form, since there is nothing to pass,
+    and JSON text for the payload and the result of an effect and the data of an error, since
+    they may be anything. A notification kind the machine doesn't declare is refused
 - **Ids.** `view_id` and `op_id` are the indices of the view and the operation in the machine. A
-  shell reads `params` by the `view_id` of the event and an effect's `payload` by its `op_id`. It
+  shell reads `params` and `view_model` by the `view_id` of the event, and an effect's `payload`
+  and `subject` by its `op_id`. The name of the notification kind says what `app_notify`'s data
+  is, the name of the form what `app_edit`'s fields are, and the list and the view shown at the
+  revision what the items of `app_slice` are. It
   passes the `view_id` back with `app_send`, where it and the action name select the payload's
   type, and the `op_id` back with `app_resolve`, where it selects the result's type. An error's
   `error_id` is one more than the index of its name in `errorData`, or `APP_ERROR_UNDECLARED` (0)
@@ -452,16 +474,15 @@ typedef app_NoteId app_Sync_Conflict_data;
   Keywords that only restrict a value, such as `minimum`, don't change the struct; the runtime
   checks them. Anything else (`anyOf`, `additionalProperties` as a schema, an object without
   `properties`, …) makes the whole value JSON text.
-- **Names.** A struct is called after what it is for: `<view>_params`,
-  `<view>_<action>_payload` (`global_<action>_payload` for a global action), `<operation>_request`,
-  `<operation>_result` and `<error>_data`, or after its definition in `$defs`. A character that can't be part of
+- **Names.** A struct is called after what it is for: `<view>_params`, `<view>_view_model`,
+  `<view>_<list>_item`, `<view>_<action>_payload` (`global_<action>_payload` for a global action),
+  `<operation>_request`, `<operation>_subject`, `<operation>_result`, `<error>_data`,
+  `notification_<kind>` and `<form>_fields`, or after its definition in `$defs`. A character that can't be part of
   a C identifier becomes `_`. Two schemas that need the same C name fail the generation.
-- **JSON text.** The machine has no schema for the view model, the subject of an effect, the fields
-  of `app_edit`, the data of `app_notify` and what `app_slice` returns. They are UTF-8 JSON text.
 - **Memory.** What a callback is passed, and everything that points to, is valid only during the
   callback; the shell copies what it keeps. What a function is passed, and everything that points
-  to, is copied before the function returns. The string `app_slice` returns belongs to the shell
-  until it calls `app_free`.
+  to, is copied before the function returns. The window `app_slice` returns, and everything it
+  points to, belongs to the shell until it calls `app_free`.
 - **Out of the core.** The core thread writes each event, and each effect's strings and payload
   struct, into buffers it keeps and reuses (`abi.EventBuffer`, `cstruct.Buffer`), so a callback
   allocates nothing once they have grown. A struct's pointers are stored as offsets while it is
@@ -564,17 +585,23 @@ It says what the machine does while the request runs:
   bug: it becomes the error `Internal` and never reaches an executor.
 - **Results.** The runtime checks a result when it is resolved. A bad result is an executor bug: it
   becomes `Internal` and isn't applied.
-- **Errors** carry a name and optional data; their data isn't typed yet.
+- **Subjects.** An operation may declare the schema of its request's `subject`; without one the
+  subject is null. Debug builds, tests and simulations check every subject against it, as they
+  check view models.
+- **Errors** carry a name and optional data. `errorData` declares the schema of an error name's
+  data, and the runtime checks it like a result.
 - **Across the C ABI.** The same schemas are the structs a shell gets for an effect's payload and
-  passes for its result (§6.5).
-- **Next.** The same schemas will drive code generation for typed executor interfaces in Zig.
+  subject and passes for its result (§6.5).
+- **Typed executors.** `uim-gen --zig` writes Zig types of the same schemas (ADR 0021).
 
 ### 7.4 Long lists: pages in the core, windows for the shell
 
 - **Small view models.** A view model carries only a first window of a long list, plus counts:
   `notes: {total, loaded, items}`.
 - **Windows.** A virtualized list in the shell reads more of what the core already holds with
-  `slice(list, offset, limit, revision)`. That's a view-model call with no IO, like a form edit.
+  `slice(list, offset, limit, revision)`, which returns the items in that window. That's a
+  view-model call with no IO, like a form edit. A view declares its lists in `lists`, each with
+  the schema of its items, and `slice` refuses a list the view shown doesn't declare.
 - **Loading more.** When the shell scrolls near the end of what's loaded, it sends an action that
   is available while there is more to load. That runs an operation which loads the next page from
   the executor, with `offset` and `limit` in its request.

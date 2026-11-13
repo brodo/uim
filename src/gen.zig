@@ -285,6 +285,12 @@ pub fn emit(machine: m.Machine, plan: gen_c.Plan, source_name: []const u8, w: *W
         try e.schema(d.schema, slot);
         try w.writeAll(" },\n");
     }
+    try w.writeAll("},\n.notifications = &.{\n");
+    for (machine.notifications, plan.notifications) |n, slot| {
+        try w.print(".{{ .kind = {f}, .schema = ", .{quoted(n.kind)});
+        try e.schema(n.schema, slot);
+        try w.writeAll(" },\n");
+    }
     try w.writeAll("},\n.views = &.{\n");
     for (machine.views, 0..) |v, i| try e.view(v, i);
     try w.writeAll("},\n.routes = &.{\n");
@@ -313,6 +319,12 @@ pub fn emit(machine: m.Machine, plan: gen_c.Plan, source_name: []const u8, w: *W
     try e.strings(machine.action_names);
     try w.writeAll(",\n.form_names = ");
     try e.strings(machine.form_names);
+    try w.writeAll(",\n.form_fields = &.{\n");
+    for (machine.form_fields, plan.form_fields) |fields, slot| {
+        if (fields) |f| try e.schema(f, slot) else try w.writeAll("null");
+        try w.writeAll(",\n");
+    }
+    try w.writeAll("}");
     try w.print(",\n.state_schema = {f},\n.defs = {f},\n}};\n", .{
         quoted(machine.state_schema), quoted(machine.defs),
     });
@@ -358,6 +370,20 @@ const Emitter = struct {
             try w.writeAll(".params = ");
             try e.schema(p, e.plan.params[number]);
             try w.writeAll(",\n");
+        }
+        if (v.view_model) |p| {
+            try w.writeAll(".view_model = ");
+            try e.schema(p, e.plan.view_models[number]);
+            try w.writeAll(",\n");
+        }
+        if (v.lists.len != 0) {
+            try w.writeAll(".lists = &.{\n");
+            for (v.lists, e.plan.lists[number]) |l, slot| {
+                try w.print(".{{ .name = {f}, .item = ", .{quoted(l.name)});
+                try e.schema(l.item, slot);
+                try w.writeAll(" },\n");
+            }
+            try w.writeAll("},\n");
         }
         if (v.requires) |r| {
             try w.writeAll(".requires = .{ .holds = ");
@@ -434,8 +460,10 @@ const Emitter = struct {
         }
         if (o.mode != .blocking) try w.print(".mode = .{t},\n", .{o.mode});
         if (o.cancellable) try w.writeAll(".cancellable = true,\n");
-        const slots: [3]gen_c.Slot = .{ .none, e.plan.requests[number], e.plan.results[number] };
-        inline for (.{ "params", "request", "result" }, slots) |key, slot| {
+        const slots: [4]gen_c.Slot = .{
+            .none, e.plan.requests[number], e.plan.results[number], e.plan.subjects[number],
+        };
+        inline for (.{ "params", "request", "result", "subject" }, slots) |key, slot| {
             if (@field(o, key)) |s| {
                 try w.writeAll("." ++ key ++ " = ");
                 try e.schema(s, slot);

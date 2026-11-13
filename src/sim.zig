@@ -7,7 +7,11 @@
 //! `World` and keeps some of them in flight. After every message it checks
 //! invariants:
 //!
-//! - generic ones that hold for every machine (`Simulator.generic`),
+//! - generic ones that hold for every machine (`Simulator.generic`), among
+//!   them that what the app core builds matches the machine's schemas: the
+//!   simulator turns on the runtime's `check_app`, whatever the build mode,
+//!   so a view model, a list item or a subject that doesn't match fails the
+//!   machine,
 //! - the machine file's own `invariants`,
 //! - and those of the project's `World.check`, which may compare the core with
 //!   the fake world.
@@ -235,8 +239,9 @@ pub const Simulator = struct {
     problem: []const u8 = "",
 
     /// A simulator for a runtime that has not been started. `rt` and what
-    /// `world` points to must outlive it.
+    /// `world` points to must outlive it. It turns on `rt.options.check_app`.
     pub fn init(gpa: Allocator, rt: *Runtime, world: World, seed: u64, options: Options) Allocator.Error!Simulator {
+        rt.options.check_app = true;
         var doc_arena: ArenaAllocator = .init(gpa);
         errdefer doc_arena.deinit();
         const a = doc_arena.allocator();
@@ -581,14 +586,27 @@ pub const Simulator = struct {
         }
         if (forms.items.len == 0) return false;
         const form = sim.choose([]const u8, forms.items);
-        const values = json.lookup(try sim.liveState(), &.{ "forms", form, "values" }) orelse return false;
-        if (values != .object or values.object.count() == 0) return false;
-        const index = sim.random().uintLessThan(usize, values.object.count());
-        const field = values.object.keys()[index];
-        const old = values.object.values()[index];
+        const index = for (sim.machine.form_names, 0..) |name, i| {
+            if (eql(name, form)) break i;
+        } else unreachable;
+        const schema = rt_mod.objectSchema(a, sim.doc, sim.machine.form_fields[index]) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return false, // the loader wrote it, so it parses
+        };
+        const props = schema.object.get("properties") orelse return false;
+        if (props != .object or props.object.count() == 0) return false;
+        const at = sim.random().uintLessThan(usize, props.object.count());
+        const field = props.object.keys()[at];
+        const field_schema = props.object.values()[at];
+        // Text a validator may refuse for a string, otherwise a value of the field's schema.
         const texts = [_]Value{ .{ .string = "" }, .{ .string = "topic" }, .{ .string = "two words" }, long_text };
-        const picks = try sim.candidates(field, shown) orelse
-            if (old == .bool) &[_]Value{.{ .bool = !old.bool }} else &texts;
+        const picks = try sim.candidates(field, shown) orelse if (sim.isText(field_schema))
+            &texts
+        else
+            try a.dupe(Value, &.{sim.value(field_schema, field, shown) catch |e| switch (e) {
+                error.NoValue => return false,
+                else => |err| return err,
+            }});
         if (picks.len == 0) return false;
         var fields: ObjectMap = .empty;
         try fields.put(a, field, sim.choose(Value, picks));
@@ -785,7 +803,10 @@ pub const Simulator = struct {
             return sim.hookFailed("disturb", e);
         const c = change orelse return false;
         try sim.begin(.{ .notify = seed });
-        try sim.did(try a.print("notify {s}", .{c.kind}), try sim.drive(try sim.rt.notify(c.kind, c.data)), true);
+        const ev = try sim.drive(try sim.rt.notify(c.kind, c.data));
+        const reason = if (ev == .rejected) try a.dupe(u8, ev.rejected.reason) else null;
+        try sim.did(try a.print("notify {s}", .{c.kind}), ev, true);
+        if (reason) |why| return sim.violate("the notification {s} was rejected: {s}", .{ c.kind, why });
         return true;
     }
 
@@ -860,6 +881,20 @@ pub const Simulator = struct {
             return .{ .integer = r.intRangeAtMost(i64, low, @max(low, @min(low + 5, high))) };
         }
         return .{ .string = "sample" };
+    }
+
+    /// Whether a value of `schema` is a string: its type, after a `$ref`, is
+    /// `string` or a list that holds it, and it has no `enum` or `const`.
+    fn isText(sim: *Simulator, schema: Value) bool {
+        const s = load.resolveRef(sim.doc, schema);
+        if (s != .object or s.object.contains("enum") or s.object.contains("const")) return false;
+        return switch (s.object.get("type") orelse return false) {
+            .string => |t| eql(t, "string"),
+            .array => |list| for (list.items) |t| {
+                if (t == .string and eql(t.string, "string")) break true;
+            } else false,
+            else => false,
+        };
     }
 
     fn shuffle(sim: *Simulator, items: [][]const u8) void {

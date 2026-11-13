@@ -2,22 +2,21 @@
 //! only queue, and two callbacks that run on the core thread. An event is a
 //! C struct.
 //!
-//! Five values have a schema in the machine: the params of a view, the
-//! payload of an action, the payload of an effect (the operation's `request`),
-//! its result, and the data of an error whose name `errorData` declares. Each
-//! crosses as a `Shaped`: a pointer to a C struct that `uim-gen` made of the
-//! schema (cstruct.zig), to JSON text, or null. Which one is fixed per view,
-//! action, operation and error name; the header `uim-gen` writes says it:
+//! Every value that crosses has a schema in the machine: the params and the
+//! view model of a view, the items of its lists, the payload of an action,
+//! the payload of an effect (the operation's `request`), its subject and its
+//! result, the data of an error whose name `errorData` declares, the data of
+//! a notification and the fields of a form. Each crosses as a `Shaped`: a
+//! pointer to a C struct that `uim-gen` made of the schema (cstruct.zig), to
+//! JSON text, or null. Which one is fixed per view, list, action, operation,
+//! error name, notification kind and form; the header `uim-gen` writes says it:
 //! - a struct, if the schema has a `layout`
 //! - JSON text, if it has none: the schema is outside what becomes a struct,
 //!   or the machine was loaded rather than generated
-//! - without a schema, the params of a view and the payload of an action are
+//! - without a schema, the params and the view model of a view, the payload
+//!   of an action, the subject of an effect and the fields of a form are
 //!   null, since there is nothing to pass; the payload and the result of an
 //!   effect and the data of an error are JSON text, since they may be anything
-//!
-//! What has no schema is UTF-8 JSON text: the view model of a view, the
-//! subject of an effect, what the shell passes to `edit` and `notify`, and
-//! what `slice` returns.
 //!
 //! A project exports it under its own prefix:
 //!
@@ -32,8 +31,9 @@
 //!
 //! Memory: what a callback is passed, and everything that points to, is valid
 //! only during the callback. What a function is passed, and everything that
-//! points to, is copied before the function returns. The string `slice`
-//! returns belongs to the caller, who frees it with `free`.
+//! points to, is copied before the function returns. The window `slice`
+//! returns, and everything it points to, belongs to the caller, who frees it
+//! with `free`.
 //!
 //! Layout: the structs are `extern`, so they are laid out as a C compiler
 //! lays out the same fields in the same order. A string is UTF-8 and ends
@@ -66,7 +66,7 @@ pub const EffectFn = *const fn (
     op_id: u32,
     op: [*:0]const u8,
     payload: Shaped,
-    subject_json: Json,
+    subject: Shaped,
 ) callconv(.c) void;
 
 /// A value without a schema, as JSON text.
@@ -95,6 +95,18 @@ pub const Slot = union(enum) {
         return of(machine.views[view].params, .none);
     }
 
+    /// The view model of view number `view`.
+    pub fn viewModel(machine: *const m.Machine, view: usize) Slot {
+        return of(machine.views[view].view_model, .none);
+    }
+
+    /// An item of the list `list` of view number `view`; null if the view
+    /// has no such list.
+    pub fn item(machine: *const m.Machine, view: usize, list: []const u8) ?Slot {
+        for (machine.views[view].lists) |l| if (std.mem.eql(u8, l.name, list)) return of(l.item, .json);
+        return null;
+    }
+
     /// The payload of `action` in view number `view`. An action the view
     /// doesn't have takes none.
     pub fn payload(machine: *const m.Machine, view: usize, action: []const u8) Slot {
@@ -115,6 +127,25 @@ pub const Slot = union(enum) {
     /// The result of the effect of operation number `op`.
     pub fn result(machine: *const m.Machine, op: usize) Slot {
         return of(machine.operations[op].result, .json);
+    }
+
+    /// The subject of the effect of operation number `op`.
+    pub fn subject(machine: *const m.Machine, op: usize) Slot {
+        return of(machine.operations[op].subject, .none);
+    }
+
+    /// The data of a notification of `kind`. A kind the machine doesn't
+    /// declare is refused, so its data is not read.
+    pub fn notification(machine: *const m.Machine, kind: []const u8) Slot {
+        for (machine.notifications) |n| if (std.mem.eql(u8, n.kind, kind)) return of(n.schema, .json);
+        return .none;
+    }
+
+    /// The fields of an edit of `form`. A form the machine doesn't declare
+    /// is refused, so its fields are not read.
+    pub fn fields(machine: *const m.Machine, form: []const u8) Slot {
+        for (machine.form_names, machine.form_fields) |name, f| if (std.mem.eql(u8, name, form)) return of(f, .none);
+        return .none;
     }
 
     /// The data of the error with id `error_id`: `error_undeclared`, or one
@@ -158,7 +189,8 @@ pub const Event = extern struct {
 pub const Shown = extern struct {
     revision: u64,
     view: [*:0]const u8,
-    /// The index of `view` in the machine. It says what `params` points to.
+    /// The index of `view` in the machine. It says what `params` and
+    /// `view_model` point to.
     view_id: u32,
     kind: Kind,
     params: Shaped,
@@ -167,7 +199,7 @@ pub const Shown = extern struct {
     stack_len: usize,
     /// The error that led to this view, or null.
     @"error": ?*const ErrorInfo,
-    view_model: Json,
+    view_model: Shaped,
     actions: [*]const [*:0]const u8,
     actions_len: usize,
     /// The blocking operation the machine waits for, or null.
@@ -212,6 +244,14 @@ pub const Outcome = extern struct {
     result: Shaped = null,
 };
 
+/// A window of a long list, from `slice`. `items` points to `items_len`
+/// structs of the list's item type, one after another, or to JSON text of
+/// the array if its items cross as JSON text.
+pub const Window = extern struct {
+    items: Shaped,
+    items_len: usize,
+};
+
 /// The `error_id` of an error whose name the machine declares no data for.
 pub const error_undeclared: u32 = 0;
 
@@ -244,7 +284,7 @@ pub const EventBuffer = struct {
     /// The stack, then the actions.
     names: std.ArrayList([*:0]const u8) = .empty,
     running: std.ArrayList(Running) = .empty,
-    /// The params of the view, if they are a struct.
+    /// The params and the view model of the view, if they are structs.
     structs: cstruct.Buffer,
     error_info: ErrorInfo = undefined,
     shown: Shown = undefined,
@@ -254,10 +294,12 @@ pub const EventBuffer = struct {
 
     const absent = std.math.maxInt(usize);
 
-    /// The view of a `shown` event: its index in the machine, and how its params cross.
+    /// The view of a `shown` event: its index in the machine, and how its
+    /// params and its view model cross.
     pub const View = struct {
         id: u32 = 0,
         params: Slot = .json,
+        view_model: Slot = .json,
     };
 
     pub fn init(gpa: Allocator) EventBuffer {
@@ -287,16 +329,8 @@ pub const EventBuffer = struct {
                 try b.names.ensureTotalCapacity(b.gpa, shown.stack.len + shown.actions.len);
                 try b.running.ensureTotalCapacity(b.gpa, shown.running.len);
                 try b.string(shown.view);
-                var params_at: usize = 0;
-                switch (view.params) {
-                    .none => try b.optional(null),
-                    .json => try b.json(shown.params),
-                    .@"struct" => |layout| {
-                        try b.optional(null);
-                        params_at = try b.structs.write(layout, shown.params);
-                    },
-                }
-                try b.json(shown.view_model);
+                const params_at = try b.shaped(view.params, shown.params);
+                const view_model_at = try b.shaped(view.view_model, shown.view_model);
                 try b.optional(if (shown.@"error") |e| e.name else null);
                 try b.optional(if (shown.@"error") |e| e.cause else null);
                 try b.optional(shown.busy);
@@ -340,11 +374,11 @@ pub const EventBuffer = struct {
                         .popover => .popover,
                         .menu => .menu,
                     },
-                    .params = if (view.params == .@"struct") b.structs.at(params_at) else b.at(1),
+                    .params = b.pointer(view.params, params_at, 1),
                     .stack = b.names.items.ptr,
                     .stack_len = shown.stack.len,
                     .@"error" = if (shown.@"error" != null) &b.error_info else null,
-                    .view_model = b.at(2).?,
+                    .view_model = b.pointer(view.view_model, view_model_at, 2),
                     .actions = b.names.items.ptr + shown.stack.len,
                     .actions_len = shown.actions.len,
                     .busy = b.at(5),
@@ -369,6 +403,26 @@ pub const EventBuffer = struct {
             .requested => unreachable, // the host runs requests; it doesn't push them
         }
         return &b.event;
+    }
+
+    /// Writes `value` as `slot` says: as a struct, or as the next string,
+    /// JSON text or absent. Returns where a struct is.
+    fn shaped(b: *EventBuffer, slot: Slot, value: Value) Allocator.Error!usize {
+        switch (slot) {
+            .none => try b.optional(null),
+            .json => try b.json(value),
+            .@"struct" => |layout| {
+                try b.optional(null);
+                return b.structs.write(layout, value);
+            },
+        }
+        return 0;
+    }
+
+    /// What `shaped` wrote, once all is written: the struct at `struct_at`,
+    /// or string number `index`.
+    fn pointer(b: *const EventBuffer, slot: Slot, struct_at: usize, index: usize) Shaped {
+        return if (slot == .@"struct") b.structs.at(struct_at) else b.at(index);
     }
 
     fn string(b: *EventBuffer, s: []const u8) Allocator.Error!void {
@@ -491,8 +545,11 @@ pub fn Abi(comptime Project: type) type {
             core.host.sendFrom(view_id, name, slot.data(payload), revision) catch core.host.reportOutOfMemory();
         }
 
-        pub fn edit(core: *Core, revision: u64, form: [*:0]const u8, fields_json: ?Json) callconv(.c) void {
-            core.host.edit(std.mem.span(form), jsonText(fields_json), revision) catch core.host.reportOutOfMemory();
+        /// `form` says what `fields` points to.
+        pub fn edit(core: *Core, revision: u64, form: [*:0]const u8, fields: Shaped) callconv(.c) void {
+            const name = std.mem.span(form);
+            const slot: Slot = .fields(Project.machine, name);
+            core.host.edit(name, slot.data(fields), revision) catch core.host.reportOutOfMemory();
         }
 
         /// The outcome of the shell effect `request_id`. `op_id` is the one
@@ -529,29 +586,73 @@ pub fn Abi(comptime Project: type) type {
             core.host.cancel(request_id) catch core.host.reportOutOfMemory();
         }
 
-        pub fn notify(core: *Core, kind: [*:0]const u8, data_json: ?Json) callconv(.c) void {
-            core.host.notify(std.mem.span(kind), jsonText(data_json)) catch core.host.reportOutOfMemory();
+        /// `kind` says what `data` points to.
+        pub fn notify(core: *Core, kind: [*:0]const u8, data: Shaped) callconv(.c) void {
+            const name = std.mem.span(kind);
+            const slot: Slot = .notification(Project.machine, name);
+            core.host.notify(name, slot.data(data)) catch core.host.reportOutOfMemory();
         }
 
         // ---- queries: answered by the core thread; not from inside a callback ----
 
-        /// A window of a long list as JSON, to be freed with `free`. Null if
-        /// the revision is stale, the view has no such list, or it is called
-        /// from inside a callback.
-        pub fn slice(core: *Core, revision: u64, list: [*:0]const u8, offset: u32, limit: u32) callconv(.c) ?[*:0]u8 {
-            const text = core.host.slice(core.gpa, std.mem.span(list), offset, limit, revision) catch |e| switch (e) {
+        /// A window of a long list, to be freed with `free`. The list of the
+        /// view shown at `revision` says what its items are. Null if the
+        /// revision is stale, the view has no such list, or it is called from
+        /// inside a callback.
+        pub fn slice(core: *Core, revision: u64, list: [*:0]const u8, offset: u32, limit: u32) callconv(.c) ?*Window {
+            return trySlice(core, revision, std.mem.span(list), offset, limit) catch |e| switch (e) {
                 error.OutOfMemory => {
                     core.host.reportOutOfMemory();
                     return null;
                 },
                 error.WouldDeadlock => return null,
             };
-            return if (text) |t| t.ptr else null;
         }
 
-        /// Frees a string that `slice` returned.
-        pub fn free(core: *Core, text: ?[*:0]u8) callconv(.c) void {
-            if (text) |t| core.gpa.free(std.mem.span(t));
+        /// A window and the memory its items are in.
+        const Owned = struct {
+            window: Window,
+            structs: cstruct.Buffer,
+            text: ?[:0]u8 = null,
+        };
+
+        fn trySlice(core: *Core, revision: u64, list: []const u8, offset: u32, limit: u32) Host.SliceError!?*Window {
+            var arena: std.heap.ArenaAllocator = .init(core.gpa);
+            defer arena.deinit();
+            const window = try core.host.slice(arena.allocator(), list, offset, limit, revision) orelse return null;
+            const owned = try core.gpa.create(Owned);
+            owned.* = .{ .window = .{ .items = null, .items_len = window.items.len }, .structs = .init(core.gpa) };
+            errdefer {
+                owned.structs.deinit();
+                core.gpa.destroy(owned);
+            }
+            // The host found the list on that view.
+            switch (Slot.item(Project.machine, window.view, list).?) {
+                .none => unreachable, // an item has a schema
+                .json => {
+                    var text: Writer.Allocating = .init(core.gpa);
+                    defer text.deinit();
+                    std.json.Stringify.value(window.items, .{}, &text.writer) catch return error.OutOfMemory;
+                    const t = try text.toOwnedSliceSentinel(0);
+                    owned.text = t;
+                    owned.window.items = t.ptr;
+                },
+                .@"struct" => |layout| {
+                    const at = try owned.structs.writeArray(layout, window.items);
+                    owned.structs.finish();
+                    if (window.items.len != 0) owned.window.items = owned.structs.at(at);
+                },
+            }
+            return &owned.window;
+        }
+
+        /// Frees a window that `slice` returned.
+        pub fn free(core: *Core, window: ?*Window) callconv(.c) void {
+            const w = window orelse return;
+            const owned: *Owned = @fieldParentPtr("window", w);
+            owned.structs.deinit();
+            if (owned.text) |t| core.gpa.free(t);
+            core.gpa.destroy(owned);
         }
 
         // ---- callbacks, on the core thread ----
@@ -565,7 +666,11 @@ pub fn Abi(comptime Project: type) type {
                 const index = for (machine.views, 0..) |v, i| {
                     if (std.mem.eql(u8, v.name, event.shown.view)) break i;
                 } else unreachable;
-                view = .{ .id = @intCast(index), .params = .params(machine, index) };
+                view = .{
+                    .id = @intCast(index),
+                    .params = .params(machine, index),
+                    .view_model = .viewModel(machine, index),
+                };
             }
             const built = core.events.fill(event, view) catch {
                 // The host reports that once, with an event that needs no memory.
@@ -581,59 +686,57 @@ pub fn Abi(comptime Project: type) type {
             const w = &core.buffer.writer;
             w.end = 0;
             core.structs.clear();
-            const slot: Slot = .request(Project.machine, request.call.op);
-            const written = writeEffect(w, &core.structs, slot, request) catch {
+            const slots: [2]Slot = .{
+                .request(Project.machine, request.call.op),
+                .subject(Project.machine, request.call.op),
+            };
+            const written = writeEffect(w, &core.structs, slots, request) catch {
                 core.host.reportOutOfMemory();
                 return;
             };
             core.structs.finish();
             const strings = core.buffer.written();
             const ends = written.ends;
-            const payload: [*:0]const u8 = strings[ends[0] + 1 .. ends[1] :0];
-            core.on_effect.?(
-                core.ctx,
-                request.call.id,
-                request.call.op,
-                strings[0..ends[0] :0],
-                if (slot == .@"struct") core.structs.at(written.payload) else payload,
-                strings[ends[1] + 1 .. ends[2] :0],
-            );
+            var values: [2]Shaped = undefined;
+            for (&values, slots, written.structs, 0..) |*v, slot, at, i| v.* = switch (slot) {
+                .none => null,
+                .json => strings[ends[i] + 1 .. ends[i + 1] :0].ptr,
+                .@"struct" => core.structs.at(at),
+            };
+            core.on_effect.?(core.ctx, request.call.id, request.call.op, strings[0..ends[0] :0], values[0], values[1]);
         }
 
-        /// Writes the operation, the payload if it is JSON text, and the
-        /// subject, each followed by a zero byte, and the payload if it is a
-        /// struct. Returns where the zero bytes are, and where the struct is.
+        /// Writes the operation, then the payload and the subject: each
+        /// that is JSON text as text, each that is a struct as a struct. Each
+        /// text is followed by a zero byte. Returns where the zero bytes are,
+        /// and where the structs are.
         fn writeEffect(
             w: *Writer,
             structs: *cstruct.Buffer,
-            slot: Slot,
+            slots: [2]Slot,
             request: *const Request,
-        ) (Writer.Error || Allocator.Error)!struct { ends: [3]usize, payload: usize } {
+        ) (Writer.Error || Allocator.Error)!struct { ends: [3]usize, structs: [2]usize } {
             var ends: [3]usize = undefined;
-            var payload: usize = 0;
+            var at: [2]usize = .{ 0, 0 };
             try w.writeAll(request.call.op_name);
             ends[0] = w.end;
             try w.writeByte(0);
-            switch (slot) {
-                .none => unreachable, // a request is JSON text or a struct
-                .json => try std.json.Stringify.value(request.payload, .{}, w),
-                .@"struct" => |layout| payload = try structs.write(layout, request.payload),
+            const values: [2]Value = .{ request.payload, request.subject };
+            for (slots, values, 0..) |slot, value, i| {
+                switch (slot) {
+                    .none => {},
+                    .json => try std.json.Stringify.value(value, .{}, w),
+                    .@"struct" => |layout| at[i] = try structs.write(layout, value),
+                }
+                ends[i + 1] = w.end;
+                try w.writeByte(0);
             }
-            ends[1] = w.end;
-            try w.writeByte(0);
-            try std.json.Stringify.value(request.subject, .{}, w);
-            ends[2] = w.end;
-            try w.writeByte(0);
-            return .{ .ends = ends, .payload = payload };
+            return .{ .ends = ends, .structs = at };
         }
 
         fn errorId(machine: *const m.Machine, name: []const u8) u32 {
             for (machine.error_data, 1..) |d, id| if (std.mem.eql(u8, d.name, name)) return @intCast(id);
             return error_undeclared;
-        }
-
-        fn jsonText(json: ?Json) host_mod.Data {
-            return if (json) |t| .{ .text = std.mem.span(t) } else .none;
         }
     };
 }

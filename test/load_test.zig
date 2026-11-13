@@ -436,6 +436,52 @@ test "error data" {
     });
 }
 
+test "view models, lists, subjects, notifications and form fields" {
+    try expectProblems(&.{
+        .{ .machine = home(", .viewModel = 1"), .problem = "$.views.Home.viewModel: must be a JSON Schema object" },
+        .{
+            .machine = home(", .viewModel = {\"$ref\": \"#/$defs/Gone\"}"),
+            .problem = "$.views.Home.viewModel: can't resolve $ref \"#/$defs/Gone\"",
+        },
+        .{ .machine = home(", .lists = []"), .problem = "$.views.Home.lists: must be an object" },
+        .{
+            .machine = home(", .lists = {\"Rows\": {}}"),
+            .problem = "$.views.Home.lists: \"Rows\" is not a lowerCamel dotted list name",
+        },
+        .{
+            .machine = home(", .lists = {\"rows\": {\"pattern\": \"x\"}}"),
+            .problem = "$.views.Home.lists.rows: \"pattern\" is not supported in schemas",
+        },
+        .{
+            .machine = home(", .lists = .{ .rows = {} }"),
+            .problem = "$.views.Home.lists: must be a dictionary",
+        },
+        .{
+            .machine = doc(".views = {\"Home\": .{ .kind = \"main\" }}, " ++
+                ".operations = {\"Op.A\": .{ .then = \"stay\", .subject = 1 }}"),
+            .problem = "$.operations.Op.A.subject: must be a JSON Schema object",
+        },
+        .{ .machine = with(".notifications = []"), .problem = "$.notifications: must be an object" },
+        .{
+            .machine = with(".notifications = {\"Status\": {}}"),
+            .problem = "$.notifications: \"Status\" is not a lowerCamel dotted notification kind",
+        },
+        .{
+            .machine = with(".notifications = {\"status\": {\"$ref\": \"#/$defs/Gone\"}}"),
+            .problem = "$.notifications.status: can't resolve $ref \"#/$defs/Gone\"",
+        },
+        .{ .machine = with(".forms = []"), .problem = "$.forms: must be an object" },
+        .{
+            .machine = with(".forms = {\"G\": {}}"),
+            .problem = "$.forms: form \"G\" is not declared under state.properties.forms.properties",
+        },
+        .{
+            .machine = with(".forms = {\"F\": {\"maxLength\": 1}}"),
+            .problem = "$.forms.F: \"maxLength\" is not supported in schemas",
+        },
+    });
+}
+
 test "every problem of a file is reported, not only the first" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();

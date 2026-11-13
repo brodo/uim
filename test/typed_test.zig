@@ -8,6 +8,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Value = std.json.Value;
+const ObjectMap = std.json.ObjectMap;
 const uim = @import("uim");
 const abi = uim.abi;
 const cstruct = uim.cstruct;
@@ -355,8 +356,42 @@ const Core = struct {
         c.last = try uim.json.clone(c.arena, err.data);
     }
 
+    /// Op.Pick acts on a path; the other operations name no subject.
+    pub fn subject(_: *Core, a: Allocator, call: *const rt_mod.OpCall) !Value {
+        if (!std.mem.eql(u8, call.op_name, "Op.Pick")) return .null;
+        var obj: ObjectMap = .empty;
+        try obj.put(a, "path", .{ .string = "here" });
+        return .{ .object = obj };
+    }
+
+    /// The last outcome as JSON text, or nothing before the first.
     pub fn viewModel(c: *Core, a: Allocator, _: rt_mod.Frame) !Value {
-        return uim.json.clone(a, c.last);
+        var obj: ObjectMap = .empty;
+        if (c.last != .null) try obj.put(a, "last", .{ .string = try std.json.Stringify.valueAlloc(a, c.last, .{}) });
+        return .{ .object = obj };
+    }
+
+    /// The items `item<n>` from `offset` on, each with the tag `t`.
+    pub fn slice(_: *Core, a: Allocator, _: rt_mod.Frame, _: []const u8, offset: usize, limit: usize) !Value {
+        var items: std.json.Array = .init(a);
+        for (offset..offset + limit) |n| {
+            var tags: std.json.Array = .init(a);
+            try tags.append(.{ .string = "t" });
+            var item: ObjectMap = .empty;
+            try item.put(a, "name", .{ .string = try a.print("item{d}", .{n}) });
+            try item.put(a, "tags", .{ .array = tags });
+            if (n % 2 == 0) try item.put(a, "size", .{ .integer = @intCast(n) });
+            try items.append(.{ .object = item });
+        }
+        return .{ .array = items };
+    }
+
+    pub fn onExternal(c: *Core, _: []const u8, data: Value) !void {
+        c.last = try uim.json.clone(c.arena, data);
+    }
+
+    pub fn edit(c: *Core, _: []const u8, fields: Value) !void {
+        c.last = try uim.json.clone(c.arena, fields);
     }
 };
 
@@ -517,13 +552,17 @@ const Log = struct {
         op_id: u32,
         op: [*c]const u8,
         payload: ?*const anyopaque,
-        subject_json: [*c]const u8,
+        subject: ?*const anyopaque,
     ) callconv(.c) void {
         const log: *Log = @ptrCast(@alignCast(ctx.?));
         var out: Io.Writer.Allocating = .init(log.gpa);
         const w = &out.writer;
         (blk: {
-            w.print("effect {s} subject={s} ", .{ op, subject_json }) catch |e| break :blk e;
+            w.print("effect {s} subject=", .{op}) catch |e| break :blk e;
+            if (op_id == h.T_OP_Op_Pick) {
+                const path: *const h.t_Op_Pick_subject = @ptrCast(@alignCast(subject.?));
+                w.print("(path={s}) ", .{path.path}) catch |e| break :blk e;
+            } else w.writeAll(if (subject == null) "NULL " else "? ") catch |e| break :blk e;
             switch (op_id) {
                 h.T_OP_Op_Pick => describePick(w, @ptrCast(@alignCast(payload.?))) catch |e| break :blk e,
                 h.T_OP_Op_Loose, h.T_OP_Op_Plain => {
@@ -553,7 +592,9 @@ fn describeEvent(w: *Io.Writer, event: *const h.t_event) Io.Writer.Error!void {
                 else => @panic("a view the machine doesn't have"),
             }
             if (shown.@"error") |e| try w.print(" error={s}:{s}", .{ e.*.name, e.*.cause });
-            try w.print(" model={s}", .{shown.view_model});
+            // Every view's view model is a Model.
+            const model: *const h.t_Model = @ptrCast(@alignCast(shown.view_model.?));
+            try w.print(" model={s}", .{if (model.has_last != 0) std.mem.span(model.last) else "null"});
         },
         h.T_EVENT_REJECTED => try w.print("rejected {s}: {s}", .{ event.rejected.*.action, event.rejected.*.reason }),
         h.T_EVENT_FINISHED => try w.writeAll("finished"),
@@ -647,7 +688,7 @@ test "a session through the C header: structs in, structs out" {
     pick.modes_len = modes.len;
     h.t_send(core, 3, h.T_VIEW_Home, "pick", &pick);
     try expectEqualStrings(
-        "effect Op.Pick subject=null count=3 ratio=0.5 flag=1 mode=2 note=hi items=[a #x #y size=7][b] " ++
+        "effect Op.Pick subject=(path=here) count=3 ratio=0.5 flag=1 mode=2 note=hi items=[a #x #y size=7][b] " ++
             "where=4,here sizes=1,-2, modes=1,0,",
         try log.next(),
     );
@@ -686,7 +727,7 @@ test "a session through the C header: structs in, structs out" {
     pick = std.mem.zeroes(h.t_Pick);
     pick.count = 1;
     h.t_send(core, 3, h.T_VIEW_Home, "pick", &pick);
-    try expectEqualStrings("effect Op.Pick subject=null count=1", try log.next());
+    try expectEqualStrings("effect Op.Pick subject=(path=here) count=1", try log.next());
     _ = try log.next();
     h.t_resolve(core, log.request, h.T_OP_Op_Pick, &h.t_outcome{ .@"error" = null, .result = null });
     try expect(std.mem.startsWith(
@@ -710,14 +751,14 @@ test "a session through the C header: structs in, structs out" {
 
     // A schema without a struct: JSON text, in and out.
     h.t_send(core, 7, h.T_VIEW_Home, "loose", "{\"any\": \"thing\"}");
-    try expectEqualStrings("effect Op.Loose subject=null json={\"any\":\"thing\"}", try log.next());
+    try expectEqualStrings("effect Op.Loose subject=NULL json={\"any\":\"thing\"}", try log.next());
     _ = try log.next();
     h.t_resolve(core, log.request, h.T_OP_Op_Loose, &h.t_outcome{ .@"error" = null, .result = "{\"children\": [{}]}" });
     try expectEqualStrings("shown Home revision=7 busy=- params=NULL model={\"children\":[{}]}", try log.next());
 
     // No schema: no payload to send, and JSON text for the effect.
     h.t_send(core, 7, h.T_VIEW_Home, "plain", null);
-    try expectEqualStrings("effect Op.Plain subject=null json={}", try log.next());
+    try expectEqualStrings("effect Op.Plain subject=NULL json={}", try log.next());
     _ = try log.next();
     h.t_resolve(core, log.request, h.T_OP_Op_Plain, &h.t_outcome{ .@"error" = null, .result = null });
     try expectEqualStrings("shown Home revision=7 busy=- params=NULL model=null", try log.next());
@@ -784,7 +825,7 @@ test "a session through the C header: structs in, structs out" {
     };
     for (cases) |case| {
         h.t_send(core, revision, h.T_VIEW_Home, "pick", &pick);
-        try expectEqualStrings("effect Op.Pick subject=null count=1", try log.next());
+        try expectEqualStrings("effect Op.Pick subject=(path=here) count=1", try log.next());
         _ = try log.next();
         h.t_resolve(core, log.request, h.T_OP_Op_Pick, &h.t_outcome{ .@"error" = &case.failure, .result = null });
         const err_shown = try log.next();
@@ -799,6 +840,50 @@ test "a session through the C header: structs in, structs out" {
 
     h.t_send(core, revision, h.T_VIEW_Home, "quit", null);
     try expectEqualStrings("finished", try log.next());
+}
+
+test "a view model, the items of a list, a notification and the fields of a form as structs" {
+    const gpa = std.testing.allocator;
+    var log: Log = .{ .gpa = gpa, .io = std.testing.io };
+    defer log.deinit();
+    const core = h.t_create(Log.onEvent, Log.onEffect, &log).?;
+    defer h.t_destroy(core);
+    h.t_start(core);
+    try expectEqualStrings("shown Home revision=1 busy=- params=NULL model=null", try log.next());
+
+    // A window of items, as structs one after another.
+    const window: *h.t_window = h.t_slice(core, 1, "items", 3, 2);
+    defer h.t_free(core, window);
+    try expectEqual(2, window.items_len);
+    const items: [*]const h.t_Home_items_item = @ptrCast(@alignCast(window.items.?));
+    try expectEqualStrings("item3", std.mem.span(items[0].name));
+    try expectEqual(0, items[0].has_size);
+    try expectEqualStrings("t", std.mem.span(items[0].tags[0]));
+    try expectEqualStrings("item4", std.mem.span(items[1].name));
+    try expectEqual(.{ 1, 4 }, .{ items[1].has_size, items[1].size });
+    const empty: *h.t_window = h.t_slice(core, 1, "items", 0, 0);
+    try expectEqual(.{ 0, null }, .{ empty.items_len, empty.items });
+    h.t_free(core, empty);
+    try expect(h.t_slice(core, 1, "nope", 0, 1) == null);
+    try expect(h.t_slice(core, 9, "items", 0, 1) == null); // stale
+
+    // The data of a notification, as the struct of its kind.
+    h.t_notify(core, "moved", &h.t_notification_moved{ .path = "b.txt" });
+    try expectEqualStrings("shown Home revision=1 busy=- params=NULL model={\"path\":\"b.txt\"}", try log.next());
+    h.t_notify(core, "moved", &h.t_notification_moved{ .path = "" });
+    try expect(std.mem.startsWith(u8, try log.next(), "rejected notify:moved: invalid data: data.path"));
+    h.t_notify(core, "nobody", null);
+    try expectEqualStrings("rejected notify:nobody: the machine declares no such notification", try log.next());
+
+    // The fields of an edit, as the struct of the form.
+    h.t_send(core, 1, h.T_VIEW_Home, "open", &h.t_Home_open_payload{ .path = "a" });
+    _ = try log.next();
+    h.t_edit(core, 2, "Rename", &h.t_Rename_fields{ .has_name = 1, .name = "c.txt", .has_keep = 0, .keep = 0 });
+    try expectEqualStrings("shown Detail revision=2 busy=- params=(path=a) model={\"name\":\"c.txt\"}", try log.next());
+    h.t_edit(core, 2, "Rename", &h.t_Rename_fields{ .has_name = 0, .name = null, .has_keep = 1, .keep = 1 });
+    try expectEqualStrings("shown Detail revision=2 busy=- params=(path=a) model={\"keep\":true}", try log.next());
+    h.t_edit(core, 2, "Other", null);
+    try expectEqualStrings("rejected edit:Other: no open view has the form Other", try log.next());
 }
 
 /// Marks the event for running out of memory that needs no memory.
