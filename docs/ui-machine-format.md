@@ -93,14 +93,12 @@ who chose the keys:
 - **`defs`.** A struct key consists of letters, digits and `_`, so the root's `$defs` is written
   `.defs`. Everywhere else it is `$defs`: in `$ref`s (`#/$defs/Name`), in the locations of
   problems and in the JSON form.
-- **Empty objects** are written `{}`.
+- **Empty objects** are written `{}`, whether the format asks for a struct or a dictionary.
 - **Strings** are quoted; a string over several lines can be written as lines that start with
   `\\`. Names, kinds, modes and reserved targets are strings: `.kind = "main"`, not `.kind = .main`.
 - **Comments** start with `//`. Trailing commas are allowed.
-- **Not allowed:** enum literals, tagged unions, `nan` and `inf`, a backslash in a dictionary key,
-  and a root `$schema`.
-- **Not checked:** the loader accepts a struct where this section asks for a dictionary and the
-  other way round.
+- **Not allowed:** a struct where the format asks for a dictionary and the other way round, enum
+  literals, tagged unions, `nan` and `inf`, a backslash in a dictionary key, and a root `$schema`.
 
 ### 1.2 The JSON form
 

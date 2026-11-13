@@ -416,22 +416,79 @@ test "every problem of a file is reported, not only the first" {
     for (diags.messages.items) |msg| try expect(std.mem.startsWith(u8, msg, "ui.ziggy: $."));
 }
 
-test "an object may be written as a struct or as a dictionary" {
+test "an object is written as a struct or a dictionary, as the format says" {
+    const dict = "must be a dictionary, { \"key\": value }, because the machine chooses its keys";
+    const strct = "must be a struct, .{ .key = value }, because the format defines its keys";
+    try expectProblems(&.{
+        .{
+            .machine = "{\"format\": \"ui-machine/1\", \"start\": \"Home\", \"state\": {}, " ++
+                "\"views\": {\"Home\": .{ .kind = \"main\" }}, \"operations\": {}}",
+            .problem = "$: " ++ strct,
+        },
+        .{
+            .machine = doc(".views = .{ .Home = .{ .kind = \"main\" } }, .operations = {}"),
+            .problem = "$.views: " ++ dict,
+        },
+        .{
+            .machine = doc(".views = {\"Home\": { \"kind\": \"main\" }}, .operations = {}"),
+            .problem = "$.views.Home: " ++ strct,
+        },
+        .{
+            .machine = home(", .actions = .{ .go = .{ .do = \"stay\" } }"),
+            .problem = "$.views.Home.actions: " ++ dict,
+        },
+        .{
+            .machine = home(", .actions = {\"go\": .{ .do = {\"replace\": \"Home\"} }}"),
+            .problem = "$.views.Home.actions.go.do: " ++ strct,
+        },
+        .{
+            .machine = home(", .actions = {\"go\": .{ .do = \"stay\", .params = .{ .format = \"pdf\" } }}"),
+            .problem = "$.views.Home.actions.go.params: " ++ dict,
+        },
+        .{
+            .machine = when("{\"Not\": .{ .Variable = \"$.ok\", .IsPresent = true }}"),
+            .problem = "$.views.Home.actions.go.when.Not: " ++ dict,
+        },
+        .{
+            .machine = home(", .requires = { \"holds\": {\"Variable\": \"$.ok\", \"IsPresent\": true}, " ++
+                "\"otherwise\": \"Home\" }"),
+            .problem = "$.views.Home.requires: " ++ strct,
+        },
+        .{
+            .machine = with(".defs = {\"A\": {\"anyOf\": [{\"type\": \"string\"}, .{ .type = \"null\" }]}}"),
+            .problem = "$.$defs.A.anyOf[1]: " ++ dict,
+        },
+        .{
+            .machine = with(".routes = {\"R\": .{ .cases = [{\"when\": {\"Variable\": \"$.ok\", " ++
+                "\"IsPresent\": true}, \"do\": \"Home\"}], .otherwise = \"Home\" }}"),
+            .problem = "$.routes.R.cases[0]: " ++ strct,
+        },
+        .{
+            .machine = doc(".views = {\"Home\": .{ .kind = \"main\" }}, " ++
+                ".operations = {\"Op.A\": .{ .errors = .{ .Busy = \"stay\" } }}"),
+            .problem = "$.operations.Op.A.errors: " ++ dict,
+        },
+        .{
+            .machine = with(".tasks = {\"T\": { \"op\": \"Op.A\" }}"),
+            .problem = "$.tasks.T: " ++ strct,
+        },
+        .{
+            .machine = with(".invariants = .{ .Safe = .{ .holds = {\"Variable\": \"$.ok\", \"IsPresent\": true} } }"),
+            .problem = "$.invariants: " ++ dict,
+        },
+    });
+}
+
+test "an empty object may be written {}" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var diags: load.Diagnostics = .init(arena);
-    const machine = try load.load(arena,
-        \\// A machine written with dictionaries only.
-        \\{"format": "ui-machine/1", "start": "Home", "state": {},
-        \\ "$defs": {"Id": {"type": "string"}},
-        \\ "views": {"Home": {"kind": "main", "params": {"$ref": "#/$defs/Id"},
-        \\   "actions": {"again": {"do": .{ .replace = "Home" }}}}},
-        \\ "operations": {}}
-    , "test.ziggy", &diags);
+    _ = try load.load(arena, doc(
+        \\.views = {"Home": .{ .kind = "main", .params = {}, .actions = {"go": .{ .do = "Op.A", .payload = {} }} }},
+        \\.operations = {"Op.A": .{ .then = "stay", .errors = {} }}, .routes = {}
+    ), "test.ziggy", &diags);
     try expectEqual(0, diags.messages.items.len);
-    try expectEqualStrings("{\"Id\":{\"type\":\"string\"}}", machine.defs);
-    try expect(machine.views[0].actions[0].do == .replace);
 }
 
 test "a well-formed machine becomes tables" {

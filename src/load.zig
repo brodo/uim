@@ -55,8 +55,9 @@ pub fn load(arena: Allocator, text: []const u8, source_name: []const u8, diags: 
 }
 
 /// Parses the Ziggy document `text` into the tree the loader and the checker
-/// walk. A struct and a dictionary both become an object. At the root `defs`
-/// stands for `$defs`, which a struct field can't be called. On
+/// walk. A struct and a dictionary both become an object; the parser reports
+/// one written where the format asks for the other (section 1.1). At the root
+/// `defs` stands for `$defs`, which a struct field can't be called. On
 /// `error.InvalidMachine` the problems are in `diags`.
 pub fn parse(arena: Allocator, text: []const u8, source_name: []const u8, diags: *Diagnostics) Error!Value {
     const src = try arena.allocSentinel(u8, text.len, 0);
@@ -86,22 +87,133 @@ pub fn parse(arena: Allocator, text: []const u8, source_name: []const u8, diags:
         }
         return error.InvalidMachine;
     };
-    var c: Converter = .{ .arena = arena, .diags = diags, .source_name = source_name };
-    return c.value(doc, "$", true);
+    // The dynamic value doesn't say whether an object was a struct or a
+    // dictionary; the syntax tree does. Node 1 is the document's value.
+    const ast = try ziggy.Ast.init(arena, src, .{});
+    var c: Converter = .{ .arena = arena, .diags = diags, .source_name = source_name, .ast = ast };
+    return c.value(doc, if (ast.nodes.len > 1) 1 else 0, .root, "$", true);
 }
 
-/// Turns a Ziggy value into a JSON value and reports what JSON can't hold.
+/// What the format asks of a value in a machine file: which container an
+/// object is written in (section 1.1), and what its children are.
+const Shape = enum {
+    /// A key the loader reports as unknown. Its value isn't checked.
+    unknown,
+    /// A JSON Schema, a condition or a constant: dictionaries all the way down.
+    data,
+    root,
+    view,
+    requires,
+    action,
+    route,
+    case,
+    operation,
+    task,
+    invariant,
+    /// A name, or the struct `.{ .replace = target }`.
+    target,
+    views,
+    actions,
+    routes,
+    cases,
+    operations,
+    tasks,
+    invariants,
+    /// `errors`: error names to targets.
+    error_routes,
+
+    fn isStruct(s: Shape) ?bool {
+        return switch (s) {
+            .unknown, .cases => null,
+            .root, .view, .requires, .action, .route, .case, .operation, .task, .invariant, .target => true,
+            .data, .views, .actions, .routes, .operations, .tasks, .invariants, .error_routes => false,
+        };
+    }
+
+    /// The shape of the value under `key` in an object of this shape.
+    fn field(s: Shape, key: []const u8) Shape {
+        const fields: []const struct { []const u8, Shape } = switch (s) {
+            .unknown => return .unknown,
+            .data => return .data,
+            .views => return .view,
+            .actions => return .action,
+            .routes => return .route,
+            .operations => return .operation,
+            .tasks => return .task,
+            .invariants => return .invariant,
+            .error_routes => return .target,
+            .cases => return .unknown,
+            .root => &.{
+                .{ "state", .data },            .{ "$defs", .data },     .{ "start", .target },
+                .{ "errors", .error_routes },   .{ "global", .actions }, .{ "views", .views },
+                .{ "routes", .routes },         .{ "tasks", .tasks },    .{ "operations", .operations },
+                .{ "invariants", .invariants },
+            },
+            .view => &.{ .{ "params", .data }, .{ "requires", .requires }, .{ "actions", .actions } },
+            .requires => &.{ .{ "holds", .data }, .{ "otherwise", .target } },
+            .action => &.{
+                .{ "do", .target },    .{ "then", .target }, .{ "when", .data },
+                .{ "payload", .data }, .{ "params", .data }, .{ "drop", .data },
+            },
+            .route => &.{ .{ "cases", .cases }, .{ "otherwise", .target } },
+            .case => &.{ .{ "when", .data }, .{ "do", .target } },
+            .operation => &.{
+                .{ "then", .target },  .{ "errors", .error_routes }, .{ "params", .data },
+                .{ "request", .data }, .{ "result", .data },
+            },
+            .task => &.{.{ "when", .data }},
+            .invariant => &.{.{ "holds", .data }},
+            .target => &.{.{ "replace", .target }},
+        };
+        for (fields) |f| if (std.mem.eql(u8, f[0], key)) return f[1];
+        return .unknown;
+    }
+
+    /// The shape of an element of a list of this shape.
+    fn element(s: Shape) Shape {
+        return switch (s) {
+            .data => .data,
+            .cases => .case,
+            else => .unknown,
+        };
+    }
+};
+
+/// Turns a Ziggy value into a JSON value and reports what JSON can't hold
+/// and objects written in the wrong container.
 const Converter = struct {
     arena: Allocator,
     diags: *Diagnostics,
     source_name: []const u8,
+    ast: ziggy.Ast,
+
+    /// The children of the syntax node `parent`: fields or array elements.
+    fn children(c: *const Converter, parent: u32) ChildIterator {
+        const first = parent + 1;
+        const has = parent != 0 and first < c.ast.nodes.len and c.ast.nodes[first].parent_idx == parent;
+        return .{ .nodes = c.ast.nodes, .next_idx = if (has) first else 0 };
+    }
+
+    const ChildIterator = struct {
+        nodes: []const ziggy.Ast.Node,
+        next_idx: u32,
+
+        fn next(it: *ChildIterator) ?u32 {
+            if (it.next_idx == 0) return null;
+            const idx = it.next_idx;
+            it.next_idx = it.nodes[idx].next_idx;
+            return idx;
+        }
+    };
 
     fn fail(c: *Converter, comptime fmt: []const u8, args: anytype, at: []const u8) Allocator.Error!void {
         const message = try c.arena.print(fmt, args);
         try c.diags.add("{s}: {s}: {s}", .{ c.source_name, at, message });
     }
 
-    fn value(c: *Converter, v: ziggy.Dynamic, at: []const u8, is_root: bool) Error!Value {
+    /// Converts `v`, whose syntax node is `node` (0 if there is none), and
+    /// checks it against `shape`.
+    fn value(c: *Converter, v: ziggy.Dynamic, node: u32, shape: Shape, at: []const u8, is_root: bool) Error!Value {
         switch (v) {
             .null => return .null,
             .bool => |b| return .{ .bool = b },
@@ -113,20 +225,43 @@ const Converter = struct {
             .bytes => |s| return .{ .string = s },
             .array => |items| {
                 var list: std.json.Array = try .initCapacity(c.arena, items.len);
-                for (items, 0..) |item, i|
-                    list.appendAssumeCapacity(try c.value(item, try c.arena.print("{s}[{d}]", .{ at, i }), false));
+                var elements = c.children(node);
+                for (items, 0..) |item, i| {
+                    // An element's value is its first child.
+                    const element = if (elements.next()) |e| e + 1 else 0;
+                    const item_at = try c.arena.print("{s}[{d}]", .{ at, i });
+                    list.appendAssumeCapacity(try c.value(item, element, shape.element(), item_at, false));
+                }
                 return .{ .array = list };
             },
             .kv => |kv| {
+                if (node != 0 and kv.fields.count() > 0) if (shape.isStruct()) |want_struct| {
+                    const is_struct = switch (c.ast.nodes[node].tag) {
+                        .braceless_struct, .struct_h, .struct_v => true,
+                        else => false,
+                    };
+                    if (want_struct and !is_struct) {
+                        const why = "because the format defines its keys";
+                        try c.fail("must be a struct, .{{ .key = value }}, {s}", .{why}, at);
+                    } else if (!want_struct and is_struct) {
+                        const why = "because the machine chooses its keys";
+                        try c.fail("must be a dictionary, {{ \"key\": value }}, {s}", .{why}, at);
+                    }
+                };
                 var obj: ObjectMap = .empty;
                 try obj.ensureTotalCapacity(c.arena, kv.fields.count());
+                // Ziggy keeps the fields in the order they are written.
+                var fields = c.children(node);
                 for (kv.fields.keys(), kv.fields.values()) |name, child| {
                     const key = if (is_root and std.mem.eql(u8, name, "defs")) "$defs" else name;
                     if (obj.contains(key)) try c.fail("\"defs\" and \"$defs\" are the same key", .{}, at);
                     // Ziggy hands out a dictionary's keys as they are written.
                     if (std.mem.indexOfScalar(u8, key, '\\') != null)
                         try c.fail("the key \"{s}\" has an escape sequence; keys can't have them", .{key}, at);
-                    obj.putAssumeCapacity(key, try c.value(child, try c.arena.print("{s}.{s}", .{ at, key }), false));
+                    const child_at = try c.arena.print("{s}.{s}", .{ at, key });
+                    // A field's value is its first child.
+                    const child_node = if (fields.next()) |f| f + 1 else 0;
+                    obj.putAssumeCapacity(key, try c.value(child, child_node, shape.field(key), child_at, false));
                 }
                 return .{ .object = obj };
             },
