@@ -14,6 +14,12 @@
     "state": { "type": "object", "description": "JSON Schema of the live state the core publishes. Conditions read it." },
     "$defs": { "type": "object", "description": "Reusable JSON Schemas, e.g. action payloads (referenced as #/$defs/Name)." },
     "errors": { "$ref": "#/$defs/errorMap", "description": "Default error routing for every operation." },
+    "errorData": {
+      "type": "object",
+      "description": "JSON Schema of the data each error name carries. The runtime checks an error's data against it.",
+      "propertyNames": { "$ref": "#/$defs/name" },
+      "additionalProperties": { "type": "object" }
+    },
     "global": { "$ref": "#/$defs/actions", "description": "Actions offered by every view with \"global\": true (menu bar, toolbar, shortcuts)." },
     "invariants": {
       "type": "object",

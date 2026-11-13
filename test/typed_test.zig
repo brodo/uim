@@ -329,6 +329,9 @@ test "the header numbers views, operations and enums as the machine does" {
     try expectEqual(@backingInt(abi.EventType.failed), h.T_EVENT_FAILED);
     try expectEqual(@backingInt(abi.Kind.menu), h.T_KIND_MENU);
     try expectEqual(@backingInt(abi.Mode.concurrent), h.T_MODE_CONCURRENT);
+    try expectEqual(abi.error_undeclared, h.T_ERROR_UNDECLARED);
+    try expectEqualStrings("Pick.Conflict", g.machine.error_data[h.T_ERROR_Pick_Conflict - 1].name);
+    try expectEqualStrings("Pick.Odd", g.machine.error_data[h.T_ERROR_Pick_Odd - 1].name);
     inline for (abi.function_names) |name| try expect(@hasDecl(h, "t_" ++ name));
 }
 
@@ -748,7 +751,53 @@ test "a session through the C header: structs in, structs out" {
     h.t_send(core, 7, h.T_VIEW_Home, "run", &pick);
     try expectEqualStrings("rejected run: invalid payload: payload.count: below 1", try log.next());
 
-    h.t_send(core, 7, h.T_VIEW_Home, "quit", null);
+    // The data of an error whose name the machine declares crosses as its
+    // struct, or as JSON text if its schema has none. The error id says which.
+    pick = std.mem.zeroes(h.t_Pick);
+    pick.count = 1;
+    var revision: u64 = 7;
+    const conflict: h.t_Pick_Conflict_data = .{ .path = "a.txt" };
+    const empty: h.t_Pick_Conflict_data = .{ .path = "" };
+    const cases = [_]struct { failure: h.t_op_error, shown: []const u8 }{
+        .{
+            .failure = .{ .name = "Pick.Conflict", .error_id = h.T_ERROR_Pick_Conflict, .data = &conflict },
+            .shown = "error=Pick.Conflict: model={\"path\":\"a.txt\"}",
+        },
+        .{
+            .failure = .{ .name = "Pick.Odd", .error_id = h.T_ERROR_Pick_Odd, .data = "[\"x\"]" },
+            .shown = "error=Pick.Odd: model=[\"x\"]",
+        },
+        // It is checked against its schema like a result.
+        .{
+            .failure = .{ .name = "Pick.Conflict", .error_id = h.T_ERROR_Pick_Conflict, .data = &empty },
+            .shown = "error=Internal:Op.Pick Pick.Conflict: its data does not match its schema",
+        },
+        // An error id that isn't the one of the name fails the effect.
+        .{
+            .failure = .{ .name = "Pick.Conflict", .error_id = h.T_ERROR_UNDECLARED, .data = "{}" },
+            .shown = "error=Internal:resolved with an error id that isn't its name's",
+        },
+        .{
+            .failure = .{ .name = "Pick.Failed", .error_id = h.T_ERROR_Pick_Odd, .data = "[]" },
+            .shown = "error=Internal:resolved with an error id that isn't its name's",
+        },
+    };
+    for (cases) |case| {
+        h.t_send(core, revision, h.T_VIEW_Home, "pick", &pick);
+        try expectEqualStrings("effect Op.Pick subject=null count=1", try log.next());
+        _ = try log.next();
+        h.t_resolve(core, log.request, h.T_OP_Op_Pick, &h.t_outcome{ .@"error" = &case.failure, .result = null });
+        const err_shown = try log.next();
+        const prefix = try log.gpa.print("shown Err revision={d} busy=- params=NULL ", .{revision + 1});
+        defer log.gpa.free(prefix);
+        try expect(std.mem.startsWith(u8, err_shown, prefix));
+        try expect(std.mem.startsWith(u8, err_shown[prefix.len..], case.shown));
+        h.t_send(core, revision + 1, h.T_VIEW_Err, "close", null);
+        _ = try log.next();
+        revision += 2;
+    }
+
+    h.t_send(core, revision, h.T_VIEW_Home, "quit", null);
     try expectEqualStrings("finished", try log.next());
 }
 

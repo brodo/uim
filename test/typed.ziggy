@@ -64,4 +64,8 @@
     "Op.Run": .{ .then = "stay", .request = { "$ref": "#/$defs/Pick" }, .result = { "$ref": "#/$defs/Pick" } },
 },
 .errors = { "*": "Err" },
+.errorData = {
+    "Pick.Conflict": { "$ref": "#/$defs/Path" },
+    "Pick.Odd": { "type": "array", "items": { "type": "string" } },
+},
 

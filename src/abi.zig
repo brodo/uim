@@ -2,22 +2,22 @@
 //! only queue, and two callbacks that run on the core thread. An event is a
 //! C struct.
 //!
-//! Four values have a schema in the machine: the params of a view, the
-//! payload of an action, the payload of an effect (the operation's `request`)
-//! and its result. Each crosses as a `Shaped`: a pointer to a C struct that
-//! `uim-gen` made of the schema (cstruct.zig), to JSON text, or null. Which
-//! one is fixed per view, action and operation; the header `uim-gen` writes
-//! says it:
+//! Five values have a schema in the machine: the params of a view, the
+//! payload of an action, the payload of an effect (the operation's `request`),
+//! its result, and the data of an error whose name `errorData` declares. Each
+//! crosses as a `Shaped`: a pointer to a C struct that `uim-gen` made of the
+//! schema (cstruct.zig), to JSON text, or null. Which one is fixed per view,
+//! action, operation and error name; the header `uim-gen` writes says it:
 //! - a struct, if the schema has a `layout`
 //! - JSON text, if it has none: the schema is outside what becomes a struct,
 //!   or the machine was loaded rather than generated
 //! - without a schema, the params of a view and the payload of an action are
 //!   null, since there is nothing to pass; the payload and the result of an
-//!   effect are JSON text, since they may be anything
+//!   effect and the data of an error are JSON text, since they may be anything
 //!
 //! What has no schema is UTF-8 JSON text: the view model of a view, the
-//! subject of an effect, the data of an error, what the shell passes to
-//! `edit` and `notify`, and what `slice` returns.
+//! subject of an effect, what the shell passes to `edit` and `notify`, and
+//! what `slice` returns.
 //!
 //! A project exports it under its own prefix:
 //!
@@ -117,6 +117,13 @@ pub const Slot = union(enum) {
         return of(machine.operations[op].result, .json);
     }
 
+    /// The data of the error with id `error_id`: `error_undeclared`, or one
+    /// more than its index in `Machine.error_data`.
+    pub fn errorData(machine: *const m.Machine, error_id: u32) Slot {
+        if (error_id == error_undeclared or error_id > machine.error_data.len) return .json;
+        return of(machine.error_data[error_id - 1].schema, .json);
+    }
+
     /// What the shell passed for this slot.
     fn data(slot: Slot, value: Shaped) host_mod.Data {
         const ptr = value orelse return .none;
@@ -205,13 +212,19 @@ pub const Outcome = extern struct {
     result: Shaped = null,
 };
 
+/// The `error_id` of an error whose name the machine declares no data for.
+pub const error_undeclared: u32 = 0;
+
 /// A failed effect. `name` selects the error route.
 pub const OpError = extern struct {
     name: [*:0]const u8,
     /// Null is the empty string.
     cause: ?[*:0]const u8 = null,
+    /// The id of `name`: one more than its index in `Machine.error_data`, or
+    /// `error_undeclared`. It says what `data` points to.
+    error_id: u32 = error_undeclared,
     /// Null is the JSON value null.
-    data: ?Json = null,
+    data: Shaped = null,
 };
 
 const out_of_memory_failed: Failed = .{ .@"error" = "OutOfMemory", .cause = "the host ran out of memory" };
@@ -484,8 +497,9 @@ pub fn Abi(comptime Project: type) type {
 
         /// The outcome of the shell effect `request_id`. `op_id` is the one
         /// the effect callback was passed; it says what `outcome.result`
-        /// points to. An unknown `op_id` or a null `outcome` fails the request
-        /// as `Internal`.
+        /// points to. An unknown `op_id`, a null `outcome` or an `error_id`
+        /// that isn't the one of the error's name fails the request as
+        /// `Internal`.
         pub fn resolve(core: *Core, request_id: u64, op_id: u32, outcome: ?*const Outcome) callconv(.c) void {
             core.host.resolve(request_id, reported(op_id, outcome)) catch core.host.reportOutOfMemory();
         }
@@ -496,11 +510,18 @@ pub fn Abi(comptime Project: type) type {
                 return .{ .failure = .{ .name = "Internal", .cause = "resolved with an unknown operation id" } };
             const o = outcome orelse
                 return .{ .failure = .{ .name = "Internal", .cause = "resolved without an outcome" } };
-            if (o.@"error") |e| return .{ .failure = .{
-                .name = std.mem.span(e.name),
-                .cause = if (e.cause) |cause| std.mem.span(cause) else "",
-                .data = jsonText(e.data),
-            } };
+            if (o.@"error") |e| {
+                const name = std.mem.span(e.name);
+                if (e.error_id != errorId(machine, name)) return .{ .failure = .{
+                    .name = "Internal",
+                    .cause = "resolved with an error id that isn't its name's",
+                } };
+                return .{ .failure = .{
+                    .name = name,
+                    .cause = if (e.cause) |cause| std.mem.span(cause) else "",
+                    .data = Slot.errorData(machine, e.error_id).data(e.data),
+                } };
+            }
             return .{ .result = Slot.result(machine, op_id).data(o.result) };
         }
 
@@ -604,6 +625,11 @@ pub fn Abi(comptime Project: type) type {
             ends[2] = w.end;
             try w.writeByte(0);
             return .{ .ends = ends, .payload = payload };
+        }
+
+        fn errorId(machine: *const m.Machine, name: []const u8) u32 {
+            for (machine.error_data, 1..) |d, id| if (std.mem.eql(u8, d.name, name)) return @intCast(id);
+            return error_undeclared;
         }
 
         fn jsonText(json: ?Json) host_mod.Data {

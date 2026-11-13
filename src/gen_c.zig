@@ -85,6 +85,8 @@ pub const Plan = struct {
     /// By operation.
     requests: []const Slot,
     results: []const Slot,
+    /// By `Machine.error_data`.
+    error_data: []const Slot,
     /// One line for each schema that crosses as JSON text, and why.
     fallbacks: []const []const u8,
 
@@ -120,6 +122,11 @@ pub fn plan(arena: Allocator, machine: m.Machine, diags: *Diagnostics) Error!Pla
         const result_origin = try join(arena, &.{ o.name, " result" });
         result.* = try p.slot(o.result, try join(arena, &.{ name, "_result" }), result_origin, without);
     }
+    const error_data = try arena.alloc(Slot, machine.error_data.len);
+    for (machine.error_data, error_data) |d, *slot| {
+        const name = try join(arena, &.{ try ident(arena, d.name), "_data" });
+        slot.* = try p.slot(d.schema, name, try join(arena, &.{ d.name, " data" }), .{ .json = null });
+    }
 
     var failed = false;
     for (p.types.items, 0..) |t, i| for (p.types.items[0..i]) |other| {
@@ -135,6 +142,7 @@ pub fn plan(arena: Allocator, machine: m.Machine, diags: *Diagnostics) Error!Pla
         .global_payloads = global_payloads,
         .requests = requests,
         .results = results,
+        .error_data = error_data,
         .fallbacks = p.fallbacks.items,
     };
 }
@@ -456,8 +464,8 @@ fn isOneOf(key: []const u8, list: []const []const u8) bool {
 pub fn emitZig(p: Plan, w: *Writer) Writer.Error!void {
     try w.writeAll(
         \\/// The C structs of the machine's schemas: what the params of a view, the
-        \\/// payload of an action and the payload and result of an effect cross the
-        \\/// C ABI as. `uim.cstruct` says how a schema becomes a struct.
+        \\/// payload of an action, the payload and result of an effect and the data
+        \\/// of an error cross the C ABI as. `uim.cstruct` says how a schema becomes a struct.
         \\pub const c = struct {
         \\
     );
@@ -636,7 +644,8 @@ const fixed_types =
     \\typedef struct $p_op_error {
     \\    const char *name;
     \\    const char *cause; /* NULL is the empty string */
-    \\    const char *data; /* JSON text; NULL is null */
+    \\    uint32_t error_id; /* the $P_ERROR_ constant of `name`; it says what `data` points to */
+    \\    const void *data; /* NULL is null */
     \\} $p_op_error;
     \\
     \\/* The outcome of a shell effect, for $p_resolve. */
@@ -694,8 +703,9 @@ const fixed_names = [_][]const u8{
 } ++ abi.function_names;
 
 const fixed_constants = [_][]const u8{
-    "EVENT_SHOWN",  "EVENT_REJECTED", "EVENT_FINISHED", "EVENT_FAILED",  "KIND_MAIN",     "KIND_DIALOG",
-    "KIND_FOLDOUT", "KIND_POPOVER",   "KIND_MENU",      "MODE_BLOCKING", "MODE_DETACHED", "MODE_CONCURRENT",
+    "EVENT_SHOWN",      "EVENT_REJECTED", "EVENT_FINISHED", "EVENT_FAILED",  "KIND_MAIN",     "KIND_DIALOG",
+    "KIND_FOLDOUT",     "KIND_POPOVER",   "KIND_MENU",      "MODE_BLOCKING", "MODE_DETACHED", "MODE_CONCURRENT",
+    "ERROR_UNDECLARED",
 };
 
 /// Writes the C header of the ABI that `abi.exportAll` exports under `prefix`
@@ -735,14 +745,15 @@ pub fn emitHeader(
         \\ * and a count `x_len`; the pointer must not be read when the count is 0.
         \\ * An enum is a uint32_t, a flag a uint8_t that is 0 or 1.
         \\ *
-        \\ * The params of a view, the payload of an action and the payload and the
-        \\ * result of an effect are `const void *`. What one points to is fixed per
-        \\ * view, action and operation, and written next to each below: a struct, JSON
-        \\ * text (a `const char *`), or nothing (NULL). In a struct, a property that
-        \\ * is not required or may be null has a `has_x` in front of it; with
-        \\ * `has_x` 0 the value is absent and `x` must not be read. Without a schema
-        \\ * a view has no params and an action no payload, and the payload and the
-        \\ * result of an effect are JSON text.
+        \\ * The params of a view, the payload of an action, the payload and the
+        \\ * result of an effect and the data of an error are `const void *`. What
+        \\ * one points to is fixed per view, action, operation and error name, and
+        \\ * written next to each below: a struct, JSON text (a `const char *`), or
+        \\ * nothing (NULL). In a struct, a property that is not required or may be
+        \\ * null has a `has_x` in front of it; with `has_x` 0 the value is absent
+        \\ * and `x` must not be read. Without a schema a view has no params and an
+        \\ * action no payload, and the payload and the result of an effect and the
+        \\ * data of an error are JSON text.
         \\ *
         \\
     , .{ source_name, prefix, prefix });
@@ -753,6 +764,7 @@ pub fn emitHeader(
     try h.count("payloads of actions", &.{all_payloads.items});
     try h.count("payloads of effects", &.{p.requests});
     try h.count("results of effects", &.{p.results});
+    try h.count("data of errors", &.{p.error_data});
     try w.print(
         \\ */
         \\#ifndef {0s}_UIM_H
@@ -793,14 +805,31 @@ pub fn emitHeader(
         try h.pointee(result);
         try w.writeAll(" */\n");
     }
+    try w.print(
+        \\}};
+        \\
+        \\/* The errors: `error_id` of {0s}_op_error, and what its `data` points to.
+        \\ * {1s}_ERROR_UNDECLARED is for a name the machine declares no data for. */
+        \\enum {{
+        \\    {1s}_ERROR_UNDECLARED = 0, /* data: JSON text */
+        \\
+    , .{ prefix, upper });
+    for (machine.error_data, p.error_data, 1..) |d, slot, i| {
+        const name = try join(arena, &.{ upper, "_ERROR_", try ident(arena, d.name) });
+        try h.declare(name, d.name);
+        try w.print("    {s} = {d}, /* data: ", .{ name, i });
+        try h.pointee(slot);
+        try w.writeAll(" */\n");
+    }
     try w.writeAll(
         \\};
         \\
         \\/* The structs. A `..._params` is the params of that view, a `..._request`
         \\ * and a `..._result` the payload and the result of that operation's effect,
-        \\ * and a `<view>_<action>_payload` the payload of that action in that view;
-        \\ * `global` stands for every view that has the global actions. An action
-        \\ * without a payload type here takes none: pass NULL. */
+        \\ * a `..._data` the data of that error, and a `<view>_<action>_payload` the
+        \\ * payload of that action in that view; `global` stands for every view that
+        \\ * has the global actions. An action without a payload type here takes
+        \\ * none: pass NULL. */
         \\
     );
     for (p.types) |t| try h.named(t);

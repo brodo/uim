@@ -241,7 +241,13 @@ pub fn emit(machine: m.Machine, plan: gen_c.Plan, source_name: []const u8, w: *W
     try e.target(machine.start);
     try w.writeAll(",\n.errors = ");
     try e.errorRoutes(machine.errors);
-    try w.writeAll(",\n.views = &.{\n");
+    try w.writeAll(",\n.error_data = &.{\n");
+    for (machine.error_data, plan.error_data) |d, slot| {
+        try w.print(".{{ .name = {f}, .schema = ", .{quoted(d.name)});
+        try e.schema(d.schema, slot);
+        try w.writeAll(" },\n");
+    }
+    try w.writeAll("},\n.views = &.{\n");
     for (machine.views, 0..) |v, i| try e.view(v, i);
     try w.writeAll("},\n.routes = &.{\n");
     for (machine.routes) |r| try e.route(r);

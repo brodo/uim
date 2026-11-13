@@ -40,6 +40,7 @@ python3 prototype/uim/uim.py check machine.json
 .comment = "…",
 .start = "Op.LoadAppState",
 .errors = { "*": "ErrorDialog" },
+.errorData = { … }, // JSON Schema of the data of each error name
 .state = { … }, // JSON Schema of the live state
 .defs = { … }, // reusable JSON Schemas, e.g. payloads
 .global = { … }, // actions
@@ -60,6 +61,7 @@ python3 prototype/uim/uim.py check machine.json
   and shortcuts
 - `invariants` (optional): Conditions that must hold after every message (section 7.1)
 - `errors` (optional): Default error routing for all operations
+- `errorData` (optional): JSON Schema of the data an error carries, by error name (section 5.3)
 - `$defs` (optional): Reusable JSON Schemas, referenced as `{ "$ref": "#/$defs/Name" }`. The file
   spells the key `.defs` (section 1.1)
 - `comment` (optional): Documentation. It is part of the machine, unlike a `//` comment
@@ -73,8 +75,8 @@ who chose the keys:
   action, `requires`, a route, a case, an operation, a task, an invariant and the
   `.{ .replace = "X" }` target. The root is a struct too, written without its braces.
 - **A dictionary, `{ "key": value }`,** is a map whose keys the machine chooses: `views`,
-  `actions`, `global`, `routes`, `operations`, `tasks`, `invariants`, `errors` and an action's
-  constant `params`. JSON Schemas and conditions are dictionaries all the way down, so they read
+  `actions`, `global`, `routes`, `operations`, `tasks`, `invariants`, `errors`, `errorData` and
+  an action's constant `params`. JSON Schemas and conditions are dictionaries all the way down, so they read
   as they do in JSON.
 
 ```ziggy
@@ -405,6 +407,27 @@ A detached operation's origin view may be gone when it ends, so the checker rest
 (section 9): its `then` can't lead to another blocking or detached operation, and its error
 routes, including the top-level `errors`, can't be `back`, `home` or `.{ .replace = … }`.
 
+### 5.3 Error data
+
+```ziggy
+.errorData = {
+    "Sync.Conflict": { "$ref": "#/$defs/NoteId" },
+},
+```
+
+An error may carry data for the app core's `apply_error`, such as the note a sync conflict is
+about. `errorData` declares its JSON Schema once per error name, because an error name such as
+`Auth.Required` is raised by many operations and means one shape of data in the whole machine.
+
+- **Checking.** The runtime checks the data of an error whose name is declared when it arrives:
+  from the executor on `resolve`, or from the app core's `prepare`. Data that doesn't match,
+  including none, is a bug in whoever raised it: the failure becomes the error `Internal`, as a
+  result that doesn't match its schema does.
+- **Undeclared names.** An error whose name `errorData` doesn't declare may carry any data,
+  unchecked.
+- **The runtime's own errors** carry no data, so `errorData` can't declare `Internal`, `Busy`,
+  `Superseded` or `Cancelled`.
+
 ## 6. Conditions
 
 A condition is a dictionary. It is either a **comparison** or a **combinator**.
@@ -523,8 +546,10 @@ listed under `state.properties.forms.properties`.
 - An invariant reads a variable that isn't in the state schema, or one that isn't available to it.
 - A detached operation's `then` leads to a blocking or detached operation, or one of its error
   routes closes a view (section 5.2).
-- A `$ref` in a schema (`state`, a payload, `params`, or an operation's `request` or `result`)
-  can't be resolved.
+- A `$ref` in a schema (`state`, a payload, `params`, an operation's `request` or `result`, or
+  error data) can't be resolved.
+- An error name in `errorData` isn't a PascalCase dotted name, or is one the runtime or the host
+  raises itself (section 5.3).
 - A schema uses a keyword the runtime's validator doesn't check. The validator checks `type`,
   `const`, `enum`, `properties`, `required`, `additionalProperties`, `propertyNames`, `items`,
   `minItems`, `minLength`, `minimum`, `maximum`, `minProperties`, `maxProperties`, `anyOf` and
@@ -619,6 +644,6 @@ The hooks:
 - `slice(frame, list, offset, limit)`: raises `NoSuchList` if the view has no such list
 
 The [Zig library](../README.md) implements this contract in Zig names. Over its C ABI the
-params of a view, the payload of an action and the `request` and `result` of an operation are C
-structs made of their schemas. [architecture.md](architecture.md), section 6.5, says what a
+params of a view, the payload of an action, the `request` and `result` of an operation and the
+data of an error that `errorData` declares are C structs made of their schemas. [architecture.md](architecture.md), section 6.5, says what a
 schema may hold to become a struct; the values of any other schema are JSON text.

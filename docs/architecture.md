@@ -299,8 +299,8 @@ and timers. `abi.exportAll(Project, "app")` exports them under a prefix, here `a
 is compiled into the core, so the shell doesn't pass it.
 
 The shells get the ABI as one C header, which `uim-gen --header --prefix=app` writes from the
-machine file. It declares the functions, the event structs, a constant for every view and
-operation, and a struct for every schema that has one. These are its parts that are the same for
+machine file. It declares the functions, the event structs, a constant for every view, operation
+and error name with declared data, and a struct for every schema that has one. These are its parts that are the same for
 every machine:
 
 ```c
@@ -335,7 +335,8 @@ typedef struct app_failed { const char *error; const char *cause; } app_failed;
 typedef struct app_op_error {
     const char *name;              // selects the error route
     const char *cause;             // NULL is the empty string
-    const char *data;              // JSON text; NULL is null
+    uint32_t error_id;             // the APP_ERROR_ constant of `name`; it says what `data` points to
+    const void *data;              // NULL is null
 } app_op_error;
 typedef struct app_outcome {
     const app_op_error *error;     // NULL if the effect succeeded
@@ -372,8 +373,9 @@ void  app_free (app_core *, char *);                                          //
 ```
 
 And these come from the machine, here for a view `NoteContextMenu` whose params are
-`$defs.NoteId`, an action `notes.item.select` with the same payload, and an operation
-`Op.CopyToClipboard` with a `request` schema and no `result`:
+`$defs.NoteId`, an action `notes.item.select` with the same payload, an operation
+`Op.CopyToClipboard` with a `request` schema and no `result`, and an error `Sync.Conflict` whose
+data is `$defs.NoteId`:
 
 ```c
 enum {
@@ -385,6 +387,11 @@ enum {
     APP_OP_Op_CopyToClipboard = 0,   /* payload: app_Op_CopyToClipboard_request; result: JSON text */
     …
 };
+enum {
+    APP_ERROR_UNDECLARED = 0,        /* data: JSON text */
+    APP_ERROR_Sync_Conflict = 1,     /* data: app_Sync_Conflict_data */
+    …
+};
 
 /* $defs.NoteId */
 typedef struct app_NoteId { const char *id; } app_NoteId;
@@ -394,28 +401,33 @@ typedef app_NoteId app_NoteContextMenu_params;
 typedef app_NoteId app_NotesView_notes_item_select_payload;
 /* Op.CopyToClipboard request */
 typedef struct app_Op_CopyToClipboard_request { const char *text; } app_Op_CopyToClipboard_request;
+/* Sync.Conflict data */
+typedef app_NoteId app_Sync_Conflict_data;
 ```
 
 - **Layout.** A string is UTF-8 and ends with a zero byte. An array is a pointer `x` and a count
   `x_len`; the pointer must not be read when the count is 0. What can be absent is a `NULL`
   pointer. An enum is a `uint32_t`, a flag a `uint8_t` that is 0 or 1.
 - **Events** are an `app_event`: `shown`, `rejected`, `finished` or `failed`.
-- **Values with a schema.** The machine has a schema for four kinds of values: the params of a
-  view, the payload of an action, the payload of an effect (the operation's `request`) and its
-  result. Each crosses as a `const void *`. What it points to is fixed per view, action and
-  operation, and the header says it next to each `APP_VIEW_` and `APP_OP_` constant:
+- **Values with a schema.** The machine has a schema for five kinds of values: the params of a
+  view, the payload of an action, the payload of an effect (the operation's `request`), its
+  result, and the data of an error whose name the machine's `errorData` declares. Each crosses as
+  a `const void *`. What it points to is fixed per view, action, operation and error name, and
+  the header says it next to each `APP_VIEW_`, `APP_OP_` and `APP_ERROR_` constant:
   - a struct, if the schema is one that becomes a struct (below)
   - JSON text, a `const char *`, if the schema is not. The whole value is then text, never a part
     of it, and `uim-gen` prints a note that names the schema and the reason
   - without a schema, `NULL` for the params of a view and the payload of an action, since there is
-    nothing to pass, and JSON text for the payload and the result of an effect, since they may be
-    anything
+    nothing to pass, and JSON text for the payload and the result of an effect and the data of an
+    error, since they may be anything
 - **Ids.** `view_id` and `op_id` are the indices of the view and the operation in the machine. A
   shell reads `params` by the `view_id` of the event and an effect's `payload` by its `op_id`. It
   passes the `view_id` back with `app_send`, where it and the action name select the payload's
-  type, and the `op_id` back with `app_resolve`, where it selects the result's type. An action
-  sent for another view than the top one is rejected. A request resolved with an unknown `op_id`
-  or without an outcome fails as `Internal`.
+  type, and the `op_id` back with `app_resolve`, where it selects the result's type. An error's
+  `error_id` is one more than the index of its name in `errorData`, or `APP_ERROR_UNDECLARED` (0)
+  for a name without declared data; it selects the type of the error's `data`. An action sent for
+  another view than the top one is rejected. A request resolved with an unknown `op_id`, without
+  an outcome, or with an `error_id` that isn't the one of the error's name fails as `Internal`.
 - **Structs from schemas.** A schema becomes a struct if it is an object, directly or through a
   `$ref` to `#/$defs/Name`, and holds nothing but what this list names:
   - an object with `properties` is a struct with one field per property, in the order of
@@ -437,12 +449,11 @@ typedef struct app_Op_CopyToClipboard_request { const char *text; } app_Op_CopyT
   checks them. Anything else (`anyOf`, `additionalProperties` as a schema, an object without
   `properties`, …) makes the whole value JSON text.
 - **Names.** A struct is called after what it is for: `<view>_params`,
-  `<view>_<action>_payload` (`global_<action>_payload` for a global action), `<operation>_request`
-  and `<operation>_result`, or after its definition in `$defs`. A character that can't be part of
+  `<view>_<action>_payload` (`global_<action>_payload` for a global action), `<operation>_request`,
+  `<operation>_result` and `<error>_data`, or after its definition in `$defs`. A character that can't be part of
   a C identifier becomes `_`. Two schemas that need the same C name fail the generation.
-- **JSON text.** The machine has no schema for the view model, the subject of an effect, the data
-  of an error, the fields of `app_edit`, the data of `app_notify` and what `app_slice` returns.
-  They are UTF-8 JSON text.
+- **JSON text.** The machine has no schema for the view model, the subject of an effect, the fields
+  of `app_edit`, the data of `app_notify` and what `app_slice` returns. They are UTF-8 JSON text.
 - **Memory.** What a callback is passed, and everything that points to, is valid only during the
   callback; the shell copies what it keeps. What a function is passed, and everything that points
   to, is copied before the function returns. The string `app_slice` returns belongs to the shell
@@ -454,7 +465,7 @@ typedef struct app_Op_CopyToClipboard_request { const char *text; } app_Op_CopyT
 - **Into the core.** A struct a function is passed is read into a `std.json.Value` before the
   function returns (`cstruct.read`). From there it goes the way of JSON text: the runtime checks
   it against its schema, so a struct that breaks a `minimum`, names an enum value out of range or
-  holds a `NULL` string is refused like any other invalid payload or result.
+  holds a `NULL` string is refused like any other invalid payload, result or error data.
 - **Inside the core** nothing is a struct. The runtime, the `App` hooks and the executors work on
   `std.json.Value`; structs exist only at the ABI.
 - **A machine loaded at run time** rather than generated has no struct layouts, so every value

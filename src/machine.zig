@@ -15,6 +15,10 @@ pub const Machine = struct {
     start: Target,
     /// Error routes that apply to every operation, after its own.
     errors: []const ErrorRoute,
+    /// The schema of each error name's data, from the top-level `errorData`.
+    /// An error's id on the C ABI is its index here plus one; 0 is an error
+    /// without declared data.
+    error_data: []const ErrorData = &.{},
     views: []const View,
     routes: []const Route,
     operations: []const Operation,
@@ -112,6 +116,11 @@ pub const Task = struct {
 pub const Invariant = struct {
     name: []const u8,
     holds: Condition,
+};
+
+pub const ErrorData = struct {
+    name: []const u8,
+    schema: Schema,
 };
 
 pub const ErrorRoute = struct {

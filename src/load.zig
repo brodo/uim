@@ -121,12 +121,14 @@ const Shape = enum {
     invariants,
     /// `errors`: error names to targets.
     error_routes,
+    /// `errorData`: error names to schemas.
+    error_data,
 
     fn isStruct(s: Shape) ?bool {
         return switch (s) {
             .unknown, .cases => null,
             .root, .view, .requires, .action, .route, .case, .operation, .task, .invariant, .target => true,
-            .data, .views, .actions, .routes, .operations, .tasks, .invariants, .error_routes => false,
+            .data, .views, .actions, .routes, .operations, .tasks, .invariants, .error_routes, .error_data => false,
         };
     }
 
@@ -142,12 +144,13 @@ const Shape = enum {
             .tasks => return .task,
             .invariants => return .invariant,
             .error_routes => return .target,
+            .error_data => return .data,
             .cases => return .unknown,
             .root => &.{
-                .{ "state", .data },            .{ "$defs", .data },     .{ "start", .target },
-                .{ "errors", .error_routes },   .{ "global", .actions }, .{ "views", .views },
-                .{ "routes", .routes },         .{ "tasks", .tasks },    .{ "operations", .operations },
-                .{ "invariants", .invariants },
+                .{ "state", .data },            .{ "$defs", .data },           .{ "start", .target },
+                .{ "errors", .error_routes },   .{ "global", .actions },       .{ "views", .views },
+                .{ "routes", .routes },         .{ "tasks", .tasks },          .{ "operations", .operations },
+                .{ "invariants", .invariants }, .{ "errorData", .error_data },
             },
             .view => &.{ .{ "params", .data }, .{ "requires", .requires }, .{ "actions", .actions } },
             .requires => &.{ .{ "holds", .data }, .{ "otherwise", .target } },
@@ -294,9 +297,13 @@ const Namespace = enum {
 const NameRef = struct { ns: Namespace, index: usize };
 
 const top_level_keys = [_][]const u8{
-    "format",     "comment", "start", "state",  "$defs", "errors",
-    "invariants", "global",  "views", "routes", "tasks", "operations",
+    "format",     "comment",    "start",  "state", "$defs",  "errors",
+    "errorData",  "invariants", "global", "views", "routes", "tasks",
+    "operations",
 };
+
+/// The errors the runtime and the host raise themselves. They carry no data.
+pub const own_errors = [_][]const u8{ "Internal", "Busy", "Superseded", "Cancelled" };
 const view_keys = [_][]const u8{ "kind", "comment", "form", "global", "params", "requires", "actions" };
 const action_keys = [_][]const u8{ "do", "then", "when", "validForm", "payload", "params", "drop", "comment" };
 const route_keys = [_][]const u8{ "comment", "cases", "otherwise" };
@@ -394,6 +401,7 @@ const Loader = struct {
         l.defs = try l.objectAt(top, "$defs", "$", false);
         const global = try l.objectAt(top, "global", "$", false);
         const errors = try l.objectAt(top, "errors", "$", false);
+        const error_data = try l.objectAt(top, "errorData", "$", false);
         var state = top.get("state") orelse blk: {
             try l.fail("missing \"state\"", .{}, "$");
             break :blk Value{ .object = .empty };
@@ -417,6 +425,7 @@ const Loader = struct {
             result.start = try l.target(start, "$.start");
         } else try l.fail("missing \"start\"", .{}, "$");
         result.errors = try l.errorMap(errors, "$.errors");
+        result.error_data = try l.errorData(error_data);
 
         const views = try l.arena.alloc(m.View, l.views.count());
         for (views, l.views.keys(), l.views.values()) |*v, name, value| v.* = try l.view(name, value);
@@ -763,6 +772,26 @@ const Loader = struct {
             .target = try l.target(target_value, try l.sub(at, name)),
         };
         return result;
+    }
+
+    fn errorData(l: *Loader, map: ObjectMap) Error![]const m.ErrorData {
+        var list: std.ArrayList(m.ErrorData) = .empty;
+        for (map.keys(), map.values()) |name, v| {
+            if (!isName(name)) {
+                try l.fail("\"{s}\" is not a PascalCase dotted name", .{name}, "$.errorData");
+                continue;
+            }
+            const own = for (own_errors) |e| {
+                if (std.mem.eql(u8, e, name)) break true;
+            } else false;
+            if (own) {
+                try l.fail("{s} is raised by the runtime or the host, without data", .{name}, "$.errorData");
+                continue;
+            }
+            const s = try l.schema(v, try l.sub("$.errorData", name)) orelse continue;
+            try list.append(l.arena, .{ .name = name, .schema = s });
+        }
+        return list.items;
     }
 
     fn target(l: *Loader, v: Value, at: []const u8) Error!m.Target {

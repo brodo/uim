@@ -25,7 +25,9 @@ const load = @import("load.zig");
 pub const max_steps = 1000;
 
 /// A failed operation. `name` selects the error route, e.g. "Git.MergeConflict".
-/// `data` reaches `App.applyError`, e.g. the status a conflict left behind.
+/// `data` reaches `App.applyError`, e.g. the status a conflict left behind. If
+/// the machine declares a schema for `name` in `errorData`, an error from an
+/// executor or from `App.prepare` whose data doesn't match it becomes `Internal`.
 pub const OpError = struct {
     name: []const u8,
     cause: []const u8 = "",
@@ -274,6 +276,8 @@ const Compiled = struct {
     op_params: []const Value,
     op_request: []const ?Value,
     op_result: []const ?Value,
+    /// By `Machine.error_data`.
+    error_data: []const Value,
 };
 
 /// A request in flight, with what the machine needs when it ends.
@@ -646,7 +650,7 @@ pub const Runtime = struct {
             return rt.settle(call, .null, try internal(a, e));
         };
         switch (prepared) {
-            .fail => |err| return rt.settle(call, .null, err),
+            .fail => |err| return rt.settle(call, .null, try rt.checkError(op, err)),
             .none => return rt.settle(call, .null, null),
             .request => |payload| {
                 if (try rt.checkIo(.request, op, payload)) |err| return rt.settle(call, .null, err);
@@ -666,7 +670,7 @@ pub const Runtime = struct {
             defer rt.freeBox(box);
             const call = &box.request.call;
             return switch (outcome) {
-                .failure => |err| rt.settle(call, .null, err),
+                .failure => |err| rt.settle(call, .null, try rt.checkError(call.op, err)),
                 .result => |result| rt.settle(call, result, try rt.checkIo(.result, call.op, result)),
             };
         }
@@ -676,7 +680,7 @@ pub const Runtime = struct {
         defer rt.freeBox(box);
         const call = &box.request.call;
         var err: ?OpError = switch (outcome) {
-            .failure => |e| e,
+            .failure => |e| try rt.checkError(call.op, e),
             .result => |result| try rt.checkIo(.result, call.op, result),
         };
         if (err == null) {
@@ -840,7 +844,8 @@ pub const Runtime = struct {
             return event;
         };
         switch (prepared) {
-            .fail => |err| {
+            .fail => |raised| {
+                const err = try rt.checkError(op, raised);
                 const copy: OpError = .{ .name = try a.dupe(u8, err.name), .cause = try a.dupe(u8, err.cause) };
                 return try rt.onError(op, copy, null, action, payload, params);
             },
@@ -1160,6 +1165,21 @@ pub const Runtime = struct {
         }) };
     }
 
+    /// `err`, or the error `Internal` if its data doesn't match the schema
+    /// the machine declares for its name.
+    fn checkError(rt: *Runtime, op: m.Index, err: OpError) Allocator.Error!OpError {
+        const index = for (rt.machine.error_data, 0..) |d, i| {
+            if (std.mem.eql(u8, d.name, err.name)) break i;
+        } else return err;
+        const a = rt.scratch.allocator();
+        var problems: json.Problems = .{ .arena = a };
+        try json.validate(&problems, rt.compiled.error_data[index], err.data, rt.compiled.doc, "data");
+        if (problems.ok()) return err;
+        return .{ .name = "Internal", .cause = try a.print("{s} {s}: its data does not match its schema: {s}", .{
+            rt.machine.operations[op].name, err.name, try problems.summary(3),
+        }) };
+    }
+
     fn inFlight(rt: *Runtime, request_id: u64) Error!?*const Request {
         if (rt.background.get(request_id)) |b| return &b.request;
         if (rt.pending) |p| if (p.request.call.id == request_id) return &p.request;
@@ -1257,6 +1277,10 @@ fn compile(a: Allocator, machine: *const m.Machine) !Compiled {
         res.* = if (o.result) |s| try std.json.parseFromSliceLeaky(Value, a, s.json, .{}) else null;
     }
 
+    const error_data = try a.alloc(Value, machine.error_data.len);
+    for (error_data, machine.error_data) |*out, d|
+        out.* = try std.json.parseFromSliceLeaky(Value, a, d.schema.json, .{});
+
     const view_actions = try a.alloc([]const ActionInfo, machine.views.len);
     for (view_actions, machine.views) |*out, v| {
         var list: std.ArrayList(ActionInfo) = .empty;
@@ -1281,6 +1305,7 @@ fn compile(a: Allocator, machine: *const m.Machine) !Compiled {
         .op_params = op_params,
         .op_request = op_request,
         .op_result = op_result,
+        .error_data = error_data,
     };
 }
 

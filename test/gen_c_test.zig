@@ -72,6 +72,8 @@ const Machine = struct {
     /// More actions of `Home`, and more views.
     actions: []const u8 = "",
     views: []const u8 = "",
+    /// The top-level `errorData`.
+    error_data: []const u8 = "{}",
 };
 
 fn generate(machine: Machine) !Output {
@@ -90,7 +92,8 @@ fn generateFor(machine: Machine, prefix: []const u8) !Output {
         \\.views = {{ "Home": .{{ .kind = "main", {s} .actions = {{
         \\  "go": .{{ .do = "Op.Run", {s} }} {s} }} }} {s} }},
         \\.operations = {{ "Op.Run": .{{ .then = "stay", {s} {s} }} }},
-        \\.errors = {{"*": "stay"}}
+        \\.errors = {{"*": "stay"}},
+        \\.errorData = {s}
     , .{
         machine.defs,
         if (machine.params) |s| try a.print(".params = {s},", .{s}) else "",
@@ -99,6 +102,7 @@ fn generateFor(machine: Machine, prefix: []const u8) !Output {
         machine.views,
         if (machine.request) |s| try a.print(".request = {s},", .{s}) else "",
         if (machine.result) |s| try a.print(".result = {s},", .{s}) else "",
+        machine.error_data,
     }));
 
     var diags: gen.Diagnostics = .init(gpa);
@@ -483,6 +487,18 @@ test "two schemas that need the same C name fail the generation" {
             .{ .defs = "{'event': " ++ one ++ "}", .request = "{'$ref': '#/$defs/event'}" },
             "the ABI and $defs.event both make the C name t_event",
         },
+        .{
+            .{ .error_data = "{'UNDECLARED': {}}" },
+            "the ABI and UNDECLARED both make the C name T_ERROR_UNDECLARED",
+        },
+        .{
+            .{
+                .defs = "{'E_A_data': " ++ one ++ "}",
+                .request = "{'$ref': '#/$defs/E_A_data'}",
+                .error_data = "{'E.A': " ++ one ++ "}",
+            },
+            "$defs.E_A_data and E.A data both make the C type E_A_data",
+        },
     };
     for (cases) |case| {
         var out = try generate(case[0]);
@@ -506,4 +522,22 @@ test "the prefix is a C identifier" {
     try out.has("void my_App_send(my_App_core *core, uint64_t revision, uint32_t view_id, const char *action,");
     try out.lacks("$p");
     try out.lacks("$P");
+}
+
+test "the data of an error is a struct, selected by an error id" {
+    var out = try generate(.{
+        .defs = "{'Conflict': {'type': 'object', 'properties': " ++
+            "{'files': {'type': 'array', 'items': {'type': 'string'}}}}}",
+        .error_data = "{'Git.MergeConflict': {'$ref': '#/$defs/Conflict'}, 'Git.Odd': {'type': 'string'}}",
+    });
+    defer out.deinit();
+    try expectEqualStrings("", out.problems);
+    try expectEqualStrings("Git.Odd data: is not an object", out.notes);
+    try out.has(" * data of errors: 1 as structs, 1 as JSON text because of their schema, 0 without a schema\n");
+    try out.has("    T_ERROR_UNDECLARED = 0, /* data: JSON text */\n");
+    try out.has("    T_ERROR_Git_MergeConflict = 1, /* data: t_Git_MergeConflict_data */\n");
+    try out.has("    T_ERROR_Git_Odd = 2, /* data: JSON text (Git.Odd data: is not an object) */\n");
+    try out.has("typedef t_Conflict t_Git_MergeConflict_data;\n");
+    try out.zigHas(".{ .name = \"Git.MergeConflict\", .schema = .{ .json = ");
+    try out.zigHas(", .layout = &layouts.Conflict");
 }

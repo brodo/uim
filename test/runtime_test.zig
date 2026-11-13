@@ -49,6 +49,8 @@ const World = struct {
     /// The hook with this name fails with error.Boom.
     boom: []const u8 = "",
     prepare_fails: ?OpError = null,
+    /// The data of the last error `applyError` got, as JSON text.
+    error_data: []const u8 = "",
 
     fn init(a: Allocator) !World {
         return .{ .a = a, .live = try parse(a, "{\"ok\": true, \"forms\": {}}") };
@@ -90,6 +92,7 @@ const World = struct {
     pub fn applyError(w: *World, call: *const OpCall, err: OpError) !void {
         try w.check("applyError");
         try w.applied.append(w.a, try w.a.print("{s} {s}", .{ call.op_name, err.name }));
+        w.error_data = try w.a.print("{f}", .{std.json.fmt(err.data, .{})});
     }
 
     pub fn onProgress(w: *World, _: *const OpCall, _: Value) !void {
@@ -1202,4 +1205,67 @@ test "the host runs requests the machine doesn't wait for" {
     try expectEqualStrings("Rejected", ev.@"error".?.name);
     try expectEqual(1, s.world.calls.items.len);
     try expectEqualStrings("Op.Push", s.world.calls.items[0].op);
+}
+
+// ---- error data ----
+
+const error_data = doc(
+    \\.defs = {"Conflict": {"type": "object", "required": ["files"],
+    \\    "properties": {"files": {"type": "array", "items": {"type": "string"}}}}},
+    \\.errorData = {"E.Conflict": {"$ref": "#/$defs/Conflict"}},
+    \\.views = {"Home": .{ .kind = "main", .actions = {"go": .{ .do = "Op.Go" }} },
+    \\          "Conflicts": .{ .kind = "dialog", .actions = {"close": .{ .do = "back" }} },
+    \\          "Err": .{ .kind = "dialog", .actions = {"close": .{ .do = "back" }} }},
+    \\.operations = {"Op.Go": .{ .then = "stay", .errors = {"E.Conflict": "Conflicts"} }, "Op.Bg": .{ .then = "stay" }},
+    \\.errors = {"*": "Err"},
+    \\.tasks = {"Tick": .{ .op = "Op.Bg" }}
+);
+
+test "the data of an error is checked against the schema of its name" {
+    const s = try Session.create(error_data);
+    defer s.destroy();
+    _ = try s.rt.start();
+    var id = (try requested(try s.send("go", null))).call.id;
+    const conflict = (try s.json("{\"files\": [\"a.txt\"]}")).?;
+    var ev = try shown(try s.rt.resolve(id, .{ .failure = .{ .name = "E.Conflict", .data = conflict } }));
+    try expectEqualStrings("Conflicts", ev.view);
+    try expectEqualStrings("{\"files\":[\"a.txt\"]}", s.world.error_data);
+    _ = try s.send("close", null);
+
+    // Data that doesn't match is an executor bug.
+    id = (try requested(try s.send("go", null))).call.id;
+    const wrong = (try s.json("{\"files\": 3}")).?;
+    ev = try shown(try s.rt.resolve(id, .{ .failure = .{ .name = "E.Conflict", .data = wrong } }));
+    try expectEqualStrings("Err", ev.view);
+    try expectEqualStrings("Internal", ev.@"error".?.name);
+    try expectContains(ev.@"error".?.cause, "Op.Go E.Conflict: its data does not match its schema");
+    try expectEqualStrings("Op.Go Internal", s.world.applied.items[1]);
+    _ = try s.send("close", null);
+
+    // So is no data.
+    id = (try requested(try s.send("go", null))).call.id;
+    try expectEqualStrings("Internal", (try shown(try s.resolveErr(id, "E.Conflict"))).@"error".?.name);
+    _ = try s.send("close", null);
+
+    // An error without declared data may carry any.
+    id = (try requested(try s.send("go", null))).call.id;
+    ev = try shown(try s.rt.resolve(id, .{ .failure = .{ .name = "E.Other", .data = .{ .integer = 42 } } }));
+    try expectEqualStrings("E.Other", ev.@"error".?.name);
+    try expectEqualStrings("42", s.world.error_data);
+}
+
+test "the data of an error from prepare or from a task is checked too" {
+    const s = try Session.create(error_data);
+    defer s.destroy();
+    _ = try s.rt.start();
+    s.world.prepare_fails = .{ .name = "E.Conflict", .data = .{ .integer = 1 } };
+    const ev = try shown(try s.send("go", null));
+    try expectEqualStrings("Err", ev.view);
+    try expectEqualStrings("Internal", ev.@"error".?.name);
+    _ = try s.send("close", null);
+
+    s.world.prepare_fails = null;
+    const id = (try requested(try s.task("Tick"))).call.id;
+    _ = try shown(try s.rt.resolve(id, .{ .failure = .{ .name = "E.Conflict", .data = .{ .integer = 1 } } }));
+    try expectEqualStrings("Op.Bg Internal", s.world.applied.items[s.world.applied.items.len - 1]);
 }

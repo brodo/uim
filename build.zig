@@ -49,6 +49,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = headerOf(b, gen_exe, "typed.h", typed_file, "t", &.{
             "uim-gen: note: JSON text: Home \"loose\" payload.any: \"anyOf\" has no C type",
             "uim-gen: note: JSON text: $defs.Tree.children[]: $defs.Tree refers to itself, which has no C type",
+            "uim-gen: note: JSON text: Pick.Odd data: is not an object",
         }),
         .target = target,
         .optimize = optimize,

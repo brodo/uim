@@ -909,8 +909,11 @@ test "the event structs are laid out as C lays them out" {
     try expectEqual(.{ word, 2 * word }, .{ @offsetOf(abi.Failed, "cause"), @sizeOf(abi.Failed) });
     try expectEqual(.{ word, 2 * word }, .{ @offsetOf(abi.Outcome, "result"), @sizeOf(abi.Outcome) });
     try expectEqual(
-        .{ word, 2 * word, 3 * word },
-        .{ @offsetOf(abi.OpError, "cause"), @offsetOf(abi.OpError, "data"), @sizeOf(abi.OpError) },
+        .{ word, 2 * word, 3 * word, 4 * word },
+        .{
+            @offsetOf(abi.OpError, "cause"), @offsetOf(abi.OpError, "error_id"),
+            @offsetOf(abi.OpError, "data"),  @sizeOf(abi.OpError),
+        },
     );
 }
 

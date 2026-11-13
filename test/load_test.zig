@@ -402,6 +402,40 @@ test "routes, operations, tasks and invariants" {
     });
 }
 
+test "error data" {
+    try expectProblems(&.{
+        .{ .machine = with(".errorData = []"), .problem = "$.errorData: must be an object" },
+        .{
+            .machine = with(".errorData = {\"git.conflict\": {}}"),
+            .problem = "$.errorData: \"git.conflict\" is not a PascalCase dotted name",
+        },
+        .{
+            .machine = with(".errorData = {\"*\": {}}"),
+            .problem = "$.errorData: \"*\" is not a PascalCase dotted name",
+        },
+        .{
+            .machine = with(".errorData = {\"Cancelled\": {}}"),
+            .problem = "$.errorData: Cancelled is raised by the runtime or the host, without data",
+        },
+        .{
+            .machine = with(".errorData = {\"Internal\": {}}"),
+            .problem = "$.errorData: Internal is raised by the runtime or the host, without data",
+        },
+        .{
+            .machine = with(".errorData = {\"E.A\": 1}"),
+            .problem = "$.errorData.E.A: must be a JSON Schema object",
+        },
+        .{
+            .machine = with(".errorData = {\"E.A\": {\"$ref\": \"#/$defs/Gone\"}}"),
+            .problem = "$.errorData.E.A: can't resolve $ref \"#/$defs/Gone\"",
+        },
+        .{
+            .machine = with(".errorData = {\"E.A\": {\"pattern\": \"x\"}}"),
+            .problem = "$.errorData.E.A: \"pattern\" is not supported in schemas",
+        },
+    });
+}
+
 test "every problem of a file is reported, not only the first" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
@@ -473,6 +507,14 @@ test "an object is written as a struct or a dictionary, as the format says" {
             .problem = "$.tasks.T: " ++ strct,
         },
         .{
+            .machine = with(".errorData = .{ .Conflict = {\"type\": \"object\"} }"),
+            .problem = "$.errorData: " ++ dict,
+        },
+        .{
+            .machine = with(".errorData = {\"E.A\": .{ .type = \"object\" }}"),
+            .problem = "$.errorData.E.A: " ++ dict,
+        },
+        .{
             .machine = with(".invariants = .{ .Safe = .{ .holds = {\"Variable\": \"$.ok\", \"IsPresent\": true} } }"),
             .problem = "$.invariants: " ++ dict,
         },
@@ -499,6 +541,7 @@ test "a well-formed machine becomes tables" {
     const machine = try load.load(arena, doc(
         \\.defs = {"Item": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}},
         \\.errors = {"E.Known": "Err", "*": "stay"},
+        \\.errorData = {"E.Known": {"$ref": "#/$defs/Item"}},
         \\.global = {"app.quit": .{ .do = "quit" }},
         \\.views = {
         \\  "Home": .{ .kind = "main", .global = true, .params = {"properties": {"id": {"type": "string"}}},
@@ -534,6 +577,9 @@ test "a well-formed machine becomes tables" {
     try expectEqualStrings("E.Known", machine.errors[0].error_name.?);
     try expectTarget(.{ .view = 2 }, machine.errors[0].target);
     try expect(machine.errors[1].error_name == null);
+    try expectEqual(1, machine.error_data.len);
+    try expectEqualStrings("E.Known", machine.error_data[0].name);
+    try expectEqualStrings("id", machine.error_data[0].schema.required[0]);
 
     const home_view = machine.views[0];
     try expect(home_view.global and home_view.kind == .main and home_view.form == null);

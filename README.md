@@ -61,7 +61,8 @@ steps, and each step only runs on a machine without problems so far:
 1. What a well-formed table needs: the structure of the file, name patterns, unique names,
    targets, conditions, forms, `then` only after an operation, `validForm` only with a form,
    `requires.otherwise`, task operations, `$ref`s, schema keywords the runtime's validator checks,
-   and the names the runtime reserves in the live state (`view`, `params`, `payload`, `error`).
+   the names the runtime reserves in the live state (`view`, `params`, `payload`, `error`), and
+   error data for the errors the runtime and the host raise themselves.
    Together with these: every variable of a condition is in the state schema or available where
    the condition stands, and an action only drops params its view declares.
 2. Every view, route and operation can be reached from `start` or a task.
@@ -83,6 +84,9 @@ single-threaded; the host runs the requests it hands out and reports back with `
   `onOpen`, `onClose`, `onExternal`. A hook returns an error instead of raising: in `prepare`,
   `apply` and `applyError` it is the error `Internal` of that operation, in any other hook it fails
   the machine. `prepare` returns a `Prepared`: a request payload, `none`, or an early `fail`.
+- **Error data.** An error from an executor or from `prepare` whose name `errorData` declares
+  carries data that matches that schema; otherwise it becomes `Internal`, as a result that doesn't
+  match its schema does.
 - **State check.** The runtime checks the live state against the machine's `state` schema each
   time it reads it. `Options.check_state` turns this on or off; it is on in debug builds unless
   set.
@@ -179,19 +183,21 @@ exports them as `app_create`, `app_send` and so on. `Project` declares `machine`
   `Rejected` or a `Failed`. Strings end with a zero byte, an array is a pointer and a count, an
   enum is a `u32` and a flag a `u8`.
 - **Values with a schema** (the params of a view, the payload of an action, the payload and the
-  result of an effect) are a `Shaped`, a `?*const anyopaque`. `abi.Slot` says what one points to:
-  the C struct of the schema, JSON text, or nothing. `Shown.view_id` and the `op_id` of the effect
-  callback are the indices of the view and the operation, which select the slot. `send` takes the
-  `view_id` and `resolve` the `op_id` and an `Outcome`.
+  result of an effect, and the data of an error that `errorData` declares) are a `Shaped`, a
+  `?*const anyopaque`. `abi.Slot` says what one points to: the C struct of the schema, JSON text,
+  or nothing. `Shown.view_id` and the `op_id` of the effect callback are the indices of the view
+  and the operation, which select the slot. `send` takes the `view_id` and `resolve` the `op_id`
+  and an `Outcome`. The `error_id` of an `OpError` is one more than the index of its name in
+  `errorData`, or `abi.error_undeclared`, and selects the slot of its data.
 - **Structs.** `uim-gen` makes a struct of a schema that is an object of strings, booleans,
   integers, numbers, string enums, nested objects, arrays of those and `$ref`s to `$defs`
   (`src/gen_c.zig`). A property that is not required or may be null has a `has_x` flag in front
   of it. A schema with anything else crosses as JSON text as a whole, and so does every schema of
   a machine that was loaded rather than generated.
 - **Without a schema**, a view has no params and an action no payload (null), and the payload and
-  the result of an effect are JSON text.
-- **JSON text**: the view model, the subject of an effect, the data of an error, the fields of
-  `edit`, the data of `notify` and what `slice` returns. The machine has no schema for them.
+  the result of an effect and the data of an error are JSON text.
+- **JSON text**: the view model, the subject of an effect, the fields of `edit`, the data of
+  `notify` and what `slice` returns. The machine has no schema for them.
 - **Memory.** What a callback is passed is valid only during the callback. It is written into
   buffers the core keeps and reuses (`abi.EventBuffer`, `cstruct.Buffer`), so a callback allocates
   nothing once they have grown. What a function is passed is copied before it returns: a struct
@@ -201,12 +207,13 @@ exports them as `app_create`, `app_send` and so on. `Project` declares `machine`
   executors work on `std.json.Value`.
 
 `uim-gen --header --prefix=<prefix> <machine.ziggy> <out.h>` writes the C header of that ABI:
-the functions, the event structs, `<PREFIX>_VIEW_*` and `<PREFIX>_OP_*` constants for `view_id`
-and `op_id`, and the structs of the machine's schemas. The prefix is the one passed to
-`exportAll`. Next to each constant the header says what the view's params and the operation's
-payload and result point to. For each schema that crosses as JSON text because of what it holds,
-`uim-gen` prints a note with the reason. The tests read the header with `translate-c` and compare
-the size and the field offsets of every struct, and the constants, with the Zig side.
+the functions, the event structs, `<PREFIX>_VIEW_*`, `<PREFIX>_OP_*` and `<PREFIX>_ERROR_*`
+constants for `view_id`, `op_id` and `error_id`, and the structs of the machine's schemas. The
+prefix is the one passed to `exportAll`. Next to each constant the header says what the view's
+params, the operation's payload and result, and the error's data point to. For each schema that
+crosses as JSON text because of what it holds, `uim-gen` prints a note with the reason. The tests
+read the header with `translate-c` and compare the size and the field offsets of every struct,
+and the constants, with the Zig side.
 
 ## Build
 
