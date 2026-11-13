@@ -5,6 +5,10 @@
 //!
 //! Indices (`u16`) point into the slices of the same `Machine`; the generated
 //! enums have the same order, so `@backingInt(View.X)` is the index of view X.
+//!
+//! The values a machine describes have types from the Ziggy schema file beside
+//! the machine file (`Machine.types`). Each `Schema` names one of them and
+//! carries the JSON Schema made from it, which the runtime checks values with.
 
 const cstruct = @import("cstruct.zig");
 
@@ -37,11 +41,51 @@ pub const Machine = struct {
     /// `form_names`, from the top-level `forms`. Null for a form it doesn't
     /// list, which takes no fields.
     form_fields: []const ?Schema,
-    /// JSON Schema of the live state, as JSON text. Its `$ref`s point into itself.
-    state_schema: []const u8,
-    /// The machine's `$defs`, as one JSON object. `$ref`s in every other schema
-    /// are JSON pointers into the machine file, such as `#/$defs/Path`.
+    /// The type of the live state.
+    state: Schema,
+    /// The JSON Schema of every type, by name, as one JSON object: the
+    /// machine's `$defs`. Every schema is a `$ref` into them, such as
+    /// `#/$defs/Path`.
     defs: []const u8,
+    /// The structs and unions of the types file, in its order. `Schema.type`
+    /// and `Type.named` are indices into it.
+    types: []const TypeDef = &.{},
+};
+
+/// A type expression of the types file.
+pub const Type = union(enum) {
+    bytes,
+    int,
+    float,
+    bool,
+    any,
+    /// A struct or union, by its index in `Machine.types`.
+    named: Index,
+    /// `?T`: may be null or left out.
+    optional: *const Type,
+    /// `[]T`
+    array: *const Type,
+    /// `{:}T`: a map from strings to values of the type.
+    dict: *const Type,
+};
+
+/// A struct or union of the types file.
+pub const TypeDef = struct {
+    name: []const u8,
+    /// Its doc comment, line by line, without the slashes.
+    doc: []const []const u8 = &.{},
+    body: union(enum) {
+        @"struct": []const Field,
+        /// A union whose cases carry no data, by case name.
+        @"enum": []const []const u8,
+    },
+};
+
+pub const Field = struct {
+    name: []const u8,
+    type: Type,
+    /// Its doc comment, line by line, without the slashes.
+    doc: []const []const u8 = &.{},
 };
 
 pub const Kind = enum {
@@ -164,15 +208,18 @@ pub const Target = union(enum) {
     replace: *const Target,
 };
 
-/// A JSON Schema, kept as JSON text for the runtime's validator, with what the
-/// runtime needs most often taken out of it.
+/// A type the machine names, with its JSON Schema, kept as JSON text for the
+/// runtime's validator, and what the runtime needs most often taken out of it.
 pub const Schema = struct {
+    /// The struct or union, by its index in `Machine.types`.
+    type: Index,
+    /// `{"$ref": "#/$defs/<name>"}`.
     json: []const u8,
     /// Property names of an object schema (after resolving a top-level `$ref`).
     properties: []const []const u8 = &.{},
     required: []const []const u8 = &.{},
     /// The C struct its values cross the C ABI as. Null if they cross as JSON
-    /// text: the schema is outside what `uim-gen` makes structs of, or the
+    /// text: the type is outside what `uim-gen` makes structs of, or the
     /// machine was loaded rather than generated.
     layout: ?*const cstruct.Struct = null,
 };

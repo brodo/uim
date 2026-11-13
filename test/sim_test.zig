@@ -15,12 +15,21 @@ const expectEqual = std.testing.expectEqual;
 const expectEqualStrings = std.testing.expectEqualStrings;
 
 const head =
-    \\.format = "ui-machine/1", .start = "Home",
-    \\.state = {"type": "object", "properties": {
-    \\  "ok": {"type": "boolean"},
-    \\  "forms": {"type": "object", "properties": {"F": {"type": "object"}}}}},
-    \\.forms = {"F": {"properties": {"title": {"type": "string"}, "amend": {"type": "boolean"}}}},
-    \\.notifications = {"watcher": {"type": "null"}},
+    \\.format = "ui-machine/1", .start = "Home", .state = "State",
+    \\.forms = {"F": "FFields"},
+    \\.notifications = {"watcher": "Watched"},
+;
+
+/// The types of every machine of the tests.
+const types =
+    \\$ = any
+    \\struct State { ok: bool, forms: Forms }
+    \\struct Forms { F: ?Form }
+    \\struct Form { values: {:}any, valid: bool }
+    \\struct FFields { title: ?bytes, amend: ?bool }
+    \\struct Watched {}
+    \\struct Pick { path: bytes, deep: ?bool, depth: ?int, tags: ?[]Tag }
+    \\union Tag { a, b }
 ;
 
 /// A main view, a dialog that runs a blocking operation, and a concurrent
@@ -50,9 +59,7 @@ const busy = head ++
     \\.views = {
     \\  "Home": .{ .kind = "main", .actions = {
     \\    "open": .{ .do = "Dlg" }, "ask": .{ .do = "Ask" }, "flip": .{ .do = "Op.Flip" },
-    \\    "pick": .{ .do = "Op.Pick", .payload = {"required": ["path"], "properties": {
-    \\       "path": {"type": "string"}, "deep": {"type": "boolean"}, "depth": {"type": "integer", "minimum": 1},
-    \\       "tags": {"type": "array", "items": {"enum": ["a", "b"]}}}} },
+    \\    "pick": .{ .do = "Op.Pick", .payload = "Pick" },
     \\    "slow": .{ .do = "Op.Slow" }, "push": .{ .do = "Op.Push" }, "q": .{ .do = "quit" }} },
     \\  "Dlg": .{ .kind = "dialog", .actions = {"run": .{ .do = "Op.Run" }, "close": .{ .do = "back" }} },
     \\  "Ask": .{ .kind = "dialog", .form = "F", .actions = {
@@ -154,7 +161,7 @@ const Core = struct {
 
     pub fn disturb(c: *Core, _: Allocator, random: std.Random) !?sim.Change {
         c.has_files = random.boolean();
-        return .{ .kind = "watcher" };
+        return .{ .kind = "watcher", .data = .{ .object = .empty } };
     }
 
     pub fn check(c: *Core, _: *const sim.Simulator, shown: *const rt_mod.Shown, problems: *sim.Problems) !void {
@@ -181,7 +188,7 @@ const Maker = struct {
         errdefer c.arena.deinit();
         var diags: uim.load.Diagnostics = .init(gpa);
         defer diags.deinit();
-        c.machine = uim.load.load(c.arena.allocator(), mk.machine, "test.ziggy", &diags) catch |e| {
+        c.machine = uim.load.load(c.arena.allocator(), mk.machine, types, "test.ziggy", &diags) catch |e| {
             for (diags.messages.items) |msg| std.debug.print("{s}\n", .{msg});
             return e;
         };

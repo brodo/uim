@@ -1,4 +1,4 @@
-//! Which schemas `uim-gen` makes C structs of, what it calls them, and what
+//! Which types `uim-gen` makes C structs of, what it calls them, and what
 //! it says about the others.
 
 const std = @import("std");
@@ -8,10 +8,9 @@ const gen = uim.gen;
 const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
 const expectEqualStrings = std.testing.expectEqualStrings;
-const expectError = std.testing.expectError;
 
 /// What `uim-gen` makes of a machine: the header for the prefix `t`, the
-/// notes about schemas that stay JSON text, and the problems.
+/// notes about values that stay JSON text, and the problems.
 const Output = struct {
     arena: std.heap.ArenaAllocator,
     header: []const u8 = "",
@@ -59,10 +58,11 @@ fn quoted(arena: Allocator, text: []const u8) ![]const u8 {
     return std.mem.replaceOwned(u8, arena, text, "'", "\"");
 }
 
-/// A machine with one view, `Home`, and one operation, `Op.Run`. In each
-/// part `'` stands for `"`.
+/// A machine with one view, `Home`, and one operation, `Op.Run`, and its
+/// types. In each part `'` stands for `"`; a type is named by its name.
 const Machine = struct {
-    defs: []const u8 = "{}",
+    /// The types besides the state's, in Ziggy schema.
+    types: []const u8 = "",
     /// The params of `Home`, if any.
     params: ?[]const u8 = null,
     /// The payload of the action `go` of `Home`, if any.
@@ -94,9 +94,7 @@ fn generateFor(machine: Machine, prefix: []const u8) !Output {
     errdefer out.deinit();
     const a = out.arena.allocator();
     const text = try quoted(a, try a.print(
-        \\.format = "ui-machine/1", .start = "Home",
-        \\.state = {{"type": "object", "properties": {{"forms": {{"properties": {{"F": {{}}}}}}}}}},
-        \\.defs = {s},
+        \\.format = "ui-machine/1", .start = "Home", .state = "State",
         \\.views = {{ "Home": .{{ .kind = "main", {s} {s} {s} .actions = {{
         \\  "go": .{{ .do = "Op.Run", {s} }} {s} }} }} {s} }},
         \\.operations = {{ "Op.Run": .{{ .then = "stay", {s} {s} {s} }} }},
@@ -105,20 +103,23 @@ fn generateFor(machine: Machine, prefix: []const u8) !Output {
         \\.notifications = {s},
         \\.forms = {s}
     , .{
-        machine.defs,
-        if (machine.params) |s| try a.print(".params = {s},", .{s}) else "",
-        if (machine.view_model) |s| try a.print(".viewModel = {s},", .{s}) else "",
+        if (machine.params) |s| try a.print(".params = '{s}',", .{s}) else "",
+        if (machine.view_model) |s| try a.print(".viewModel = '{s}',", .{s}) else "",
         if (machine.lists) |s| try a.print(".lists = {s},", .{s}) else "",
-        if (machine.payload) |s| try a.print(".payload = {s},", .{s}) else "",
+        if (machine.payload) |s| try a.print(".payload = '{s}',", .{s}) else "",
         machine.actions,
         machine.views,
-        if (machine.request) |s| try a.print(".request = {s},", .{s}) else "",
-        if (machine.result) |s| try a.print(".result = {s},", .{s}) else "",
-        if (machine.subject) |s| try a.print(".subject = {s},", .{s}) else "",
+        if (machine.request) |s| try a.print(".request = '{s}',", .{s}) else "",
+        if (machine.result) |s| try a.print(".result = '{s}',", .{s}) else "",
+        if (machine.subject) |s| try a.print(".subject = '{s}',", .{s}) else "",
         machine.error_data,
         machine.notifications,
         machine.forms,
     }));
+    const types = try a.print(
+        "$ = any\nstruct State {{ forms: Forms }}\nstruct Forms {{ F: ?{{:}}any }}\n{s}",
+        .{machine.types},
+    );
 
     var diags: gen.Diagnostics = .init(gpa);
     defer diags.deinit();
@@ -126,9 +127,10 @@ fn generateFor(machine: Machine, prefix: []const u8) !Output {
     defer notes.deinit();
     var header: std.Io.Writer.Allocating = .init(a);
     var zig: std.Io.Writer.Allocating = .init(a);
+    const source: gen.Source = .{ .machine = text, .types = types, .name = "test.ziggy" };
     const failed: ?gen.Error = blk: {
-        gen.generateHeader(gpa, text, "test.ziggy", prefix, &header.writer, &diags, &notes) catch |e| break :blk e;
-        gen.generate(gpa, text, "test.ziggy", &zig.writer, &diags) catch |e| break :blk e;
+        gen.generateHeader(gpa, source, prefix, &header.writer, &diags, &notes) catch |e| break :blk e;
+        gen.generate(gpa, source, &zig.writer, &diags) catch |e| break :blk e;
         break :blk null;
     };
     out.header = header.written();
@@ -139,68 +141,62 @@ fn generateFor(machine: Machine, prefix: []const u8) !Output {
     return out;
 }
 
-test "every kind of schema that has a C type" {
-    var out = try generate(.{ .request =
-        \\{"type": "object", "required": ["name", "count", "ratio", "on", "kind", "list", "inner", "maybe"],
-        \\ "additionalProperties": false, "properties": {
-        \\  "name": {"type": "string", "minLength": 1, "description": "a name"},
-        \\  "count": {"type": "integer", "minimum": 0, "maximum": 9},
-        \\  "ratio": {"type": "number"},
-        \\  "on": {"type": "boolean"},
-        \\  "kind": {"type": "string", "enum": ["a", "b-c"]},
-        \\  "list": {"type": "array", "minItems": 1, "items": {"type": "number"}},
-        \\  "inner": {"type": "object", "properties": {"deep": {"type": "array", "items": {
-        \\    "type": "object", "required": ["x"], "properties": {"x": {"type": "boolean"}}}}}},
-        \\  "maybe": {"type": ["null", "string"]},
-        \\  "opt": {"type": "integer"},
-        \\  "optList": {"type": ["array", "null"], "items": {"type": "string"}},
-        \\  "optKind": {"enum": ["x", null]},
-        \\  "optInner": {"type": "object", "required": ["y"], "properties": {"y": {"type": "number"}}}}}
+test "every kind of field that has a C type" {
+    var out = try generate(.{
+        .types =
+        \\struct Request {
+        \\    /// a name
+        \\    /// constraint: minLength 1
+        \\    name: bytes,
+        \\    count: int,
+        \\    ratio: float,
+        \\    on: bool,
+        \\    kind: Kind,
+        \\    list: []float,
+        \\    inner: Inner,
+        \\    maybe: ?bytes,
+        \\    opt: ?int,
+        \\    optList: ?[]bytes,
+        \\    optKind: ?Kind,
+        \\    optInner: ?Deep,
+        \\}
+        \\union Kind { a, b_c }
+        \\struct Inner { deep: ?[]Deep }
+        \\struct Deep { x: bool }
+        ,
+        .request = "Request",
     });
     defer out.deinit();
     try expectEqualStrings("", out.problems);
     try expectEqualStrings("", out.notes);
     try out.has(
-        \\/* Op.Run request.kind */
-        \\typedef uint32_t t_Op_Run_request_kind;
+        \\typedef uint32_t t_Kind;
         \\enum {
-        \\    T_Op_Run_request_kind_a = 0,
-        \\    T_Op_Run_request_kind_b_c = 1,
+        \\    T_Kind_a = 0,
+        \\    T_Kind_b_c = 1,
         \\};
         \\
-        \\/* Op.Run request.inner.deep[] */
-        \\typedef struct t_Op_Run_request_inner_deep {
+        \\typedef struct t_Deep {
         \\    uint8_t x;
-        \\} t_Op_Run_request_inner_deep;
+        \\} t_Deep;
         \\
-        \\/* Op.Run request.inner */
-        \\typedef struct t_Op_Run_request_inner {
+        \\typedef struct t_Inner {
         \\    uint8_t has_deep;
-        \\    const t_Op_Run_request_inner_deep *deep;
+        \\    const t_Deep *deep;
         \\    size_t deep_len;
-        \\} t_Op_Run_request_inner;
+        \\} t_Inner;
         \\
-        \\/* Op.Run request.optKind */
-        \\typedef uint32_t t_Op_Run_request_optKind;
-        \\enum {
-        \\    T_Op_Run_request_optKind_x = 0,
-        \\};
-        \\
-        \\/* Op.Run request.optInner */
-        \\typedef struct t_Op_Run_request_optInner {
-        \\    double y;
-        \\} t_Op_Run_request_optInner;
-        \\
-        \\/* Op.Run request */
-        \\typedef struct t_Op_Run_request {
+        \\typedef struct t_Request {
+        \\    /* a name
+        \\     * constraint: minLength 1 */
         \\    const char *name;
         \\    int64_t count;
         \\    double ratio;
         \\    uint8_t on;
-        \\    t_Op_Run_request_kind kind;
+        \\    t_Kind kind;
         \\    const double *list;
         \\    size_t list_len;
-        \\    t_Op_Run_request_inner inner;
+        \\    t_Inner inner;
         \\    uint8_t has_maybe;
         \\    const char *maybe;
         \\    uint8_t has_opt;
@@ -209,75 +205,56 @@ test "every kind of schema that has a C type" {
         \\    const char *const *optList;
         \\    size_t optList_len;
         \\    uint8_t has_optKind;
-        \\    t_Op_Run_request_optKind optKind;
+        \\    t_Kind optKind;
         \\    uint8_t has_optInner;
-        \\    t_Op_Run_request_optInner optInner;
-        \\} t_Op_Run_request;
+        \\    t_Deep optInner;
+        \\} t_Request;
         \\
     );
-    try out.has("T_OP_Op_Run = 0, /* payload: t_Op_Run_request; subject: NULL; result: JSON text */");
-    try out.has(" * payloads of effects: 1 as structs, 0 as JSON text because of their schema, 0 without a schema\n");
+    try out.has("T_OP_Op_Run = 0, /* payload: t_Request; subject: NULL; result: JSON text */");
+    try out.has(" * payloads of effects: 1 as structs, 0 as JSON text because of their type, 0 without a type\n");
 
-    // The Zig side: the same structs, and the layout the schema points to.
-    try out.zigHas("pub const Op_Run_request = extern struct {\n        name: [*:0]const u8,\n");
+    // The Zig side: the same structs, and the layout the slot points to.
+    try out.zigHas("pub const Request = extern struct {\n        /// a name\n        /// constraint: minLength 1\n" ++
+        "        name: [*:0]const u8,\n");
     try out.zigHas("        has_maybe: u8 = 0,\n        maybe: ?[*:0]const u8 = null,\n");
     try out.zigHas("        has_optList: u8 = 0,\n        optList: ?[*]const [*:0]const u8 = null,\n");
     try out.zigHas("        optList_len: usize = 0,\n");
-    try out.zigHas("        list: ?[*]const f64,\n        list_len: usize,\n        inner: Op_Run_request_inner,\n");
-    try out.zigHas("pub const Op_Run_request_kind = enum(u32) {\n        a,\n        @\"b-c\",\n    };");
-    try out.zigHas(", .layout = &layouts.Op_Run_request");
+    try out.zigHas("        list: ?[*]const f64,\n        list_len: usize,\n        inner: c.Inner,\n");
+    try out.zigHas("pub const Kind = enum(u32) {\n        a,\n        b_c,\n    };");
+    try out.zigHas(", .layout = &layouts.Request");
 }
 
-test "params and payloads are objects whether or not they say so" {
-    var out = try generate(.{
-        .params =
-        \\{"properties": {"path": {"type": "string"}}}
-        ,
-        .payload =
-        \\{"required": ["n"], "properties": {"n": {"type": "integer"}}}
-        ,
-        .request =
-        \\{"required": ["n"], "properties": {"n": {"type": "integer"}}}
-        ,
-    });
-    defer out.deinit();
-    try out.has("typedef struct t_Home_params {\n    uint8_t has_path;\n    const char *path;\n} t_Home_params;");
-    try out.has("/* Home \"go\" payload */\ntypedef struct t_Home_go_payload {\n    int64_t n;\n} t_Home_go_payload;");
-    try out.has("T_VIEW_Home = 0, /* params: t_Home_params; view model: NULL */");
-    try expectEqualStrings("Op.Run request: a schema without a type has no C type", out.notes);
-}
-
-test "without a schema: no params, no payload, and JSON text for an effect" {
+test "without a type: no params, no payload, and JSON text for an effect" {
     var out = try generate(.{});
     defer out.deinit();
     try expectEqualStrings("", out.notes);
     try out.has("T_VIEW_Home = 0, /* params: NULL; view model: NULL */");
     try out.has("T_OP_Op_Run = 0, /* payload: JSON text; subject: NULL; result: JSON text */");
-    try out.has(" * params of views: 0 as structs, 0 as JSON text because of their schema, 1 without a schema\n");
-    try out.has(" * payloads of actions: 0 as structs, 0 as JSON text because of their schema, 1 without a schema\n");
-    try out.lacks("_go_payload");
-    try out.lacks("Payloads that are JSON text");
+    try out.has(" * params of views: 0 as structs, 0 as JSON text because of their type, 1 without a type\n");
+    try out.has(" * payloads of actions: 0 as structs, 0 as JSON text because of their type, 1 without a type\n");
+    try out.has("/* The payloads of t_send, by view and action, and what they point to: no action takes a payload */");
     try expect(std.mem.indexOf(u8, out.zig, ".layout") == null);
 }
 
-test "a $ref is the struct of the definition, declared once" {
+test "a struct is named as its type, and declared once, after the types it holds" {
     var out = try generate(.{
-        .defs =
-        \\{"Path": {"type": "object", "properties": {"path": {"type": "string"}}},
-        \\ "Name": {"type": "string", "minLength": 1},
-        \\ "Kind": {"enum": ["a", "b"]},
-        \\ "Paths": {"type": "object", "required": ["all", "first", "name", "kind"], "properties": {
-        \\   "all": {"type": "array", "items": {"$ref": "#/$defs/Path"}},
-        \\   "first": {"$ref": "#/$defs/Path"},
-        \\   "name": {"$ref": "#/$defs/Name"},
-        \\   "kind": {"$ref": "#/$defs/Kind", "description": "which"},
-        \\   "other": {"$ref": "#/$defs/Kind"}}},
-        \\ "Unused": {"anyOf": [{"type": "string"}]}}
+        .types =
+        \\struct Path { path: ?bytes }
+        \\union Kind { a, b }
+        \\struct Paths {
+        \\    all: []Path,
+        \\    first: Path,
+        \\    /// which
+        \\    kind: Kind,
+        \\    other: ?Kind,
+        \\}
+        \\struct Unused { x: any }
         ,
-        .params = "{\"$ref\": \"#/$defs/Path\"}",
-        .payload = "{\"$ref\": \"#/$defs/Path\"}",
-        .request = "{\"$ref\": \"#/$defs/Paths\"}",
-        .result = "{\"$ref\": \"#/$defs/Paths\"}",
+        .params = "Path",
+        .payload = "Path",
+        .request = "Paths",
+        .result = "Paths",
     });
     defer out.deinit();
     try expectEqualStrings("", out.notes);
@@ -285,234 +262,126 @@ test "a $ref is the struct of the definition, declared once" {
     try expectEqual(1, std.mem.count(u8, out.header, "typedef struct t_Path {"));
     try expectEqual(1, std.mem.count(u8, out.header, "typedef struct t_Paths {"));
     try expectEqual(1, std.mem.count(u8, out.header, "typedef uint32_t t_Kind;"));
-    try out.has("/* Home params */\ntypedef t_Path t_Home_params;");
-    try out.has("/* Home \"go\" payload */\ntypedef t_Path t_Home_go_payload;");
-    try out.has("typedef t_Paths t_Op_Run_request;");
-    try out.has("typedef t_Paths t_Op_Run_result;");
+    try out.has("T_VIEW_Home = 0, /* params: t_Path; view model: NULL */");
+    try out.has("/* The payloads of t_send, by view and action, and what they point to:\n *   Home 'go': t_Path */");
+    try out.has("T_OP_Op_Run = 0, /* payload: t_Paths; subject: NULL; result: t_Paths */");
     try out.has(
         \\typedef struct t_Paths {
         \\    const t_Path *all;
         \\    size_t all_len;
         \\    t_Path first;
-        \\    const char *name;
+        \\    /* which */
         \\    t_Kind kind;
         \\    uint8_t has_other;
         \\    t_Kind other;
         \\} t_Paths;
     );
-    // A struct is declared after the structs it holds.
     const held = std.mem.indexOf(u8, out.header, "typedef struct t_Path {").?;
     try expect(held < std.mem.indexOf(u8, out.header, "typedef struct t_Paths {").?);
+    // Types no value of the ABI has are not declared: the state, and what no slot names.
     try out.lacks("Unused");
-    try out.zigHas("pub const Home_params = Path;");
+    try out.lacks("t_State");
     try expectEqual(4, std.mem.count(u8, out.zig, ", .layout = &layouts.Path"));
 }
 
-/// A schema without a C type, and why it has none.
+/// A type `Bad` without a C type, and why it has none.
 const Case = struct {
-    schema: []const u8,
+    types: []const u8,
     why: []const u8,
-    /// Whether it has a C type as a property of an object.
+    /// Whether it has a C type as a field of a struct.
     only_as_a_whole: bool = false,
 };
 
-fn property(comptime schema: []const u8, comptime why: []const u8) Case {
-    return .{
-        .schema = "{'type': 'object', 'properties': {'a': " ++ schema ++ "}}",
-        .why = "Op.Run request.a: " ++ why,
-    };
-}
-
-fn whole(comptime schema: []const u8, comptime why: []const u8) Case {
-    return .{ .schema = schema, .why = why };
-}
-
-test "a schema without a C type crosses as JSON text, as a whole" {
-    const strings = "{'type': 'array', 'items': {'type': 'string'}}";
+test "a type without a C type crosses as JSON text, as a whole" {
     const cases = [_]Case{
-        property("{'anyOf': [{'type': 'string'}]}", "'anyOf' has no C type"),
-        property("{'const': 1}", "'const' has no C type"),
-        property("{}", "a schema without a type has no C type"),
-        property("{'properties': {'b': {'type': 'string'}}}", "a schema without a type has no C type"),
-        property("{'type': ['string', 'integer']}", "more than one type has no C type"),
-        property("{'type': 'null'}", "only null has no C type"),
-        property("{'enum': [1, 2]}", "an enum of other values than strings has no C type"),
-        property("{'type': 'integer', 'enum': ['x']}", "an enum of other values than strings has no C type"),
-        property("{'enum': [null]}", "an enum without strings has no C type"),
-        property("{'enum': ['x', 'x']}", "an enum that names 'x' twice has no C type"),
-        property("{'enum': ['']}", "an empty enum string has no C name"),
-        property("{'type': 'array'}", "an array without 'items' has no C type"),
-        property("{'type': 'array', 'items': " ++ strings ++ "}", "an array of arrays has no C type"),
-        property(
-            "{'type': 'array', 'items': {'type': ['string', 'null']}}",
-            "an array of items that may be null has no C type",
-        ),
-        property("{'type': 'object'}", "an object without 'properties' has no C type"),
-        whole(
-            "{'type': 'object', 'additionalProperties': {'type': 'string'}, 'properties': {'a': {'type': 'string'}}}",
-            "Op.Run request: 'additionalProperties' as a schema has no C type",
-        ),
-        whole(
-            "{'type': 'object', 'propertyNames': {'minLength': 1}, 'properties': {'a': {'type': 'string'}}}",
-            "Op.Run request: 'propertyNames' has no C type",
-        ),
-        whole(
-            "{'type': 'object', 'properties': {'default': {'type': 'string'}}}",
-            "Op.Run request: the property 'default' has no C name",
-        ),
-        whole(
-            "{'type': 'object', 'properties': {'1st': {'type': 'string'}}}",
-            "Op.Run request: the property '1st' has no C name",
-        ),
-        whole(
-            "{'type': 'object', 'properties': {'a-b': {'type': 'string'}, 'a_b': {'type': 'string'}}}",
-            "Op.Run request: the properties 'a-b' and 'a_b' both need the C name a_b",
-        ),
-        whole(
-            "{'type': 'object', 'properties': {'a': " ++ strings ++ ", 'a_len': {'type': 'integer'}}}",
-            "Op.Run request: the properties 'a' and 'a_len' both need the C name a_len",
-        ),
-        whole(
-            "{'type': 'object', 'properties': {'has_a': {'type': 'integer'}, 'a': {'type': 'integer'}}}",
-            "Op.Run request: the properties 'has_a' and 'a' both need the C name has_a",
-        ),
-        .{ .schema = strings, .why = "Op.Run request: is not an object", .only_as_a_whole = true },
-        .{ .schema = "{'type': 'string'}", .why = "Op.Run request: is not an object", .only_as_a_whole = true },
+        .{ .types = "struct Bad { a: any }", .why = "Bad.a: any has no C type" },
+        .{ .types = "struct Bad { a: {:}bytes }", .why = "Bad.a: {:} has no C type" },
+        .{ .types = "struct Bad { a: [][]bytes }", .why = "Bad.a: an array of arrays has no C type" },
+        .{ .types = "struct Bad { a: []?bytes }", .why = "Bad.a: an array of items that may be null has no C type" },
+        .{ .types = "struct Bad { default: bytes }", .why = "Bad.default: the field has no C name" },
         .{
-            .schema = "{'type': ['object', 'null'], 'properties': {'a': {'type': 'string'}}}",
-            .why = "Op.Run request: may be null as a whole",
-            .only_as_a_whole = true,
+            .types = "struct Bad { a: []bytes, a_len: int }",
+            .why = "Bad: the fields a and a_len both need the C name a_len",
         },
-        .{ .schema = "{'$ref': '#/$defs/Name'}", .why = "Op.Run request: is not an object", .only_as_a_whole = true },
-        whole("{'$ref': '#/$defs/Loop'}", "$defs.Loop.next: $defs.Loop refers to itself, which has no C type"),
-        whole("{'$ref': '#/$defs/Bad'}", "$defs.Bad.x: 'anyOf' has no C type"),
-        whole(
-            "{'$ref': '#/$defs/Ok/properties/a'}",
-            "Op.Run request: a $ref to #/$defs/Ok/properties/a has no C type, only one to #/$defs/Name has",
-        ),
-        whole(
-            "{'$ref': '#/$defs/Ok', 'required': ['a']}",
-            "Op.Run request: a $ref beside other keywords has no C type",
-        ),
+        .{
+            .types = "struct Bad { has_a: int, a: ?int }",
+            .why = "Bad: the fields has_a and a both need the C name has_a",
+        },
+        .{ .types = "struct Bad { next: ?Bad }", .why = "Bad holds itself, which has no C type" },
+        .{ .types = "struct Bad { deep: Deeper }\nstruct Deeper { x: any }", .why = "Deeper.x: any has no C type" },
+        .{ .types = "union Bad { a, b }", .why = "Bad is a union, not a struct", .only_as_a_whole = true },
     };
     var scratch: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer scratch.deinit();
     const a = scratch.allocator();
     for (cases) |case| {
         var out = try generate(.{
-            .defs =
-            \\{"Loop": {"type": "object", "properties": {"next": {"$ref": "#/$defs/Loop"}}},
-            \\ "Bad": {"type": "object", "properties": {
-            \\   "ok": {"type": "object", "properties": {"n": {"type": "integer"}}},
-            \\   "x": {"anyOf": [{"type": "string"}]}}},
-            \\ "Name": {"type": "string"},
-            \\ "Ok": {"type": "object", "properties": {
-            \\   "a": {"type": "object", "properties": {"n": {"type": "integer"}}}}}}
-            ,
-            .request = case.schema,
-            // The same schema where it is nested: the whole value is JSON text.
-            .result = try a.print(
-                "{{'type': 'object', 'properties': {{" ++
-                    "'before': {{'type': 'object', 'properties': {{'n': {{'type': 'integer'}}}}}}, 'it': {s}}}}}",
-                .{case.schema},
+            // The same type where it is nested: the whole value is JSON text.
+            .types = try a.print(
+                "{s}\nstruct Outer {{ before: Okay, it: Bad }}\nstruct Okay {{ n: ?int }}",
+                .{case.types},
             ),
+            .request = "Bad",
+            .result = "Outer",
         });
         defer out.deinit();
-        errdefer std.debug.print("for {s}\n", .{case.schema});
+        errdefer std.debug.print("for {s}\n", .{case.types});
         try expectEqualStrings("", out.problems);
-        try out.hasNote(case.why);
-        try out.has(try a.print("T_OP_Op_Run = 0, /* payload: JSON text ({s}); subject: NULL; result: ", .{case.why}));
-        try out.lacks("t_Op_Run_request");
-        // Nothing is left of a struct that was planned before the schema turned out to have none.
-        try out.lacks("t_Loop");
-        try out.lacks("t_Bad");
+        try out.hasNote(try a.print("Op.Run request: {s}", .{case.why}));
+        const line = "T_OP_Op_Run = 0, /* payload: JSON text (Op.Run request: {s}); subject: NULL; result: ";
+        try out.has(try a.print(line, .{case.why}));
         if (case.only_as_a_whole) {
-            try out.has("} t_Op_Run_result;");
+            try out.has("} t_Outer;");
         } else {
-            try out.lacks("t_Op_Run_result");
-            try expect(std.mem.indexOf(u8, out.zig, "layouts.Op_Run") == null);
+            try out.lacks("t_Bad");
+            try out.lacks("t_Outer");
+            // Nothing is left of a struct planned before the type turned out to have none.
+            try out.lacks("t_Okay");
+            try expect(std.mem.indexOf(u8, out.zig, "layouts.Outer") == null);
         }
     }
 }
 
 test "a payload without a C type is listed with its reason" {
-    var out = try generate(.{ .payload = "{'properties': {'any': {'type': ['string', 'integer']}}}" });
+    var out = try generate(.{ .types = "struct Loose { value: any }", .payload = "Loose" });
     defer out.deinit();
-    try out.has(
-        \\/* Payloads that are JSON text:
-        \\ * Home "go" (Home "go" payload.any: more than one type has no C type)
-        \\ */
-    );
-    try out.has(" * payloads of actions: 0 as structs, 1 as JSON text because of their schema, 0 without a schema\n");
+    try out.has("/* The payloads of t_send, by view and action, and what they point to:\n" ++
+        " *   Home 'go': JSON text (Home 'go' payload: Loose.value: any has no C type) */");
+    try out.has(" * payloads of actions: 0 as structs, 1 as JSON text because of their type, 0 without a type\n");
 }
 
-test "names that are not C identifiers get one, and the header says which" {
+test "names that are not C identifiers get one" {
     var out = try generate(.{
-        .defs = "{'Line-Range': {'type': 'object', 'properties': {" ++
-            "'from-line': {'type': 'integer'}, 'type': {'enum': ['a b', 'c.d']}}}}",
-        .payload = "{'$ref': '#/$defs/Line-Range'}",
+        .types = "struct Range { from_line: ?int, type: ?Kind }\nunion Kind { a, b }\nstruct P { p: ?bytes }",
+        .payload = "Range",
         .actions = ", 'menu': .{ .do = 'File.Menu' }",
-        .views = ", 'File.Menu': .{ .kind = 'menu', .params = {'properties': {'p': {'type': 'string'}}}, " ++
-            ".actions = {'file.open': .{ .do = 'back', .payload = {'properties': {'p': {'type': 'string'}}} }} }",
+        .views = ", 'File.Menu': .{ .kind = 'menu', .params = 'P', " ++
+            ".actions = {'file.open': .{ .do = 'back', .payload = 'P' }} }",
     });
     defer out.deinit();
     try expectEqualStrings("", out.problems);
-    try out.has(
-        \\/* $defs.Line-Range */
-        \\typedef struct t_Line_Range {
-        \\    uint8_t has_from_line;
-        \\    int64_t from_line;
-        \\    uint8_t has_type;
-        \\    t_Line_Range_type type;
-        \\} t_Line_Range;
-    );
-    try out.has("    T_Line_Range_type_a_b = 0,\n    T_Line_Range_type_c_d = 1,\n");
-    try out.has("T_VIEW_File_Menu = 1, /* params: t_File_Menu_params; view model: NULL */");
-    try out.has("/* File.Menu 'file.open' payload */\ntypedef struct t_File_Menu_file_open_payload {");
-    try out.has("T_OP_Op_Run = 0,");
-    // In Zig a field keeps the C name, and the layout the name in JSON.
-    try out.zigHas("        has_type: u8 = 0,\n        type: Line_Range_type = undefined,\n");
-    try out.zigHas(".{ .name = \"from-line\", .type = .integer, .offset = @offsetOf(c.Line_Range, \"from_line\")");
+    try out.has("T_VIEW_File_Menu = 1, /* params: t_P; view model: NULL */");
+    try out.has(" *   File.Menu 'file.open': t_P");
+    try out.zigHas("        has_type: u8 = 0,\n        type: c.Kind = undefined,\n");
 }
 
-test "two schemas that need the same C name fail the generation" {
-    const one = "{'type': 'object', 'properties': {'a': {'type': 'string'}}}";
+test "two things that need the same C name fail the generation" {
+    const one = "struct One { a: ?bytes }";
     const cases = [_]struct { Machine, []const u8 }{
         .{
-            .{
-                .defs = "{'Home_params': " ++ one ++ "}",
-                .params = "{'properties': {'b': {'type': 'string'}}}",
-                .payload = "{'$ref': '#/$defs/Home_params'}",
-            },
-            "Home params and $defs.Home_params both make the C type Home_params",
+            .{ .types = "struct event { a: ?bytes }", .request = "event" },
+            "the ABI and the type event both make the C name t_event",
         },
         .{
-            .{
-                .defs = "{'A': {'type': 'object', 'properties': {'b': " ++ one ++ "}}, 'A_b': " ++ one ++ "}",
-                .request = "{'$ref': '#/$defs/A'}",
-                .result = "{'$ref': '#/$defs/A_b'}",
-            },
-            "$defs.A.b and $defs.A_b both make the C type A_b",
-        },
-        .{
-            .{ .request = "{'type': 'object', 'properties': {'k': {'enum': ['a-b', 'a_b']}}}" },
-            "Op.Run request.k and Op.Run request.k both make the C name T_Op_Run_request_k_a_b",
-        },
-        .{
-            .{ .defs = "{'event': " ++ one ++ "}", .request = "{'$ref': '#/$defs/event'}" },
-            "the ABI and $defs.event both make the C name t_event",
-        },
-        .{
-            .{ .error_data = "{'UNDECLARED': {}}" },
+            .{ .types = one, .error_data = "{'UNDECLARED': 'One'}" },
             "the ABI and UNDECLARED both make the C name T_ERROR_UNDECLARED",
         },
         .{
             .{
-                .defs = "{'E_A_data': " ++ one ++ "}",
-                .request = "{'$ref': '#/$defs/E_A_data'}",
-                .error_data = "{'E.A': " ++ one ++ "}",
+                .types = "union A { b_c }\nunion A_b { c }\nstruct Both { x: A, y: A_b }",
+                .request = "Both",
             },
-            "$defs.E_A_data and E.A data both make the C type E_A_data",
+            "the type A and the type A_b both make the C name T_A_b_c",
         },
     };
     for (cases) |case| {
@@ -528,12 +397,12 @@ test "the prefix is a C identifier" {
         defer out.deinit();
         try expect(std.mem.indexOf(u8, out.problems, "is not a C identifier") != null);
     }
-    var out = try generateFor(.{ .params = "{'properties': {'p': {'type': 'string'}}}" }, "my_App");
+    var out = try generateFor(.{ .types = "struct P { p: ?bytes }", .params = "P" }, "my_App");
     defer out.deinit();
     try expectEqualStrings("", out.problems);
     try out.has("#ifndef MY_APP_UIM_H\n");
-    try out.has("typedef struct my_App_Home_params {");
-    try out.has("MY_APP_VIEW_Home = 0, /* params: my_App_Home_params; view model: NULL */");
+    try out.has("typedef struct my_App_P {");
+    try out.has("MY_APP_VIEW_Home = 0, /* params: my_App_P; view model: NULL */");
     try out.has("void my_App_send(my_App_core *core, uint64_t revision, uint32_t view_id, const char *action,");
     try out.lacks("$p");
     try out.lacks("$P");
@@ -541,67 +410,66 @@ test "the prefix is a C identifier" {
 
 test "the data of an error is a struct, selected by an error id" {
     var out = try generate(.{
-        .defs = "{'Conflict': {'type': 'object', 'properties': " ++
-            "{'files': {'type': 'array', 'items': {'type': 'string'}}}}}",
-        .error_data = "{'Git.MergeConflict': {'$ref': '#/$defs/Conflict'}, 'Git.Odd': {'type': 'string'}}",
+        .types = "struct Conflict { files: ?[]bytes }\nunion Kind { a, b }",
+        .error_data = "{'Git.MergeConflict': 'Conflict', 'Git.Odd': 'Kind'}",
     });
     defer out.deinit();
     try expectEqualStrings("", out.problems);
-    try expectEqualStrings("Git.Odd data: is not an object", out.notes);
-    try out.has(" * data of errors: 1 as structs, 1 as JSON text because of their schema, 0 without a schema\n");
+    try expectEqualStrings("Git.Odd data: Kind is a union, not a struct", out.notes);
+    try out.has(" * data of errors: 1 as structs, 1 as JSON text because of their type, 0 without a type\n");
     try out.has("    T_ERROR_UNDECLARED = 0, /* data: JSON text */\n");
-    try out.has("    T_ERROR_Git_MergeConflict = 1, /* data: t_Git_MergeConflict_data */\n");
-    try out.has("    T_ERROR_Git_Odd = 2, /* data: JSON text (Git.Odd data: is not an object) */\n");
-    try out.has("typedef t_Conflict t_Git_MergeConflict_data;\n");
-    try out.zigHas(".{ .name = \"Git.MergeConflict\", .schema = .{ .json = ");
+    try out.has("    T_ERROR_Git_MergeConflict = 1, /* data: t_Conflict */\n");
+    try out.has("    T_ERROR_Git_Odd = 2, /* data: JSON text (Git.Odd data: Kind is a union, not a struct) */\n");
+    try out.zigHas(".{ .name = \"Git.MergeConflict\", .schema = .{ .type = ");
     try out.zigHas(", .layout = &layouts.Conflict");
 }
 
 test "view models, list items, subjects, notifications and form fields are structs too" {
     var out = try generate(.{
-        .defs = "{'Path': {'type': 'object', 'required': ['path'], 'properties': {'path': {'type': 'string'}}}}",
-        .view_model = "{'properties': {'title': {'type': 'string'}}}",
-        .lists = "{'rows': {'$ref': '#/$defs/Path'}, 'odd': {'type': 'string'}}",
-        .subject = "{'$ref': '#/$defs/Path'}",
-        .notifications = "{'moved': {'$ref': '#/$defs/Path'}, 'any': {}}",
-        .forms = "{'F': {'properties': {'name': {'type': 'string'}}}}",
+        .types =
+        \\struct Path { path: bytes }
+        \\struct Model { title: ?bytes }
+        \\struct Fields { name: ?bytes }
+        \\struct Loose { value: any }
+        \\union Kind { a, b }
+        ,
+        .view_model = "Model",
+        .lists = "{'rows': 'Path', 'odd': 'Kind'}",
+        .subject = "Path",
+        .notifications = "{'moved': 'Path', 'any': 'Loose'}",
+        .forms = "{'F': 'Fields'}",
     });
     defer out.deinit();
     try expectEqualStrings("", out.problems);
     try expectEqualStrings(
-        "Home \"odd\" item: is not an object\nnotification \"any\" data: a schema without a type has no C type",
+        "Home \"odd\" item: Kind is a union, not a struct\nnotification \"any\" data: Loose.value: any has no C type",
         out.notes,
     );
-    try out.has(" * view models: 1 as structs, 0 as JSON text because of their schema, 0 without a schema\n");
-    try out.has(" * items of lists: 1 as structs, 1 as JSON text because of their schema, 0 without a schema\n");
-    try out.has(" * subjects of effects: 1 as structs, 0 as JSON text because of their schema, 0 without a schema\n");
-    try out.has(" * data of notifications: 1 as structs, 1 as JSON text because of their schema, 0 without a schema\n");
-    try out.has(" * fields of forms: 1 as structs, 0 as JSON text because of their schema, 0 without a schema\n");
-    try out.has("T_VIEW_Home = 0, /* params: NULL; view model: t_Home_view_model */");
-    try out.has("T_OP_Op_Run = 0, /* payload: JSON text; subject: t_Op_Run_subject; result: JSON text */");
+    try out.has(" * view models: 1 as structs, 0 as JSON text because of their type, 0 without a type\n");
+    try out.has(" * items of lists: 1 as structs, 1 as JSON text because of their type, 0 without a type\n");
+    try out.has(" * subjects of effects: 1 as structs, 0 as JSON text because of their type, 0 without a type\n");
+    try out.has(" * data of notifications: 1 as structs, 1 as JSON text because of their type, 0 without a type\n");
+    try out.has(" * fields of forms: 1 as structs, 0 as JSON text because of their type, 0 without a type\n");
+    try out.has("T_VIEW_Home = 0, /* params: NULL; view model: t_Model */");
+    try out.has("T_OP_Op_Run = 0, /* payload: JSON text; subject: t_Path; result: JSON text */");
     try out.has("/* The lists of t_slice, by view, and what their items are:\n" ++
-        " *   Home \"rows\": t_Home_rows_item\n" ++
-        " *   Home \"odd\": JSON text (Home \"odd\" item: is not an object) */");
+        " *   Home 'rows': t_Path\n" ++
+        " *   Home 'odd': JSON text (Home 'odd' item: Kind is a union, not a struct) */");
     try out.has("/* The kinds of t_notify, and what its `data` points to:\n" ++
-        " *   \"moved\": t_notification_moved\n" ++
-        " *   \"any\": JSON text (notification \"any\" data: a schema without a type has no C type) */");
-    try out.has("/* The forms of t_edit, and what its `fields` point to:\n *   F: t_F_fields */");
-    try out.has("typedef struct t_Home_view_model {");
-    try out.has("typedef t_Path t_Home_rows_item;");
-    try out.has("typedef t_Path t_Op_Run_subject;");
-    try out.has("typedef t_Path t_notification_moved;");
-    try out.has("typedef struct t_F_fields {");
+        " *   'moved': t_Path\n" ++
+        " *   'any': JSON text (notification 'any' data: Loose.value: any has no C type) */");
+    try out.has("/* The forms of t_edit, and what its `fields` point to:\n *   F: t_Fields */");
     try out.has("typedef struct t_window {");
     try out.has("t_window *t_slice(t_core *core, uint64_t revision, const char *list, uint32_t offset, " ++
         "uint32_t limit);");
-    try out.zigHas(".view_model = .{ .json = ");
+    try out.zigHas(".view_model = .{ .type = ");
     try out.zigHas(".lists = &.{");
-    try out.zigHas(".subject = .{ .json = ");
+    try out.zigHas(".subject = .{ .type = ");
     try out.zigHas(".notifications = &.{");
     try out.zigHas(".form_fields = &.{");
 }
 
-test "without these schemas there is nothing to pass" {
+test "without these types there is nothing to pass" {
     var out = try generate(.{});
     defer out.deinit();
     try expectEqualStrings("", out.notes);

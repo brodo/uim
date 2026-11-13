@@ -83,12 +83,12 @@ Multi-step IO, such as writing a note, uploading it and reading the notebook aga
 one executor call, which returns one result.
 
 **Changes from outside the app** are reported with `notify(kind, data)`: a file watcher, or the
-app becoming active again. The machine declares each kind and the schema of its data; the runtime
+app becoming active again. The machine declares each kind and the type of its data; the runtime
 refuses any other kind and data that doesn't match. The app core folds them in
 (`App.on_external`), and the runtime shows the top view again. **Background work that needs IO**, such as a periodic sync, is a *task*
 (§7.1).
 
-**Form edits** go through `edit(form, fields)`, which the runtime checks against the schema the
+**Form edits** go through `edit(form, fields)`, which the runtime checks against the type the
 machine declares for the form's fields and hands to the app core (`App.edit`, §4). They are not
 actions: they change the model and re-validate it, and the shell re-renders.
 
@@ -118,8 +118,8 @@ reads it, or if it must survive a restart**. Everything else is visual and stays
 - Facts about the app's data
   - Owner: core
   - The app core owns a **model**. Machine conditions read `App.state()`, a projection of that model
-that matches the `state` schema in the machine file. Each view gets its own **view model**
-(`App.view_model`), so shells render data without computing anything. The machine has a schema
+that matches the `state` type of the machine. Each view gets its own **view model**
+(`App.view_model`), so shells render data without computing anything. The machine has a type
 for each view model; debug builds, tests and simulations check every view model against it. Each
 `Shown` event also carries `actions`, the available actions, so shells enable controls without
 evaluating any rules.
@@ -150,7 +150,7 @@ evaluating any rules.
   - Uses: `Host` + a toy `App` and executor, on real threads
   - Zig: `test/host_test.zig`
 - C header
-  - What: Which schemas become structs; the header declares every struct with the layout, and
+  - What: Which types become structs; the header declares every struct with the layout, and
     every view and operation with the number, the core uses; a session through the header
   - Uses: `uim-gen` on small machines; the header as a C compiler reads it (`translate-c`)
   - Zig: `test/gen_c_test.zig`, `test/typed_test.zig`
@@ -179,7 +179,7 @@ while a context menu is open.
   results and failures of requests in any order, progress, cancelling, tasks, and changes from
   outside. It also sends what a correct shell wouldn't (an unavailable action, a stale revision,
   a bad payload) and checks that those are rejected and change nothing.
-- **Payloads.** Values come from each action's payload schema. For names that mean something in
+- **Payloads.** Values come from each action's payload type. For names that mean something in
   the project, such as a note's id, the project says what a user could pick right now.
 - **One seed.** Every choice comes from one seeded random generator and the core is
   deterministic, so running a seed again reproduces its violation. Each seed runs twice and both
@@ -307,7 +307,7 @@ is compiled into the core, so the shell doesn't pass it.
 
 The shells get the ABI as one C header, which `uim-gen --header --prefix=app` writes from the
 machine file. It declares the functions, the event structs, a constant for every view, operation
-and error name with declared data, and a struct for every schema that has one. These are its parts that are the same for
+and error name with declared data, and a struct for every type that has one. These are its parts that are the same for
 every machine:
 
 ```c
@@ -384,62 +384,60 @@ app_window *app_slice(app_core *, uint64_t revision, const char *list,  // a win
 void app_free(app_core *, app_window *);                                // frees what app_slice returned
 ```
 
-And these come from the machine, here for a view `NoteContextMenu` whose params are
-`$defs.NoteId` and whose view model is `$defs.Menu`, an action `notes.item.select` with the same
-payload, an operation `Op.CopyToClipboard` with a `request` schema, a `subject` and no `result`,
-an error `Sync.Conflict` whose data is `$defs.NoteId`, a list `notes` of `NotesView`, the
-notification kind `watcher` and the form `RenameNote`:
+And these come from the machine, here for a view `NoteContextMenu` whose params are a `NoteId`
+and whose view model is a `Menu`, an action `notes.item.select` with the same payload, an
+operation `Op.CopyToClipboard` whose `request` is a `ClipboardText` and whose `subject` is a
+`NoteId`, without a `result`, an error `Sync.Conflict` whose data is a `NoteId`, a list `notes` of
+`NotesView` of `NoteInfo`s, the notification kind `watcher` with a `NotebookStatus` and the form
+`RenameNote` with `RenameFields`:
 
 ```c
 enum {
-    APP_VIEW_NotesView = 0,          /* params: NULL; view model: app_NotesView_view_model */
-    APP_VIEW_NoteContextMenu = 1,    /* params: app_NoteContextMenu_params; view model: app_NoteContextMenu_view_model */
+    APP_VIEW_NotesView = 0,          /* params: NULL; view model: app_NotesModel */
+    APP_VIEW_NoteContextMenu = 1,    /* params: app_NoteId; view model: app_Menu */
     …
 };
 enum {
-    APP_OP_Op_CopyToClipboard = 0,   /* payload: app_Op_CopyToClipboard_request; subject: app_Op_CopyToClipboard_subject; result: JSON text */
+    APP_OP_Op_CopyToClipboard = 0,   /* payload: app_ClipboardText; subject: app_NoteId; result: JSON text */
     …
 };
 enum {
     APP_ERROR_UNDECLARED = 0,        /* data: JSON text */
-    APP_ERROR_Sync_Conflict = 1,     /* data: app_Sync_Conflict_data */
+    APP_ERROR_Sync_Conflict = 1,     /* data: app_NoteId */
     …
 };
 /* The lists of app_slice, by view, and what their items are:
- *   NotesView "notes": app_NotesView_notes_item */
+ *   NotesView "notes": app_NoteInfo */
 /* The kinds of app_notify, and what its `data` points to:
- *   "watcher": app_notification_watcher */
+ *   "watcher": app_NotebookStatus */
 /* The forms of app_edit, and what its `fields` point to:
- *   RenameNote: app_RenameNote_fields */
+ *   RenameNote: app_RenameFields */
+/* The payloads of app_send, by view and action, and what they point to:
+ *   NotesView "notes.item.select": app_NoteId */
 
-/* $defs.NoteId */
-typedef struct app_NoteId { const char *id; } app_NoteId;
-/* NoteContextMenu params */
-typedef app_NoteId app_NoteContextMenu_params;
-/* NotesView "notes.item.select" payload */
-typedef app_NoteId app_NotesView_notes_item_select_payload;
-/* Op.CopyToClipboard request */
-typedef struct app_Op_CopyToClipboard_request { const char *text; } app_Op_CopyToClipboard_request;
-/* Sync.Conflict data */
-typedef app_NoteId app_Sync_Conflict_data;
+typedef struct app_NoteId {
+    /* constraint: minLength 1 */
+    const char *id;
+} app_NoteId;
+typedef struct app_ClipboardText { const char *text; } app_ClipboardText;
 ```
 
 - **Layout.** A string is UTF-8 and ends with a zero byte. An array is a pointer `x` and a count
   `x_len`; the pointer must not be read when the count is 0. What can be absent is a `NULL`
   pointer. An enum is a `uint32_t`, a flag a `uint8_t` that is 0 or 1.
 - **Events** are an `app_event`: `shown`, `rejected`, `finished` or `failed`.
-- **Values with a schema.** Every value that crosses has a schema in the machine (ADR 0022): the
+- **Values with a type.** Every value that crosses has a type in the machine (ADR 0022): the
   params and the view model of a view, the items of its lists, the payload of an action, the
   payload of an effect (the operation's `request`), its subject and its result, the data of an
   error whose name the machine's `errorData` declares, the data of a notification and the fields
   of a form. Each crosses as a `const void *`. What it points to is fixed per view, list, action,
   operation, error name, notification kind and form, and the header says it next to each
   `APP_VIEW_`, `APP_OP_` and `APP_ERROR_` constant and in its lists of the lists, notification
-  kinds and forms:
-  - a struct, if the schema is one that becomes a struct (below)
-  - JSON text, a `const char *`, if the schema is not. The whole value is then text, never a part
-    of it, and `uim-gen` prints a note that names the schema and the reason
-  - without a schema, `NULL` for the params and the view model of a view, the payload of an
+  kinds, forms and payloads:
+  - a struct, if the type is one that becomes a struct (below)
+  - JSON text, a `const char *`, if the type is not. The whole value is then text, never a part
+    of it, and `uim-gen` prints a note that names the value, the type and the reason
+  - without a type, `NULL` for the params and the view model of a view, the payload of an
     action, the subject of an effect and the fields of a form, since there is nothing to pass,
     and JSON text for the payload and the result of an effect and the data of an error, since
     they may be anything. A notification kind the machine doesn't declare is refused
@@ -454,31 +452,25 @@ typedef app_NoteId app_Sync_Conflict_data;
   for a name without declared data; it selects the type of the error's `data`. An action sent for
   another view than the top one is rejected. A request resolved with an unknown `op_id`, without
   an outcome, or with an `error_id` that isn't the one of the error's name fails as `Internal`.
-- **Structs from schemas.** A schema becomes a struct if it is an object, directly or through a
-  `$ref` to `#/$defs/Name`, and holds nothing but what this list names:
-  - an object with `properties` is a struct with one field per property, in the order of
-    `properties`; a nested object is a struct by value
-  - a string is a `const char *`, a boolean a `uint8_t`, an integer an `int64_t`, a number a
-    `double`
-  - an `enum` of strings is a `uint32_t`, the index of the string in the schema, with a constant
-    for each string
-  - an array with `items` is a pointer `x` and a `size_t x_len`. Its items can be anything in this
-    list except an array or a value that may be null
-  - a `$ref` to `#/$defs/Name` is that definition's struct, declared once. A definition that
-    refers to itself has none
-  - a property that is not required, or that may be null (`null` as a second `type` or as an
-    `enum` value), has a `uint8_t has_x` in front of it. With `has_x` 0 the value is absent and
-    `x` must not be read. A property that is both is absent in either case; the core reads it as
-    left out
+- **Structs from types.** A struct of the types file becomes a C struct if it holds nothing but
+  what this list names:
+  - a field is a field of the C struct, in the order of the type; a struct is held by value
+  - `bytes` is a `const char *`, `bool` a `uint8_t`, `int` an `int64_t`, `float` a `double`
+  - a union, whose cases carry no data, is a `uint32_t`, the index of the case, with a constant
+    `<PREFIX>_<type>_<case>` for each case
+  - `[]T` is a pointer `x` and a `size_t x_len`. Its items can be anything in this list except
+    `[]T` and `?T`
+  - `?T` has a `uint8_t has_x` in front of it. With `has_x` 0 the value is null or left out, and
+    `x` must not be read
+  - a struct or union is declared once, after the types it holds; a struct that holds itself has
+    no C struct
 
-  Keywords that only restrict a value, such as `minimum`, don't change the struct; the runtime
-  checks them. Anything else (`anyOf`, `additionalProperties` as a schema, an object without
-  `properties`, …) makes the whole value JSON text.
-- **Names.** A struct is called after what it is for: `<view>_params`, `<view>_view_model`,
-  `<view>_<list>_item`, `<view>_<action>_payload` (`global_<action>_payload` for a global action),
-  `<operation>_request`, `<operation>_subject`, `<operation>_result`, `<error>_data`,
-  `notification_<kind>` and `<form>_fields`, or after its definition in `$defs`. A character that can't be part of
-  a C identifier becomes `_`. Two schemas that need the same C name fail the generation.
+  Anything else, `any` or `{:}T`, makes the whole value JSON text, as does a union where a value
+  is a whole union. Constraints, which only doc comments keep, don't change the struct, and a doc
+  comment is a comment of the C struct or field.
+- **Names.** A struct is called as its type, a field as its field. Only the types a value of the
+  ABI has are declared. A character that can't be part of a C identifier becomes `_`. Two things
+  that need the same C name fail the generation.
 - **Memory.** What a callback is passed, and everything that points to, is valid only during the
   callback; the shell copies what it keeps. What a function is passed, and everything that points
   to, is copied before the function returns. The window `app_slice` returns, and everything it
@@ -489,14 +481,14 @@ typedef app_NoteId app_Sync_Conflict_data;
   written, because the buffer moves when it grows, and become pointers when it is complete.
 - **Into the core.** A struct a function is passed is read into a `std.json.Value` before the
   function returns (`cstruct.read`). From there it goes the way of JSON text: the runtime checks
-  it against its schema, so a struct that breaks a `minimum`, names an enum value out of range or
-  holds a `NULL` string is refused like any other invalid payload, result or error data.
+  it against its type, so a struct that names an enum value out of range or holds a `NULL` string
+  where the type has no `?` is refused like any other invalid payload, result or error data.
 - **Inside the core** nothing is a C struct. The runtime, the `App` hooks and the executors work
   on `std.json.Value`; C structs exist only at the ABI. A typed executor (`Executor.typed`) works
   on the Zig types `uim-gen --zig` writes from the same plan, and its adapter turns the value into
   them and back (ADR 0021).
 - **A machine loaded at run time** rather than generated has no struct layouts, so every value
-  with a schema crosses as JSON text.
+  with a type crosses as JSON text.
 
 Several things stay inside the core and have no ABI functions:
 - the core executors, which return outcomes and report progress
@@ -579,20 +571,20 @@ It says what the machine does while the request runs:
 
 ### 7.3 Typed requests and results
 
-- **Declaring them.** Operations may declare `request` and `result` JSON Schemas. Operations can
-  share a schema through the machine file's `$defs`.
+- **Declaring them.** Operations may name the types of their `request` and `result`, from the
+  types file, which many operations can share.
 - **Requests.** The runtime checks a request before it leaves the core. A bad request is an app-core
   bug: it becomes the error `Internal` and never reaches an executor.
 - **Results.** The runtime checks a result when it is resolved. A bad result is an executor bug: it
   becomes `Internal` and isn't applied.
-- **Subjects.** An operation may declare the schema of its request's `subject`; without one the
+- **Subjects.** An operation may name the type of its request's `subject`; without one the
   subject is null. Debug builds, tests and simulations check every subject against it, as they
   check view models.
-- **Errors** carry a name and optional data. `errorData` declares the schema of an error name's
+- **Errors** carry a name and optional data. `errorData` declares the type of an error name's
   data, and the runtime checks it like a result.
-- **Across the C ABI.** The same schemas are the structs a shell gets for an effect's payload and
+- **Across the C ABI.** The same types are the structs a shell gets for an effect's payload and
   subject and passes for its result (§6.5).
-- **Typed executors.** `uim-gen --zig` writes Zig types of the same schemas (ADR 0021).
+- **Typed executors.** `uim-gen --zig` writes Zig types of the same types (ADR 0021).
 
 ### 7.4 Long lists: pages in the core, windows for the shell
 
@@ -601,7 +593,7 @@ It says what the machine does while the request runs:
 - **Windows.** A virtualized list in the shell reads more of what the core already holds with
   `slice(list, offset, limit, revision)`, which returns the items in that window. That's a
   view-model call with no IO, like a form edit. A view declares its lists in `lists`, each with
-  the schema of its items, and `slice` refuses a list the view shown doesn't declare.
+  the type of its items, and `slice` refuses a list the view shown doesn't declare.
 - **Loading more.** When the shell scrolls near the end of what's loaded, it sends an action that
   is available while there is more to load. That runs an operation which loads the next page from
   the executor, with `offset` and `limit` in its request.

@@ -6,8 +6,9 @@
 //!     uim-gen --zig <machine.ziggy> <out.zig>
 //!     uim-gen --json [--schema=<ref>] <machine.ziggy> <out.json>
 //!
+//! The types file is read from beside the machine file: `<machine.ziggy>-schema`.
 //! `--prefix` is the one the project passes to `uim.abi.exportAll`. Writing
-//! the header prints a note for each schema that crosses the ABI as JSON text
+//! the header prints a note for each value that crosses the ABI as JSON text
 //! rather than as a struct. `--schema` gives the JSON a root `$schema`.
 
 const std = @import("std");
@@ -68,6 +69,12 @@ pub fn main(init: std.process.Init) !u8 {
         return 1;
     };
     defer gpa.free(text);
+    const types_path = try std.mem.concat(arena, u8, &.{ in_path, "-schema" });
+    const types_text = cwd.readFileAlloc(io, types_path, gpa, .limited(64 * 1024 * 1024)) catch |err| {
+        std.debug.print("uim-gen: can't read the types file {s}: {t}\n", .{ types_path, err });
+        return 1;
+    };
+    defer gpa.free(types_text);
 
     var diags: gen.Diagnostics = .init(gpa);
     defer diags.deinit();
@@ -76,15 +83,15 @@ pub fn main(init: std.process.Init) !u8 {
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
 
-    const source_name = std.fs.path.basename(in_path);
+    const source: gen.Source = .{ .machine = text, .types = types_text, .name = std.fs.path.basename(in_path) };
     const result = if (json)
-        gen.generateJson(gpa, text, source_name, schema, &out.writer, &diags)
+        gen.generateJson(gpa, source, schema, &out.writer, &diags)
     else if (header)
-        gen.generateHeader(gpa, text, source_name, prefix.?, &out.writer, &diags, &notes)
+        gen.generateHeader(gpa, source, prefix.?, &out.writer, &diags, &notes)
     else if (types)
-        gen.generateTypes(gpa, text, source_name, &out.writer, &diags)
+        gen.generateTypes(gpa, source, &out.writer, &diags)
     else
-        gen.generate(gpa, text, source_name, &out.writer, &diags);
+        gen.generate(gpa, source, &out.writer, &diags);
     result catch |err| switch (err) {
         error.InvalidMachine => {
             for (diags.messages.items) |msg| std.debug.print("{s}\n", .{msg});

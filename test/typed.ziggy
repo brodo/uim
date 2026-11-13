@@ -1,75 +1,32 @@
-// A machine whose schemas become C structs, for typed_test.zig: every shape
-// that has a C type, and some that have none.
+// A machine whose types become C structs, for typed_test.zig: every kind of
+// field that has a C type, and some that have none. Its types are in
+// typed.ziggy-schema.
 .format = "ui-machine/1",
 .start = "Home",
-.state = { "type": "object", "properties": { "forms": { "type": "object", "properties": { "Rename": { "type": "object" } } } } },
-.defs = {
-    "Path": { "type": "object", "required": ["path"], "additionalProperties": false, "properties": {
-        "path": { "type": "string", "minLength": 1 },
-    } },
-    "Item": { "type": "object", "required": ["name", "tags"], "additionalProperties": false, "properties": {
-        "name": { "type": "string" },
-        "tags": { "type": "array", "items": { "type": "string" } },
-        "size": { "type": ["integer", "null"] },
-    } },
-    "Pick": { "type": "object", "required": ["count", "note"], "additionalProperties": false, "properties": {
-        "count": { "type": "integer", "minimum": 1 },
-        "ratio": { "type": "number" },
-        "flag": { "type": "boolean" },
-        "mode": { "enum": ["fast", "slow", "very-slow"] },
-        "note": { "type": ["string", "null"] },
-        "items": { "type": "array", "items": { "$ref": "#/$defs/Item" } },
-        "where": { "type": "object", "required": ["x"], "properties": {
-            "x": { "type": "integer" },
-            "label": { "type": "string" },
-        } },
-        "sizes": { "type": "array", "items": { "type": "integer" } },
-        "modes": { "type": "array", "items": { "enum": ["a", "b"] } },
-    } },
-    "Model": { "type": "object", "properties": { "last": { "type": "string" } } },
-    "Tree": { "type": "object", "properties": {
-        "children": { "type": "array", "items": { "$ref": "#/$defs/Tree" } },
-    } },
-},
+.state = "State",
 .views = {
-    "Home": .{ .kind = "main", .viewModel = { "$ref": "#/$defs/Model" }, .lists = { "items": { "$ref": "#/$defs/Item" } }, .actions = {
-        "open": .{ .do = "Detail", .payload = { "$ref": "#/$defs/Path" } },
-        "pick": .{ .do = "Op.Pick", .payload = { "$ref": "#/$defs/Pick" } },
-        "loose": .{ .do = "Op.Loose", .payload = { "properties": { "any": { "anyOf": [{ "type": "string" }, { "type": "integer" }] } } } },
+    "Home": .{ .kind = "main", .viewModel = "Model", .lists = { "items": "Item" }, .actions = {
+        "open": .{ .do = "Detail", .payload = "Path" },
+        "pick": .{ .do = "Op.Pick", .payload = "Pick" },
+        "loose": .{ .do = "Op.Loose", .payload = "Loose" },
         "plain": .{ .do = "Op.Plain" },
-        "run": .{ .do = "Op.Run", .payload = { "$ref": "#/$defs/Pick" } },
+        "run": .{ .do = "Op.Run", .payload = "Pick" },
         "quit": .{ .do = "quit" },
     } },
-    "Detail": .{ .kind = "dialog", .form = "Rename", .params = { "$ref": "#/$defs/Path" }, .viewModel = { "$ref": "#/$defs/Model" }, .actions = {
+    "Detail": .{ .kind = "dialog", .form = "Rename", .params = "Path", .viewModel = "Model", .actions = {
         "close": .{ .do = "back" },
-        "pick": .{ .do = "back", .payload = { "required": ["sure"], "properties": { "sure": { "type": "boolean" } } } },
+        "pick": .{ .do = "back", .payload = "Sure" },
     } },
-    "Err": .{ .kind = "dialog", .viewModel = { "$ref": "#/$defs/Model" }, .actions = { "close": .{ .do = "back" } } },
+    "Err": .{ .kind = "dialog", .viewModel = "Model", .actions = { "close": .{ .do = "back" } } },
 },
 .operations = {
-    "Op.Pick": .{
-        .then = "stay",
-        .subject = { "$ref": "#/$defs/Path" },
-        .request = { "$ref": "#/$defs/Pick" },
-        .result = { "type": "object", "required": ["items", "total"], "properties": {
-            "items": { "type": "array", "items": { "$ref": "#/$defs/Item" } },
-            "total": { "type": "integer", "minimum": 0 },
-            "mode": { "enum": [null, "fast", "slow"] },
-        } },
-    },
-    "Op.Loose": .{
-        .then = "stay",
-        .request = { "type": "object", "additionalProperties": { "type": "string" } },
-        .result = { "$ref": "#/$defs/Tree" },
-    },
+    "Op.Pick": .{ .then = "stay", .subject = "Path", .request = "Pick", .result = "Found" },
+    "Op.Loose": .{ .then = "stay", .request = "Loose", .result = "Tree" },
     "Op.Plain": .{ .then = "stay" },
-    "Op.Run": .{ .then = "stay", .request = { "$ref": "#/$defs/Pick" }, .result = { "$ref": "#/$defs/Pick" } },
+    "Op.Run": .{ .then = "stay", .request = "Pick", .result = "Pick" },
 },
 .errors = { "*": "Err" },
-.notifications = { "moved": { "$ref": "#/$defs/Path" } },
-.forms = { "Rename": { "properties": { "name": { "type": "string" }, "keep": { "type": "boolean" } } } },
-.errorData = {
-    "Pick.Conflict": { "$ref": "#/$defs/Path" },
-    "Pick.Odd": { "type": "array", "items": { "type": "string" } },
-},
+.notifications = { "moved": "Path" },
+.forms = { "Rename": "RenameFields" },
+.errorData = { "Pick.Conflict": "Path", "Pick.Odd": "Oddity" },
 

@@ -22,16 +22,38 @@ const expectEqualStrings = std.testing.expectEqualStrings;
 
 /// A machine file with the standard live state, the notification `watcher`,
 /// the form `F` with the field `name` and `start: Home`; `body` adds the rest.
+/// Its types are `types`.
 fn doc(comptime body: []const u8) []const u8 {
     return
     \\.format = "ui-machine/1", .start = "Home",
-    \\.state = {"type": "object", "properties": {
-    \\  "ok": {"type": "boolean"},
-    \\  "forms": {"type": "object", "properties": {"F": {"type": "object"}}}}},
-    \\.notifications = {"watcher": {"type": "object"}},
-    \\.forms = {"F": {"properties": {"name": {"type": "string"}}}},
+    \\.state = "State",
+    \\.notifications = {"watcher": "Watcher"},
+    \\.forms = {"F": "FFields"},
     ++ body;
 }
+
+/// The types of every machine of the tests.
+const types =
+    \\$ = any
+    \\struct State { ok: bool, x: ?int, forms: Forms }
+    \\struct Forms { F: ?{:}any }
+    \\struct Watcher { ok: ?bool, x: ?int }
+    \\struct FFields { name: ?bytes }
+    \\struct N { n: int }
+    \\struct MaybeN { n: ?int }
+    \\struct X { x: ?bytes }
+    \\struct Mode { mode: ?bytes }
+    \\struct ModeX { mode: ?bytes, x: ?bytes }
+    \\struct AnyId { id: any }
+    \\struct IntId { id: ?int }
+    \\struct Row { n: ?int }
+    \\struct NRow { n: int }
+    \\struct Named { view: ?bytes }
+    \\struct Repo { repo: bytes }
+    \\struct OpRequest { op: bytes }
+    \\struct Done { done: bytes }
+    \\struct Conflict { files: []bytes }
+;
 
 const Failure = union(enum) { op_error: OpError, crash };
 
@@ -175,7 +197,7 @@ const Session = struct {
         const a = s.arena.allocator();
         var diags: uim.load.Diagnostics = .init(gpa);
         defer diags.deinit();
-        s.machine = uim.load.load(a, machine_text, "test.ziggy", &diags) catch |e| {
+        s.machine = uim.load.load(a, machine_text, types, "test.ziggy", &diags) catch |e| {
             for (diags.messages.items) |msg| std.debug.print("{s}\n", .{msg});
             return e;
         };
@@ -463,19 +485,19 @@ const actions = doc(
     \\  "Home": .{ .kind = "main", .global = true, .actions = {
     \\    "guarded": .{ .do = "Op.A", .when = {"Variable": "$.ok", "BooleanEquals": true} },
     \\    "notHere": .{ .do = "Op.A", .when = {"Not": {"Variable": "$.view", "StringEquals": "Home"}} },
-    \\    "typed": .{ .do = "R", .payload = {"required": ["n"], "properties": {"n": {"type": "integer"}}} },
+    \\    "typed": .{ .do = "R", .payload = "N" },
     \\    "withParams": .{ .do = "D", .params = {"mode": "squash"},
-    \\                    .payload = {"properties": {"x": {"type": "string"}}} },
+    \\                    .payload = "X" },
     \\    "override": .{ .do = "Op.A", .then = "D" }} },
     \\  "D": .{ .kind = "dialog", .form = "F",
-    \\        .params = {"properties": {"mode": {"type": "string"}, "x": {"type": "string"}}}, .actions = {
+    \\        .params = "ModeX", .actions = {
     \\    "submit": .{ .do = "Op.A", .validForm = true }, "close": .{ .do = "back" },
     \\    "onX": .{ .do = "Home", .when = {"Variable": "$.params.x", "IsPresent": true} },
     \\    "again": .{ .do = .{ .replace = "D" } }, "fresh": .{ .do = .{ .replace = "D" }, .drop = ["x"] }} },
     \\  "Big": .{ .kind = "main", .actions = {} },
     \\  "Small": .{ .kind = "main", .actions = {} }
     \\},
-    \\.operations = {"Op.A": .{ .then = "back", .params = {"properties": {"mode": {"type": "string"}}} }},
+    \\.operations = {"Op.A": .{ .then = "back", .params = "Mode" }},
     \\.routes = {"R": .{ .cases = [.{ .when = {"Variable": "$.payload.n", "NumericGreaterThan": 10},
     \\    .do = "Big" }], .otherwise = "Small" }},
     \\.global = {"g": .{ .do = "Op.A" }, "guarded": .{ .do = "Op.A" }}
@@ -649,13 +671,13 @@ test "a param of the wrong type is a machine bug" {
     const s = try Session.create(doc(
         \\.views = {
         \\  "Home": .{ .kind = "main", .actions = {
-        \\    "open": .{ .do = "Item", .payload = {"properties": {"id": {}}} },
-        \\    "run": .{ .do = "Op.X", .payload = {"properties": {"id": {}}} }} },
-        \\  "Item": .{ .kind = "dialog", .params = {"properties": {"id": {"type": "integer"}}},
+        \\    "open": .{ .do = "Item", .payload = "AnyId" },
+        \\    "run": .{ .do = "Op.X", .payload = "AnyId" }} },
+        \\  "Item": .{ .kind = "dialog", .params = "IntId",
         \\      .actions = {"close": .{ .do = "back" }} },
         \\  "Err": .{ .kind = "dialog", .actions = {"close": .{ .do = "back" }} }
         \\},
-        \\.operations = {"Op.X": .{ .then = "back", .params = {"properties": {"id": {"type": "integer"}}} }},
+        \\.operations = {"Op.X": .{ .then = "back", .params = "IntId" }},
         \\.errors = {"*": "Err"}
     ));
     defer s.destroy();
@@ -714,33 +736,14 @@ test "a view that loses its ground with nothing below it fails the machine" {
     try expectContains(f.cause, "no view is below it");
 }
 
-test "a `requires` that leads to a view that can't open fails the machine" {
-    const s = try Session.create(doc(
-        \\.views = {
-        \\  "Home": .{ .kind = "main", .actions = {"open": .{ .do = "Dlg" }} },
-        \\  "Dlg": .{ .kind = "dialog", .actions = {"close": .{ .do = "back" }},
-        \\    .requires = .{ .holds = {"Variable": "$.ok", "BooleanEquals": true}, .otherwise = "Item" } },
-        \\  "Item": .{ .kind = "dialog", .actions = {"close": .{ .do = "back" }},
-        \\    .params = {"properties": {"id": {"type": "string"}}, "minProperties": 1} }
-        \\},
-        \\.operations = {}
-    ));
-    defer s.destroy();
-    _ = try s.hstart();
-    _ = try s.hsend("open", null);
-    const f = try failed(try s.notify("{\"ok\": false}"));
-    try expectEqualStrings("Internal", f.name);
-    try expectContains(f.cause, "the `requires` of Dlg leads to a view that can't open: Item");
-}
-
-test "the live state is checked against the state schema" {
+test "the live state is checked against the state's type" {
     const s = try Session.create(doc(
         \\.views = {"Home": .{ .kind = "main", .actions = {"a": .{ .do = "back", .when = {"Variable": "$.ok",
         \\    "BooleanEquals": true} }} }},
         \\.operations = {}
     ));
     defer s.destroy();
-    try s.world.set(&.{"ok"}, "\"yes\""); // wrong type: the state schema says boolean
+    try s.world.set(&.{"ok"}, "\"yes\""); // wrong type: the state's type says bool
     const f = try failed(try s.hstart()); // the first Shown reads the state for the available actions
     try expectEqualStrings("Internal", f.name);
     try expectContains(f.cause, "$.ok: expected \"boolean\"");
@@ -752,7 +755,7 @@ test "an error in a hook fails the machine" {
     };
     for (hooks) |hook| {
         const s = try Session.create(doc(
-            \\.views = {"Home": .{ .kind = "main", .lists = {"rows": {}}, .actions = {"open": .{ .do = "Dlg" }} },
+            \\.views = {"Home": .{ .kind = "main", .lists = {"rows": "Row"}, .actions = {"open": .{ .do = "Dlg" }} },
             \\          "Dlg": .{ .kind = "dialog", .form = "F", .actions = {"close": .{ .do = "back" }} }},
             \\.operations = {"Op.Bg": .{ .then = "stay" }},
             \\.tasks = {"Tick": .{ .op = "Op.Bg" }}
@@ -799,7 +802,7 @@ test "an error in a hook fails the machine" {
 
 test "a slice for a list the view doesn't have is refused for that call only" {
     const s = try Session.create(doc(
-        \\.views = {"Home": .{ .kind = "main", .lists = {"rows": {}, "cols": {}},
+        \\.views = {"Home": .{ .kind = "main", .lists = {"rows": "Row", "cols": "Row"},
         \\  .actions = {"q": .{ .do = "quit" }} }},
         \\.operations = {}
     ));
@@ -813,7 +816,7 @@ test "a slice for a list the view doesn't have is refused for that call only" {
 
 test "what slice returns is an array of items that match the list's schema" {
     const s = try Session.create(doc(
-        \\.views = {"Home": .{ .kind = "main", .lists = {"rows": {"type": "object", "required": ["n"]}},
+        \\.views = {"Home": .{ .kind = "main", .lists = {"rows": "NRow"},
         \\  .actions = {"q": .{ .do = "quit" }} }},
         \\.operations = {}
     ));
@@ -828,7 +831,7 @@ test "what slice returns is an array of items that match the list's schema" {
 
 test "slice returns an array" {
     const s = try Session.create(doc(
-        \\.views = {"Home": .{ .kind = "main", .lists = {"rows": {}}, .actions = {"q": .{ .do = "quit" }} }},
+        \\.views = {"Home": .{ .kind = "main", .lists = {"rows": "Row"}, .actions = {"q": .{ .do = "quit" }} }},
         \\.operations = {}
     ));
     defer s.destroy();
@@ -841,7 +844,7 @@ test "slice returns an array" {
 test "a view model that doesn't match its schema fails the machine" {
     const s = try Session.create(doc(
         \\.views = {
-        \\  "Home": .{ .kind = "main", .viewModel = {"properties": {"view": {"type": "string"}}},
+        \\  "Home": .{ .kind = "main", .viewModel = "Named",
         \\    .actions = {"open": .{ .do = "Bare" }} },
         \\  "Bare": .{ .kind = "dialog", .actions = {"close": .{ .do = "back" }} }},
         \\.operations = {}
@@ -862,7 +865,7 @@ test "without check_app a view model is not checked" {
     defer diags.deinit();
     const machine = try uim.load.load(arena.allocator(), doc(
         \\.views = {"Home": .{ .kind = "main", .actions = {"q": .{ .do = "quit" }} }}, .operations = {}
-    ), "test.ziggy", &diags);
+    ), types, "test.ziggy", &diags);
     var world: World = try .init(arena.allocator());
     world.named_views = &.{"Home"};
     const rt = try Runtime.create(gpa, &machine, uim.App.of(&world), .{ .check_app = false });
@@ -875,7 +878,7 @@ test "a subject matches the operation's schema, and is null without one" {
         \\.views = {"Home": .{ .kind = "main",
         \\  .actions = {"named": .{ .do = "Op.Named" }, "bare": .{ .do = "Op.Bare" }} }},
         \\.operations = {
-        \\  "Op.Named": .{ .then = "stay", .subject = {"type": "object", "required": ["repo"]} },
+        \\  "Op.Named": .{ .then = "stay", .subject = "Repo" },
         \\  "Op.Bare": .{ .then = "stay" }}
     ));
     defer s.destroy();
@@ -948,7 +951,7 @@ test "nothing happens before start or after quit" {
 
 const requests = doc(
     \\.views = {
-    \\  "Home": .{ .kind = "main", .viewModel = {"properties": {"view": {"type": "string"}}},
+    \\  "Home": .{ .kind = "main", .viewModel = "Named",
     \\           .actions = {"run": .{ .do = "Op.A" }, "pure": .{ .do = "Op.P" },
     \\           "check": .{ .do = "Op.Check" },
     \\           "guarded": .{ .do = "Op.A", .when = {"Variable": "$.ok", "BooleanEquals": true} }} },
@@ -1046,8 +1049,7 @@ const tasks = doc(
     \\          "Err": .{ .kind = "dialog", .actions = {"close": .{ .do = "back" }} }, "Elsewhere": .{ .kind = "main",
     \\              .actions = {} }},
     \\.operations = {
-    \\  "Op.A": .{ .then = "Elsewhere", .request = {"type": "object", "required": ["op"]},
-    \\      .result = {"type": "object", "required": ["done"]} },
+    \\  "Op.A": .{ .then = "Elsewhere", .request = "OpRequest", .result = "Done" },
     \\  "Op.Slow": .{ .then = "Elsewhere", .cancellable = true },
     \\  "Op.Bg": .{ .then = "Elsewhere" }
     \\},
@@ -1204,7 +1206,7 @@ test "edits reach the app core unless stale or the form is gone" {
 const modes = doc(
     \\.views = {
     \\  "Home": .{ .kind = "main", .actions = {"load": .{ .do = "Op.Load",
-    \\      .payload = {"properties": {"n": {"type": "integer"}}} },
+    \\      .payload = "MaybeN" },
     \\           "save": .{ .do = "Op.Save" }, "maybeSave": .{ .do = "R" }, "loadThenSave": .{ .do = "Op.Load",
     \\               .then = "Op.Save" },
     \\           "open": .{ .do = "Dlg" }, "quit": .{ .do = "quit" }} },
@@ -1333,9 +1335,7 @@ test "the host runs requests the machine doesn't wait for" {
 // ---- error data ----
 
 const error_data = doc(
-    \\.defs = {"Conflict": {"type": "object", "required": ["files"],
-    \\    "properties": {"files": {"type": "array", "items": {"type": "string"}}}}},
-    \\.errorData = {"E.Conflict": {"$ref": "#/$defs/Conflict"}},
+    \\.errorData = {"E.Conflict": "Conflict"},
     \\.views = {"Home": .{ .kind = "main", .actions = {"go": .{ .do = "Op.Go" }} },
     \\          "Conflicts": .{ .kind = "dialog", .actions = {"close": .{ .do = "back" }} },
     \\          "Err": .{ .kind = "dialog", .actions = {"close": .{ .do = "back" }} }},

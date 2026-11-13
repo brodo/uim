@@ -1,7 +1,7 @@
 //! The checks that need the whole machine (uim/docs/ui-machine-format.md, section 9).
 //! `load` runs them on the tables it built:
 //!
-//! 1. Every variable of a condition is in the state schema or available where
+//! 1. Every variable of a condition is in the state's type or available where
 //!    the condition stands, and an action only drops params its view declares.
 //! 2. Every view, route and operation can be reached from `start` or a task.
 //! 3. A detached operation doesn't continue with a blocking or detached one,
@@ -19,7 +19,7 @@ const m = @import("machine.zig");
 const json = @import("json.zig");
 const load = @import("load.zig");
 
-/// Checks `machine`, the tables `load` built from the machine file `doc`.
+/// Checks `machine`, the tables `load` built from the machine's JSON form `doc`.
 /// `first` is the number of diagnostics there were before loading began.
 pub fn run(
     arena: Allocator,
@@ -159,9 +159,8 @@ const Checker = struct {
                     };
                 } else if (eql(u8, root, "payload") or eql(u8, root, "error")) {
                     if (!roots.outcome) try c.fail("{s} is not available here", .{variable}, at);
-                } else if (field(c.doc, "state")) |state| {
-                    if (state == .object and !statePathExists(state, path))
-                        try c.fail("{s} is not in the state schema", .{variable}, at);
+                } else if (!statePathExists(c.machine.types, c.machine.state.type, path)) {
+                    try c.fail("{s} is not in the state's type", .{variable}, at);
                 }
             },
         }
@@ -454,9 +453,15 @@ const Checker = struct {
         }
     }
 
-    /// The JSON types a schema accepts, or null if it doesn't say (no `type`, `const` or `enum`).
+    /// The JSON types a schema accepts, or null if it doesn't say (no `type`,
+    /// `const` or `enum`, or an `anyOf` with a schema that doesn't).
     fn types(c: *Checker, schema: Value) ?Types {
         if (schema != .object) return null;
+        if (c.keyword(schema, "anyOf")) |list| if (list == .array) {
+            var set: Types = 0;
+            for (list.array.items) |s| set |= c.types(s) orelse return null;
+            return set;
+        };
         if (c.keyword(schema, "const")) |v| return typeOf(v);
         if (c.keyword(schema, "enum")) |e| if (e == .array) {
             var set: Types = 0;
@@ -561,38 +566,45 @@ fn typeOf(v: Value) Types {
     };
 }
 
-/// Is the variable at `path` declared in the live-state schema? An object
-/// without `properties` has every name unless it forbids additional ones.
-fn statePathExists(state: Value, path: []const []const u8) bool {
-    var cur = state;
+/// Is the variable at `path` declared in the type `state`, the live state's?
+/// A dictionary has every key, and `any` every path.
+fn statePathExists(types: []const m.TypeDef, state: m.Index, path: []const []const u8) bool {
+    var cur: m.Type = .{ .named = state };
     for (path) |key| {
-        cur = load.resolveRef(state, cur);
-        if (cur != .object) return false;
-        const props = cur.object.get("properties") orelse {
-            const t = cur.object.get("type") orelse return false;
-            if (t != .string or !std.mem.eql(u8, t.string, "object")) return false;
-            const extra = cur.object.get("additionalProperties") orelse return true;
-            return !(extra == .bool and !extra.bool);
-        };
-        if (props != .object) return false;
-        cur = props.object.get(key) orelse return false;
+        while (cur == .optional) cur = cur.optional.*;
+        switch (cur) {
+            .any => return true,
+            .dict => |value| cur = value.*,
+            .named => |i| switch (types[i].body) {
+                .@"struct" => |fields| cur = for (fields) |f| {
+                    if (std.mem.eql(u8, f.name, key)) break f.type;
+                } else return false,
+                .@"enum" => return false,
+            },
+            else => return false,
+        }
     }
     return true;
 }
 
 test statePathExists {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const state = try std.json.parseFromSliceLeaky(Value, arena.allocator(),
-        \\{"type": "object", "$defs": {"Repo": {"type": "object", "properties": {"path": {"type": "string"}}}},
-        \\ "properties": {"repo": {"$ref": "#/$defs/Repo"}, "any": {"type": "object"},
-        \\                "closed": {"type": "object", "additionalProperties": false}, "n": {"type": "integer"}}}
-    , .{});
+    const bytes: m.Type = .bytes;
+    const any: m.Type = .any;
+    const repo: m.Type = .{ .named = 1 };
+    const types = [_]m.TypeDef{
+        .{ .name = "State", .body = .{ .@"struct" = &.{
+            .{ .name = "repo", .type = .{ .optional = &repo } },
+            .{ .name = "any", .type = .any },
+            .{ .name = "dict", .type = .{ .dict = &any } },
+            .{ .name = "n", .type = .int },
+        } } },
+        .{ .name = "Repo", .body = .{ .@"struct" = &.{.{ .name = "path", .type = bytes }} } },
+    };
     const expect = std.testing.expect;
-    try expect(statePathExists(state, &.{ "repo", "path" }));
-    try expect(!statePathExists(state, &.{ "repo", "name" }));
-    try expect(statePathExists(state, &.{ "any", "thing", "deeper" }));
-    try expect(!statePathExists(state, &.{ "closed", "thing" }));
-    try expect(!statePathExists(state, &.{ "n", "x" }));
-    try expect(!statePathExists(state, &.{"missing"}));
+    try expect(statePathExists(&types, 0, &.{ "repo", "path" }));
+    try expect(!statePathExists(&types, 0, &.{ "repo", "name" }));
+    try expect(statePathExists(&types, 0, &.{ "any", "thing", "deeper" }));
+    try expect(statePathExists(&types, 0, &.{ "dict", "thing", "deeper" }));
+    try expect(!statePathExists(&types, 0, &.{ "n", "x" }));
+    try expect(!statePathExists(&types, 0, &.{"missing"}));
 }

@@ -1,4 +1,4 @@
-//! The C structs of a machine's schemas, on the machine in typed.ziggy:
+//! The C structs of a machine's types, on the machine in typed.ziggy:
 //! values as structs and back, the memory a struct is written into, and a
 //! session with a core through the C header that `uim-gen` writes for it,
 //! whose operations the shell or an executor runs, and that session running
@@ -51,12 +51,11 @@ test "a schema becomes a struct, JSON text or nothing" {
     try expectEqual(pick_layout, abi.Slot.payload(machine, home, "run").@"struct");
 }
 
-test "a $ref names the struct of the definition" {
-    try expectEqual(g.c.Path, g.c.Detail_params);
-    try expectEqual(g.c.Path, g.c.Home_open_payload);
-    try expectEqual(g.c.Pick, g.c.Op_Pick_request);
-    try expectEqual(g.c.Pick, g.c.Op_Run_request);
-    try expect(!@hasDecl(g.c, "Tree"));
+test "a struct is named as its type" {
+    try expectEqual(g.c.Path, @TypeOf(@as(g.c.Path, undefined)));
+    try expect(!@hasDecl(g.c, "Tree")); // holds itself
+    try expect(!@hasDecl(g.c, "Loose")); // holds any
+    try expect(!@hasDecl(g.c, "State")); // the state never crosses
 }
 
 // ---- a value as a struct, and back ----
@@ -76,12 +75,12 @@ test "values survive the way through a struct" {
     const a = arena_state.allocator();
     const same = [_][]const u8{
         // Every property, in the order of the schema.
-        "{\"count\":3,\"ratio\":0.5,\"flag\":true,\"mode\":\"very-slow\"," ++
+        "{\"count\":3,\"ratio\":0.5,\"flag\":true,\"mode\":\"very_slow\"," ++
             "\"note\":\"hi \\\"there\\\" \u{00e4}\u{20ac}\"," ++
             "\"items\":[{\"name\":\"a\",\"tags\":[\"x\",\"y\"],\"size\":7},{\"name\":\"\",\"tags\":[]}]," ++
             "\"where\":{\"x\":-4,\"label\":\"here\"},\"sizes\":[1,-2,9007199254740993],\"modes\":[\"b\",\"a\"]}",
-        // Only what is required; a required property that is null stays null.
-        "{\"count\":1,\"note\":null}",
+        // Only what is required.
+        "{\"count\":1}",
         // What is present but empty stays present.
         "{\"count\":1,\"flag\":false,\"note\":\"\",\"items\":[],\"where\":{\"x\":0},\"sizes\":[],\"modes\":[]}",
     };
@@ -136,7 +135,7 @@ test "a written struct is the extern struct of the schema" {
     try expectEqual(3, pick.count);
     try expectEqual(.{ 1, 0.5 }, .{ pick.has_ratio, pick.ratio });
     try expectEqual(0, pick.has_flag);
-    try expectEqual(.{ 1, g.c.Pick_mode.slow }, .{ pick.has_mode, pick.mode });
+    try expectEqual(.{ 1, g.c.Speed.slow }, .{ pick.has_mode, pick.mode });
     try expectEqual(1, pick.has_note);
     try expectEqualStrings("hi", std.mem.span(pick.note.?));
     try expectEqual(.{ 1, 2 }, .{ pick.has_items, pick.items_len });
@@ -151,7 +150,7 @@ test "a written struct is the extern struct of the schema" {
     try expectEqual(.{ 1, 4, 0 }, .{ pick.has_where, pick.where.x, pick.where.has_label });
     try expectEqual(.{ 0, 0 }, .{ pick.has_sizes, pick.sizes_len });
     try expectEqual(.{ 1, 2 }, .{ pick.has_modes, pick.modes_len });
-    try expectEqual(.{ g.c.Pick_modes.b, g.c.Pick_modes.a }, .{ pick.modes.?[0], pick.modes.?[1] });
+    try expectEqual(.{ g.c.Letter.b, g.c.Letter.a }, .{ pick.modes.?[0], pick.modes.?[1] });
 }
 
 test "a struct built in Zig is read as its value" {
@@ -166,24 +165,25 @@ test "a struct built in Zig is read as its value" {
     const pick: g.c.Pick = .{
         .count = 3,
         .has_mode = 1,
-        .mode = .@"very-slow",
+        .mode = .very_slow,
         .has_items = 1,
         .items = &items,
         .items_len = items.len,
     };
     try expectEqualStrings(
-        "{\"count\":3,\"mode\":\"very-slow\",\"note\":null," ++
+        "{\"count\":3,\"mode\":\"very_slow\"," ++
             "\"items\":[{\"name\":\"a\",\"tags\":[\"x\",\"y\"],\"size\":7},{\"name\":\"b\",\"tags\":[]}]}",
         try std.json.Stringify.valueAlloc(a, try cstruct.read(a, pick_layout, &pick), .{}),
     );
 
-    // What the struct can hold but the schema forbids is null, for the schema to refuse.
+    // What the struct can hold but the type can't, for the type to refuse:
+    // an enum out of range stays a number, a NULL string is null.
     var broken: h.t_Pick = std.mem.zeroes(h.t_Pick);
     broken.has_mode = 1;
     broken.mode = 9;
     broken.has_note = 1;
     try expectEqualStrings(
-        "{\"count\":0,\"mode\":null,\"note\":null}",
+        "{\"count\":0,\"mode\":9,\"note\":null}",
         try std.json.Stringify.valueAlloc(a, try cstruct.read(a, pick_layout, &broken), .{}),
     );
 }
@@ -325,8 +325,8 @@ test "the header numbers views, operations and enums as the machine does" {
     try expectEqual(@backingInt(g.Operation.@"Op.Loose"), h.T_OP_Op_Loose);
     try expectEqual(@backingInt(g.Operation.@"Op.Plain"), h.T_OP_Op_Plain);
     try expectEqual(@backingInt(g.Operation.@"Op.Run"), h.T_OP_Op_Run);
-    try expectEqual(@backingInt(g.c.Pick_mode.@"very-slow"), h.T_Pick_mode_very_slow);
-    try expectEqual(@backingInt(g.c.Op_Pick_result_mode.slow), h.T_Op_Pick_result_mode_slow);
+    try expectEqual(@backingInt(g.c.Speed.very_slow), h.T_Speed_very_slow);
+    try expectEqual(@backingInt(g.c.Pace.slow), h.T_Pace_slow);
     try expectEqual(@backingInt(abi.EventType.failed), h.T_EVENT_FAILED);
     try expectEqual(@backingInt(abi.Kind.menu), h.T_KIND_MENU);
     try expectEqual(@backingInt(abi.Mode.concurrent), h.T_MODE_CONCURRENT);
@@ -560,7 +560,7 @@ const Log = struct {
         (blk: {
             w.print("effect {s} subject=", .{op}) catch |e| break :blk e;
             if (op_id == h.T_OP_Op_Pick) {
-                const path: *const h.t_Op_Pick_subject = @ptrCast(@alignCast(subject.?));
+                const path: *const h.t_Path = @ptrCast(@alignCast(subject.?));
                 w.print("(path={s}) ", .{path.path}) catch |e| break :blk e;
             } else w.writeAll(if (subject == null) "NULL " else "? ") catch |e| break :blk e;
             switch (op_id) {
@@ -585,7 +585,7 @@ fn describeEvent(w: *Io.Writer, event: *const h.t_event) Io.Writer.Error!void {
             });
             switch (shown.view_id) {
                 h.T_VIEW_Detail => {
-                    const params: *const h.t_Detail_params = @ptrCast(@alignCast(shown.params.?));
+                    const params: *const h.t_Path = @ptrCast(@alignCast(shown.params.?));
                     try w.print("(path={s})", .{params.path});
                 },
                 h.T_VIEW_Home, h.T_VIEW_Err => try w.writeAll(if (shown.params == null) "NULL" else "?"),
@@ -646,7 +646,7 @@ test "a session through the C header: structs in, structs out" {
     // A payload as a struct becomes the params of the view, as a struct. It
     // is copied before the call returns.
     const text = try gpa.dupeSentinel(u8, "docs/a b.md", 0);
-    var open: h.t_Home_open_payload = .{ .path = text.ptr };
+    var open: h.t_Path = .{ .path = text.ptr };
     h.t_send(core, 1, h.T_VIEW_Home, "open", &open);
     @memset(text, 'x');
     gpa.free(text);
@@ -654,7 +654,7 @@ test "a session through the C header: structs in, structs out" {
     try expectEqualStrings("shown Detail revision=2 busy=- params=(path=docs/a b.md) model=null", try log.next());
 
     // The same action has another payload in this view.
-    h.t_send(core, 2, h.T_VIEW_Detail, "pick", &h.t_Detail_pick_payload{ .sure = 1 });
+    h.t_send(core, 2, h.T_VIEW_Detail, "pick", &h.t_Sure{ .sure = 1 });
     try expectEqualStrings("shown Home revision=3 busy=- params=NULL model=null", try log.next());
 
     // Every kind of field, on its way to the shell as the payload of an effect.
@@ -664,7 +664,7 @@ test "a session through the C header: structs in, structs out" {
         .{ .name = "b", .tags = null, .tags_len = 0, .has_size = 0, .size = 0 },
     };
     const sizes = [_]i64{ 1, -2 };
-    const modes = [_]h.t_Pick_modes{ h.T_Pick_modes_b, h.T_Pick_modes_a };
+    const modes = [_]h.t_Letter{ h.T_Letter_b, h.T_Letter_a };
     var pick: h.t_Pick = std.mem.zeroes(h.t_Pick);
     pick.count = 3;
     pick.has_ratio = 1;
@@ -672,7 +672,7 @@ test "a session through the C header: structs in, structs out" {
     pick.has_flag = 1;
     pick.flag = 1;
     pick.has_mode = 1;
-    pick.mode = h.T_Pick_mode_very_slow;
+    pick.mode = h.T_Speed_very_slow;
     pick.has_note = 1;
     pick.note = "hi";
     pick.has_items = 1;
@@ -696,12 +696,12 @@ test "a session through the C header: structs in, structs out" {
 
     // The result as a struct.
     const found = [_]h.t_Item{.{ .name = "c", .tags = &tags, .tags_len = 1, .has_size = 0, .size = 0 }};
-    const result: h.t_Op_Pick_result = .{
+    const result: h.t_Found = .{
         .items = &found,
         .items_len = 1,
         .total = 12,
         .has_mode = 1,
-        .mode = h.T_Op_Pick_result_mode_slow,
+        .mode = h.T_Pace_slow,
     };
     h.t_resolve(core, log.request, h.T_OP_Op_Pick, &h.t_outcome{ .@"error" = null, .result = &result });
     try expectEqualStrings(
@@ -710,17 +710,23 @@ test "a session through the C header: structs in, structs out" {
         try log.next(),
     );
 
-    // A struct is checked against its schema like JSON text.
-    pick.count = 0;
+    // A struct is checked against its type like JSON text: a NULL string is no string.
+    const nameless = [_]h.t_Item{.{ .name = null, .tags = null, .tags_len = 0, .has_size = 0, .size = 0 }};
+    pick.items = &nameless;
+    pick.items_len = nameless.len;
     h.t_send(core, 3, h.T_VIEW_Home, "pick", &pick);
-    try expectEqualStrings("rejected pick: invalid payload: payload.count: below 1", try log.next());
+    const nameless_pick = "rejected pick: invalid payload: payload.items[0].name: expected";
+    try expect(std.mem.startsWith(u8, try log.next(), nameless_pick));
+    pick.items = &items;
+    pick.items_len = items.len;
     pick.count = 1;
     pick.mode = 3;
     h.t_send(core, 3, h.T_VIEW_Home, "pick", &pick);
-    try expect(std.mem.startsWith(u8, try log.next(), "rejected pick: invalid payload: payload.mode: must be one of"));
+    const out_of_range = "payload.mode: must be one of [\"fast\",\"slow\",\"very_slow\"]";
+    try expect(std.mem.indexOf(u8, try log.next(), out_of_range) != null);
     h.t_send(core, 3, h.T_VIEW_Home, "open", null);
     try expectEqualStrings("rejected open: invalid payload: payload: missing \"path\"", try log.next());
-    h.t_send(core, 3, h.T_VIEW_Detail, "pick", &h.t_Detail_pick_payload{ .sure = 1 });
+    h.t_send(core, 3, h.T_VIEW_Detail, "pick", &h.t_Sure{ .sure = 1 });
     try expectEqualStrings("rejected pick: sent for another view than the one shown", try log.next());
 
     // A result that doesn't match its schema fails the effect; so does an error.
@@ -750,8 +756,8 @@ test "a session through the C header: structs in, structs out" {
     _ = try log.next();
 
     // A schema without a struct: JSON text, in and out.
-    h.t_send(core, 7, h.T_VIEW_Home, "loose", "{\"any\": \"thing\"}");
-    try expectEqualStrings("effect Op.Loose subject=NULL json={\"any\":\"thing\"}", try log.next());
+    h.t_send(core, 7, h.T_VIEW_Home, "loose", "{\"value\": \"thing\"}");
+    try expectEqualStrings("effect Op.Loose subject=NULL json={\"value\":\"thing\"}", try log.next());
     _ = try log.next();
     h.t_resolve(core, log.request, h.T_OP_Op_Loose, &h.t_outcome{ .@"error" = null, .result = "{\"children\": [{}]}" });
     try expectEqualStrings("shown Home revision=7 busy=- params=NULL model={\"children\":[{}]}", try log.next());
@@ -768,7 +774,7 @@ test "a session through the C header: structs in, structs out" {
     pick = std.mem.zeroes(h.t_Pick);
     pick.count = 2;
     pick.has_mode = 1;
-    pick.mode = h.T_Pick_mode_slow;
+    pick.mode = h.T_Speed_slow;
     pick.has_note = 1;
     pick.note = "run";
     pick.has_items = 1;
@@ -787,28 +793,31 @@ test "a session through the C header: structs in, structs out" {
             "\"where\":{\"x\":-1},\"modes\":[\"b\",\"a\"]}",
         try log.next(),
     );
-    // It is checked against its schema before the executor runs.
-    pick.count = 0;
+    // It is checked against its type before the executor runs.
+    pick.has_items = 1;
+    pick.items = &nameless;
+    pick.items_len = nameless.len;
     h.t_send(core, 7, h.T_VIEW_Home, "run", &pick);
-    try expectEqualStrings("rejected run: invalid payload: payload.count: below 1", try log.next());
+    const nameless_run = "rejected run: invalid payload: payload.items[0].name: expected";
+    try expect(std.mem.startsWith(u8, try log.next(), nameless_run));
 
     // The data of an error whose name the machine declares crosses as its
-    // struct, or as JSON text if its schema has none. The error id says which.
+    // struct, or as JSON text if its type has none. The error id says which.
     pick = std.mem.zeroes(h.t_Pick);
     pick.count = 1;
     var revision: u64 = 7;
-    const conflict: h.t_Pick_Conflict_data = .{ .path = "a.txt" };
-    const empty: h.t_Pick_Conflict_data = .{ .path = "" };
+    const conflict: h.t_Path = .{ .path = "a.txt" };
+    const empty: h.t_Path = .{ .path = null };
     const cases = [_]struct { failure: h.t_op_error, shown: []const u8 }{
         .{
             .failure = .{ .name = "Pick.Conflict", .error_id = h.T_ERROR_Pick_Conflict, .data = &conflict },
             .shown = "error=Pick.Conflict: model={\"path\":\"a.txt\"}",
         },
         .{
-            .failure = .{ .name = "Pick.Odd", .error_id = h.T_ERROR_Pick_Odd, .data = "[\"x\"]" },
-            .shown = "error=Pick.Odd: model=[\"x\"]",
+            .failure = .{ .name = "Pick.Odd", .error_id = h.T_ERROR_Pick_Odd, .data = "\"odder\"" },
+            .shown = "error=Pick.Odd: model=\"odder\"",
         },
-        // It is checked against its schema like a result.
+        // It is checked against its type like a result.
         .{
             .failure = .{ .name = "Pick.Conflict", .error_id = h.T_ERROR_Pick_Conflict, .data = &empty },
             .shown = "error=Internal:Op.Pick Pick.Conflict: its data does not match its schema",
@@ -819,7 +828,7 @@ test "a session through the C header: structs in, structs out" {
             .shown = "error=Internal:resolved with an error id that isn't its name's",
         },
         .{
-            .failure = .{ .name = "Pick.Failed", .error_id = h.T_ERROR_Pick_Odd, .data = "[]" },
+            .failure = .{ .name = "Pick.Failed", .error_id = h.T_ERROR_Pick_Odd, .data = "\"odd\"" },
             .shown = "error=Internal:resolved with an error id that isn't its name's",
         },
     };
@@ -855,7 +864,7 @@ test "a view model, the items of a list, a notification and the fields of a form
     const window: *h.t_window = h.t_slice(core, 1, "items", 3, 2);
     defer h.t_free(core, window);
     try expectEqual(2, window.items_len);
-    const items: [*]const h.t_Home_items_item = @ptrCast(@alignCast(window.items.?));
+    const items: [*]const h.t_Item = @ptrCast(@alignCast(window.items.?));
     try expectEqualStrings("item3", std.mem.span(items[0].name));
     try expectEqual(0, items[0].has_size);
     try expectEqualStrings("t", std.mem.span(items[0].tags[0]));
@@ -868,19 +877,19 @@ test "a view model, the items of a list, a notification and the fields of a form
     try expect(h.t_slice(core, 9, "items", 0, 1) == null); // stale
 
     // The data of a notification, as the struct of its kind.
-    h.t_notify(core, "moved", &h.t_notification_moved{ .path = "b.txt" });
+    h.t_notify(core, "moved", &h.t_Path{ .path = "b.txt" });
     try expectEqualStrings("shown Home revision=1 busy=- params=NULL model={\"path\":\"b.txt\"}", try log.next());
-    h.t_notify(core, "moved", &h.t_notification_moved{ .path = "" });
+    h.t_notify(core, "moved", &h.t_Path{ .path = null });
     try expect(std.mem.startsWith(u8, try log.next(), "rejected notify:moved: invalid data: data.path"));
     h.t_notify(core, "nobody", null);
     try expectEqualStrings("rejected notify:nobody: the machine declares no such notification", try log.next());
 
     // The fields of an edit, as the struct of the form.
-    h.t_send(core, 1, h.T_VIEW_Home, "open", &h.t_Home_open_payload{ .path = "a" });
+    h.t_send(core, 1, h.T_VIEW_Home, "open", &h.t_Path{ .path = "a" });
     _ = try log.next();
-    h.t_edit(core, 2, "Rename", &h.t_Rename_fields{ .has_name = 1, .name = "c.txt", .has_keep = 0, .keep = 0 });
+    h.t_edit(core, 2, "Rename", &h.t_RenameFields{ .has_name = 1, .name = "c.txt", .has_keep = 0, .keep = 0 });
     try expectEqualStrings("shown Detail revision=2 busy=- params=(path=a) model={\"name\":\"c.txt\"}", try log.next());
-    h.t_edit(core, 2, "Rename", &h.t_Rename_fields{ .has_name = 0, .name = null, .has_keep = 1, .keep = 1 });
+    h.t_edit(core, 2, "Rename", &h.t_RenameFields{ .has_name = 0, .name = null, .has_keep = 1, .keep = 1 });
     try expectEqualStrings("shown Detail revision=2 busy=- params=(path=a) model={\"keep\":true}", try log.next());
     h.t_edit(core, 2, "Other", null);
     try expectEqualStrings("rejected edit:Other: no open view has the form Other", try log.next());
@@ -917,7 +926,7 @@ test "a session that runs out of memory ends in one failed event, built or stati
         defer core_memory.failAfter(null);
         // Queued at once: the revisions are those the session shows.
         h.t_start(core);
-        h.t_send(core, 1, h.T_VIEW_Home, "open", &h.t_Home_open_payload{ .path = "a/b" });
+        h.t_send(core, 1, h.T_VIEW_Home, "open", &h.t_Path{ .path = "a/b" });
         h.t_send(core, 2, h.T_VIEW_Detail, "close", null);
         h.t_send(core, 3, h.T_VIEW_Home, "quit", null);
         // A core that lost a message says so before it stops; `destroy` would

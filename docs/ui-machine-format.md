@@ -2,7 +2,8 @@
 
 A UI machine is a [Ziggy](https://ziggy-lang.io) file, edited by hand, that describes an app's
 user interface: its views, the actions each view accepts, and the routes and operations between
-them. The app core runs the machine; the shells use it to know what to render and which controls
+them. The values it describes have types, which a Ziggy schema file beside it declares (section
+1.3). The app core runs the machine; the shells use it to know what to render and which controls
 to enable. This document specifies the file format.
 
 The examples are taken from a notes app that syncs with a server. They are illustrations; the
@@ -40,11 +41,10 @@ python3 prototype/uim/uim.py check machine.json
 .comment = "…",
 .start = "Op.LoadAppState",
 .errors = { "*": "ErrorDialog" },
-.errorData = { … }, // JSON Schema of the data of each error name
-.notifications = { … }, // JSON Schema of the data of each kind of notify
-.forms = { … }, // JSON Schema of the fields of each form
-.state = { … }, // JSON Schema of the live state
-.defs = { … }, // reusable JSON Schemas, e.g. payloads
+.errorData = { … }, // the type of the data of each error name
+.notifications = { … }, // the type of the data of each kind of notify
+.forms = { … }, // the type of the fields of each form
+.state = "State", // the type of the live state
 .global = { … }, // actions
 .views = { … },
 .routes = { … },
@@ -54,7 +54,7 @@ python3 prototype/uim/uim.py check machine.json
 - `format` (required): Always `"ui-machine/1"`. Incompatible changes bump the number
 - `start` (required): Where the machine starts (a [target](#2-names-and-targets)), usually an
   operation that loads app state
-- `state` (required): JSON Schema of the live state the core publishes (section 7)
+- `state` (required): The type of the live state the core publishes, a struct (section 7)
 - `views` (required): The screens, dialogs, foldouts, popovers and menus (section 3)
 - `operations` (required): Work done by the core: IO, network (section 5)
 - `routes` (optional): Decision points without side effects (section 4)
@@ -63,11 +63,9 @@ python3 prototype/uim/uim.py check machine.json
   and shortcuts
 - `invariants` (optional): Conditions that must hold after every message (section 7.1)
 - `errors` (optional): Default error routing for all operations
-- `errorData` (optional): JSON Schema of the data an error carries, by error name (section 5.3)
-- `notifications` (optional): JSON Schema of the data of each kind of `notify` (section 7.2)
-- `forms` (optional): JSON Schema of the fields an edit of each form sends (section 8)
-- `$defs` (optional): Reusable JSON Schemas, referenced as `{ "$ref": "#/$defs/Name" }`. The file
-  spells the key `.defs` (section 1.1)
+- `errorData` (optional): The type of the data an error carries, by error name (section 5.3)
+- `notifications` (optional): The type of the data of each kind of `notify` (section 7.2)
+- `forms` (optional): The type of the fields an edit of each form sends, a struct (section 8)
 - `comment` (optional): Documentation. It is part of the machine, unlike a `//` comment
 
 ### 1.1 Syntax
@@ -80,8 +78,8 @@ who chose the keys:
   `.{ .replace = "X" }` target. The root is a struct too, written without its braces.
 - **A dictionary, `{ "key": value }`,** is a map whose keys the machine chooses: `views`,
   `actions`, `global`, `routes`, `operations`, `tasks`, `invariants`, `errors`, `errorData`,
-  `notifications`, `forms`, a view's `lists` and an action's constant `params`. JSON Schemas and conditions are dictionaries all the way down, so they read
-  as they do in JSON.
+  `notifications`, `forms`, a view's `lists` and an action's constant `params`. Conditions and
+  constants are dictionaries all the way down, so they read as they do in JSON.
 
 ```ziggy
 .views = {
@@ -96,9 +94,7 @@ who chose the keys:
 },
 ```
 
-- **`defs`.** A struct key consists of letters, digits and `_`, so the root's `$defs` is written
-  `.defs`. Everywhere else it is `$defs`: in `$ref`s (`#/$defs/Name`), in the locations of
-  problems and in the JSON form.
+- **Types** are named by their name, a string: `.payload = "Path"` (section 1.3).
 - **Empty objects** are written `{}`, whether the format asks for a struct or a dictionary.
 - **Strings** are quoted; a string over several lines can be written as lines that start with
   `\\`. Names, kinds, modes and reserved targets are strings: `.kind = "main"`, not `.kind = .main`.
@@ -108,11 +104,64 @@ who chose the keys:
 
 ### 1.2 The JSON form
 
-`uim-gen --json` writes a machine file as JSON: the same keys in the same order, with `$defs` at
-the root and without the `//` comments. `--schema=<ref>` adds a root `$schema`, so that an editor
-finds [ui-machine.schema.json](ui-machine.schema.json). The JSON form is for tools that don't
-read Ziggy, such as the reference checker. It is generated; the machine is edited in the Ziggy
-file.
+`uim-gen --json` writes a machine file as JSON: the same keys in the same order, without the `//`
+comments, with `{ "$ref": "#/$defs/Name" }` where the machine names a type, and with the JSON
+Schema of every type under `$defs`, last (section 1.3). `--schema=<ref>` adds a root `$schema`,
+so that an editor finds [ui-machine.schema.json](ui-machine.schema.json). The JSON form is for
+tools that don't read Ziggy, such as the reference checker. It is generated; the machine is
+edited in the Ziggy files.
+
+### 1.3 Types
+
+The types of a machine file are in a [Ziggy schema](https://ziggy-lang.io) file beside it, named
+as the machine file with `-schema` after it: `ui.ziggy-schema` for `ui.ziggy`.
+
+```ziggy-schema
+$ = any
+
+struct NoteId {
+    /// constraint: minLength 1
+    id: bytes,
+}
+
+struct NotesModel {
+    folder: ?bytes,
+    notes: NoteList,
+}
+
+struct NoteList {
+    total: int,
+    /// The first window; `slice` reads the others.
+    items: []NoteInfo,
+}
+
+union SyncStatus {
+    idle,
+    busy,
+}
+```
+
+- **Types.** Every type is a struct or a union, declared at the top level with a name of its
+  own. A union's cases carry no data. The root expression `$ = …` that Ziggy schema needs is not
+  read; write `$ = any`.
+- **Fields** have a type expression: `bytes`, `int`, `float`, `bool`, `any`, the name of a type,
+  `[]T` (a list), `{:}T` (a map from strings) or `?T`. A field of type `?T` may be null or left
+  out, the two mean the same; every other field must be there. A struct has exactly its fields.
+- **Naming types.** Where the machine has a value, it names the type of it: the live state, a
+  view's `params`, `viewModel` and `lists`, an action's `payload`, an operation's `params`,
+  `request`, `result` and `subject`, and the values of `errorData`, `notifications` and `forms`.
+  The live state, params, view models, payloads and the fields of forms are structs; the others
+  may also be unions.
+- **Doc comments** (`///`) are the documentation of a type or a field. Ziggy 0.3.0 accepts them
+  on fields and on the first type of the file only. Ziggy schema has no other comments.
+- **Constraints** that a type can't say, such as a string that must not be empty, are kept as a
+  doc comment of the field, `/// constraint: minLength 1`, or `/// constraint: items minLength 1`
+  for the items of a list. Nothing checks them.
+- **As JSON Schema** (the JSON form, and what the runtime checks with): a struct is an object
+  with `properties`, `required` for each field that isn't `?T`, and `additionalProperties`
+  `false`; a union is an `enum` of its cases' names; `?T` also admits null; `[]T` is an array
+  with `items`, `{:}T` an object with `additionalProperties`, and `any` is `{}`. A doc comment is
+  a `description`, without its constraint lines.
 
 ## 2. Names and targets
 
@@ -153,10 +202,10 @@ A **target** says where to go next. It can be any of these:
 - `global`: `true` to also accept the top-level `global` actions. If a view and `global` define the
   same action, the view's version wins
 - `form`: A form id. While the view is open, the core publishes `$.forms.<id>` (section 8)
-- `params`: JSON Schema of the params the view holds (section 3.2). Without it the view holds none
-- `viewModel`: JSON Schema of the view model (section 3.4). Without it the view model is `{}`
-- `lists`: The long lists of the view model that `slice` reads, each with the JSON Schema of its
-  items (section 3.4). Without it the view has none
+- `params`: The type of the params the view holds (section 3.2). Without it the view holds none
+- `viewModel`: The type of the view model (section 3.4). Without it the view model is `{}`
+- `lists`: The long lists of the view model that `slice` reads, each with the type of its items
+  (section 3.4). Without it the view has none
 - `requires`: `.{ .holds = condition, .otherwise = target }`: the view is shown only while the
   condition holds (section 3.3)
 - `comment`: Free text
@@ -180,7 +229,7 @@ uses these to set up and discard per-view state, such as a dialog's form.
 "notes.item.select": .{
     .do = "Op.LoadNote",
     .when = { "Variable": "$.notebook.isOpen", "BooleanEquals": true },
-    .payload = { "$ref": "#/$defs/NoteId" },
+    .payload = "NoteId",
 },
 ```
 
@@ -189,8 +238,8 @@ uses these to set up and discard per-view state, such as a dialog's form.
   live state, `$.view` (the top view's name) and `$.params` (the top view's params)
 - `validForm`: `true` means the action also needs `$.forms.<form of this view>.valid` to be `true`.
   A missing form counts as invalid
-- `payload`: JSON Schema of the action's payload. It's always an object, and `additionalProperties`
-  is `false` unless set otherwise. Without `payload`, the payload must be empty
+- `payload`: The type of the action's payload, a struct. Without `payload`, the payload must be
+  empty
 - `params`: Constant fields added to the action's context (section 3.2), e.g. `{ "format": "pdf" }`.
   Lets two actions share a dialog
 - `drop`: Names of the view's params that this action leaves out of its context (section 3.2)
@@ -209,7 +258,7 @@ check, `Runtime.is_available(action)`, or read `actions` from the `Shown` event.
 
 **Sending** an action, `send(action, payload)`, works like this:
 1. The action is rejected, and nothing happens, if it isn't available or the payload doesn't match
-   its schema. The result is a `Rejected` event that gives the reason.
+   its type. The result is a `Rejected` event that gives the reason.
 2. Otherwise the current error is cleared, `params` is merged into the payload, and the runtime
    resolves `do` until a view is shown, the session ends, or the machine fails.
 
@@ -218,29 +267,25 @@ check, `Runtime.is_available(action)`, or read `actions` from the `Shown` event.
 Params carry context from one view to the next, such as the note a context menu was opened on.
 
 ```ziggy
-"NoteContextMenu": .{ .kind = "menu", .params = { "$ref": "#/$defs/NoteId" }, .actions = { … } },
-"ConfirmDeleteNoteDialog": .{
-    .kind = "dialog",
-    .params = { "properties": { "id": { "type": "string" }, "title": { "type": "string" } } },
-    .actions = { … },
-},
+"NoteContextMenu": .{ .kind = "menu", .params = "NoteId", .actions = { … } },
+"ConfirmDeleteNoteDialog": .{ .kind = "dialog", .params = "NoteTitle", .actions = { … } },
 ```
 
 - **Context.** Each action has a context: the top view's params without the ones the action lists
   in `drop`, plus the action's `params`, plus its payload. Later ones win. The context stays the same while the action is resolved, through
   routes, operations and their error routes.
-- **Declaring.** A view or an operation declares the params it holds with `params`, a JSON Schema
-  like `payload`: always an object, with `additionalProperties` `false` unless set otherwise.
-- **Scoping.** A view that opens takes only its declared properties from the context, and an
-  operation's `OpCall.params` holds only its declared properties. Everything else is dropped. A
+- **Declaring.** A view or an operation declares the params it holds with `params`, a struct like
+  `payload`, here `struct NoteTitle { id: bytes, title: ?bytes }`.
+- **Scoping.** A view that opens takes only its declared fields from the context, and an
+  operation's `OpCall.params` holds only its declared fields. Everything else is dropped. A
   view or operation without `params` holds none, so a main view doesn't carry the context of the
   menu or dialog the user came from.
 - **Dropping.** An action lists params in `drop` when the view it leads to declares the same name
   but means something else. `MoveNoteDialog` holds the `folder` to move into. Its `folder.new.open`
   drops it, so `CreateFolderDialog`, whose `folder` is the parent, creates the folder at the top
   level, not inside that one.
-- **Required params.** The checker makes sure every `required` param is supplied on every way that
-  leads to the view or operation (section 9). An action that only makes sense with an optional
+- **Required params.** The checker makes sure every param that isn't `?T` is supplied on every way
+  that leads to the view or operation (section 9). An action that only makes sense with an optional
   param says so in its `when`, e.g. `{ "Variable": "$.params.folder", "IsPresent": true }`.
 - **A wrong type** is a bug in the machine that the checker can't see. An operation then fails
   with the error `Internal` before the app core sees it; a view fails the session with
@@ -284,23 +329,17 @@ another device.
 ```ziggy
 "NotesView": .{
     .kind = "main",
-    .viewModel = { "properties": {
-        "folder": { "type": "string" },
-        "notes": { "type": "object", "properties": {
-            "total": { "type": "integer" },
-            "items": { "type": "array", "items": { "$ref": "#/$defs/NoteInfo" } },
-        } },
-    } },
-    .lists = { "notes": { "$ref": "#/$defs/NoteInfo" } },
+    .viewModel = "NotesModel",
+    .lists = { "notes": "NoteInfo" },
     .actions = { … },
 },
 ```
 
 The app core builds a view model for the top view, `view_model(frame)`, and the shell renders it.
-`viewModel` is its JSON Schema: always an object, with `additionalProperties` `false` unless set
-otherwise, like `params`. A view model carries only the first part of a long list; the shell reads
-the rest with `slice(list, offset, limit)`, which returns the items in that window. `lists` names
-those lists and gives the JSON Schema of their items.
+`viewModel` is its type, a struct like `params`; `NotesModel` is in the example of section 1.3. A
+view model carries only the first part of a long list; the shell reads the rest with
+`slice(list, offset, limit)`, which returns the items in that window. `lists` names those lists
+and gives the type of their items.
 
 - **Checking.** The view model and the items are built by the app core, so a mismatch is a bug in
   it. The runtime checks them where it checks the live state (section 7): in debug builds, tests
@@ -370,15 +409,15 @@ The executor's result goes to the app core's reducer, which updates the model th
 **More operation keys:**
 
 - `mode`: `blocking` (the default), `detached` or `concurrent` (section 5.2)
-- `params`: JSON Schema of the params the operation reads from the action's context (section 3.2).
-  Without it `OpCall.params` is empty
+- `params`: The type of the params the operation reads from the action's context, a struct
+  (section 3.2). Without it `OpCall.params` is empty
 - `cancellable`: `true` means the user may cancel the request while it runs. The executor then fails
   it with the error `Cancelled`, which is routed like any other error
-- `request`: JSON Schema of the request payload. The runtime checks it before the request leaves the
+- `request`: The type of the request payload. The runtime checks it before the request leaves the
   core; a mismatch is the error `Internal` and no request is made
-- `result`: JSON Schema of a successful result. The runtime checks it on `resolve`; a mismatch is
+- `result`: The type of a successful result. The runtime checks it on `resolve`; a mismatch is
   the error `Internal` and the result isn't applied
-- `subject`: JSON Schema of the request's subject, what it acts on (section 10). Without it the
+- `subject`: The type of the request's subject, what it acts on (section 10). Without it the
   subject is null. The app core builds it, so it is checked where the live state is (section 7):
   a mismatch fails the machine
 
@@ -438,7 +477,7 @@ An operation's `mode` says what the machine does while its request runs:
 - **Latest wins.** Starting a concurrent operation again replaces its request in flight. The
   result of the older request is ignored when it arrives. Requests started by tasks aren't
   replaced.
-- **Errors before the request** (the app core raises, or the request doesn't match its schema)
+- **Errors before the request** (the app core raises, or the request doesn't match its type)
   follow the error route at once in every mode.
 - **An operation without a request** is applied at once in every mode. Mark it `concurrent`, so
   it stays available beside a detached operation.
@@ -451,18 +490,18 @@ routes, including the top-level `errors`, can't be `back`, `home` or `.{ .replac
 
 ```ziggy
 .errorData = {
-    "Sync.Conflict": { "$ref": "#/$defs/NoteId" },
+    "Sync.Conflict": "NoteId",
 },
 ```
 
 An error may carry data for the app core's `apply_error`, such as the note a sync conflict is
-about. `errorData` declares its JSON Schema once per error name, because an error name such as
+about. `errorData` declares its type once per error name, because an error name such as
 `Auth.Required` is raised by many operations and means one shape of data in the whole machine.
 
 - **Checking.** The runtime checks the data of an error whose name is declared when it arrives:
   from the executor on `resolve`, or from the app core's `prepare`. Data that doesn't match,
   including none, is a bug in whoever raised it: the failure becomes the error `Internal`, as a
-  result that doesn't match its schema does.
+  result that doesn't match its type does.
 - **Undeclared names.** An error whose name `errorData` doesn't declare may carry any data,
   unchecked.
 - **The runtime's own errors** carry no data, so `errorData` can't declare `Internal`, `Busy`,
@@ -502,19 +541,21 @@ A combinator holds a list or a single condition:
 
 A value of the wrong type never matches. For example, `StringEquals` on a boolean is false. A
 comparison on a **missing variable is false**, so missing data disables an action rather than
-crashing the UI. The live-state schema check (section 7) catches the bugs this could hide.
+crashing the UI. The check of the live state against its type (section 7) catches the bugs this
+could hide.
 
 ## 7. Live state
 
-`state` is a JSON Schema for the data the core publishes, such as `$.account`, `$.notebook`,
+`state` names the struct of the data the core publishes, such as `$.account`, `$.notebook`,
 `$.editor`, `$.settings` and `$.forms`.
-- **Loading:** the checker makes sure every variable used in a condition exists in this schema.
-- **Running:** the runtime can check what the app core builds against the machine's schemas: the
+- **Loading:** the checker makes sure every variable used in a condition exists in this type: a
+  field of a struct, through `?T`, or any key of a `{:}T`, or anything below `any`.
+- **Running:** the runtime can check what the app core builds against the machine's types: the
   live state each time it evaluates something, every view model, the items of a list and the
   subject of every request (`check_app`, on by default in the prototype, in debug builds of the Zig
   runtime and in simulations).
-- **Reserved names:** `view`, `params`, `payload` and `error` can't be top-level state keys; the
-  runtime adds them.
+- **Reserved names:** `view`, `params`, `payload` and `error` can't be fields of the state's
+  struct; the runtime adds them.
 
 ### 7.1 Invariants
 
@@ -545,13 +586,13 @@ world itself belongs in the project's simulation code.
 
 ```ziggy
 .notifications = {
-    "watcher": { "$ref": "#/$defs/NotebookStatus" },
-    "appActivated": { "type": "null" },
+    "watcher": "NotebookStatus",
+    "appActivated": "Nothing", // struct Nothing {}
 },
 ```
 
 A change from outside, such as a file watcher, reaches the app core with `notify(kind, data)`.
-`notifications` declares each kind with the JSON Schema of its data. The data comes into the core,
+`notifications` declares each kind with the type of its data. The data comes into the core,
 so the runtime always checks it, like a payload: a kind that isn't declared, or data that doesn't
 match, is `Rejected` and reaches no hook. A kind's name is a lowerCamel dotted name, like an
 action's.
@@ -560,17 +601,16 @@ action's.
 
 ```ziggy
 .forms = {
-    "CreateNoteDialog": { "properties": { "title": { "type": "string" }, "pinned": { "type": "boolean" } } },
+    "CreateNoteDialog": "NoteFields", // struct NoteFields { title: ?bytes, pinned: ?bool }
 },
 ```
 
 Form rules live in the core's view models, which every shell shares, not in the machine.
 1. **Editing:** field edits go to the app core with `edit(form, fields)`. They are not actions,
-   and they are refused if no open view has the form. `forms` declares the JSON Schema of the
-   fields an edit of each form sends: always an object, with `additionalProperties` `false` unless
-   set otherwise, like a payload. An edit sends the fields that changed, so a field is usually not
-   `required`. The runtime always checks the fields and refuses an edit that doesn't match; a form
-   `forms` doesn't list takes no fields.
+   and they are refused if no open view has the form. `forms` declares the type of the fields an
+   edit of each form sends, a struct like a payload. An edit sends the fields that changed, so a
+   field is usually `?T`. The runtime always checks the fields and refuses an edit that doesn't
+   match; a form `forms` doesn't list takes no fields.
 2. **Publishing:** after each edit the core publishes `$.forms.<FormId> = {valid, errors, hints,
    values}`.
 3. **Gating:** the machine only reads `valid`, through `validForm` on the actions that submit.
@@ -578,19 +618,20 @@ Form rules live in the core's view models, which every shell shares, not in the 
    while a dialog is open. If that check fails it raises `Form.Invalid`, which is routed to
    `"stay"`: the dialog stays open, the input is kept, and the error is shown.
 
-A multi-step flow has one form, and therefore one validity flag, per step. Each form id must be
-listed under `state.properties.forms.properties`, and so must each key of `forms`.
+A multi-step flow has one form, and therefore one validity flag, per step. The forms are the
+fields of the struct of the state's `forms`, and each key of `forms` must be one of them.
 
 ## 9. Checks
 
 `uim.py check`, `Machine(...)` and `uim-gen` reject a machine that has any of these problems:
 - It doesn't have the structure this document describes; for the JSON form that is
   `ui-machine.schema.json`. `uim-gen` also rejects a file that isn't valid Ziggy or that uses what
-  section 1.1 doesn't allow.
+  section 1.1 doesn't allow, and a types file that isn't valid Ziggy schema or has what section
+  1.3 doesn't allow: a type declared inside another, or a union whose cases carry data.
 - A name is defined twice, or uses a reserved target word. A task can't have the name of a view,
   route or operation either.
 - A target is unknown, or `.{ .replace = … }` is given a reserved word.
-- A condition reads a variable that isn't in the state schema, or reads `$.payload` or `$.error`
+- A condition reads a variable that isn't in the state's type, or reads `$.payload` or `$.error`
   where they aren't available (in `when`).
 - A `when` reads a `$.params` name that the view doesn't declare. For a global action, at least
   one global view must declare it.
@@ -598,28 +639,30 @@ listed under `state.properties.forms.properties`, and so must each key of `forms
   supplied if the view the action is sent in requires it and the action doesn't drop it, if the
   action sets it in `params`, or if the action's payload requires it. `start` and tasks supply none.
 - A param reaches a view or operation with a type it doesn't declare: a constant in the action's
-  `params` that doesn't match the receiver's schema, or a payload field or param of the view whose
-  schema admits a type the receiver's schema refuses. A payload field overrides a constant, which
-  overrides a param of the view. Where a schema names no `type`, `const` or `enum`, only the
-  runtime can tell (the error `Internal`).
+  `params` that doesn't match the receiver's type, or a payload field or param of the view whose
+  type admits a value the receiver's type refuses. A payload field overrides a constant, which
+  overrides a param of the view. Where a field is `any`, only the runtime can tell (the error
+  `Internal`).
 - An action drops a param that its view doesn't declare.
 - A view's `requires.otherwise` isn't `back`, `home` or another view; it is `back` or `home` on a
   main view; or it names a view with required params.
 - `validForm` is used on a view without a form or on a global action, or a view's `form` or a key
-  of `forms` isn't declared under `state.properties.forms`.
+  of `forms` isn't a field of the state's `forms`.
 - A list name of a view's `lists` or a kind of `notifications` isn't a lowerCamel dotted name.
 - `then` is used on an action whose `do` isn't an operation.
 - A view other than a main view has no actions.
 - A task's `op` isn't an operation, or its `when` reads something it may not.
-- An invariant reads a variable that isn't in the state schema, or one that isn't available to it.
+- An invariant reads a variable that isn't in the state's type, or one that isn't available to it.
 - A detached operation's `then` leads to a blocking or detached operation, or one of its error
   routes closes a view (section 5.2).
-- A `$ref` in a schema (`state`, a payload, `params`, a view model, the items of a list, an
-  operation's `request`, `result` or `subject`, error data, the data of a notification, or the
-  fields of a form) can't be resolved.
+- The machine names a type that the types file doesn't declare, or a union where it needs a struct
+  (section 1.3). In the JSON form: a `$ref` in a schema (`state`, a payload, `params`, a view
+  model, the items of a list, an operation's `request`, `result` or `subject`, error data, the
+  data of a notification, or the fields of a form) can't be resolved.
 - An error name in `errorData` isn't a PascalCase dotted name, or is one the runtime or the host
   raises itself (section 5.3).
-- A schema uses a keyword the runtime's validator doesn't check. The validator checks `type`,
+- In the JSON form, a schema uses a keyword the runtime's validator doesn't check. The validator
+  checks `type`,
   `const`, `enum`, `properties`, `required`, `additionalProperties`, `propertyNames`, `items`,
   `minItems`, `minLength`, `minimum`, `maximum`, `minProperties`, `maxProperties`, `anyOf` and
   `$ref`; annotations such as `title`, `description` and `default` are allowed. A number without a
@@ -629,7 +672,7 @@ listed under `state.properties.forms.properties`, and so must each key of `forms
 Both checkers report a problem as `location: message`, where the location is a path into the
 machine file such as `$.views.Home.actions.open`, and they use the same text for it. The
 exceptions are a file that doesn't have the structure of the format, and the reason a constant
-doesn't match a schema: there each checker words its own message. Reachability is only checked on
+doesn't match a type: there each checker words its own message. Reachability is only checked on
 a machine without other problems, detached operations after that, and params last.
 
 ## 10. Runtime contract
@@ -657,13 +700,13 @@ The runtime has this API:
 - `start()` begins.
 - `send(action, payload, revision)` delivers a user action.
 - `edit(form, fields, revision)` reports edited form fields and shows the top view again. Fields
-  that don't match the form's schema are refused (section 8).
+  that don't match the form's type are refused (section 8).
 - `resolve(request_id, result=… | error=…)` reports an effect's outcome.
 - `take_started()` returns the detached and concurrent requests started since the last call that
   are still in flight; one that a newer request already replaced isn't included. The driver runs
   them like a `Requested` one. Over the C ABI they are pushed like every other event.
 - `notify(kind, data)` reports a change from outside, such as a file watcher. A kind the machine
-  doesn't declare, or data that doesn't match its schema, is refused (section 7.2).
+  doesn't declare, or data that doesn't match its type, is refused (section 7.2).
 - `refresh()` shows the top view again.
 - `available_actions()` and `is_available(action)` report what can be done in the top view.
 - `violated_invariants()` names the machine's invariants that don't hold right now.
@@ -690,7 +733,7 @@ the runtime:
 - In `prepare`, `apply` and `apply_error` an exception is the error `Internal` of that operation.
   If `apply_error` raises while handling an error, the machine fails.
 - In every other hook an exception fails the machine: `Failed` with the error `Internal`. So does
-  a live state, a view model, a subject or the items of a list that don't match their schema,
+  a live state, a view model, a subject or the items of a list that don't match their type,
   where the runtime checks them (section 7). The one exception is `NoSuchList` from `slice`,
   which the runtime passes to the caller of `slice`.
 
@@ -701,7 +744,7 @@ Calls and requests:
   concurrent request that a newer one replaced ends with the error `Superseded`.
 - `subject(call)` says what the request acts on, for example which notebook. The runtime
   passes it on as `request.subject` and doesn't read it, but checks it against the operation's
-  `subject` schema (section 5). An executor acts on the subject and
+  `subject` type (section 5). An executor acts on the subject and
   never on whatever is current when the request reaches it.
 
 The hooks:
@@ -720,8 +763,8 @@ The hooks:
   the view has no such list
 
 The [Zig library](../README.md) implements this contract in Zig names. Over its C ABI every
-value with a schema is a C struct made of its schema: the params and the view model of a view,
-the items of its lists, the payload of an action, the `request`, `subject` and `result` of an
+value with a type is the C struct of its type: the params and the view model of a view, the
+items of its lists, the payload of an action, the `request`, `subject` and `result` of an
 operation, the data of an error that `errorData` declares, the data of a notification and the
-fields of a form. [architecture.md](architecture.md), section 6.5, says what a schema may hold to
-become a struct; the values of any other schema are JSON text.
+fields of a form. [architecture.md](architecture.md), section 6.5, says what a type may hold to
+become a struct; the values of any other type are JSON text.

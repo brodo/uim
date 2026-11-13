@@ -4,7 +4,8 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    // Machine files are written in Ziggy, and laid out by `ziggy fmt`.
+    // Machine files are written in Ziggy and their types in Ziggy schema, both
+    // laid out by `ziggy fmt`.
     const ziggy_dep = b.dependency("ziggy", .{});
     const ziggy = ziggy_dep.module("ziggy");
     const machine_files: []const std.Build.LazyPath = &.{b.path("test/typed.ziggy")};
@@ -41,15 +42,15 @@ pub fn build(b: *std.Build) void {
     const lib_tests = b.addTest(.{ .root_module = uim });
     test_step.dependOn(&b.addRunArtifact(lib_tests).step);
 
-    // A machine whose schemas become C structs, and the header of its ABI as
+    // A machine whose types become C structs, and the header of its ABI as
     // a C compiler reads it. The test calls the core through that header.
     const typed_file = b.path("test/typed.ziggy");
     const typed = machineOf(b, gen_exe, uim, "typed_machine", typed_file);
     const typed_header = b.addTranslateC(.{
         .root_source_file = headerOf(b, gen_exe, "typed.h", typed_file, "t", &.{
-            "uim-gen: note: JSON text: Home \"loose\" payload.any: \"anyOf\" has no C type",
-            "uim-gen: note: JSON text: $defs.Tree.children[]: $defs.Tree refers to itself, which has no C type",
-            "uim-gen: note: JSON text: Pick.Odd data: is not an object",
+            "uim-gen: note: JSON text: Home \"loose\" payload: Loose.value: any has no C type",
+            "uim-gen: note: JSON text: Op.Loose result: Tree holds itself, which has no C type",
+            "uim-gen: note: JSON text: Pick.Odd data: Oddity is a union, not a struct",
         }),
         .target = target,
         .optimize = optimize,
@@ -108,9 +109,26 @@ pub const Machine = struct {
     module: *std.Build.Module,
 };
 
+/// The types file of a machine file: the same path with `-schema` after it,
+/// such as `ui.ziggy-schema` for `ui.ziggy`. `machine_file` is a file of the
+/// project's source tree.
+pub fn typesFile(b: *std.Build, machine_file: std.Build.LazyPath) std.Build.LazyPath {
+    return switch (machine_file) {
+        .src_path => |p| .{ .src_path = .{ .owner = p.owner, .sub_path = b.fmt("{s}-schema", .{p.sub_path}) } },
+        else => @panic("a machine file must be a file of the source tree"),
+    };
+}
+
+/// A run of uim-gen on `machine_file`, which reads its types file too.
+fn genRun(b: *std.Build, gen_exe: *std.Build.Step.Compile, machine_file: std.Build.LazyPath) *std.Build.Step.Run {
+    const run = b.addRunArtifact(gen_exe);
+    run.addFileInput(typesFile(b, machine_file));
+    return run;
+}
+
 /// For the build script of a project that depends on this package: runs
-/// `uim-gen` on `machine_file` whenever it changes. `name` names the generated
-/// file, `<name>.zig`.
+/// `uim-gen` on `machine_file` and its types file whenever they change.
+/// `name` names the generated file, `<name>.zig`.
 ///
 ///     const uim_dep = b.dependency("uim", .{ .target = target, .optimize = optimize });
 ///     const machine = @import("uim").addMachine(b, uim_dep, "app_machine", b.path("ui.ziggy"));
@@ -131,7 +149,7 @@ fn machineOf(
     name: []const u8,
     machine_file: std.Build.LazyPath,
 ) Machine {
-    const run = b.addRunArtifact(gen_exe);
+    const run = genRun(b, gen_exe, machine_file);
     run.addFileArg(machine_file);
     const source = run.addOutputFileArg(b.fmt("{s}.zig", .{name}));
     return .{
@@ -144,9 +162,9 @@ fn machineOf(
 }
 
 /// For the build script of a project that depends on this package: runs
-/// `uim-gen --header` on `machine_file` whenever it changes and returns the C
-/// header, called `name`, of the ABI that `uim.abi.exportAll` exports under
-/// `prefix`.
+/// `uim-gen --header` on `machine_file` and its types file whenever they
+/// change and returns the C header, called `name`, of the ABI that
+/// `uim.abi.exportAll` exports under `prefix`.
 ///
 ///     const header = @import("uim").addMachineHeader(b, uim_dep, "app.h", b.path("ui.ziggy"), "app");
 ///     b.getInstallStep().dependOn(&b.addInstallHeaderFile(header, "app.h").step);
@@ -160,7 +178,7 @@ pub fn addMachineHeader(
     return headerOf(b, uim_dep.artifact("uim-gen"), name, machine_file, prefix, &.{});
 }
 
-/// `notes` are lines the run must print: schemas that cross as JSON text.
+/// `notes` are lines the run must print: values that cross as JSON text.
 fn headerOf(
     b: *std.Build,
     gen_exe: *std.Build.Step.Compile,
@@ -169,7 +187,7 @@ fn headerOf(
     prefix: []const u8,
     notes: []const []const u8,
 ) std.Build.LazyPath {
-    const run = b.addRunArtifact(gen_exe);
+    const run = genRun(b, gen_exe, machine_file);
     run.addArg("--header");
     run.addArg(b.fmt("--prefix={s}", .{prefix}));
     run.addFileArg(machine_file);
@@ -178,9 +196,10 @@ fn headerOf(
 }
 
 /// For the build script of a project that depends on this package: runs
-/// `uim-gen --zig` on `machine_file` whenever it changes. `name` names the
-/// generated file, `<name>.zig`: the types of the requests, results and error
-/// data of the machine's operations, for `uim.host.Executor.typed`.
+/// `uim-gen --zig` on `machine_file` and its types file whenever they change.
+/// `name` names the generated file, `<name>.zig`: the types of the requests,
+/// results and error data of the machine's operations, for
+/// `uim.host.Executor.typed`.
 ///
 ///     const types = @import("uim").addMachineTypes(b, uim_dep, "app_types", b.path("ui.ziggy"));
 ///     exe.root_module.addImport("app_types", types.module);
@@ -199,7 +218,7 @@ fn typesOf(
     name: []const u8,
     machine_file: std.Build.LazyPath,
 ) Machine {
-    const run = b.addRunArtifact(gen_exe);
+    const run = genRun(b, gen_exe, machine_file);
     run.addArg("--zig");
     run.addFileArg(machine_file);
     const source = run.addOutputFileArg(b.fmt("{s}.zig", .{name}));
@@ -207,8 +226,8 @@ fn typesOf(
 }
 
 /// For the build script of a project that depends on this package: lays out
-/// `machine_files` with `ziggy fmt`, in place. With `check` it changes nothing
-/// and fails if a file is not laid out.
+/// `machine_files` and their types files with `ziggy fmt`, in place. With
+/// `check` it changes nothing and fails if a file is not laid out.
 ///
 ///     const files: []const std.Build.LazyPath = &.{b.path("ui.ziggy")};
 ///     b.step("fmt", "Lay out the machine file").dependOn(@import("uim").addMachineFmt(b, uim_dep, files, false));
@@ -231,15 +250,19 @@ fn fmtOf(
     const run = b.addRunArtifact(ziggy_exe);
     run.addArg("fmt");
     if (check) run.addArg("--check");
-    for (machine_files) |file| run.addFileArg(file);
+    for (machine_files) |file| {
+        run.addFileArg(file);
+        run.addFileArg(typesFile(b, file));
+    }
     // Writing the files is what the step is for.
     run.has_side_effects = !check;
     return &run.step;
 }
 
 /// For the build script of a project that depends on this package: runs
-/// `uim-gen --json` on `machine_file` whenever it changes and returns the JSON
-/// file, called `name`. `schema`, if given, becomes its root `$schema`.
+/// `uim-gen --json` on `machine_file` and its types file whenever they change
+/// and returns the machine's JSON form, called `name`. `schema`, if given,
+/// becomes its root `$schema`.
 pub fn addMachineJson(
     b: *std.Build,
     uim_dep: *std.Build.Dependency,
@@ -247,7 +270,7 @@ pub fn addMachineJson(
     machine_file: std.Build.LazyPath,
     schema: ?[]const u8,
 ) std.Build.LazyPath {
-    const run = b.addRunArtifact(uim_dep.artifact("uim-gen"));
+    const run = genRun(b, uim_dep.artifact("uim-gen"), machine_file);
     run.addArg("--json");
     if (schema) |ref| run.addArg(b.fmt("--schema={s}", .{ref}));
     run.addFileArg(machine_file);

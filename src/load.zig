@@ -1,11 +1,13 @@
-//! Reads a machine file (uim/docs/ui-machine-format.md) into a `machine.Machine`.
+//! Reads a machine file (uim/docs/ui-machine-format.md) and its types file
+//! into a `machine.Machine`.
 //!
 //! Loading checks everything the format asks of a machine (section 9). This
 //! file checks what a well-formed table needs: the structure of the file,
 //! name patterns, unique names, targets, conditions, forms, `then` only after
 //! an operation, `validForm` only with a form, `requires.otherwise`, task
-//! operations, `$ref`s, schema keywords and the names the runtime reserves in
-//! the live state. `check.zig` checks what needs the whole machine.
+//! operations, the types the machine names and the names the runtime reserves
+//! in the live state. types.zig reads the types file, and `check.zig` checks
+//! what needs the whole machine.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -14,6 +16,7 @@ const ObjectMap = std.json.ObjectMap;
 const ziggy = @import("ziggy");
 const m = @import("machine.zig");
 const check = @import("check.zig");
+const types = @import("types.zig");
 
 pub const format_name = "ui-machine/1";
 
@@ -41,23 +44,167 @@ pub const Diagnostics = struct {
 
 pub const Error = error{ InvalidMachine, OutOfMemory };
 
-/// Loads the machine in `text`, which is Ziggy. Everything it returns is
-/// allocated in `arena`. On `error.InvalidMachine` the problems are in `diags`.
-pub fn load(arena: Allocator, text: []const u8, source_name: []const u8, diags: *Diagnostics) Error!m.Machine {
+/// Loads the machine in `text`, which is Ziggy, with the types in
+/// `types_text`, a Ziggy schema. Everything it returns is allocated in
+/// `arena`. On `error.InvalidMachine` the problems are in `diags`; those of
+/// the types file name it as `source_name` followed by `-schema`.
+pub fn load(
+    arena: Allocator,
+    text: []const u8,
+    types_text: []const u8,
+    source_name: []const u8,
+    diags: *Diagnostics,
+) Error!m.Machine {
+    return (try loadForm(arena, text, types_text, source_name, diags)).machine;
+}
+
+pub const Loaded = struct {
+    machine: m.Machine,
+    /// The machine's JSON form (format section 1.2): the machine file with a
+    /// `$ref` where it names a type, and the JSON Schema of every type under
+    /// `$defs`, last.
+    form: Value,
+};
+
+/// `load`, which also returns the machine's JSON form.
+pub fn loadForm(
+    arena: Allocator,
+    text: []const u8,
+    types_text: []const u8,
+    source_name: []const u8,
+    diags: *Diagnostics,
+) Error!Loaded {
     const before = diags.messages.items.len;
     const root = try parse(arena, text, source_name, diags);
+    const type_defs = types.parse(arena, types_text, try typesName(arena, source_name), diags) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidMachine => &.{},
+    };
     if (diags.messages.items.len != before) return error.InvalidMachine;
-    var l: Loader = .{ .arena = arena, .diags = diags, .source_name = source_name };
-    const result = try l.run(root);
-    if (root == .object) try check.run(arena, root, result, source_name, diags, before);
+    const form = try jsonForm(arena, root, type_defs, source_name, diags);
+    var l: Loader = .{ .arena = arena, .diags = diags, .source_name = source_name, .types = type_defs };
+    const result = try l.run(form);
+    if (form == .object) try check.run(arena, form, result, source_name, diags, before);
     if (diags.messages.items.len != before) return error.InvalidMachine;
-    return result;
+    return .{ .machine = result, .form = form };
 }
+
+/// The name of the types file of the machine file `source_name`: the same
+/// with `-schema` after it, such as `ui.ziggy-schema` for `ui.ziggy`.
+pub fn typesName(arena: Allocator, source_name: []const u8) Allocator.Error![]const u8 {
+    return std.mem.concat(arena, u8, &.{ source_name, "-schema" });
+}
+
+/// Where a machine file names a type, and what kind of type it must be.
+const TypeSlot = struct { key: []const u8, struct_only: bool };
+const view_slots = [_]TypeSlot{
+    .{ .key = "params", .struct_only = true },
+    .{ .key = "viewModel", .struct_only = true },
+};
+const operation_slots = [_]TypeSlot{
+    .{ .key = "params", .struct_only = true },  .{ .key = "request", .struct_only = false },
+    .{ .key = "result", .struct_only = false }, .{ .key = "subject", .struct_only = false },
+};
+
+/// The JSON form of the machine `root`: each type it names becomes a `$ref`,
+/// and the types become `$defs`. A name that is no type, or a union where the
+/// machine needs a struct, is reported and becomes null.
+fn jsonForm(
+    arena: Allocator,
+    root: Value,
+    type_defs: []const m.TypeDef,
+    source_name: []const u8,
+    diags: *Diagnostics,
+) Error!Value {
+    if (root != .object) return root;
+    var f: FormMaker = .{ .arena = arena, .types = type_defs, .source_name = source_name, .diags = diags };
+    var top = try root.object.clone(arena);
+    try f.slot(&top, "state", "$", true);
+    inline for (.{ "errorData", "notifications", "forms" }) |key| {
+        try f.each(&top, key, "$", key[0] == 'f');
+    }
+    try f.actions(&top, "global", "$");
+    if (try f.objects(&top, "views")) |views| for (views.keys(), views.values()) |name, *v| {
+        const at = try arena.print("$.views.{s}", .{name});
+        if (v.* != .object) continue;
+        for (view_slots) |s| try f.slot(&v.object, s.key, at, s.struct_only);
+        try f.each(&v.object, "lists", at, false);
+        try f.actions(&v.object, "actions", at);
+    };
+    if (try f.objects(&top, "operations")) |ops| for (ops.keys(), ops.values()) |name, *v| {
+        if (v.* != .object) continue;
+        const at = try arena.print("$.operations.{s}", .{name});
+        for (operation_slots) |s| try f.slot(&v.object, s.key, at, s.struct_only);
+    };
+    try top.put(arena, "$defs", try types.defs(arena, type_defs));
+    return .{ .object = top };
+}
+
+const FormMaker = struct {
+    arena: Allocator,
+    types: []const m.TypeDef,
+    source_name: []const u8,
+    diags: *Diagnostics,
+
+    fn fail(f: *FormMaker, comptime fmt: []const u8, args: anytype, at: []const u8) Allocator.Error!void {
+        const message = try f.arena.print(fmt, args);
+        try f.diags.add("{s}: {s}: {s}", .{ f.source_name, at, message });
+    }
+
+    /// A copy of the object under `key`, put in place of it, or null if there is none.
+    fn objects(f: *FormMaker, obj: *ObjectMap, key: []const u8) Allocator.Error!?*ObjectMap {
+        const v = obj.getPtr(key) orelse return null;
+        if (v.* != .object) return null; // the loader reports it
+        v.* = .{ .object = try v.object.clone(f.arena) };
+        for (v.object.values()) |*child| if (child.* == .object) {
+            child.* = .{ .object = try child.object.clone(f.arena) };
+        };
+        return &v.object;
+    }
+
+    /// Every value of the dictionary under `key` names a type.
+    fn each(f: *FormMaker, obj: *ObjectMap, key: []const u8, at: []const u8, struct_only: bool) Allocator.Error!void {
+        const v = obj.getPtr(key) orelse return;
+        if (v.* != .object) return;
+        v.* = .{ .object = try v.object.clone(f.arena) };
+        const where = try f.arena.print("{s}.{s}", .{ at, key });
+        for (v.object.keys(), v.object.values()) |name, *child|
+            child.* = try f.named(child.*, try f.arena.print("{s}.{s}", .{ where, name }), struct_only);
+    }
+
+    /// The payload of every action in the dictionary under `key` names a struct.
+    fn actions(f: *FormMaker, obj: *ObjectMap, key: []const u8, at: []const u8) Allocator.Error!void {
+        const list = try f.objects(obj, key) orelse return;
+        for (list.keys(), list.values()) |name, *a| if (a.* == .object)
+            try f.slot(&a.object, "payload", try f.arena.print("{s}.{s}.{s}", .{ at, key, name }), true);
+    }
+
+    fn slot(f: *FormMaker, obj: *ObjectMap, key: []const u8, at: []const u8, struct_only: bool) Allocator.Error!void {
+        const v = obj.getPtr(key) orelse return;
+        v.* = try f.named(v.*, try f.arena.print("{s}.{s}", .{ at, key }), struct_only);
+    }
+
+    /// The `$ref` of the type `v` names, or null after a problem.
+    fn named(f: *FormMaker, v: Value, at: []const u8, struct_only: bool) Allocator.Error!Value {
+        if (v != .string) {
+            try f.fail("must name a type of the types file, such as \"Path\"", .{}, at);
+            return .null;
+        }
+        const index = types.find(f.types, v.string) orelse {
+            try f.fail("no type is called \"{s}\"", .{v.string}, at);
+            return .null;
+        };
+        if (struct_only and f.types[index].body != .@"struct") {
+            try f.fail("\"{s}\" is a union; this must be a struct", .{v.string}, at);
+            return .null;
+        }
+        return types.ref(f.arena, v.string);
+    }
+};
 
 /// Parses the Ziggy document `text` into the tree the loader and the checker
 /// walk. A struct and a dictionary both become an object; the parser reports
-/// one written where the format asks for the other (section 1.1). At the root
-/// `defs` stands for `$defs`, which a struct field can't be called. On
+/// one written where the format asks for the other (section 1.1). On
 /// `error.InvalidMachine` the problems are in `diags`.
 pub fn parse(arena: Allocator, text: []const u8, source_name: []const u8, diags: *Diagnostics) Error!Value {
     const src = try arena.allocSentinel(u8, text.len, 0);
@@ -91,7 +238,7 @@ pub fn parse(arena: Allocator, text: []const u8, source_name: []const u8, diags:
     // dictionary; the syntax tree does. Node 1 is the document's value.
     const ast = try ziggy.Ast.init(arena, src, .{});
     var c: Converter = .{ .arena = arena, .diags = diags, .source_name = source_name, .ast = ast };
-    return c.value(doc, if (ast.nodes.len > 1) 1 else 0, .root, "$", true);
+    return c.value(doc, if (ast.nodes.len > 1) 1 else 0, .root, "$");
 }
 
 /// What the format asks of a value in a machine file: which container an
@@ -99,7 +246,7 @@ pub fn parse(arena: Allocator, text: []const u8, source_name: []const u8, diags:
 const Shape = enum {
     /// A key the loader reports as unknown. Its value isn't checked.
     unknown,
-    /// A JSON Schema, a condition or a constant: dictionaries all the way down.
+    /// A type name, a condition or a constant: dictionaries all the way down.
     data,
     root,
     view,
@@ -121,7 +268,7 @@ const Shape = enum {
     invariants,
     /// `errors`: error names to targets.
     error_routes,
-    /// Names the machine chooses to schemas: `errorData`, `notifications`,
+    /// Names the machine chooses to types: `errorData`, `notifications`,
     /// `forms` and a view's `lists`.
     schemas,
 
@@ -148,11 +295,12 @@ const Shape = enum {
             .schemas => return .data,
             .cases => return .unknown,
             .root => &.{
-                .{ "state", .data },            .{ "$defs", .data },        .{ "start", .target },
-                .{ "errors", .error_routes },   .{ "global", .actions },    .{ "views", .views },
-                .{ "routes", .routes },         .{ "tasks", .tasks },       .{ "operations", .operations },
-                .{ "invariants", .invariants }, .{ "errorData", .schemas }, .{ "notifications", .schemas },
-                .{ "forms", .schemas },
+                .{ "state", .data },            .{ "start", .target },
+                .{ "errors", .error_routes },   .{ "global", .actions },
+                .{ "views", .views },           .{ "routes", .routes },
+                .{ "tasks", .tasks },           .{ "operations", .operations },
+                .{ "invariants", .invariants }, .{ "errorData", .schemas },
+                .{ "notifications", .schemas }, .{ "forms", .schemas },
             },
             .view => &.{
                 .{ "params", .data },       .{ "viewModel", .data },  .{ "lists", .schemas },
@@ -221,7 +369,7 @@ const Converter = struct {
 
     /// Converts `v`, whose syntax node is `node` (0 if there is none), and
     /// checks it against `shape`.
-    fn value(c: *Converter, v: ziggy.Dynamic, node: u32, shape: Shape, at: []const u8, is_root: bool) Error!Value {
+    fn value(c: *Converter, v: ziggy.Dynamic, node: u32, shape: Shape, at: []const u8) Error!Value {
         switch (v) {
             .null => return .null,
             .bool => |b| return .{ .bool = b },
@@ -238,7 +386,7 @@ const Converter = struct {
                     // An element's value is its first child.
                     const element = if (elements.next()) |e| e + 1 else 0;
                     const item_at = try c.arena.print("{s}[{d}]", .{ at, i });
-                    list.appendAssumeCapacity(try c.value(item, element, shape.element(), item_at, false));
+                    list.appendAssumeCapacity(try c.value(item, element, shape.element(), item_at));
                 }
                 return .{ .array = list };
             },
@@ -260,16 +408,14 @@ const Converter = struct {
                 try obj.ensureTotalCapacity(c.arena, kv.fields.count());
                 // Ziggy keeps the fields in the order they are written.
                 var fields = c.children(node);
-                for (kv.fields.keys(), kv.fields.values()) |name, child| {
-                    const key = if (is_root and std.mem.eql(u8, name, "defs")) "$defs" else name;
-                    if (obj.contains(key)) try c.fail("\"defs\" and \"$defs\" are the same key", .{}, at);
+                for (kv.fields.keys(), kv.fields.values()) |key, child| {
                     // Ziggy hands out a dictionary's keys as they are written.
                     if (std.mem.indexOfScalar(u8, key, '\\') != null)
                         try c.fail("the key \"{s}\" has an escape sequence; keys can't have them", .{key}, at);
                     const child_at = try c.arena.print("{s}.{s}", .{ at, key });
                     // A field's value is its first child.
                     const child_node = if (fields.next()) |f| f + 1 else 0;
-                    obj.putAssumeCapacity(key, try c.value(child, child_node, shape.field(key), child_at, false));
+                    obj.putAssumeCapacity(key, try c.value(child, child_node, shape.field(key), child_at));
                 }
                 return .{ .object = obj };
             },
@@ -320,14 +466,6 @@ const operation_keys = [_][]const u8{
 const task_keys = [_][]const u8{ "comment", "op", "when" };
 const invariant_keys = [_][]const u8{ "comment", "holds" };
 
-/// What a schema may contain: the keywords `json.validate` checks, and annotations.
-const schema_keywords = [_][]const u8{
-    "type",          "const",         "enum",     "properties", "required", "additionalProperties",
-    "propertyNames", "items",         "minItems", "minLength",  "minimum",  "maximum",
-    "minProperties", "maxProperties", "anyOf",    "$ref",       "$defs",    "$schema",
-    "title",         "description",   "comment",  "$comment",   "default",  "examples",
-};
-
 const Operand = enum { string, number, boolean };
 
 const comparisons = [_]struct { json: []const u8, tag: std.meta.Tag(m.Test), operand: Operand }{
@@ -356,9 +494,9 @@ const Loader = struct {
     operations: ObjectMap = .empty,
     tasks: ObjectMap = .empty,
     invariants: ObjectMap = .empty,
-    defs: ObjectMap = .empty,
-    /// The whole machine file; `$ref`s outside `state` resolve against it.
+    /// The machine's JSON form; every `$ref` resolves against it.
     doc: Value = .null,
+    types: []const m.TypeDef,
     names: std.StringArrayHashMapUnmanaged(NameRef) = .empty,
     actions: std.StringArrayHashMapUnmanaged(void) = .empty,
     forms: std.StringArrayHashMapUnmanaged(void) = .empty,
@@ -386,8 +524,9 @@ const Loader = struct {
             .action_names = &.{},
             .form_names = &.{},
             .form_fields = &.{},
-            .state_schema = "{}",
+            .state = .{ .type = 0, .json = "{}" },
             .defs = "{}",
+            .types = l.types,
         };
         if (root != .object) {
             try l.fail("the machine must be an object", .{}, "$");
@@ -406,29 +545,26 @@ const Loader = struct {
         l.operations = try l.objectAt(top, "operations", "$", true);
         l.tasks = try l.objectAt(top, "tasks", "$", false);
         l.invariants = try l.objectAt(top, "invariants", "$", false);
-        l.defs = try l.objectAt(top, "$defs", "$", false);
         const global = try l.objectAt(top, "global", "$", false);
         const errors = try l.objectAt(top, "errors", "$", false);
         const error_data = try l.objectAt(top, "errorData", "$", false);
         const notification_map = try l.objectAt(top, "notifications", "$", false);
         const form_map = try l.objectAt(top, "forms", "$", false);
-        var state = top.get("state") orelse blk: {
+        const state = if (top.get("state")) |s| try l.schema(s) else blk: {
             try l.fail("missing \"state\"", .{}, "$");
-            break :blk Value{ .object = .empty };
+            break :blk null;
         };
-        if (state != .object) {
-            try l.fail("must be a JSON Schema object", .{}, "$.state");
-            state = .{ .object = .empty };
-        }
+        if (state) |s| result.state = s;
 
         // `$.view`, `$.params`, `$.payload` and `$.error` are the runtime's; the live state can't have them.
-        if (state.object.get("properties")) |props| if (props == .object) {
-            inline for (.{ "view", "params", "payload", "error" }) |name| if (props.object.contains(name))
-                try l.fail("\"" ++ name ++ "\" is reserved for the runtime", .{}, "$.state.properties");
+        const state_fields: []const m.Field = if (state) |s| l.types[s.type].body.@"struct" else &.{};
+        for (state_fields) |field| inline for (.{ "view", "params", "payload", "error" }) |name| {
+            if (std.mem.eql(u8, field.name, name))
+                try l.fail("\"" ++ name ++ "\" is reserved for the runtime", .{}, "$.state");
         };
 
         try l.collectNames();
-        try l.collectForms(state);
+        try l.collectForms(state_fields);
         try l.collectActions(global);
 
         if (top.get("start")) |start| {
@@ -464,12 +600,7 @@ const Loader = struct {
         result.global = try l.actionList(global, "$.global", false);
         result.action_names = l.actions.keys();
         result.form_names = l.forms.keys();
-        try l.checkRefs(state, state, "$.state");
-        try l.checkSupported(state, "$.state");
-        result.state_schema = try l.json(state);
-        try l.checkRefs(.{ .object = l.defs }, l.doc, "$.$defs");
-        for (l.defs.keys(), l.defs.values()) |name, def| try l.checkSupported(def, try l.sub("$.$defs", name));
-        result.defs = try l.json(.{ .object = l.defs });
+        result.defs = try l.json(top.get("$defs") orelse Value{ .object = .empty });
         return result;
     }
 
@@ -518,14 +649,18 @@ const Loader = struct {
             try l.fail("\"{s}\" is not a PascalCase dotted name", .{name}, "$.invariants");
     }
 
-    fn collectForms(l: *Loader, state: Value) Error!void {
-        const props = state.object.get("properties") orelse return;
-        if (props != .object) return;
-        const forms = props.object.get("forms") orelse return;
-        if (forms != .object) return;
-        const form_props = forms.object.get("properties") orelse return;
-        if (form_props != .object) return;
-        for (form_props.object.keys()) |name| try l.forms.put(l.arena, name, {});
+    /// The forms are the fields of the struct of the state's `forms`.
+    fn collectForms(l: *Loader, state_fields: []const m.Field) Error!void {
+        const forms = for (state_fields) |f| {
+            if (std.mem.eql(u8, f.name, "forms")) break f.type;
+        } else return;
+        const index = switch (forms) {
+            .named => |i| i,
+            .optional => |inner| if (inner.* == .named) inner.named else return,
+            else => return,
+        };
+        if (l.types[index].body != .@"struct") return;
+        for (l.types[index].body.@"struct") |f| try l.forms.put(l.arena, f.name, {});
     }
 
     fn collectActions(l: *Loader, global: ObjectMap) Error!void {
@@ -572,11 +707,11 @@ const Loader = struct {
                 try l.fail("\"form\" must be a string", .{}, at);
             } else if (l.forms.getIndex(f.string)) |i| {
                 result.form = @intCast(i);
-            } else try l.fail("form \"{s}\" is not declared under state.properties.forms.properties", .{f.string}, at);
+            } else try l.fail("form \"{s}\" is not a field of the state's \"forms\"", .{f.string}, at);
         }
 
-        if (obj.get("params")) |p| result.params = try l.schema(p, try l.sub(at, "params"));
-        if (obj.get("viewModel")) |p| result.view_model = try l.schema(p, try l.sub(at, "viewModel"));
+        if (obj.get("params")) |p| result.params = try l.schema(p);
+        if (obj.get("viewModel")) |p| result.view_model = try l.schema(p);
         if (obj.get("lists")) |ls| result.lists = try l.lists(ls, try l.sub(at, "lists"));
         if (obj.get("requires")) |r|
             result.requires = try l.requires(r, try l.sub(at, "requires"), name, result.kind == .main);
@@ -652,7 +787,7 @@ const Loader = struct {
                 if (!has_form) try l.fail("\"validForm\" is used on a view without a form", .{}, a_at);
                 a.valid_form = true;
             }
-            if (obj.get("payload")) |p| a.payload = try l.schema(p, try l.sub(a_at, "payload"));
+            if (obj.get("payload")) |p| a.payload = try l.schema(p);
             if (obj.get("params")) |p| {
                 if (p != .object) try l.fail("\"params\" must be an object", .{}, a_at);
                 a.params = try l.json(p);
@@ -741,10 +876,10 @@ const Loader = struct {
             } else try l.fail("\"mode\" must be blocking, detached or concurrent", .{}, at);
         }
         result.cancellable = try l.boolAt(obj, "cancellable", at);
-        if (obj.get("params")) |s| result.params = try l.schema(s, try l.sub(at, "params"));
-        if (obj.get("request")) |s| result.request = try l.schema(s, try l.sub(at, "request"));
-        if (obj.get("result")) |s| result.result = try l.schema(s, try l.sub(at, "result"));
-        if (obj.get("subject")) |s| result.subject = try l.schema(s, try l.sub(at, "subject"));
+        if (obj.get("params")) |s| result.params = try l.schema(s);
+        if (obj.get("request")) |s| result.request = try l.schema(s);
+        if (obj.get("result")) |s| result.result = try l.schema(s);
+        if (obj.get("subject")) |s| result.subject = try l.schema(s);
         return result;
     }
 
@@ -803,7 +938,7 @@ const Loader = struct {
                 try l.fail("{s} is raised by the runtime or the host, without data", .{name}, "$.errorData");
                 continue;
             }
-            const s = try l.schema(v, try l.sub("$.errorData", name)) orelse continue;
+            const s = try l.schema(v) orelse continue;
             try list.append(l.arena, .{ .name = name, .schema = s });
         }
         return list.items;
@@ -820,7 +955,7 @@ const Loader = struct {
                 try l.fail("\"{s}\" is not a lowerCamel dotted list name", .{name}, at);
                 continue;
             }
-            const s = try l.schema(item, try l.sub(at, name)) orelse continue;
+            const s = try l.schema(item) orelse continue;
             try list.append(l.arena, .{ .name = name, .item = s });
         }
         return list.items;
@@ -833,7 +968,7 @@ const Loader = struct {
                 try l.fail("\"{s}\" is not a lowerCamel dotted notification kind", .{kind}, "$.notifications");
                 continue;
             }
-            const s = try l.schema(v, try l.sub("$.notifications", kind)) orelse continue;
+            const s = try l.schema(v) orelse continue;
             try list.append(l.arena, .{ .kind = kind, .schema = s });
         }
         return list.items;
@@ -844,12 +979,11 @@ const Loader = struct {
         const fields = try l.arena.alloc(?m.Schema, l.forms.count());
         @memset(fields, null);
         for (map.keys(), map.values()) |name, v| {
-            const s = try l.schema(v, try l.sub("$.forms", name));
+            const s = try l.schema(v);
             if (l.forms.getIndex(name)) |i| {
                 fields[i] = s;
             } else {
-                const why = "is not declared under state.properties.forms.properties";
-                try l.fail("form \"{s}\" {s}", .{ name, why }, "$.forms");
+                try l.fail("form \"{s}\" is not a field of the state's \"forms\"", .{name}, "$.forms");
             }
         }
         return fields;
@@ -965,14 +1099,13 @@ const Loader = struct {
         return empty;
     }
 
-    fn schema(l: *Loader, v: Value, at: []const u8) Error!?m.Schema {
-        if (v != .object) {
-            try l.fail("must be a JSON Schema object", .{}, at);
-            return null;
-        }
-        try l.checkRefs(v, l.doc, at);
-        try l.checkSupported(v, at);
-        var result: m.Schema = .{ .json = try l.json(v) };
+    /// The type a `$ref` names, or null where the machine named no type:
+    /// `jsonForm` reported that.
+    fn schema(l: *Loader, v: Value) Error!?m.Schema {
+        if (v != .object) return null;
+        const ref = v.object.get("$ref").?.string;
+        const name = ref["#/$defs/".len..];
+        var result: m.Schema = .{ .type = types.find(l.types, name).?, .json = try l.json(v) };
         const resolved = resolveRef(l.doc, v);
         if (resolved == .object) {
             if (resolved.object.get("properties")) |props| if (props == .object) {
@@ -989,45 +1122,6 @@ const Loader = struct {
 
     fn json(l: *Loader, v: Value) Error![]const u8 {
         return std.json.Stringify.valueAlloc(l.arena, v, .{});
-    }
-
-    /// Reports every `$ref` inside `v` that doesn't resolve against `root`.
-    /// The live-state schema is its own root; every other schema has the machine file.
-    fn checkRefs(l: *Loader, v: Value, root: Value, at: []const u8) Error!void {
-        switch (v) {
-            .object => |obj| for (obj.keys(), obj.values()) |key, child| {
-                if (std.mem.eql(u8, key, "$ref")) {
-                    if (child != .string or lookupRef(root, child.string) == null)
-                        try l.fail("can't resolve $ref {f}", .{std.json.fmt(child, .{})}, at);
-                } else try l.checkRefs(child, root, at);
-            },
-            .array => |arr| for (arr.items) |child| try l.checkRefs(child, root, at),
-            else => {},
-        }
-    }
-
-    /// Refuses a schema that uses a keyword the runtime's validator doesn't
-    /// know, so that no rule is written down and then not enforced.
-    fn checkSupported(l: *Loader, v: Value, at: []const u8) Error!void {
-        if (v != .object) return;
-        const eql = std.mem.eql;
-        for (v.object.keys(), v.object.values()) |key, child| {
-            const known = for (schema_keywords) |k| {
-                if (eql(u8, k, key)) break true;
-            } else false;
-            if (!known) {
-                try l.fail("\"{s}\" is not supported in schemas", .{key}, at);
-            } else if (eql(u8, key, "properties") or eql(u8, key, "$defs")) {
-                if (child == .object) for (child.object.keys(), child.object.values()) |name, s|
-                    try l.checkSupported(s, try l.sub(at, name));
-            } else if (eql(u8, key, "anyOf")) {
-                if (child == .array) for (child.array.items) |s| try l.checkSupported(s, at);
-            } else if (eql(u8, key, "items") or eql(u8, key, "additionalProperties") or
-                eql(u8, key, "propertyNames"))
-            {
-                try l.checkSupported(child, at);
-            }
-        }
     }
 
     fn boolAt(l: *Loader, obj: ObjectMap, key: []const u8, at: []const u8) Error!bool {
@@ -1107,7 +1201,7 @@ test "reports unknown targets, missing forms and misplaced then" {
     const bad =
         \\.format = "ui-machine/1",
         \\.start = "Nowhere",
-        \\.state = {},
+        \\.state = "State",
         \\.views = { "D": .{ .kind = "dialog", .form = "Missing", .actions = {
         \\  "go": .{ .do = "back", .then = "back", .validForm = true } } } },
         \\.operations = {}
@@ -1116,10 +1210,13 @@ test "reports unknown targets, missing forms and misplaced then" {
     defer arena.deinit();
     var diags: Diagnostics = .init(std.testing.allocator);
     defer diags.deinit();
-    try std.testing.expectError(error.InvalidMachine, load(arena.allocator(), bad, "test.ziggy", &diags));
+    try std.testing.expectError(
+        error.InvalidMachine,
+        load(arena.allocator(), bad, "$ = any\nstruct State {}", "test.ziggy", &diags),
+    );
     const expected = [_][]const u8{
         "unknown target \"Nowhere\"",
-        "form \"Missing\" is not declared",
+        "form \"Missing\" is not a field of the state's \"forms\"",
         "\"then\" is only allowed",
         "\"validForm\" is used on a view without a form",
     };
@@ -1133,43 +1230,37 @@ test "reports unknown targets, missing forms and misplaced then" {
     }
 }
 
-test "refuses schema keywords the validator doesn't check" {
+test "refuses what names no type, and a union where a struct is needed" {
     const bad =
         \\.format = "ui-machine/1",
         \\.start = "Main",
-        \\.state = { "type": "object", "properties": { "n": { "type": "string", "pattern": "^a" } } },
-        \\.defs = { "Name": { "type": "string", "maxLength": 3 } },
-        \\.views = { "Main": .{ .kind = "main", .actions = { "go": .{ .do = "stay", .payload = {
-        \\  "properties": { "pattern": { "type": "string" }, "list": { "items": { "oneOf": [] } } } } } } } },
+        \\.state = "Mode",
+        \\.views = { "Main": .{ .kind = "main", .params = "Missing", .actions = {
+        \\  "go": .{ .do = "stay", .payload = { "properties": {} } } } } },
         \\.operations = {}
     ;
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var diags: Diagnostics = .init(std.testing.allocator);
     defer diags.deinit();
-    try std.testing.expectError(error.InvalidMachine, load(arena.allocator(), bad, "test.ziggy", &diags));
-    // A property may be called "pattern"; only the three keywords are reported.
-    try std.testing.expectEqual(3, diags.messages.items.len);
+    try std.testing.expectError(
+        error.InvalidMachine,
+        load(arena.allocator(), bad, "$ = any\nunion Mode { a, b }", "test.ziggy", &diags),
+    );
     const expected = [_][]const u8{
-        "$.state.n: \"pattern\" is not supported",
-        "$.$defs.Name: \"maxLength\" is not supported",
-        "payload.list: \"oneOf\" is not supported",
+        "test.ziggy: $.state: \"Mode\" is a union; this must be a struct",
+        "test.ziggy: $.views.Main.params: no type is called \"Missing\"",
+        "test.ziggy: $.views.Main.actions.go.payload: must name a type of the types file, such as \"Path\"",
     };
-    for (expected) |e| {
-        var found = false;
-        for (diags.messages.items) |msg| found = found or std.mem.indexOf(u8, msg, e) != null;
-        if (!found) {
-            std.debug.print("missing diagnostic: {s}\n", .{e});
-            return error.TestExpectedDiagnostic;
-        }
-    }
+    try std.testing.expectEqual(expected.len, diags.messages.items.len);
+    for (expected, diags.messages.items) |e, got| try std.testing.expectEqualStrings(e, got);
 }
 
 test "refuses reserved state names and a view that requires itself" {
     const bad =
         \\.format = "ui-machine/1",
         \\.start = "Main",
-        \\.state = { "type": "object", "properties": { "ok": { "type": "boolean" }, "error": {} } },
+        \\.state = "State",
         \\.views = { "Main": .{ .kind = "main",
         \\  .requires = .{ .holds = { "Variable": "$.ok", "BooleanEquals": true }, .otherwise = "Main" } } },
         \\.operations = {}
@@ -1178,7 +1269,8 @@ test "refuses reserved state names and a view that requires itself" {
     defer arena.deinit();
     var diags: Diagnostics = .init(std.testing.allocator);
     defer diags.deinit();
-    try std.testing.expectError(error.InvalidMachine, load(arena.allocator(), bad, "test.ziggy", &diags));
+    const state = "$ = any\nstruct State { ok: bool, error: any }";
+    try std.testing.expectError(error.InvalidMachine, load(arena.allocator(), bad, state, "test.ziggy", &diags));
     try std.testing.expectEqual(2, diags.messages.items.len);
     try std.testing.expect(std.mem.indexOf(u8, diags.messages.items[0], "\"error\" is reserved") != null);
     try std.testing.expect(std.mem.indexOf(u8, diags.messages.items[1], "can't be the view itself") != null);

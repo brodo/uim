@@ -11,15 +11,23 @@ const expectEqual = std.testing.expectEqual;
 const expectEqualStrings = std.testing.expectEqualStrings;
 
 /// A machine file with the format, `start: Home` and a live state with `ok`
-/// and the form `F`; `body` adds the rest.
+/// and the form `F`; `body` adds the rest. Its types are `types`.
 fn doc(comptime body: []const u8) []const u8 {
     return
-    \\.format = "ui-machine/1", .start = "Home",
-    \\.state = {"type": "object", "properties": {
-    \\  "ok": {"type": "boolean"},
-    \\  "forms": {"type": "object", "properties": {"F": {"type": "object"}}}}},
+    \\.format = "ui-machine/1", .start = "Home", .state = "State",
     ++ body;
 }
+
+/// The types of every machine of the tests.
+const types =
+    \\$ = any
+    \\struct State { ok: ?bool, forms: Forms }
+    \\struct Forms { F: ?{:}any }
+    \\struct Item { id: bytes }
+    \\struct MaybeId { id: ?bytes }
+    \\struct Done { done: ?bool }
+    \\union Mode { a, b }
+;
 
 /// A machine whose only view is Home, with `home` as the rest of that view.
 fn home(comptime rest: []const u8) []const u8 {
@@ -48,7 +56,7 @@ fn expectProblems(cases: []const Case) !void {
     var missing: usize = 0;
     for (cases) |case| {
         var diags: load.Diagnostics = .init(arena);
-        const result = load.load(arena, case.machine, "test.ziggy", &diags);
+        const result = load.load(arena, case.machine, types, "test.ziggy", &diags);
         const found = for (diags.messages.items) |msg| {
             if (std.mem.indexOf(u8, msg, case.problem) != null) break true;
         } else false;
@@ -86,12 +94,12 @@ test "the structure of the file" {
             .problem = "$.views.Home.actions.go.do: the tagged union .replace(...) is not supported",
         },
         .{
-            .machine = with(".defs = {\"A\": {\"minimum\": inf}}"),
-            .problem = "$.$defs.A.minimum: a number can't be nan or inf",
+            .machine = home(", .actions = {\"go\": .{ .do = \"stay\", .params = {\"n\": inf} }}"),
+            .problem = "$.views.Home.actions.go.params.n: a number can't be nan or inf",
         },
         .{ .machine = with("\"$defs\": {}"), .problem = "not valid Ziggy" },
         .{
-            .machine = ".format = \"other/1\", .start = \"quit\", .state = {}, .views = {}, " ++
+            .machine = ".format = \"other/1\", .start = \"quit\", .state = \"State\", .views = {}, " ++
                 ".operations = {}",
             .problem = "$.format: must be \"ui-machine/1\"",
         },
@@ -245,10 +253,10 @@ test "conditions" {
     });
 }
 
-test "forms, actions and schemas" {
+test "forms, actions and types" {
     try expectProblems(&.{
         .{ .machine = home(", .form = 1"), .problem = "\"form\" must be a string" },
-        .{ .machine = home(", .form = \"G\""), .problem = "form \"G\" is not declared under state.properties.forms" },
+        .{ .machine = home(", .form = \"G\""), .problem = "form \"G\" is not a field of the state's \"forms\"" },
         .{
             .machine = home(", .actions = {\"go\": .{ .do = \"stay\", .validForm = true }}"),
             .problem = "\"validForm\" is used on a view without a form",
@@ -274,28 +282,27 @@ test "forms, actions and schemas" {
             .machine = home(", .actions = {\"go\": .{ .do = \"stay\", .drop = [1] }}"),
             .problem = "\"drop\" must list param names",
         },
-        .{ .machine = home(", .params = true"), .problem = "$.views.Home.params: must be a JSON Schema object" },
         .{
-            .machine = home(", .params = {\"$ref\": \"#/$defs/Missing\"}"),
-            .problem = "$.views.Home.params: can't resolve $ref \"#/$defs/Missing\"",
+            .machine = home(", .params = true"),
+            .problem = "$.views.Home.params: must name a type of the types file, such as \"Path\"",
         },
         .{
-            .machine = home(", .actions = {\"go\": .{ .do = \"stay\", .payload = {\"$ref\": \"other.json#/x\"} }}"),
-            .problem = "payload: can't resolve $ref",
+            .machine = home(", .params = \"Missing\""),
+            .problem = "$.views.Home.params: no type is called \"Missing\"",
         },
         .{
-            .machine = with(".defs = {\"A\": {\"items\": {\"$ref\": \"#/$defs/B\"}}}"),
-            .problem = "$.$defs: can't resolve $ref \"#/$defs/B\"",
+            .machine = home(", .actions = {\"go\": .{ .do = \"stay\", .payload = {\"properties\": {}} }}"),
+            .problem = "$.views.Home.actions.go.payload: must name a type of the types file",
         },
         .{
-            .machine = ".format = \"ui-machine/1\", .start = \"quit\", .views = {}, .operations = {}," ++
-                " .state = {\"properties\": {\"a\": {\"$ref\": \"#/$defs/A\"}}}, .defs = {\"A\": {}}",
-            .problem = "$.state: can't resolve $ref \"#/$defs/A\"", // the state schema is its own root
+            .machine = home(", .actions = {\"go\": .{ .do = \"stay\", .payload = \"Mode\" }}"),
+            .problem = "$.views.Home.actions.go.payload: \"Mode\" is a union; this must be a struct",
         },
+        .{ .machine = with(".defs = {\"A\": {}}"), .problem = "$: unknown key \"defs\"" },
         .{
             .machine = ".format = \"ui-machine/1\", .start = \"quit\", .views = {}, " ++
                 ".operations = {}, .state = 1",
-            .problem = "$.state: must be a JSON Schema object",
+            .problem = "$.state: must name a type of the types file",
         },
     });
 }
@@ -389,7 +396,7 @@ test "routes, operations, tasks and invariants" {
                 \\.views = {"Home": .{ .kind = "main" }},
                 \\.operations = {"Op.A": .{ .then = "stay", .result = [] }}
             ),
-            .problem = "$.operations.Op.A.result: must be a JSON Schema object",
+            .problem = "$.operations.Op.A.result: must name a type of the types file",
         },
         .{ .machine = with(".tasks = {\"Tick\": {}}"), .problem = "$.tasks.Tick: \"op\" must name an operation" },
         .{ .machine = with(".tasks = {\"Tick\": .{ .op = \"Home\" }}"), .problem = "\"op\" must name an operation" },
@@ -406,78 +413,81 @@ test "error data" {
     try expectProblems(&.{
         .{ .machine = with(".errorData = []"), .problem = "$.errorData: must be an object" },
         .{
-            .machine = with(".errorData = {\"git.conflict\": {}}"),
+            .machine = with(".errorData = {\"git.conflict\": \"Item\"}"),
             .problem = "$.errorData: \"git.conflict\" is not a PascalCase dotted name",
         },
         .{
-            .machine = with(".errorData = {\"*\": {}}"),
+            .machine = with(".errorData = {\"*\": \"Item\"}"),
             .problem = "$.errorData: \"*\" is not a PascalCase dotted name",
         },
         .{
-            .machine = with(".errorData = {\"Cancelled\": {}}"),
+            .machine = with(".errorData = {\"Cancelled\": \"Item\"}"),
             .problem = "$.errorData: Cancelled is raised by the runtime or the host, without data",
         },
         .{
-            .machine = with(".errorData = {\"Internal\": {}}"),
+            .machine = with(".errorData = {\"Internal\": \"Item\"}"),
             .problem = "$.errorData: Internal is raised by the runtime or the host, without data",
         },
         .{
             .machine = with(".errorData = {\"E.A\": 1}"),
-            .problem = "$.errorData.E.A: must be a JSON Schema object",
+            .problem = "$.errorData.E.A: must name a type of the types file",
         },
         .{
-            .machine = with(".errorData = {\"E.A\": {\"$ref\": \"#/$defs/Gone\"}}"),
-            .problem = "$.errorData.E.A: can't resolve $ref \"#/$defs/Gone\"",
-        },
-        .{
-            .machine = with(".errorData = {\"E.A\": {\"pattern\": \"x\"}}"),
-            .problem = "$.errorData.E.A: \"pattern\" is not supported in schemas",
+            .machine = with(".errorData = {\"E.A\": \"Gone\"}"),
+            .problem = "$.errorData.E.A: no type is called \"Gone\"",
         },
     });
 }
 
 test "view models, lists, subjects, notifications and form fields" {
     try expectProblems(&.{
-        .{ .machine = home(", .viewModel = 1"), .problem = "$.views.Home.viewModel: must be a JSON Schema object" },
         .{
-            .machine = home(", .viewModel = {\"$ref\": \"#/$defs/Gone\"}"),
-            .problem = "$.views.Home.viewModel: can't resolve $ref \"#/$defs/Gone\"",
+            .machine = home(", .viewModel = 1"),
+            .problem = "$.views.Home.viewModel: must name a type of the types file",
+        },
+        .{
+            .machine = home(", .viewModel = \"Gone\""),
+            .problem = "$.views.Home.viewModel: no type is called \"Gone\"",
+        },
+        .{
+            .machine = home(", .viewModel = \"Mode\""),
+            .problem = "$.views.Home.viewModel: \"Mode\" is a union; this must be a struct",
         },
         .{ .machine = home(", .lists = []"), .problem = "$.views.Home.lists: must be an object" },
         .{
-            .machine = home(", .lists = {\"Rows\": {}}"),
+            .machine = home(", .lists = {\"Rows\": \"Item\"}"),
             .problem = "$.views.Home.lists: \"Rows\" is not a lowerCamel dotted list name",
         },
         .{
-            .machine = home(", .lists = {\"rows\": {\"pattern\": \"x\"}}"),
-            .problem = "$.views.Home.lists.rows: \"pattern\" is not supported in schemas",
+            .machine = home(", .lists = {\"rows\": \"Gone\"}"),
+            .problem = "$.views.Home.lists.rows: no type is called \"Gone\"",
         },
         .{
-            .machine = home(", .lists = .{ .rows = {} }"),
+            .machine = home(", .lists = .{ .rows = \"Item\" }"),
             .problem = "$.views.Home.lists: must be a dictionary",
         },
         .{
             .machine = doc(".views = {\"Home\": .{ .kind = \"main\" }}, " ++
                 ".operations = {\"Op.A\": .{ .then = \"stay\", .subject = 1 }}"),
-            .problem = "$.operations.Op.A.subject: must be a JSON Schema object",
+            .problem = "$.operations.Op.A.subject: must name a type of the types file",
         },
         .{ .machine = with(".notifications = []"), .problem = "$.notifications: must be an object" },
         .{
-            .machine = with(".notifications = {\"Status\": {}}"),
+            .machine = with(".notifications = {\"Status\": \"Item\"}"),
             .problem = "$.notifications: \"Status\" is not a lowerCamel dotted notification kind",
         },
         .{
-            .machine = with(".notifications = {\"status\": {\"$ref\": \"#/$defs/Gone\"}}"),
-            .problem = "$.notifications.status: can't resolve $ref \"#/$defs/Gone\"",
+            .machine = with(".notifications = {\"status\": \"Gone\"}"),
+            .problem = "$.notifications.status: no type is called \"Gone\"",
         },
         .{ .machine = with(".forms = []"), .problem = "$.forms: must be an object" },
         .{
-            .machine = with(".forms = {\"G\": {}}"),
-            .problem = "$.forms: form \"G\" is not declared under state.properties.forms.properties",
+            .machine = with(".forms = {\"G\": \"MaybeId\"}"),
+            .problem = "$.forms: form \"G\" is not a field of the state's \"forms\"",
         },
         .{
-            .machine = with(".forms = {\"F\": {\"maxLength\": 1}}"),
-            .problem = "$.forms.F: \"maxLength\" is not supported in schemas",
+            .machine = with(".forms = {\"F\": \"Mode\"}"),
+            .problem = "$.forms.F: \"Mode\" is a union; this must be a struct",
         },
     });
 }
@@ -491,7 +501,7 @@ test "every problem of a file is reported, not only the first" {
         \\.views = {"Home": .{ .kind = "main", .form = "G", .actions = {"go": .{ .do = "Gone" }} }},
         \\.operations = {"Op.A": .{ .mode = "slow" }}
     );
-    try std.testing.expectError(error.InvalidMachine, load.load(arena, machine, "ui.ziggy", &diags));
+    try std.testing.expectError(error.InvalidMachine, load.load(arena, machine, types, "ui.ziggy", &diags));
     try expectEqual(4, diags.messages.items.len);
     for (diags.messages.items) |msg| try expect(std.mem.startsWith(u8, msg, "ui.ziggy: $."));
 }
@@ -501,7 +511,7 @@ test "an object is written as a struct or a dictionary, as the format says" {
     const strct = "must be a struct, .{ .key = value }, because the format defines its keys";
     try expectProblems(&.{
         .{
-            .machine = "{\"format\": \"ui-machine/1\", \"start\": \"Home\", \"state\": {}, " ++
+            .machine = "{\"format\": \"ui-machine/1\", \"start\": \"Home\", \"state\": \"State\", " ++
                 "\"views\": {\"Home\": .{ .kind = \"main\" }}, \"operations\": {}}",
             .problem = "$: " ++ strct,
         },
@@ -535,10 +545,6 @@ test "an object is written as a struct or a dictionary, as the format says" {
             .problem = "$.views.Home.requires: " ++ strct,
         },
         .{
-            .machine = with(".defs = {\"A\": {\"anyOf\": [{\"type\": \"string\"}, .{ .type = \"null\" }]}}"),
-            .problem = "$.$defs.A.anyOf[1]: " ++ dict,
-        },
-        .{
             .machine = with(".routes = {\"R\": .{ .cases = [{\"when\": {\"Variable\": \"$.ok\", " ++
                 "\"IsPresent\": true}, \"do\": \"Home\"}], .otherwise = \"Home\" }}"),
             .problem = "$.routes.R.cases[0]: " ++ strct,
@@ -553,7 +559,7 @@ test "an object is written as a struct or a dictionary, as the format says" {
             .problem = "$.tasks.T: " ++ strct,
         },
         .{
-            .machine = with(".errorData = .{ .Conflict = {\"type\": \"object\"} }"),
+            .machine = with(".errorData = .{ .Conflict = \"Item\" }"),
             .problem = "$.errorData: " ++ dict,
         },
         .{
@@ -573,9 +579,9 @@ test "an empty object may be written {}" {
     const arena = arena_state.allocator();
     var diags: load.Diagnostics = .init(arena);
     _ = try load.load(arena, doc(
-        \\.views = {"Home": .{ .kind = "main", .params = {}, .actions = {"go": .{ .do = "Op.A", .payload = {} }} }},
+        \\.views = {"Home": .{ .kind = "main", .lists = {}, .actions = {"go": .{ .do = "Op.A", .params = {} }} }},
         \\.operations = {"Op.A": .{ .then = "stay", .errors = {} }}, .routes = {}
-    ), "test.ziggy", &diags);
+    ), types, "test.ziggy", &diags);
     try expectEqual(0, diags.messages.items.len);
 }
 
@@ -585,18 +591,17 @@ test "a well-formed machine becomes tables" {
     const arena = arena_state.allocator();
     var diags: load.Diagnostics = .init(arena);
     const machine = try load.load(arena, doc(
-        \\.defs = {"Item": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}},
         \\.errors = {"E.Known": "Err", "*": "stay"},
-        \\.errorData = {"E.Known": {"$ref": "#/$defs/Item"}},
+        \\.errorData = {"E.Known": "Item"},
         \\.global = {"app.quit": .{ .do = "quit" }},
         \\.views = {
-        \\  "Home": .{ .kind = "main", .global = true, .params = {"properties": {"id": {"type": "string"}}},
+        \\  "Home": .{ .kind = "main", .global = true, .params = "MaybeId",
         \\    .actions = {
-        \\    "open": .{ .do = "Dlg", .payload = {"$ref": "#/$defs/Item"}, .params = {"mode": "new"} },
+        \\    "open": .{ .do = "Dlg", .payload = "Item", .params = {"mode": "new"} },
         \\    "run": .{ .do = "Op.A", .then = .{ .replace = "Home" }, .drop = ["id"],
         \\            .when = {"And": [{"Variable": "$.ok", "BooleanEquals": true},
         \\                             {"Not": {"Variable": "$.params.id", "StringMatches": "tmp-*"}}]} }} },
-        \\  "Dlg": .{ .kind = "dialog", .form = "F", .params = {"$ref": "#/$defs/Item"},
+        \\  "Dlg": .{ .kind = "dialog", .form = "F", .params = "Item",
         \\    .requires = .{ .holds = {"Variable": "$.ok", "BooleanEquals": true}, .otherwise = "back" },
         \\    .actions = {"submit": .{ .do = "Pick", .validForm = true }, "close": .{ .do = "back" }} },
         \\  "Err": .{ .kind = "dialog", .actions = {"close": .{ .do = "back" }} }
@@ -605,11 +610,12 @@ test "a well-formed machine becomes tables" {
         \\  .cases = [.{ .when = {"Variable": "$.payload.n", "NumericGreaterThan": 1.5}, .do = "home" }],
         \\  .otherwise = "Op.A" }},
         \\.operations = {"Op.A": .{ .then = "back", .mode = "detached", .cancellable = true,
-        \\                        .errors = {"E.Busy": "stay"}, .result = {"type": "object"} }},
+        \\                        .errors = {"E.Busy": "stay"}, .result = "Done" }},
         \\.tasks = {"Tick": .{ .op = "Op.A", .when = {"Variable": "$.ok", "IsPresent": true} }},
         \\.invariants = {"Safe": .{ .holds = {"Or": [{"Variable": "$.view", "StringEquals": "Home"},
         \\                                         {"Variable": "$.ok", "IsBoolean": true}]} }}
-    ), "test.ziggy", &diags);
+    ), types, "test.ziggy", &diags);
+    for (diags.messages.items) |msg| std.debug.print("{s}\n", .{msg});
     try expectEqual(0, diags.messages.items.len);
 
     try expectEqualStrings("ui-machine/1", machine.format);
@@ -632,7 +638,7 @@ test "a well-formed machine becomes tables" {
     const open = home_view.actions[0];
     try expectTarget(.{ .view = 1 }, open.do);
     try expectEqualStrings("{\"mode\":\"new\"}", open.params.?);
-    // The property and required names come from the schema the `$ref` points at.
+    // The property and required names come from the type.
     try expectEqualStrings("id", open.payload.?.properties[0]);
     try expectEqualStrings("id", open.payload.?.required[0]);
     const run = home_view.actions[1];
@@ -657,7 +663,8 @@ test "a well-formed machine becomes tables" {
 
     const op = machine.operations[0];
     try expect(op.mode == .detached and op.cancellable and op.request == null);
-    try expectEqualStrings("{\"type\":\"object\"}", op.result.?.json);
+    try expectEqualStrings("{\"$ref\":\"#/$defs/Done\"}", op.result.?.json);
+    try expectEqualStrings("Done", machine.types[op.result.?.type].name);
     try expectEqualStrings("E.Busy", op.errors[0].error_name.?);
     try expectEqual(0, machine.tasks[0].operation);
     try expect(machine.tasks[0].when.?.compare.test_.is_present);

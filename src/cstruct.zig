@@ -83,8 +83,8 @@ fn load(comptime T: type, at: [*]const u8) T {
 }
 
 /// The value of the struct at `ptr`, which `layout` describes, copied into
-/// `arena`. What the struct can hold but its schema forbids, such as an enum
-/// out of range or a null string, becomes null, which the schema refuses.
+/// `arena`. What the struct can hold but its type can't is a value the type
+/// refuses: an enum out of range stays a number, and a `NULL` string is null.
 pub fn read(arena: Allocator, layout: *const Struct, ptr: *const anyopaque) Allocator.Error!Value {
     return readStruct(arena, layout, @ptrCast(ptr));
 }
@@ -126,7 +126,8 @@ fn readValue(a: Allocator, t: Type, at: [*]const u8) Allocator.Error!Value {
         .number => .{ .float = load(f64, at) },
         .@"enum" => |names| {
             const index = load(u32, at);
-            return if (index < names.len) .{ .string = names[index] } else .null;
+            // Out of range it stays a number, which no enum admits.
+            return if (index < names.len) .{ .string = names[index] } else .{ .integer = index };
         },
         .object => |s| readStruct(a, s, at),
         .array => unreachable, // an array is not an item

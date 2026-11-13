@@ -7,17 +7,26 @@ const uim = @import("uim");
 const load = uim.load;
 
 /// A machine file with the format, `start: Home` and a live state with `ok`,
-/// the open object `repo`, the closed object `user` and the schema `Id`; `body` adds the rest.
+/// the dictionary `repo` and the struct `user`; `body` adds the rest. Its
+/// types are `types`.
 fn doc(comptime body: []const u8) []const u8 {
     return
-    \\.format = "ui-machine/1", .start = "Home",
-    \\.defs = {"Id": {"required": ["id"], "properties": {"id": {"type": "string"}}}},
-    \\.state = {"type": "object", "properties": {
-    \\  "ok": {"type": "boolean"}, "repo": {"type": "object"}, "user": {"$ref": "#/$defs/User"}},
-    \\  "$defs": {"User": {"type": "object", "additionalProperties": false,
-    \\                     "properties": {"name": {"type": "string"}}}}},
+    \\.format = "ui-machine/1", .start = "Home", .state = "State",
     ++ body;
 }
+
+/// The types of every machine of the tests.
+const types =
+    \\$ = any
+    \\struct State { ok: ?bool, repo: ?{:}any, user: ?User }
+    \\struct User { name: ?bytes }
+    \\struct Id { id: bytes }
+    \\struct IntId { id: int }
+    \\struct Number { id: ?int }
+    \\struct Text { id: ?bytes }
+    \\struct Float { id: ?float }
+    \\struct AnyId { id: any }
+;
 
 /// A machine whose view Home has the action `go` with `when` as its condition.
 fn when(comptime condition: []const u8) []const u8 {
@@ -29,9 +38,9 @@ fn present(comptime variable: []const u8) []const u8 {
     return "{\"Variable\": \"" ++ variable ++ "\", \"IsPresent\": true}";
 }
 
-const needs_id = "{\"required\": [\"id\"], \"properties\": {\"id\": {\"type\": \"string\"}}}";
-const number = "{\"properties\": {\"id\": {\"type\": \"integer\"}}}";
-const text = "{\"properties\": {\"id\": {\"type\": \"string\"}}}";
+const needs_id = "\"Id\"";
+const number = "\"Number\"";
+const text = "\"Text\"";
 const close = "\"close\": .{ .do = \"back\" }";
 /// The dialog Item, which requires the param `id`.
 const item = "\"Item\": .{ .kind = \"dialog\", .params = " ++ needs_id ++ ", .actions = {" ++ close ++ "} }";
@@ -50,7 +59,7 @@ fn expectProblems(cases: []const Case) !void {
     var wrong: usize = 0;
     for (cases) |case| {
         var diags: load.Diagnostics = .init(arena);
-        const result = load.load(arena, case.machine, "test.ziggy", &diags);
+        const result = load.load(arena, case.machine, types, "test.ziggy", &diags);
         const msgs = diags.messages.items;
         if (result == error.InvalidMachine and msgs.len == 1 and
             std.mem.indexOf(u8, msgs[0], case.problem) != null) continue;
@@ -68,7 +77,7 @@ fn expectAccepted(machines: []const []const u8) !void {
     var wrong: usize = 0;
     for (machines) |machine| {
         var diags: load.Diagnostics = .init(arena);
-        if (load.load(arena, machine, "test.ziggy", &diags)) |_| continue else |_| {}
+        if (load.load(arena, machine, types, "test.ziggy", &diags)) |_| continue else |_| {}
         wrong += 1;
         std.debug.print("expected no problem in: {s}\n", .{machine});
         for (diags.messages.items) |msg| std.debug.print("  got: {s}\n", .{msg});
@@ -76,25 +85,25 @@ fn expectAccepted(machines: []const []const u8) !void {
     try std.testing.expectEqual(0, wrong);
 }
 
-test "a variable must be in the state schema" {
+test "a variable must be in the state's type" {
     try expectProblems(&.{
-        .{ .machine = when(present("$.nope")), .problem = "go.when: $.nope is not in the state schema" },
-        .{ .machine = when(present("$.ok.deeper")), .problem = "$.ok.deeper is not in the state schema" },
-        .{ .machine = when(present("$.user.age")), .problem = "$.user.age is not in the state schema" },
+        .{ .machine = when(present("$.nope")), .problem = "go.when: $.nope is not in the state's type" },
+        .{ .machine = when(present("$.ok.deeper")), .problem = "$.ok.deeper is not in the state's type" },
+        .{ .machine = when(present("$.user.age")), .problem = "$.user.age is not in the state's type" },
         .{
             .machine = when("{\"And\": [" ++ present("$.ok") ++ ", {\"Not\": " ++ present("$.nope") ++ "}]}"),
-            .problem = "$.nope is not in the state schema",
+            .problem = "$.nope is not in the state's type",
         },
         .{
             .machine = doc(".views = {\"Home\": .{ .kind = \"main\" }}, .operations = {}, " ++
                 ".invariants = {\"Safe\": .{ .holds = " ++ present("$.nope") ++ " }}"),
-            .problem = "$.invariants.Safe.holds: $.nope is not in the state schema",
+            .problem = "$.invariants.Safe.holds: $.nope is not in the state's type",
         },
     });
     try expectAccepted(&.{
         when(present("$.ok")),
-        when(present("$.user.name")), // through a `$ref` of the state schema
-        when(present("$.repo.any.thing")), // an object that doesn't list its properties has any
+        when(present("$.user.name")), // through a `?User`
+        when(present("$.repo.any.thing")), // a dictionary has every key, and `any` every path
         when(present("$.view")),
     });
 }
@@ -261,7 +270,7 @@ test "required params are supplied on every way in" {
             .problem = "$.views.Item.actions.more: reaches Item without its required params: id",
         },
         .{
-            .machine = ".format = \"ui-machine/1\", .start = \"Item\", .state = {}, .views = {" ++
+            .machine = ".format = \"ui-machine/1\", .start = \"Item\", .state = \"State\", .views = {" ++
                 "\"Item\": .{ .kind = \"main\", .params = " ++ needs_id ++ " }}, .operations = {}",
             .problem = "$.start: reaches Item without its required params: id",
         },
@@ -292,9 +301,8 @@ test "required params are supplied on every way in" {
             "\"Item\": .{ .kind = \"dialog\", .params = " ++ needs_id ++ ", .actions = {" ++ close ++
             ", \"more\": .{ .do = \"Op.X\" }} }}, .operations = {\"Op.X\": .{ .then = \"back\", .params = " ++
             needs_id ++ " }}"),
-        // A payload schema behind a `$ref` supplies what it requires.
-        doc(".views = {" ++ home ++
-            "\"Item\", .payload = {\"$ref\": \"#/$defs/Id\"} }} }, " ++ item ++ "}, .operations = {}"),
+        // A payload type supplies the fields that aren't optional.
+        doc(".views = {" ++ home ++ "\"Item\", .payload = \"Id\" }} }, " ++ item ++ "}, .operations = {}"),
     });
 }
 
@@ -306,47 +314,36 @@ test "params fit the type the receiver declares" {
             .machine = doc(".views = {" ++ home ++ ".payload = " ++ text ++ " }} }, " ++ dialog ++
                 "} }}, .operations = {}"),
             .problem = "$.views.Home.actions.open: the payload field \"id\" doesn't fit the param \"id\" of Item " ++
-                "(expected integer, may be string)",
+                "(expected null or integer, may be string)",
         },
         .{
             .machine = doc(".views = {" ++ home ++ ".params = {\"id\": \"7\"} }} }, " ++ dialog ++
                 "} }}, .operations = {}"),
-            .problem = "the constant \"7\" doesn't fit the param \"id\" of Item (expected \"integer\", got string)",
+            .problem = "the constant \"7\" doesn't fit the param \"id\" of Item " ++
+                "(expected [\"integer\",\"null\"], got string)",
         },
         .{
             .machine = doc(".views = {" ++ home ++ ".payload = " ++ number ++ " }} }, " ++ dialog ++
                 ", \"run\": .{ .do = \"Op.X\" }} }}, .operations = {\"Op.X\": .{ .then = \"back\", .params = " ++
                 text ++ " }}"),
             .problem = "$.views.Item.actions.run: the param \"id\" of Item doesn't fit the param \"id\" of Op.X " ++
-                "(expected string, may be integer)",
+                "(expected null or string, may be integer)",
         },
         .{
-            .machine = doc(".views = {" ++ home ++
-                ".payload = {\"properties\": {\"id\": {\"type\": [\"number\", \"null\"]}}} }} }, " ++
+            .machine = doc(".views = {" ++ home ++ ".payload = \"Float\" }} }, " ++
                 dialog ++ "} }}, .operations = {}"),
-            .problem = "(expected integer, may be null or number)",
-        },
-        .{
-            .machine = doc(".views = {" ++ home ++
-                ".payload = {\"properties\": {\"id\": {\"enum\": [1, \"a\"]}}} }} }, " ++
-                dialog ++ "} }}, .operations = {}"),
-            .problem = "(expected integer, may be string)",
+            .problem = "(expected null or integer, may be number)",
         },
     });
     try expectAccepted(&.{
-        // An enum of integers and `3.0` are integers; an integer is a number.
-        doc(".views = {" ++ home ++ ".payload = {\"properties\": {\"id\": {\"enum\": [1, 2.0]}}} }} }, " ++
-            dialog ++ "} }}, .operations = {}"),
+        // `3.0` is an integer; an integer is a number.
         doc(".views = {" ++ home ++ ".params = {\"id\": 3.0} }} }, " ++ dialog ++ "} }}, .operations = {}"),
         doc(".views = {" ++ home ++ ".payload = " ++ number ++ " }} }, \"Item\": .{ .kind = \"dialog\", " ++
-            ".params = {\"properties\": {\"id\": {\"type\": \"number\"}}}, .actions = {" ++ close ++
-            "} }}, .operations = {}"),
-        // A schema that doesn't name its types is left to the runtime.
-        doc(".views = {" ++ home ++ ".payload = {\"properties\": {\"id\": {}}} }} }, " ++ dialog ++
-            "} }}, .operations = {}"),
+            ".params = \"Float\", .actions = {" ++ close ++ "} }}, .operations = {}"),
+        // `any` is left to the runtime.
+        doc(".views = {" ++ home ++ ".payload = \"AnyId\" }} }, " ++ dialog ++ "} }}, .operations = {}"),
         // A payload field overrides a constant, which overrides a param of the view.
-        doc(".views = {" ++ home ++
-            ".payload = {\"required\": [\"id\"], \"properties\": {\"id\": {\"type\": \"integer\"}}}, " ++
+        doc(".views = {" ++ home ++ ".payload = \"IntId\", " ++
             ".params = {\"id\": \"7\"} }}, .params = " ++ text ++ " }, " ++ dialog ++ "} }}, .operations = {}"),
         doc(".views = {" ++ home ++ ".params = {\"id\": 7} }}, .params = " ++ text ++ " }, " ++ dialog ++
             "} }}, .operations = {}"),
@@ -362,6 +359,6 @@ test "the later checks wait until the earlier ones find nothing" {
     const machine = doc(".views = {\"Home\": .{ .kind = \"main\", .actions = {" ++
         "\"a\": .{ .do = \"stay\", .drop = [\"id\"], " ++
         ".when = " ++ present("$.nope") ++ " }} }, \"Lost\": .{ .kind = \"main\" }}, .operations = {}");
-    try std.testing.expectError(error.InvalidMachine, load.load(arena, machine, "test.ziggy", &diags));
+    try std.testing.expectError(error.InvalidMachine, load.load(arena, machine, types, "test.ziggy", &diags));
     try std.testing.expectEqual(2, diags.messages.items.len);
 }

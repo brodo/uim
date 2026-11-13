@@ -15,50 +15,92 @@ const expectEqual = std.testing.expectEqual;
 
 /// A machine that uses every part of the format.
 const machine_text =
-    \\.format = "ui-machine/1", .start = "Op.Init",
-    \\.state = {"type": "object", "properties": {
-    \\  "ok": {"type": "boolean"},
-    \\  "forms": {"type": "object", "properties": {
-    \\    "F": {"type": "object", "properties": {"valid": {"type": "boolean"}}}}}}},
-    \\.defs = {"Id": {"type": "object", "required": ["id"],
-    \\                 "properties": {"id": {"type": "string", "minLength": 1}}},
-    \\         "Title": {"properties": {"title": {"type": "string"}, "params": {"type": "object"}}},
-    \\         "Subject": {"type": "object", "required": ["op"], "properties": {"op": {"type": "string"}}}},
+    \\.format = "ui-machine/1", .start = "Op.Init", .state = "State",
     \\.errors = {"*": "Err"},
-    \\.notifications = {"watcher": {"type": "boolean"}},
-    \\.forms = {"F": {"properties": {"name": {"type": "string"}}}},
+    \\.notifications = {"watcher": "Watched"},
+    \\.forms = {"F": "FFields"},
     \\.invariants = {"Sane": .{ .holds = {"Variable": "$.ok", "IsBoolean": true} }},
     \\.global = {"quit": .{ .do = "quit" }},
     \\.views = {
-    \\  "Home": .{ .kind = "main", .global = true, .lists = {"rows": {"type": "string"}},
-    \\    .viewModel = {"$ref": "#/$defs/Title"}, .actions = {
-    \\    "open": .{ .do = "Dlg", .payload = {"$ref": "#/$defs/Id"} },
+    \\  "Home": .{ .kind = "main", .global = true, .lists = {"rows": "Row"},
+    \\    .viewModel = "Title", .actions = {
+    \\    "open": .{ .do = "Dlg", .payload = "Id" },
     \\    "load": .{ .do = "Op.Load" }, "sync": .{ .do = "Op.Sync" },
     \\    "pure": .{ .do = "Op.Pure" }, "bad": .{ .do = "Op.Bad" }} },
-    \\  "Dlg": .{ .kind = "dialog", .form = "F", .params = {"$ref": "#/$defs/Id"},
-    \\    .viewModel = {"$ref": "#/$defs/Title"},
+    \\  "Dlg": .{ .kind = "dialog", .form = "F", .params = "Id",
+    \\    .viewModel = "Title",
     \\    .requires = .{ .holds = {"Variable": "$.ok", "BooleanEquals": true}, .otherwise = "back" },
     \\    .actions = {"submit": .{ .do = "Pick", .validForm = true }, "close": .{ .do = "back" }} },
-    \\  "Err": .{ .kind = "dialog", .viewModel = {"$ref": "#/$defs/Title"}, .actions = {"close": .{ .do = "back" }} }},
+    \\  "Err": .{ .kind = "dialog", .viewModel = "Title", .actions = {"close": .{ .do = "back" }} }},
     \\.routes = {"Pick": .{
     \\  .cases = [.{ .when = {"Variable": "$.params.id", "StringMatches": "x*"}, .do = "Op.Save" }],
     \\  .otherwise = "back" }},
     \\.operations = {
-    \\  "Op.Init": .{ .then = "Home", .subject = {"$ref": "#/$defs/Subject"} },
-    \\  "Op.Save": .{ .then = "back", .cancellable = true, .params = {"$ref": "#/$defs/Id"},
-    \\              .subject = {"$ref": "#/$defs/Subject"},
-    \\              .result = {"type": "object"} },
-    \\  "Op.Load": .{ .then = "stay", .mode = "concurrent", .subject = {"$ref": "#/$defs/Subject"} },
-    \\  "Op.Sync": .{ .then = "stay", .mode = "detached", .subject = {"$ref": "#/$defs/Subject"} },
+    \\  "Op.Init": .{ .then = "Home", .subject = "Subject" },
+    \\  "Op.Save": .{ .then = "back", .cancellable = true, .params = "Id",
+    \\              .subject = "Subject",
+    \\              .result = "Done" },
+    \\  "Op.Load": .{ .then = "stay", .mode = "concurrent", .subject = "Subject" },
+    \\  "Op.Sync": .{ .then = "stay", .mode = "detached", .subject = "Subject" },
     \\  "Op.Pure": .{ .then = "stay" },
     \\  "Op.Bad": .{ .then = "stay" },
-    \\  "Op.Tick": .{ .then = "stay", .subject = {"$ref": "#/$defs/Subject"} }},
+    \\  "Op.Tick": .{ .then = "stay", .subject = "Subject" }},
     \\.tasks = {"Tick": .{ .op = "Op.Tick", .when = {"Variable": "$.ok", "BooleanEquals": true} }}
+;
+
+/// The types of both machines.
+const types =
+    \\$ = any
+    \\
+    \\struct State {
+    \\    ok: bool,
+    \\    forms: Forms,
+    \\}
+    \\
+    \\struct Forms {
+    \\    F: ?FormState,
+    \\}
+    \\
+    \\struct FormState {
+    \\    valid: ?bool,
+    \\}
+    \\
+    \\struct Id {
+    \\    /// constraint: minLength 1
+    \\    id: bytes,
+    \\}
+    \\
+    \\struct Title {
+    \\    title: ?bytes,
+    \\    params: ?{:}any,
+    \\}
+    \\
+    \\struct Subject {
+    \\    op: bytes,
+    \\}
+    \\
+    \\struct Watched {
+    \\    ok: bool,
+    \\}
+    \\
+    \\struct FFields {
+    \\    name: ?bytes,
+    \\}
+    \\
+    \\struct Row {
+    \\    name: bytes,
+    \\}
+    \\
+    \\struct Done {}
+    \\
+    \\struct Broken {
+    \\    error: any,
+    \\}
 ;
 
 /// The same machine with mistakes, so that the loader also writes diagnostics.
 const broken_text =
-    \\.format = "ui-machine/1", .start = "Nowhere", .state = {"properties": {"error": {}}},
+    \\.format = "ui-machine/1", .start = "Nowhere", .state = "Broken",
     \\.views = {"home": .{ .kind = "window", .form = "G", .params = {"maxLength": 1},
     \\  .actions = {"Go": .{ .do = .{ .replace = "back" }, .when = {"Variable": "x"} }} }},
     \\.operations = {"Op.A": .{ .mode = "slow" }}
@@ -69,7 +111,7 @@ fn loadOnce(gpa: Allocator, text: []const u8, valid: bool) !void {
     defer arena.deinit();
     var diags: uim.load.Diagnostics = .init(gpa);
     defer diags.deinit();
-    if (uim.load.load(arena.allocator(), text, "test.ziggy", &diags)) |_| {
+    if (uim.load.load(arena.allocator(), text, types, "test.ziggy", &diags)) |_| {
         try expect(valid);
     } else |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -88,7 +130,7 @@ fn generateOnce(gpa: Allocator) !void {
     // The caller's writer is not under test: it has memory.
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
-    try uim.gen.generate(gpa, machine_text, "test.ziggy", &out.writer, &diags);
+    try uim.gen.generate(gpa, .{ .machine = machine_text, .types = types, .name = "test.ziggy" }, &out.writer, &diags);
     try expect(std.mem.indexOf(u8, out.written(), "pub const machine: m.Machine") != null);
 }
 
@@ -130,12 +172,16 @@ const App = struct {
 
     pub fn slice(_: *App, a: Allocator, _: rt_mod.Frame, list: []const u8, _: usize, limit: usize) !Value {
         var rows: std.json.Array = try .initCapacity(a, limit);
-        for (0..limit) |_| rows.appendAssumeCapacity(.{ .string = try a.dupe(u8, list) });
+        for (0..limit) |_| {
+            var row: ObjectMap = .empty;
+            try row.put(a, "name", .{ .string = try a.dupe(u8, list) });
+            rows.appendAssumeCapacity(.{ .object = row });
+        }
         return .{ .array = rows };
     }
 
     pub fn onExternal(app: *App, _: []const u8, data: Value) !void {
-        try app.live.object.put(app.arena, "ok", data);
+        try app.live.object.put(app.arena, "ok", data.object.get("ok").?);
     }
 };
 
@@ -219,7 +265,7 @@ fn session(gpa: Allocator, machine: *const m.Machine) !void {
 
     // A view that loses its ground, a slice, rejections, and the end.
     try expectView("Dlg", try rt.send("open", id, null));
-    try expectView("Home", try rt.notify("watcher", .{ .bool = false }));
+    try expectView("Home", try rt.notify("watcher", try parse(arena, "{\"ok\": false}")));
     try expectEqual(3, (try rt.slice("rows", 0, 3, null)).?.array.items.len);
     try expectEvent(.rejected, try rt.send("nope", null, null));
     try expectEvent(.rejected, try rt.send("load", null, 0));
@@ -233,6 +279,6 @@ test "a runtime session" {
     defer arena.deinit();
     var diags: uim.load.Diagnostics = .init(std.testing.allocator);
     defer diags.deinit();
-    const machine = try uim.load.load(arena.allocator(), machine_text, "test.ziggy", &diags);
+    const machine = try uim.load.load(arena.allocator(), machine_text, types, "test.ziggy", &diags);
     try std.testing.checkAllAllocationFailures(std.testing.allocator, session, .{&machine});
 }

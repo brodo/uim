@@ -1,0 +1,88 @@
+$ = any
+
+struct State {
+    forms: ?Forms,
+}
+
+struct Forms {
+    Rename: ?{:}any,
+}
+
+struct Path {
+    /// constraint: minLength 1
+    path: bytes,
+}
+
+struct Item {
+    name: bytes,
+    tags: []bytes,
+    size: ?int,
+}
+
+struct Pick {
+    /// constraint: minimum 1
+    count: int,
+    ratio: ?float,
+    flag: ?bool,
+    mode: ?Speed,
+    note: ?bytes,
+    items: ?[]Item,
+    where: ?Where,
+    sizes: ?[]int,
+    modes: ?[]Letter,
+}
+
+union Speed {
+    fast,
+    slow,
+    very_slow,
+}
+
+struct Where {
+    x: int,
+    label: ?bytes,
+}
+
+union Letter {
+    a,
+    b,
+}
+
+struct Found {
+    items: []Item,
+    /// constraint: minimum 0
+    total: int,
+    mode: ?Pace,
+}
+
+union Pace {
+    fast,
+    slow,
+}
+
+struct Model {
+    last: ?bytes,
+}
+
+struct Sure {
+    sure: bool,
+}
+
+struct Loose {
+    value: any,
+    labels: ?{:}bytes,
+}
+
+struct Tree {
+    children: ?[]Tree,
+}
+
+struct RenameFields {
+    name: ?bytes,
+    keep: ?bool,
+}
+
+union Oddity {
+    odd,
+    odder,
+}

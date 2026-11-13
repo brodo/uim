@@ -34,40 +34,40 @@ test "a request, a result and error data are the C structs, in Zig types" {
     const pick = t.Op.@"Op.Pick";
     try expectEqualStrings("Op.Pick", pick.name);
     try expectEqual(t.Pick, pick.Request);
-    try expectEqual(t.Op_Pick_result, pick.Result);
+    try expectEqual(t.Found, pick.Result);
     try expectEqual(t.Pick, t.Op.@"Op.Run".Result);
     try expectEqual(t.Path, @FieldType(t.Failure, "Pick.Conflict"));
     // Named as the C structs are, field by field.
-    inline for (.{ "Pick", "Item", "Path", "Op_Pick_result" }) |name| {
+    inline for (.{ "Pick", "Item", "Path", "Found" }) |name| {
         const c_struct = @field(g.c, name);
         const zig_struct = @field(t, name);
         inline for (@typeInfo(zig_struct).@"struct".field_names) |field| try expect(@hasField(c_struct, field));
     }
 
-    // Required and never null; not required; required and maybe null.
+    // `T`, and `?T`, which may be left out.
     try expectEqual(i64, @FieldType(t.Pick, "count"));
+    try expect(!hasDefault(t.Pick, "count"));
     try expectEqual(?f64, @FieldType(t.Pick, "ratio"));
     try expect(hasDefault(t.Pick, "ratio"));
     try expectEqual(?[]const u8, @FieldType(t.Pick, "note"));
-    try expect(!hasDefault(t.Pick, "note"));
-    try expectEqual(?t.Pick_mode, @FieldType(t.Pick, "mode"));
-    try expect(@hasField(t.Pick_mode, "very-slow"));
+    try expectEqual(?t.Speed, @FieldType(t.Pick, "mode"));
+    try expect(@hasField(t.Speed, "very_slow"));
     try expectEqual(?[]const t.Item, @FieldType(t.Pick, "items"));
     try expectEqual([]const []const u8, @FieldType(t.Item, "tags"));
-    try expectEqual(?t.Pick_where, @FieldType(t.Pick, "where"));
-    try expectEqual([]const t.Item, @FieldType(t.Op_Pick_result, "items"));
+    try expectEqual(?t.Where, @FieldType(t.Pick, "where"));
+    try expectEqual([]const t.Item, @FieldType(t.Found, "items"));
 
-    // The params of views and the payloads of actions are no executor's.
-    try expect(!@hasDecl(t, "Detail_params"));
-    try expect(!@hasDecl(t, "Home_pick_payload"));
+    // Types that only views and actions use are no executor's.
+    try expect(!@hasDecl(t, "Sure"));
+    try expect(!@hasDecl(t, "Model"));
 }
 
-test "a schema outside the struct subset stays std.json.Value" {
-    try expectEqual(Value, t.Op.@"Op.Loose".Request); // additionalProperties as a schema
-    try expectEqual(Value, t.Op.@"Op.Loose".Result); // $defs.Tree refers to itself
-    try expectEqual(Value, t.Op.@"Op.Plain".Request); // no schema
+test "a type outside the struct subset stays std.json.Value" {
+    try expectEqual(Value, t.Op.@"Op.Loose".Request); // holds any
+    try expectEqual(Value, t.Op.@"Op.Loose".Result); // Tree holds itself
+    try expectEqual(Value, t.Op.@"Op.Plain".Request); // no type
     try expectEqual(Value, t.Op.@"Op.Plain".Result);
-    try expectEqual(Value, @FieldType(t.Failure, "Pick.Odd")); // not an object
+    try expectEqual(Value, @FieldType(t.Failure, "Pick.Odd")); // a union
     try expect(!@hasDecl(t, "Tree"));
 }
 
@@ -82,11 +82,10 @@ const Picker = struct {
         const items = request.items orelse &.{};
         return .{
             .items = items,
-            // Below the schema's minimum of 0, which no type holds, for a negative ratio.
-            .total = if ((request.ratio orelse 0) < 0) -1 else request.count * @as(i64, @intCast(items.len)),
+            .total = request.count * @as(i64, @intCast(items.len)),
             .mode = if (request.mode) |mode| switch (mode) {
                 .fast => .fast,
-                .slow, .@"very-slow" => .slow,
+                .slow, .very_slow => .slow,
             } else null,
         };
     }
@@ -271,7 +270,7 @@ test "a typed executor gets its request as a struct and returns a struct" {
         "{\"view\":\"Home\",\"busy\":null,\"error\":null,\"cause\":null,\"model\":" ++
             "{\"items\":[{\"name\":\"a\",\"tags\":[\"x\"]},{\"name\":\"b\",\"tags\":[],\"size\":2}]," ++
             "\"total\":6,\"mode\":\"slow\"}}",
-        try f.run("pick", "{\"count\":3,\"note\":null,\"mode\":\"very-slow\"," ++
+        try f.run("pick", "{\"count\":3,\"note\":null,\"mode\":\"very_slow\"," ++
             "\"items\":[{\"name\":\"a\",\"tags\":[\"x\"]},{\"name\":\"b\",\"tags\":[],\"size\":2}]}"),
     );
     // A property that is absent is left out of the result.
@@ -284,7 +283,7 @@ test "a typed executor gets its request as a struct and returns a struct" {
 test "a struct goes through a typed executor unchanged" {
     const f = try Fixture.create();
     defer f.destroy();
-    const pick = "{\"count\":2,\"ratio\":0.5,\"flag\":false,\"mode\":\"fast\",\"note\":null," ++
+    const pick = "{\"count\":2,\"ratio\":0.5,\"flag\":false,\"mode\":\"fast\"," ++
         "\"items\":[{\"name\":\"a\",\"tags\":[]}],\"where\":{\"x\":1,\"label\":\"l\"}," ++
         "\"sizes\":[1,2],\"modes\":[\"b\"]}";
     try expectEqualStrings(
@@ -309,18 +308,11 @@ test "a typed error carries its data struct; an error without declared data has 
     );
 }
 
-test "the runtime still checks what a type can't hold" {
-    const f = try Fixture.create();
-    defer f.destroy();
-    const shown = try f.run("pick", "{\"count\":1,\"note\":null,\"ratio\":-1}");
-    try expect(std.mem.startsWith(u8, shown, "{\"view\":\"Err\",\"busy\":null,\"error\":\"Internal\""));
-}
-
-test "a typed executor of a schema without a Zig type works on std.json.Value" {
+test "a typed executor of a type without a Zig type works on std.json.Value" {
     const f = try Fixture.create();
     defer f.destroy();
     try expectEqualStrings(
         "{\"view\":\"Home\",\"busy\":null,\"error\":null,\"cause\":null,\"model\":{\"children\":[{}]}}",
-        try f.run("loose", "{\"any\":\"x\"}"),
+        try f.run("loose", "{\"value\":\"x\"}"),
     );
 }

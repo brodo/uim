@@ -20,31 +20,38 @@ const expectEqualStrings = std.testing.expectEqualStrings;
 const expectError = std.testing.expectError;
 
 const machine_text =
-    \\.format = "ui-machine/1", .start = "Home",
-    \\.state = {"type": "object", "properties": {"forms": {"type": "object"}}},
-    \\.defs = {"Model": {"properties": {
-    \\  "last": {"type": "array", "items": {"type": "string"}}, "settled": {"type": "integer"},
-    \\  "progress": {"type": "integer"}, "external": {"type": "integer"}}}},
-    \\.notifications = {"watcher": {}, "appActivated": {"type": "null"}},
+    \\.format = "ui-machine/1", .start = "Home", .state = "State",
+    \\.notifications = {"watcher": "Watched", "appActivated": "Nothing"},
     \\.views = {
-    \\  "Home": .{ .kind = "main", .viewModel = {"$ref": "#/$defs/Model"},
-    \\    .lists = {"rows": {"type": "integer"}}, .actions = {
+    \\  "Home": .{ .kind = "main", .viewModel = "Model",
+    \\    .lists = {"rows": "Row"}, .actions = {
     \\    "save": .{ .do = "Op.Save" },
-    \\    "load": .{ .do = "Op.Load", .payload = {"properties": {"n": {"type": "integer"}}} },
+    \\    "load": .{ .do = "Op.Load", .payload = "N" },
     \\    "push": .{ .do = "Op.Push" },
     \\    "copy": .{ .do = "Op.Copy" },
     \\    "quit": .{ .do = "quit" }} },
-    \\  "Saved": .{ .kind = "main", .viewModel = {"$ref": "#/$defs/Model"},
-    \\    .lists = {"rows": {"type": "integer"}}, .actions = {"home": .{ .do = "Home" }} },
-    \\  "Err": .{ .kind = "dialog", .viewModel = {"$ref": "#/$defs/Model"}, .actions = {"close": .{ .do = "back" }} }},
+    \\  "Saved": .{ .kind = "main", .viewModel = "Model",
+    \\    .lists = {"rows": "Row"}, .actions = {"home": .{ .do = "Home" }} },
+    \\  "Err": .{ .kind = "dialog", .viewModel = "Model", .actions = {"close": .{ .do = "back" }} }},
     \\.operations = {
-    \\  "Op.Save": .{ .then = "Saved", .subject = {"type": "string"} },
-    \\  "Op.Load": .{ .mode = "concurrent", .then = "stay", .subject = {"type": "string"} },
-    \\  "Op.Push": .{ .mode = "detached", .then = "stay", .cancellable = true, .subject = {"type": "string"} },
-    \\  "Op.Copy": .{ .then = "stay", .subject = {"type": "string"} },
-    \\  "Op.Bg": .{ .mode = "concurrent", .then = "stay", .subject = {"type": "string"} }},
+    \\  "Op.Save": .{ .then = "Saved", .subject = "Subject" },
+    \\  "Op.Load": .{ .mode = "concurrent", .then = "stay", .subject = "Subject" },
+    \\  "Op.Push": .{ .mode = "detached", .then = "stay", .cancellable = true, .subject = "Subject" },
+    \\  "Op.Copy": .{ .then = "stay", .subject = "Subject" },
+    \\  "Op.Bg": .{ .mode = "concurrent", .then = "stay", .subject = "Subject" }},
     \\.errors = {"Cancelled": "stay", "*": "Err"},
     \\.tasks = {"Tick": .{ .op = "Op.Bg" }}
+;
+
+const types =
+    \\$ = any
+    \\struct State { forms: ?{:}any }
+    \\struct Model { last: ?[]bytes, settled: ?int, progress: ?int, external: ?int }
+    \\struct Watched { a: ?[]int }
+    \\struct Nothing {}
+    \\struct Row { n: int }
+    \\struct N { n: ?int }
+    \\struct Subject { repo: bytes }
 ;
 
 /// The app core. Only the core thread touches it; tests read it through view models.
@@ -61,8 +68,10 @@ const Core = struct {
         return .{ .request = .{ .object = obj } };
     }
 
-    pub fn subject(_: *Core, _: Allocator, _: *const rt_mod.OpCall) !Value {
-        return .{ .string = "/repo" };
+    pub fn subject(_: *Core, a: Allocator, _: *const rt_mod.OpCall) !Value {
+        var obj: ObjectMap = .empty;
+        try obj.put(a, "repo", .{ .string = "/repo" });
+        return .{ .object = obj };
     }
 
     pub fn apply(c: *Core, call: *const rt_mod.OpCall, result: Value) !void {
@@ -101,7 +110,11 @@ const Core = struct {
     pub fn slice(_: *Core, a: Allocator, _: rt_mod.Frame, list: []const u8, offset: usize, limit: usize) !Value {
         if (!std.mem.eql(u8, list, "rows")) return error.NoSuchList;
         var rows: std.json.Array = .init(a);
-        for (offset..offset + limit) |i| try rows.append(.{ .integer = @intCast(i) });
+        for (offset..offset + limit) |i| {
+            var row: ObjectMap = .empty;
+            try row.put(a, "n", .{ .integer = @intCast(i) });
+            try rows.append(.{ .object = row });
+        }
         return .{ .array = rows };
     }
 };
@@ -117,7 +130,7 @@ const Gate = struct {
 
     pub fn run(g: *Gate, job: *Job) !rt_mod.Outcome {
         _ = g.runs.fetchAdd(1, .monotonic);
-        try expectEqualStrings("/repo", job.subject.string);
+        try expectEqualStrings("/repo", job.subject.object.get("repo").?.string);
         while (g.held.load(.acquire)) {
             if (job.isCancelled()) {
                 _ = g.stopped.fetchAdd(1, .monotonic);
@@ -355,7 +368,7 @@ const Fixture = struct {
         const a = f.arena.allocator();
         var diags: uim.load.Diagnostics = .init(gpa);
         defer diags.deinit();
-        f.machine = uim.load.load(a, machine_text, "test.ziggy", &diags) catch |e| {
+        f.machine = uim.load.load(a, machine_text, types, "test.ziggy", &diags) catch |e| {
             for (diags.messages.items) |msg| std.debug.print("{s}\n", .{msg});
             return e;
         };
@@ -497,7 +510,7 @@ test "progress from an executor reaches the app core" {
 test "notify and edit are handled in order" {
     const f = try Fixture.started(.{});
     defer f.destroy();
-    try f.host.notify("watcher", .none);
+    try f.host.notify("watcher", .{ .text = "{}" });
     try f.host.notify("watcher", .{ .text = "{}" });
     try f.host.edit("F", .none, null);
     _ = try f.recorder.next("\"external\":1");
@@ -615,13 +628,13 @@ test "slice answers from the core thread, and refuses to wait for itself" {
     const window = (try f.host.slice(arena.allocator(), "rows", 3, 2, 1)).?;
     try expectEqual(0, window.view); // Home
     try expectEqual(2, window.items.len);
-    try expectEqual(3, window.items[0].integer);
-    try expectEqual(4, window.items[1].integer);
+    try expectEqual(3, window.items[0].object.get("n").?.integer);
+    try expectEqual(4, window.items[1].object.get("n").?.integer);
     try expect(try f.host.slice(arena.allocator(), "rows", 0, 1, 99) == null); // stale
     try expect(try f.host.slice(arena.allocator(), "nope", 0, 1, null) == null);
 
     f.recorder.slice_from_callback = f.host;
-    try f.host.notify("watcher", .none);
+    try f.host.notify("watcher", .{ .text = "{}" });
     _ = try f.recorder.next("\"external\":1");
     try expectEqual(error.WouldDeadlock, f.recorder.slice_error.?);
 }
@@ -685,7 +698,7 @@ const sends_each = 150;
 fn sender(host: *Host, index: usize) void {
     for (0..sends_each) |i| {
         if (i % 3 == index % 3)
-            host.notify("watcher", .none) catch @panic("out of memory")
+            host.notify("watcher", .{ .text = "{}" }) catch @panic("out of memory")
         else
             host.send("load", .{ .text = "{\"n\": 1}" }, null) catch @panic("out of memory");
     }
@@ -761,7 +774,7 @@ fn cEffect(
 ) callconv(.c) void {
     const r: *Recorder = @ptrCast(@alignCast(ctx.?));
     // The machine was loaded, so a subject is JSON text.
-    expectEqualStrings("\"/repo\"", std.mem.span(jsonText(subject.?))) catch @panic("wrong subject");
+    expectEqualStrings("{\"repo\":\"/repo\"}", std.mem.span(jsonText(subject.?))) catch @panic("wrong subject");
     expectEqual(opId(std.mem.span(op)), op_id) catch @panic("wrong operation id");
     // The machine was loaded, so a payload is JSON text.
     r.addEffect(id, std.mem.span(op), r.gpa.dupe(u8, std.mem.span(jsonText(payload.?))) catch @panic("out of memory"));
@@ -781,7 +794,7 @@ test "the C ABI: a session through the exported functions" {
     defer arena.deinit();
     var diags: uim.load.Diagnostics = .init(gpa);
     defer diags.deinit();
-    const machine = try uim.load.load(arena.allocator(), machine_text, "test.ziggy", &diags);
+    const machine = try uim.load.load(arena.allocator(), machine_text, types, "test.ziggy", &diags);
     Project.machine = &machine;
 
     var recorder: Recorder = .{ .gpa = gpa, .io = std.testing.io };
@@ -813,13 +826,13 @@ test "the C ABI: a session through the exported functions" {
     // The machine was loaded, so the items are JSON text.
     const rows = C.slice(core, 3, "rows", 1, 3).?;
     try expectEqual(3, rows.items_len);
-    try expectEqualStrings("[1,2,3]", std.mem.span(jsonText(rows.items.?)));
+    try expectEqualStrings("[{\"n\":1},{\"n\":2},{\"n\":3}]", std.mem.span(jsonText(rows.items.?)));
     C.free(core, rows);
     try expectEqual(null, C.slice(core, 1, "rows", 1, 3));
     C.free(core, null);
 
     C.send(core, 3, 1, "home", null);
-    C.notify(core, "appActivated", null);
+    C.notify(core, "appActivated", @as([*:0]const u8, "{}"));
     try expectContains(try recorder.next("\"external\":1"), "\"revision\":5");
     C.edit(core, 5, "F", @as([*:0]const u8, "{\"name\": \"x\"}"));
     try expectContains(try recorder.next("rejected"), "\"action\":\"edit:F\"");

@@ -840,11 +840,17 @@ pub const Simulator = struct {
         };
         if (schema.get("const")) |v| return v;
         if (schema.get("enum")) |v| if (v == .array and v.array.items.len != 0) return sim.choose(Value, v.array.items);
+        // `?T` of a named type: mostly a value of the type, sometimes null.
+        if (schema.get("anyOf")) |v| if (v == .array and v.array.items.len != 0) {
+            const options = v.array.items;
+            return sim.value(if (r.uintLessThan(u8, 4) == 0) sim.choose(Value, options) else options[0], name, shown);
+        };
         const kind: []const u8 = if (schema.get("type")) |t| switch (t) {
             .string => |s| s,
             .array => |list| if (list.items.len != 0 and list.items[0] == .string) list.items[0].string else "",
             else => "",
         } else "";
+        if (eql(kind, "null")) return .null;
         const properties = schema.get("properties");
         if (eql(kind, "object") or properties != null) {
             var out: ObjectMap = .empty;

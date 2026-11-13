@@ -1,11 +1,11 @@
-//! Compiles a UI machine file (uim/docs/ui-machine-format.md) into a Zig source
-//! file. The output declares enums that name the machine's views, routes,
-//! operations, actions, forms, tasks and invariants, and one `machine` value
-//! of type `uim.machine.Machine` that the runtime runs, and the C structs of
-//! its schemas (gen_c.zig). `generateHeader` writes the C header of the ABI
-//! for the machine, `generateTypes` the Zig types of its executors
-//! (gen_zig.zig), and `generateJson` the machine as JSON, for tools that
-//! don't read Ziggy.
+//! Compiles a UI machine file (uim/docs/ui-machine-format.md) and its types
+//! file into a Zig source file. The output declares enums that name the
+//! machine's views, routes, operations, actions, forms, tasks and invariants,
+//! and one `machine` value of type `uim.machine.Machine` that the runtime
+//! runs, and the C structs of its types (gen_c.zig). `generateHeader` writes
+//! the C header of the ABI for the machine, `generateTypes` the Zig types of
+//! its executors (gen_zig.zig), and `generateJson` the machine's JSON form,
+//! for tools that don't read Ziggy.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -20,52 +20,50 @@ pub const Diagnostics = load.Diagnostics;
 
 pub const Error = error{ InvalidMachine, OutOfMemory, WriteFailed };
 
-/// Generates the Zig source for the machine in `text` and writes it to
-/// `out`. `source_name` appears in the header comment. On `error.InvalidMachine`
-/// the problems are in `diags` and nothing has been written.
-pub fn generate(
-    gpa: Allocator,
-    text: []const u8,
-    source_name: []const u8,
-    out: *Writer,
-    diags: *Diagnostics,
-) Error!void {
+/// A machine file and its types file.
+pub const Source = struct {
+    /// The machine, in Ziggy.
+    machine: []const u8,
+    /// Its types, in Ziggy schema.
+    types: []const u8,
+    /// The machine file's name, for messages and the comment the output starts with.
+    name: []const u8,
+};
+
+/// Generates the Zig source for the machine of `source` and writes it to
+/// `out`. On `error.InvalidMachine` the problems are in `diags` and nothing
+/// has been written.
+pub fn generate(gpa: Allocator, source: Source, out: *Writer, diags: *Diagnostics) Error!void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const machine = try load.load(arena, text, source_name, diags);
-    const plan = try gen_c.plan(arena, machine, diags);
+    const machine = try load.load(arena, source.machine, source.types, source.name, diags);
+    const plan = try gen_c.plan(arena, machine);
 
     // A writer into memory fails only when memory runs out.
     var raw: Writer.Allocating = .init(arena);
-    emit(machine, plan, source_name, &raw.writer) catch return error.OutOfMemory;
-    try format(gpa, arena, &raw, source_name, out, diags);
+    emit(machine, plan, source.name, &raw.writer) catch return error.OutOfMemory;
+    try format(gpa, arena, &raw, source.name, out, diags);
 }
 
 /// Writes the Zig types of the requests, results and error data of the
-/// operations of the machine in `text` to `out` (gen_zig.zig). On
+/// operations of the machine of `source` to `out` (gen_zig.zig). On
 /// `error.InvalidMachine` the problems are in `diags` and nothing has been
 /// written.
-pub fn generateTypes(
-    gpa: Allocator,
-    text: []const u8,
-    source_name: []const u8,
-    out: *Writer,
-    diags: *Diagnostics,
-) Error!void {
+pub fn generateTypes(gpa: Allocator, source: Source, out: *Writer, diags: *Diagnostics) Error!void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const machine = try load.load(arena, text, source_name, diags);
-    const plan = try gen_c.plan(arena, machine, diags);
+    const machine = try load.load(arena, source.machine, source.types, source.name, diags);
+    const plan = try gen_c.plan(arena, machine);
     var raw: Writer.Allocating = .init(arena);
-    gen_zig.emit(arena, machine, plan, source_name, &raw.writer, diags) catch |e| switch (e) {
+    gen_zig.emit(arena, machine, plan, source.name, &raw.writer, diags) catch |e| switch (e) {
         error.InvalidMachine => return error.InvalidMachine,
         error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
     };
-    try format(gpa, arena, &raw, source_name, out, diags);
+    try format(gpa, arena, &raw, source.name, out, diags);
 }
 
 /// Formats the Zig source in `raw` the way `zig fmt` would, which also proves
@@ -98,14 +96,13 @@ fn format(
 }
 
 /// Writes the C header of the ABI that `abi.exportAll` exports under `prefix`
-/// for the machine in `text` to `out`. Each schema that crosses as JSON text
-/// rather than as a struct adds a line to `notes` that says why. On
-/// `error.InvalidMachine` the problems are in `diags` and nothing has been
-/// written.
+/// for the machine of `source` to `out`. Each value that crosses as JSON text
+/// rather than as a struct because of its type adds a line to `notes` that
+/// says why. On `error.InvalidMachine` the problems are in `diags` and
+/// nothing has been written.
 pub fn generateHeader(
     gpa: Allocator,
-    text: []const u8,
-    source_name: []const u8,
+    source: Source,
     prefix: []const u8,
     out: *Writer,
     diags: *Diagnostics,
@@ -115,11 +112,11 @@ pub fn generateHeader(
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const machine = try load.load(arena, text, source_name, diags);
-    const plan = try gen_c.plan(arena, machine, diags);
+    const machine = try load.load(arena, source.machine, source.types, source.name, diags);
+    const plan = try gen_c.plan(arena, machine);
     // Written into memory first, so that `WriteFailed` is only ever about `out`.
     var header: Writer.Allocating = .init(arena);
-    gen_c.emitHeader(arena, machine, plan, prefix, source_name, &header.writer, diags) catch |e| switch (e) {
+    gen_c.emitHeader(arena, machine, plan, prefix, source.name, &header.writer, diags) catch |e| switch (e) {
         error.InvalidMachine => return error.InvalidMachine,
         error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
     };
@@ -127,15 +124,16 @@ pub fn generateHeader(
     try out.writeAll(header.written());
 }
 
-/// Writes the machine in `text` to `out` as JSON with the same keys in the
-/// same order. `schema`, if given, becomes the root's first key, `$schema`. An
-/// object or array that fits on a line of `json_width` characters stays on one
-/// line. On `error.InvalidMachine` the problems are in `diags` and nothing has
-/// been written.
+/// Writes the JSON form of the machine of `source` to `out`: the machine file
+/// with the same keys in the same order, a `$ref` where it names a type, and
+/// the JSON Schema of every type under `$defs`, last (load.zig). `schema`, if
+/// given, becomes the root's first key, `$schema`. An object or array that
+/// fits on a line of `json_width` characters stays on one line. On
+/// `error.InvalidMachine` the problems are in `diags` and nothing has been
+/// written.
 pub fn generateJson(
     gpa: Allocator,
-    text: []const u8,
-    source_name: []const u8,
+    source: Source,
     schema: ?[]const u8,
     out: *Writer,
     diags: *Diagnostics,
@@ -144,8 +142,7 @@ pub fn generateJson(
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    _ = try load.load(arena, text, source_name, diags);
-    var root = try load.parse(arena, text, source_name, diags);
+    var root = (try load.loadForm(arena, source.machine, source.types, source.name, diags)).form;
     if (schema) |ref| {
         var with_schema: std.json.ObjectMap = .empty;
         try with_schema.ensureTotalCapacity(arena, root.object.count() + 1);
@@ -324,10 +321,11 @@ pub fn emit(machine: m.Machine, plan: gen_c.Plan, source_name: []const u8, w: *W
         if (fields) |f| try e.schema(f, slot) else try w.writeAll("null");
         try w.writeAll(",\n");
     }
-    try w.writeAll("}");
-    try w.print(",\n.state_schema = {f},\n.defs = {f},\n}};\n", .{
-        quoted(machine.state_schema), quoted(machine.defs),
-    });
+    try w.writeAll("},\n.state = ");
+    try e.schema(machine.state, .none);
+    try w.print(",\n.defs = {f},\n.types = &.{{\n", .{quoted(machine.defs)});
+    for (machine.types) |t| try e.typeDef(t);
+    try w.writeAll("},\n};\n");
 }
 
 const Emitter = struct {
@@ -553,9 +551,51 @@ const Emitter = struct {
         }
     }
 
+    fn typeDef(e: Emitter, t: m.TypeDef) Writer.Error!void {
+        const w = e.w;
+        try w.print(".{{\n.name = {f},\n", .{quoted(t.name)});
+        if (t.doc.len != 0) {
+            try w.writeAll(".doc = ");
+            try e.strings(t.doc);
+            try w.writeAll(",\n");
+        }
+        switch (t.body) {
+            .@"enum" => |cases| {
+                try w.writeAll(".body = .{ .@\"enum\" = ");
+                try e.strings(cases);
+            },
+            .@"struct" => |fields| {
+                try w.writeAll(".body = .{ .@\"struct\" = &.{\n");
+                for (fields) |f| {
+                    try w.print(".{{ .name = {f}, .type = ", .{quoted(f.name)});
+                    try e.typeExpr(f.type);
+                    if (f.doc.len != 0) {
+                        try w.writeAll(", .doc = ");
+                        try e.strings(f.doc);
+                    }
+                    try w.writeAll(" },\n");
+                }
+                try w.writeAll("}");
+            },
+        }
+        try w.writeAll(" },\n},\n");
+    }
+
+    fn typeExpr(e: Emitter, t: m.Type) Writer.Error!void {
+        switch (t) {
+            .bytes, .int, .float, .bool, .any => try e.w.print(".{t}", .{t}),
+            .named => |i| try e.w.print(".{{ .named = {d} }}", .{i}),
+            .optional, .array, .dict => |inner| {
+                try e.w.print(".{{ .{t} = &@as(m.Type, ", .{t});
+                try e.typeExpr(inner.*);
+                try e.w.writeAll(") }");
+            },
+        }
+    }
+
     fn schema(e: Emitter, s: m.Schema, slot: gen_c.Slot) Writer.Error!void {
-        try e.w.print(".{{ .json = {f}", .{quoted(s.json)});
-        if (slot == .@"struct") try e.w.print(", .layout = &layouts.{s}", .{slot.@"struct".layout});
+        try e.w.print(".{{ .type = {d}, .json = {f}", .{ s.type, quoted(s.json) });
+        if (slot == .@"struct") try e.w.print(", .layout = &layouts.{s}", .{slot.@"struct"});
         if (s.properties.len != 0) {
             try e.w.writeAll(", .properties = ");
             try e.strings(s.properties);
@@ -583,8 +623,7 @@ test "generates a parseable table for a minimal machine" {
     const minimal =
         \\.format = "ui-machine/1",
         \\.start = "Op.Load",
-        \\.state = { "type": "object", "properties": {
-        \\  "app": { "type": "object" }, "forms": { "properties": { "F": {} } } } },
+        \\.state = "State",
         \\.views = {
         \\  "Main": .{ .kind = "main", .actions = { "open": .{ .do = "Prompt.Ask" } } },
         \\  "Dialog": .{ .kind = "dialog", .form = "F", .actions = {
@@ -598,42 +637,64 @@ test "generates a parseable table for a minimal machine" {
         \\},
         \\.operations = { "Op.Load": .{ .then = "Main", .errors = { "*": "stay" } } }
     ;
+    const types =
+        \\$ = any
+        \\struct State { app: App, forms: Forms }
+        \\struct App { ask: ?bool }
+        \\struct Forms { F: any }
+    ;
     var diags: Diagnostics = .init(std.testing.allocator);
     defer diags.deinit();
     var out: Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
-    try generate(std.testing.allocator, minimal, "test.ziggy", &out.writer, &diags);
+    const source: Source = .{ .machine = minimal, .types = types, .name = "test.ziggy" };
+    try generate(std.testing.allocator, source, &out.writer, &diags);
     const src = out.written();
     const view_enum = "pub const View = enum(m.Index) {\n    Main,\n    Dialog,\n};";
     try std.testing.expect(std.mem.indexOf(u8, src, view_enum) != null);
     try std.testing.expect(std.mem.indexOf(u8, src, "@\"Prompt.Ask\"") != null);
     const replace = ".otherwise = .{ .replace = &.{ .view = @backingInt(View.Main) } }";
     try std.testing.expect(std.mem.indexOf(u8, src, replace) != null);
+    const ask = ".{ .name = \"ask\", .type = .{ .optional = &@as(m.Type, .bool) } },";
+    try std.testing.expect(std.mem.indexOf(u8, src, ask) != null);
 }
 
-test "writes a machine as JSON, short containers on one line" {
+test "writes the JSON form of a machine, short containers on one line" {
     const machine =
         \\// The app.
         \\.format = "ui-machine/1",
         \\.start = "Main",
-        \\.state = { "type": "object", "properties": { "name": { "type": "string" }, "count": { "type": "integer" },
-        \\  "enabled": { "type": "boolean" } } },
-        \\.defs = { "Id": { "type": "string" } },
+        \\.state = "State",
         \\.views = { "Main": .{ .kind = "main", .comment = "a \"quoted\" word", .actions = {} } },
         \\.operations = {},
+    ;
+    const types =
+        \\$ = any
+        \\
+        \\/// What the conditions read.
+        \\struct State {
+        \\    name: bytes,
+        \\    /// constraint: minimum 0
+        \\    count: ?int,
+        \\}
     ;
     const expected =
         \\{
         \\  "$schema": "ui-machine.schema.json",
         \\  "format": "ui-machine/1",
         \\  "start": "Main",
-        \\  "state": {
-        \\    "type": "object",
-        \\    "properties": {"name": {"type": "string"}, "count": {"type": "integer"}, "enabled": {"type": "boolean"}}
-        \\  },
-        \\  "$defs": {"Id": {"type": "string"}},
+        \\  "state": {"$ref": "#/$defs/State"},
         \\  "views": {"Main": {"kind": "main", "comment": "a \"quoted\" word", "actions": {}}},
-        \\  "operations": {}
+        \\  "operations": {},
+        \\  "$defs": {
+        \\    "State": {
+        \\      "description": "What the conditions read.",
+        \\      "type": "object",
+        \\      "properties": {"name": {"type": "string"}, "count": {"type": ["integer", "null"]}},
+        \\      "required": ["name"],
+        \\      "additionalProperties": false
+        \\    }
+        \\  }
         \\}
         \\
     ;
@@ -641,7 +702,8 @@ test "writes a machine as JSON, short containers on one line" {
     defer diags.deinit();
     var out: Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
-    try generateJson(std.testing.allocator, machine, "test.ziggy", "ui-machine.schema.json", &out.writer, &diags);
+    const source: Source = .{ .machine = machine, .types = types, .name = "test.ziggy" };
+    try generateJson(std.testing.allocator, source, "ui-machine.schema.json", &out.writer, &diags);
     try std.testing.expectEqualStrings(expected, out.written());
 }
 
@@ -649,21 +711,22 @@ test "the Zig types of the executors refuse a type that takes a name they declar
     const machine =
         \\.format = "ui-machine/1",
         \\.start = "Main",
-        \\.state = { "type": "object", "properties": { "forms": { "type": "object" } } },
-        \\.defs = { "Failure": { "type": "object", "properties": { "why": { "type": "string" } } } },
+        \\.state = "State",
         \\.views = { "Main": .{ .kind = "main", .actions = { "go": .{ .do = "Op.Go" } } } },
-        \\.operations = { "Op.Go": .{ .then = "stay", .result = { "$ref": "#/$defs/Failure" } } },
+        \\.operations = { "Op.Go": .{ .then = "stay", .result = "Failure" } },
     ;
+    const types = "$ = any\nstruct State {}\nstruct Failure { why: ?bytes }";
+    const source: Source = .{ .machine = machine, .types = types, .name = "test.ziggy" };
     var diags: Diagnostics = .init(std.testing.allocator);
     defer diags.deinit();
     var out: Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
     try std.testing.expectError(
         error.InvalidMachine,
-        generateTypes(std.testing.allocator, machine, "test.ziggy", &out.writer, &diags),
+        generateTypes(std.testing.allocator, source, &out.writer, &diags),
     );
     try std.testing.expectEqualStrings(
-        "$defs.Failure makes the Zig type Failure, a name the Zig types of the executors take themselves",
+        "the type Failure takes a name the Zig types of the executors take themselves",
         diags.messages.items[0],
     );
     try std.testing.expectEqual(0, out.written().len);

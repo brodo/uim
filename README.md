@@ -4,15 +4,17 @@ The Zig side of the UI machine library ([architecture](docs/architecture.md),
 [format](docs/ui-machine-format.md)). It needs Zig 0.17.1.
 
 - `src/machine.zig`: The tables a machine compiles into: `Machine`, `View`, `List`, `Action`,
-  `Route`, `Operation`, `Task`, `Invariant`, `Notification`, `Target`, `Condition`, `Schema`
-- `src/load.zig`: Parses a machine file, which is [Ziggy](https://ziggy-lang.io), into a `Machine`
-  and checks it
+  `Route`, `Operation`, `Task`, `Invariant`, `Notification`, `Target`, `Condition`, `Schema`, and
+  the types of the types file: `TypeDef`, `Field`, `Type`
+- `src/load.zig`: Parses a machine file, which is [Ziggy](https://ziggy-lang.io), and its types
+  file into a `Machine`, checks it, and makes its JSON form
+- `src/types.zig`: Reads a types file, which is a Ziggy schema, and makes JSON Schema of its types
 - `src/check.zig`: The checks that need the whole machine: variables and their scope, dropped
   params, reachability, detached operations, and required params and their types
 - `src/gen.zig`: Writes a loaded `Machine` as Zig source with one `machine` value and the enums
   `View`, `Route`, `Operation`, `Task`, `Invariant`, `Action` and `Form`; writes a machine file as
   JSON; writes the C header of a machine's ABI and the Zig types of its executors
-- `src/gen_c.zig`: Plans which schemas of a machine become C structs, and writes them as Zig
+- `src/gen_c.zig`: Plans which types of a machine become C structs, and writes them as Zig
   `extern struct`s with their layouts and as the C header
 - `src/gen_zig.zig`: Writes the requests, results and error data of a machine's operations as
   Zig types, for typed executors
@@ -42,24 +44,26 @@ The Zig side of the UI machine library ([architecture](docs/architecture.md),
 - `test/sim_test.zig`: Random sessions on small machines, and planted bugs the simulator must find
 - `test/host_test.zig`: The host and the C ABI on real threads: executors, shell effects,
   cancelling, timers, queries, and messages from many threads at once; the event structs
-- `test/gen_c_test.zig`: Which schemas become C structs and which cross as JSON text, and the
-  names the header gives them
+- `test/gen_c_test.zig`: Which types become C structs and which cross as JSON text, and what the
+  header says about them
 - `test/typed_test.zig`: Values as structs and back on the machine in `test/typed.ziggy`, the
   header of that machine compared with the Zig structs, and sessions through the header: with
   the shell and an executor running operations; view models, windows of a list, notifications
   and form edits as structs; and running out of memory
 - `test/typed_executor_test.zig`: The Zig types of the executors of the same machine, and typed
-  executors on them through a host: requests, results, typed errors, and schemas that stay
+  executors on them through a host: requests, results, typed errors, and types that stay
   `std.json.Value`
 - `build.zig`: Builds the module `uim` and `uim-gen`; `addMachine` compiles a machine file in the
   build of a project that uses the package, `addMachineHeader` writes the C header of its ABI
   there, `addMachineTypes` the Zig types of its executors, `addMachineJson` its JSON form, and
-  `addMachineFmt` lays it out with `ziggy fmt`
+  `addMachineFmt` lays it and its types file out with `ziggy fmt`
 
-`uim-gen <machine.ziggy> <out.zig>` writes a machine as one Zig file, which imports `uim`.
-Indices in the tables follow the enums, so `@backingInt(View.ChangesView)` is that view's index in `machine.views`. Schemas are kept as JSON
-text, together with their property and required names. `$ref`s in the live-state schema point into
-that schema; all others point into the machine file, whose `$defs` are in `machine.defs`. A schema
+`uim-gen <machine.ziggy> <out.zig>` writes a machine as one Zig file, which imports `uim`. It
+reads the types file beside the machine file, `<machine.ziggy>-schema` (format section 1.3).
+Indices in the tables follow the enums, so `@backingInt(View.ChangesView)` is that view's index in
+`machine.views`. The types are in `machine.types`. Each `Schema` names its type and keeps the
+JSON Schema made from it, `{"$ref": "#/$defs/<type>"}`, as JSON text, together with its field
+names and the ones that aren't `?T`; `machine.defs` is the JSON Schema of every type. A `Schema`
 whose values cross the C ABI as a struct also has a `layout`; the structs themselves are in the
 file's namespace `c`.
 
@@ -69,10 +73,10 @@ steps, and each step only runs on a machine without problems so far:
 
 1. What a well-formed table needs: the structure of the file, name patterns, unique names,
    targets, conditions, forms, `then` only after an operation, `validForm` only with a form,
-   `requires.otherwise`, task operations, `$ref`s, schema keywords the runtime's validator checks,
-   the names the runtime reserves in the live state (`view`, `params`, `payload`, `error`), and
+   `requires.otherwise`, task operations, the types file and the types the machine names, the
+   names the runtime reserves in the live state (`view`, `params`, `payload`, `error`), and
    error data for the errors the runtime and the host raise themselves.
-   Together with these: every variable of a condition is in the state schema or available where
+   Together with these: every variable of a condition is in the state's type or available where
    the condition stands, and an action only drops params its view declares.
 2. Every view, route and operation can be reached from `start` or a task.
 3. A detached operation doesn't continue with a blocking or detached one, and its error routes
@@ -94,14 +98,14 @@ single-threaded; the host runs the requests it hands out and reports back with `
   `apply` and `applyError` it is the error `Internal` of that operation, in any other hook it fails
   the machine. `prepare` returns a `Prepared`: a request payload, `none`, or an early `fail`.
 - **Error data.** An error from an executor or from `prepare` whose name `errorData` declares
-  carries data that matches that schema; otherwise it becomes `Internal`, as a result that doesn't
-  match its schema does.
+  carries data that matches that type; otherwise it becomes `Internal`, as a result that doesn't
+  match its type does.
 - **Checking the app core.** The runtime checks what the app core builds against the machine's
-  schemas: the live state each time it reads it, every view model, the items `slice` returns and
+  types: the live state each time it reads it, every view model, the items `slice` returns and
   the subject of every request. A mismatch fails the machine. `Options.check_app` turns this on or
   off; it is on in debug builds unless set, and the simulator turns it on.
 - **Checking what comes in.** Payloads, the fields of `edit` and the data of `notify` are always
-  checked: one that doesn't match its schema, or a notification kind the machine doesn't declare,
+  checked: one that doesn't match its type, or a notification kind the machine doesn't declare,
   is `rejected`.
 - **Memory.** An `Event` and what it points to stay valid until the next call that changes the
   runtime. Values passed to a hook are valid during the hook; values a hook returns are allocated
@@ -125,7 +129,7 @@ single-threaded; the host runs the requests it hands out and reports back with `
 acts as the host: it runs the requests the runtime hands out, and keeps some in flight to finish,
 fail or cancel them later.
 
-- **Messages.** User actions with payloads generated from their schemas, form edits of the fields
+- **Messages.** User actions with payloads generated from their types, form edits of the fields
   the machine declares (text a validator may refuse for a string field), results and
   failures of held requests in any order, progress, cancelling, tasks and changes from outside. It
   also sends what a correct shell wouldn't (an unavailable action, a stale revision, a payload
@@ -134,7 +138,7 @@ fail or cancel them later.
   machine never fails, no operation ends in `Internal`, the stack is one main view with others on
   top, every other view can be left, an open view's form is published, a request in flight is
   held, nothing runs once every request finished, a notification from the world is accepted, and
-  what the app core builds matches its schemas (`check_app`). The machine's `invariants` are checked with
+  what the app core builds matches its types (`check_app`). The machine's `invariants` are checked with
   `violatedInvariants`, and the project's with its `check` hook.
 - **The world.** `World.of(&impl)` takes any type and uses the hooks it declares: `execute` (the
   executor; it runs when the request finishes), `candidates` (the values a user could pick for a
@@ -176,9 +180,8 @@ their data, queue it and return; they are safe from any thread, also from inside
 - **Typed executors.** `Executor.typed(Op, &impl)` takes one of the `Op` namespace of the file
   `uim-gen --zig` writes (see below) and any type with `run(job, request: Op.Request) !Op.Result`.
   The job's payload is parsed into the request struct, and the result is turned back into a
-  value, which the runtime checks against the schema as before, so it still refuses what a type
-  can't hold, such as a value below `minimum`. A request or a result whose schema has no Zig type
-  is a `std.json.Value`. A typed error carries its data struct: `return
+  value, which the runtime checks against its type as before. A request or a result whose type
+  has no Zig type is a `std.json.Value`. A typed error carries its data struct: `return
   job.fail(types.Failure{ .@"Git.MergeConflict" = .{ ... } }, cause)`.
 - **Shell effects.** An operation without a route goes to `Options.onEffect`. The shell reports
   with `resolve`, which takes a `Reported`: a `result`, or a `failure` with a name, a cause and
@@ -207,21 +210,21 @@ exports them as `app_create`, `app_send` and so on. `Project` declares `machine`
 - **Events** are `extern struct`s: an `Event` with a `type` and a pointer to a `Shown`, a
   `Rejected` or a `Failed`. Strings end with a zero byte, an array is a pointer and a count, an
   enum is a `u32` and a flag a `u8`.
-- **Values with a schema** (the params and the view model of a view, the items of its lists, the
+- **Values with a type** (the params and the view model of a view, the items of its lists, the
   payload of an action, the payload, the subject and the result of an effect, the data of an
   error that `errorData` declares, the data of a notification and the fields of a form) are a
   `Shaped`, a `?*const anyopaque`. `abi.Slot` says what one points to: the C struct of the
-  schema, JSON text, or nothing. `Shown.view_id` and the `op_id` of the effect callback are the
+  type, JSON text, or nothing. `Shown.view_id` and the `op_id` of the effect callback are the
   indices of the view and the operation, which select the slot; the notification kind, the form
   and the list name select the others. `send` takes the `view_id` and `resolve` the `op_id`
   and an `Outcome`. The `error_id` of an `OpError` is one more than the index of its name in
   `errorData`, or `abi.error_undeclared`, and selects the slot of its data.
-- **Structs.** `uim-gen` makes a struct of a schema that is an object of strings, booleans,
-  integers, numbers, string enums, nested objects, arrays of those and `$ref`s to `$defs`
-  (`src/gen_c.zig`). A property that is not required or may be null has a `has_x` flag in front
-  of it. A schema with anything else crosses as JSON text as a whole, and so does every schema of
-  a machine that was loaded rather than generated.
-- **Without a schema**, a view has no params and an empty view model, an action no payload, an
+- **Structs.** `uim-gen` makes a C struct of a struct of the types file that holds `bytes`,
+  `int`, `float`, `bool`, unions without data, structs that do the same, lists of those, and `?`
+  of any of these (`src/gen_c.zig`). A field of type `?T` has a `has_x` flag in front of it. A
+  value of a type with anything else, or of a union, crosses as JSON text as a whole, and so does
+  every value of a machine that was loaded rather than generated.
+- **Without a type**, a view has no params and an empty view model, an action no payload, an
   effect no subject and a form no fields (null), and the payload and the result of an effect and
   the data of an error are JSON text.
 - **Windows.** `slice` returns an `abi.Window`: its items, one struct after another, or JSON
@@ -229,19 +232,19 @@ exports them as `app_create`, `app_send` and so on. `Project` declares `machine`
 - **Memory.** What a callback is passed is valid only during the callback. It is written into
   buffers the core keeps and reuses (`abi.EventBuffer`, `cstruct.Buffer`), so a callback allocates
   nothing once they have grown. What a function is passed is copied before it returns: a struct
-  is read into a `std.json.Value`, which the runtime checks against its schema as it checks JSON
+  is read into a `std.json.Value`, which the runtime checks against its type as it checks JSON
   text. The window `slice` returns belongs to the caller, who frees it with `free`.
 - **Inside the core** nothing changes with the ABI: the runtime, the `App` hooks and the
   executors work on `std.json.Value`, a typed executor on the Zig types of its operation.
 
 `uim-gen --header --prefix=<prefix> <machine.ziggy> <out.h>` writes the C header of that ABI:
 the functions, the event structs, `<PREFIX>_VIEW_*`, `<PREFIX>_OP_*` and `<PREFIX>_ERROR_*`
-constants for `view_id`, `op_id` and `error_id`, and the structs of the machine's schemas. The
-prefix is the one passed to `exportAll`. Next to each constant the header says what the view's
-params and view model, the operation's payload, subject and result, and the error's data point
-to, and it lists what the items of each list, the data of each notification kind and the fields
-of each form are. For each schema that
-crosses as JSON text because of what it holds, `uim-gen` prints a note with the reason. The tests
+constants for `view_id`, `op_id` and `error_id`, and the structs of the machine's types, named as
+the types. The prefix is the one passed to `exportAll`. Next to each constant the header says
+what the view's params and view model, the operation's payload, subject and result, and the
+error's data point to, and it lists what the items of each list, the data of each notification
+kind, the fields of each form and the payload of each action are. For each value that crosses as
+JSON text because of its type, `uim-gen` prints a note with the reason. The tests
 read the header with `translate-c` and compare the size and the field offsets of every struct,
 and the constants, with the Zig side.
 
@@ -277,11 +280,10 @@ b.getInstallStep().dependOn(&b.addInstallHeaderFile(header, "app.h").step);
 ```
 
 `uim-gen --zig <machine.ziggy> <out.zig>` writes the Zig types of the machine's executors: for
-each schema of a request, a result or error data that becomes a C struct, a Zig struct of the
-same name, with a field per property named as the property (`src/typed.zig` says which Zig type a
-value has); for each operation `Op.@"<name>"` with its `name`, `Request` and `Result`; and
-`Failure`, a union of the errors with declared data. A schema without a C struct is a
-`std.json.Value`. The file imports only `std`. In a build script it is `addMachineTypes`, which
+each type of a request, a result or error data that becomes a C struct, a Zig struct of the same
+name and fields (`src/typed.zig` says which Zig type a value has); for each operation
+`Op.@"<name>"` with its `name`, `Request` and `Result`; and `Failure`, a union of the errors with
+declared data. A type without a C struct is a `std.json.Value`. The file imports only `std`. In a build script it is `addMachineTypes`, which
 returns the same as `addMachine`:
 
 ```zig
@@ -297,7 +299,10 @@ build script it is `addMachineJson`, which returns the JSON file:
 const json = @import("uim").addMachineJson(b, uim_dep, "ui.json", b.path("ui.ziggy"), null);
 ```
 
-`addMachineFmt` lays out machine files with `ziggy fmt`, in place. With `true` as its last
+Each of these reads the types file beside the machine file, and runs again when either changes.
+The machine file must be a file of the project's source tree.
+
+`addMachineFmt` lays out machine files and their types files with `ziggy fmt`, in place. With `true` as its last
 argument it changes nothing and fails when a file isn't laid out:
 
 ```zig
@@ -310,4 +315,4 @@ test_step.dependOn(@import("uim").addMachineFmt(b, uim_dep, files, true));
 like `zig fmt`.
 
 The package depends on [ziggy](https://github.com/kristoff-it/ziggy) 0.3.0, which the loader
-parses machine files with.
+parses machine files and types files with.

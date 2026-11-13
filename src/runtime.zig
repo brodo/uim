@@ -1174,9 +1174,9 @@ pub const Runtime = struct {
         };
         if (rt.options.check_app) {
             var problems: json.Problems = .{ .arena = a };
-            try json.validate(&problems, rt.compiled.state_schema, live, rt.compiled.state_schema, "$");
+            try json.validate(&problems, rt.compiled.state_schema, live, rt.compiled.doc, "$");
             if (!problems.ok()) return rt.broken(try a.print(
-                "app state does not match the machine's state schema: {s}",
+                "app state does not match the machine's state type: {s}",
                 .{try problems.summary(5)},
             ));
         }
@@ -1385,7 +1385,7 @@ fn compile(a: Allocator, machine: *const m.Machine) !Compiled {
 
     return .{
         .doc = root,
-        .state_schema = try std.json.parseFromSliceLeaky(Value, a, machine.state_schema, .{}),
+        .state_schema = try std.json.parseFromSliceLeaky(Value, a, machine.state.json, .{}),
         .view_actions = view_actions,
         .view_params = view_params,
         .op_params = op_params,

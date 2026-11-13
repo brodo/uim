@@ -1,19 +1,16 @@
-//! The C side of `uim-gen`: plans which schemas of a machine become C structs
+//! The C side of `uim-gen`: plans which types of a machine become C structs
 //! (cstruct.zig says how), and writes those structs as Zig `extern struct`s
 //! with their layouts, and as a C header of the whole ABI (abi.zig).
 //!
-//! A schema becomes a struct if it is an object, directly or through a `$ref`
-//! to `#/$defs/Name`, and holds nothing but: objects with `properties`,
-//! strings, booleans, integers, numbers, `enum`s of strings, arrays of those
-//! with `items`, `$ref`s to `#/$defs/Name`, and `null` as a second type or as
-//! an enum value for a property. Keywords that only restrict a value, such as
-//! `minimum`, don't matter: the runtime checks them. Anything else, and the
-//! whole value crosses as JSON text.
+//! A struct of the types file becomes a C struct of the same name if it holds
+//! nothing but `bytes`, `int`, `float`, `bool`, unions without data (a C
+//! enum), structs that do the same, arrays of those, and `?` of any of these.
+//! Anything else, `any`, `{:}T`, an array of arrays or of `?T`, or a struct
+//! that holds itself, and the whole value crosses as JSON text.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
-const Value = std.json.Value;
 const m = @import("machine.zig");
 const load = @import("load.zig");
 const abi = @import("abi.zig");
@@ -21,18 +18,13 @@ const abi = @import("abi.zig");
 pub const Diagnostics = load.Diagnostics;
 pub const Error = error{ InvalidMachine, OutOfMemory };
 
-/// How the values of one schema cross the C ABI.
 pub const Slot = union(enum) {
-    /// No schema, and nothing to pass.
+    /// No type, and nothing to pass.
     none,
-    /// JSON text, and why: null if there is no schema.
+    /// JSON text, and why: null if there is no type.
     json: ?[]const u8,
-    @"struct": struct {
-        /// The type named after the view, action or operation.
-        name: []const u8,
-        /// The struct it is: `name`, or the `$defs` struct it refers to.
-        layout: []const u8,
-    },
+    /// The name of the struct in `Plan.types`.
+    @"struct": []const u8,
 };
 
 pub const Type = union(enum) {
@@ -48,33 +40,32 @@ pub const Type = union(enum) {
 };
 
 pub const Field = struct {
-    /// The property in JSON.
+    /// The field of the type, and the property in JSON.
     name: []const u8,
     /// Its name in C and Zig.
     ident: []const u8,
     type: Type,
-    required: bool,
-    /// Whether a `has_` flag precedes it: it is not required, or may be null.
+    /// Whether a `has_` flag precedes it: it is `?T`, so it may be null or
+    /// left out.
     flagged: bool,
+    /// Its doc comment, line by line.
+    doc: []const []const u8,
 };
 
-/// A type with a name. Names are C identifiers without the prefix.
+/// A type with a name, the type's own. Names are C identifiers without the prefix.
 pub const Named = struct {
     name: []const u8,
-    /// The schema it is made of, such as `$defs.Path` or `Op.Commit request`.
-    origin: []const u8,
+    /// Its doc comment, line by line.
+    doc: []const []const u8,
     body: union(enum) {
         @"struct": []const Field,
-        /// The strings, in the order of the schema.
+        /// The cases, in the order of the union.
         @"enum": []const []const u8,
-        /// Another name for a struct.
-        alias: []const u8,
     },
-    owner: usize,
 };
 
 pub const Plan = struct {
-    /// Every type, after the types it holds.
+    /// Every type a slot uses, after the types it holds.
     types: []const Named,
     /// By view.
     params: []const Slot,
@@ -95,7 +86,7 @@ pub const Plan = struct {
     notifications: []const Slot,
     /// By form, as in `Machine.form_names`.
     form_fields: []const Slot,
-    /// One line for each schema that crosses as JSON text, and why.
+    /// One line for each value that crosses as JSON text, and why.
     fallbacks: []const []const u8,
 
     fn find(p: Plan, name: []const u8) Named {
@@ -104,72 +95,56 @@ pub const Plan = struct {
     }
 };
 
-/// Plans the C structs of `machine`. On `error.InvalidMachine` two types have
-/// the same name, and `diags` says which.
-pub fn plan(arena: Allocator, machine: m.Machine, diags: *Diagnostics) Error!Plan {
-    var doc: std.json.ObjectMap = .empty;
-    try doc.put(arena, "$defs", try parse(arena, machine.defs));
-    var p: Planner = .{ .arena = arena, .defs = doc.get("$defs").? };
+/// Plans the C structs of `machine`. The types of the types file are unique,
+/// so nothing can fail but memory.
+pub fn plan(arena: Allocator, machine: m.Machine) Allocator.Error!Plan {
+    var p: Planner = .{ .arena = arena, .machine = machine };
+    p.status = try arena.alloc(Status, machine.types.len);
+    @memset(p.status, .unknown);
 
     const params = try arena.alloc(Slot, machine.views.len);
     const view_models = try arena.alloc(Slot, machine.views.len);
     const lists = try arena.alloc([]const Slot, machine.views.len);
     const payloads = try arena.alloc([]const Slot, machine.views.len);
     for (machine.views, params, view_models, lists, payloads) |v, *slot, *view_model, *items, *list| {
-        const name = try ident(arena, v.name);
-        const origin = try join(arena, &.{ v.name, " params" });
-        slot.* = try p.slot(v.params, try join(arena, &.{ name, "_params" }), origin, .none);
-        const vm_origin = try join(arena, &.{ v.name, " view model" });
-        view_model.* = try p.slot(v.view_model, try join(arena, &.{ name, "_view_model" }), vm_origin, .none);
+        slot.* = try p.slot(v.params, try join(arena, &.{ v.name, " params" }), .none);
+        view_model.* = try p.slot(v.view_model, try join(arena, &.{ v.name, " view model" }), .none);
         const item_slots = try arena.alloc(Slot, v.lists.len);
         for (v.lists, item_slots) |l, *item| {
-            const item_name = try join(arena, &.{ name, "_", try ident(arena, l.name), "_item" });
-            const item_origin = try arena.print("{s} \"{s}\" item", .{ v.name, l.name });
-            item.* = try p.slot(l.item, item_name, item_origin, .{ .json = null });
+            const origin = try arena.print("{s} \"{s}\" item", .{ v.name, l.name });
+            item.* = try p.slot(l.item, origin, .{ .json = null });
         }
         items.* = item_slots;
-        list.* = try p.actions(machine, v.actions, name, v.name);
+        list.* = try p.actions(v.actions, v.name);
     }
-    const global_payloads = try p.actions(machine, machine.global, "global", "global");
+    const global_payloads = try p.actions(machine.global, "global");
     const requests = try arena.alloc(Slot, machine.operations.len);
     const results = try arena.alloc(Slot, machine.operations.len);
     const subjects = try arena.alloc(Slot, machine.operations.len);
     for (machine.operations, requests, results, subjects) |o, *request, *result, *subject| {
-        const name = try ident(arena, o.name);
         const without: Slot = .{ .json = null };
-        const request_origin = try join(arena, &.{ o.name, " request" });
-        request.* = try p.slot(o.request, try join(arena, &.{ name, "_request" }), request_origin, without);
-        const result_origin = try join(arena, &.{ o.name, " result" });
-        result.* = try p.slot(o.result, try join(arena, &.{ name, "_result" }), result_origin, without);
-        const subject_origin = try join(arena, &.{ o.name, " subject" });
-        subject.* = try p.subject(o.subject, try join(arena, &.{ name, "_subject" }), subject_origin);
+        request.* = try p.slot(o.request, try join(arena, &.{ o.name, " request" }), without);
+        result.* = try p.slot(o.result, try join(arena, &.{ o.name, " result" }), without);
+        // Without a type the subject is null.
+        subject.* = try p.slot(o.subject, try join(arena, &.{ o.name, " subject" }), .none);
     }
     const error_data = try arena.alloc(Slot, machine.error_data.len);
-    for (machine.error_data, error_data) |d, *slot| {
-        const name = try join(arena, &.{ try ident(arena, d.name), "_data" });
-        slot.* = try p.slot(d.schema, name, try join(arena, &.{ d.name, " data" }), .{ .json = null });
-    }
+    for (machine.error_data, error_data) |d, *slot|
+        slot.* = try p.slot(d.schema, try join(arena, &.{ d.name, " data" }), .{ .json = null });
     const notifications = try arena.alloc(Slot, machine.notifications.len);
-    for (machine.notifications, notifications) |n, *slot| {
-        const name = try join(arena, &.{ "notification_", try ident(arena, n.kind) });
-        const origin = try arena.print("notification \"{s}\" data", .{n.kind});
-        slot.* = try p.slot(n.schema, name, origin, .{ .json = null });
-    }
+    for (machine.notifications, notifications) |n, *slot|
+        slot.* = try p.slot(n.schema, try arena.print("notification \"{s}\" data", .{n.kind}), .{ .json = null });
     const form_fields = try arena.alloc(Slot, machine.form_names.len);
-    for (machine.form_names, machine.form_fields, form_fields) |form, fields, *slot| {
-        const name = try join(arena, &.{ try ident(arena, form), "_fields" });
-        slot.* = try p.slot(fields, name, try join(arena, &.{ "form ", form, " fields" }), .none);
-    }
+    for (machine.form_names, machine.form_fields, form_fields) |form, fields, *slot|
+        slot.* = try p.slot(fields, try join(arena, &.{ "form ", form, " fields" }), .none);
 
-    var failed = false;
-    for (p.types.items, 0..) |t, i| for (p.types.items[0..i]) |other| {
-        if (!std.mem.eql(u8, t.name, other.name)) continue;
-        try diags.add("{s} and {s} both make the C type {s}", .{ other.origin, t.origin, t.name });
-        failed = true;
-    };
-    if (failed) return error.InvalidMachine;
     return .{
-        .types = p.types.items,
+        .types = try p.used(&.{
+            params,                       view_models,     try flatten(arena, lists),
+            try flatten(arena, payloads), global_payloads, requests,
+            results,                      subjects,        error_data,
+            notifications,                form_fields,
+        }),
         .params = params,
         .view_models = view_models,
         .lists = lists,
@@ -182,13 +157,6 @@ pub fn plan(arena: Allocator, machine: m.Machine, diags: *Diagnostics) Error!Pla
         .notifications = notifications,
         .form_fields = form_fields,
         .fallbacks = p.fallbacks.items,
-    };
-}
-
-fn parse(arena: Allocator, text: []const u8) Allocator.Error!Value {
-    return std.json.parseFromSliceLeaky(Value, arena, text, .{}) catch |e| switch (e) {
-        error.OutOfMemory => error.OutOfMemory,
-        else => unreachable, // the loader wrote it
     };
 }
 
@@ -224,276 +192,164 @@ fn isFieldName(name: []const u8) bool {
     return true;
 }
 
+/// What became of a type of the types file.
+const Status = union(enum) {
+    unknown,
+    /// Being planned: meeting it again is a cycle.
+    open,
+    planned,
+    /// Why it has no C type.
+    unsupported: []const u8,
+};
+
 const Planner = struct {
     arena: Allocator,
-    /// The machine's `$defs`.
-    defs: Value,
+    machine: m.Machine,
+    /// By type of the types file.
+    status: []Status = &.{},
     types: std.ArrayList(Named) = .empty,
-    /// What each `$defs` schema referred to so far has become.
-    seen: std.array_hash_map.String(Def) = .empty,
     fallbacks: std.ArrayList([]const u8) = .empty,
-    /// Why the schema at hand has no C type, after `error.Unsupported`.
+    /// Why the type at hand has no C type, after `error.Unsupported`.
     reason: []const u8 = "",
-    owners: usize = 0,
-
-    const Def = union(enum) {
-        /// Being planned: a `$ref` to it from inside is a cycle.
-        open,
-        done: Typed,
-        unsupported: []const u8,
-    };
-
-    const Typed = struct { type: Type, nullable: bool = false };
 
     const Unsupported = error{ Unsupported, OutOfMemory };
 
-    fn fail(p: *Planner, comptime fmt: []const u8, args: anytype, at: []const u8) Unsupported {
-        p.reason = p.arena.print("{s}: " ++ fmt, .{at} ++ args) catch return error.OutOfMemory;
-        return error.Unsupported;
-    }
-
-    fn actions(
-        p: *Planner,
-        machine: m.Machine,
-        list: []const m.Action,
-        view_ident: []const u8,
-        view: []const u8,
-    ) Allocator.Error![]const Slot {
+    fn actions(p: *Planner, list: []const m.Action, view: []const u8) Allocator.Error![]const Slot {
         const a = p.arena;
         const slots = try a.alloc(Slot, list.len);
         for (list, slots) |action, *out| {
-            const action_name = machine.action_names[action.action];
-            const name = try join(a, &.{ view_ident, "_", try ident(a, action_name), "_payload" });
-            const origin = try a.print("{s} \"{s}\" payload", .{ view, action_name });
-            out.* = try p.slot(action.payload, name, origin, .none);
+            const origin = try a.print("{s} \"{s}\" payload", .{ view, p.machine.action_names[action.action] });
+            out.* = try p.slot(action.payload, origin, .none);
         }
         return slots;
     }
 
-    /// The slot of `schema`, whose struct is called `name`. `without` is the
-    /// slot of a missing schema; `none` there also says that the schema is an
-    /// object whether or not it says so, as the params of a view and the
-    /// payload of an action are.
-    fn slot(p: *Planner, schema: ?m.Schema, name: []const u8, origin: []const u8, without: Slot) Allocator.Error!Slot {
+    /// The slot of a value of `schema`; `without` is the slot without one.
+    /// `origin` says what the value is, for the line that says why it crosses
+    /// as JSON text.
+    fn slot(p: *Planner, schema: ?m.Schema, origin: []const u8, without: Slot) Allocator.Error!Slot {
         const s = schema orelse return without;
-        const owner = p.newOwner();
-        const layout = p.top(try parse(p.arena, s.json), name, origin, owner, without == .none) catch |e| switch (e) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Unsupported => {
-                p.disown(owner);
-                try p.fallbacks.append(p.arena, p.reason);
-                return .{ .json = p.reason };
+        const def = p.machine.types[s.type];
+        const why: ?[]const u8 = if (def.body == .@"enum")
+            try p.arena.print("{s} is a union, not a struct", .{def.name})
+        else
+            try p.named(s.type);
+        if (why) |reason| {
+            const line = try p.arena.print("{s}: {s}", .{ origin, reason });
+            try p.fallbacks.append(p.arena, line);
+            return .{ .json = line };
+        }
+        return .{ .@"struct" = def.name };
+    }
+
+    /// Plans the type at `index` and what it holds; returns why it has no C type, or null.
+    fn named(p: *Planner, index: m.Index) Allocator.Error!?[]const u8 {
+        switch (p.status[index]) {
+            .planned => return null,
+            .unsupported => |why| return why,
+            .open => return try p.arena.print("{s} holds itself, which has no C type", .{p.machine.types[index].name}),
+            .unknown => {},
+        }
+        p.status[index] = .open;
+        const def = p.machine.types[index];
+        const body: @FieldType(Named, "body") = switch (def.body) {
+            // A case is part of a constant's name, `<PREFIX>_<type>_<case>`, so any is one.
+            .@"enum" => |cases| .{ .@"enum" = cases },
+            .@"struct" => |fields| blk: {
+                const out = try p.arena.alloc(Field, fields.len);
+                var taken: std.array_hash_map.String([]const u8) = .empty;
+                for (fields, out) |f, *field| {
+                    const at = try join(p.arena, &.{ def.name, ".", f.name });
+                    const flagged = f.type == .optional;
+                    const t = p.typeOf(if (flagged) f.type.optional.* else f.type, at) catch |e| switch (e) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.Unsupported => return p.unsupported(index, p.reason),
+                    };
+                    const field_ident = try ident(p.arena, f.name);
+                    if (!isFieldName(field_ident))
+                        return p.unsupported(index, try p.arena.print("{s}: the field has no C name", .{at}));
+                    field.* = .{ .name = f.name, .ident = field_ident, .type = t, .flagged = flagged, .doc = f.doc };
+                    const names: [3]?[]const u8 = .{
+                        field_ident,
+                        if (flagged) try join(p.arena, &.{ "has_", field_ident }) else null,
+                        if (t == .array) try join(p.arena, &.{ field_ident, "_len" }) else null,
+                    };
+                    for (names) |maybe| if (maybe) |c_name| {
+                        const entry = try taken.getOrPut(p.arena, c_name);
+                        if (entry.found_existing) return p.unsupported(index, try p.arena.print(
+                            "{s}: the fields {s} and {s} both need the C name {s}",
+                            .{ def.name, entry.value_ptr.*, f.name, c_name },
+                        ));
+                        entry.value_ptr.* = f.name;
+                    };
+                }
+                break :blk .{ .@"struct" = out };
             },
         };
-        if (!std.mem.eql(u8, layout, name))
-            try p.add(name, origin, .{ .alias = layout }, owner);
-        return .{ .@"struct" = .{ .name = name, .layout = layout } };
+        p.status[index] = .planned;
+        try p.types.append(p.arena, .{ .name = def.name, .doc = def.doc, .body = body });
+        return null;
     }
 
-    /// The slot of the subject of an operation: like that of a result, but
-    /// without a schema the subject is null.
-    fn subject(p: *Planner, schema: ?m.Schema, name: []const u8, origin: []const u8) Allocator.Error!Slot {
-        if (schema == null) return .none;
-        return p.slot(schema, name, origin, .{ .json = null });
-    }
-
-    /// The name of the struct a whole value is.
-    fn add(
-        p: *Planner,
-        name: []const u8,
-        origin: []const u8,
-        body: @FieldType(Named, "body"),
-        owner: usize,
-    ) Allocator.Error!void {
-        try p.types.append(p.arena, .{ .name = name, .origin = origin, .body = body, .owner = owner });
-    }
-
-    fn top(
-        p: *Planner,
-        schema: Value,
-        name: []const u8,
-        origin: []const u8,
-        owner: usize,
-        object: bool,
-    ) Unsupported![]const u8 {
-        const typed = try p.typeOf(schema, name, origin, owner, object);
-        if (typed.nullable) return p.fail("may be null as a whole", .{}, origin);
-        if (typed.type != .object) return p.fail("is not an object", .{}, origin);
-        return typed.type.object;
-    }
-
-    fn newOwner(p: *Planner) usize {
-        p.owners += 1;
-        return p.owners;
-    }
-
-    /// Drops the types planned for a schema that turned out to have no C type.
-    fn disown(p: *Planner, owner: usize) void {
-        var kept: usize = 0;
-        for (p.types.items) |t| if (t.owner != owner) {
-            p.types.items[kept] = t;
-            kept += 1;
-        };
-        p.types.items.len = kept;
-    }
-
-    /// Keywords that say what a value is made of. The others only restrict it.
-    const shaping = [_][]const u8{ "type", "enum", "properties", "required", "additionalProperties", "items" };
-    const restricting = [_][]const u8{
-        "minLength",   "minimum", "maximum",  "minItems", "minProperties", "maxProperties", "title",
-        "description", "comment", "$comment", "default",  "examples",      "$schema",
-    };
-
-    fn typeOf(
-        p: *Planner,
-        schema: Value,
-        name: []const u8,
-        at: []const u8,
-        owner: usize,
-        implicit_object: bool,
-    ) Unsupported!Typed {
-        const a = p.arena;
-        if (schema != .object) return p.fail("is not a schema object", .{}, at);
-        const s = schema.object;
-        var shaped = false;
-        for (s.keys()) |key| {
-            if (std.mem.eql(u8, key, "$ref")) continue;
-            if (isOneOf(key, &shaping)) {
-                shaped = true;
-            } else if (!isOneOf(key, &restricting)) return p.fail("\"{s}\" has no C type", .{key}, at);
-        }
-        if (s.get("$ref")) |ref| {
-            if (shaped) return p.fail("a $ref beside other keywords has no C type", .{}, at);
-            return p.def(ref.string, at);
-        }
-
-        var nullable = false;
-        var kind: ?[]const u8 = null;
-        if (s.get("type")) |t| {
-            const names: []const Value = switch (t) {
-                .string => &.{t},
-                .array => |list| list.items,
-                else => return p.fail("\"type\" is neither a string nor a list", .{}, at),
+    /// The planned types that a struct slot uses, directly or through
+    /// another type, in the order they were planned. A type planned for one
+    /// that turned out to have no C type is left out.
+    fn used(p: *Planner, slots: []const []const Slot) Allocator.Error![]const Named {
+        var names: std.array_hash_map.String(void) = .empty;
+        var pending: std.ArrayList([]const u8) = .empty;
+        for (slots) |list| for (list) |s| if (s == .@"struct") try pending.append(p.arena, s.@"struct");
+        while (pending.pop()) |name| {
+            if ((try names.getOrPut(p.arena, name)).found_existing) continue;
+            const t = for (p.types.items) |t| {
+                if (std.mem.eql(u8, t.name, name)) break t;
+            } else unreachable; // a slot names a planned type
+            if (t.body == .@"struct") for (t.body.@"struct") |f| {
+                var ft = f.type;
+                while (ft == .array) ft = ft.array.*;
+                switch (ft) {
+                    .@"enum", .object => |n| try pending.append(p.arena, n),
+                    else => {},
+                }
             };
-            for (names) |type_name| {
-                if (type_name != .string) return p.fail("\"type\" is neither a string nor a list of them", .{}, at);
-                if (std.mem.eql(u8, type_name.string, "null")) {
-                    nullable = true;
-                } else if (kind == null) {
-                    kind = type_name.string;
-                } else return p.fail("more than one type has no C type", .{}, at);
-            }
-            if (kind == null) return p.fail("only null has no C type", .{}, at);
         }
-
-        if (s.get("enum")) |e| {
-            if (e != .array) return p.fail("\"enum\" is not a list", .{}, at);
-            if (kind != null and !std.mem.eql(u8, kind.?, "string"))
-                return p.fail("an enum of other values than strings has no C type", .{}, at);
-            var names: std.ArrayList([]const u8) = .empty;
-            for (e.array.items) |item| switch (item) {
-                .null => nullable = true,
-                .string => |text| {
-                    if (text.len == 0) return p.fail("an empty enum string has no C name", .{}, at);
-                    for (names.items) |earlier| if (std.mem.eql(u8, earlier, text))
-                        return p.fail("an enum that names \"{s}\" twice has no C type", .{text}, at);
-                    try names.append(a, text);
-                },
-                else => return p.fail("an enum of other values than strings has no C type", .{}, at),
-            };
-            if (names.items.len == 0) return p.fail("an enum without strings has no C type", .{}, at);
-            try p.add(name, at, .{ .@"enum" = names.items }, owner);
-            return .{ .type = .{ .@"enum" = name }, .nullable = nullable };
-        }
-
-        if (kind == null and !implicit_object) return p.fail("a schema without a type has no C type", .{}, at);
-        const of = kind orelse "object";
-        const eql = std.mem.eql;
-        if (eql(u8, of, "string")) return .{ .type = .string, .nullable = nullable };
-        if (eql(u8, of, "boolean")) return .{ .type = .boolean, .nullable = nullable };
-        if (eql(u8, of, "integer")) return .{ .type = .integer, .nullable = nullable };
-        if (eql(u8, of, "number")) return .{ .type = .number, .nullable = nullable };
-        if (eql(u8, of, "array")) {
-            const items = s.get("items") orelse return p.fail("an array without \"items\" has no C type", .{}, at);
-            const item = try p.typeOf(items, name, try join(a, &.{ at, "[]" }), owner, false);
-            if (item.nullable) return p.fail("an array of items that may be null has no C type", .{}, at);
-            if (item.type == .array) return p.fail("an array of arrays has no C type", .{}, at);
-            const boxed = try a.create(Type);
-            boxed.* = item.type;
-            return .{ .type = .{ .array = boxed }, .nullable = nullable };
-        }
-        if (!eql(u8, of, "object")) return p.fail("the type \"{s}\" has no C type", .{of}, at);
-
-        const props = s.get("properties") orelse Value{ .null = {} };
-        if (props != .object or props.object.count() == 0)
-            return p.fail("an object without \"properties\" has no C type", .{}, at);
-        if (s.get("additionalProperties")) |extra| if (extra != .bool)
-            return p.fail("\"additionalProperties\" as a schema has no C type", .{}, at);
-        var fields: std.ArrayList(Field) = .empty;
-        var taken: std.array_hash_map.String([]const u8) = .empty;
-        for (props.object.keys(), props.object.values()) |key, prop| {
-            const field_ident = try ident(a, key);
-            if (!isFieldName(field_ident)) return p.fail("the property \"{s}\" has no C name", .{key}, at);
-            const prop_name = try join(a, &.{ name, "_", field_ident });
-            const typed = try p.typeOf(prop, prop_name, try join(a, &.{ at, ".", key }), owner, false);
-            const required = if (s.get("required")) |list| list == .array and for (list.array.items) |item| {
-                if (item == .string and eql(u8, item.string, key)) break true;
-            } else false else false;
-            const field: Field = .{
-                .name = key,
-                .ident = field_ident,
-                .type = typed.type,
-                .required = required,
-                .flagged = !required or typed.nullable,
-            };
-            const names: [3]?[]const u8 = .{
-                field_ident,
-                if (field.flagged) try join(a, &.{ "has_", field_ident }) else null,
-                if (field.type == .array) try join(a, &.{ field_ident, "_len" }) else null,
-            };
-            for (names) |maybe| if (maybe) |field_name| {
-                const entry = try taken.getOrPut(a, field_name);
-                if (entry.found_existing) return p.fail(
-                    "the properties \"{s}\" and \"{s}\" both need the C name {s}",
-                    .{ entry.value_ptr.*, key, field_name },
-                    at,
-                );
-                entry.value_ptr.* = key;
-            };
-            try fields.append(a, field);
-        }
-        try p.add(name, at, .{ .@"struct" = fields.items }, owner);
-        return .{ .type = .{ .object = name }, .nullable = nullable };
+        var out: std.ArrayList(Named) = .empty;
+        for (p.types.items) |t| if (names.contains(t.name)) try out.append(p.arena, t);
+        return out.items;
     }
 
-    /// The type of the `$defs` schema that `ref` points to, planned once.
-    fn def(p: *Planner, ref: []const u8, at: []const u8) Unsupported!Typed {
-        const a = p.arena;
-        const prefix = "#/$defs/";
-        if (!std.mem.startsWith(u8, ref, prefix) or std.mem.indexOfScalar(u8, ref[prefix.len..], '/') != null)
-            return p.fail("a $ref to {s} has no C type, only one to #/$defs/Name has", .{ref}, at);
-        const def_name = ref[prefix.len..];
-        const origin = try join(a, &.{ "$defs.", def_name });
-        if (p.seen.get(def_name)) |known| switch (known) {
-            .open => return p.fail("{s} refers to itself, which has no C type", .{origin}, at),
-            .done => |typed| return typed,
-            .unsupported => |why| {
-                p.reason = why;
-                return error.Unsupported;
+    fn unsupported(p: *Planner, index: m.Index, why: []const u8) []const u8 {
+        p.status[index] = .{ .unsupported = why };
+        return why;
+    }
+
+    fn fail(p: *Planner, comptime fmt: []const u8, args: anytype) Unsupported {
+        p.reason = p.arena.print(fmt, args) catch return error.OutOfMemory;
+        return error.Unsupported;
+    }
+
+    /// The C type of a field's type, without its `?`.
+    fn typeOf(p: *Planner, t: m.Type, at: []const u8) Unsupported!Type {
+        return switch (t) {
+            .bytes => .string,
+            .bool => .boolean,
+            .int => .integer,
+            .float => .number,
+            .any => p.fail("{s}: any has no C type", .{at}),
+            .dict => p.fail("{s}: {{:}} has no C type", .{at}),
+            .optional => p.fail("{s}: ?? has no C type", .{at}),
+            .named => |i| {
+                if (try p.named(i)) |why| return p.fail("{s}", .{why});
+                const name = p.machine.types[i].name;
+                return if (p.machine.types[i].body == .@"enum") .{ .@"enum" = name } else .{ .object = name };
+            },
+            .array => |item| {
+                if (item.* == .optional) return p.fail("{s}: an array of items that may be null has no C type", .{at});
+                if (item.* == .array) return p.fail("{s}: an array of arrays has no C type", .{at});
+                const boxed = try p.arena.create(Type);
+                boxed.* = try p.typeOf(item.*, try join(p.arena, &.{ at, "[]" }));
+                return .{ .array = boxed };
             },
         };
-        try p.seen.put(a, def_name, .open);
-        const owner = p.newOwner();
-        const schema = p.defs.object.get(def_name).?; // the loader resolved every $ref
-        const typed = p.typeOf(schema, try ident(a, def_name), origin, owner, false) catch |e| {
-            if (e == error.Unsupported) {
-                p.disown(owner);
-                p.seen.putAssumeCapacity(def_name, .{ .unsupported = p.reason });
-            }
-            return e;
-        };
-        p.seen.putAssumeCapacity(def_name, .{ .done = typed });
-        return typed;
     }
 };
 
@@ -512,15 +368,32 @@ fn notificationNames(arena: Allocator, machine: m.Machine) Allocator.Error![]con
     return names;
 }
 
+/// `<view> "<action>"` for each action of each view, then `global "<action>"`
+/// for each global one, in the order of `payloadSlots`.
+fn payloadNames(arena: Allocator, machine: m.Machine) Allocator.Error![]const []const u8 {
+    var names: std.ArrayList([]const u8) = .empty;
+    for (machine.views) |v| for (v.actions) |a| if (a.payload != null) {
+        try names.append(arena, try arena.print("{s} \"{s}\"", .{ v.name, machine.action_names[a.action] }));
+    };
+    for (machine.global) |a| if (a.payload != null) {
+        try names.append(arena, try arena.print("global \"{s}\"", .{machine.action_names[a.action]}));
+    };
+    return names.items;
+}
+
+fn payloadSlots(arena: Allocator, machine: m.Machine, p: Plan) Allocator.Error![]const Slot {
+    var slots: std.ArrayList(Slot) = .empty;
+    for (machine.views, p.payloads) |v, list| for (v.actions, list) |a, slot| if (a.payload != null) {
+        try slots.append(arena, slot);
+    };
+    for (machine.global, p.global_payloads) |a, slot| if (a.payload != null) try slots.append(arena, slot);
+    return slots.items;
+}
+
 fn flatten(arena: Allocator, lists: []const []const Slot) Allocator.Error![]const Slot {
     var out: std.ArrayList(Slot) = .empty;
     for (lists) |list| try out.appendSlice(arena, list);
     return out.items;
-}
-
-fn isOneOf(key: []const u8, list: []const []const u8) bool {
-    for (list) |item| if (std.mem.eql(u8, item, key)) return true;
-    return false;
 }
 
 // ---- Zig ----
@@ -529,16 +402,15 @@ fn isOneOf(key: []const u8, list: []const []const u8) bool {
 /// `extern struct`s and enums, and `layouts`, which describes each struct.
 pub fn emitZig(p: Plan, w: *Writer) Writer.Error!void {
     try w.writeAll(
-        \\/// The C structs of the machine's schemas: what the params of a view, the
+        \\/// The C structs of the machine's types: what the params of a view, the
         \\/// payload of an action, the payload and result of an effect and the data
-        \\/// of an error cross the C ABI as. `uim.cstruct` says how a schema becomes a struct.
+        \\/// of an error cross the C ABI as. `uim.cstruct` says how a type becomes a struct.
         \\pub const c = struct {
         \\
     );
     for (p.types) |t| {
-        try w.print("/// {s}\n", .{t.origin});
+        try docComment(t.doc, w);
         switch (t.body) {
-            .alias => |target| try w.print("pub const {s} = {s};\n", .{ t.name, target }),
             .@"enum" => |names| {
                 try w.print("pub const {s} = enum(u32) {{\n", .{t.name});
                 for (names) |name| try w.print("{f},\n", .{std.zig.fmtId(name)});
@@ -548,6 +420,7 @@ pub fn emitZig(p: Plan, w: *Writer) Writer.Error!void {
                 try w.print("pub const {s} = extern struct {{\n", .{t.name});
                 for (fields) |f| {
                     const id = std.zig.fmtId(f.ident);
+                    try docComment(f.doc, w);
                     if (f.flagged) try w.print("has_{s}: u8 = 0,\n", .{f.ident});
                     switch (f.type) {
                         .array => |item| {
@@ -580,12 +453,17 @@ pub fn emitZig(p: Plan, w: *Writer) Writer.Error!void {
             try w.print(", .offset = @offsetOf(c.{s}, {f})", .{ t.name, quoted(f.ident) });
             if (f.type == .array) try w.print(", .len = @offsetOf(c.{s}, \"{s}_len\")", .{ t.name, f.ident });
             if (f.flagged) try w.print(", .has = @offsetOf(c.{s}, \"has_{s}\")", .{ t.name, f.ident });
-            if (!f.required) try w.writeAll(", .required = false");
+            if (f.flagged) try w.writeAll(", .required = false");
             try w.writeAll(" },\n");
         }
         try w.writeAll("},\n};\n");
     }
     try w.writeAll("};\n\n");
+}
+
+/// Writes `doc` as a `///` comment, one line each.
+fn docComment(doc: []const []const u8, w: *Writer) Writer.Error!void {
+    for (doc) |line| try w.print("/// {s}\n", .{line});
 }
 
 const ZigType = struct { type: Type, optional: bool };
@@ -600,7 +478,8 @@ fn writeZigType(t: ZigType, w: *Writer) Writer.Error!void {
         .boolean => try w.writeAll("u8"),
         .integer => try w.writeAll("i64"),
         .number => try w.writeAll("f64"),
-        .@"enum", .object => |name| try w.writeAll(name),
+        // Qualified: a type may have the name of an enum of the generated file, such as `Operation`.
+        .@"enum", .object => |name| try w.print("c.{s}", .{name}),
         .array => unreachable, // an array is two fields
     }
 }
@@ -822,18 +701,18 @@ pub fn emitHeader(
         \\ * and a count `x_len`; the pointer must not be read when the count is 0.
         \\ * An enum is a uint32_t, a flag a uint8_t that is 0 or 1.
         \\ *
-        \\ * The values with a schema in the machine are `const void *`: the params
+        \\ * The values with a type in the machine are `const void *`: the params
         \\ * and the view model of a view, the items of its lists, the payload of an
         \\ * action, the payload, the subject and the result of an effect, the data
         \\ * of an error and of a notification, and the fields of a form. What one
         \\ * points to is fixed per view, list, action, operation, error name,
         \\ * notification kind and form, and written next to each below: a struct,
-        \\ * JSON text (a `const char *`), or nothing (NULL). In a struct, a property
-        \\ * that is not required or may be null has a `has_x` in front of it; with
-        \\ * `has_x` 0 the value is absent and `x` must not be read. Without a schema
-        \\ * a view has no params and an empty view model, an action no payload, an
-        \\ * effect no subject and a form no fields; the payload and the result of
-        \\ * an effect and the data of an error are JSON text.
+        \\ * JSON text (a `const char *`), or nothing (NULL). In a struct, a field
+        \\ * whose type is `?T` has a `has_x` in front of it; with `has_x` 0 the
+        \\ * value is absent and `x` must not be read. Without a type a view has no
+        \\ * params and an empty view model, an action no payload, an effect no
+        \\ * subject and a form no fields; the payload and the result of an effect
+        \\ * and the data of an error are JSON text.
         \\ *
         \\
     , .{ source_name, prefix, prefix });
@@ -933,27 +812,14 @@ pub fn emitHeader(
         machine.form_names,
         p.form_fields,
     );
-    try w.writeAll(
-        \\/* The structs. A `..._params` and a `..._view_model` are the params and
-        \\ * the view model of that view, a `<view>_<list>_item` an item of that list,
-        \\ * a `..._request`, a `..._subject` and a `..._result` the payload, the
-        \\ * subject and the result of that operation's effect, a `..._data` the data
-        \\ * of that error, a `notification_<kind>` the data of that notification, a
-        \\ * `<form>_fields` the fields of an edit of that form, and a
-        \\ * `<view>_<action>_payload` the payload of that action in that view;
-        \\ * `global` stands for every view that has the global actions. An action
-        \\ * without a payload type here takes none: pass NULL. */
-        \\
+    try h.byName(
+        "The payloads of {s}_send, by view and action, and what they point to:",
+        "no action takes a payload",
+        try payloadNames(arena, machine),
+        try payloadSlots(arena, machine, p),
     );
+    try w.writeAll("/* The structs, named as the types of the machine's types file. */\n\n");
     for (p.types) |t| try h.named(t);
-
-    var json_payloads = false;
-    for (machine.views, p.payloads) |v, slots| for (v.actions, slots) |action, slot| {
-        try h.jsonPayload(&json_payloads, v.name, machine.action_names[action.action], slot);
-    };
-    for (machine.global, p.global_payloads) |action, slot|
-        try h.jsonPayload(&json_payloads, "global", machine.action_names[action.action], slot);
-    if (json_payloads) try w.writeAll(" */\n\n");
 
     try h.fixed(fixed_functions);
     try w.print(
@@ -1007,7 +873,7 @@ const Header = struct {
             .none => without += 1,
         };
         try h.w.print(
-            " * {s}: {d} as structs, {d} as JSON text because of their schema, {d} without a schema\n",
+            " * {s}: {d} as structs, {d} as JSON text because of their type, {d} without a type\n",
             .{ what, structs, fallbacks, without },
         );
     }
@@ -1041,7 +907,7 @@ const Header = struct {
                 try h.comment(reason);
                 try h.w.writeAll(")");
             } else try h.w.writeAll("JSON text"),
-            .@"struct" => |s| try h.w.print("{s}_{s}", .{ h.prefix, s.name }),
+            .@"struct" => |name| try h.w.print("{s}_{s}", .{ h.prefix, name }),
         }
     }
 
@@ -1053,32 +919,27 @@ const Header = struct {
         }
     }
 
-    fn jsonPayload(h: *Header, any: *bool, view: []const u8, action: []const u8, slot: Slot) Writer.Error!void {
-        if (slot != .json) return;
-        try h.w.writeAll(if (any.*) " * " else "/* Payloads that are JSON text:\n * ");
-        any.* = true;
-        try h.comment(view);
-        try h.w.writeAll(" \"");
-        try h.comment(action);
-        try h.w.writeAll("\" (");
-        try h.comment(slot.json.?);
-        try h.w.writeAll(")\n");
+    /// Writes `doc` as a C comment, indented by `indent`.
+    fn docComment(h: *Header, doc: []const []const u8, indent: []const u8) Writer.Error!void {
+        for (doc, 0..) |line, i| {
+            try h.w.print("{s}{s}", .{ indent, if (i == 0) "/* " else " * " });
+            try h.comment(line);
+            try h.w.writeAll(if (i + 1 == doc.len) " */\n" else "\n");
+        }
     }
 
     fn named(h: *Header, t: Named) (Allocator.Error || Writer.Error)!void {
         const w = h.w;
         const name = try join(h.arena, &.{ h.prefix, "_", t.name });
-        try h.declare(name, t.origin);
-        try w.writeAll("/* ");
-        try h.comment(t.origin);
-        try w.writeAll(" */\n");
+        const origin = try join(h.arena, &.{ "the type ", t.name });
+        try h.declare(name, origin);
+        try h.docComment(t.doc, "");
         switch (t.body) {
-            .alias => |target| try w.print("typedef {s}_{s} {s};\n\n", .{ h.prefix, target, name }),
             .@"enum" => |values| {
                 try w.print("typedef uint32_t {s};\nenum {{\n", .{name});
                 for (values, 0..) |value, i| {
                     const constant = try join(h.arena, &.{ h.upper, "_", t.name, "_", try ident(h.arena, value) });
-                    try h.declare(constant, t.origin);
+                    try h.declare(constant, origin);
                     try w.print("    {s} = {d},\n", .{ constant, i });
                 }
                 try w.writeAll("};\n\n");
@@ -1086,6 +947,7 @@ const Header = struct {
             .@"struct" => |fields| {
                 try w.print("typedef struct {s} {{\n", .{name});
                 for (fields) |f| {
+                    try h.docComment(f.doc, "    ");
                     if (f.flagged) try w.print("    uint8_t has_{s};\n", .{f.ident});
                     switch (f.type) {
                         .array => |item| {

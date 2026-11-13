@@ -11,8 +11,8 @@
     "format": { "const": "ui-machine/1" },
     "comment": { "type": "string" },
     "start": { "$ref": "#/$defs/target", "description": "Where the machine starts, usually an operation that loads app state." },
-    "state": { "type": "object", "description": "JSON Schema of the live state the core publishes. Conditions read it." },
-    "$defs": { "type": "object", "description": "Reusable JSON Schemas, e.g. action payloads (referenced as #/$defs/Name)." },
+    "state": { "type": "object", "description": "JSON Schema of the live state the core publishes, a $ref to its type in the generated form. Conditions read it." },
+    "$defs": { "type": "object", "description": "The JSON Schema of each type of the machine's types file, by name (referenced as #/$defs/Name)." },
     "errors": { "$ref": "#/$defs/errorMap", "description": "Default error routing for every operation." },
     "errorData": {
       "type": "object",
