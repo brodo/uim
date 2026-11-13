@@ -1,8 +1,9 @@
 //! uim-gen: compiles a UI machine file into Zig source, or writes the C header
-//! of its ABI, or writes it as JSON.
+//! of its ABI, or the Zig types of its executors, or writes it as JSON.
 //!
 //!     uim-gen <machine.ziggy> <out.zig>
 //!     uim-gen --header --prefix=<prefix> <machine.ziggy> <out.h>
+//!     uim-gen --zig <machine.ziggy> <out.zig>
 //!     uim-gen --json [--schema=<ref>] <machine.ziggy> <out.json>
 //!
 //! `--prefix` is the one the project passes to `uim.abi.exportAll`. Writing
@@ -15,6 +16,7 @@ const gen = @import("uim").gen;
 const usage =
     \\usage: uim-gen <machine.ziggy> <out.zig>
     \\       uim-gen --header --prefix=<prefix> <machine.ziggy> <out.h>
+    \\       uim-gen --zig <machine.ziggy> <out.zig>
     \\       uim-gen --json [--schema=<ref>] <machine.ziggy> <out.json>
     \\
 ;
@@ -26,6 +28,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     var json = false;
     var header = false;
+    var types = false;
     var prefix: ?[]const u8 = null;
     var schema: ?[]const u8 = null;
     var paths: [2][]const u8 = undefined;
@@ -36,6 +39,8 @@ pub fn main(init: std.process.Init) !u8 {
             json = true;
         } else if (std.mem.eql(u8, arg, "--header")) {
             header = true;
+        } else if (std.mem.eql(u8, arg, "--zig")) {
+            types = true;
         } else if (std.mem.startsWith(u8, arg, "--prefix=")) {
             prefix = arg["--prefix=".len..];
         } else if (std.mem.startsWith(u8, arg, "--schema=")) {
@@ -48,7 +53,9 @@ pub fn main(init: std.process.Init) !u8 {
             path_count += 1;
         }
     }
-    if (path_count != paths.len or (schema != null and !json) or (prefix != null) != header or (json and header)) {
+    if (path_count != paths.len or (schema != null and !json) or (prefix != null) != header or
+        @as(u8, @intFromBool(json)) + @intFromBool(header) + @intFromBool(types) > 1)
+    {
         std.debug.print(usage, .{});
         return 2;
     }
@@ -74,6 +81,8 @@ pub fn main(init: std.process.Init) !u8 {
         gen.generateJson(gpa, text, source_name, schema, &out.writer, &diags)
     else if (header)
         gen.generateHeader(gpa, text, source_name, prefix.?, &out.writer, &diags, &notes)
+    else if (types)
+        gen.generateTypes(gpa, text, source_name, &out.writer, &diags)
     else
         gen.generate(gpa, text, source_name, &out.writer, &diags);
     result catch |err| switch (err) {

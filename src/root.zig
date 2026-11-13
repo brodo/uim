@@ -8,6 +8,7 @@ pub const check = @import("check.zig");
 pub const gen = @import("gen.zig");
 pub const json = @import("json.zig");
 pub const cstruct = @import("cstruct.zig");
+pub const typed = @import("typed.zig");
 pub const condition = @import("condition.zig");
 pub const runtime = @import("runtime.zig");
 pub const sim = @import("sim.zig");
@@ -24,6 +25,7 @@ test {
     _ = gen;
     _ = json;
     _ = cstruct;
+    _ = typed;
     _ = condition;
     _ = runtime;
     _ = sim;

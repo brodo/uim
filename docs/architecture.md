@@ -45,7 +45,7 @@ The examples are taken from a notes app that syncs with a server, as in the form
 - Executors
   - Generic or per project: per project (some generic: clock, files)
   - Does IO?: **yes**
-  - Zig: `Executor.of(&impl)`
+  - Zig: `Executor.of(&impl)`, or `Executor.typed(Op, &impl)` on the types `uim-gen --zig` writes
 - Shells
   - Generic or per project: per project and platform
   - Does IO?: UI only
@@ -151,6 +151,10 @@ carries `actions`, the available actions, so shells enable controls without eval
     every view and operation with the number, the core uses; a session through the header
   - Uses: `uim-gen` on small machines; the header as a C compiler reads it (`translate-c`)
   - Zig: `test/gen_c_test.zig`, `test/typed_test.zig`
+- Typed executors
+  - What: The Zig types of a machine's executors; typed executors through a host
+  - Uses: `uim-gen --zig` on a small machine; `Host` + typed executors, on real threads
+  - Zig: `test/typed_executor_test.zig`
 - Executors
   - What: Real IO against temporary files or a test server
   - Uses: The project's own tests
@@ -466,8 +470,10 @@ typedef app_NoteId app_Sync_Conflict_data;
   function returns (`cstruct.read`). From there it goes the way of JSON text: the runtime checks
   it against its schema, so a struct that breaks a `minimum`, names an enum value out of range or
   holds a `NULL` string is refused like any other invalid payload, result or error data.
-- **Inside the core** nothing is a struct. The runtime, the `App` hooks and the executors work on
-  `std.json.Value`; structs exist only at the ABI.
+- **Inside the core** nothing is a C struct. The runtime, the `App` hooks and the executors work
+  on `std.json.Value`; C structs exist only at the ABI. A typed executor (`Executor.typed`) works
+  on the Zig types `uim-gen --zig` writes from the same plan, and its adapter turns the value into
+  them and back (ADR 0021).
 - **A machine loaded at run time** rather than generated has no struct layouts, so every value
   with a schema crosses as JSON text.
 

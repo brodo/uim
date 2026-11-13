@@ -11,9 +11,12 @@ The Zig side of the UI machine library ([architecture](docs/architecture.md),
   params, reachability, detached operations, and required params and their types
 - `src/gen.zig`: Writes a loaded `Machine` as Zig source with one `machine` value and the enums
   `View`, `Route`, `Operation`, `Task`, `Invariant`, `Action` and `Form`; writes a machine file as
-  JSON; writes the C header of a machine's ABI
+  JSON; writes the C header of a machine's ABI and the Zig types of its executors
 - `src/gen_c.zig`: Plans which schemas of a machine become C structs, and writes them as Zig
   `extern struct`s with their layouts and as the C header
+- `src/gen_zig.zig`: Writes the requests, results and error data of a machine's operations as
+  Zig types, for typed executors
+- `src/typed.zig`: Values of those types as `std.json.Value`s and back
 - `src/cstruct.zig`: The layout of such a struct (`Struct`); `read` makes a `std.json.Value` of a
   struct, and `Buffer` writes a value as one
 - `src/gen_main.zig`: `uim-gen`, the command-line front end
@@ -24,7 +27,8 @@ The Zig side of the UI machine library ([architecture](docs/architecture.md),
 - `src/sim.zig`: `Simulator`, which sends random messages from one seed and checks invariants
   after each; `World.of(&impl)` wraps what the project tells it; `simulate`, `replay` and `shrink`
 - `src/host.zig`: `Host`, the core thread: a mailbox for messages from any thread, callbacks for
-  events and shell effects, `Executor`s on the threads of an `Io`, and timers for tasks
+  events and shell effects, `Executor`s on the threads of an `Io`, typed or not, and timers for
+  tasks
 - `src/abi.zig`: The C ABI of a core built on `Host`: the event structs, `Abi(Project)` and
   `exportAll`
 - `src/json.zig`: Deep copies and equality for `std.json.Value`, and the JSON Schema subset the
@@ -43,9 +47,13 @@ The Zig side of the UI machine library ([architecture](docs/architecture.md),
 - `test/typed_test.zig`: Values as structs and back on the machine in `test/typed.ziggy`, the
   header of that machine compared with the Zig structs, and sessions through the header: with
   the shell and an executor running operations, and running out of memory
+- `test/typed_executor_test.zig`: The Zig types of the executors of the same machine, and typed
+  executors on them through a host: requests, results, typed errors, and schemas that stay
+  `std.json.Value`
 - `build.zig`: Builds the module `uim` and `uim-gen`; `addMachine` compiles a machine file in the
   build of a project that uses the package, `addMachineHeader` writes the C header of its ABI
-  there, `addMachineJson` its JSON form, and `addMachineFmt` lays it out with `ziggy fmt`
+  there, `addMachineTypes` the Zig types of its executors, `addMachineJson` its JSON form, and
+  `addMachineFmt` lays it out with `ziggy fmt`
 
 `uim-gen <machine.ziggy> <out.zig>` writes a machine as one Zig file, which imports `uim`.
 Indices in the tables follow the enums, so `@backingInt(View.ChangesView)` is that view's index in `machine.views`. Schemas are kept as JSON
@@ -155,7 +163,15 @@ their data, queue it and return; they are safe from any thread, also from inside
   any type with `run(job) !Outcome`, which runs on a thread of the `Io` and may block, and
   optionally `cancel(job)`. A `Job` has the request's `id`, `op`, `payload` and `subject`, an
   `arena` for the outcome, `progress(data)` and `isCancelled()`. An error from `run` is the error
-  `Internal`; `error.Canceled` is `Cancelled`.
+  `Internal`; `error.Canceled` is `Cancelled`. `return job.fail(name, cause)` ends the request
+  with the error `name`.
+- **Typed executors.** `Executor.typed(Op, &impl)` takes one of the `Op` namespace of the file
+  `uim-gen --zig` writes (see below) and any type with `run(job, request: Op.Request) !Op.Result`.
+  The job's payload is parsed into the request struct, and the result is turned back into a
+  value, which the runtime checks against the schema as before, so it still refuses what a type
+  can't hold, such as a value below `minimum`. A request or a result whose schema has no Zig type
+  is a `std.json.Value`. A typed error carries its data struct: `return
+  job.fail(types.Failure{ .@"Git.MergeConflict" = .{ ... } }, cause)`.
 - **Shell effects.** An operation without a route goes to `Options.onEffect`. The shell reports
   with `resolve`, which takes a `Reported`: a `result`, or a `failure` with a name, a cause and
   data.
@@ -204,7 +220,7 @@ exports them as `app_create`, `app_send` and so on. `Project` declares `machine`
   is read into a `std.json.Value`, which the runtime checks against its schema as it checks JSON
   text. The string `slice` returns belongs to the caller, who frees it with `free`.
 - **Inside the core** nothing changes with the ABI: the runtime, the `App` hooks and the
-  executors work on `std.json.Value`.
+  executors work on `std.json.Value`, a typed executor on the Zig types of its operation.
 
 `uim-gen --header --prefix=<prefix> <machine.ziggy> <out.h>` writes the C header of that ABI:
 the functions, the event structs, `<PREFIX>_VIEW_*`, `<PREFIX>_OP_*` and `<PREFIX>_ERROR_*`
@@ -244,6 +260,19 @@ prefix given last:
 ```zig
 const header = @import("uim").addMachineHeader(b, uim_dep, "app.h", b.path("ui.ziggy"), "app");
 b.getInstallStep().dependOn(&b.addInstallHeaderFile(header, "app.h").step);
+```
+
+`uim-gen --zig <machine.ziggy> <out.zig>` writes the Zig types of the machine's executors: for
+each schema of a request, a result or error data that becomes a C struct, a Zig struct of the
+same name, with a field per property named as the property (`src/typed.zig` says which Zig type a
+value has); for each operation `Op.@"<name>"` with its `name`, `Request` and `Result`; and
+`Failure`, a union of the errors with declared data. A schema without a C struct is a
+`std.json.Value`. The file imports only `std`. In a build script it is `addMachineTypes`, which
+returns the same as `addMachine`:
+
+```zig
+const types = @import("uim").addMachineTypes(b, uim_dep, "app_types", b.path("ui.ziggy"));
+core.root_module.addImport("app_types", types.module);
 ```
 
 `uim-gen --json [--schema=<ref>] <machine.ziggy> <out.json>` writes the machine's JSON form

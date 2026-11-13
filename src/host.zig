@@ -19,6 +19,7 @@ const Value = std.json.Value;
 const m = @import("machine.zig");
 const json = @import("json.zig");
 const cstruct = @import("cstruct.zig");
+const typed_mod = @import("typed.zig");
 const rt_mod = @import("runtime.zig");
 const Runtime = rt_mod.Runtime;
 const Event = rt_mod.Event;
@@ -89,6 +90,8 @@ pub const Job = struct {
     host: *Host,
     executor: ?Executor,
     cancelled: std.atomic.Value(bool) = .init(false),
+    /// The error `fail` ended the request with.
+    failure: ?OpError = null,
     outcome: Outcome = undefined,
     done: Message,
     arena_state: ArenaAllocator,
@@ -103,6 +106,29 @@ pub const Job = struct {
     /// Reports progress. A report is dropped if memory runs out.
     pub fn progress(job: *Job, data: Value) void {
         job.host.progress(job.id, .{ .value = data }) catch return;
+    }
+
+    /// Ends the request with an error: `return job.fail(err, cause)` from
+    /// `run`. `err` is an error name, or a value of a tagged union whose field
+    /// names are error names and whose payloads are their data, such as the
+    /// `Failure` of a file `uim-gen --zig` wrote. The name, the cause and the
+    /// data must live as long as the job; the data is copied into its arena.
+    pub fn fail(job: *Job, err: anytype, cause: []const u8) error{ OpFailed, OutOfMemory } {
+        job.failure = switch (@typeInfo(@TypeOf(err))) {
+            .@"union" => blk: {
+                const name, const data = try typed_mod.failureOf(job.arena, err);
+                break :blk .{ .name = name, .cause = cause, .data = data };
+            },
+            else => .{ .name = err, .cause = cause },
+        };
+        return error.OpFailed;
+    }
+
+    /// The outcome of an error `run` returned.
+    fn failed(job: *Job, err: anyerror) Outcome {
+        if (err == error.OpFailed) if (job.failure) |f| return .{ .failure = f };
+        if (err == error.Canceled) return .{ .failure = .{ .name = "Cancelled" } };
+        return .{ .failure = .{ .name = "Internal", .cause = @errorName(err) } };
     }
 
     fn cancel(job: *Job) void {
@@ -126,25 +152,55 @@ pub const Executor = struct {
     /// Wraps a pointer to an implementation. It declares
     /// `run(job: *Job) !Outcome`, and may declare `cancel(job: *Job) void`.
     /// An error from `run` is the error `Internal` of the operation;
-    /// `error.Canceled` is the error `Cancelled`.
+    /// `error.Canceled` is the error `Cancelled`, and the error of `job.fail`
+    /// the error it was given.
     pub fn of(impl: anytype) Executor {
         const T = @typeInfo(@TypeOf(impl)).pointer.child;
         const Wrap = struct {
-            fn self(p: *anyopaque) *T {
-                return @ptrCast(@alignCast(p));
-            }
             fn run(p: *anyopaque, job: *Job) Outcome {
-                return self(p).run(job) catch |e| .{ .failure = if (e == error.Canceled)
-                    .{ .name = "Cancelled" }
-                else
-                    .{ .name = "Internal", .cause = @errorName(e) } };
+                return implOf(T, p).run(job) catch |e| job.failed(e);
             }
-            fn cancel(p: *anyopaque, job: *Job) void {
-                if (@hasDecl(T, "cancel")) self(p).cancel(job);
-            }
-            const vtable: VTable = .{ .run = run, .cancel = cancel };
+            const vtable: VTable = .{ .run = run, .cancel = cancelOf(T) };
         };
         return .{ .ptr = impl, .vtable = &Wrap.vtable };
+    }
+
+    /// Wraps a pointer to an implementation of the operation `Op`, one of the
+    /// `Op` namespace of a file `uim-gen --zig` wrote. The implementation
+    /// declares `run(job: *Job, request: Op.Request) !Op.Result`, and may
+    /// declare `cancel(job: *Job) void`. The job's payload is parsed into
+    /// `Op.Request`, and the result is turned back into a value, which the
+    /// runtime checks against the schema as before. Errors are those of `of`;
+    /// a payload that doesn't parse is the error `Internal`.
+    pub fn typed(comptime Op: type, impl: anytype) Executor {
+        const T = @typeInfo(@TypeOf(impl)).pointer.child;
+        const Wrap = struct {
+            fn run(p: *anyopaque, job: *Job) Outcome {
+                const request = typed_mod.fromValue(Op.Request, job.arena, job.payload) catch |e|
+                    return .{ .failure = .{ .name = "Internal", .cause = switch (e) {
+                        error.OutOfMemory => "OutOfMemory",
+                        error.WrongType => "the payload has a value of another type than " ++
+                            @typeName(Op.Request) ++ " says",
+                        error.MissingField => "the payload lacks a field of " ++ @typeName(Op.Request),
+                    } } };
+                const result: Op.Result = implOf(T, p).run(job, request) catch |e| return job.failed(e);
+                return .{ .result = typed_mod.toValue(job.arena, result) catch |e| return job.failed(e) };
+            }
+            const vtable: VTable = .{ .run = run, .cancel = cancelOf(T) };
+        };
+        return .{ .ptr = impl, .vtable = &Wrap.vtable };
+    }
+
+    fn implOf(comptime T: type, p: *anyopaque) *T {
+        return @ptrCast(@alignCast(p));
+    }
+
+    fn cancelOf(comptime T: type) *const fn (*anyopaque, *Job) void {
+        return struct {
+            fn cancel(p: *anyopaque, job: *Job) void {
+                if (@hasDecl(T, "cancel")) implOf(T, p).cancel(job);
+            }
+        }.cancel;
     }
 };
 

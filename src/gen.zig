@@ -3,7 +3,8 @@
 //! operations, actions, forms, tasks and invariants, and one `machine` value
 //! of type `uim.machine.Machine` that the runtime runs, and the C structs of
 //! its schemas (gen_c.zig). `generateHeader` writes the C header of the ABI
-//! for the machine, and `generateJson` the machine as JSON, for tools that
+//! for the machine, `generateTypes` the Zig types of its executors
+//! (gen_zig.zig), and `generateJson` the machine as JSON, for tools that
 //! don't read Ziggy.
 
 const std = @import("std");
@@ -13,6 +14,7 @@ const Value = std.json.Value;
 const m = @import("machine.zig");
 const load = @import("load.zig");
 const gen_c = @import("gen_c.zig");
+const gen_zig = @import("gen_zig.zig");
 
 pub const Diagnostics = load.Diagnostics;
 
@@ -38,8 +40,44 @@ pub fn generate(
     // A writer into memory fails only when memory runs out.
     var raw: Writer.Allocating = .init(arena);
     emit(machine, plan, source_name, &raw.writer) catch return error.OutOfMemory;
+    try format(gpa, arena, &raw, source_name, out, diags);
+}
 
-    // Format the output the way `zig fmt` would; this also proves it parses.
+/// Writes the Zig types of the requests, results and error data of the
+/// operations of the machine in `text` to `out` (gen_zig.zig). On
+/// `error.InvalidMachine` the problems are in `diags` and nothing has been
+/// written.
+pub fn generateTypes(
+    gpa: Allocator,
+    text: []const u8,
+    source_name: []const u8,
+    out: *Writer,
+    diags: *Diagnostics,
+) Error!void {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const machine = try load.load(arena, text, source_name, diags);
+    const plan = try gen_c.plan(arena, machine, diags);
+    var raw: Writer.Allocating = .init(arena);
+    gen_zig.emit(arena, machine, plan, source_name, &raw.writer, diags) catch |e| switch (e) {
+        error.InvalidMachine => return error.InvalidMachine,
+        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+    };
+    try format(gpa, arena, &raw, source_name, out, diags);
+}
+
+/// Formats the Zig source in `raw` the way `zig fmt` would, which also proves
+/// it parses, and writes it to `out`.
+fn format(
+    gpa: Allocator,
+    arena: Allocator,
+    raw: *Writer.Allocating,
+    source_name: []const u8,
+    out: *Writer,
+    diags: *Diagnostics,
+) Error!void {
     const source = try raw.toOwnedSliceSentinel(0);
     var tree = try std.zig.Ast.parse(gpa, source, .{});
     defer tree.deinit(gpa);
@@ -577,4 +615,28 @@ test "writes a machine as JSON, short containers on one line" {
     defer out.deinit();
     try generateJson(std.testing.allocator, machine, "test.ziggy", "ui-machine.schema.json", &out.writer, &diags);
     try std.testing.expectEqualStrings(expected, out.written());
+}
+
+test "the Zig types of the executors refuse a type that takes a name they declare" {
+    const machine =
+        \\.format = "ui-machine/1",
+        \\.start = "Main",
+        \\.state = { "type": "object", "properties": { "forms": { "type": "object" } } },
+        \\.defs = { "Failure": { "type": "object", "properties": { "why": { "type": "string" } } } },
+        \\.views = { "Main": .{ .kind = "main", .actions = { "go": .{ .do = "Op.Go" } } } },
+        \\.operations = { "Op.Go": .{ .then = "stay", .result = { "$ref": "#/$defs/Failure" } } },
+    ;
+    var diags: Diagnostics = .init(std.testing.allocator);
+    defer diags.deinit();
+    var out: Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try std.testing.expectError(
+        error.InvalidMachine,
+        generateTypes(std.testing.allocator, machine, "test.ziggy", &out.writer, &diags),
+    );
+    try std.testing.expectEqualStrings(
+        "$defs.Failure makes the Zig type Failure, a name the Zig types of the executors take themselves",
+        diags.messages.items[0],
+    );
+    try std.testing.expectEqual(0, out.written().len);
 }
