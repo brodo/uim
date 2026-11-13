@@ -4,8 +4,12 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    // Machine files are written in Ziggy.
-    const ziggy = b.dependency("ziggy", .{}).module("ziggy");
+    // Machine files are written in Ziggy, and laid out by `ziggy fmt`.
+    const ziggy_dep = b.dependency("ziggy", .{});
+    const ziggy = ziggy_dep.module("ziggy");
+    const machine_files: []const std.Build.LazyPath = &.{b.path("test/typed.ziggy")};
+    b.step("fmt", "Lay out the machine files with ziggy fmt")
+        .dependOn(fmtOf(b, ziggy_dep.artifact("ziggy"), machine_files, false));
 
     // The library: machine tables, loader, generator and runtime.
     const uim = b.addModule("uim", .{
@@ -33,6 +37,7 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(gen_exe);
 
     const test_step = b.step("test", "Run tests");
+    test_step.dependOn(fmtOf(b, ziggy_dep.artifact("ziggy"), machine_files, true));
     const lib_tests = b.addTest(.{ .root_module = uim });
     test_step.dependOn(&b.addRunArtifact(lib_tests).step);
 
@@ -154,6 +159,37 @@ fn headerOf(
     run.addFileArg(machine_file);
     for (notes) |note| run.expectStdErrMatch(note);
     return run.addOutputFileArg(name);
+}
+
+/// For the build script of a project that depends on this package: lays out
+/// `machine_files` with `ziggy fmt`, in place. With `check` it changes nothing
+/// and fails if a file is not laid out.
+///
+///     const files: []const std.Build.LazyPath = &.{b.path("ui.ziggy")};
+///     b.step("fmt", "Lay out the machine file").dependOn(@import("uim").addMachineFmt(b, uim_dep, files, false));
+///     test_step.dependOn(@import("uim").addMachineFmt(b, uim_dep, files, true));
+pub fn addMachineFmt(
+    b: *std.Build,
+    uim_dep: *std.Build.Dependency,
+    machine_files: []const std.Build.LazyPath,
+    check: bool,
+) *std.Build.Step {
+    return fmtOf(b, uim_dep.builder.dependency("ziggy", .{}).artifact("ziggy"), machine_files, check);
+}
+
+fn fmtOf(
+    b: *std.Build,
+    ziggy_exe: *std.Build.Step.Compile,
+    machine_files: []const std.Build.LazyPath,
+    check: bool,
+) *std.Build.Step {
+    const run = b.addRunArtifact(ziggy_exe);
+    run.addArg("fmt");
+    if (check) run.addArg("--check");
+    for (machine_files) |file| run.addFileArg(file);
+    // Writing the files is what the step is for.
+    run.has_side_effects = !check;
+    return &run.step;
 }
 
 /// For the build script of a project that depends on this package: runs

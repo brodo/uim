@@ -41,10 +41,11 @@ The Zig side of the UI machine library ([architecture](docs/architecture.md),
 - `test/gen_c_test.zig`: Which schemas become C structs and which cross as JSON text, and the
   names the header gives them
 - `test/typed_test.zig`: Values as structs and back on the machine in `test/typed.ziggy`, the
-  header of that machine compared with the Zig structs, and a session through the header
+  header of that machine compared with the Zig structs, and sessions through the header: with
+  the shell and an executor running operations, and running out of memory
 - `build.zig`: Builds the module `uim` and `uim-gen`; `addMachine` compiles a machine file in the
   build of a project that uses the package, `addMachineHeader` writes the C header of its ABI
-  there, and `addMachineJson` its JSON form
+  there, `addMachineJson` its JSON form, and `addMachineFmt` lays it out with `ziggy fmt`
 
 `uim-gen <machine.ziggy> <out.zig>` writes a machine as one Zig file, which imports `uim`.
 Indices in the tables follow the enums, so `@backingInt(View.ChangesView)` is that view's index in `machine.views`. Schemas are kept as JSON
@@ -213,7 +214,8 @@ the size and the field offsets of every struct, and the constants, with the Zig 
 cd uim; zig build test
 ```
 
-`zig build` installs `uim-gen` to `zig-out/bin`.
+`zig build` installs `uim-gen` to `zig-out/bin`. `zig build fmt` lays out the test machine file
+with `ziggy fmt`; `zig build test` fails when it isn't laid out that way.
 
 ## Use in a project
 
@@ -244,6 +246,18 @@ build script it is `addMachineJson`, which returns the JSON file:
 ```zig
 const json = @import("uim").addMachineJson(b, uim_dep, "ui.json", b.path("ui.ziggy"), null);
 ```
+
+`addMachineFmt` lays out machine files with `ziggy fmt`, in place. With `true` as its last
+argument it changes nothing and fails when a file isn't laid out:
+
+```zig
+const files: []const std.Build.LazyPath = &.{b.path("ui.ziggy")};
+b.step("fmt", "Lay out the machine file").dependOn(@import("uim").addMachineFmt(b, uim_dep, files, false));
+test_step.dependOn(@import("uim").addMachineFmt(b, uim_dep, files, true));
+```
+
+`ziggy fmt` breaks a list or an object over lines when its last element is followed by a comma,
+like `zig fmt`.
 
 The package depends on [ziggy](https://github.com/kristoff-it/ziggy) 0.3.0, which the loader
 parses machine files with.
