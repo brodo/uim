@@ -77,15 +77,41 @@ test "requires, routes, tasks and invariants" {
     try expect(!c.invariantHolds(.DetailNeedsRepo, .{ .state = closed, .view = detail }));
 }
 
-test "Context and Payload have a ?T field for every name, and Payload only the payloads'" {
+test "a route reads a payload field from whichever case the payload is" {
+    const none = state(.idle, null);
+    const Cx = struct {
+        state: t.State,
+        view: ?g.View = .Home,
+        params: void = {},
+        payload: g.Payload,
+        @"error": ?uim.runtime.ErrorInfo,
+    };
+    const failed: ?uim.runtime.ErrorInfo = .{ .name = "Sync.Failed", .cause = "" };
+    const two: Cx = .{ .state = none, .payload = .{ .Pick = .{ .count = 2 } }, .@"error" = null };
+    const one: Cx = .{ .state = none, .payload = .{ .Pick = .{ .count = 1 } }, .@"error" = failed };
+    const path: Cx = .{ .state = none, .payload = .{ .Path = .{ .path = "/a" } }, .@"error" = failed };
+    const nothing: Cx = .{ .state = none, .payload = .none, .@"error" = failed };
+    try expect(c.routeCase(.Pick, 0, two)); // $.payload.count >= 2
+    try expect(!c.routeCase(.Pick, 0, one));
+    try expect(!c.routeCase(.Pick, 0, path)); // a case without `count`
+    try expect(!c.routeCase(.Pick, 0, nothing));
+    try expect(c.routeCase(.Pick, 1, one)); // $.payload.label is null
+    try expect(!c.routeCase(.Pick, 1, path)); // there is no label to be null
+    try expect(!c.routeCase(.Pick, 1, nothing));
+}
+
+test "Context has a ?T field for every name, and Payload a case for every payload type" {
     const ctx: g.Context = .{};
     try std.testing.expectEqual(null, ctx.path);
     try std.testing.expectEqual(?[]const u8, @FieldType(g.Context, "path"));
     try std.testing.expectEqual(?i64, @FieldType(g.Context, "count"));
     try std.testing.expectEqual(?t.Where, @FieldType(g.Context, "where"));
     try std.testing.expectEqual(?[]const uim.machine.Entry(t.Status), @FieldType(g.Context, "tags"));
-    try expect(@hasField(g.Payload, "count"));
-    try expect(!@hasField(g.Payload, "tags")); // only a param
+    try std.testing.expectEqual(3, @typeInfo(g.Payload).@"union".field_names.len);
+    try std.testing.expectEqual(void, @FieldType(g.Payload, "none"));
+    try std.testing.expectEqual(t.Path, @FieldType(g.Payload, "Path"));
+    try std.testing.expectEqual(t.Pick, @FieldType(g.Payload, "Pick"));
+    try expect(!@hasField(g.Payload, "Tagged")); // only the params of an operation
     try std.testing.expectEqual(?*const t.Where, @FieldType(t.Where, "next"));
 }
 
@@ -126,7 +152,9 @@ test "a view takes its params from a context, and a context takes a view's param
     try std.testing.expectEqual(null, op.label);
 
     // A payload overrides; a dropped name keeps what the context had.
-    const payload: g.Payload = .{ .path = "/new", .label = "p" };
+    const payload: g.Payload = .{ .Pick = .{ .count = 1, .label = "p" } };
+    const opened: g.Payload = .{ .Path = .{ .path = "/new" } };
+    uim.typed.merge(&ctx, opened, uim.typed.keep_none);
     const keep_label: uim.typed.Keep = .{ .names = &.{"label"} };
     uim.typed.merge(&ctx, payload, keep_label);
     try std.testing.expectEqualStrings("/new", ctx.path.?);

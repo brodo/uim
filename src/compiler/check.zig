@@ -76,17 +76,35 @@ const Checker = struct {
         return c.machine.action_names[a.action];
     }
 
+    /// The names of the fields of the struct `schema` names: all of them, or
+    /// those that aren't `?T`.
+    fn fieldNames(
+        c: *Checker,
+        schema: ?m.Schema,
+        which: enum { all, required },
+    ) Allocator.Error![]const []const u8 {
+        const s = schema orelse return &.{};
+        var names: std.ArrayList([]const u8) = .empty;
+        switch (c.machine.types[s.type].body) {
+            .@"enum" => {},
+            .@"struct" => |fields| for (fields) |f| {
+                if (which == .all or f.type != .optional) try names.append(c.arena, f.name);
+            },
+        }
+        return names.items;
+    }
+
     // ---- 1. variables and dropped params ----
 
     fn scopes(c: *Checker) Allocator.Error!void {
         const mc = c.machine;
         // A global action may read and drop what at least one global view declares.
         var global_params: std.ArrayList([]const u8) = .empty;
-        for (mc.views) |v| if (v.global) if (v.params) |p| try global_params.appendSlice(c.arena, p.properties);
+        for (mc.views) |v| if (v.global) try global_params.appendSlice(c.arena, try c.fieldNames(v.params, .all));
         for (mc.global) |a| try c.actionScope(try c.print("$.global.{s}", .{c.actionName(a)}), a, global_params.items);
 
         for (mc.views) |v| {
-            const declared: []const []const u8 = if (v.params) |p| p.properties else &.{};
+            const declared = try c.fieldNames(v.params, .all);
             for (v.actions) |a|
                 try c.actionScope(try c.print("$.views.{s}.actions.{s}", .{ v.name, c.actionName(a) }), a, declared);
             if (v.requires) |r|
@@ -299,7 +317,7 @@ const Checker = struct {
 
         for (mc.views) |v| {
             const view_value: Value = views.object.get(v.name) orelse .null;
-            const view_required: []const []const u8 = if (v.params) |p| p.required else &.{};
+            const view_required = try c.fieldNames(v.params, .required);
             for (try c.actionsOf(v)) |sent| {
                 const a = sent.action;
                 const name = c.actionName(a);
@@ -307,7 +325,7 @@ const Checker = struct {
                     child(c.doc, "global").object.get(name) orelse .null
                 else
                     child(view_value, "actions").object.get(name) orelse .null;
-                const always: []const []const u8 = if (a.payload) |p| p.required else &.{};
+                const always = try c.fieldNames(a.payload, .required);
                 const constants = child(spec, "params").object;
 
                 var supplied: Names = .empty;
@@ -435,7 +453,8 @@ const Checker = struct {
 
             if (receiver) |schema| {
                 var missing: std.ArrayList([]const u8) = .empty;
-                for (schema.required) |r| if (!supplied.contains(r)) try missing.append(c.arena, r);
+                for (try c.fieldNames(schema, .required)) |r|
+                    if (!supplied.contains(r)) try missing.append(c.arena, r);
                 if (missing.items.len != 0) try c.fail("reaches {s} without its required params: {s}", .{
                     name, try std.mem.join(c.arena, ", ", missing.items),
                 }, where);

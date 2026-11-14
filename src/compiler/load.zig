@@ -1106,19 +1106,7 @@ const Loader = struct {
         if (v != .object) return null;
         const ref = v.object.get("$ref").?.string;
         const name = ref["#/$defs/".len..];
-        var result: m.Schema = .{ .type = types.find(l.types, name).? };
-        const resolved = resolveRef(l.doc, v);
-        if (resolved == .object) {
-            if (resolved.object.get("properties")) |props| if (props == .object) {
-                result.properties = props.object.keys();
-            };
-            if (resolved.object.get("required")) |req| if (req == .array) {
-                var names: std.ArrayList([]const u8) = .empty;
-                for (req.array.items) |item| if (item == .string) try names.append(l.arena, item.string);
-                result.required = names.items;
-            };
-        }
-        return result;
+        return .{ .type = types.find(l.types, name).? };
     }
 
     fn json(l: *Loader, v: Value) Error![]const u8 {

@@ -257,7 +257,10 @@ const Core = struct {
     }
 
     pub fn prepare(_: *Core, _: Allocator, call: *const Rt.OpCall) !Rt.Prepared {
-        return .{ .request = uim.typed.pickCase(g.Request, call.op, call.payload) orelse return error.MissingField };
+        // The fields of the payload's case, by name.
+        var fields: g.Context = .{};
+        uim.typed.merge(&fields, call.payload, uim.typed.keep_none);
+        return .{ .request = uim.typed.pickCase(g.Request, call.op, fields) orelse return error.MissingField };
     }
 
     pub fn apply(c: *Core, _: *const Rt.OpCall, result: ?g.Result) !void {

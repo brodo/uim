@@ -633,15 +633,14 @@ test "a well-formed machine becomes tables" {
     try expect(machine.errors[1].error_name == null);
     try expectEqual(1, machine.error_data.len);
     try expectEqualStrings("E.Known", machine.error_data[0].name);
-    try expectEqualStrings("id", machine.error_data[0].schema.required[0]);
+    try expectEqualStrings("Item", machine.types[machine.error_data[0].schema.type].name);
 
     const home_view = machine.views[0];
     try expect(home_view.global and home_view.kind == .main and home_view.form == null);
     const open = home_view.actions[0];
     try expectTarget(.{ .view = 1 }, open.do);
-    // The property and required names come from the type.
-    try expectEqualStrings("id", open.payload.?.properties[0]);
-    try expectEqualStrings("id", open.payload.?.required[0]);
+    // A payload is the index of its type.
+    try expectEqualStrings("Item", machine.types[open.payload.?.type].name);
     const run = home_view.actions[1];
     try expectTarget(.{ .operation = 0 }, run.do);
     try expectTarget(.{ .view = 0 }, run.then.?.replace.*);

@@ -414,22 +414,9 @@ pub fn Abi(comptime Project: type) type {
             } };
         }
 
-        /// For each type of the machine: is it the payload of an action, and a struct?
-        const is_payload: [tables.types.len]bool = blk: {
-            @setEvalBranchQuota(1_000_000);
-            var out: [tables.types.len]bool = @splat(false);
-            for (tables.views) |v| for (v.actions) |a| {
-                if (a.payload) |p| out[p.type] = tables.types[p.type].body == .@"struct";
-            };
-            for (tables.global) |a| if (a.payload) |p| {
-                out[p.type] = tables.types[p.type].body == .@"struct";
-            };
-            break :blk out;
-        };
-
-        /// The payload of `action` in `view`, read from the struct of the
-        /// type the action declares. An action the view doesn't have, or one
-        /// without a payload type, takes none.
+        /// The payload of `action` in `view`: the case of the type the
+        /// action declares there, read from its C struct. An action the view
+        /// doesn't have, or one without a payload type, takes none.
         fn readPayload(
             a: Allocator,
             why: *[]const u8,
@@ -437,24 +424,23 @@ pub fn Abi(comptime Project: type) type {
             action: M.Action,
             ptr: Shaped,
         ) cabi.ReadError!M.Payload {
-            var payload: M.Payload = .{};
             const v = tables.views[@backingInt(view)];
             const lists: [2][]const m.Action = .{ v.actions, if (v.global) tables.global else &.{} };
             const index = for (lists) |list| {
                 const def = for (list) |def| {
                     if (def.action == @backingInt(action)) break def;
                 } else continue;
-                break (def.payload orelse return payload).type;
-            } else return payload;
-            inline for (tables.types, is_payload, 0..) |t, used, i| if (used) {
-                if (i == index) {
-                    const T = @field(M.types, t.name);
+                break (def.payload orelse return .none).type;
+            } else return .none;
+            inline for (@typeInfo(M.Payload).@"union".field_names, Rt.payload_types) |name, of| {
+                const T = @FieldType(M.Payload, name);
+                if (T != void and of == index) {
                     const p = ptr orelse return invalid(why, "the payload is NULL");
                     const from: *const T.C = @ptrCast(@alignCast(p));
-                    typed.merge(&payload, try cabi.read(T, a, from, why), typed.keep_none);
+                    return @unionInit(M.Payload, name, try cabi.read(T, a, from, why));
                 }
-            };
-            return payload;
+            }
+            unreachable; // every payload type of an action is a case of `M.Payload`
         }
 
         /// `form` says what `fields` points to.

@@ -241,8 +241,8 @@ uses these to set up and discard per-view state, such as a dialog's form.
   live state, `$.view` (the top view's name) and `$.params` (the top view's params)
 - `validForm`: `true` means the action also needs `$.forms.<form of this view>.valid` to be `true`.
   A missing form counts as invalid
-- `payload`: The type of the action's payload, a struct. Without `payload`, the payload must be
-  empty
+- `payload`: The type of the action's payload, a struct. Without `payload`, the action takes no
+  payload. The type can't be called `none`
 - `params`: Constant fields added to the action's context (section 3.2), e.g. `{ "format": "pdf" }`.
   Lets two actions share a dialog
 - `drop`: Names of the view's params that this action leaves out of its context (section 3.2)
@@ -260,8 +260,8 @@ Availability never depends on the payload. Shells grey out unavailable actions u
 check, `Runtime.is_available(action)`, or read `actions` from the `Shown` event.
 
 **Sending** an action, `send(action, payload)`, works like this:
-1. The action is rejected, and nothing happens, if it isn't available or the payload doesn't match
-   its type. The result is a `Rejected` event that gives the reason.
+1. The action is rejected, and nothing happens, if it isn't available or the payload isn't a
+   value of its type. The result is a `Rejected` event that gives the reason.
 2. Otherwise the current error is cleared, `params` is merged into the payload, and the runtime
    resolves `do` until a view is shown, the session ends, or the machine fails.
 
@@ -370,7 +370,9 @@ on the state or the settings are routes.
 
 Cases are checked in order, and the first one that matches wins; if none matches, `otherwise`
 applies. A route's conditions can read more than an action's `when`: the live state, `$.view`,
-`$.params`, `$.payload` (the current action's payload) and `$.error`.
+`$.params`, `$.payload` (the current action's payload) and `$.error`. An action's payload type
+can differ by view, so `$.payload.x` reads `x` of whichever type the payload is, and finds
+nothing in one without it.
 
 ## 5. Operations and errors
 

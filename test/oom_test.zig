@@ -93,26 +93,26 @@ fn session(gpa: Allocator) !void {
     // A blocking start, then a dialog with params and a form.
     try expectEvent(.waiting, try rt.start());
     try expectView(.Home, try rt.resolve(try started(rt), .{ .result = .{ .@"Op.Init" = {} } }));
-    try expectView(.Dlg, try rt.send(.open, .{ .id = "x1" }, null));
+    try expectView(.Dlg, try rt.send(.open, .{ .Id = .{ .id = "x1" } }, null));
     try expectView(.Dlg, try rt.edit(.{ .F = .{ .name = "a" } }, null));
     try expect(try rt.isAvailable(.submit));
     try expectEqual(0, (try rt.violatedInvariants()).len);
 
     // A route to a blocking, cancellable operation with params, progress and a result.
-    try expectView(.Dlg, try rt.send(.submit, .{}, null));
+    try expectView(.Dlg, try rt.send(.submit, .none, null));
     const save = try started(rt);
     try expectView(.Dlg, try rt.progress(save, .{ .@"Op.Save" = .{ .percent = 50 } }));
     try expect(try rt.cancel(save) != null);
-    try expectEvent(.rejected, try rt.send(.close, .{}, null)); // busy
+    try expectEvent(.rejected, try rt.send(.close, .none, null)); // busy
     try expectView(.Home, try rt.resolve(save, .{ .result = .{ .@"Op.Save" = .{ .tags = &.{ "a", "b" } } } }));
 
     // A concurrent operation, replaced by a newer request for it.
-    try expectView(.Home, try rt.send(.load, .{}, null));
-    try expectView(.Home, try rt.send(.load, .{}, null));
+    try expectView(.Home, try rt.send(.load, .none, null));
+    try expectView(.Home, try rt.send(.load, .none, null));
     try expectView(.Home, try rt.resolve(try started(rt), .{ .result = .{ .@"Op.Load" = {} } }));
 
     // A detached operation that fails with data and follows the error route.
-    try expectView(.Home, try rt.send(.sync, .{}, null));
+    try expectView(.Home, try rt.send(.sync, .none, null));
     const sync = try started(rt);
     const failure: Rt.Outcome = .{ .failure = .{
         .name = "E.Net",
@@ -120,27 +120,27 @@ fn session(gpa: Allocator) !void {
         .data = .{ .@"E.Net" = .{ .op = "sync" } },
     } };
     try expectView(.Err, try rt.resolve(sync, failure));
-    try expectView(.Home, try rt.send(.close, .{}, null));
+    try expectView(.Home, try rt.send(.close, .none, null));
 
     // A task, an operation without a request, and one that fails in `prepare`.
     try expectView(.Home, try rt.startTask(.Tick));
     try expectView(.Home, try rt.resolve(try started(rt), .{ .result = .{ .@"Op.Tick" = {} } }));
-    try expectView(.Home, try rt.send(.pure, .{}, null));
-    try expectView(.Err, try rt.send(.bad, .{}, null));
+    try expectView(.Home, try rt.send(.pure, .none, null));
+    try expectView(.Err, try rt.send(.bad, .none, null));
     try expectView(.Err, try rt.refresh());
-    try expectView(.Home, try rt.send(.close, .{}, null));
+    try expectView(.Home, try rt.send(.close, .none, null));
 
     // A view that loses its ground, a slice, rejections, and the end.
-    try expectView(.Dlg, try rt.send(.open, .{ .id = "x1" }, null));
+    try expectView(.Dlg, try rt.send(.open, .{ .Id = .{ .id = "x1" } }, null));
     try expectView(.Home, try rt.notify(.{ .watcher = .{ .ok = false } }));
     var window: std.heap.ArenaAllocator = .init(gpa);
     defer window.deinit();
     try expectEqual(3, (try rt.slice(window.allocator(), .rows, 0, 3, null)).?.len);
-    try expectEvent(.rejected, try rt.send(.load, .{}, 0));
-    try expectEvent(.rejected, try rt.send(.open, .{}, null)); // the payload lacks "id"
-    try expectEvent(.rejected, try rt.send(.submit, .{}, null)); // Home has no such action
+    try expectEvent(.rejected, try rt.send(.load, .none, 0));
+    try expectEvent(.rejected, try rt.send(.open, .none, null)); // the payload lacks "id"
+    try expectEvent(.rejected, try rt.send(.submit, .none, null)); // Home has no such action
     try expectEvent(.rejected, try rt.startTask(.Tick)); // its `when` no longer holds
-    try expectEvent(.finished, try rt.send(.quit, .{}, null));
+    try expectEvent(.finished, try rt.send(.quit, .none, null));
 }
 
 test "a runtime session" {

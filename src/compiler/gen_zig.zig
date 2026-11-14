@@ -11,11 +11,13 @@
 //! - a struct names the struct it crosses the C ABI as: `C`, one of the
 //!   namespace `c` (gen_c.zig)
 //!
-//! Next to them (ADR 0025): `Context` and `Payload`, with a `?T` field for
-//! every param and payload field name; the unions the app core's hooks and
-//! the executors take and return, one case per view, operation, form,
-//! notification kind or list, `void` for a case without a type; and
-//! `actionConstants`, the constant params of each action as a `Context`.
+//! Next to them: `Context`, with a `?T` field for every param and payload
+//! field name (ADR 0025); `Payload`, a union with a case for every type an
+//! action names as its payload, and `none` (ADR 0031); the unions the app
+//! core's hooks and the executors take and return, one case per view,
+//! operation, form, notification kind or list, `void` for a case without a
+//! type; and `actionConstants`, the constant params of each action as a
+//! `Context`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -28,8 +30,9 @@ pub const Diagnostics = gen_c.Diagnostics;
 pub const Error = gen_c.Error;
 
 /// Writes the types of `machine` as Zig source, unformatted. On
-/// `error.InvalidMachine` a type takes the name `types`, or a constant param
-/// doesn't fit its type; `diags` says which.
+/// `error.InvalidMachine` a type takes the name `types` or `c`, a payload
+/// type is called `none`, or a constant param doesn't fit its type; `diags`
+/// says which.
 pub fn emit(
     arena: Allocator,
     machine: m.Machine,
@@ -89,8 +92,8 @@ pub fn emit(
     try emitUnions(arena, machine, w);
 }
 
-/// No type of the machine: a field of `Context` or `Payload` holds no struct
-/// that could hold it.
+/// No type of the machine: a field of `Context` holds no struct that could
+/// hold it.
 const no_owner = std.math.maxInt(m.Index);
 
 const Names = std.array_hash_map.String(m.Type);
@@ -115,9 +118,22 @@ fn emitContext(
     w: *Writer,
     diags: *Diagnostics,
 ) (Error || Writer.Error)!void {
+    // The payload types, each once, in the order the actions name them.
     var payload: Names = .empty;
-    for (machine.views) |v| for (v.actions) |a| try collect(arena, machine, &payload, a.payload);
-    for (machine.global) |a| try collect(arena, machine, &payload, a.payload);
+    var payload_types: std.ArrayList(m.Index) = .empty;
+    const action_lists = try arena.alloc([]const m.Action, machine.views.len + 1);
+    for (action_lists[0..machine.views.len], machine.views) |*list, v| list.* = v.actions;
+    action_lists[machine.views.len] = machine.global;
+    for (action_lists) |list| for (list) |a| {
+        const schema = a.payload orelse continue;
+        try collect(arena, machine, &payload, schema);
+        if (std.mem.indexOfScalar(m.Index, payload_types.items, schema.type) != null) continue;
+        if (std.mem.eql(u8, machine.types[schema.type].name, "none")) {
+            try diags.add("the payload type none takes the name of the payload of an action without one", .{});
+            return error.InvalidMachine;
+        }
+        try payload_types.append(arena, schema.type);
+    };
     var context: Names = .empty;
     for (machine.views) |v| try collect(arena, machine, &context, v.params);
     for (machine.operations) |o| try collect(arena, machine, &context, o.params);
@@ -134,12 +150,18 @@ fn emitContext(
     try w.writeAll(
         \\};
         \\
-        \\/// An action's payload as routes and conditions read it: every payload
-        \\/// field name of the machine. `$.payload.x` is never `$.params.x`.
-        \\pub const Payload = struct {
+        \\/// An action's payload: the case of the type the action names as its
+        \\/// payload in the view it is sent in, or `none` for an action without
+        \\/// one (ADR 0031). `$.payload.x` reads `x` of whichever case it is, and
+        \\/// is never `$.params.x`.
+        \\pub const Payload = union(enum) {
+        \\none,
         \\
     );
-    try fieldsOf(machine, payload, w);
+    for (payload_types.items) |i| {
+        const name = std.zig.fmtId(machine.types[i].name);
+        try w.print("{f}: types.{f},\n", .{ name, name });
+    }
     try w.writeAll(
         \\};
         \\

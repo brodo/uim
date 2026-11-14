@@ -213,14 +213,9 @@ pub const Target = union(enum) {
     replace: *const Target,
 };
 
-/// A type the machine names, and what the runtime asks of it most often.
+/// A type the machine names: the struct or union, by its index in `Machine.types`.
 pub const Schema = struct {
-    /// The struct or union, by its index in `Machine.types`.
     type: Index,
-    /// The names of a struct's fields.
-    properties: []const []const u8 = &.{},
-    /// Those that aren't `?T`.
-    required: []const []const u8 = &.{},
 };
 
 pub const Condition = union(enum) {

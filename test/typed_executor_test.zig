@@ -122,7 +122,10 @@ const Core = struct {
     }
 
     pub fn prepare(_: *Core, _: Allocator, call: *const Rt.OpCall) !Rt.Prepared {
-        return .{ .request = uim.typed.pickCase(g.Request, call.op, call.payload) orelse return error.MissingField };
+        // The fields of the payload's case, by name.
+        var fields: g.Context = .{};
+        uim.typed.merge(&fields, call.payload, uim.typed.keep_none);
+        return .{ .request = uim.typed.pickCase(g.Request, call.op, fields) orelse return error.MissingField };
     }
 
     pub fn apply(c: *Core, _: *const Rt.OpCall, result: ?g.Result) !void {
@@ -261,14 +264,14 @@ test "a typed executor gets its request as a struct and returns a struct" {
     const f = try Fixture.create();
     defer f.destroy();
     const items: []const t.Item = &.{ .{ .name = "a", .tags = &.{"x"} }, .{ .name = "b", .tags = &.{}, .size = 2 } };
-    try expectEqualStrings("Home", try f.run(.pick, .{ .count = 3, .mode = .very_slow, .items = items }));
+    try expectEqualStrings("Home", try f.run(.pick, .{ .Pick = .{ .count = 3, .mode = .very_slow, .items = items } }));
     const found = f.core.last.?.@"Op.Pick";
     try expectEqual(6, found.total);
     try expectEqual(.slow, found.mode.?);
     try expectEqualStrings("x", found.items[0].tags[0]);
     try expectEqual(2, found.items[1].size.?);
 
-    try expectEqualStrings("Home", try f.run(.pick, .{ .count = 1, .note = "n" }));
+    try expectEqualStrings("Home", try f.run(.pick, .{ .Pick = .{ .count = 1, .note = "n" } }));
     const empty = f.core.last.?.@"Op.Pick";
     try expectEqual(.{ 0, 0, null }, .{ empty.items.len, empty.total, empty.mode });
 }
@@ -276,7 +279,7 @@ test "a typed executor gets its request as a struct and returns a struct" {
 test "a struct goes through a typed executor unchanged" {
     const f = try Fixture.create();
     defer f.destroy();
-    const pick: g.Payload = .{
+    const pick: g.Payload = .{ .Pick = .{
         .count = 2,
         .ratio = 0.5,
         .flag = false,
@@ -285,7 +288,7 @@ test "a struct goes through a typed executor unchanged" {
         .where = .{ .x = 1, .label = "l" },
         .sizes = &.{ 1, 2 },
         .modes = &.{.b},
-    };
+    } };
     try expectEqualStrings("Home", try f.run(.run, pick));
     const back = f.core.last.?.@"Op.Run";
     try expectEqual(.{ 2, 0.5, false, .fast }, .{ back.count, back.ratio.?, back.flag.?, back.mode.? });
@@ -301,11 +304,11 @@ test "a typed error carries its data struct; an error without declared data has 
     defer f.destroy();
     try expectEqualStrings(
         "Err: Pick.Conflict, it moved",
-        try f.run(.pick, .{ .count = 1, .where = .{ .x = -1, .label = "there" } }),
+        try f.run(.pick, .{ .Pick = .{ .count = 1, .where = .{ .x = -1, .label = "there" } } }),
     );
     try expectEqualStrings("there", f.core.data.?.@"Pick.Conflict".path);
-    try expectEqualStrings("Home", try f.run(.close, .{}));
-    try expectEqualStrings("Err: Pick.Gone, nothing to pick", try f.run(.pick, .{ .count = 1, .flag = true }));
+    try expectEqualStrings("Home", try f.run(.close, .none));
+    try expectEqualStrings("Err: Pick.Gone, nothing to pick", try f.run(.pick, .{ .Pick = .{ .count = 1, .flag = true } }));
     try expectEqual(null, f.core.data);
 }
 
@@ -316,7 +319,7 @@ test "a typed executor takes a map and returns a type that holds itself" {
         .{ .key = "a", .value = "flat" },
         .{ .key = "b", .value = "deep" },
     };
-    try expectEqualStrings("Home", try f.run(.loose, .{ .value = "x", .labels = labels }));
+    try expectEqualStrings("Home", try f.run(.loose, .{ .Loose = .{ .value = "x", .labels = labels } }));
     const tree = f.core.last.?.@"Op.Loose";
     try expectEqual(3, tree.children.?.len);
     try expectEqual(null, tree.children.?[1].children);
@@ -328,6 +331,6 @@ test "a typed executor routed to another operation fails the request as Internal
     defer f.destroy();
     try expectEqualStrings(
         "Err: Internal, the executor of Op.Run was routed to another operation",
-        try f.run(.plain, .{}),
+        try f.run(.plain, .none),
     );
 }

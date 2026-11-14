@@ -734,16 +734,7 @@ const Emitter = struct {
     }
 
     fn schema(e: Emitter, s: m.Schema) Writer.Error!void {
-        try e.w.print(".{{ .type = {d}", .{s.type});
-        if (s.properties.len != 0) {
-            try e.w.writeAll(", .properties = ");
-            try e.strings(s.properties);
-        }
-        if (s.required.len != 0) {
-            try e.w.writeAll(", .required = ");
-            try e.strings(s.required);
-        }
-        try e.w.writeAll(" }");
+        try e.w.print(".{{ .type = {d} }}", .{s.type});
     }
 };
 
@@ -880,4 +871,51 @@ test "the Zig types point to a type that holds itself and refuse the name types"
         diags.messages.items[0],
     );
     try std.testing.expectEqual(0, out.written().len);
+}
+
+test "Payload has a case for each payload type, once, and refuses a payload type called none" {
+    const machine =
+        \\.format = "ui-machine/1",
+        \\.start = "Main",
+        \\.state = "State",
+        \\.views = { "Main": .{ .kind = "main", .actions = {
+        \\    "a": .{ .do = "stay", .payload = "Id" },
+        \\    "b": .{ .do = "stay", .payload = "Id" },
+        \\    "c": .{ .do = "stay", .payload = "Name" },
+        \\    "d": .{ .do = "stay" },
+        \\} } },
+        \\.operations = {},
+    ;
+    const gpa = std.testing.allocator;
+    var diags: Diagnostics = .init(gpa);
+    defer diags.deinit();
+    var out: Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    const types = "$ = any\nstruct State { ok: bool }\nstruct Id { id: bytes }\nstruct Name { name: ?bytes }";
+    try generate(gpa, .{ .machine = machine, .types = types, .name = "t.ziggy" }, &out.writer, &diags);
+    const expected =
+        \\pub const Payload = union(enum) {
+        \\    none,
+        \\    Id: types.Id,
+        \\    Name: types.Name,
+        \\};
+    ;
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), expected) != null);
+
+    out.clearRetainingCapacity();
+    const named = "$ = any\nstruct State { ok: bool }\nstruct Id { id: bytes }\nstruct Name { name: ?bytes }\n" ++
+        "struct none { n: int }";
+    const refused =
+        \\.format = "ui-machine/1", .start = "Main", .state = "State",
+        \\.views = { "Main": .{ .kind = "main", .actions = { "a": .{ .do = "stay", .payload = "none" } } } },
+        \\.operations = {},
+    ;
+    try std.testing.expectError(
+        error.InvalidMachine,
+        generate(gpa, .{ .machine = refused, .types = named, .name = "t.ziggy" }, &out.writer, &diags),
+    );
+    try std.testing.expectEqualStrings(
+        "the payload type none takes the name of the payload of an action without one",
+        diags.messages.items[0],
+    );
 }

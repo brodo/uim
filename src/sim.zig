@@ -13,8 +13,9 @@
 //! - and those of the project's `World.check`, which may compare the core with
 //!   the fake world.
 //!
-//! The values it sends are made from the machine's types: a payload from the
-//! type of its action, the fields of an edit from the type of its form.
+//! The values it sends are made from the machine's types: a payload is a
+//! value of the type of its action, the fields of an edit one of the type of
+//! its form.
 //!
 //! Everything is driven by one seed, and the core is deterministic. A
 //! `Violation` therefore names the seed and the messages that led to it, and
@@ -48,7 +49,7 @@ pub const Misuse = enum {
     unavailable,
     /// An available action, sent for an older revision.
     stale,
-    /// An available action with a payload field its type doesn't have.
+    /// An available action with a payload of another type than its own.
     payload,
 };
 
@@ -656,20 +657,15 @@ pub fn Simulation(comptime M: type) type {
                 if (shown.actions.len != 0) try kinds.appendSlice(a, &.{ .stale, .payload });
                 if (kinds.items.len == 0) return false;
                 switch (sim.choose(Misuse, kinds.items)) {
-                    .unavailable => return sim.misuse(.unavailable, sim.choose(M.Action, unavailable.items), .{}),
-                    .stale => return sim.misuse(.stale, sim.choose(M.Action, shown.actions), .{}),
+                    .unavailable => return sim.misuse(.unavailable, sim.choose(M.Action, unavailable.items), .none),
+                    .stale => return sim.misuse(.stale, sim.choose(M.Action, shown.actions), .none),
                     .payload => {
-                        // A field of another action's payload.
+                        // No payload for an action that takes one, and another action's for one that takes none.
                         const action = sim.choose(M.Action, shown.actions);
-                        const declared: []const []const u8 =
-                            if (findAction(view, action).?.payload) |s| s.properties else &.{};
-                        var payload: M.Payload = .{};
-                        inline for (@typeInfo(M.Payload).@"struct".field_names) |name| {
-                            if (!containsName(declared, name)) {
-                                const Child = @typeInfo(@FieldType(M.Payload, name)).optional.child;
-                                @field(payload, name) = typed.blank(Child);
-                                return sim.misuse(.payload, action, payload);
-                            }
+                        if (findAction(view, action).?.payload != null) return sim.misuse(.payload, action, .none);
+                        inline for (@typeInfo(M.Payload).@"union".field_names) |name| {
+                            const T = @FieldType(M.Payload, name);
+                            if (T != void) return sim.misuse(.payload, action, @unionInit(M.Payload, name, typed.blank(T)));
                         }
                         return false;
                     },
@@ -722,7 +718,10 @@ pub fn Simulation(comptime M: type) type {
                 try sim.begin(.{ .send = .{ .action = action, .payload = payload } });
                 const ev = try sim.drive(try sim.rt.send(action, payload, shown.revision));
                 const reason = if (ev == .rejected) try a.dupe(u8, ev.rejected.reason) else null;
-                try sim.did(try a.print("send {t} {s}", .{ action, try show(a, payload) }), ev, true);
+                const text = switch (payload) {
+                    inline else => |case| try show(a, case),
+                };
+                try sim.did(try a.print("send {t} {s}", .{ action, text }), ev, true);
                 if (reason) |why|
                     return sim.violate("{t} was available in {t} but rejected: {s}", .{ action, shown.view, why });
                 return true;
@@ -889,20 +888,17 @@ pub fn Simulation(comptime M: type) type {
                 return sim.choose(T, picks);
             }
 
-            /// The payload of an action: the fields of its type, those that
-            /// may be left out only now and then.
+            /// The payload of an action: a value of its type, with the fields
+            /// that may be left out only now and then.
             fn payloadOf(sim: *Simulator, action: *const m.Action, shown: *const Shown) GenError!M.Payload {
-                var payload: M.Payload = .{};
-                const schema = action.payload orelse return payload;
-                inline for (@typeInfo(M.Payload).@"struct".field_names) |name| {
-                    if (containsName(schema.properties, name)) {
-                        if (containsName(schema.required, name) or sim.random().boolean()) {
-                            const Child = @typeInfo(@FieldType(M.Payload, name)).optional.child;
-                            @field(payload, name) = try sim.value(Child, name, shown, 0);
-                        }
+                const schema = action.payload orelse return .none;
+                inline for (@typeInfo(M.Payload).@"union".field_names, Rt.payload_types) |name, of| {
+                    if (of == schema.type) {
+                        const made = try sim.value(@FieldType(M.Payload, name), "", shown, 0);
+                        return @unionInit(M.Payload, name, made);
                     }
                 }
-                return payload;
+                unreachable; // every payload type of an action is a case of `M.Payload`
             }
 
             /// A value of the type `T` for the field `name`. `error.NoValue`

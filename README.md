@@ -83,9 +83,9 @@ The tests:
 `uim-gen <machine.ziggy> <out.zig>` writes a machine as one Zig file, which imports `uim`. It
 reads the types file beside the machine file, `<machine.ziggy>-schema` (format section 1.3).
 Indices in the tables follow the enums, so `@backingInt(View.ChangesView)` is that view's index in
-`machine.views`. The types are in `machine.types`. Each `Schema` names its type, with its field
-names and the ones that aren't `?T`. The C struct of each struct is in the file's namespace `c`,
-and the Zig type names it as `C`. The tables hold no JSON.
+`machine.views`. The types are in `machine.types`. A `Schema` is the index of a type there. The
+C struct of each struct is in the file's namespace `c`, and the Zig type names it as `C`. The
+tables hold no JSON.
 
 The loader runs every check of the format (section 9), so `uim-gen` refuses a machine that has
 one of those problems and prints all it found as `file: location: message`. The checks come in
@@ -129,12 +129,14 @@ const ev = try rt.send(.@"note.open", .{ .id = "n1" }, revision);
   `Outcome` a `M.Result`, and a `Shown` the view's `M.ViewParams` and `M.ViewModel`. `edit` takes a
   `M.Fields`, `notify` a `M.Notification`, `progress` a `M.Progress`, and `slice` returns
   `[]const M.Item`. `State` is the struct `state` names.
-- **Payloads.** `send` takes a `M.Payload`, which has a `?T` field for every payload field of the
-  machine. One that lacks a field the action's payload type requires, or holds a field it doesn't
-  declare, is `rejected`.
+- **Payloads.** `send` takes a `M.Payload`: a union with a case for every type an action names
+  as its payload, and `none` for an action without one, e.g. `.{ .NoteId = .{ .id = "n1" } }`.
+  A payload whose case isn't the type the action declares in the top view is `rejected`; nothing
+  is checked per field. An app core that reads `call.payload` switches on its case.
 - **The context** of an action is a `M.Context`: the top view's params without the dropped ones,
   then the action's constants, then the payload. A view and an operation take the fields they
-  declare from it. A route reads `$.payload` from the payload alone.
+  declare from it. A route reads `$.payload` from the payload alone: `$.payload.x` is `x` of
+  whichever case the payload is, and nothing in a case without it.
 - **The app core.** `App.of(&impl)` takes any type and uses the hooks it declares: `state`,
   `prepare`, `subject`, `apply`, `applyError`, `onProgress`, `viewModel`, `slice`, `edit`,
   `onOpen`, `onClose`, `onExternal`. It needs `state`. It needs `prepare`, `subject` or
@@ -191,7 +193,7 @@ fail or cancel them later.
   the machine declares (text a validator may refuse for a string field), results and
   failures of held requests in any order, progress, cancelling, tasks and changes from outside. It
   also sends what a correct shell wouldn't (an unavailable action, a stale revision, a payload
-  with a field the action doesn't declare) and checks that those are rejected and change nothing.
+  of another type than the action's) and checks that those are rejected and change nothing.
 - **Values.** A value is made from its Zig type: a string is `"sample"`, a number 0 to 5, a
   union any case, a list or a map one to three items, a `?T` there or not, and a struct that
   holds itself ends after a few levels. Nothing reads the constraints in doc comments.
@@ -356,8 +358,9 @@ The generated file also holds the machine's Zig types (`src/gen_zig.zig`):
 - `Failure`, a union of the errors with declared data.
 - `c`: the C struct of every struct of the types file, an `extern struct` of the same name
   (`src/gen_c.zig`). `types.X.C` is `c.X`.
-- `Context` and `Payload`: a `?T` field for every param and payload field name, and for every
-  payload field name (ADR 0025). `actionConstants(view, action)` is an action's constant `params`
+- `Context`: a `?T` field for every param and payload field name (ADR 0025). `Payload`: a union
+  with a case for every type an action names as its payload, called as the type, and `none`
+  (ADR 0031). `actionConstants(view, action)` is an action's constant `params`
   as a `Context`; a name no view or operation declares is left out.
 - The unions the hooks of the app core and the executors take: `ViewParams` and `ViewModel`
   (`union(View)`), `OpParams`, `Request`, `Result`, `Subject` and `Progress`

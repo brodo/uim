@@ -70,6 +70,19 @@ pub fn Runtime(comptime M: type) type {
         /// none of a call, a request or the box of one.
         const has_operations = M.machine.operations.len != 0;
 
+        /// For each case of `M.Payload`, the type it holds, by its index in
+        /// the tables; null for `none`.
+        pub const payload_types: [@typeInfo(M.Payload).@"union".field_names.len]?m.Index = blk: {
+            @setEvalBranchQuota(1_000_000);
+            var out: [@typeInfo(M.Payload).@"union".field_names.len]?m.Index = @splat(null);
+            for (&out, @typeInfo(M.Payload).@"union".field_names) |*index, name| {
+                for (M.machine.types, 0..) |t, i| if (std.mem.eql(u8, t.name, name)) {
+                    index.* = i;
+                };
+            }
+            break :blk out;
+        };
+
         /// The live state the conditions read.
         pub const State = @field(M.types, M.machine.types[M.machine.state.type].name);
 
@@ -437,7 +450,7 @@ pub fn Runtime(comptime M: type) type {
             if (rt.status != .new) return error.AlreadyStarted;
             rt.status = .running;
             rt.begin();
-            return rt.guard(rt.resolveTarget(rt.machine.start, null, .{}, .{}, null));
+            return rt.guard(rt.resolveTarget(rt.machine.start, null, .none, .{}, null));
         }
 
         /// How many views are open.
@@ -470,11 +483,10 @@ pub fn Runtime(comptime M: type) type {
             return if (rt.pending) |p| p.request.call.id == request_id else false;
         }
 
-        /// Delivers a user action. `payload` holds the fields of the action's
-        /// payload type; one that lacks a required field, or holds a field
-        /// the action doesn't declare, is rejected. `revision` is that of the
-        /// `Shown` event the user acted on; an action sent for an older view
-        /// stack is rejected as stale.
+        /// Delivers a user action. `payload` is the case of the type the
+        /// action names as its payload in the top view, or `none`; any other
+        /// case is rejected. `revision` is that of the `Shown` event the user
+        /// acted on; an action sent for an older view stack is rejected as stale.
         pub fn send(rt: *Self, action: M.Action, payload: M.Payload, revision: ?u64) Error!Event {
             if (rt.status == .failed) return .{ .failed = rt.failed };
             if (rt.status != .running) return error.NotRunning;
@@ -709,8 +721,11 @@ pub fn Runtime(comptime M: type) type {
             const info = found orelse
                 return reject(name, try a.print("{t} has no action '{s}'", .{ frame.view, name }));
             if (try rt.unavailableReason(a, info, null)) |reason| return reject(name, reason);
-            if (try payloadProblem(a, info.def.payload, payload)) |problem|
-                return reject(name, try a.print("invalid payload: {s}", .{problem}));
+            const takes: ?m.Index = if (info.def.payload) |schema| schema.type else null;
+            if (payload_types[@backingInt(std.meta.activeTag(payload))] != takes) return reject(name, try a.print(
+                "invalid payload: {s} takes {s}, not {t}",
+                .{ name, if (takes) |t| rt.machine.types[t].name else "none", std.meta.activeTag(payload) },
+            ));
 
             rt.err = null;
             // The top view's params without the dropped ones, then the action's
@@ -746,7 +761,7 @@ pub fn Runtime(comptime M: type) type {
             box.request.call = .{
                 .op = op,
                 .action = null,
-                .payload = .{},
+                .payload = .none,
                 .params = params,
                 .view = frame.view,
                 .stack = try rt.stackViews(ba),
@@ -1339,24 +1354,6 @@ pub fn Runtime(comptime M: type) type {
             return .{ .name = "Internal", .cause = try a.print("{t}", .{e}) };
         }
 
-        /// What is wrong with `payload` as the payload of an action whose
-        /// payload type is `schema`, or null.
-        fn payloadProblem(a: Allocator, schema: ?m.Schema, payload: M.Payload) Allocator.Error!?[]const u8 {
-            inline for (@typeInfo(M.Payload).@"struct".field_names) |name| {
-                const set = @field(payload, name) != null;
-                const declared = if (schema) |s| contains(s.properties, name) else false;
-                if (set and !declared) {
-                    const problem = try a.print("unexpected field \"{s}\"", .{name});
-                    return problem;
-                }
-                if (!set and declared and contains(schema.?.required, name)) {
-                    const problem = try a.print("missing \"{s}\"", .{name});
-                    return problem;
-                }
-            }
-            return null;
-        }
-
         // ---- compiling ----
 
         fn compile(a: Allocator) ![]const []const ActionInfo {
@@ -1409,11 +1406,6 @@ fn voidCase(comptime U: type, tag: anytype) U {
     switch (tag) {
         inline else => |t| return @unionInit(U, @tagName(t), {}),
     }
-}
-
-fn contains(names: []const []const u8, name: []const u8) bool {
-    for (names) |n| if (std.mem.eql(u8, n, name)) return true;
-    return false;
 }
 
 fn errorRoute(routes: []const m.ErrorRoute, name: []const u8) ?m.Target {
