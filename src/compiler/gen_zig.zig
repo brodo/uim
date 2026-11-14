@@ -1,26 +1,27 @@
 //! The Zig types of a machine, in the file `uim-gen` writes: every struct and
-//! union of the types file as a Zig type in the namespace `types`, the
-//! request and result of each operation (`Op`), and the errors with data
-//! (`Failure`). The core and the executors work on these types (ADR 0026).
+//! union of the types file as a Zig type in the namespace `types`, and the
+//! errors with data (`Failure`). The core and the executors work on these
+//! types (ADR 0026).
 //!
 //! - `bytes` is `[]const u8`, `int` `i64`, `float` `f64`, `bool` `bool`
 //! - `[]T` is `[]const T`, and `{:}T` is `[]const uim.machine.Entry(T)`
 //! - `?T` is `?T = null`, or `?*const T = null` where `T` holds the struct
 //!   itself other than through a list or a map
 //! - a union whose cases carry no data is an `enum`
-//! - an operation without a request or result type has `void` there
+//! - a struct names the struct it crosses the C ABI as: `C`, one of the
+//!   namespace `c` (gen_c.zig)
 //!
 //! Next to them (ADR 0025): `Context` and `Payload`, with a `?T` field for
-//! every param and payload field name; the unions the app core's hooks take
-//! and return, one case per view, operation, form, notification kind or list,
-//! `void` for a case without a type; and `actionConstants`, the constant
-//! params of each action as a `Context`.
+//! every param and payload field name; the unions the app core's hooks and
+//! the executors take and return, one case per view, operation, form,
+//! notification kind or list, `void` for a case without a type; and
+//! `actionConstants`, the constant params of each action as a `Context`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 const Value = std.json.Value;
-const m = @import("machine.zig");
+const m = @import("uim").machine;
 const gen_c = @import("gen_c.zig");
 
 pub const Diagnostics = gen_c.Diagnostics;
@@ -29,33 +30,22 @@ pub const Error = gen_c.Error;
 /// Writes the types of `machine` as Zig source, unformatted. On
 /// `error.InvalidMachine` a type takes the name `types`, or a constant param
 /// doesn't fit its type; `diags` says which.
-pub fn emit(arena: Allocator, machine: m.Machine, w: *Writer, diags: *Diagnostics) (Error || Writer.Error)!void {
+pub fn emit(
+    arena: Allocator,
+    machine: m.Machine,
+    form: Value,
+    w: *Writer,
+    diags: *Diagnostics,
+) (Error || Writer.Error)!void {
     // Inside `types` a type is named as `types.X`: a bare `Form` would also be the file's enum.
-    for (machine.types) |t| if (std.mem.eql(u8, t.name, "types")) {
-        try diags.add("the type types takes the name of the namespace of the Zig types", .{});
+    for (machine.types) |t| if (std.mem.eql(u8, t.name, "types") or std.mem.eql(u8, t.name, "c")) {
+        try diags.add("the type {s} takes the name of a namespace of the generated file", .{t.name});
         return error.InvalidMachine;
     };
 
     try w.writeAll(
-        \\/// Each operation: its name, and the types of its request and its result.
-        \\pub const Op = struct {
-        \\
-    );
-    for (machine.operations) |o| {
-        try w.print("/// {s}\npub const {f} = struct {{\npub const name = {f};\n", .{
-            o.name, std.zig.fmtId(o.name), quoted(o.name),
-        });
-        try w.writeAll("pub const Request = ");
-        try schemaType(machine, o.request, w);
-        try w.writeAll(";\npub const Result = ");
-        try schemaType(machine, o.result, w);
-        try w.writeAll(";\n};\n");
-    }
-    try w.writeAll(
-        \\};
-        \\
         \\/// The errors the machine declares data for, each with its data: what
-        \\/// `uim.host.Job.fail` takes. An error without declared data is failed by name.
+        \\/// `Job.fail` of a host takes. An error without declared data is failed by name.
         \\pub const Failure = union(enum) {
         \\
     );
@@ -87,12 +77,15 @@ pub fn emit(arena: Allocator, machine: m.Machine, w: *Writer, diags: *Diagnostic
                     try zigType(machine, f.type, @intCast(i), w);
                     try w.writeAll(if (f.type == .optional) " = null,\n" else ",\n");
                 }
+                try w.print("\n/// The struct a value crosses the C ABI as.\npub const C = c.{f};\n", .{
+                    std.zig.fmtId(t.name),
+                });
                 try w.writeAll("};\n\n");
             },
         }
     }
     try w.writeAll("};\n\n");
-    try emitContext(arena, machine, w, diags);
+    try emitContext(arena, machine, form, w, diags);
     try emitUnions(arena, machine, w);
 }
 
@@ -115,7 +108,13 @@ fn collect(arena: Allocator, machine: m.Machine, names: *Names, schema: ?m.Schem
     }
 }
 
-fn emitContext(arena: Allocator, machine: m.Machine, w: *Writer, diags: *Diagnostics) (Error || Writer.Error)!void {
+fn emitContext(
+    arena: Allocator,
+    machine: m.Machine,
+    form: Value,
+    w: *Writer,
+    diags: *Diagnostics,
+) (Error || Writer.Error)!void {
     var payload: Names = .empty;
     for (machine.views) |v| for (v.actions) |a| try collect(arena, machine, &payload, a.payload);
     for (machine.global) |a| try collect(arena, machine, &payload, a.payload);
@@ -149,15 +148,23 @@ fn emitContext(arena: Allocator, machine: m.Machine, w: *Writer, diags: *Diagnos
         \\pub fn actionConstants(view: ?View, action: usize) Context {
         \\
     );
+    // The constants are in the machine's JSON form, not in its tables.
+    const views = try arena.alloc(?Value, machine.views.len);
     var any = false;
-    for (machine.views) |v| for (v.actions) |a| {
-        any = any or a.params != null;
-    };
-    for (machine.global) |a| any = any or a.params != null;
+    for (views, machine.views) |*actions, v| {
+        actions.* = actionsOf(child(form, "views"), v.name);
+        any = any or hasConstants(machine, v.actions, actions.*);
+    }
+    const global = child(form, "global");
+    any = any or hasConstants(machine, machine.global, global);
     if (!any) return w.writeAll("_ = .{ view, action };\nreturn .{};\n}\n\n");
     try w.writeAll("const v: usize = if (view) |x| @backingInt(x) else machine.views.len;\nreturn switch (v) {\n");
-    for (machine.views, 0..) |v, i| try constantsArm(arena, machine, context, i, v.name, v.actions, w, diags);
-    try constantsArm(arena, machine, context, machine.views.len, "global", machine.global, w, diags);
+    for (machine.views, views, 0..) |v, actions, i| {
+        const arm: Arm = .{ .index = i, .where = v.name, .list = v.actions, .actions = actions };
+        try constantsArm(machine, context, arm, w, diags);
+    }
+    const arm: Arm = .{ .index = machine.views.len, .where = "global", .list = machine.global, .actions = global };
+    try constantsArm(machine, context, arm, w, diags);
     try w.writeAll("else => .{},\n};\n}\n\n");
 }
 
@@ -169,29 +176,54 @@ fn fieldsOf(machine: m.Machine, names: Names, w: *Writer) Writer.Error!void {
     }
 }
 
-fn constantsArm(
-    arena: Allocator,
-    machine: m.Machine,
-    context: Names,
+/// The value of `key` in the object `v`, if there is one.
+fn child(v: ?Value, key: []const u8) ?Value {
+    const obj = v orelse return null;
+    return if (obj == .object) obj.object.get(key) else null;
+}
+
+/// The actions of the view `name`, as the JSON form has them.
+fn actionsOf(views: ?Value, name: []const u8) ?Value {
+    return child(child(views, name), "actions");
+}
+
+/// The constant `params` of `action`, among `actions` of the JSON form.
+fn constantsOf(machine: m.Machine, action: m.Action, actions: ?Value) ?Value {
+    const params = child(child(actions, machine.action_names[action.action]), "params") orelse return null;
+    return if (params == .object) params else null;
+}
+
+fn hasConstants(machine: m.Machine, list: []const m.Action, actions: ?Value) bool {
+    for (list) |a| if (constantsOf(machine, a, actions) != null) return true;
+    return false;
+}
+
+/// The actions of one view, or the global ones: an arm of `actionConstants`.
+const Arm = struct {
     index: usize,
     where: []const u8,
     list: []const m.Action,
+    /// The same actions in the JSON form.
+    actions: ?Value,
+};
+
+fn constantsArm(
+    machine: m.Machine,
+    context: Names,
+    arm: Arm,
     w: *Writer,
     diags: *Diagnostics,
 ) (Error || Writer.Error)!void {
-    for (list) |a| {
-        if (a.params != null) break;
-    } else return;
-    try w.print("{d} => switch (action) {{\n", .{index});
-    for (list, 0..) |a, j| if (a.params) |text| {
-        const parsed = std.json.parseFromSliceLeaky(Value, arena, text, .{}) catch return error.OutOfMemory;
+    if (!hasConstants(machine, arm.list, arm.actions)) return;
+    try w.print("{d} => switch (action) {{\n", .{arm.index});
+    for (arm.list, 0..) |a, j| if (constantsOf(machine, a, arm.actions)) |parsed| {
         try w.print("{d} => .{{", .{j});
         for (parsed.object.keys(), parsed.object.values()) |k, v| {
             const t = context.get(k) orelse continue; // no view or operation declares it, so it is dropped
             try w.print(" .{f} = ", .{std.zig.fmtId(k)});
             if (!try literal(machine, t, v, no_owner, w)) {
                 try diags.add("{s} {s}: the constant {f} for \"{s}\" doesn't fit its type", .{
-                    where, machine.action_names[a.action], std.json.fmt(v, .{}), k,
+                    arm.where, machine.action_names[a.action], std.json.fmt(v, .{}), k,
                 });
                 return error.InvalidMachine;
             }
@@ -210,7 +242,7 @@ fn literal(machine: m.Machine, t: m.Type, v: Value, owner: m.Index, w: *Writer) 
                 try w.writeAll("null");
                 return true;
             }
-            if (holdsByValue(machine, inner.*, owner, 0)) try w.writeByte('&');
+            if (gen_c.holdsByValue(machine, inner.*, owner, 0)) try w.writeByte('&');
             return literal(machine, inner.*, v, owner, w);
         },
         .bytes => if (v == .string) {
@@ -329,6 +361,9 @@ fn emitUnions(arena: Allocator, machine: m.Machine, w: *Writer) (Allocator.Error
         fn subject(o: m.Operation) ?m.Schema {
             return o.subject;
         }
+        fn progress(o: m.Operation) ?m.Schema {
+            return o.progress;
+        }
         fn schema(n: Named) ?m.Schema {
             return n.schema;
         }
@@ -341,6 +376,8 @@ fn emitUnions(arena: Allocator, machine: m.Machine, w: *Writer) (Allocator.Error
     try unionOf("/// The payload of an operation's request.\n", "Request", "Operation", machine, ops, S.request, w);
     try unionOf("/// The result of an operation's request.\n", "Result", "Operation", machine, ops, S.result, w);
     try unionOf("/// What an operation's request acts on.\n", "Subject", "Operation", machine, ops, S.subject, w);
+    const progress_doc = "/// What an operation's request reports progress with.\n";
+    try unionOf(progress_doc, "Progress", "Operation", machine, ops, S.progress, w);
 
     try w.writeAll("/// The fields an edit of a form sends.\npub const Fields = union(");
     try w.writeAll(if (machine.form_names.len == 0) "enum" else "Form");
@@ -377,23 +414,6 @@ fn emitUnions(arena: Allocator, machine: m.Machine, w: *Writer) (Allocator.Error
     try unionOf("/// An item of a list.\n", "Item", "List", machine, lists.items, S.schema, w);
 }
 
-/// Can a value of `t` hold a value of the type `target` other than through a
-/// list or a map? `depth` stops at a cycle that doesn't pass `target`. The
-/// types file has no cycle without a `?T`, a list or a map in it.
-fn holdsByValue(machine: m.Machine, t: m.Type, target: m.Index, depth: usize) bool {
-    if (depth > machine.types.len) return false;
-    return switch (t) {
-        .bytes, .int, .float, .bool, .array, .dict => false,
-        .optional => |inner| holdsByValue(machine, inner.*, target, depth),
-        .named => |i| i == target or switch (machine.types[i].body) {
-            .@"enum" => false,
-            .@"struct" => |fields| for (fields) |f| {
-                if (holdsByValue(machine, f.type, target, depth + 1)) break true;
-            } else false,
-        },
-    };
-}
-
 fn schemaType(machine: m.Machine, schema: ?m.Schema, w: *Writer) Writer.Error!void {
     const s = schema orelse return w.writeAll("void");
     try w.print("types.{f}", .{std.zig.fmtId(machine.types[s.type].name)});
@@ -408,7 +428,7 @@ fn zigType(machine: m.Machine, t: m.Type, owner: m.Index, w: *Writer) Writer.Err
         .bool => try w.writeAll("bool"),
         .named => |i| try w.print("types.{f}", .{std.zig.fmtId(machine.types[i].name)}),
         .optional => |inner| {
-            try w.writeAll(if (holdsByValue(machine, inner.*, owner, 0)) "?*const " else "?");
+            try w.writeAll(if (gen_c.holdsByValue(machine, inner.*, owner, 0)) "?*const " else "?");
             try zigType(machine, inner.*, owner, w);
         },
         .array => |item| {

@@ -14,8 +14,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
-const m = @import("machine.zig");
-const json = @import("json.zig");
+const m = @import("uim").machine;
 const load = @import("load.zig");
 const types_file = @import("types.zig");
 
@@ -508,7 +507,11 @@ fn hasField(fields: []const m.Field, name: []const u8) bool {
 fn isInteger(v: Value) bool {
     return switch (v) {
         .integer => true,
-        .float, .number_string => if (json.number(v)) |x| std.math.isFinite(x) and @floor(x) == x else false,
+        .float => |x| std.math.isFinite(x) and @floor(x) == x,
+        .number_string => |text| if (std.fmt.parseFloat(f64, text)) |x|
+            std.math.isFinite(x) and @floor(x) == x
+        else |_|
+            false,
         else => false,
     };
 }

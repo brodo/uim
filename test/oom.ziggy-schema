@@ -1,0 +1,52 @@
+$ = any
+
+struct State {
+    ok: bool,
+    forms: Forms,
+}
+
+struct Forms {
+    F: ?FormState,
+}
+
+struct FormState {
+    valid: ?bool,
+}
+
+struct Id {
+    /// constraint: minLength 1
+    id: bytes,
+}
+
+struct Title {
+    title: ?bytes,
+    params: ?{:}bytes,
+}
+
+struct Subject {
+    op: bytes,
+}
+
+struct Watched {
+    ok: bool,
+}
+
+struct FFields {
+    name: ?bytes,
+}
+
+struct Row {
+    name: bytes,
+}
+
+struct Done {
+    tags: []bytes,
+}
+
+struct Step {
+    percent: int,
+}
+
+struct Broken {
+    error: bool,
+}

@@ -1,193 +1,64 @@
-//! Running out of memory: every allocation of the loader, the generator and a
-//! runtime session is made to fail once. Each must report `error.OutOfMemory`
-//! and leak nothing.
+//! Running out of memory in the runtime: every allocation of a session on
+//! the machine in oom.ziggy is made to fail once. Each must report
+//! `error.OutOfMemory` and leak nothing.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const Value = std.json.Value;
-const ObjectMap = std.json.ObjectMap;
 const uim = @import("uim");
-const m = uim.machine;
-const rt_mod = uim.runtime;
-const Event = rt_mod.Event;
+const g = @import("oom_machine");
+const Rt = uim.Runtime(g);
+const Event = Rt.Event;
 const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
 
-/// A machine that uses every part of the format.
-const machine_text =
-    \\.format = "ui-machine/1", .start = "Op.Init", .state = "State",
-    \\.errors = {"*": "Err"},
-    \\.notifications = {"watcher": "Watched"},
-    \\.forms = {"F": "FFields"},
-    \\.invariants = {"Sane": .{ .holds = {"Variable": "$.ok", "IsBoolean": true} }},
-    \\.global = {"quit": .{ .do = "quit" }},
-    \\.views = {
-    \\  "Home": .{ .kind = "main", .global = true, .lists = {"rows": "Row"},
-    \\    .viewModel = "Title", .actions = {
-    \\    "open": .{ .do = "Dlg", .payload = "Id" },
-    \\    "load": .{ .do = "Op.Load" }, "sync": .{ .do = "Op.Sync" },
-    \\    "pure": .{ .do = "Op.Pure" }, "bad": .{ .do = "Op.Bad" }} },
-    \\  "Dlg": .{ .kind = "dialog", .form = "F", .params = "Id",
-    \\    .viewModel = "Title",
-    \\    .requires = .{ .holds = {"Variable": "$.ok", "BooleanEquals": true}, .otherwise = "back" },
-    \\    .actions = {"submit": .{ .do = "Pick", .validForm = true }, "close": .{ .do = "back" }} },
-    \\  "Err": .{ .kind = "dialog", .viewModel = "Title", .actions = {"close": .{ .do = "back" }} }},
-    \\.routes = {"Pick": .{
-    \\  .cases = [.{ .when = {"Variable": "$.params.id", "StringMatches": "x*"}, .do = "Op.Save" }],
-    \\  .otherwise = "back" }},
-    \\.operations = {
-    \\  "Op.Init": .{ .then = "Home", .subject = "Subject" },
-    \\  "Op.Save": .{ .then = "back", .cancellable = true, .params = "Id",
-    \\              .subject = "Subject",
-    \\              .result = "Done" },
-    \\  "Op.Load": .{ .then = "stay", .mode = "concurrent", .subject = "Subject" },
-    \\  "Op.Sync": .{ .then = "stay", .mode = "detached", .subject = "Subject" },
-    \\  "Op.Pure": .{ .then = "stay" },
-    \\  "Op.Bad": .{ .then = "stay" },
-    \\  "Op.Tick": .{ .then = "stay", .subject = "Subject" }},
-    \\.tasks = {"Tick": .{ .op = "Op.Tick", .when = {"Variable": "$.ok", "BooleanEquals": true} }}
-;
-
-/// The types of both machines.
-const types =
-    \\$ = any
-    \\
-    \\struct State {
-    \\    ok: bool,
-    \\    forms: Forms,
-    \\}
-    \\
-    \\struct Forms {
-    \\    F: ?FormState,
-    \\}
-    \\
-    \\struct FormState {
-    \\    valid: ?bool,
-    \\}
-    \\
-    \\struct Id {
-    \\    /// constraint: minLength 1
-    \\    id: bytes,
-    \\}
-    \\
-    \\struct Title {
-    \\    title: ?bytes,
-    \\    params: ?{:}bytes,
-    \\}
-    \\
-    \\struct Subject {
-    \\    op: bytes,
-    \\}
-    \\
-    \\struct Watched {
-    \\    ok: bool,
-    \\}
-    \\
-    \\struct FFields {
-    \\    name: ?bytes,
-    \\}
-    \\
-    \\struct Row {
-    \\    name: bytes,
-    \\}
-    \\
-    \\struct Done {}
-    \\
-    \\struct Broken {
-    \\    error: bool,
-    \\}
-;
-
-/// The same machine with mistakes, so that the loader also writes diagnostics.
-const broken_text =
-    \\.format = "ui-machine/1", .start = "Nowhere", .state = "Broken",
-    \\.views = {"home": .{ .kind = "window", .form = "G", .params = {"maxLength": 1},
-    \\  .actions = {"Go": .{ .do = .{ .replace = "back" }, .when = {"Variable": "x"} }} }},
-    \\.operations = {"Op.A": .{ .mode = "slow" }}
-;
-
-fn loadOnce(gpa: Allocator, text: []const u8, valid: bool) !void {
-    var arena: std.heap.ArenaAllocator = .init(gpa);
-    defer arena.deinit();
-    var diags: uim.load.Diagnostics = .init(gpa);
-    defer diags.deinit();
-    if (uim.load.load(arena.allocator(), text, types, "test.ziggy", &diags)) |_| {
-        try expect(valid);
-    } else |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.InvalidMachine => try expect(!valid and diags.messages.items.len > 5),
-    }
-}
-
-test "the loader" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, loadOnce, .{ machine_text, true });
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, loadOnce, .{ broken_text, false });
-}
-
-fn generateOnce(gpa: Allocator) !void {
-    var diags: uim.gen.Diagnostics = .init(gpa);
-    defer diags.deinit();
-    // The caller's writer is not under test: it has memory.
-    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
-    defer out.deinit();
-    try uim.gen.generate(gpa, .{ .machine = machine_text, .types = types, .name = "test.ziggy" }, &out.writer, &diags);
-    try expect(std.mem.indexOf(u8, out.written(), "pub const machine: m.Machine") != null);
-}
-
-test "the generator" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, generateOnce, .{});
-}
-
-/// An app core that allocates in every hook that is given an allocator. Its
-/// own state lives in `arena`, which is not under test.
+/// An app core that allocates in every hook that is given an allocator.
 const App = struct {
-    arena: Allocator,
-    live: Value,
+    ok: bool = true,
 
-    pub fn state(app: *App, a: Allocator) !Value {
-        return uim.json.clone(a, app.live);
+    pub fn state(app: *App, _: Allocator) !g.types.State {
+        return .{ .ok = app.ok, .forms = .{ .F = .{ .valid = true } } };
     }
 
-    pub fn prepare(_: *App, a: Allocator, call: *const rt_mod.OpCall) !rt_mod.Prepared {
-        if (std.mem.eql(u8, call.op_name, "Op.Pure")) return .none;
-        if (std.mem.eql(u8, call.op_name, "Op.Bad"))
-            return .{ .fail = .{ .name = "E.Bad", .cause = try a.dupe(u8, "prepare said no") } };
-        var obj: ObjectMap = .empty;
-        try obj.put(a, "op", .{ .string = try a.dupe(u8, call.op_name) });
-        return .{ .request = .{ .object = obj } };
-    }
-
-    pub fn subject(_: *App, a: Allocator, call: *const rt_mod.OpCall) !Value {
-        var obj: ObjectMap = .empty;
-        try obj.put(a, "op", .{ .string = try a.dupe(u8, call.op_name) });
-        return .{ .object = obj };
-    }
-
-    pub fn viewModel(_: *App, a: Allocator, frame: rt_mod.Frame) !Value {
-        var obj: ObjectMap = .empty;
-        try obj.put(a, "title", .{ .string = try a.dupe(u8, frame.name) });
-        try obj.put(a, "params", try uim.json.clone(a, frame.params));
-        return .{ .object = obj };
-    }
-
-    pub fn slice(_: *App, a: Allocator, _: rt_mod.Frame, list: []const u8, _: usize, limit: usize) !Value {
-        var rows: std.json.Array = try .initCapacity(a, limit);
-        for (0..limit) |_| {
-            var row: ObjectMap = .empty;
-            try row.put(a, "name", .{ .string = try a.dupe(u8, list) });
-            rows.appendAssumeCapacity(.{ .object = row });
+    pub fn prepare(_: *App, a: Allocator, call: *const Rt.OpCall) !Rt.Prepared {
+        switch (call.op) {
+            .@"Op.Pure" => return .none,
+            .@"Op.Bad" => return .{ .fail = .{ .name = "E.Bad", .cause = try a.dupe(u8, "prepare said no") } },
+            inline else => |op| {
+                const request: g.types.Subject = .{ .op = try a.dupe(u8, @tagName(op)) };
+                return .{ .request = @unionInit(g.Request, @tagName(op), request) };
+            },
         }
-        return .{ .array = rows };
     }
 
-    pub fn onExternal(app: *App, _: []const u8, data: Value) !void {
-        try app.live.object.put(app.arena, "ok", data.object.get("ok").?);
+    pub fn subject(_: *App, a: Allocator, call: *const Rt.OpCall) !g.Subject {
+        switch (call.op) {
+            inline .@"Op.Pure", .@"Op.Bad" => |op| return @unionInit(g.Subject, @tagName(op), {}),
+            inline else => |op| return @unionInit(g.Subject, @tagName(op), .{ .op = try a.dupe(u8, @tagName(op)) }),
+        }
+    }
+
+    pub fn viewModel(_: *App, a: Allocator, frame: Rt.Frame) !g.ViewModel {
+        var title: g.types.Title = .{ .title = try a.dupe(u8, @tagName(frame.view)) };
+        if (frame.params == .Dlg) {
+            const entries = try a.alloc(uim.machine.Entry([]const u8), 1);
+            entries[0] = .{ .key = "id", .value = try a.dupe(u8, frame.params.Dlg.id) };
+            title.params = entries;
+        }
+        switch (frame.view) {
+            inline else => |view| return @unionInit(g.ViewModel, @tagName(view), title),
+        }
+    }
+
+    pub fn slice(_: *App, a: Allocator, _: Rt.Frame, list: g.List, _: usize, limit: usize) ![]const g.Item {
+        const rows = try a.alloc(g.Item, limit);
+        for (rows) |*row| row.* = .{ .rows = .{ .name = try a.dupe(u8, @tagName(list)) } };
+        return rows;
+    }
+
+    pub fn onExternal(app: *App, notification: g.Notification) !void {
+        app.ok = notification.watcher.ok;
     }
 };
-
-fn parse(a: Allocator, text: []const u8) !Value {
-    return std.json.parseFromSliceLeaky(Value, a, text, .{});
-}
 
 fn expectEvent(tag: std.meta.Tag(Event), ev: Event) !void {
     if (ev == .failed) std.debug.print("failed: {s}: {s}\n", .{ ev.failed.name, ev.failed.cause });
@@ -195,24 +66,15 @@ fn expectEvent(tag: std.meta.Tag(Event), ev: Event) !void {
     try expectEqual(tag, std.meta.activeTag(ev));
 }
 
-fn expectView(name: []const u8, ev: Event) !void {
+fn expectView(view: g.View, ev: Event) !void {
     try expectEvent(.shown, ev);
-    try std.testing.expectEqualStrings(name, ev.shown.view);
+    try expectEqual(view, ev.shown.view);
 }
 
 /// A session that goes through every kind of message. `gpa` is the runtime's allocator.
-fn session(gpa: Allocator, machine: *const m.Machine) !void {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var app: App = .{
-        .arena = arena,
-        .live = try parse(arena, "{\"ok\": true, \"forms\": {\"F\": {\"valid\": true}}}"),
-    };
-    const empty = try parse(arena, "{}");
-    const id = try parse(arena, "{\"id\": \"x1\"}");
-
-    const rt = try uim.Runtime.create(gpa, machine, uim.App.of(&app), .{ .check_app = true });
+fn session(gpa: Allocator) !void {
+    var app: App = .{};
+    const rt = try Rt.create(gpa, .of(&app), .{});
     defer rt.destroy();
     // Whatever ran out of memory, the runtime can still be asked and destroyed.
     errdefer {
@@ -224,61 +86,60 @@ fn session(gpa: Allocator, machine: *const m.Machine) !void {
     // A blocking start, then a dialog with params and a form.
     var ev = try rt.start();
     try expectEvent(.requested, ev);
-    try expectView("Home", try rt.resolve(ev.requested.call.id, .{ .result = empty }));
-    try expectView("Dlg", try rt.send("open", id, null));
-    try expectView("Dlg", try rt.edit("F", try parse(arena, "{\"name\": \"a\"}"), null));
-    try expect(try rt.isAvailable("submit"));
+    try expectView(.Home, try rt.resolve(ev.requested.call.id, .{ .result = .{ .@"Op.Init" = {} } }));
+    try expectView(.Dlg, try rt.send(.open, .{ .id = "x1" }, null));
+    try expectView(.Dlg, try rt.edit(.{ .F = .{ .name = "a" } }, null));
+    try expect(try rt.isAvailable(.submit));
     try expectEqual(0, (try rt.violatedInvariants()).len);
 
-    // A route to a blocking, cancellable operation with params and a result schema.
-    ev = try rt.send("submit", null, null);
+    // A route to a blocking, cancellable operation with params, progress and a result.
+    ev = try rt.send(.submit, .{}, null);
     try expectEvent(.requested, ev);
     const save = ev.requested.call.id;
-    try expectView("Dlg", try rt.progress(save, .null));
+    try expectView(.Dlg, try rt.progress(save, .{ .@"Op.Save" = .{ .percent = 50 } }));
     try expect(try rt.cancel(save) != null);
-    try expectEvent(.rejected, try rt.send("close", null, null)); // busy
-    try expectView("Home", try rt.resolve(save, .{ .result = empty }));
+    try expectEvent(.rejected, try rt.send(.close, .{}, null)); // busy
+    try expectView(.Home, try rt.resolve(save, .{ .result = .{ .@"Op.Save" = .{ .tags = &.{ "a", "b" } } } }));
 
     // A concurrent operation, replaced by a newer request for it.
-    try expectView("Home", try rt.send("load", null, null));
-    try expectView("Home", try rt.send("load", null, null));
+    try expectView(.Home, try rt.send(.load, .{}, null));
+    try expectView(.Home, try rt.send(.load, .{}, null));
     var started = try rt.takeStarted();
     try expectEqual(1, started.len);
-    try expectView("Home", try rt.resolve(started[0].call.id, .{ .result = empty }));
+    try expectView(.Home, try rt.resolve(started[0].call.id, .{ .result = .{ .@"Op.Load" = {} } }));
 
-    // A detached operation that fails and follows the error route.
-    try expectView("Home", try rt.send("sync", null, null));
+    // A detached operation that fails with data and follows the error route.
+    try expectView(.Home, try rt.send(.sync, .{}, null));
     started = try rt.takeStarted();
     try expectEqual(1, started.len);
-    const failure: rt_mod.Outcome = .{ .failure = .{ .name = "E.Net", .cause = "offline" } };
-    try expectView("Err", try rt.resolve(started[0].call.id, failure));
-    try expectView("Home", try rt.send("close", null, null));
+    const failure: Rt.Outcome = .{ .failure = .{
+        .name = "E.Net",
+        .cause = "offline",
+        .data = .{ .@"E.Net" = .{ .op = "sync" } },
+    } };
+    try expectView(.Err, try rt.resolve(started[0].call.id, failure));
+    try expectView(.Home, try rt.send(.close, .{}, null));
 
     // A task, an operation without a request, and one that fails in `prepare`.
-    ev = try rt.startTask(0);
+    ev = try rt.startTask(.Tick);
     try expectEvent(.requested, ev);
-    try expectView("Home", try rt.resolve(ev.requested.call.id, .{ .result = empty }));
-    try expectView("Home", try rt.send("pure", null, null));
-    try expectView("Err", try rt.send("bad", null, null));
-    try expectView("Err", try rt.refresh());
-    try expectView("Home", try rt.send("close", null, null));
+    try expectView(.Home, try rt.resolve(ev.requested.call.id, .{ .result = .{ .@"Op.Tick" = {} } }));
+    try expectView(.Home, try rt.send(.pure, .{}, null));
+    try expectView(.Err, try rt.send(.bad, .{}, null));
+    try expectView(.Err, try rt.refresh());
+    try expectView(.Home, try rt.send(.close, .{}, null));
 
     // A view that loses its ground, a slice, rejections, and the end.
-    try expectView("Dlg", try rt.send("open", id, null));
-    try expectView("Home", try rt.notify("watcher", try parse(arena, "{\"ok\": false}")));
-    try expectEqual(3, (try rt.slice("rows", 0, 3, null)).?.array.items.len);
-    try expectEvent(.rejected, try rt.send("nope", null, null));
-    try expectEvent(.rejected, try rt.send("load", null, 0));
-    try expectEvent(.rejected, try rt.send("open", empty, null)); // the payload lacks "id"
-    try expectEvent(.rejected, try rt.startTask(0)); // its `when` no longer holds
-    try expectEvent(.finished, try rt.send("quit", null, null));
+    try expectView(.Dlg, try rt.send(.open, .{ .id = "x1" }, null));
+    try expectView(.Home, try rt.notify(.{ .watcher = .{ .ok = false } }));
+    try expectEqual(3, (try rt.slice(.rows, 0, 3, null)).?.len);
+    try expectEvent(.rejected, try rt.send(.load, .{}, 0));
+    try expectEvent(.rejected, try rt.send(.open, .{}, null)); // the payload lacks "id"
+    try expectEvent(.rejected, try rt.send(.submit, .{}, null)); // Home has no such action
+    try expectEvent(.rejected, try rt.startTask(.Tick)); // its `when` no longer holds
+    try expectEvent(.finished, try rt.send(.quit, .{}, null));
 }
 
 test "a runtime session" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    var diags: uim.load.Diagnostics = .init(std.testing.allocator);
-    defer diags.deinit();
-    const machine = try uim.load.load(arena.allocator(), machine_text, types, "test.ziggy", &diags);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, session, .{&machine});
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, session, .{});
 }

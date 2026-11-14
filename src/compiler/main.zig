@@ -11,7 +11,7 @@
 //! rather than as a struct. `--schema` gives the JSON a root `$schema`.
 
 const std = @import("std");
-const gen = @import("uim").gen;
+const gen = @import("compiler").gen;
 
 const usage =
     \\usage: uim-gen <machine.ziggy> <out.zig>
@@ -73,8 +73,6 @@ pub fn main(init: std.process.Init) !u8 {
 
     var diags: gen.Diagnostics = .init(gpa);
     defer diags.deinit();
-    var notes: gen.Diagnostics = .init(gpa);
-    defer notes.deinit();
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
 
@@ -82,7 +80,7 @@ pub fn main(init: std.process.Init) !u8 {
     const result = if (json)
         gen.generateJson(gpa, source, schema, &out.writer, &diags)
     else if (header)
-        gen.generateHeader(gpa, source, prefix.?, &out.writer, &diags, &notes)
+        gen.generateHeader(gpa, source, prefix.?, &out.writer, &diags)
     else
         gen.generate(gpa, source, &out.writer, &diags);
     result catch |err| switch (err) {
@@ -94,7 +92,6 @@ pub fn main(init: std.process.Init) !u8 {
         else => return err,
     };
 
-    for (notes.messages.items) |msg| std.debug.print("uim-gen: note: JSON text: {s}\n", .{msg});
     try cwd.writeFile(io, .{ .sub_path = out_path, .data = out.written() });
     return 0;
 }

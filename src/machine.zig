@@ -7,10 +7,8 @@
 //! enums have the same order, so `@backingInt(View.X)` is the index of view X.
 //!
 //! The values a machine describes have types from the Ziggy schema file beside
-//! the machine file (`Machine.types`). Each `Schema` names one of them and
-//! carries the JSON Schema made from it, which the runtime checks values with.
-
-const cstruct = @import("cstruct.zig");
+//! the machine file (`Machine.types`). Each `Schema` names one of them. The
+//! generated file has the same types as Zig types, which the runtime works on.
 
 pub const Index = u16;
 
@@ -43,10 +41,6 @@ pub const Machine = struct {
     form_fields: []const ?Schema,
     /// The type of the live state.
     state: Schema,
-    /// The JSON Schema of every type, by name, as one JSON object: the
-    /// machine's `$defs`. Every schema is a `$ref` into them, such as
-    /// `#/$defs/Path`.
-    defs: []const u8,
     /// The structs and unions of the types file, in its order. `Schema.type`
     /// and `Type.named` are indices into it.
     types: []const TypeDef = &.{},
@@ -81,7 +75,8 @@ pub const Type = union(enum) {
 /// A struct or union of the types file.
 pub const TypeDef = struct {
     name: []const u8,
-    /// Its doc comment, line by line, without the slashes.
+    /// Its doc comment, line by line, without the slashes. The compiler
+    /// keeps it; the tables of a generated file have none.
     doc: []const []const u8 = &.{},
     body: union(enum) {
         @"struct": []const Field,
@@ -93,7 +88,7 @@ pub const TypeDef = struct {
 pub const Field = struct {
     name: []const u8,
     type: Type,
-    /// Its doc comment, line by line, without the slashes.
+    /// Its doc comment, as `TypeDef.doc`.
     doc: []const []const u8 = &.{},
 };
 
@@ -152,8 +147,6 @@ pub const Action = struct {
     when: ?Condition = null,
     valid_form: bool = false,
     payload: ?Schema = null,
-    /// Constant params added to the action's context, as a JSON object.
-    params: ?[]const u8 = null,
     drop: []const []const u8 = &.{},
 };
 
@@ -181,6 +174,9 @@ pub const Operation = struct {
     result: ?Schema = null,
     /// The schema of the subject of its request. Without it the subject is null.
     subject: ?Schema = null,
+    /// The type of the data its request reports progress with. Without it a
+    /// progress report carries none.
+    progress: ?Schema = null,
 };
 
 pub const Task = struct {
@@ -217,20 +213,14 @@ pub const Target = union(enum) {
     replace: *const Target,
 };
 
-/// A type the machine names, with its JSON Schema, kept as JSON text for the
-/// runtime's validator, and what the runtime needs most often taken out of it.
+/// A type the machine names, and what the runtime asks of it most often.
 pub const Schema = struct {
     /// The struct or union, by its index in `Machine.types`.
     type: Index,
-    /// `{"$ref": "#/$defs/<name>"}`.
-    json: []const u8,
-    /// Property names of an object schema (after resolving a top-level `$ref`).
+    /// The names of a struct's fields.
     properties: []const []const u8 = &.{},
+    /// Those that aren't `?T`.
     required: []const []const u8 = &.{},
-    /// The C struct its values cross the C ABI as. Null if they cross as JSON
-    /// text: the type is outside what `uim-gen` makes structs of, or the
-    /// machine was loaded rather than generated.
-    layout: ?*const cstruct.Struct = null,
 };
 
 pub const Condition = union(enum) {

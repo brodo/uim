@@ -13,7 +13,7 @@ const ObjectMap = std.json.ObjectMap;
 const ziggy = @import("ziggy");
 const Ast = ziggy.schema.Ast;
 const Tokenizer = ziggy.schema.Tokenizer;
-const m = @import("machine.zig");
+const m = @import("uim").machine;
 const load = @import("load.zig");
 
 pub const Error = error{ InvalidMachine, OutOfMemory };
@@ -129,8 +129,8 @@ const Parser = struct {
                 };
                 break :blk .{ .named = index };
             },
-            .slice_sigil, .opt_slice_sigil => .{ .array = try p.box(try p.typeExpr(it, loc)) },
-            .dict_sigil, .opt_dict_sigil => .{ .dict = try p.box(try p.typeExpr(it, loc)) },
+            .slice_sigil, .opt_slice_sigil => .{ .array = try p.box(try p.itemType("an item of a list", it, loc)) },
+            .dict_sigil, .opt_dict_sigil => .{ .dict = try p.box(try p.itemType("a value of a map", it, loc)) },
             else => {
                 try p.fail("expected a type", .{}, tok.loc);
                 return .bytes;
@@ -147,6 +147,25 @@ const Parser = struct {
             => .{ .optional = try p.box(inner) },
             else => inner,
         };
+    }
+
+    /// The type of the items of a list or of the values of a map: one that
+    /// has a C layout there.
+    fn itemType(
+        p: *Parser,
+        comptime what: []const u8,
+        it: *Tokenizer,
+        loc: Tokenizer.Token.Loc,
+    ) Allocator.Error!m.Type {
+        var peek = it.*;
+        const at = peek.next(p.src).loc;
+        const t = try p.typeExpr(it, loc);
+        switch (t) {
+            .bytes, .int, .float, .bool, .named => {},
+            .optional, .array, .dict => try p.fail(what ++ " is bytes, int, float, bool or a type by its name; " ++
+                "a ?T, a list or a map there has no C layout, so give it a struct of its own", .{}, at),
+        }
+        return t;
     }
 
     fn box(p: *Parser, t: m.Type) Allocator.Error!*const m.Type {
@@ -369,6 +388,26 @@ test "refuses nested types and unions whose cases carry data" {
         "t.ziggy-schema:4:12: declare Inner at the top level; every type needs a name of its own",
         "t.ziggy-schema:3:10: no type is called Inner",
         "t.ziggy-schema:6:14: the case a of U carries data; a union whose cases carry data has no C layout yet",
+    };
+    try std.testing.expectEqual(expected.len, diags.messages.items.len);
+    for (expected, diags.messages.items) |e, got| try std.testing.expectEqualStrings(e, got);
+}
+
+test "refuses lists and maps of what has no C layout" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    var diags: load.Diagnostics = .init(std.testing.allocator);
+    defer diags.deinit();
+    const text = "$ = any\nstruct A { a: [][]int, b: []?A, c: {:}[]int, d: ?[]{:}int, ok: ?{:}A, fine: []A }";
+    try std.testing.expectError(error.InvalidMachine, parse(arena_state.allocator(), text, "t.ziggy-schema", &diags));
+    const item = "an item of a list is bytes, int, float, bool or a type by its name; ";
+    const value = "a value of a map is bytes, int, float, bool or a type by its name; ";
+    const rest = "a ?T, a list or a map there has no C layout, so give it a struct of its own";
+    const expected = [_][]const u8{
+        "t.ziggy-schema:2:17: " ++ item ++ rest,
+        "t.ziggy-schema:2:29: " ++ item ++ rest,
+        "t.ziggy-schema:2:39: " ++ value ++ rest,
+        "t.ziggy-schema:2:52: " ++ item ++ rest,
     };
     try std.testing.expectEqual(expected.len, diags.messages.items.len);
     for (expected, diags.messages.items) |e, got| try std.testing.expectEqualStrings(e, got);

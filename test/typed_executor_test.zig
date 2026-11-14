@@ -1,22 +1,19 @@
 //! The Zig types `uim-gen` writes for the machine in typed.ziggy, and
-//! executors written on them that run through a `Host`: the payload of a job
-//! parsed into the request struct, and the result and the data of a typed
-//! error turned back into values, with maps, a type that holds itself and
-//! operations without a type.
+//! executors written on them that run through a `Host`: a job's request is
+//! the struct of its operation, and so are its result and the data of a
+//! typed error, with maps, a type that holds itself and operations without
+//! a type.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const Value = std.json.Value;
-const ObjectMap = std.json.ObjectMap;
 const uim = @import("uim");
 const m = uim.machine;
-const rt_mod = uim.runtime;
-const Host = uim.Host;
-const Job = uim.host.Job;
-const Executor = uim.host.Executor;
 const g = @import("typed_machine");
 const t = g.types;
+const Rt = uim.Runtime(g);
+const Host = uim.Host(g);
+const Job = Host.Job;
 const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
 const expectEqualStrings = std.testing.expectEqualStrings;
@@ -31,17 +28,15 @@ fn hasDefault(comptime T: type, comptime field: []const u8) bool {
     @compileError("no field " ++ field);
 }
 
-test "a request, a result and error data are the C structs, in Zig types" {
-    const pick = g.Op.@"Op.Pick";
-    try expectEqualStrings("Op.Pick", pick.name);
-    try expectEqual(t.Pick, pick.Request);
-    try expectEqual(t.Found, pick.Result);
-    try expectEqual(t.Pick, g.Op.@"Op.Run".Result);
+test "a request, a result and error data are Zig structs, named as the C structs are" {
+    try expectEqual(t.Pick, @FieldType(g.Request, "Op.Pick"));
+    try expectEqual(t.Found, @FieldType(g.Result, "Op.Pick"));
+    try expectEqual(t.Pick, @FieldType(g.Result, "Op.Run"));
     try expectEqual(t.Path, @FieldType(g.Failure, "Pick.Conflict"));
-    // Named as the C structs are, field by field.
     inline for (.{ "Pick", "Item", "Path", "Found" }) |name| {
         const c_struct = @field(g.c, name);
         const zig_struct = @field(t, name);
+        try expectEqual(c_struct, zig_struct.C);
         inline for (@typeInfo(zig_struct).@"struct".field_names) |field| try expect(@hasField(c_struct, field));
     }
 
@@ -64,12 +59,13 @@ test "a request, a result and error data are the C structs, in Zig types" {
 }
 
 test "maps, types that hold themselves, unions and no type" {
-    try expectEqual(t.Loose, g.Op.@"Op.Loose".Request);
+    try expectEqual(t.Loose, @FieldType(g.Request, "Op.Loose"));
     try expectEqual(?[]const m.Entry([]const u8), @FieldType(t.Loose, "labels"));
-    try expectEqual(t.Tree, g.Op.@"Op.Loose".Result);
+    try expectEqual(t.Tree, @FieldType(g.Result, "Op.Loose"));
     try expectEqual(?[]const t.Tree, @FieldType(t.Tree, "children"));
-    try expectEqual(void, g.Op.@"Op.Plain".Request);
-    try expectEqual(void, g.Op.@"Op.Plain".Result);
+    try expectEqual(?*const t.Chain, @FieldType(t.Chain, "next"));
+    try expectEqual(void, @FieldType(g.Request, "Op.Plain"));
+    try expectEqual(void, @FieldType(g.Result, "Op.Plain"));
     try expectEqual(t.Oddity, @FieldType(g.Failure, "Pick.Odd"));
 }
 
@@ -77,7 +73,7 @@ test "maps, types that hold themselves, unions and no type" {
 
 /// Runs `Op.Pick` on the generated types.
 const Picker = struct {
-    pub fn run(_: *Picker, job: *Job, request: g.Op.@"Op.Pick".Request) !g.Op.@"Op.Pick".Result {
+    pub fn run(_: *Picker, job: *Job, request: t.Pick) !t.Found {
         if (request.where) |where| if (where.x < 0)
             return job.fail(g.Failure{ .@"Pick.Conflict" = .{ .path = where.label orelse "?" } }, "it moved");
         if (request.flag orelse false) return job.fail("Pick.Gone", "nothing to pick");
@@ -95,7 +91,7 @@ const Picker = struct {
 
 /// Runs `Op.Run`: its result is the request it was handed.
 const Echo = struct {
-    pub fn run(_: *Echo, _: *Job, request: g.Op.@"Op.Run".Request) !g.Op.@"Op.Run".Result {
+    pub fn run(_: *Echo, _: *Job, request: t.Pick) !t.Pick {
         return request;
     }
 };
@@ -103,7 +99,7 @@ const Echo = struct {
 /// Runs `Op.Loose`, whose request holds a map and whose result holds itself:
 /// a tree with a child for the value and one for each label.
 const Grower = struct {
-    pub fn run(_: *Grower, job: *Job, request: g.Op.@"Op.Loose".Request) !g.Op.@"Op.Loose".Result {
+    pub fn run(_: *Grower, job: *Job, request: t.Loose) !t.Tree {
         const labels = request.labels orelse &.{};
         const children = try job.arena.alloc(t.Tree, 1 + labels.len);
         for (children, 0..) |*child, i| child.* = if (i == 0 or !std.mem.eql(u8, labels[i - 1].value, "deep"))
@@ -115,40 +111,46 @@ const Grower = struct {
 };
 
 /// The app core: an operation requests what its action was sent with, and
-/// the view model is the last result, or the data of the last error.
+/// keeps the last result, or the data of the last error.
 const Core = struct {
     arena: Allocator,
-    last: Value = .null,
+    last: ?g.Result = null,
+    data: ?g.Failure = null,
 
-    pub fn prepare(_: *Core, a: Allocator, call: *const rt_mod.OpCall) !rt_mod.Prepared {
-        return .{ .request = try uim.json.clone(a, call.payload) };
+    pub fn state(_: *Core, _: Allocator) !t.State {
+        return .{};
     }
 
-    pub fn apply(c: *Core, _: *const rt_mod.OpCall, result: Value) !void {
-        c.last = try uim.json.clone(c.arena, result);
+    pub fn prepare(_: *Core, _: Allocator, call: *const Rt.OpCall) !Rt.Prepared {
+        return .{ .request = uim.typed.pickCase(g.Request, call.op, call.payload) orelse return error.MissingField };
     }
 
-    pub fn applyError(c: *Core, _: *const rt_mod.OpCall, err: rt_mod.OpError) !void {
-        c.last = try uim.json.clone(c.arena, err.data);
+    pub fn apply(c: *Core, _: *const Rt.OpCall, result: ?g.Result) !void {
+        c.last = try uim.typed.clone(c.arena, result);
+    }
+
+    pub fn applyError(c: *Core, _: *const Rt.OpCall, err: Rt.OpError) !void {
+        c.last = null;
+        c.data = try uim.typed.clone(c.arena, err.data);
     }
 
     /// Op.Pick acts on a path; the other operations name no subject.
-    pub fn subject(_: *Core, a: Allocator, call: *const rt_mod.OpCall) !Value {
-        if (!std.mem.eql(u8, call.op_name, "Op.Pick")) return .null;
-        var obj: ObjectMap = .empty;
-        try obj.put(a, "path", .{ .string = "here" });
-        return .{ .object = obj };
+    pub fn subject(_: *Core, _: Allocator, call: *const Rt.OpCall) !g.Subject {
+        switch (call.op) {
+            .@"Op.Pick" => return .{ .@"Op.Pick" = .{ .path = "here" } },
+            inline else => |op| return @unionInit(g.Subject, @tagName(op), {}),
+        }
     }
 
-    /// The last outcome as JSON text, or nothing before the first.
-    pub fn viewModel(c: *Core, a: Allocator, _: rt_mod.Frame) !Value {
-        var obj: ObjectMap = .empty;
-        if (c.last != .null) try obj.put(a, "last", .{ .string = try std.json.Stringify.valueAlloc(a, c.last, .{}) });
-        return .{ .object = obj };
+    pub fn viewModel(_: *Core, _: Allocator, frame: Rt.Frame) !g.ViewModel {
+        switch (frame.view) {
+            inline else => |view| return @unionInit(g.ViewModel, @tagName(view), .{}),
+        }
     }
 };
 
-/// The views shown, as JSON text, for the test thread.
+/// The views shown, as text, for the test thread: `<view>`, or
+/// `<view>: <error>, <cause>` for one an error led to.
 const Recorder = struct {
     gpa: Allocator,
     io: Io,
@@ -163,7 +165,7 @@ const Recorder = struct {
         r.* = undefined;
     }
 
-    fn onEvent(ctx: ?*anyopaque, event: rt_mod.Event) void {
+    fn onEvent(ctx: ?*anyopaque, event: Rt.Event) void {
         const r: *Recorder = @ptrCast(@alignCast(ctx.?));
         const shown = switch (event) {
             .shown => |s| s,
@@ -173,41 +175,27 @@ const Recorder = struct {
             },
             else => return,
         };
-        // The view model holds the last outcome as text.
-        var arena: std.heap.ArenaAllocator = .init(r.gpa);
-        defer arena.deinit();
-        const last = shown.view_model.object.get("last");
-        const model: Value = if (last) |l|
-            std.json.parseFromSliceLeaky(Value, arena.allocator(), l.string, .{}) catch @panic("not JSON")
+        // The core is busy: the view comes again when the operation is done.
+        if (shown.busy != null) return;
+        const text = if (shown.@"error") |e|
+            r.gpa.print("{t}: {s}, {s}", .{ shown.view, e.name, e.cause })
         else
-            .null;
-        const text = std.json.Stringify.valueAlloc(r.gpa, .{
-            .view = shown.view,
-            .busy = shown.busy,
-            .@"error" = if (shown.@"error") |e| e.name else null,
-            .cause = if (shown.@"error") |e| e.cause else null,
-            .model = model,
-        }, .{}) catch @panic("out of memory");
+            r.gpa.print("{t}", .{shown.view});
         r.mutex.lockUncancelable(r.io);
-        r.shown.append(r.gpa, text) catch @panic("out of memory");
+        r.shown.append(r.gpa, text catch @panic("out of memory")) catch @panic("out of memory");
         r.mutex.unlock(r.io);
         r.changed.broadcast(r.io);
     }
 
     const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } };
 
-    /// The next view shown that the core isn't busy in; views before it are skipped.
+    /// The next view shown that the core isn't busy in.
     fn next(r: *Recorder) ![]const u8 {
         r.mutex.lockUncancelable(r.io);
         defer r.mutex.unlock(r.io);
-        while (true) {
-            while (r.cursor < r.shown.items.len) {
-                const text = r.shown.items[r.cursor];
-                r.cursor += 1;
-                if (std.mem.indexOf(u8, text, "\"busy\":null") != null) return text;
-            }
-            try r.changed.waitTimeout(r.io, &r.mutex, timeout);
-        }
+        while (r.cursor == r.shown.items.len) try r.changed.waitTimeout(r.io, &r.mutex, timeout);
+        r.cursor += 1;
+        return r.shown.items[r.cursor - 1];
     }
 };
 
@@ -218,7 +206,7 @@ const Fixture = struct {
     echo: Echo = .{},
     grower: Grower = .{},
     recorder: Recorder,
-    rt: *uim.Runtime,
+    rt: *Rt,
     host: *Host,
 
     fn create() !*Fixture {
@@ -235,13 +223,15 @@ const Fixture = struct {
         };
         f.core = .{ .arena = f.arena.allocator() };
         errdefer f.arena.deinit();
-        f.rt = try uim.Runtime.create(gpa, &g.machine, uim.App.of(&f.core), .{ .check_app = true });
+        f.rt = try Rt.create(gpa, .of(&f.core), .{});
         errdefer f.rt.destroy();
         f.host = try Host.create(gpa, io, f.rt, .{
             .routes = &.{
-                .{ .op = g.Op.@"Op.Pick".name, .executor = .typed(g.Op.@"Op.Pick", &f.picker) },
-                .{ .op = g.Op.@"Op.Run".name, .executor = .typed(g.Op.@"Op.Run", &f.echo) },
-                .{ .op = g.Op.@"Op.Loose".name, .executor = .typed(g.Op.@"Op.Loose", &f.grower) },
+                .{ .op = .@"Op.Pick", .executor = .typed(.@"Op.Pick", &f.picker) },
+                .{ .op = .@"Op.Run", .executor = .typed(.@"Op.Run", &f.echo) },
+                .{ .op = .@"Op.Loose", .executor = .typed(.@"Op.Loose", &f.grower) },
+                // Routed to the wrong operation.
+                .{ .op = .@"Op.Plain", .executor = .typed(.@"Op.Run", &f.echo) },
             },
             .ctx = &f.recorder,
             .onEvent = Recorder.onEvent,
@@ -261,8 +251,8 @@ const Fixture = struct {
     }
 
     /// Sends `action` with `payload` and returns the view shown once the operation is done.
-    fn run(f: *Fixture, action: []const u8, payload: []const u8) ![]const u8 {
-        try f.host.send(action, .{ .text = payload }, null);
+    fn run(f: *Fixture, action: g.Action, payload: g.Payload) ![]const u8 {
+        try f.host.send(action, payload, null);
         return f.recorder.next();
     }
 };
@@ -270,54 +260,74 @@ const Fixture = struct {
 test "a typed executor gets its request as a struct and returns a struct" {
     const f = try Fixture.create();
     defer f.destroy();
-    try expectEqualStrings(
-        "{\"view\":\"Home\",\"busy\":null,\"error\":null,\"cause\":null,\"model\":" ++
-            "{\"items\":[{\"name\":\"a\",\"tags\":[\"x\"]},{\"name\":\"b\",\"tags\":[],\"size\":2}]," ++
-            "\"total\":6,\"mode\":\"slow\"}}",
-        try f.run("pick", "{\"count\":3,\"note\":null,\"mode\":\"very_slow\"," ++
-            "\"items\":[{\"name\":\"a\",\"tags\":[\"x\"]},{\"name\":\"b\",\"tags\":[],\"size\":2}]}"),
-    );
-    // A property that is absent is left out of the result.
-    try expectEqualStrings(
-        "{\"view\":\"Home\",\"busy\":null,\"error\":null,\"cause\":null,\"model\":{\"items\":[],\"total\":0}}",
-        try f.run("pick", "{\"count\":1,\"note\":\"n\"}"),
-    );
+    const items: []const t.Item = &.{ .{ .name = "a", .tags = &.{"x"} }, .{ .name = "b", .tags = &.{}, .size = 2 } };
+    try expectEqualStrings("Home", try f.run(.pick, .{ .count = 3, .mode = .very_slow, .items = items }));
+    const found = f.core.last.?.@"Op.Pick";
+    try expectEqual(6, found.total);
+    try expectEqual(.slow, found.mode.?);
+    try expectEqualStrings("x", found.items[0].tags[0]);
+    try expectEqual(2, found.items[1].size.?);
+
+    try expectEqualStrings("Home", try f.run(.pick, .{ .count = 1, .note = "n" }));
+    const empty = f.core.last.?.@"Op.Pick";
+    try expectEqual(.{ 0, 0, null }, .{ empty.items.len, empty.total, empty.mode });
 }
 
 test "a struct goes through a typed executor unchanged" {
     const f = try Fixture.create();
     defer f.destroy();
-    const pick = "{\"count\":2,\"ratio\":0.5,\"flag\":false,\"mode\":\"fast\"," ++
-        "\"items\":[{\"name\":\"a\",\"tags\":[]}],\"where\":{\"x\":1,\"label\":\"l\"}," ++
-        "\"sizes\":[1,2],\"modes\":[\"b\"]}";
-    try expectEqualStrings(
-        "{\"view\":\"Home\",\"busy\":null,\"error\":null,\"cause\":null,\"model\":" ++ pick ++ "}",
-        try f.run("run", pick),
-    );
+    const pick: g.Payload = .{
+        .count = 2,
+        .ratio = 0.5,
+        .flag = false,
+        .mode = .fast,
+        .items = &.{.{ .name = "a", .tags = &.{} }},
+        .where = .{ .x = 1, .label = "l" },
+        .sizes = &.{ 1, 2 },
+        .modes = &.{.b},
+    };
+    try expectEqualStrings("Home", try f.run(.run, pick));
+    const back = f.core.last.?.@"Op.Run";
+    try expectEqual(.{ 2, 0.5, false, .fast }, .{ back.count, back.ratio.?, back.flag.?, back.mode.? });
+    try expectEqual(null, back.note);
+    try expectEqualStrings("a", back.items.?[0].name);
+    try expectEqualStrings("l", back.where.?.label.?);
+    try expectEqual(.{ 1, 2 }, .{ back.sizes.?[0], back.sizes.?[1] });
+    try expectEqual(.b, back.modes.?[0]);
 }
 
 test "a typed error carries its data struct; an error without declared data has none" {
     const f = try Fixture.create();
     defer f.destroy();
     try expectEqualStrings(
-        "{\"view\":\"Err\",\"busy\":null,\"error\":\"Pick.Conflict\",\"cause\":\"it moved\"," ++
-            "\"model\":{\"path\":\"there\"}}",
-        try f.run("pick", "{\"count\":1,\"note\":null,\"where\":{\"x\":-1,\"label\":\"there\"}}"),
+        "Err: Pick.Conflict, it moved",
+        try f.run(.pick, .{ .count = 1, .where = .{ .x = -1, .label = "there" } }),
     );
-    try f.host.send("close", .none, null);
-    _ = try f.recorder.next();
-    try expectEqualStrings(
-        "{\"view\":\"Err\",\"busy\":null,\"error\":\"Pick.Gone\",\"cause\":\"nothing to pick\",\"model\":null}",
-        try f.run("pick", "{\"count\":1,\"note\":null,\"flag\":true}"),
-    );
+    try expectEqualStrings("there", f.core.data.?.@"Pick.Conflict".path);
+    try expectEqualStrings("Home", try f.run(.close, .{}));
+    try expectEqualStrings("Err: Pick.Gone, nothing to pick", try f.run(.pick, .{ .count = 1, .flag = true }));
+    try expectEqual(null, f.core.data);
 }
 
 test "a typed executor takes a map and returns a type that holds itself" {
     const f = try Fixture.create();
     defer f.destroy();
+    const labels: []const m.Entry([]const u8) = &.{
+        .{ .key = "a", .value = "flat" },
+        .{ .key = "b", .value = "deep" },
+    };
+    try expectEqualStrings("Home", try f.run(.loose, .{ .value = "x", .labels = labels }));
+    const tree = f.core.last.?.@"Op.Loose";
+    try expectEqual(3, tree.children.?.len);
+    try expectEqual(null, tree.children.?[1].children);
+    try expectEqual(1, tree.children.?[2].children.?.len);
+}
+
+test "a typed executor routed to another operation fails the request as Internal" {
+    const f = try Fixture.create();
+    defer f.destroy();
     try expectEqualStrings(
-        "{\"view\":\"Home\",\"busy\":null,\"error\":null,\"cause\":null," ++
-            "\"model\":{\"children\":[{},{},{\"children\":[{}]}]}}",
-        try f.run("loose", "{\"value\":\"x\",\"labels\":{\"a\":\"flat\",\"b\":\"deep\"}}"),
+        "Err: Internal, the executor of Op.Run was routed to another operation",
+        try f.run(.plain, .{}),
     );
 }

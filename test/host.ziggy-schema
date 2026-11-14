@@ -1,0 +1,42 @@
+$ = any
+
+struct State {
+    forms: ?Forms,
+}
+
+struct Forms {
+    Rename: ?Form,
+}
+
+struct Form {
+    valid: bool,
+}
+
+struct Model {
+    last: []bytes,
+    settled: int,
+    progress: int,
+    external: int,
+}
+
+struct Watched {
+    a: ?[]int,
+}
+
+struct Nothing {}
+
+struct Row {
+    n: int,
+}
+
+struct N {
+    n: ?int,
+}
+
+struct Step {
+    n: int,
+}
+
+struct Subject {
+    repo: bytes,
+}

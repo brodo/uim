@@ -1,352 +1,352 @@
-//! Runtime behaviour, independent of the GitDesk machine (ui-machine-format.md).
-//! Ported from prototype/uim/test_uim.py. The test acts as the host: it runs
-//! requests through a scripted executor and resolves them.
+//! The typed runtime's behaviour on small machines (ui-machine-format.md).
+//! The machines are in runtime_machines.zig; build.zig generates each one.
+//! The test acts as the host: it runs requests through a scripted executor
+//! and resolves them.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const Value = std.json.Value;
-const ObjectMap = std.json.ObjectMap;
 const uim = @import("uim");
-const m = uim.machine;
-const rt_mod = uim.runtime;
-const Runtime = uim.Runtime;
-const Event = rt_mod.Event;
-pub const OpError = rt_mod.OpError;
-const OpCall = rt_mod.OpCall;
-pub const Frame = rt_mod.Frame;
-const Request = rt_mod.Request;
-const Shown = rt_mod.Shown;
+const rt_bare = @import("rt_bare");
+const rt_navigation = @import("rt_navigation");
+const rt_actions = @import("rt_actions");
+const rt_requires = @import("rt_requires");
+const rt_unrouted = @import("rt_unrouted");
+const rt_loop = @import("rt_loop");
+const rt_error_loop = @import("rt_error_loop");
+const rt_no_ground = @import("rt_no_ground");
+const rt_hooks = @import("rt_hooks");
+const rt_lists = @import("rt_lists");
+const rt_view_models = @import("rt_view_models");
+const rt_subjects = @import("rt_subjects");
+const rt_quit = @import("rt_quit");
+const rt_form = @import("rt_form");
+const rt_requests = @import("rt_requests");
+const rt_tasks = @import("rt_tasks");
+const rt_revisions = @import("rt_revisions");
+const rt_modes = @import("rt_modes");
+const rt_error_data = @import("rt_error_data");
 const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
 const expectEqualStrings = std.testing.expectEqualStrings;
 
-/// A machine file with the standard live state, the notification `watcher`,
-/// the form `F` with the field `name` and `start: Home`; `body` adds the rest.
-/// Its types are `types`.
-fn doc(comptime body: []const u8) []const u8 {
-    return
-    \\.format = "ui-machine/1", .start = "Home",
-    \\.state = "State",
-    \\.notifications = {"watcher": "Watcher"},
-    \\.forms = {"F": "FFields"},
-    ++ body;
-}
+/// What a hook returns instead of the case it was asked for.
+const Wrong = enum { nothing, request, subject, view_model, item };
 
-/// The types of every machine of the tests.
-const types =
-    \\$ = any
-    \\struct State { ok: bool, x: ?int, forms: Forms }
-    \\struct Forms { F: ?Form }
-    \\struct Form { valid: bool, errors: ?{:}bytes, hints: ?{:}bytes }
-    \\struct Watcher { ok: ?bool, x: ?int }
-    \\struct FFields { name: ?bytes }
-    \\struct N { n: int }
-    \\struct MaybeN { n: ?int }
-    \\struct X { x: ?bytes }
-    \\struct Mode { mode: ?bytes }
-    \\struct ModeX { mode: ?bytes, x: ?bytes }
-    \\struct IntId { id: ?int }
-    \\struct Row { n: ?int }
-    \\struct NRow { n: int }
-    \\struct Named { view: ?bytes }
-    \\struct Repo { repo: bytes }
-    \\struct OpRequest { op: bytes }
-    \\struct Done { done: bytes }
-    \\struct Conflict { files: []bytes }
-;
+/// The app core and the executor for tests on the machine `M`: every
+/// operation becomes one request.
+fn World(comptime M: type) type {
+    return struct {
+        const Self = @This();
+        const R = uim.Runtime(M);
+        const Failure = union(enum) { op_error: R.OpError, crash };
 
-const Failure = union(enum) { op_error: OpError, crash };
+        a: Allocator,
+        live: M.types.State = .{ .ok = true, .forms = .{} },
+        pure: []const M.Operation = &.{},
+        /// "Op.A {json}" for a result, "Op.A null" for none, "Op.A Name" for an error.
+        applied: std.ArrayList([]const u8) = .empty,
+        opened: std.ArrayList(M.View) = .empty,
+        closed: std.ArrayList(M.View) = .empty,
+        /// "F {json}" for the fields of each edit.
+        edits: std.ArrayList([]const u8) = .empty,
+        /// What `onProgress` got, as JSON text.
+        progress: std.ArrayList([]const u8) = .empty,
+        /// Operations the executor ran, with the params of their call.
+        calls: std.ArrayList(struct { op: M.Operation, params: M.OpParams }) = .empty,
+        /// The next request for an operation fails like this.
+        fail: std.AutoHashMapUnmanaged(M.Operation, Failure) = .empty,
+        /// The hook with this name fails with error.Boom.
+        boom: []const u8 = "",
+        prepare_fails: ?R.OpError = null,
+        /// The data of the last error `applyError` got, as JSON text.
+        error_data: []const u8 = "",
+        /// Views whose view model names the view.
+        named_views: []const M.View = &.{},
+        /// The `n` of the rows `slice` returns.
+        rows: []const ?i64 = &.{},
+        /// The `repo` of the subject of an operation that has one.
+        subject_repo: []const u8 = "",
+        /// The `n` of a result that has one.
+        n: ?i64 = null,
+        wrong: Wrong = .nothing,
 
-/// The app core and the executor for tests: state is plain JSON; every operation becomes one request.
-const World = struct {
-    a: Allocator,
-    live: Value,
-    pure: []const []const u8 = &.{},
-    /// "Op.A {json}" for a result, "Op.A Name" for an error.
-    applied: std.ArrayList([]const u8) = .empty,
-    opened: std.ArrayList([]const u8) = .empty,
-    closed: std.ArrayList([]const u8) = .empty,
-    edits: std.ArrayList([]const u8) = .empty,
-    /// Operations the executor ran, with the params of their call.
-    calls: std.ArrayList(struct { op: []const u8, params: Value }) = .empty,
-    /// The next request for an operation fails like this.
-    fail: std.StringHashMapUnmanaged(Failure) = .empty,
-    /// The hook with this name fails with error.Boom.
-    boom: []const u8 = "",
-    prepare_fails: ?OpError = null,
-    /// The data of the last error `applyError` got, as JSON text.
-    error_data: []const u8 = "",
-    /// Views whose view model names the view; every other view model is `{}`.
-    named_views: []const []const u8 = &.{},
-    /// What `slice` returns, as JSON text.
-    rows: []const u8 = "[]",
-    /// What `subject` returns, as JSON text.
-    subject_json: []const u8 = "null",
-
-    fn init(a: Allocator) !World {
-        return .{ .a = a, .live = try parse(a, "{\"ok\": true, \"forms\": {}}") };
-    }
-
-    fn set(w: *World, path: []const []const u8, value_json: []const u8) !void {
-        var obj = &w.live.object;
-        for (path[0 .. path.len - 1]) |key| {
-            const entry = try obj.getOrPut(w.a, key);
-            if (!entry.found_existing) entry.value_ptr.* = .{ .object = .empty };
-            obj = &entry.value_ptr.object;
+        fn check(w: *Self, comptime hook: []const u8) !void {
+            if (std.mem.eql(u8, w.boom, hook)) return error.Boom;
         }
-        try obj.put(w.a, path[path.len - 1], try parse(w.a, value_json));
-    }
 
-    fn check(w: *World, comptime hook: []const u8) !void {
-        if (std.mem.eql(u8, w.boom, hook)) return error.Boom;
-    }
+        pub fn state(w: *Self, _: Allocator) !M.types.State {
+            try w.check("state");
+            return w.live;
+        }
 
-    pub fn state(w: *World, _: Allocator) !Value {
-        try w.check("state");
-        return w.live;
-    }
-
-    pub fn prepare(w: *World, a: Allocator, call: *const OpCall) !rt_mod.Prepared {
-        try w.check("prepare");
-        if (w.prepare_fails) |e| return .{ .fail = e };
-        for (w.pure) |p| if (std.mem.eql(u8, p, call.op_name)) return .none;
-        var obj: ObjectMap = .empty;
-        try obj.put(a, "op", .{ .string = call.op_name });
-        return .{ .request = .{ .object = obj } };
-    }
-
-    pub fn apply(w: *World, call: *const OpCall, result: Value) !void {
-        try w.check("apply");
-        try w.applied.append(w.a, try w.a.print("{s} {f}", .{ call.op_name, std.json.fmt(result, .{}) }));
-    }
-
-    pub fn applyError(w: *World, call: *const OpCall, err: OpError) !void {
-        try w.check("applyError");
-        try w.applied.append(w.a, try w.a.print("{s} {s}", .{ call.op_name, err.name }));
-        w.error_data = try w.a.print("{f}", .{std.json.fmt(err.data, .{})});
-    }
-
-    pub fn onProgress(w: *World, _: *const OpCall, _: Value) !void {
-        try w.check("onProgress");
-    }
-
-    pub fn subject(w: *World, a: Allocator, _: *const OpCall) !Value {
-        return parse(a, w.subject_json);
-    }
-
-    pub fn viewModel(w: *World, a: Allocator, frame: Frame) !Value {
-        try w.check("viewModel");
-        var obj: ObjectMap = .empty;
-        for (w.named_views) |name| if (std.mem.eql(u8, name, frame.name))
-            try obj.put(a, "view", .{ .string = frame.name });
-        return .{ .object = obj };
-    }
-
-    pub fn slice(w: *World, a: Allocator, _: Frame, list: []const u8, _: usize, _: usize) !Value {
-        try w.check("slice");
-        if (!std.mem.eql(u8, list, "rows")) return error.NoSuchList;
-        return parse(a, w.rows);
-    }
-
-    pub fn edit(w: *World, form: []const u8, fields: Value) !void {
-        try w.check("edit");
-        try w.edits.append(w.a, try w.a.print("{s} {f}", .{ form, std.json.fmt(fields, .{}) }));
-    }
-
-    pub fn onOpen(w: *World, frame: Frame) !void {
-        try w.check("onOpen");
-        try w.opened.append(w.a, frame.name);
-    }
-
-    pub fn onClose(w: *World, frame: Frame) !void {
-        try w.check("onClose");
-        try w.closed.append(w.a, frame.name);
-    }
-
-    pub fn onExternal(w: *World, _: []const u8, data: Value) !void {
-        try w.check("onExternal");
-        if (data == .object) for (data.object.keys(), data.object.values()) |k, v|
-            try w.live.object.put(w.a, try w.a.dupe(u8, k), try uim.json.clone(w.a, v));
-    }
-
-    /// The executor: fails as scripted, otherwise `{"done": op}`.
-    fn execute(w: *World, op: []const u8, params: Value) !rt_mod.Outcome {
-        try w.calls.append(w.a, .{ .op = op, .params = try uim.json.clone(w.a, params) });
-        if (w.fail.fetchRemove(op)) |entry| return switch (entry.value) {
-            .op_error => |e| .{ .failure = e },
-            .crash => .{ .failure = .{ .name = "Internal", .cause = "crash" } },
-        };
-        var obj: ObjectMap = .empty;
-        try obj.put(w.a, "done", .{ .string = op });
-        return .{ .result = .{ .object = obj } };
-    }
-};
-
-const Session = struct {
-    arena: std.heap.ArenaAllocator,
-    machine: m.Machine,
-    world: World,
-    rt: *Runtime,
-
-    fn create(comptime machine_text: []const u8) !*Session {
-        const gpa = std.testing.allocator;
-        const s = try gpa.create(Session);
-        errdefer gpa.destroy(s);
-        s.arena = .init(gpa);
-        errdefer s.arena.deinit();
-        const a = s.arena.allocator();
-        var diags: uim.load.Diagnostics = .init(gpa);
-        defer diags.deinit();
-        s.machine = uim.load.load(a, machine_text, types, "test.ziggy", &diags) catch |e| {
-            for (diags.messages.items) |msg| std.debug.print("{s}\n", .{msg});
-            return e;
-        };
-        s.world = try .init(a);
-        s.rt = try Runtime.create(gpa, &s.machine, uim.App.of(&s.world), .{ .check_app = true });
-        return s;
-    }
-
-    fn destroy(s: *Session) void {
-        s.rt.destroy();
-        s.arena.deinit();
-        std.testing.allocator.destroy(s);
-    }
-
-    fn json(s: *Session, text: ?[]const u8) !?Value {
-        return if (text) |t| try parse(s.arena.allocator(), t) else null;
-    }
-
-    // ---- straight to the runtime ----
-
-    fn send(s: *Session, action: []const u8, payload: ?[]const u8) !Event {
-        return s.rt.send(action, try s.json(payload), null);
-    }
-
-    fn sendAt(s: *Session, action: []const u8, revision: u64) !Event {
-        return s.rt.send(action, null, revision);
-    }
-
-    fn resolveOk(s: *Session, id: u64, result: []const u8) !Event {
-        return s.rt.resolve(id, .{ .result = (try s.json(result)).? });
-    }
-
-    fn resolveErr(s: *Session, id: u64, name: []const u8) !Event {
-        return s.rt.resolve(id, .{ .failure = .{ .name = name } });
-    }
-
-    fn notify(s: *Session, data: []const u8) !Event {
-        return s.rt.notify("watcher", (try s.json(data)).?);
-    }
-
-    fn task(s: *Session, name: []const u8) !Event {
-        for (s.machine.tasks, 0..) |t, i| if (std.mem.eql(u8, t.name, name)) return s.rt.startTask(@intCast(i));
-        return error.UnknownTask;
-    }
-
-    // ---- through the host: requests run through the executor at once ----
-
-    fn hstart(s: *Session) !Event {
-        return s.drive(try s.rt.start());
-    }
-
-    fn hsend(s: *Session, action: []const u8, payload: ?[]const u8) !Event {
-        return s.drive(try s.send(action, payload));
-    }
-
-    fn hnotify(s: *Session, data: []const u8) !Event {
-        return s.drive(try s.notify(data));
-    }
-
-    fn run(s: *Session, id: u64, op: []const u8, params: Value) !Event {
-        return s.rt.resolve(id, try s.world.execute(op, params));
-    }
-
-    fn drive(s: *Session, first: Event) !Event {
-        const a = s.arena.allocator();
-        var ev = first;
-        while (true) {
-            const Started = struct { id: u64, op: []const u8, params: Value };
-            var started: std.ArrayList(Started) = .empty;
-            for (try s.rt.takeStarted()) |r|
-                try started.append(a, .{
-                    .id = r.call.id,
-                    .op = r.call.op_name,
-                    .params = try uim.json.clone(a, r.call.params),
-                });
-            for (started.items) |r| {
-                const out = try s.run(r.id, r.op, r.params);
-                if (ev != .requested) ev = out;
+        pub fn prepare(w: *Self, _: Allocator, call: *const R.OpCall) !R.Prepared {
+            if (comptime M.machine.operations.len == 0) unreachable;
+            try w.check("prepare");
+            if (w.prepare_fails) |e| return .{ .fail = e };
+            for (w.pure) |p| if (p == call.op) return .none;
+            if (w.wrong == .request) return .{ .request = other(M.Request, call.op) };
+            switch (call.op) {
+                inline else => |op| {
+                    const Case = @FieldType(M.Request, @tagName(op));
+                    const request: Case = if (Case == void) {} else .{ .op = @tagName(op) };
+                    return .{ .request = @unionInit(M.Request, @tagName(op), request) };
+                },
             }
-            if (ev == .requested) {
-                const r = ev.requested;
-                ev = try s.run(r.call.id, r.call.op_name, try uim.json.clone(a, r.call.params));
-            } else if (started.items.len == 0) return ev;
         }
-    }
 
-    fn stackIs(s: *Session, names: []const []const u8) !void {
-        try expectEqual(names.len, s.rt.depth());
-        for (names, 0..) |n, i| try expectEqualStrings(n, s.rt.frameAt(i).name);
-    }
-
-    fn available(s: *Session, name: []const u8) !bool {
-        return s.rt.isAvailable(name);
-    }
-};
-
-fn parse(a: Allocator, text: []const u8) !Value {
-    return std.json.parseFromSliceLeaky(Value, a, text, .{});
-}
-
-fn shown(ev: Event) !*const Shown {
-    if (ev != .shown) {
-        std.debug.print("expected shown, got {t}", .{ev});
-        switch (ev) {
-            .rejected => |r| std.debug.print(": {s}\n", .{r.reason}),
-            .failed => |f| std.debug.print(": {s}: {s}\n", .{ f.name, f.cause }),
-            else => std.debug.print("\n", .{}),
+        pub fn apply(w: *Self, call: *const R.OpCall, result: ?M.Result) !void {
+            try w.check("apply");
+            const text = if (result) |r| try caseJson(w.a, r) else "null";
+            try w.applied.append(w.a, try w.a.print("{t} {s}", .{ call.op, text }));
         }
-        return error.TestUnexpectedEvent;
-    }
-    return ev.shown;
+
+        pub fn applyError(w: *Self, call: *const R.OpCall, err: R.OpError) !void {
+            try w.check("applyError");
+            try w.applied.append(w.a, try w.a.print("{t} {s}", .{ call.op, err.name }));
+            w.error_data = if (err.data) |d| try caseJson(w.a, d) else "";
+        }
+
+        pub fn onProgress(w: *Self, _: *const R.OpCall, data: M.Progress) !void {
+            try w.check("onProgress");
+            try w.progress.append(w.a, try caseJson(w.a, data));
+        }
+
+        pub fn subject(w: *Self, _: Allocator, call: *const R.OpCall) !M.Subject {
+            if (w.wrong == .subject) return other(M.Subject, call.op);
+            switch (call.op) {
+                inline else => |op| {
+                    const Case = @FieldType(M.Subject, @tagName(op));
+                    const value: Case = if (Case == void) {} else .{ .repo = w.subject_repo };
+                    return @unionInit(M.Subject, @tagName(op), value);
+                },
+            }
+        }
+
+        pub fn viewModel(w: *Self, _: Allocator, frame: R.Frame) !M.ViewModel {
+            try w.check("viewModel");
+            if (w.wrong == .view_model) return other(M.ViewModel, frame.view);
+            const named = std.mem.indexOfScalar(M.View, w.named_views, frame.view) != null;
+            switch (frame.view) {
+                inline else => |view| {
+                    const Case = @FieldType(M.ViewModel, @tagName(view));
+                    const model: Case = if (Case == void) {} else .{ .view = if (named) @tagName(view) else null };
+                    return @unionInit(M.ViewModel, @tagName(view), model);
+                },
+            }
+        }
+
+        pub fn slice(w: *Self, a: Allocator, _: R.Frame, list: M.List, _: usize, _: usize) ![]const M.Item {
+            try w.check("slice");
+            if (comptime !@hasField(M.Item, "rows")) return error.NoSuchList;
+            if (list != .rows) return error.NoSuchList;
+            const items = try a.alloc(M.Item, w.rows.len);
+            for (items, w.rows) |*item, n| {
+                item.* = if (comptime @hasField(M.Item, "cols"))
+                    if (w.wrong == .item) .{ .cols = .{ .n = n } } else .{ .rows = .{ .n = n } }
+                else
+                    .{ .rows = .{ .n = n } };
+            }
+            return items;
+        }
+
+        pub fn edit(w: *Self, fields: M.Fields) !void {
+            try w.check("edit");
+            const text = try caseJson(w.a, fields);
+            try w.edits.append(w.a, try w.a.print("{t} {s}", .{ std.meta.activeTag(fields), text }));
+        }
+
+        pub fn onOpen(w: *Self, frame: R.Frame) !void {
+            try w.check("onOpen");
+            try w.opened.append(w.a, frame.view);
+        }
+
+        pub fn onClose(w: *Self, frame: R.Frame) !void {
+            try w.check("onClose");
+            try w.closed.append(w.a, frame.view);
+        }
+
+        pub fn onExternal(w: *Self, notification: M.Notification) !void {
+            try w.check("onExternal");
+            if (notification.watcher.ok) |ok| w.live.ok = ok;
+            if (notification.watcher.x) |x| w.live.x = x;
+        }
+
+        /// The result an executor returns for `op`.
+        fn resultOf(w: *Self, op: M.Operation) M.Result {
+            switch (op) {
+                inline else => |o| {
+                    const Case = @FieldType(M.Result, @tagName(o));
+                    const result: Case = if (Case == void) {} else if (@hasField(Case, "done"))
+                        .{ .done = @tagName(o) }
+                    else
+                        .{ .n = w.n };
+                    return @unionInit(M.Result, @tagName(o), result);
+                },
+            }
+        }
+
+        /// The executor: fails as scripted, otherwise the operation's result.
+        fn execute(w: *Self, op: M.Operation, params: M.OpParams) !R.Outcome {
+            try w.calls.append(w.a, .{ .op = op, .params = try uim.typed.clone(w.a, params) });
+            if (w.fail.fetchRemove(op)) |entry| return switch (entry.value) {
+                .op_error => |e| .{ .failure = e },
+                .crash => .{ .failure = .{ .name = "Internal", .cause = "crash" } },
+            };
+            return .{ .result = w.resultOf(op) };
+        }
+    };
 }
 
-fn rejected(ev: Event) !rt_mod.Rejected {
-    if (ev != .rejected) {
-        std.debug.print("expected rejected, got {t}\n", .{ev});
-        return error.TestUnexpectedEvent;
+/// A case of `U` that isn't `tag`'s and holds nothing.
+fn other(comptime U: type, tag: std.meta.Tag(U)) U {
+    inline for (@typeInfo(U).@"union".field_names, @typeInfo(U).@"union".field_types) |name, Case| {
+        if (Case == void and !std.mem.eql(u8, name, @tagName(tag))) return @unionInit(U, name, {});
     }
-    return ev.rejected;
+    unreachable;
 }
 
-fn requested(ev: Event) !*const Request {
-    if (ev != .requested) {
-        std.debug.print("expected requested, got {t}\n", .{ev});
-        return error.TestUnexpectedEvent;
+/// The active case of a tagged union as JSON text, `{}` for a case without a type.
+fn caseJson(a: Allocator, value: anytype) ![]const u8 {
+    switch (value) {
+        inline else => |case| {
+            if (@TypeOf(case) == void) return "{}";
+            return a.print("{f}", .{std.json.fmt(case, .{ .emit_null_optional_fields = false })});
+        },
     }
-    return ev.requested;
 }
 
-fn failed(ev: Event) !rt_mod.Failed {
-    if (ev != .failed) {
-        std.debug.print("expected failed, got {t}\n", .{ev});
-        return error.TestUnexpectedEvent;
-    }
-    return ev.failed;
-}
+fn Session(comptime M: type) type {
+    return struct {
+        const Self = @This();
+        pub const R = uim.Runtime(M);
 
-fn expectStack(sh: *const Shown, names: []const []const u8) !void {
-    try expectEqual(names.len, sh.stack.len);
-    for (names, sh.stack) |n, v| try expectEqualStrings(n, v);
-}
+        arena: std.heap.ArenaAllocator,
+        world: World(M),
+        rt: *R,
 
-fn expectJson(expected: []const u8, actual: Value) !void {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    if (!uim.json.eql(try parse(arena.allocator(), expected), actual)) {
-        std.debug.print("expected {s}, got {f}\n", .{ expected, std.json.fmt(actual, .{}) });
-        return error.TestExpectedEqual;
-    }
+        fn create() !*Self {
+            const gpa = std.testing.allocator;
+            const s = try gpa.create(Self);
+            errdefer gpa.destroy(s);
+            s.arena = .init(gpa);
+            errdefer s.arena.deinit();
+            s.world = .{ .a = s.arena.allocator() };
+            s.rt = try R.create(gpa, R.App.of(&s.world), .{});
+            return s;
+        }
+
+        fn destroy(s: *Self) void {
+            s.rt.destroy();
+            s.arena.deinit();
+            std.testing.allocator.destroy(s);
+        }
+
+        // ---- straight to the runtime ----
+
+        fn send(s: *Self, action: M.Action, payload: M.Payload) !R.Event {
+            return s.rt.send(action, payload, null);
+        }
+
+        fn sendAt(s: *Self, action: M.Action, revision: u64) !R.Event {
+            return s.rt.send(action, .{}, revision);
+        }
+
+        /// Resolves the request with the result an executor returns for `op`.
+        fn resolveOk(s: *Self, id: u64, op: M.Operation) !R.Event {
+            return s.rt.resolve(id, .{ .result = s.world.resultOf(op) });
+        }
+
+        fn resolveErr(s: *Self, id: u64, name: []const u8) !R.Event {
+            return s.rt.resolve(id, .{ .failure = .{ .name = name } });
+        }
+
+        fn notify(s: *Self, data: M.types.Watcher) !R.Event {
+            return s.rt.notify(.{ .watcher = data });
+        }
+
+        // ---- through the host: requests run through the executor at once ----
+
+        fn hstart(s: *Self) !R.Event {
+            return s.drive(try s.rt.start());
+        }
+
+        fn hsend(s: *Self, action: M.Action, payload: M.Payload) !R.Event {
+            return s.drive(try s.send(action, payload));
+        }
+
+        fn hnotify(s: *Self, data: M.types.Watcher) !R.Event {
+            return s.drive(try s.notify(data));
+        }
+
+        fn run(s: *Self, id: u64, op: M.Operation, params: M.OpParams) !R.Event {
+            return s.rt.resolve(id, try s.world.execute(op, params));
+        }
+
+        fn drive(s: *Self, first: R.Event) !R.Event {
+            const a = s.arena.allocator();
+            var ev = first;
+            while (true) {
+                const Started = struct { id: u64, op: M.Operation, params: M.OpParams };
+                var started: std.ArrayList(Started) = .empty;
+                for (try s.rt.takeStarted()) |r|
+                    try started.append(a, .{
+                        .id = r.call.id,
+                        .op = r.call.op,
+                        .params = try uim.typed.clone(a, r.call.params),
+                    });
+                for (started.items) |r| {
+                    const out = try s.run(r.id, r.op, r.params);
+                    if (ev != .requested) ev = out;
+                }
+                if (ev == .requested) {
+                    const r = ev.requested;
+                    ev = try s.run(r.call.id, r.call.op, try uim.typed.clone(a, r.call.params));
+                } else if (started.items.len == 0) return ev;
+            }
+        }
+
+        fn stackIs(s: *Self, views: []const M.View) !void {
+            try expectEqual(views.len, s.rt.depth());
+            for (views, 0..) |v, i| try expectEqual(v, s.rt.frameAt(i).view);
+        }
+
+        fn shown(ev: R.Event) !*const R.Shown {
+            if (ev != .shown) {
+                std.debug.print("expected shown, got {t}", .{ev});
+                switch (ev) {
+                    .rejected => |r| std.debug.print(": {s}\n", .{r.reason}),
+                    .failed => |f| std.debug.print(": {s}: {s}\n", .{ f.name, f.cause }),
+                    else => std.debug.print("\n", .{}),
+                }
+                return error.TestUnexpectedEvent;
+            }
+            return ev.shown;
+        }
+
+        fn rejected(ev: R.Event) !R.Rejected {
+            if (ev != .rejected) {
+                std.debug.print("expected rejected, got {t}\n", .{ev});
+                return error.TestUnexpectedEvent;
+            }
+            return ev.rejected;
+        }
+
+        fn requested(ev: R.Event) !*const R.Request {
+            if (ev != .requested) {
+                std.debug.print("expected requested, got {t}\n", .{ev});
+                return error.TestUnexpectedEvent;
+            }
+            return ev.requested;
+        }
+
+        fn failed(ev: R.Event) !uim.runtime.Failed {
+            if (ev != .failed) {
+                std.debug.print("expected failed, got {t}\n", .{ev});
+                return error.TestUnexpectedEvent;
+            }
+            return ev.failed;
+        }
+    };
 }
 
 fn expectContains(haystack: []const u8, needle: []const u8) !void {
@@ -361,1010 +361,960 @@ fn expectStrings(expected: []const []const u8, actual: []const []const u8) !void
     for (expected, actual) |e, x| try expectEqualStrings(e, x);
 }
 
-fn count(list: []const []const u8, item: []const u8) usize {
-    var n: usize = 0;
-    for (list) |x| n += @intFromBool(std.mem.eql(u8, x, item));
-    return n;
+fn count(list: anytype, item: std.meta.Elem(@TypeOf(list))) usize {
+    return std.mem.count(std.meta.Elem(@TypeOf(list)), list, &.{item});
 }
 
 // ---- navigation ----
 
-const navigation = doc(
-    \\.views = {
-    \\  "Home": .{ .kind = "main", .actions = {"open": .{ .do = "Dlg" }, "menu": .{ .do = "Menu" },
-    \\           "fold": .{ .do = "Fold" }, "other": .{ .do = "Other" }} },
-    \\  "Other": .{ .kind = "main", .actions = {"home": .{ .do = "Home" }} },
-    \\  "Dlg": .{ .kind = "dialog", .actions = {"inner": .{ .do = "Dlg2" }, "close": .{ .do = "back" },
-    \\      "run": .{ .do = "Op.Done" },
-    \\          "fail": .{ .do = "Op.Fails" }} },
-    \\  "Dlg2": .{ .kind = "dialog", .actions = {"close": .{ .do = "back" }, "home": .{ .do = "home" }} },
-    \\  "Fold": .{ .kind = "foldout", .actions = {"menu": .{ .do = "Menu" }, "dlg": .{ .do = "Dlg" },
-    \\           "close": .{ .do = "back" }} },
-    \\  "Menu": .{ .kind = "menu", .actions = {"close": .{ .do = "back" }, "fold": .{ .do = "Fold" }} },
-    \\  "Err": .{ .kind = "dialog", .actions = {"close": .{ .do = "back" }} },
-    \\  "Swap": .{ .kind = "dialog", .actions = {"close": .{ .do = "back" }} }
-    \\},
-    \\.operations = {
-    \\  "Op.Done": .{ .then = "back" },
-    \\  "Op.Fails": .{ .then = "stay", .errors = {"E.Swap": .{ .replace = "Swap" }, "E.Stay": "stay"} }
-    \\},
-    \\.errors = {"*": "Err"}
-);
+const Nav = Session(rt_navigation);
 
 test "dialogs stack and back pops one" {
-    const s = try Session.create(navigation);
+    const s = try Nav.create();
     defer s.destroy();
     _ = try s.hstart();
-    _ = try s.hsend("open", null);
-    _ = try s.hsend("inner", null);
-    try s.stackIs(&.{ "Home", "Dlg", "Dlg2" });
-    try expectEqualStrings("Dlg", (try shown(try s.hsend("close", null))).view);
-    _ = try s.hsend("inner", null);
-    try expectEqualStrings("Home", (try shown(try s.hsend("home", null))).view);
-    try s.stackIs(&.{"Home"});
+    _ = try s.hsend(.open, .{});
+    _ = try s.hsend(.inner, .{});
+    try s.stackIs(&.{ .Home, .Dlg, .Dlg2 });
+    try expectEqual(.Dlg, (try Nav.shown(try s.hsend(.close, .{}))).view);
+    _ = try s.hsend(.inner, .{});
+    try expectEqual(.Home, (try Nav.shown(try s.hsend(.home, .{}))).view);
+    try s.stackIs(&.{.Home});
 }
 
 test "a main view replaces the stack" {
-    const s = try Session.create(navigation);
+    const s = try Nav.create();
     defer s.destroy();
     _ = try s.hstart();
-    _ = try s.hsend("open", null);
-    _ = try s.hsend("close", null);
-    _ = try s.hsend("other", null);
-    try s.stackIs(&.{"Other"});
-    try expect(count(s.world.closed.items, "Home") == 1);
+    _ = try s.hsend(.open, .{});
+    _ = try s.hsend(.close, .{});
+    _ = try s.hsend(.other, .{});
+    try s.stackIs(&.{.Other});
+    try expectEqual(1, count(s.world.closed.items, .Home));
 }
 
 test "transients close for dialogs, and higher ranks nest" {
-    const s = try Session.create(navigation);
+    const s = try Nav.create();
     defer s.destroy();
     _ = try s.hstart();
-    _ = try s.hsend("fold", null);
-    _ = try s.hsend("menu", null);
-    try s.stackIs(&.{ "Home", "Fold", "Menu" }); // a menu opens over a foldout
-    _ = try s.hsend("fold", null);
-    try s.stackIs(&.{ "Home", "Fold" }); // a foldout closes menus and foldouts
-    _ = try s.hsend("dlg", null);
-    try s.stackIs(&.{ "Home", "Dlg" }); // a dialog closes transients
+    _ = try s.hsend(.fold, .{});
+    _ = try s.hsend(.menu, .{});
+    try s.stackIs(&.{ .Home, .Fold, .Menu }); // a menu opens over a foldout
+    _ = try s.hsend(.fold, .{});
+    try s.stackIs(&.{ .Home, .Fold }); // a foldout closes menus and foldouts
+    _ = try s.hsend(.dlg, .{});
+    try s.stackIs(&.{ .Home, .Dlg }); // a dialog closes transients
 }
 
 test "back never pops the main view" {
-    const s = try Session.create(navigation);
+    const s = try Nav.create();
     defer s.destroy();
     _ = try s.hstart();
-    _ = try s.hsend("open", null);
-    _ = try s.hsend("run", null);
-    try s.stackIs(&.{"Home"});
+    _ = try s.hsend(.open, .{});
+    _ = try s.hsend(.run, .{});
+    try s.stackIs(&.{.Home});
 }
 
 test "error routes, and the error is cleared on the next action" {
-    const s = try Session.create(navigation);
+    const s = try Nav.create();
     defer s.destroy();
     _ = try s.hstart();
-    _ = try s.hsend("open", null);
-    try s.world.fail.put(s.world.a, "Op.Fails", .{ .op_error = .{ .name = "E.Other", .cause = "boom" } });
-    const ev = try shown(try s.hsend("fail", null));
-    try expectEqualStrings("Err", ev.view);
-    try expectStack(ev, &.{ "Home", "Dlg", "Err" });
+    _ = try s.hsend(.open, .{});
+    try s.world.fail.put(s.world.a, .@"Op.Fails", .{ .op_error = .{ .name = "E.Other", .cause = "boom" } });
+    const ev = try Nav.shown(try s.hsend(.fail, .{}));
+    try expectEqual(.Err, ev.view);
+    try expectEqualSlices(ev.stack, &.{ .Home, .Dlg, .Err });
     try expectEqualStrings("E.Other", ev.@"error".?.name);
     try expectEqualStrings("boom", ev.@"error".?.cause);
-    try expect((try shown(try s.hsend("close", null))).@"error" == null);
+    try expect((try Nav.shown(try s.hsend(.close, .{}))).@"error" == null);
 }
 
 test "replace and stay" {
-    const s = try Session.create(navigation);
+    const s = try Nav.create();
     defer s.destroy();
     _ = try s.hstart();
-    _ = try s.hsend("open", null);
-    try s.world.fail.put(s.world.a, "Op.Fails", .{ .op_error = .{ .name = "E.Swap" } });
-    try expectStack(try shown(try s.hsend("fail", null)), &.{ "Home", "Swap" });
-    _ = try s.hsend("close", null);
-    _ = try s.hsend("open", null);
-    try s.world.fail.put(s.world.a, "Op.Fails", .{ .op_error = .{ .name = "E.Stay", .cause = "try again" } });
-    const ev = try shown(try s.hsend("fail", null));
-    try expectEqualStrings("Dlg", ev.view);
+    _ = try s.hsend(.open, .{});
+    try s.world.fail.put(s.world.a, .@"Op.Fails", .{ .op_error = .{ .name = "E.Swap" } });
+    try expectEqualSlices((try Nav.shown(try s.hsend(.fail, .{}))).stack, &.{ .Home, .Swap });
+    _ = try s.hsend(.close, .{});
+    _ = try s.hsend(.open, .{});
+    try s.world.fail.put(s.world.a, .@"Op.Fails", .{ .op_error = .{ .name = "E.Stay", .cause = "try again" } });
+    const ev = try Nav.shown(try s.hsend(.fail, .{}));
+    try expectEqual(.Dlg, ev.view);
     try expectEqualStrings("E.Stay", ev.@"error".?.name);
-    try expectEqual(2, count(s.world.opened.items, "Dlg")); // stay does not reopen the dialog
+    try expectEqual(2, count(s.world.opened.items, .Dlg)); // stay does not reopen the dialog
 }
 
 test "an executor crash becomes the error Internal" {
-    const s = try Session.create(navigation);
+    const s = try Nav.create();
     defer s.destroy();
     _ = try s.hstart();
-    _ = try s.hsend("open", null);
-    try s.world.fail.put(s.world.a, "Op.Fails", .crash);
-    const ev = try shown(try s.hsend("fail", null));
-    try expectEqualStrings("Err", ev.view);
+    _ = try s.hsend(.open, .{});
+    try s.world.fail.put(s.world.a, .@"Op.Fails", .crash);
+    const ev = try Nav.shown(try s.hsend(.fail, .{}));
+    try expectEqual(.Err, ev.view);
     try expectEqualStrings("Internal", ev.@"error".?.name);
+}
+
+/// Compares two slices of the same type, such as a stack of views with the expected one.
+fn expectEqualSlices(actual: anytype, expected: @TypeOf(actual)) !void {
+    try std.testing.expectEqualSlices(std.meta.Elem(@TypeOf(actual)), expected, actual);
 }
 
 // ---- actions ----
 
-const actions = doc(
-    \\.views = {
-    \\  "Home": .{ .kind = "main", .global = true, .actions = {
-    \\    "guarded": .{ .do = "Op.A", .when = {"Variable": "$.ok", "BooleanEquals": true} },
-    \\    "notHere": .{ .do = "Op.A", .when = {"Not": {"Variable": "$.view", "StringEquals": "Home"}} },
-    \\    "typed": .{ .do = "R", .payload = "N" },
-    \\    "withParams": .{ .do = "D", .params = {"mode": "squash"},
-    \\                    .payload = "X" },
-    \\    "override": .{ .do = "Op.A", .then = "D" }} },
-    \\  "D": .{ .kind = "dialog", .form = "F",
-    \\        .params = "ModeX", .actions = {
-    \\    "submit": .{ .do = "Op.A", .validForm = true }, "close": .{ .do = "back" },
-    \\    "onX": .{ .do = "Home", .when = {"Variable": "$.params.x", "IsPresent": true} },
-    \\    "again": .{ .do = .{ .replace = "D" } }, "fresh": .{ .do = .{ .replace = "D" }, .drop = ["x"] }} },
-    \\  "Big": .{ .kind = "main", .actions = {} },
-    \\  "Small": .{ .kind = "main", .actions = {} }
-    \\},
-    \\.operations = {"Op.A": .{ .then = "back", .params = "Mode" }},
-    \\.routes = {"R": .{ .cases = [.{ .when = {"Variable": "$.payload.n", "NumericGreaterThan": 10},
-    \\    .do = "Big" }], .otherwise = "Small" }},
-    \\.global = {"g": .{ .do = "Op.A" }, "guarded": .{ .do = "Op.A" }}
-);
+const Act = Session(rt_actions);
 
 test "when follows the live state and the view" {
-    const s = try Session.create(actions);
+    const s = try Act.create();
     defer s.destroy();
     _ = try s.hstart();
-    try expect(try s.available("guarded"));
-    try s.world.set(&.{"ok"}, "false");
-    const r = try rejected(try s.hsend("guarded", null));
-    try expectEqualStrings("Home", r.shown.?.view);
+    try expect(try s.rt.isAvailable(.guarded));
+    s.world.live.ok = false;
+    const r = try Act.rejected(try s.hsend(.guarded, .{}));
+    try expectEqual(.Home, r.shown.?.view);
     try expectEqual(0, s.world.calls.items.len);
-    try expect(!try s.available("notHere"));
+    try expect(!try s.rt.isAvailable(.notHere));
 }
 
 test "view actions override global ones" {
-    const s = try Session.create(actions);
+    const s = try Act.create();
     defer s.destroy();
     _ = try s.hstart();
-    try s.world.set(&.{"ok"}, "false");
-    try expect(!try s.available("guarded")); // the view's guarded version wins
-    try expect(try s.available("g"));
-    try expectStrings(&.{ "g", "typed", "withParams", "override" }, try s.rt.availableActions());
+    s.world.live.ok = false;
+    try expect(!try s.rt.isAvailable(.guarded)); // the view's guarded version wins
+    try expect(try s.rt.isAvailable(.g));
+    try expectEqualSlices(
+        try s.rt.availableActions(),
+        &.{ .g, .typed, .withParams, .constant, .byMode, .override },
+    );
 }
 
-test "an unknown action is rejected" {
-    const s = try Session.create(actions);
+test "an action of another view is rejected" {
+    const s = try Act.create();
     defer s.destroy();
     _ = try s.hstart();
-    try expectContains((try rejected(try s.hsend("nope", null))).reason, "no action");
+    try expectContains((try Act.rejected(try s.hsend(.submit, .{}))).reason, "no action");
 }
 
-test "the payload is validated and routes can read it" {
-    const s = try Session.create(actions);
+test "the payload is checked against the action's type, and routes can read it" {
+    const s = try Act.create();
     defer s.destroy();
     _ = try s.hstart();
-    try expectContains((try rejected(try s.hsend("typed", null))).reason, "missing \"n\"");
-    try expectContains((try rejected(try s.hsend("typed", "{\"n\": \"7\"}"))).reason, "expected \"integer\"");
-    try expectContains((try rejected(try s.hsend("typed", "{\"n\": 7, \"m\": 1}"))).reason, "unexpected property");
-    try expectEqualStrings("Big", (try shown(try s.hsend("typed", "{\"n\": 70}"))).view);
+    try expectContains((try Act.rejected(try s.hsend(.typed, .{}))).reason, "missing \"n\"");
+    try expectContains((try Act.rejected(try s.hsend(.typed, .{ .n = 7, .x = "1" }))).reason, "unexpected field \"x\"");
+    try expectContains((try Act.rejected(try s.hsend(.guarded, .{ .n = 7 }))).reason, "unexpected field \"n\"");
+    try expectEqual(.Small, (try Act.shown(try s.hsend(.typed, .{ .n = 7 }))).view);
+    const s2 = try Act.create();
+    defer s2.destroy();
+    _ = try s2.hstart();
+    try expectEqual(.Big, (try Act.shown(try s2.hsend(.typed, .{ .n = 70 }))).view);
+}
+
+test "a route reads the payload, not the action's constants" {
+    const s = try Act.create();
+    defer s.destroy();
+    _ = try s.hstart();
+    try expectEqual(.Small, (try Act.shown(try s.hsend(.constant, .{}))).view);
+    const s2 = try Act.create();
+    defer s2.destroy();
+    _ = try s2.hstart();
+    try expectEqual(.Big, (try Act.shown(try s2.hsend(.byMode, .{ .mode = "x" }))).view);
 }
 
 test "params reach the opened view and operations" {
-    const s = try Session.create(actions);
+    const s = try Act.create();
     defer s.destroy();
     _ = try s.hstart();
-    const ev = try shown(try s.hsend("withParams", "{\"x\": \"1\"}"));
-    try expectJson("{\"mode\": \"squash\", \"x\": \"1\"}", ev.params);
-    try s.world.set(&.{ "forms", "F" }, "{\"valid\": true}");
-    _ = try s.hsend("submit", null);
+    const ev = try Act.shown(try s.hsend(.withParams, .{ .x = "1" }));
+    try expectEqualStrings("squash", ev.params.D.mode.?);
+    try expectEqualStrings("1", ev.params.D.x.?);
+    s.world.live.forms.F = .{ .valid = true };
+    _ = try s.hsend(.submit, .{});
     // the operation takes only what it declares
-    try expectJson("{\"mode\": \"squash\"}", s.world.calls.items[s.world.calls.items.len - 1].params);
+    const call = s.world.calls.items[s.world.calls.items.len - 1];
+    try expectEqualStrings("squash", call.params.@"Op.A".mode.?);
 }
 
 test "a view holds only the params it declares" {
-    const s = try Session.create(actions);
+    const s = try Act.create();
     defer s.destroy();
     _ = try s.hstart();
-    _ = try s.hsend("withParams", "{\"x\": \"1\"}");
-    try expect(try s.available("onX")); // when may read the top view's params
-    try expectJson("{}", (try shown(try s.hsend("onX", null))).params); // Home declares none
-    _ = try s.hsend("withParams", null);
-    try expectJson("{\"mode\": \"squash\"}", s.rt.top().?.params);
-    try expect(!try s.available("onX"));
+    _ = try s.hsend(.withParams, .{ .x = "1" });
+    try expect(try s.rt.isAvailable(.onX)); // when may read the top view's params
+    try expectEqual({}, (try Act.shown(try s.hsend(.onX, .{}))).params.Home); // Home declares none
+    _ = try s.hsend(.withParams, .{});
+    try expectEqualStrings("squash", s.rt.top().?.params.D.mode.?);
+    try expectEqual(null, s.rt.top().?.params.D.x);
+    try expect(!try s.rt.isAvailable(.onX));
 }
 
 test "an action can drop params of its view" {
-    const s = try Session.create(actions);
+    const s = try Act.create();
     defer s.destroy();
     _ = try s.hstart();
-    _ = try s.hsend("withParams", "{\"x\": \"1\"}");
-    try expectJson("{\"mode\": \"squash\", \"x\": \"1\"}", (try shown(try s.hsend("again", null))).params);
-    try expectJson("{\"mode\": \"squash\"}", (try shown(try s.hsend("fresh", null))).params);
+    _ = try s.hsend(.withParams, .{ .x = "1" });
+    const again = (try Act.shown(try s.hsend(.again, .{}))).params.D;
+    try expectEqualStrings("squash", again.mode.?);
+    try expectEqualStrings("1", again.x.?);
+    const fresh = (try Act.shown(try s.hsend(.fresh, .{}))).params.D;
+    try expectEqualStrings("squash", fresh.mode.?);
+    try expectEqual(null, fresh.x);
 }
 
 test "the validForm gate" {
-    const s = try Session.create(actions);
+    const s = try Act.create();
     defer s.destroy();
     _ = try s.hstart();
-    _ = try s.hsend("withParams", null);
-    // a missing form counts as invalid
-    try expectContains((try rejected(try s.hsend("submit", null))).reason, "form F is not valid");
-    try s.world.set(&.{ "forms", "F" }, "{\"valid\": false}");
-    try expect(!try s.available("submit"));
-    try s.world.set(&.{ "forms", "F" }, "{\"valid\": true}");
-    try expectEqualStrings("Home", (try shown(try s.hsend("submit", null))).view);
+    _ = try s.hsend(.withParams, .{});
+    // a form the state doesn't publish counts as invalid
+    try expectContains((try Act.rejected(try s.hsend(.submit, .{}))).reason, "form F is not valid");
+    s.world.live.forms.F = .{ .valid = false };
+    try expect(!try s.rt.isAvailable(.submit));
+    s.world.live.forms.F = .{ .valid = true };
+    try expectEqual(.Home, (try Act.shown(try s.hsend(.submit, .{}))).view);
 }
 
 test "an action's then overrides the operation's" {
-    const s = try Session.create(actions);
+    const s = try Act.create();
     defer s.destroy();
     _ = try s.hstart();
-    try expectEqualStrings("D", (try shown(try s.hsend("override", null))).view);
+    try expectEqual(.D, (try Act.shown(try s.hsend(.override, .{}))).view);
 }
 
 // ---- requires ----
 
-const requires = doc(
-    \\.views = {
-    \\  "Home": .{ .kind = "main", .actions = {"extra": .{ .do = "Extra" }, "ask": .{ .do = "Ask" }} },
-    \\  "Extra": .{ .kind = "main", .actions = {"ask": .{ .do = "Ask" }, "run": .{ .do = "Op.Slow" }},
-    \\            .requires = .{ .holds = {"Variable": "$.ok", "BooleanEquals": true}, .otherwise = "Home" } },
-    \\  "Ask": .{ .kind = "dialog", .actions = {"close": .{ .do = "back" }, "more": .{ .do = "More" }},
-    \\          .requires = .{ .holds = {"Variable": "$.ok", "BooleanEquals": true}, .otherwise = "back" } },
-    \\  "More": .{ .kind = "dialog", .actions = {"close": .{ .do = "back" }},
-    \\           .requires = .{ .holds = {"Variable": "$.ok", "BooleanEquals": true}, .otherwise = "home" } }
-    \\},
-    \\.operations = {"Op.Slow": .{ .then = "stay" }}
-);
+const Req = Session(rt_requires);
 
 test "a view is left when its ground is gone" {
-    const s = try Session.create(requires);
+    const s = try Req.create();
     defer s.destroy();
     _ = try s.hstart();
-    try expectEqualStrings("Extra", (try shown(try s.hsend("extra", null))).view);
+    try expectEqual(.Extra, (try Req.shown(try s.hsend(.extra, .{}))).view);
     const revision = s.rt.revision;
-    const ev = try shown(try s.hnotify("{\"ok\": false}"));
-    try expectStack(ev, &.{"Home"});
-    try expectStrings(&.{ "Home", "Extra" }, s.world.closed.items);
+    const ev = try Req.shown(try s.hnotify(.{ .ok = false }));
+    try expectEqualSlices(ev.stack, &.{.Home});
+    try expectEqualSlices(@as([]const @TypeOf(ev.view), s.world.closed.items), &.{ .Home, .Extra });
     try expect(ev.revision > revision); // what the shell sent for Extra is now stale
 }
 
 test "a view that may not open is passed over" {
-    const s = try Session.create(requires);
+    const s = try Req.create();
     defer s.destroy();
     _ = try s.hstart();
-    try s.world.set(&.{"ok"}, "false");
-    try expectStack(try shown(try s.hsend("extra", null)), &.{"Home"});
-    try expectStack(try shown(try s.hsend("ask", null)), &.{"Home"}); // the dialog went back at once
+    s.world.live.ok = false;
+    try expectEqualSlices((try Req.shown(try s.hsend(.extra, .{}))).stack, &.{.Home});
+    try expectEqualSlices((try Req.shown(try s.hsend(.ask, .{}))).stack, &.{.Home}); // the dialog went back at once
 }
 
 test "requires goes back or home" {
-    const s = try Session.create(requires);
+    const s = try Req.create();
     defer s.destroy();
     _ = try s.hstart();
-    _ = try s.hsend("ask", null);
-    try expectStack(try shown(try s.hsend("more", null)), &.{ "Home", "Ask", "More" });
-    try expectStack(try shown(try s.hnotify("{\"ok\": false}")), &.{"Home"}); // home closes every dialog
-    try s.world.set(&.{"ok"}, "true");
-    _ = try s.hsend("ask", null);
-    try expectStack(try shown(try s.hnotify("{\"ok\": false}")), &.{"Home"});
+    _ = try s.hsend(.ask, .{});
+    try expectEqualSlices((try Req.shown(try s.hsend(.more, .{}))).stack, &.{ .Home, .Ask, .More });
+    // home closes every dialog
+    try expectEqualSlices((try Req.shown(try s.hnotify(.{ .ok = false }))).stack, &.{.Home});
+    s.world.live.ok = true;
+    _ = try s.hsend(.ask, .{});
+    try expectEqualSlices((try Req.shown(try s.hnotify(.{ .ok = false }))).stack, &.{.Home});
 }
 
 test "only the top view is checked, then the next one on top" {
-    const s = try Session.create(requires);
+    const s = try Req.create();
     defer s.destroy();
     _ = try s.hstart();
-    _ = try s.hsend("extra", null);
-    _ = try s.hsend("ask", null);
-    try s.world.set(&.{"ok"}, "false");
+    _ = try s.hsend(.extra, .{});
+    _ = try s.hsend(.ask, .{});
+    s.world.live.ok = false;
     // Ask goes back, then Extra is on top and leaves too
-    try expectStack(try shown(try s.rt.refresh()), &.{"Home"});
+    try expectEqualSlices((try Req.shown(try s.rt.refresh())).stack, &.{.Home});
 }
 
 test "nothing moves while a blocking request is awaited" {
-    const s = try Session.create(requires);
+    const s = try Req.create();
     defer s.destroy();
     _ = try s.hstart();
-    _ = try s.hsend("extra", null);
-    const id = (try requested(try s.send("run", null))).call.id;
-    try expectStack(try shown(try s.notify("{\"ok\": false}")), &.{"Extra"});
-    try expectStack(try shown(try s.resolveOk(id, "{}")), &.{"Home"});
+    _ = try s.hsend(.extra, .{});
+    const id = (try Req.requested(try s.send(.run, .{}))).call.id;
+    try expectEqualSlices((try Req.shown(try s.notify(.{ .ok = false }))).stack, &.{.Extra});
+    try expectEqualSlices((try Req.shown(try s.resolveOk(id, .@"Op.Slow"))).stack, &.{.Home});
 }
 
 // ---- failures ----
 
 test "an unrouted error and a loop fail the machine" {
-    const s = try Session.create(doc(
-        \\.views = {"Home": .{ .kind = "main", .actions = {"a": .{ .do = "Op.X" }} }},
-        \\.operations = {"Op.X": .{ .then = "back" }}
-    ));
+    const Unrouted = Session(rt_unrouted);
+    const s = try Unrouted.create();
     defer s.destroy();
     _ = try s.hstart();
-    try s.world.fail.put(s.world.a, "Op.X", .{ .op_error = .{ .name = "Unrouted" } });
-    try expectEqualStrings("Unrouted", (try failed(try s.hsend("a", null))).name);
+    try s.world.fail.put(s.world.a, .@"Op.X", .{ .op_error = .{ .name = "Unrouted" } });
+    try expectEqualStrings("Unrouted", (try Unrouted.failed(try s.hsend(.a, .{}))).name);
 
-    const s2 = try Session.create(doc(
-        \\.views = {"Home": .{ .kind = "main", .actions = {"loop": .{ .do = "R" }} }},
-        \\.operations = {},
-        \\.routes = {"R": .{ .cases = [.{ .when = {"Variable": "$.ok", "BooleanEquals": true}, .do = "R" }],
-        \\    .otherwise = "Home" }}
-    ));
+    const Loop = Session(rt_loop);
+    const s2 = try Loop.create();
     defer s2.destroy();
     _ = try s2.hstart();
-    try expectEqualStrings("Machine.Loop", (try failed(try s2.hsend("loop", null))).name);
+    try expectEqualStrings("Machine.Loop", (try Loop.failed(try s2.hsend(.loop, .{}))).name);
 }
 
 test "an error route that leads back to the failing operation fails the machine" {
-    const s = try Session.create(doc(
-        \\.views = {"Home": .{ .kind = "main", .actions = {"go": .{ .do = "Op.A" }} }},
-        \\.operations = {"Op.A": .{ .then = "stay" }},
-        \\.errors = {"*": "Op.A"}
-    ));
+    const ErrorLoop = Session(rt_error_loop);
+    const s = try ErrorLoop.create();
     defer s.destroy();
     _ = try s.hstart();
     s.world.prepare_fails = .{ .name = "E.X" };
-    try expectEqualStrings("Machine.Loop", (try failed(try s.send("go", null))).name);
+    try expectEqualStrings("Machine.Loop", (try ErrorLoop.failed(try s.send(.go, .{}))).name);
 }
 
 test "a view that loses its ground with nothing below it fails the machine" {
-    const s = try Session.create(doc(
-        \\.views = {"Home": .{ .kind = "dialog", .actions = {"x": .{ .do = "stay" }},
-        \\  .requires = .{ .holds = {"Variable": "$.ok", "BooleanEquals": true}, .otherwise = "back" } }},
-        \\.operations = {}
-    ));
+    const NoGround = Session(rt_no_ground);
+    const s = try NoGround.create();
     defer s.destroy();
-    try s.world.set(&.{"ok"}, "false");
-    const f = try failed(try s.rt.start());
+    s.world.live.ok = false;
+    const f = try NoGround.failed(try s.rt.start());
     try expectEqualStrings("Internal", f.name);
     try expectContains(f.cause, "no view is below it");
 }
 
-test "the live state is checked against the state's type" {
-    const s = try Session.create(doc(
-        \\.views = {"Home": .{ .kind = "main", .actions = {"a": .{ .do = "back", .when = {"Variable": "$.ok",
-        \\    "BooleanEquals": true} }} }},
-        \\.operations = {}
-    ));
-    defer s.destroy();
-    try s.world.set(&.{"ok"}, "\"yes\""); // wrong type: the state's type says bool
-    const f = try failed(try s.hstart()); // the first Shown reads the state for the available actions
-    try expectEqualStrings("Internal", f.name);
-    try expectContains(f.cause, "$.ok: expected \"boolean\"");
-}
-
 test "an error in a hook fails the machine" {
+    const Hooks = Session(rt_hooks);
     const hooks = [_][]const u8{
         "onExternal", "onProgress", "edit", "onOpen", "onClose", "viewModel", "state", "slice",
     };
     for (hooks) |hook| {
-        const s = try Session.create(doc(
-            \\.views = {"Home": .{ .kind = "main", .lists = {"rows": "Row"}, .actions = {"open": .{ .do = "Dlg" }} },
-            \\          "Dlg": .{ .kind = "dialog", .form = "F", .actions = {"close": .{ .do = "back" }} }},
-            \\.operations = {"Op.Bg": .{ .then = "stay" }},
-            \\.tasks = {"Tick": .{ .op = "Op.Bg" }}
-        ));
+        const s = try Hooks.create();
         defer s.destroy();
         _ = try s.rt.start();
-        var ev: Event = undefined;
+        var ev: Hooks.R.Event = undefined;
         if (std.mem.eql(u8, hook, "onProgress")) {
-            const id = (try requested(try s.task("Tick"))).call.id;
+            const id = (try Hooks.requested(try s.rt.startTask(.Tick))).call.id;
             s.world.boom = hook;
-            ev = try s.rt.progress(id, .null);
+            ev = try s.rt.progress(id, .{ .@"Op.Bg" = {} });
         } else if (std.mem.eql(u8, hook, "edit")) {
-            _ = try s.send("open", null);
+            _ = try s.send(.open, .{});
             s.world.boom = hook;
-            ev = try s.rt.edit("F", uim.json.emptyObject(), null);
+            ev = try s.rt.edit(.{ .F = .{} }, null);
         } else if (std.mem.eql(u8, hook, "onClose")) {
-            _ = try s.send("open", null);
+            _ = try s.send(.open, .{});
             s.world.boom = hook;
-            ev = try s.send("close", null);
+            ev = try s.send(.close, .{});
         } else if (std.mem.eql(u8, hook, "slice")) {
             s.world.boom = hook;
-            try expect(try s.rt.slice("rows", 0, 1, null) == null);
+            try expect(try s.rt.slice(.rows, 0, 1, null) == null);
             ev = try s.rt.refresh();
         } else {
             s.world.boom = hook;
             ev = if (std.mem.eql(u8, hook, "onExternal"))
-                try s.notify("{}")
+                try s.notify(.{})
             else if (std.mem.eql(u8, hook, "onOpen"))
-                try s.send("open", null)
+                try s.send(.open, .{})
             else
                 try s.rt.refresh();
         }
-        const f = failed(ev) catch |e| {
+        const f = Hooks.failed(ev) catch |e| {
             std.debug.print("hook {s}\n", .{hook});
             return e;
         };
         try expectEqualStrings("Internal", f.name);
         try expectContains(f.cause, hook);
-        try expectEqualStrings(f.cause, (try failed(try s.notify("{}"))).cause); // a failed machine stays failed
+        try expectEqualStrings(f.cause, (try Hooks.failed(try s.notify(.{}))).cause); // a failed machine stays failed
         try expectEqual(0, (try s.rt.availableActions()).len);
-        try expect(try s.rt.slice("rows", 0, 1, null) == null);
+        try expect(try s.rt.slice(.rows, 0, 1, null) == null);
     }
 }
 
+// ---- what the types can't hold: the case of another view, operation or list ----
+
+const Lists = Session(rt_lists);
+
 test "a slice for a list the view doesn't have is refused for that call only" {
-    const s = try Session.create(doc(
-        \\.views = {"Home": .{ .kind = "main", .lists = {"rows": "Row", "cols": "Row"},
-        \\  .actions = {"q": .{ .do = "quit" }} }},
-        \\.operations = {}
-    ));
+    const s = try Lists.create();
     defer s.destroy();
     _ = try s.rt.start();
-    try std.testing.expectError(error.NoSuchList, s.rt.slice("nope", 0, 1, null)); // the view declares none
-    try std.testing.expectError(error.NoSuchList, s.rt.slice("cols", 0, 1, null)); // the app core has none
-    try expect(try s.rt.slice("rows", 0, 1, null) != null);
-    _ = try shown(try s.rt.refresh()); // the machine runs on
+    try std.testing.expectError(error.NoSuchList, s.rt.slice(.others, 0, 1, null)); // a list of another view
+    try std.testing.expectError(error.NoSuchList, s.rt.slice(.cols, 0, 1, null)); // the app core has none
+    try expect(try s.rt.slice(.rows, 0, 1, null) != null);
+    _ = try Lists.shown(try s.rt.refresh()); // the machine runs on
 }
 
-test "what slice returns is an array of items that match the list's schema" {
-    const s = try Session.create(doc(
-        \\.views = {"Home": .{ .kind = "main", .lists = {"rows": "NRow"},
-        \\  .actions = {"q": .{ .do = "quit" }} }},
-        \\.operations = {}
-    ));
+test "slice returns the items of the list, and an item of another list fails the machine" {
+    const s = try Lists.create();
     defer s.destroy();
     _ = try s.rt.start();
-    s.world.rows = "[{\"n\": 1}, {\"n\": 2}]";
-    try expectEqual(2, (try s.rt.slice("rows", 0, 2, null)).?.array.items.len);
-    s.world.rows = "[{\"n\": 1}, {}]";
-    try expect(try s.rt.slice("rows", 0, 2, null) == null);
-    try expectContains((try failed(try s.rt.refresh())).cause, "an item of rows in Home does not match its schema");
+    s.world.rows = &.{ 1, null };
+    const items = (try s.rt.slice(.rows, 0, 2, null)).?;
+    try expectEqual(2, items.len);
+    try expectEqual(1, items[0].rows.n.?);
+    try expectEqual(null, items[1].rows.n);
+    try expect(try s.rt.slice(.rows, 0, 2, 99) == null); // stale
+    s.world.wrong = .item;
+    try expect(try s.rt.slice(.rows, 0, 2, null) == null);
+    try expectContains((try Lists.failed(try s.rt.refresh())).cause, "an item of rows in Home is an item of cols");
 }
 
-test "slice returns an array" {
-    const s = try Session.create(doc(
-        \\.views = {"Home": .{ .kind = "main", .lists = {"rows": "Row"}, .actions = {"q": .{ .do = "quit" }} }},
-        \\.operations = {}
-    ));
+test "a view model of another view fails the machine" {
+    const Models = Session(rt_view_models);
+    const s = try Models.create();
+    defer s.destroy();
+    s.world.named_views = &.{.Home};
+    try expectEqualStrings("Home", (try Models.shown(try s.rt.start())).view_model.Home.view.?);
+    try expectEqual({}, (try Models.shown(try s.send(.open, .{}))).view_model.Bare); // no type: nothing to render
+    s.world.wrong = .view_model;
+    _ = try s.send(.close, .{});
+    const cause = (try Models.failed(try s.rt.refresh())).cause;
+    try expectContains(cause, "the view model of Home is that of Bare");
+}
+
+test "a request carries its subject, and the subject of another operation fails the machine" {
+    const Subjects = Session(rt_subjects);
+    const s = try Subjects.create();
     defer s.destroy();
     _ = try s.rt.start();
-    s.world.rows = "{\"rows\": []}";
-    try expect(try s.rt.slice("rows", 0, 2, null) == null);
-    try expectContains((try failed(try s.rt.refresh())).cause, "slice: rows is not an array");
+    s.world.subject_repo = "a";
+    try expectEqualStrings("a", (try Subjects.requested(try s.send(.named, .{}))).subject.@"Op.Named".repo);
+    _ = try s.resolveOk(1, .@"Op.Named");
+    try expectEqual({}, (try Subjects.requested(try s.send(.bare, .{}))).subject.@"Op.Bare");
+    _ = try s.resolveOk(2, .@"Op.Bare");
+    s.world.wrong = .subject;
+    const cause = (try Subjects.failed(try s.send(.named, .{}))).cause;
+    try expectContains(cause, "the subject of Op.Named is that of Op.Bare");
 }
 
-test "a view model that doesn't match its schema fails the machine" {
-    const s = try Session.create(doc(
-        \\.views = {
-        \\  "Home": .{ .kind = "main", .viewModel = "Named",
-        \\    .actions = {"open": .{ .do = "Bare" }} },
-        \\  "Bare": .{ .kind = "dialog", .actions = {"close": .{ .do = "back" }} }},
-        \\.operations = {}
-    ));
-    defer s.destroy();
-    s.world.named_views = &.{ "Home", "Bare" };
-    try expectJson("{\"view\": \"Home\"}", (try shown(try s.rt.start())).view_model);
-    // Without `viewModel` the view model is `{}`.
-    const cause = (try failed(try s.send("open", null))).cause;
-    try expectContains(cause, "the view model of Bare does not match its schema");
-}
+// ---- sessions ----
 
-test "without check_app a view model is not checked" {
-    const gpa = std.testing.allocator;
-    var arena: std.heap.ArenaAllocator = .init(gpa);
-    defer arena.deinit();
-    var diags: uim.load.Diagnostics = .init(gpa);
-    defer diags.deinit();
-    const machine = try uim.load.load(arena.allocator(), doc(
-        \\.views = {"Home": .{ .kind = "main", .actions = {"q": .{ .do = "quit" }} }}, .operations = {}
-    ), types, "test.ziggy", &diags);
-    var world: World = try .init(arena.allocator());
-    world.named_views = &.{"Home"};
-    const rt = try Runtime.create(gpa, &machine, uim.App.of(&world), .{ .check_app = false });
-    defer rt.destroy();
-    try expectJson("{\"view\": \"Home\"}", (try shown(try rt.start())).view_model);
-}
+const Quit = Session(rt_quit);
 
-test "a subject matches the operation's schema, and is null without one" {
-    const s = try Session.create(doc(
-        \\.views = {"Home": .{ .kind = "main",
-        \\  .actions = {"named": .{ .do = "Op.Named" }, "bare": .{ .do = "Op.Bare" }} }},
-        \\.operations = {
-        \\  "Op.Named": .{ .then = "stay", .subject = "Repo" },
-        \\  "Op.Bare": .{ .then = "stay" }}
-    ));
+test "a notification reaches the app core" {
+    const s = try Quit.create();
     defer s.destroy();
     _ = try s.rt.start();
-    s.world.subject_json = "{\"repo\": \"a\"}";
-    try expectJson("{\"repo\": \"a\"}", (try requested(try s.send("named", null))).subject);
-    _ = try s.rt.resolve(1, .{ .result = .null });
-    const cause = (try failed(try s.send("bare", null))).cause;
-    try expectContains(cause, "the subject of Op.Bare does not match its schema");
-}
-
-test "a notification of a kind the machine doesn't declare, or with data that doesn't match, is rejected" {
-    const s = try Session.create(doc(
-        \\.views = {"Home": .{ .kind = "main", .actions = {"q": .{ .do = "quit" }} }}, .operations = {}
-    ));
-    defer s.destroy();
-    _ = try s.rt.start();
-    const unknown = try rejected(try s.rt.notify("nobody", .null));
-    try expectEqualStrings("notify:nobody", unknown.action);
-    try expectContains(unknown.reason, "the machine declares no such notification");
-    try expectContains((try rejected(try s.rt.notify("watcher", .{ .bool = true }))).reason, "invalid data");
-    try expect(!s.world.live.object.contains("x"));
-    _ = try shown(try s.notify("{\"x\": 1}"));
-    try expect(s.world.live.object.contains("x"));
-}
-
-test "an edit whose fields don't match the form's schema is rejected" {
-    const s = try Session.create(doc(
-        \\.views = {"Home": .{ .kind = "main", .form = "F", .actions = {"q": .{ .do = "quit" }} }}, .operations = {}
-    ));
-    defer s.destroy();
-    _ = try s.rt.start();
-    const a = s.arena.allocator();
-    for ([_][]const u8{ "{\"name\": 1}", "{\"other\": \"x\"}" }) |fields|
-        try expectContains((try rejected(try s.rt.edit("F", try parse(a, fields), null))).reason, "invalid fields");
-    try expectEqual(0, s.world.edits.items.len);
-    _ = try shown(try s.rt.edit("F", try parse(a, "{\"name\": \"x\"}"), null));
-    try expectEqual(1, s.world.edits.items.len);
+    try expectEqual(null, s.world.live.x);
+    _ = try Quit.shown(try s.notify(.{ .x = 1 }));
+    try expectEqual(1, s.world.live.x.?);
 }
 
 test "quit" {
-    const s = try Session.create(doc(
-        \\.views = {"Home": .{ .kind = "main", .actions = {"q": .{ .do = "quit" }} }}, .operations = {}
-    ));
+    const s = try Quit.create();
     defer s.destroy();
     _ = try s.hstart();
-    try expect(try s.hsend("q", null) == .finished);
-    try std.testing.expectError(error.NotRunning, s.send("q", null));
+    try expect(try s.hsend(.q, .{}) == .finished);
+    try std.testing.expectError(error.NotRunning, s.send(.q, .{}));
+    try std.testing.expectError(error.AlreadyStarted, s.rt.start());
 }
 
 test "nothing happens before start or after quit" {
-    const s = try Session.create(doc(
-        \\.views = {"Home": .{ .kind = "main", .form = "F", .actions = {"q": .{ .do = "quit" }} }}, .operations = {}
-    ));
+    const Form = Session(rt_form);
+    const s = try Form.create();
     defer s.destroy();
     try std.testing.expectError(error.NotRunning, s.rt.refresh());
-    try std.testing.expectError(error.NotRunning, s.notify("{\"ok\": false}"));
-    try std.testing.expectError(error.NotRunning, s.rt.edit("F", uim.json.emptyObject(), null));
-    try std.testing.expectError(error.NotRunning, s.rt.progress(1, .null));
-    try expectEqualStrings("Home", (try shown(try s.hstart())).view); // the session can still start
-    try expect(try s.hsend("q", null) == .finished);
-    try expect(try s.notify("{\"ok\": false}") == .finished);
-    try expect(try s.rt.edit("F", uim.json.emptyObject(), null) == .finished);
+    try std.testing.expectError(error.NotRunning, s.notify(.{ .ok = false }));
+    try std.testing.expectError(error.NotRunning, s.rt.edit(.{ .F = .{} }, null));
+    try expectEqual(.Home, (try Form.shown(try s.hstart())).view); // the session can still start
+    try expect(try s.hsend(.q, .{}) == .finished);
+    try expect(try s.notify(.{ .ok = false }) == .finished);
+    try expect(try s.rt.edit(.{ .F = .{} }, null) == .finished);
     try expect(try s.rt.refresh() == .finished);
-    try expectJson("true", s.world.live.object.get("ok").?); // the hooks weren't called
+    try expect(s.world.live.ok); // the hooks weren't called
     try expectEqual(0, s.world.edits.items.len);
 }
 
 // ---- requests and resolve ----
 
-const requests = doc(
-    \\.views = {
-    \\  "Home": .{ .kind = "main", .viewModel = "Named",
-    \\           .actions = {"run": .{ .do = "Op.A" }, "pure": .{ .do = "Op.P" },
-    \\           "check": .{ .do = "Op.Check" },
-    \\           "guarded": .{ .do = "Op.A", .when = {"Variable": "$.ok", "BooleanEquals": true} }} },
-    \\  "Err": .{ .kind = "dialog", .actions = {"close": .{ .do = "back" }} },
-    \\  "Done": .{ .kind = "main", .actions = {"home": .{ .do = "Home" }} }
-    \\},
-    \\.operations = {"Op.A": .{ .then = "Done" }, "Op.P": .{ .then = "Done" }, "Op.Check": .{ .then = "Done",
-    \\    .errors = {"Form.Invalid": "stay"} }},
-    \\.errors = {"*": "Err"}
-);
+const Requests = Session(rt_requests);
 
 test "an operation becomes one request, and resolve continues" {
-    const s = try Session.create(requests);
+    const s = try Requests.create();
     defer s.destroy();
     _ = try s.rt.start();
-    const r = try requested(try s.send("run", null));
+    const r = try Requests.requested(try s.send(.run, .{}));
     try expectEqual(1, r.call.id);
-    try expectEqualStrings("Op.A", r.call.op_name);
-    try expectJson("{\"op\": \"Op.A\"}", r.payload);
-    try expectEqualStrings("run", r.call.action.?);
+    try expectEqual(.@"Op.A", r.call.op);
+    try expectEqual({}, r.payload.@"Op.A");
+    try expectEqual(.run, r.call.action.?);
     try expectEqual(0, s.world.applied.items.len); // nothing applied before the result arrives
-    try expectEqualStrings("Done", (try shown(try s.resolveOk(1, "{\"x\": 1}"))).view);
-    try expectStrings(&.{"Op.A {\"x\":1}"}, s.world.applied.items);
+    try expectEqual(.Done, (try Requests.shown(try s.resolveOk(1, .@"Op.A"))).view);
+    try expectStrings(&.{"Op.A {}"}, s.world.applied.items);
 }
 
 test "busy while a request is pending" {
-    const s = try Session.create(requests);
+    const s = try Requests.create();
     defer s.destroy();
     _ = try s.rt.start();
-    _ = try s.send("run", null);
+    _ = try s.send(.run, .{});
     try expectEqual(0, (try s.rt.availableActions()).len);
-    const r = try rejected(try s.send("run", null));
+    const r = try Requests.rejected(try s.send(.run, .{}));
     try expectContains(r.reason, "busy: waiting for Op.A");
-    try expectEqualStrings("Home", r.shown.?.view); // the last view shown
-    try std.testing.expectError(error.UnknownRequest, s.resolveOk(99, "{}"));
+    try expectEqual(.Home, r.shown.?.view); // the last view shown
+    try std.testing.expectError(error.UnknownRequest, s.resolveOk(99, .@"Op.A"));
 }
 
 test "an error outcome reaches applyError and routes" {
-    const s = try Session.create(requests);
+    const s = try Requests.create();
     defer s.destroy();
     _ = try s.rt.start();
-    _ = try s.send("run", null);
-    const ev = try shown(try s.rt.resolve(1, .{ .failure = .{ .name = "Git.Boom", .cause = "bad" } }));
-    try expectEqualStrings("Err", ev.view);
+    _ = try s.send(.run, .{});
+    const ev = try Requests.shown(try s.rt.resolve(1, .{ .failure = .{ .name = "Git.Boom", .cause = "bad" } }));
+    try expectEqual(.Err, ev.view);
     try expectEqualStrings("Git.Boom", ev.@"error".?.name);
     try expectEqualStrings("bad", ev.@"error".?.cause);
     try expectStrings(&.{"Op.A Git.Boom"}, s.world.applied.items);
 }
 
 test "a pure operation runs without a request" {
-    const s = try Session.create(requests);
+    const s = try Requests.create();
     defer s.destroy();
-    s.world.pure = &.{"Op.P"};
+    s.world.pure = &.{.@"Op.P"};
     _ = try s.rt.start();
-    try expectEqualStrings("Done", (try shown(try s.send("pure", null))).view);
+    try expectEqual(.Done, (try Requests.shown(try s.send(.pure, .{}))).view);
     try expectStrings(&.{"Op.P null"}, s.world.applied.items);
 }
 
 test "prepare can fail early, without a request" {
-    const s = try Session.create(requests);
+    const s = try Requests.create();
     defer s.destroy();
     _ = try s.rt.start();
     s.world.prepare_fails = .{ .name = "Form.Invalid", .cause = "name taken" };
-    const ev = try shown(try s.send("check", null));
-    try expectEqualStrings("Home", ev.view);
+    const ev = try Requests.shown(try s.send(.check, .{}));
+    try expectEqual(.Home, ev.view);
     try expectEqualStrings("Form.Invalid", ev.@"error".?.name);
 }
 
-test "Shown carries the view model and the available actions" {
-    const s = try Session.create(requests);
+test "the request and the result of another operation are the error Internal" {
+    const s = try Requests.create();
     defer s.destroy();
     _ = try s.rt.start();
-    try s.world.set(&.{"ok"}, "false");
-    s.world.named_views = &.{"Home"};
-    const ev = try shown(try s.rt.refresh());
-    try expectJson("{\"view\": \"Home\"}", ev.view_model);
-    try expectStrings(&.{ "run", "pure", "check" }, ev.actions);
+    s.world.wrong = .request;
+    var ev = try Requests.shown(try s.send(.run, .{}));
+    try expectEqual(.Err, ev.view);
+    try expectEqualStrings("Internal", ev.@"error".?.name);
+    try expectContains(ev.@"error".?.cause, "Op.A request is that of Op.P");
+    s.world.wrong = .nothing;
+    _ = try s.send(.close, .{});
+    const id = (try Requests.requested(try s.send(.run, .{}))).call.id;
+    ev = try Requests.shown(try s.resolveOk(id, .@"Op.P"));
+    try expectEqual(.Err, ev.view);
+    try expectContains(ev.@"error".?.cause, "Op.A result is that of Op.P");
+    try expectEqualStrings("Op.A Internal", s.world.applied.items[s.world.applied.items.len - 1]);
+}
+
+test "Shown carries the view model and the available actions" {
+    const s = try Requests.create();
+    defer s.destroy();
+    _ = try s.rt.start();
+    s.world.live.ok = false;
+    s.world.named_views = &.{.Home};
+    const ev = try Requests.shown(try s.rt.refresh());
+    try expectEqualStrings("Home", ev.view_model.Home.view.?);
+    try expectEqualSlices(ev.actions, &.{ .run, .pure, .check });
 }
 
 test "notify updates the app and shows the view again" {
-    const s = try Session.create(requests);
+    const s = try Requests.create();
     defer s.destroy();
     _ = try s.rt.start();
-    try expect(count((try shown(try s.notify("{\"ok\": false}"))).actions, "guarded") == 0);
-    _ = try s.send("run", null);
-    const ev = try shown(try s.notify("{\"ok\": true}"));
-    try expectEqualStrings("Op.A", ev.busy.?); // shown again while busy, but nothing is clickable
+    const first = try Requests.shown(try s.notify(.{ .ok = false }));
+    try expectEqual(0, count(first.actions, .guarded));
+    _ = try s.send(.run, .{});
+    const ev = try Requests.shown(try s.notify(.{ .ok = true }));
+    try expectEqual(.@"Op.A", ev.busy.?); // shown again while busy, but nothing is clickable
     try expectEqual(0, ev.actions.len);
 }
 
 // ---- tasks, progress, cancel, typed requests ----
 
-const tasks = doc(
-    \\.views = {"Home": .{ .kind = "main", .actions = {"run": .{ .do = "Op.A" }, "slow": .{ .do = "Op.Slow" }} },
-    \\          "Err": .{ .kind = "dialog", .actions = {"close": .{ .do = "back" }} }, "Elsewhere": .{ .kind = "main",
-    \\              .actions = {} }},
-    \\.operations = {
-    \\  "Op.A": .{ .then = "Elsewhere", .request = "OpRequest", .result = "Done" },
-    \\  "Op.Slow": .{ .then = "Elsewhere", .cancellable = true },
-    \\  "Op.Bg": .{ .then = "Elsewhere" }
-    \\},
-    \\.errors = {"Cancelled": "stay", "*": "Err"},
-    \\.tasks = {"Tick": .{ .op = "Op.Bg", .when = {"Variable": "$.ok", "BooleanEquals": true} }}
-);
+const Tasks = Session(rt_tasks);
 
 test "a task never navigates and runs beside a blocking request" {
-    const s = try Session.create(tasks);
+    const s = try Tasks.create();
     defer s.destroy();
     _ = try s.rt.start();
-    const fg = try requested(try s.send("slow", null));
+    const fg = try Tasks.requested(try s.send(.slow, .{}));
     const fg_id = fg.call.id;
-    const bg = try requested(try s.task("Tick"));
+    const bg = try Tasks.requested(try s.rt.startTask(.Tick));
     try expect(bg.background() and !fg.background());
-    const ev = try shown(try s.resolveOk(bg.call.id, "{}"));
-    try expectEqualStrings("Home", ev.view);
-    try expectEqualStrings("Op.Slow", ev.busy.?);
+    try expectEqual(.Tick, bg.call.task.?);
+    const ev = try Tasks.shown(try s.resolveOk(bg.call.id, .@"Op.Bg"));
+    try expectEqual(.Home, ev.view);
+    try expectEqual(.@"Op.Slow", ev.busy.?);
     try expectEqual(1, ev.running.len);
-    try expectEqualStrings("Op.Slow", ev.running[0].op_name);
-    try expectEqualStrings("Elsewhere", (try shown(try s.resolveOk(fg_id, "{}"))).view);
+    try expectEqual(.@"Op.Slow", ev.running[0].op);
+    try expectEqual(.Elsewhere, (try Tasks.shown(try s.resolveOk(fg_id, .@"Op.Slow"))).view);
 }
 
 test "app core bugs in a task become Internal errors" {
-    const s = try Session.create(tasks);
+    const s = try Tasks.create();
     defer s.destroy();
     _ = try s.rt.start();
     // a reducer bug
-    const id = (try requested(try s.task("Tick"))).call.id;
+    const id = (try Tasks.requested(try s.rt.startTask(.Tick))).call.id;
     s.world.boom = "apply";
-    const ev = try shown(try s.resolveOk(id, "{}"));
-    try expectEqualStrings("Home", ev.view);
+    const ev = try Tasks.shown(try s.resolveOk(id, .@"Op.Bg"));
+    try expectEqual(.Home, ev.view);
     try expect(ev.@"error" == null);
     try expectStrings(&.{"Op.Bg Internal"}, s.world.applied.items);
     // a bug while building the request
     s.world.boom = "prepare";
-    try expectEqualStrings("Home", (try shown(try s.task("Tick"))).view);
+    try expectEqual(.Home, (try Tasks.shown(try s.rt.startTask(.Tick))).view);
     try expectEqualStrings("Op.Bg Internal", s.world.applied.items[1]);
     // a task without a request
-    s.world.pure = &.{"Op.Bg"};
+    s.world.pure = &.{.@"Op.Bg"};
     s.world.boom = "apply";
-    try expectEqualStrings("Home", (try shown(try s.task("Tick"))).view);
+    try expectEqual(.Home, (try Tasks.shown(try s.rt.startTask(.Tick))).view);
     try expectEqual(3, s.world.applied.items.len);
     // only a bug in applyError fails the machine
     s.world.pure = &.{};
     s.world.boom = "applyError";
-    const id2 = (try requested(try s.task("Tick"))).call.id;
-    try expectEqualStrings("Internal", (try failed(try s.resolveErr(id2, "Offline"))).name);
+    const id2 = (try Tasks.requested(try s.rt.startTask(.Tick))).call.id;
+    try expectEqualStrings("Internal", (try Tasks.failed(try s.resolveErr(id2, "Offline"))).name);
 }
 
 test "a task's when, and one at a time" {
-    const s = try Session.create(tasks);
+    const s = try Tasks.create();
     defer s.destroy();
     _ = try s.rt.start();
-    _ = try requested(try s.task("Tick"));
-    try expectEqualStrings("already running", (try rejected(try s.task("Tick"))).reason);
-    const s2 = try Session.create(tasks);
+    _ = try Tasks.requested(try s.rt.startTask(.Tick));
+    try expectEqualStrings("already running", (try Tasks.rejected(try s.rt.startTask(.Tick))).reason);
+    const s2 = try Tasks.create();
     defer s2.destroy();
     _ = try s2.rt.start();
-    try s2.world.set(&.{"ok"}, "false");
-    try expectEqualStrings("not available in the current state", (try rejected(try s2.task("Tick"))).reason);
+    s2.world.live.ok = false;
+    const r = try Tasks.rejected(try s2.rt.startTask(.Tick));
+    try expectEqualStrings("task:Tick", r.action);
+    try expectEqualStrings("not available in the current state", r.reason);
 }
 
 test "progress and cancel" {
-    const s = try Session.create(tasks);
+    const s = try Tasks.create();
     defer s.destroy();
     _ = try s.rt.start();
-    const req = try requested(try s.send("slow", null));
-    try expect((try shown(try s.rt.progress(req.call.id, .null))).running[0].cancellable);
-    try expectEqual(req, (try s.rt.cancel(req.call.id)).?);
-    try expect((try shown(try s.rt.refresh())).running[0].cancelling);
-    const ev = try shown(try s.resolveErr(req.call.id, "Cancelled"));
-    try expectEqualStrings("Home", ev.view);
+    const req = try Tasks.requested(try s.send(.slow, .{}));
+    const id = req.call.id;
+    try expect((try Tasks.shown(try s.rt.progress(id, .{ .@"Op.Slow" = .{ .percent = 5 } }))).running[0].cancellable);
+    try expectStrings(&.{"{\"percent\":5}"}, s.world.progress.items);
+    // The data of another operation never reaches the app core.
+    const r = try Tasks.rejected(try s.rt.progress(id, .{ .@"Op.Bg" = {} }));
+    try expectEqualStrings("progress:Op.Slow", r.action);
+    try expectEqual(1, s.world.progress.items.len);
+    try expectEqual(req, (try s.rt.cancel(id)).?);
+    try expect((try Tasks.shown(try s.rt.refresh())).running[0].cancelling);
+    const ev = try Tasks.shown(try s.resolveErr(id, "Cancelled"));
+    try expectEqual(.Home, ev.view);
     try expectEqualStrings("Cancelled", ev.@"error".?.name);
+    const run = (try Tasks.requested(try s.send(.run, .{}))).call.id;
+    try std.testing.expectError(error.NotCancellable, s.rt.cancel(run));
 }
 
 test "late messages about a finished request are ignored" {
-    const s = try Session.create(tasks);
+    const s = try Tasks.create();
     defer s.destroy();
     _ = try s.rt.start();
-    const id = (try requested(try s.send("slow", null))).call.id;
-    _ = try s.resolveOk(id, "{}");
-    try expectEqualStrings("Elsewhere", (try shown(try s.rt.progress(id, .null))).view);
+    const id = (try Tasks.requested(try s.send(.slow, .{}))).call.id;
+    _ = try s.resolveOk(id, .@"Op.Slow");
+    try expectEqual(.Elsewhere, (try Tasks.shown(try s.rt.progress(id, .{ .@"Op.Slow" = .{ .percent = 1 } }))).view);
     try expect(try s.rt.cancel(id) == null);
-    try expectEqualStrings("Elsewhere", (try shown(try s.resolveOk(id, "{}"))).view);
+    try expectEqual(.Elsewhere, (try Tasks.shown(try s.resolveOk(id, .@"Op.Slow"))).view);
     try expectStrings(&.{"Op.Slow {}"}, s.world.applied.items); // applied once
-    try std.testing.expectError(error.UnknownRequest, s.rt.progress(99, .null)); // never made
+    try expectEqual(0, s.world.progress.items.len);
+    try std.testing.expectError(error.UnknownRequest, s.rt.progress(99, .{ .@"Op.Bg" = {} })); // never made
 }
 
 test "typed request and result" {
-    const s = try Session.create(tasks);
+    const s = try Tasks.create();
     defer s.destroy();
     _ = try s.rt.start();
-    const id = (try requested(try s.send("run", null))).call.id; // the request {"op": …} matches
-    const ev = try shown(try s.resolveOk(id, "{\"nope\": 1}"));
-    try expectEqualStrings("Err", ev.view);
-    try expectEqualStrings("Internal", ev.@"error".?.name);
-    try expectContains(ev.@"error".?.cause, "result does not match");
+    const r = try Tasks.requested(try s.send(.run, .{}));
+    try expectEqualStrings("Op.A", r.payload.@"Op.A".op);
+    try expectEqual(.Elsewhere, (try Tasks.shown(try s.resolveOk(r.call.id, .@"Op.A"))).view);
+    try expectStrings(&.{"Op.A {\"done\":\"Op.A\"}"}, s.world.applied.items);
 }
 
 // ---- revisions ----
 
-const revisions = doc(
-    \\.views = {"Home": .{ .kind = "main", .actions = {"open": .{ .do = "Ask" }} },
-    \\          "Ask": .{ .kind = "dialog", .form = "F",
-    \\                    .actions = {"submit": .{ .do = "Op.A" }, "cancel": .{ .do = "back" }} },
-    \\          "Sure": .{ .kind = "dialog", .actions = {"submit": .{ .do = "Op.B" }, "cancel": .{ .do = "back" }} }},
-    \\.operations = {"Op.A": .{ .then = "Sure" }, "Op.B": .{ .then = "home" }}
-);
+const Revisions = Session(rt_revisions);
 
 test "the revision changes with the view stack only" {
-    const s = try Session.create(revisions);
+    const s = try Revisions.create();
     defer s.destroy();
-    const home = (try shown(try s.rt.start())).revision;
-    const ask = (try shown(try s.send("open", null))).revision;
+    const home = (try Revisions.shown(try s.rt.start())).revision;
+    const ask = (try Revisions.shown(try s.send(.open, .{}))).revision;
     try expect(ask != home);
-    try expectEqual(ask, (try shown(try s.notify("{\"ok\": false}"))).revision); // new data, same views
-    try expectEqual(ask, (try shown(try s.rt.refresh())).revision);
-    try expect((try shown(try s.send("cancel", null))).revision != ask);
+    try expectEqual(ask, (try Revisions.shown(try s.notify(.{ .ok = false }))).revision); // new data, same views
+    try expectEqual(ask, (try Revisions.shown(try s.rt.refresh())).revision);
+    try expect((try Revisions.shown(try s.send(.cancel, .{}))).revision != ask);
 }
 
 test "a second click does not confirm the next dialog" {
-    const s = try Session.create(revisions);
+    const s = try Revisions.create();
     defer s.destroy();
-    const home = (try shown(try s.rt.start())).revision;
-    const ask = (try shown(try s.sendAt("open", home))).revision;
-    const first = (try requested(try s.sendAt("submit", ask))).call.id;
-    const sure = try shown(try s.resolveOk(first, "{}"));
-    try expectEqualStrings("Sure", sure.view);
+    const home = (try Revisions.shown(try s.rt.start())).revision;
+    const ask = (try Revisions.shown(try s.sendAt(.open, home))).revision;
+    const first = (try Revisions.requested(try s.sendAt(.submit, ask))).call.id;
+    const sure = try Revisions.shown(try s.resolveOk(first, .@"Op.A"));
+    try expectEqual(.Sure, sure.view);
     const sure_revision = sure.revision;
-    const late = try rejected(try s.sendAt("submit", ask)); // the double click, meant for Ask
+    const late = try Revisions.rejected(try s.sendAt(.submit, ask)); // the double click, meant for Ask
     try expectContains(late.reason, "stale");
     try expect(s.rt.pending == null); // Op.B did not start
-    try expectEqualStrings("Sure", s.rt.top().?.name);
-    try expectEqualStrings("Op.B", (try requested(try s.sendAt("submit", sure_revision))).call.op_name);
+    try expectEqual(.Sure, s.rt.top().?.view);
+    try expectEqual(.@"Op.B", (try Revisions.requested(try s.sendAt(.submit, sure_revision))).call.op);
 }
 
 test "edits reach the app core unless stale or the form is gone" {
-    const s = try Session.create(revisions);
+    const s = try Revisions.create();
     defer s.destroy();
-    const home = (try shown(try s.rt.start())).revision;
-    const ask = (try shown(try s.send("open", null))).revision;
-    const a = s.arena.allocator();
-    try expectEqualStrings("Ask", (try shown(try s.rt.edit("F", try parse(a, "{\"name\": \"x\"}"), ask))).view);
-    try expectContains((try rejected(try s.rt.edit("F", try parse(a, "{\"name\": \"y\"}"), home))).reason, "stale");
-    _ = try s.send("cancel", null);
-    const gone = try rejected(try s.rt.edit("F", try parse(a, "{\"name\": \"z\"}"), null));
+    const home = (try Revisions.shown(try s.rt.start())).revision;
+    const ask = (try Revisions.shown(try s.send(.open, .{}))).revision;
+    try expectEqual(.Ask, (try Revisions.shown(try s.rt.edit(.{ .F = .{ .name = "x" } }, ask))).view);
+    try expectContains((try Revisions.rejected(try s.rt.edit(.{ .F = .{ .name = "y" } }, home))).reason, "stale");
+    _ = try s.send(.cancel, .{});
+    const gone = try Revisions.rejected(try s.rt.edit(.{ .F = .{ .name = "z" } }, null));
+    try expectEqualStrings("edit:F", gone.action);
     try expectContains(gone.reason, "no open view has the form F");
     try expectStrings(&.{"F {\"name\":\"x\"}"}, s.world.edits.items);
 }
 
 // ---- modes ----
 
-const modes = doc(
-    \\.views = {
-    \\  "Home": .{ .kind = "main", .actions = {"load": .{ .do = "Op.Load",
-    \\      .payload = "MaybeN" },
-    \\           "save": .{ .do = "Op.Save" }, "maybeSave": .{ .do = "R" }, "loadThenSave": .{ .do = "Op.Load",
-    \\               .then = "Op.Save" },
-    \\           "open": .{ .do = "Dlg" }, "quit": .{ .do = "quit" }} },
-    \\  "Dlg": .{ .kind = "dialog", .actions = {"push": .{ .do = "Op.Push" }, "close": .{ .do = "back" }} },
-    \\  "Other": .{ .kind = "main", .actions = {"home": .{ .do = "Home" }} },
-    \\  "Err": .{ .kind = "dialog", .actions = {"close": .{ .do = "back" }} }
-    \\},
-    \\.operations = {"Op.Load": .{ .mode = "concurrent", .then = "stay" },
-    \\               "Op.Push": .{ .mode = "detached", .then = "back", .cancellable = true },
-    \\               "Op.Save": .{ .then = "Other" }},
-    \\.routes = {"R": .{ .cases = [.{ .when = {"Variable": "$.ok", "BooleanEquals": true}, .do = "Other" }],
-    \\    .otherwise = "Op.Save" }},
-    \\.errors = {"*": "Err"}
-);
+const Modes = Session(rt_modes);
 
 test "a detached operation continues at once and keeps other operations out" {
-    const s = try Session.create(modes);
+    const s = try Modes.create();
     defer s.destroy();
     _ = try s.rt.start();
-    _ = try s.send("open", null);
-    const ev = try shown(try s.send("push", null));
-    try expectEqualStrings("Home", ev.view); // its `then` (back) ran at once
+    _ = try s.send(.open, .{});
+    const ev = try Modes.shown(try s.send(.push, .{}));
+    try expectEqual(.Home, ev.view); // its `then` (back) ran at once
     try expect(ev.busy == null);
     try expectEqual(1, ev.running.len);
     try expectEqual(.detached, ev.running[0].mode);
     // what could start a blocking operation is disabled
-    try expectStrings(&.{ "load", "open", "quit" }, ev.actions);
+    try expectEqualSlices(ev.actions, &.{ .load, .open, .quit });
     const started = try s.rt.takeStarted();
     try expectEqual(1, started.len);
     const push = started[0].call.id;
-    try expectEqualStrings("busy: waiting for Op.Push", (try rejected(try s.send("save", null))).reason);
+    try expectEqualStrings("busy: waiting for Op.Push", (try Modes.rejected(try s.send(.save, .{}))).reason);
     // even if its route would not
-    try expectEqualStrings("busy: waiting for Op.Push", (try rejected(try s.send("maybeSave", null))).reason);
-    try expectEqualStrings("Dlg", (try shown(try s.send("open", null))).view); // navigation goes on
-    const done = try shown(try s.resolveOk(push, "{}"));
-    try expectEqualStrings("Dlg", done.view); // success never navigates
+    try expectEqualStrings("busy: waiting for Op.Push", (try Modes.rejected(try s.send(.maybeSave, .{}))).reason);
+    try expectEqual(.Dlg, (try Modes.shown(try s.send(.open, .{}))).view); // navigation goes on
+    const done = try Modes.shown(try s.resolveOk(push, .@"Op.Push"));
+    try expectEqual(.Dlg, done.view); // success never navigates
     try expectEqual(0, done.running.len);
     try expectStrings(&.{"Op.Push {}"}, s.world.applied.items);
-    try expect(count(done.actions, "push") == 1);
+    try expectEqual(1, count(done.actions, .push));
 }
 
 test "a detached failure follows its error route when it arrives" {
-    const s = try Session.create(modes);
+    const s = try Modes.create();
     defer s.destroy();
     _ = try s.rt.start();
-    _ = try s.send("open", null);
-    _ = try s.send("push", null);
+    _ = try s.send(.open, .{});
+    _ = try s.send(.push, .{});
     const push = (try s.rt.takeStarted())[0].call.id;
-    _ = try s.send("open", null);
-    const ev = try shown(try s.resolveErr(push, "Rejected"));
-    try expectStack(ev, &.{ "Home", "Dlg", "Err" });
+    _ = try s.send(.open, .{});
+    const ev = try Modes.shown(try s.resolveErr(push, "Rejected"));
+    try expectEqualSlices(ev.stack, &.{ .Home, .Dlg, .Err });
     try expectEqualStrings("Rejected", ev.@"error".?.name);
 }
 
 test "the latest concurrent request wins, and its outcome never navigates" {
-    const s = try Session.create(modes);
+    const s = try Modes.create();
     defer s.destroy();
     _ = try s.rt.start();
-    _ = try s.send("load", "{\"n\": 1}");
-    const ev = try shown(try s.send("load", "{\"n\": 2}"));
+    _ = try s.send(.load, .{ .n = 1 });
+    const ev = try Modes.shown(try s.send(.load, .{ .n = 2 }));
     try expectEqual(1, ev.running.len);
     try expect(ev.busy == null);
     const started = try s.rt.takeStarted();
     try expectEqual(1, started.len); // the replaced one no longer needs to run
+    try expectEqual(2, started[0].call.payload.n.?);
     const second = started[0].call.id;
     try expectEqual(second, ev.running[0].id);
-    try expectEqualStrings("Home", (try shown(try s.resolveOk(1, "{\"n\": 1}"))).view); // late: ignored
+    s.world.n = 1;
+    try expectEqual(.Home, (try Modes.shown(try s.resolveOk(1, .@"Op.Load"))).view); // late: ignored
     try expectStrings(&.{"Op.Load Superseded"}, s.world.applied.items); // the app core was told
-    _ = try s.resolveOk(second, "{\"n\": 2}");
+    s.world.n = 2;
+    _ = try s.resolveOk(second, .@"Op.Load");
     try expectEqualStrings("Op.Load {\"n\":2}", s.world.applied.items[1]);
-    _ = try s.send("load", null);
+    _ = try s.send(.load, .{});
     const third = (try s.rt.takeStarted())[0].call.id;
-    const failed_ev = try shown(try s.resolveErr(third, "Boom"));
-    try expectEqualStrings("Home", failed_ev.view);
+    const failed_ev = try Modes.shown(try s.resolveErr(third, "Boom"));
+    try expectEqual(.Home, failed_ev.view);
     try expect(failed_ev.@"error" == null);
     try expectEqualStrings("Op.Load Boom", s.world.applied.items[2]);
 }
 
 test "a concurrent operation runs beside a blocking one, but not the other way round" {
-    const s = try Session.create(modes);
+    const s = try Modes.create();
     defer s.destroy();
     _ = try s.rt.start();
-    _ = try s.send("load", null);
+    _ = try s.send(.load, .{});
     const load = (try s.rt.takeStarted())[0].call.id;
-    const save = (try requested(try s.send("save", null))).call.id;
+    const save = (try Modes.requested(try s.send(.save, .{}))).call.id;
     // blocking stops every action
-    try expectEqualStrings("busy: waiting for Op.Save", (try rejected(try s.send("load", null))).reason);
-    try expectEqualStrings("Op.Save", (try shown(try s.resolveOk(load, "{}"))).busy.?);
-    try expectEqualStrings("Other", (try shown(try s.resolveOk(save, "{}"))).view);
+    try expectEqualStrings("busy: waiting for Op.Save", (try Modes.rejected(try s.send(.load, .{}))).reason);
+    try expectEqual(.@"Op.Save", (try Modes.shown(try s.resolveOk(load, .@"Op.Load"))).busy.?);
+    try expectEqual(.Other, (try Modes.shown(try s.resolveOk(save, .@"Op.Save"))).view);
 }
 
 test "a concurrent operation can continue with a blocking one" {
-    const s = try Session.create(modes);
+    const s = try Modes.create();
     defer s.destroy();
     _ = try s.rt.start();
-    try expectEqualStrings("Op.Save", (try requested(try s.send("loadThenSave", null))).call.op_name);
+    try expectEqual(.@"Op.Save", (try Modes.requested(try s.send(.loadThenSave, .{}))).call.op);
     const started = try s.rt.takeStarted();
     try expectEqual(1, started.len);
-    try expectEqualStrings("Op.Load", started[0].call.op_name);
+    try expectEqual(.@"Op.Load", started[0].call.op);
 }
 
 test "quit gets through a blocking request" {
-    const s = try Session.create(modes);
+    const s = try Modes.create();
     defer s.destroy();
     _ = try s.rt.start();
-    const save = (try requested(try s.send("save", null))).call.id;
-    try expectStrings(&.{"quit"}, try s.rt.availableActions());
-    try expect(try s.send("quit", null) == .finished);
-    try expect(try s.resolveOk(save, "{}") == .finished); // its outcome no longer matters
+    const save = (try Modes.requested(try s.send(.save, .{}))).call.id;
+    try expectEqualSlices(try s.rt.availableActions(), &.{.quit});
+    try expect(try s.send(.quit, .{}) == .finished);
+    try expect(try s.resolveOk(save, .@"Op.Save") == .finished); // its outcome no longer matters
     try expectEqual(0, s.world.applied.items.len);
 }
 
 test "the host runs requests the machine doesn't wait for" {
-    const s = try Session.create(modes);
+    const s = try Modes.create();
     defer s.destroy();
     _ = try s.hstart();
-    _ = try s.hsend("open", null);
-    try s.world.fail.put(s.world.a, "Op.Push", .{ .op_error = .{ .name = "Rejected" } });
-    const ev = try shown(try s.hsend("push", null));
-    try expectStack(ev, &.{ "Home", "Err" });
+    _ = try s.hsend(.open, .{});
+    try s.world.fail.put(s.world.a, .@"Op.Push", .{ .op_error = .{ .name = "Rejected" } });
+    const ev = try Modes.shown(try s.hsend(.push, .{}));
+    try expectEqualSlices(ev.stack, &.{ .Home, .Err });
     try expectEqualStrings("Rejected", ev.@"error".?.name);
     try expectEqual(1, s.world.calls.items.len);
-    try expectEqualStrings("Op.Push", s.world.calls.items[0].op);
+    try expectEqual(.@"Op.Push", s.world.calls.items[0].op);
 }
 
 // ---- error data ----
 
-const error_data = doc(
-    \\.errorData = {"E.Conflict": "Conflict"},
-    \\.views = {"Home": .{ .kind = "main", .actions = {"go": .{ .do = "Op.Go" }} },
-    \\          "Conflicts": .{ .kind = "dialog", .actions = {"close": .{ .do = "back" }} },
-    \\          "Err": .{ .kind = "dialog", .actions = {"close": .{ .do = "back" }} }},
-    \\.operations = {"Op.Go": .{ .then = "stay", .errors = {"E.Conflict": "Conflicts"} }, "Op.Bg": .{ .then = "stay" }},
-    \\.errors = {"*": "Err"},
-    \\.tasks = {"Tick": .{ .op = "Op.Bg" }}
-);
+const ErrorData = Session(rt_error_data);
 
-test "the data of an error is checked against the schema of its name" {
-    const s = try Session.create(error_data);
+test "an error with declared data carries the data of its name" {
+    const s = try ErrorData.create();
     defer s.destroy();
     _ = try s.rt.start();
-    var id = (try requested(try s.send("go", null))).call.id;
-    const conflict = (try s.json("{\"files\": [\"a.txt\"]}")).?;
-    var ev = try shown(try s.rt.resolve(id, .{ .failure = .{ .name = "E.Conflict", .data = conflict } }));
-    try expectEqualStrings("Conflicts", ev.view);
+    var id = (try ErrorData.requested(try s.send(.go, .{}))).call.id;
+    const conflict: ErrorData.R.OpError = .{
+        .name = "E.Conflict",
+        .data = .{ .@"E.Conflict" = .{ .files = &.{"a.txt"} } },
+    };
+    var ev = try ErrorData.shown(try s.rt.resolve(id, .{ .failure = conflict }));
+    try expectEqual(.Conflicts, ev.view);
     try expectEqualStrings("{\"files\":[\"a.txt\"]}", s.world.error_data);
-    _ = try s.send("close", null);
+    _ = try s.send(.close, .{});
 
-    // Data that doesn't match is an executor bug.
-    id = (try requested(try s.send("go", null))).call.id;
-    const wrong = (try s.json("{\"files\": 3}")).?;
-    ev = try shown(try s.rt.resolve(id, .{ .failure = .{ .name = "E.Conflict", .data = wrong } }));
-    try expectEqualStrings("Err", ev.view);
+    // The data of another error is an executor bug.
+    id = (try ErrorData.requested(try s.send(.go, .{}))).call.id;
+    const wrong: ErrorData.R.OpError = .{ .name = "E.Conflict", .data = .{ .@"E.Lost" = .{ .done = "x" } } };
+    ev = try ErrorData.shown(try s.rt.resolve(id, .{ .failure = wrong }));
+    try expectEqual(.Err, ev.view);
     try expectEqualStrings("Internal", ev.@"error".?.name);
-    try expectContains(ev.@"error".?.cause, "Op.Go E.Conflict: its data does not match its schema");
+    try expectContains(ev.@"error".?.cause, "Op.Go E.Conflict: its data is that of E.Lost");
     try expectEqualStrings("Op.Go Internal", s.world.applied.items[1]);
-    _ = try s.send("close", null);
+    _ = try s.send(.close, .{});
 
     // So is no data.
-    id = (try requested(try s.send("go", null))).call.id;
-    try expectEqualStrings("Internal", (try shown(try s.resolveErr(id, "E.Conflict"))).@"error".?.name);
-    _ = try s.send("close", null);
+    id = (try ErrorData.requested(try s.send(.go, .{}))).call.id;
+    ev = try ErrorData.shown(try s.resolveErr(id, "E.Conflict"));
+    try expectEqualStrings("Internal", ev.@"error".?.name);
+    try expectContains(ev.@"error".?.cause, "Op.Go E.Conflict: it has no data");
+    _ = try s.send(.close, .{});
 
-    // An error without declared data may carry any.
-    id = (try requested(try s.send("go", null))).call.id;
-    ev = try shown(try s.rt.resolve(id, .{ .failure = .{ .name = "E.Other", .data = .{ .integer = 42 } } }));
+    // An error without declared data carries none.
+    id = (try ErrorData.requested(try s.send(.go, .{}))).call.id;
+    ev = try ErrorData.shown(try s.resolveErr(id, "E.Other"));
     try expectEqualStrings("E.Other", ev.@"error".?.name);
-    try expectEqualStrings("42", s.world.error_data);
+    try expectEqualStrings("", s.world.error_data);
 }
 
 test "the data of an error from prepare or from a task is checked too" {
-    const s = try Session.create(error_data);
+    const s = try ErrorData.create();
     defer s.destroy();
     _ = try s.rt.start();
-    s.world.prepare_fails = .{ .name = "E.Conflict", .data = .{ .integer = 1 } };
-    const ev = try shown(try s.send("go", null));
-    try expectEqualStrings("Err", ev.view);
+    s.world.prepare_fails = .{ .name = "E.Conflict" };
+    const ev = try ErrorData.shown(try s.send(.go, .{}));
+    try expectEqual(.Err, ev.view);
     try expectEqualStrings("Internal", ev.@"error".?.name);
-    _ = try s.send("close", null);
+    _ = try s.send(.close, .{});
 
     s.world.prepare_fails = null;
-    const id = (try requested(try s.task("Tick"))).call.id;
-    _ = try shown(try s.rt.resolve(id, .{ .failure = .{ .name = "E.Conflict", .data = .{ .integer = 1 } } }));
+    const id = (try ErrorData.requested(try s.rt.startTask(.Tick))).call.id;
+    _ = try ErrorData.shown(try s.resolveErr(id, "E.Conflict"));
     try expectEqualStrings("Op.Bg Internal", s.world.applied.items[s.world.applied.items.len - 1]);
+}
+
+// ---- a machine with nothing but views ----
+
+/// The app core of the machine `bare`, which is also its project for the C ABI.
+const BareProject = struct {
+    pub const machine = rt_bare;
+    const R = uim.Runtime(rt_bare);
+
+    pub fn state(_: *BareProject, _: Allocator) !rt_bare.types.Bare {
+        return .{};
+    }
+
+    pub fn allocator() Allocator {
+        return std.testing.allocator;
+    }
+
+    pub fn create(gpa: Allocator, _: std.Io) !*BareProject {
+        return gpa.create(BareProject);
+    }
+
+    pub fn destroy(p: *BareProject) void {
+        std.testing.allocator.destroy(p);
+    }
+
+    pub fn app(p: *BareProject) R.App {
+        return .of(p);
+    }
+};
+
+/// Counts the events of a core, for the test thread.
+const Seen = struct {
+    io: std.Io,
+    shown: std.atomic.Value(u32) = .init(0),
+    finished: std.Io.Event = .unset,
+
+    fn onEvent(ctx: ?*anyopaque, event: *const uim.abi.Event) callconv(.c) void {
+        const seen: *Seen = @ptrCast(@alignCast(ctx.?));
+        if (event.type == .shown) _ = seen.shown.fetchAdd(1, .monotonic);
+        if (event.type == .finished) seen.finished.set(seen.io);
+    }
+};
+
+test "the host, the C ABI and the simulator run a machine with nothing but views" {
+    const C = uim.abi.Abi(BareProject);
+    inline for (uim.abi.function_names) |name| _ = &@field(C, name);
+    var seen: Seen = .{ .io = std.testing.io };
+    const core = C.create(Seen.onEvent, null, &seen).?;
+    C.start(core);
+    C.send(core, 1, @backingInt(rt_bare.View.Home), "open", null);
+    C.send(core, 2, @backingInt(rt_bare.View.Dlg), "close", null);
+    C.edit(core, 3, "F", null);
+    C.notify(core, "watcher", null);
+    C.resolve(core, 1, 0, null);
+    try std.testing.expectEqual(null, C.slice(core, 3, "rows", 0, 1));
+    C.send(core, 3, @backingInt(rt_bare.View.Home), "quit", null);
+    try seen.finished.waitTimeout(seen.io, .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } });
+    C.destroy(core);
+    try std.testing.expectEqual(3, seen.shown.load(.monotonic));
+
+    const S = uim.sim.Simulation(rt_bare);
+    var project: BareProject = undefined;
+    var nothing: struct {} = .{};
+    for (0..5) |seed| {
+        const rt = try BareProject.R.create(std.testing.allocator, project.app(), .{});
+        defer rt.destroy();
+        var s: S.Simulator = .init(std.testing.allocator, rt, .of(&nothing), seed, .{});
+        defer s.deinit();
+        try std.testing.expectEqual(null, try s.run(40));
+    }
 }

@@ -1,0 +1,54 @@
+// A machine that uses every part of the format, for oom_test.zig and
+// compiler_oom_test.zig. Its types are in oom.ziggy-schema.
+.format = "ui-machine/1",
+.start = "Op.Init",
+.state = "State",
+.errors = { "*": "Err" },
+.notifications = { "watcher": "Watched" },
+.forms = { "F": "FFields" },
+.invariants = { "Sane": .{ .holds = { "Variable": "$.ok", "IsBoolean": true } } },
+.global = { "quit": .{ .do = "quit" } },
+.views = {
+    "Home": .{ .kind = "main", .global = true, .lists = { "rows": "Row" }, .viewModel = "Title", .actions = {
+        "open": .{ .do = "Dlg", .payload = "Id" },
+        "load": .{ .do = "Op.Load" },
+        "sync": .{ .do = "Op.Sync" },
+        "pure": .{ .do = "Op.Pure" },
+        "bad": .{ .do = "Op.Bad" },
+    } },
+    "Dlg": .{
+        .kind = "dialog",
+        .form = "F",
+        .params = "Id",
+        .viewModel = "Title",
+        .requires = .{ .holds = { "Variable": "$.ok", "BooleanEquals": true }, .otherwise = "back" },
+        .actions = { "submit": .{ .do = "Pick", .validForm = true }, "close": .{ .do = "back" } },
+    },
+    "Err": .{ .kind = "dialog", .viewModel = "Title", .actions = { "close": .{ .do = "back" } } },
+},
+.routes = {
+    "Pick": .{
+        .cases = [.{ .when = { "Variable": "$.params.id", "StringMatches": "x*" }, .do = "Op.Save" }],
+        .otherwise = "back",
+    },
+},
+.operations = {
+    "Op.Init": .{ .then = "Home", .subject = "Subject", .request = "Subject" },
+    "Op.Save": .{
+        .then = "back",
+        .cancellable = true,
+        .params = "Id",
+        .subject = "Subject",
+        .request = "Subject",
+        .result = "Done",
+        .progress = "Step",
+    },
+    "Op.Load": .{ .then = "stay", .mode = "concurrent", .subject = "Subject", .request = "Subject" },
+    "Op.Sync": .{ .then = "stay", .mode = "detached", .subject = "Subject", .request = "Subject" },
+    "Op.Pure": .{ .then = "stay" },
+    "Op.Bad": .{ .then = "stay" },
+    "Op.Tick": .{ .then = "stay", .subject = "Subject", .request = "Subject" },
+},
+.errorData = { "E.Net": "Subject" },
+.tasks = { "Tick": .{ .op = "Op.Tick", .when = { "Variable": "$.ok", "BooleanEquals": true } } },
+

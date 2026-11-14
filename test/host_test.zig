@@ -5,55 +5,15 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const Value = std.json.Value;
-const ObjectMap = std.json.ObjectMap;
 const uim = @import("uim");
-const m = uim.machine;
-const rt_mod = uim.runtime;
-const Runtime = uim.Runtime;
-const Host = uim.Host;
-const Job = uim.host.Job;
+const g = @import("host_machine");
+const Rt = uim.Runtime(g);
+const Host = uim.Host(g);
+const Job = Host.Job;
 const abi = uim.abi;
 const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
 const expectEqualStrings = std.testing.expectEqualStrings;
-const expectError = std.testing.expectError;
-
-const machine_text =
-    \\.format = "ui-machine/1", .start = "Home", .state = "State",
-    \\.notifications = {"watcher": "Watched", "appActivated": "Nothing"},
-    \\.views = {
-    \\  "Home": .{ .kind = "main", .viewModel = "Model",
-    \\    .lists = {"rows": "Row"}, .actions = {
-    \\    "save": .{ .do = "Op.Save" },
-    \\    "load": .{ .do = "Op.Load", .payload = "N" },
-    \\    "push": .{ .do = "Op.Push" },
-    \\    "copy": .{ .do = "Op.Copy" },
-    \\    "quit": .{ .do = "quit" }} },
-    \\  "Saved": .{ .kind = "main", .viewModel = "Model",
-    \\    .lists = {"rows": "Row"}, .actions = {"home": .{ .do = "Home" }} },
-    \\  "Err": .{ .kind = "dialog", .viewModel = "Model", .actions = {"close": .{ .do = "back" }} }},
-    \\.operations = {
-    \\  "Op.Save": .{ .then = "Saved", .subject = "Subject" },
-    \\  "Op.Load": .{ .mode = "concurrent", .then = "stay", .subject = "Subject" },
-    \\  "Op.Push": .{ .mode = "detached", .then = "stay", .cancellable = true, .subject = "Subject" },
-    \\  "Op.Copy": .{ .then = "stay", .subject = "Subject" },
-    \\  "Op.Bg": .{ .mode = "concurrent", .then = "stay", .subject = "Subject" }},
-    \\.errors = {"Cancelled": "stay", "*": "Err"},
-    \\.tasks = {"Tick": .{ .op = "Op.Bg" }}
-;
-
-const types =
-    \\$ = any
-    \\struct State { forms: ?{:}Form }
-    \\struct Form { valid: bool }
-    \\struct Model { last: ?[]bytes, settled: ?int, progress: ?int, external: ?int }
-    \\struct Watched { a: ?[]int }
-    \\struct Nothing {}
-    \\struct Row { n: int }
-    \\struct N { n: ?int }
-    \\struct Subject { repo: bytes }
-;
 
 /// The app core. Only the core thread touches it; tests read it through view models.
 const Core = struct {
@@ -63,64 +23,67 @@ const Core = struct {
     progress: i64 = 0,
     external: i64 = 0,
 
-    pub fn prepare(_: *Core, a: Allocator, call: *const rt_mod.OpCall) !rt_mod.Prepared {
-        var obj: ObjectMap = .empty;
-        if (call.payload == .object) if (call.payload.object.get("n")) |n| try obj.put(a, "n", n);
-        return .{ .request = .{ .object = obj } };
+    pub fn state(_: *Core, _: Allocator) !g.types.State {
+        return .{};
     }
 
-    pub fn subject(_: *Core, a: Allocator, _: *const rt_mod.OpCall) !Value {
-        var obj: ObjectMap = .empty;
-        try obj.put(a, "repo", .{ .string = "/repo" });
-        return .{ .object = obj };
+    pub fn prepare(_: *Core, _: Allocator, call: *const Rt.OpCall) !Rt.Prepared {
+        switch (call.op) {
+            inline else => |op| return .{ .request = @unionInit(g.Request, @tagName(op), .{ .n = call.payload.n }) },
+        }
     }
 
-    pub fn apply(c: *Core, call: *const rt_mod.OpCall, result: Value) !void {
-        const n = if (result == .object) result.object.get("n") else null;
+    pub fn subject(_: *Core, _: Allocator, call: *const Rt.OpCall) !g.Subject {
+        switch (call.op) {
+            inline else => |op| return @unionInit(g.Subject, @tagName(op), .{ .repo = "/repo" }),
+        }
+    }
+
+    pub fn apply(c: *Core, call: *const Rt.OpCall, result: ?g.Result) !void {
+        const n: ?i64 = if (result) |r| switch (r) {
+            inline else => |x| x.n,
+        } else null;
         try c.applied.append(c.a, if (n) |v|
-            try c.a.print("{s} ok {d}", .{ call.op_name, v.integer })
+            try c.a.print("{t} ok {d}", .{ call.op, v })
         else
-            try c.a.print("{s} ok", .{call.op_name}));
+            try c.a.print("{t} ok", .{call.op}));
     }
 
-    pub fn applyError(c: *Core, call: *const rt_mod.OpCall, err: rt_mod.OpError) !void {
-        try c.applied.append(c.a, try c.a.print("{s} {s}", .{ call.op_name, err.name }));
+    pub fn applyError(c: *Core, call: *const Rt.OpCall, err: Rt.OpError) !void {
+        try c.applied.append(c.a, try c.a.print("{t} {s}", .{ call.op, err.name }));
     }
 
-    pub fn onProgress(c: *Core, _: *const rt_mod.OpCall, data: Value) !void {
-        c.progress += data.integer;
+    pub fn onProgress(c: *Core, _: *const Rt.OpCall, data: g.Progress) !void {
+        c.progress += data.@"Op.Push".n;
     }
 
-    pub fn onExternal(c: *Core, _: []const u8, _: Value) !void {
+    pub fn onExternal(c: *Core, _: g.Notification) !void {
         c.external += 1;
     }
 
     /// The last three outcomes, and how many there were.
-    pub fn viewModel(c: *Core, a: Allocator, _: rt_mod.Frame) !Value {
-        var last: std.json.Array = .init(a);
+    pub fn viewModel(c: *Core, a: Allocator, frame: Rt.Frame) !g.ViewModel {
         const items = c.applied.items;
-        for (items[items.len -| 3..]) |s| try last.append(.{ .string = s });
-        var obj: ObjectMap = .empty;
-        try obj.put(a, "last", .{ .array = last });
-        try obj.put(a, "settled", .{ .integer = @intCast(items.len) });
-        try obj.put(a, "progress", .{ .integer = c.progress });
-        try obj.put(a, "external", .{ .integer = c.external });
-        return .{ .object = obj };
+        const model: g.types.Model = .{
+            .last = try a.dupe([]const u8, items[items.len -| 3..]),
+            .settled = @intCast(items.len),
+            .progress = c.progress,
+            .external = c.external,
+        };
+        switch (frame.view) {
+            inline else => |view| return @unionInit(g.ViewModel, @tagName(view), model),
+        }
     }
 
-    pub fn slice(_: *Core, a: Allocator, _: rt_mod.Frame, list: []const u8, offset: usize, limit: usize) !Value {
-        if (!std.mem.eql(u8, list, "rows")) return error.NoSuchList;
-        var rows: std.json.Array = .init(a);
-        for (offset..offset + limit) |i| {
-            var row: ObjectMap = .empty;
-            try row.put(a, "n", .{ .integer = @intCast(i) });
-            try rows.append(.{ .object = row });
-        }
-        return .{ .array = rows };
+    pub fn slice(_: *Core, a: Allocator, frame: Rt.Frame, _: g.List, offset: usize, limit: usize) ![]const g.Item {
+        if (frame.view == .Err) return error.NoSuchList;
+        const rows = try a.alloc(g.Item, limit);
+        for (rows, offset..) |*row, i| row.* = .{ .rows = .{ .n = @intCast(i) } };
+        return rows;
     }
 };
 
-/// The executor: answers `{"n": …}` from the payload. While `held`, a request
+/// The executor: answers with the payload's `n`. While `held`, a request
 /// stays in flight until it is cancelled.
 const Gate = struct {
     io: Io,
@@ -129,24 +92,26 @@ const Gate = struct {
     stopped: std.atomic.Value(usize) = .init(0),
     told: std.atomic.Value(usize) = .init(0),
 
-    pub fn run(g: *Gate, job: *Job) !rt_mod.Outcome {
-        _ = g.runs.fetchAdd(1, .monotonic);
-        try expectEqualStrings("/repo", job.subject.object.get("repo").?.string);
-        while (g.held.load(.acquire)) {
+    pub fn run(gate: *Gate, job: *Job) !Host.Outcome {
+        _ = gate.runs.fetchAdd(1, .monotonic);
+        switch (job.subject) {
+            inline else => |s| try expectEqualStrings("/repo", s.repo),
+        }
+        while (gate.held.load(.acquire)) {
             if (job.isCancelled()) {
-                _ = g.stopped.fetchAdd(1, .monotonic);
+                _ = gate.stopped.fetchAdd(1, .monotonic);
                 return .{ .failure = .{ .name = "Cancelled" } };
             }
-            try g.io.sleep(.fromMilliseconds(1), .awake);
+            try gate.io.sleep(.fromMilliseconds(1), .awake);
         }
-        if (std.mem.eql(u8, job.op, "Op.Push")) job.progress(.{ .integer = 5 });
-        var obj: ObjectMap = .empty;
-        if (job.payload.object.get("n")) |n| try obj.put(job.arena, "n", n);
-        return .{ .result = .{ .object = obj } };
+        if (job.op == .@"Op.Push") job.progress(.{ .@"Op.Push" = .{ .n = 5 } });
+        switch (job.payload) {
+            inline else => |payload, op| return .{ .result = @unionInit(g.Result, @tagName(op), .{ .n = payload.n }) },
+        }
     }
 
-    pub fn cancel(g: *Gate, _: *Job) void {
-        _ = g.told.fetchAdd(1, .monotonic);
+    pub fn cancel(gate: *Gate, _: *Job) void {
+        _ = gate.told.fetchAdd(1, .monotonic);
     }
 };
 
@@ -170,7 +135,7 @@ fn describe(w: *Io.Writer, event: *const abi.Event) Io.Writer.Error!void {
             try s.objectField("kind");
             try s.write(@tagName(shown.kind));
             try s.objectField("params");
-            if (shown.params) |params| try s.print("{s}", .{jsonText(params)}) else try s.write(null);
+            try s.write(shown.params != null);
             try s.objectField("stack");
             try s.beginArray();
             for (shown.stack[0..shown.stack_len]) |name| try s.write(std.mem.span(name));
@@ -185,7 +150,19 @@ fn describe(w: *Io.Writer, event: *const abi.Event) Io.Writer.Error!void {
                 try s.endObject();
             } else try s.write(null);
             try s.objectField("viewModel");
-            if (shown.view_model) |vm| try s.print("{s}", .{jsonText(vm)}) else try s.write(null);
+            const model: *const g.c.Model = @ptrCast(@alignCast(shown.view_model.?));
+            try s.beginObject();
+            try s.objectField("last");
+            try s.beginArray();
+            if (model.last_len != 0) for (model.last.?[0..model.last_len]) |line| try s.write(std.mem.span(line.?));
+            try s.endArray();
+            try s.objectField("settled");
+            try s.write(model.settled);
+            try s.objectField("progress");
+            try s.write(model.progress);
+            try s.objectField("external");
+            try s.write(model.external);
+            try s.endObject();
             try s.objectField("actions");
             try s.beginArray();
             for (shown.actions[0..shown.actions_len]) |name| try s.write(std.mem.span(name));
@@ -231,9 +208,10 @@ fn describe(w: *Io.Writer, event: *const abi.Event) Io.Writer.Error!void {
     try s.endObject();
 }
 
-/// The JSON text a value of the ABI points to.
-fn jsonText(shaped: *const anyopaque) [*:0]const u8 {
-    return @ptrCast(shaped);
+/// The `n` of a payload or a result, as text: `{"n":7}` or `{}`.
+fn nText(gpa: Allocator, n: ?i64) []const u8 {
+    const text = if (n) |v| gpa.print("{{\"n\":{d}}}", .{v}) else gpa.dupe(u8, "{}");
+    return text catch @panic("out of memory");
 }
 
 /// Collects what the callbacks are handed, as text, for the test thread.
@@ -242,7 +220,7 @@ const Recorder = struct {
     gpa: Allocator,
     io: Io,
     /// Core thread only.
-    buffer: ?abi.EventBuffer = null,
+    buffer: ?abi.EventBuffer(g) = null,
     mutex: Io.Mutex = .init,
     changed: Io.Condition = .init,
     events: std.ArrayList([]const u8) = .empty,
@@ -267,14 +245,14 @@ const Recorder = struct {
         r.* = undefined;
     }
 
-    fn onEvent(ctx: ?*anyopaque, event: rt_mod.Event) void {
+    fn onEvent(ctx: ?*anyopaque, event: Rt.Event) void {
         const r: *Recorder = @ptrCast(@alignCast(ctx.?));
         if (r.slice_from_callback) |host| {
             r.slice_from_callback = null;
-            if (host.slice(r.gpa, "rows", 0, 1, null)) |_| {} else |e| r.slice_error = e;
+            if (host.slice(r.gpa, .rows, 0, 1, null)) |_| {} else |e| r.slice_error = e;
         }
         if (r.buffer == null) r.buffer = .init(r.gpa);
-        r.addEvent(r.buffer.?.fill(event, .{}) catch @panic("out of memory"));
+        r.addEvent(r.buffer.?.fill(event) catch @panic("out of memory"));
     }
 
     fn addEvent(r: *Recorder, event: *const abi.Event) void {
@@ -290,10 +268,12 @@ const Recorder = struct {
         r.changed.broadcast(r.io);
     }
 
-    fn onEffect(ctx: ?*anyopaque, request: *const rt_mod.Request) void {
+    fn onEffect(ctx: ?*anyopaque, request: *const Rt.Request) void {
         const r: *Recorder = @ptrCast(@alignCast(ctx.?));
-        const payload = std.json.Stringify.valueAlloc(r.gpa, request.payload, .{}) catch @panic("out of memory");
-        r.addEffect(request.call.id, request.call.op_name, payload);
+        const n = switch (request.payload) {
+            inline else => |payload| payload.n,
+        };
+        r.addEffect(request.call.id, @tagName(request.call.op), nText(r.gpa, n));
     }
 
     fn addEffect(r: *Recorder, id: u64, op: []const u8, payload: []const u8) void {
@@ -347,16 +327,15 @@ const Recorder = struct {
 
 const Fixture = struct {
     arena: std.heap.ArenaAllocator,
-    machine: m.Machine,
     core: Core,
     gate: Gate,
     recorder: Recorder,
-    rt: *Runtime,
+    rt: *Rt,
     host: *Host,
 
     const Config = struct {
         shell: bool = true,
-        timers: []const uim.host.Timer = &.{},
+        timers: []const Host.Timer = &.{},
     };
 
     fn create(config: Config) !*Fixture {
@@ -366,25 +345,18 @@ const Fixture = struct {
         errdefer gpa.destroy(f);
         f.arena = .init(gpa);
         errdefer f.arena.deinit();
-        const a = f.arena.allocator();
-        var diags: uim.load.Diagnostics = .init(gpa);
-        defer diags.deinit();
-        f.machine = uim.load.load(a, machine_text, types, "test.ziggy", &diags) catch |e| {
-            for (diags.messages.items) |msg| std.debug.print("{s}\n", .{msg});
-            return e;
-        };
-        f.core = .{ .a = a };
+        f.core = .{ .a = f.arena.allocator() };
         f.gate = .{ .io = io };
         f.recorder = .{ .gpa = gpa, .io = io };
-        f.rt = try Runtime.create(gpa, &f.machine, uim.App.of(&f.core), .{ .check_app = true });
+        f.rt = try Rt.create(gpa, .of(&f.core), .{});
         errdefer f.rt.destroy();
-        const executor: uim.host.Executor = .of(&f.gate);
+        const executor: Host.Executor = .of(&f.gate);
         f.host = try Host.create(gpa, io, f.rt, .{
             .routes = &.{
-                .{ .op = "Op.Save", .executor = executor },
-                .{ .op = "Op.Load", .executor = executor },
-                .{ .op = "Op.Push", .executor = executor },
-                .{ .op = "Op.Bg", .executor = executor },
+                .{ .op = .@"Op.Save", .executor = executor },
+                .{ .op = .@"Op.Load", .executor = executor },
+                .{ .op = .@"Op.Push", .executor = executor },
+                .{ .op = .@"Op.Bg", .executor = executor },
             },
             .timers = config.timers,
             .ctx = &f.recorder,
@@ -429,7 +401,7 @@ fn expectContains(haystack: []const u8, needle: []const u8) !void {
 
 /// The id of the first request an event lists as running.
 fn runningId(event: []const u8) !u64 {
-    const parsed = try std.json.parseFromSlice(Value, std.testing.allocator, event, .{});
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, event, .{});
     defer parsed.deinit();
     return @intCast(parsed.value.object.get("running").?.array.items[0].object.get("id").?.integer);
 }
@@ -439,7 +411,7 @@ fn runningId(event: []const u8) !u64 {
 test "a blocking request is shown as busy, run by its executor and followed" {
     const f = try Fixture.started(.{});
     defer f.destroy();
-    try f.host.send("save", .none, 1);
+    try f.host.send(.save, .{}, 1);
     const busy = try f.recorder.next("\"type\":\"shown\"");
     try expectContains(busy, "\"view\":\"Home\"");
     try expectContains(busy, "\"busy\":\"Op.Save\"");
@@ -456,7 +428,7 @@ test "a concurrent request runs beside the user; its payload reaches the executo
     const f = try Fixture.started(.{});
     defer f.destroy();
     f.gate.held.store(true, .release);
-    try f.host.send("load", .{ .text = "{\"n\": 7}" }, null);
+    try f.host.send(.load, .{ .n = 7 }, null);
     const running = try f.recorder.next("\"op\":\"Op.Load\"");
     try expectContains(running, "\"busy\":null");
     try expectContains(running, "\"mode\":\"concurrent\"");
@@ -468,8 +440,8 @@ test "a request that a newer one replaced is told to stop, and its outcome is dr
     const f = try Fixture.started(.{});
     defer f.destroy();
     f.gate.held.store(true, .release);
-    try f.host.send("load", .{ .value = .{ .object = .empty } }, null);
-    try f.host.send("load", .{ .text = "{\"n\": 2}" }, null);
+    try f.host.send(.load, .{}, null);
+    try f.host.send(.load, .{ .n = 2 }, null);
     try f.stopped(1);
     try expectEqual(1, f.gate.told.load(.monotonic));
     f.gate.held.store(false, .release);
@@ -482,7 +454,7 @@ test "cancelling tells the executor, and the error Cancelled is routed" {
     const f = try Fixture.started(.{});
     defer f.destroy();
     f.gate.held.store(true, .release);
-    try f.host.send("push", .none, null);
+    try f.host.send(.push, .{}, null);
     const running = try f.recorder.next("\"op\":\"Op.Push\"");
     try expectContains(running, "\"cancellable\":true,\"cancelling\":false");
     const id = try runningId(running);
@@ -495,7 +467,7 @@ test "cancelling tells the executor, and the error Cancelled is routed" {
     // Late: the request is gone, so nothing is reported.
     const before = f.recorder.count();
     try f.host.cancel(id);
-    try f.host.send("quit", .none, null);
+    try f.host.send(.quit, .{}, null);
     _ = try f.recorder.next("\"type\":\"finished\"");
     try expectEqual(before + 1, f.recorder.count());
 }
@@ -503,7 +475,7 @@ test "cancelling tells the executor, and the error Cancelled is routed" {
 test "progress from an executor reaches the app core" {
     const f = try Fixture.started(.{});
     defer f.destroy();
-    try f.host.send("push", .none, null);
+    try f.host.send(.push, .{}, null);
     _ = try f.recorder.next("\"progress\":5");
     _ = try f.recorder.next("\"last\":[\"Op.Push ok\"]");
 }
@@ -511,13 +483,13 @@ test "progress from an executor reaches the app core" {
 test "notify and edit are handled in order" {
     const f = try Fixture.started(.{});
     defer f.destroy();
-    try f.host.notify("watcher", .{ .text = "{}" });
-    try f.host.notify("watcher", .{ .text = "{}" });
-    try f.host.edit("F", .none, null);
+    try f.host.notify(.{ .watcher = .{} });
+    try f.host.notify(.{ .watcher = .{} });
+    try f.host.edit(.{ .Rename = {} }, null);
     _ = try f.recorder.next("\"external\":1");
     _ = try f.recorder.next("\"external\":2");
     const rejected = try f.recorder.next("\"type\":\"rejected\"");
-    try expectContains(rejected, "\"action\":\"edit:F\"");
+    try expectContains(rejected, "\"action\":\"edit:Rename\"");
 }
 
 // ---- shell effects ----
@@ -525,18 +497,18 @@ test "notify and edit are handled in order" {
 test "an operation without a route is a shell effect, resolved by the shell" {
     const f = try Fixture.started(.{});
     defer f.destroy();
-    try f.host.send("copy", .none, null);
+    try f.host.send(.copy, .{}, null);
     const effect = try f.recorder.effect(0);
     try expectEqualStrings("Op.Copy", effect.op);
     try expectEqualStrings("{}", effect.payload);
     _ = try f.recorder.next("\"busy\":\"Op.Copy\"");
-    try f.host.resolve(effect.id, .{ .result = .{ .text = "{\"n\": 4}" } });
+    try f.host.resolve(effect.id, .{ .result = .{ .@"Op.Copy" = .{ .n = 4 } } });
     const done = try f.recorder.next("\"busy\":null");
     try expectContains(done, "\"last\":[\"Op.Copy ok 4\"]");
     // Late: the effect was resolved already.
-    try f.host.resolve(effect.id, .{ .result = .none });
+    try f.host.resolve(effect.id, .{ .result = .{ .@"Op.Copy" = .{} } });
 
-    try f.host.send("copy", .none, null);
+    try f.host.send(.copy, .{}, null);
     const second = try f.recorder.effect(1);
     try f.host.resolve(second.id, .{ .failure = .{ .name = "Clipboard.Denied", .cause = "no" } });
     const failed = try f.recorder.next("\"view\":\"Err\"");
@@ -544,27 +516,27 @@ test "an operation without a route is a shell effect, resolved by the shell" {
     try expectContains(failed, "\"stack\":[\"Home\",\"Err\"]");
 }
 
-test "an outcome whose result or error data is not JSON fails the effect as Internal" {
+test "an outcome of another operation, or data of another error, fails the effect as Internal" {
     const f = try Fixture.started(.{});
     defer f.destroy();
-    const outcomes = [_]uim.host.Reported{
-        .{ .result = .{ .text = "{nope" } },
-        .{ .failure = .{ .name = "Clipboard.Denied", .data = .{ .text = "[1" } } },
+    const outcomes = [_]Host.Outcome{
+        .{ .result = .{ .@"Op.Save" = .{} } },
+        .{ .failure = .{ .name = "Clipboard.Denied", .data = .{ .@"Clipboard.Busy" = .{ .repo = "/r" } } } },
     };
     for (outcomes, 0..) |outcome, i| {
-        try f.host.send("copy", .none, null);
+        try f.host.send(.copy, .{}, null);
         const effect = try f.recorder.effect(i);
         try f.host.resolve(effect.id, outcome);
         const failed = try f.recorder.next("\"view\":\"Err\"");
         try expectContains(failed, "\"error\":{\"name\":\"Internal\"");
-        try f.host.send("close", .none, null);
+        try f.host.send(.close, .{}, null);
     }
 }
 
 test "without a shell, an operation without a route fails as Internal" {
     const f = try Fixture.started(.{ .shell = false });
     defer f.destroy();
-    try f.host.send("copy", .none, null);
+    try f.host.send(.copy, .{}, null);
     const failed = try f.recorder.next("\"view\":\"Err\"");
     try expectContains(failed, "no executor and no shell runs this operation");
 }
@@ -573,9 +545,9 @@ test "the shell can't resolve a request an executor runs" {
     const f = try Fixture.started(.{});
     defer f.destroy();
     f.gate.held.store(true, .release);
-    try f.host.send("push", .none, null);
+    try f.host.send(.push, .{}, null);
     const id = try runningId(try f.recorder.next("\"op\":\"Op.Push\""));
-    try f.host.resolve(id, .{ .result = .none });
+    try f.host.resolve(id, .{ .result = .{ .@"Op.Push" = .{} } });
     const rejected = try f.recorder.next("\"type\":\"rejected\"");
     try expectContains(rejected, "an executor runs this request");
 }
@@ -585,36 +557,33 @@ test "the shell can't resolve a request an executor runs" {
 test "a call that breaks the runtime's contract is rejected" {
     const f = try Fixture.create(.{});
     defer f.destroy();
-    try f.host.send("save", .none, null);
+    try f.host.send(.save, .{}, null);
     try expectContains(try f.recorder.next("rejected"), "\"action\":\"save\",\"reason\":\"no session is running\"");
     try f.host.start();
     try f.host.start();
     try expectContains(try f.recorder.next("rejected"), "\"reason\":\"the session has already started\"");
-    try f.host.send("save", .{ .text = "{\"n\": " }, null);
-    try expectContains(try f.recorder.next("rejected"), "\"reason\":\"invalid JSON\"");
-    try f.host.send("save", .none, 99);
+    try f.host.send(.save, .{}, 99);
     try expectContains(try f.recorder.next("rejected"), "\"reason\":\"stale");
     try f.host.cancel(99);
     try expectContains(try f.recorder.next("rejected"), "\"action\":\"cancel:99\",\"reason\":\"no such request\"");
 
     f.gate.held.store(true, .release);
-    try f.host.send("save", .none, null);
+    try f.host.send(.save, .{}, null);
     const id = try runningId(try f.recorder.next("\"busy\":\"Op.Save\""));
     try f.host.cancel(id);
     try expectContains(try f.recorder.next("rejected"), "the operation can't be cancelled");
-    try expectError(error.UnknownTask, f.host.startTask("Nope"));
 }
 
 test "after quit, actions are rejected and results are dropped" {
     const f = try Fixture.started(.{});
     defer f.destroy();
     f.gate.held.store(true, .release);
-    try f.host.send("load", .none, null);
+    try f.host.send(.load, .{}, null);
     _ = try f.recorder.next("\"op\":\"Op.Load\"");
-    try f.host.send("quit", .none, null);
+    try f.host.send(.quit, .{}, null);
     _ = try f.recorder.next("\"type\":\"finished\"");
     try f.stopped(1); // work nobody waits for is told to stop
-    try f.host.send("save", .none, null);
+    try f.host.send(.save, .{}, null);
     try expectContains(try f.recorder.next("rejected"), "no session is running");
 }
 
@@ -626,16 +595,15 @@ test "slice answers from the core thread, and refuses to wait for itself" {
     defer f.destroy();
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    const window = (try f.host.slice(arena.allocator(), "rows", 3, 2, 1)).?;
-    try expectEqual(0, window.view); // Home
+    const window = (try f.host.slice(arena.allocator(), .rows, 3, 2, 1)).?;
+    try expectEqual(.Home, window.view);
     try expectEqual(2, window.items.len);
-    try expectEqual(3, window.items[0].object.get("n").?.integer);
-    try expectEqual(4, window.items[1].object.get("n").?.integer);
-    try expect(try f.host.slice(arena.allocator(), "rows", 0, 1, 99) == null); // stale
-    try expect(try f.host.slice(arena.allocator(), "nope", 0, 1, null) == null);
+    try expectEqual(3, window.items[0].rows.n);
+    try expectEqual(4, window.items[1].rows.n);
+    try expect(try f.host.slice(arena.allocator(), .rows, 0, 1, 99) == null); // stale
 
     f.recorder.slice_from_callback = f.host;
-    try f.host.notify("watcher", .{ .text = "{}" });
+    try f.host.notify(.{ .watcher = .{} });
     _ = try f.recorder.next("\"external\":1");
     try expectEqual(error.WouldDeadlock, f.recorder.slice_error.?);
 }
@@ -643,26 +611,10 @@ test "slice answers from the core thread, and refuses to wait for itself" {
 // ---- timers ----
 
 test "a timer starts its task again and again" {
-    const f = try Fixture.started(.{ .timers = &.{.{ .task = "Tick", .every = .fromMilliseconds(1) }} });
+    const f = try Fixture.started(.{ .timers = &.{.{ .task = .Tick, .every = .fromMilliseconds(1) }} });
     defer f.destroy();
     _ = try f.recorder.next("\"settled\":3");
     try expect(f.gate.runs.load(.monotonic) >= 3);
-}
-
-test "create refuses a route or a timer the machine doesn't know" {
-    const f = try Fixture.create(.{});
-    defer f.destroy();
-    var gate: Gate = .{ .io = std.testing.io };
-    const rt = try Runtime.create(std.testing.allocator, &f.machine, uim.App.of(&f.core), .{});
-    defer rt.destroy();
-    try expectError(error.UnknownOperation, Host.create(std.testing.allocator, std.testing.io, rt, .{
-        .routes = &.{.{ .op = "Op.Nope", .executor = .of(&gate) }},
-        .onEvent = Recorder.onEvent,
-    }));
-    try expectError(error.UnknownTask, Host.create(std.testing.allocator, std.testing.io, rt, .{
-        .timers = &.{.{ .task = "Nope", .every = .fromSeconds(1) }},
-        .onEvent = Recorder.onEvent,
-    }));
 }
 
 // ---- shutting down and running out of memory ----
@@ -670,10 +622,10 @@ test "create refuses a route or a timer the machine doesn't know" {
 test "destroy stops requests in flight and frees what is queued" {
     const f = try Fixture.started(.{});
     f.gate.held.store(true, .release);
-    try f.host.send("push", .none, null);
-    try f.host.send("load", .{ .text = "{\"n\": 1}" }, null);
+    try f.host.send(.push, .{}, null);
+    try f.host.send(.load, .{ .n = 1 }, null);
     _ = try f.recorder.next("\"op\":\"Op.Load\"");
-    for (0..50) |_| try f.host.notify("watcher", .{ .text = "{\"a\": [1, 2, 3]}" });
+    for (0..50) |_| try f.host.notify(.{ .watcher = .{ .a = &.{ 1, 2, 3 } } });
     f.destroy();
 }
 
@@ -686,8 +638,8 @@ test "a lost message fails the host once; later messages are dropped" {
     const failed = try f.recorder.next("\"type\":\"failed\"");
     try expectContains(failed, "\"error\":\"OutOfMemory\"");
     const before = f.recorder.count();
-    try f.host.send("save", .none, null);
-    try expectEqual(null, try f.host.slice(gpa, "rows", 0, 1, null)); // also waits for the send
+    try f.host.send(.save, .{}, null);
+    try expectEqual(null, try f.host.slice(gpa, .rows, 0, 1, null)); // also waits for the send
     try expectEqual(before, f.recorder.count());
 }
 
@@ -699,9 +651,9 @@ const sends_each = 150;
 fn sender(host: *Host, index: usize) void {
     for (0..sends_each) |i| {
         if (i % 3 == index % 3)
-            host.notify("watcher", .{ .text = "{}" }) catch @panic("out of memory")
+            host.notify(.{ .watcher = .{} }) catch @panic("out of memory")
         else
-            host.send("load", .{ .text = "{\"n\": 1}" }, null) catch @panic("out of memory");
+            host.send(.load, .{ .n = 1 }, null) catch @panic("out of memory");
     }
 }
 
@@ -726,9 +678,9 @@ const Project = struct {
     arena: std.heap.ArenaAllocator,
     core: Core,
     gate: Gate,
-    table: [1]uim.host.Route,
+    table: [1]Host.Route,
 
-    pub var machine: *const m.Machine = undefined;
+    pub const machine = g;
 
     pub fn allocator() Allocator {
         return std.testing.allocator;
@@ -739,7 +691,7 @@ const Project = struct {
         p.arena = .init(gpa);
         p.core = .{ .a = p.arena.allocator() };
         p.gate = .{ .io = io };
-        p.table = .{.{ .op = "Op.Save", .executor = .of(&p.gate) }};
+        p.table = .{.{ .op = .@"Op.Save", .executor = .of(&p.gate) }};
         return p;
     }
 
@@ -749,11 +701,11 @@ const Project = struct {
         gpa.destroy(p);
     }
 
-    pub fn app(p: *Project) uim.App {
+    pub fn app(p: *Project) Rt.App {
         return .of(&p.core);
     }
 
-    pub fn routes(p: *Project) []const uim.host.Route {
+    pub fn routes(p: *Project) []const Host.Route {
         return &p.table;
     }
 };
@@ -774,30 +726,28 @@ fn cEffect(
     subject: abi.Shaped,
 ) callconv(.c) void {
     const r: *Recorder = @ptrCast(@alignCast(ctx.?));
-    // The machine was loaded, so a subject is JSON text.
-    expectEqualStrings("{\"repo\":\"/repo\"}", std.mem.span(jsonText(subject.?))) catch @panic("wrong subject");
+    const about: *const g.c.Subject = @ptrCast(@alignCast(subject.?));
+    expectEqualStrings("/repo", std.mem.span(about.repo.?)) catch @panic("wrong subject");
     expectEqual(opId(std.mem.span(op)), op_id) catch @panic("wrong operation id");
-    // The machine was loaded, so a payload is JSON text.
-    r.addEffect(id, std.mem.span(op), r.gpa.dupe(u8, std.mem.span(jsonText(payload.?))) catch @panic("out of memory"));
+    const request: *const g.c.N = @ptrCast(@alignCast(payload.?));
+    r.addEffect(id, std.mem.span(op), nText(r.gpa, if (request.has_n != 0) request.n else null));
 }
 
 /// The index of an operation of the machine.
 fn opId(name: []const u8) u32 {
-    for (Project.machine.operations, 0..) |op, i| if (std.mem.eql(u8, op.name, name)) return @intCast(i);
-    unreachable;
+    return @backingInt(std.meta.stringToEnum(g.Operation, name).?);
 }
 
-const home = 0; // the index of the view Home
+fn numbered(value: i64) g.c.N {
+    return .{ .has_n = 1, .n = value };
+}
+
+const home = @backingInt(g.View.Home);
+const saved = @backingInt(g.View.Saved);
+const err_view = @backingInt(g.View.Err);
 
 test "the C ABI: a session through the exported functions" {
     const gpa = std.testing.allocator;
-    var arena: std.heap.ArenaAllocator = .init(gpa);
-    defer arena.deinit();
-    var diags: uim.load.Diagnostics = .init(gpa);
-    defer diags.deinit();
-    const machine = try uim.load.load(arena.allocator(), machine_text, types, "test.ziggy", &diags);
-    Project.machine = &machine;
-
     var recorder: Recorder = .{ .gpa = gpa, .io = std.testing.io };
     defer recorder.deinit();
     const core = C.create(cEvent, cEffect, &recorder).?;
@@ -805,7 +755,7 @@ test "the C ABI: a session through the exported functions" {
 
     C.start(core);
     try expectEqualStrings(
-        "{\"type\":\"shown\",\"view\":\"Home\",\"kind\":\"main\",\"params\":null,\"stack\":[\"Home\"]," ++
+        "{\"type\":\"shown\",\"view\":\"Home\",\"kind\":\"main\",\"params\":false,\"stack\":[\"Home\"]," ++
             "\"error\":null," ++
             "\"viewModel\":{\"last\":[],\"settled\":0,\"progress\":0,\"external\":0}," ++
             "\"actions\":[\"save\",\"load\",\"push\",\"copy\",\"quit\"],\"busy\":null,\"running\":[],\"revision\":1}",
@@ -824,19 +774,30 @@ test "the C ABI: a session through the exported functions" {
     );
     try expectContains(try recorder.next("\"view\":\"Saved\""), "\"revision\":3"); // one main view closed, one opened
 
-    // The machine was loaded, so the items are JSON text.
     const rows = C.slice(core, 3, "rows", 1, 3).?;
     try expectEqual(3, rows.items_len);
-    try expectEqualStrings("[{\"n\":1},{\"n\":2},{\"n\":3}]", std.mem.span(jsonText(rows.items.?)));
+    const items: [*]const g.c.Row = @ptrCast(@alignCast(rows.items.?));
+    try expectEqual(.{ 1, 2, 3 }, .{ items[0].n, items[1].n, items[2].n });
     C.free(core, rows);
     try expectEqual(null, C.slice(core, 1, "rows", 1, 3));
+    try expectEqual(null, C.slice(core, 3, "nope", 1, 3));
+    const none = C.slice(core, 3, "rows", 1, 0).?;
+    try expectEqual(.{ null, 0 }, .{ none.items, none.items_len });
+    C.free(core, none);
     C.free(core, null);
 
-    C.send(core, 3, 1, "home", null);
-    C.notify(core, "appActivated", @as([*:0]const u8, "{}"));
+    C.send(core, 3, saved, "home", null);
+    C.notify(core, "appActivated", null);
     try expectContains(try recorder.next("\"external\":1"), "\"revision\":5");
-    C.edit(core, 5, "F", @as([*:0]const u8, "{\"name\": \"x\"}"));
-    try expectContains(try recorder.next("rejected"), "\"action\":\"edit:F\"");
+    C.notify(core, "nope", null);
+    try expectContains(
+        try recorder.next("rejected"),
+        "\"action\":\"notify:nope\",\"reason\":\"the machine declares no such notification\"",
+    );
+    C.edit(core, 5, "Rename", null);
+    try expectContains(try recorder.next("rejected"), "\"action\":\"edit:Rename\"");
+    C.edit(core, 5, "F", null);
+    try expectContains(try recorder.next("rejected"), "\"edit:F\",\"reason\":\"the machine has no such form\"");
 
     C.send(core, 5, home, "copy", null);
     const effect = try recorder.effect(0);
@@ -844,38 +805,52 @@ test "the C ABI: a session through the exported functions" {
     try expectEqualStrings("{}", effect.payload);
     C.cancel(core, effect.id);
     try expectContains(try recorder.next("rejected"), "the operation can't be cancelled");
-    C.resolve(core, effect.id, opId("Op.Copy"), &.{ .result = "{\"n\": 9}" });
+    C.resolve(core, effect.id, opId("Op.Copy"), &.{ .result = &numbered(9) });
     _ = try recorder.next("\"last\":[\"Op.Save ok\",\"Op.Copy ok 9\"]");
 
-    // A payload whose schema has no struct is JSON text. The view says which action is meant.
-    C.send(core, 5, home, "load", "{\"n\": 2}");
+    // The view and the action say what the payload points to.
+    C.send(core, 5, home, "load", &numbered(2));
     const load = try recorder.effect(1);
     try expectEqualStrings("{\"n\":2}", load.payload);
-    C.resolve(core, load.id, opId("Op.Load"), &.{ .result = "{\"n\": 2}" });
+    C.resolve(core, load.id, opId("Op.Load"), &.{ .result = &numbered(2) });
     _ = try recorder.next("\"last\":[\"Op.Save ok\",\"Op.Copy ok 9\",\"Op.Load ok 2\"]");
-    C.send(core, 5, 1, "load", "{\"n\": 2}"); // Saved has no such action
+    C.send(core, 5, saved, "load", &numbered(2)); // Saved is not the view shown
     try expectContains(try recorder.next("rejected"), "sent for another view than the one shown");
+    C.send(core, 5, 99, "load", &numbered(2));
+    try expectContains(try recorder.next("rejected"), "sent for another view than the one shown");
+    C.send(core, 5, home, "nope", null);
+    try expectContains(try recorder.next("rejected"), "\"nope\",\"reason\":\"the machine has no such action\"");
+    C.send(core, 5, home, "load", null);
+    try expectContains(try recorder.next("rejected"), "\"action\":\"load\",\"reason\":\"the payload is NULL\"");
 
     C.send(core, 5, home, "copy", null);
     const failing = try recorder.effect(2);
-    const denied: abi.OpError = .{ .name = "Clipboard.Denied", .cause = "no", .data = "{\"x\": 1}" };
+    const denied: abi.OpError = .{ .name = "Clipboard.Denied", .cause = "no" };
     C.resolve(core, failing.id, opId("Op.Copy"), &.{ .@"error" = &denied });
     const refused = try recorder.next("\"view\":\"Err\"");
     try expectContains(refused, "\"error\":{\"name\":\"Clipboard.Denied\",\"cause\":\"no\"}");
-    C.send(core, 6, 2, "close", null);
+    C.send(core, 6, err_view, "close", null);
     try expectContains(try recorder.next("\"view\":\"Home\""), "\"revision\":7");
 
     // An outcome the core can't read fails the effect.
-    C.send(core, 7, home, "copy", null);
-    C.resolve(core, (try recorder.effect(3)).id, opId("Op.Copy"), null);
-    try expectContains(try recorder.next("\"view\":\"Err\""), "resolved without an outcome");
-    C.send(core, 8, 2, "close", null);
-    C.send(core, 9, home, "copy", null);
-    C.resolve(core, (try recorder.effect(4)).id, 99, &.{});
-    try expectContains(try recorder.next("\"view\":\"Err\""), "resolved with an unknown operation id");
-    C.send(core, 10, 2, "close", null);
+    var revision: u64 = 7;
+    const busy: abi.OpError = .{ .name = "Clipboard.Busy", .error_id = 1, .data = &g.c.Subject{ .repo = "\xff" } };
+    const unreadable = [_]struct { u32, ?*const abi.Outcome, []const u8 }{
+        .{ opId("Op.Copy"), null, "resolved without an outcome" },
+        .{ 99, &.{}, "resolved with an unknown operation id" },
+        .{ opId("Op.Copy"), &.{}, "the N is NULL" },
+        .{ opId("Op.Copy"), &.{ .@"error" = &.{ .name = "Clipboard.Busy" } }, "an error id that isn't its name's" },
+        .{ opId("Op.Copy"), &.{ .@"error" = &busy }, "Subject.repo is not UTF-8" },
+    };
+    for (unreadable, 3..) |case, index| {
+        C.send(core, revision, home, "copy", null);
+        C.resolve(core, (try recorder.effect(index)).id, case[0], case[1]);
+        try expectContains(try recorder.next("\"view\":\"Err\""), case[2]);
+        C.send(core, revision + 1, err_view, "close", null);
+        revision += 2;
+    }
 
-    C.send(core, 11, home, "quit", null);
+    C.send(core, revision, home, "quit", null);
     try expectEqualStrings("{\"type\":\"finished\"}", try recorder.next("finished"));
 }
 
@@ -944,54 +919,43 @@ test "the event structs are laid out as C lays them out" {
     );
 }
 
-fn object(a: Allocator, key: []const u8, value: Value) !Value {
-    var obj: ObjectMap = .empty;
-    try obj.put(a, key, value);
-    return .{ .object = obj };
-}
-
 fn inFlight(
     id: u64,
-    op: []const u8,
-    mode: m.Mode,
-    task: ?[]const u8,
+    op: g.Operation,
+    mode: uim.machine.Mode,
+    task: ?g.Task,
     cancellable: bool,
     cancelling: bool,
-) rt_mod.Running {
-    return .{
-        .id = id,
-        .op_name = op,
-        .mode = mode,
-        .task = task,
-        .cancellable = cancellable,
-        .cancelling = cancelling,
-    };
+) Rt.Running {
+    return .{ .id = id, .op = op, .mode = mode, .task = task, .cancellable = cancellable, .cancelling = cancelling };
+}
+
+fn modelOf(shown: *const abi.Shown) *const g.c.Model {
+    return @ptrCast(@alignCast(shown.view_model.?));
 }
 
 test "a shown event as a struct: strings, arrays, and what can be absent" {
     const gpa = std.testing.allocator;
-    var arena: std.heap.ArenaAllocator = .init(gpa);
-    defer arena.deinit();
-    var buffer: abi.EventBuffer = .init(gpa);
+    var buffer: abi.EventBuffer(g) = .init(gpa);
     defer buffer.deinit();
 
-    const full: rt_mod.Shown = .{
-        .view = "Err",
+    const full: Rt.Shown = .{
+        .view = .Err,
         .kind = .dialog,
-        .params = try object(arena.allocator(), "path", .{ .string = "a\"b" }),
-        .stack = &.{ "Home", "Err" },
+        .params = .{ .Err = {} },
+        .stack = &.{ .Home, .Err },
         .@"error" = .{ .name = "Git.Failed", .cause = "exit 1" },
-        .view_model = try object(arena.allocator(), "rows", .{ .integer = 3 }),
-        .actions = &.{ "close", "retry", "quit" },
-        .busy = "Op.Save",
+        .view_model = .{ .Err = .{ .last = &.{"a\"b"}, .settled = 3, .progress = 0, .external = 0 } },
+        .actions = &.{ .close, .save, .quit },
+        .busy = .@"Op.Save",
         .running = &.{
-            inFlight(7, "Op.Save", .blocking, null, false, false),
-            inFlight(8, "Op.Bg", .concurrent, "Tick", true, true),
-            inFlight(9, "Op.Push", .detached, null, true, false),
+            inFlight(7, .@"Op.Save", .blocking, null, false, false),
+            inFlight(8, .@"Op.Bg", .concurrent, .Tick, true, true),
+            inFlight(9, .@"Op.Push", .detached, null, true, false),
         },
         .revision = 12,
     };
-    const event = try buffer.fill(.{ .shown = &full }, .{ .id = 2 });
+    const event = try buffer.fill(.{ .shown = &full });
     try expectEqual(abi.EventType.shown, event.type);
     try expectEqual(null, event.rejected);
     try expectEqual(null, event.failed);
@@ -1000,8 +964,9 @@ test "a shown event as a struct: strings, arrays, and what can be absent" {
     try expectEqualStrings("Err", std.mem.span(shown.view));
     try expectEqual(abi.Kind.dialog, shown.kind);
     try expectEqual(2, shown.view_id);
-    try expectEqualStrings("{\"path\":\"a\\\"b\"}", std.mem.span(jsonText(shown.params.?)));
-    try expectEqualStrings("{\"rows\":3}", std.mem.span(jsonText(shown.view_model.?)));
+    try expectEqual(null, shown.params); // a view without a params type
+    try expectEqualStrings("a\"b", std.mem.span(modelOf(shown).last.?[0].?));
+    try expectEqual(3, modelOf(shown).settled);
     try expectEqual(2, shown.stack_len);
     try expectEqualStrings("Home", std.mem.span(shown.stack[0]));
     try expectEqualStrings("Err", std.mem.span(shown.stack[1]));
@@ -1009,7 +974,7 @@ test "a shown event as a struct: strings, arrays, and what can be absent" {
     try expectEqualStrings("exit 1", std.mem.span(shown.@"error".?.cause));
     try expectEqual(3, shown.actions_len);
     try expectEqualStrings("close", std.mem.span(shown.actions[0]));
-    try expectEqualStrings("retry", std.mem.span(shown.actions[1]));
+    try expectEqualStrings("save", std.mem.span(shown.actions[1]));
     try expectEqualStrings("quit", std.mem.span(shown.actions[2]));
     try expectEqualStrings("Op.Save", std.mem.span(shown.busy.?));
     try expectEqual(3, shown.running_len);
@@ -1031,80 +996,87 @@ test "a shown event as a struct: strings, arrays, and what can be absent" {
     try expectEqual(.{ 1, 0 }, .{ third.cancellable, third.cancelling });
 
     // The same buffer, now with everything absent or empty.
-    const bare: rt_mod.Shown = .{
-        .view = "Home",
+    const bare: Rt.Shown = .{
+        .view = .Home,
         .kind = .menu,
-        .params = .null,
+        .params = .{ .Home = {} },
         .stack = &.{},
         .@"error" = null,
-        .view_model = .null,
+        .view_model = .{ .Home = .{ .last = &.{}, .settled = 0, .progress = 0, .external = 0 } },
         .actions = &.{},
         .busy = null,
         .running = &.{},
         .revision = 13,
     };
-    const again = try buffer.fill(.{ .shown = &bare }, .{ .params = .none, .view_model = .none });
+    const again = try buffer.fill(.{ .shown = &bare });
     try expectEqual(event, again);
     try expectEqualStrings("Home", std.mem.span(again.shown.?.view));
     try expectEqual(abi.Kind.menu, again.shown.?.kind);
-    try expectEqual(null, again.shown.?.params); // a view without a params schema
-    try expectEqual(null, again.shown.?.view_model); // a view without a view model schema
+    try expectEqual(.{ null, 0 }, .{ modelOf(again.shown.?).last, modelOf(again.shown.?).last_len });
     try expectEqual(null, again.shown.?.@"error");
     try expectEqual(null, again.shown.?.busy);
     try expectEqual(.{ 0, 0, 0 }, .{ again.shown.?.stack_len, again.shown.?.actions_len, again.shown.?.running_len });
 }
 
 test "rejected, finished and failed events as structs" {
-    var buffer: abi.EventBuffer = .init(std.testing.allocator);
+    var buffer: abi.EventBuffer(g) = .init(std.testing.allocator);
     defer buffer.deinit();
 
-    const rejected = try buffer.fill(.{ .rejected = .{ .action = "save", .reason = "stale", .shown = null } }, .{});
+    const rejected = try buffer.fill(.{ .rejected = .{ .action = "save", .reason = "stale", .shown = null } });
     try expectEqual(abi.EventType.rejected, rejected.type);
     try expectEqualStrings("save", std.mem.span(rejected.rejected.?.action));
     try expectEqualStrings("stale", std.mem.span(rejected.rejected.?.reason));
     try expectEqual(.{ null, null }, .{ rejected.shown, rejected.failed });
 
-    const finished = try buffer.fill(.finished, .{});
+    const finished = try buffer.fill(.finished);
     try expectEqual(abi.EventType.finished, finished.type);
     try expectEqual(.{ null, null, null }, .{ finished.shown, finished.rejected, finished.failed });
 
-    const failed = try buffer.fill(.{ .failed = .{ .name = "Internal", .cause = "a hook failed" } }, .{});
+    const failed = try buffer.fill(.{ .failed = .{ .name = "Internal", .cause = "a hook failed" } });
     try expectEqual(abi.EventType.failed, failed.type);
     try expectEqualStrings("Internal", std.mem.span(failed.failed.?.@"error"));
     try expectEqualStrings("a hook failed", std.mem.span(failed.failed.?.cause));
     try expectEqual(.{ null, null }, .{ failed.shown, failed.rejected });
 }
 
-const sample_shown: rt_mod.Shown = .{
-    .view = "Home",
+const sample_shown: Rt.Shown = .{
+    .view = .Home,
     .kind = .main,
-    .params = .{ .string = "some params" },
-    .stack = &.{ "Home", "Home", "Home" },
+    .params = .{ .Home = {} },
+    .stack = &.{ .Home, .Home, .Home },
     .@"error" = .{ .name = "E", .cause = "because" },
-    .view_model = .{ .string = "a view model that is longer than the other strings" },
-    .actions = &.{ "save", "load" },
-    .busy = "Op.Save",
+    .view_model = .{ .Home = .{
+        .last = &.{ "a line that is longer than the other strings", "another" },
+        .settled = 2,
+        .progress = 0,
+        .external = 0,
+    } },
+    .actions = &.{ .save, .load },
+    .busy = .@"Op.Save",
     .running = &.{
-        inFlight(1, "Op.Save", .blocking, "Tick", false, false),
+        inFlight(1, .@"Op.Save", .blocking, .Tick, false, false),
     },
     .revision = 1,
 };
 
 test "building an event allocates nothing once the buffer has grown" {
     var counting: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
-    var buffer: abi.EventBuffer = .init(counting.allocator());
+    var buffer: abi.EventBuffer(g) = .init(counting.allocator());
     defer buffer.deinit();
-    const events = [_]rt_mod.Event{
+    const events = [_]Rt.Event{
         .{ .shown = &sample_shown },
         .{ .rejected = .{ .action = "save", .reason = "stale", .shown = null } },
         .finished,
         .{ .failed = .{ .name = "Internal", .cause = "a hook failed" } },
     };
-    for (events) |event| _ = try buffer.fill(event, .{});
+    // The buffer's memory becomes one piece on the fill after it grew.
+    for (0..2) |_| for (events) |event| {
+        _ = try buffer.fill(event);
+    };
     try expect(counting.allocations > 0);
     const grown = .{ counting.alloc_index, counting.resize_index, counting.deallocations };
     for (0..3) |_| for (events) |event| {
-        _ = try buffer.fill(event, .{});
+        _ = try buffer.fill(event);
     };
     try expectEqual(grown, .{ counting.alloc_index, counting.resize_index, counting.deallocations });
 }
@@ -1113,14 +1085,14 @@ test "building an event reports every failed allocation, and the buffer stays us
     var fail_index: usize = 0;
     while (true) : (fail_index += 1) {
         var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = fail_index });
-        var buffer: abi.EventBuffer = .init(failing.allocator());
+        var buffer: abi.EventBuffer(g) = .init(failing.allocator());
         defer buffer.deinit();
-        if (buffer.fill(.{ .shown = &sample_shown }, .{})) |event| {
+        if (buffer.fill(.{ .shown = &sample_shown })) |event| {
             try expect(fail_index > 0);
             try expectEqualStrings("Tick", std.mem.span(event.shown.?.running[0].task.?));
             break;
         } else |e| try expectEqual(error.OutOfMemory, e);
-        try expectEqual(abi.EventType.finished, (try buffer.fill(.finished, .{})).type);
+        try expectEqual(abi.EventType.finished, (try buffer.fill(.finished)).type);
     }
 }
 

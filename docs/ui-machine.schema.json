@@ -162,7 +162,8 @@
         "cancellable": { "type": "boolean", "description": "The user may cancel the request; the executor then fails it with the error Cancelled." },
         "request": { "type": "object", "description": "JSON Schema of the effect request's payload. Checked before the request leaves the core." },
         "result": { "type": "object", "description": "JSON Schema of a successful result. Checked when the request is resolved." },
-        "subject": { "type": "object", "description": "JSON Schema of the subject of the effect request. Without it the subject is null." }
+        "subject": { "type": "object", "description": "JSON Schema of the subject of the effect request. Without it the subject is null." },
+        "progress": { "type": "object", "description": "JSON Schema of the data a progress report of the request carries. Without it a report carries none." }
       }
     },
     "task": {

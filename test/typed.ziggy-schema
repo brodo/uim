@@ -86,6 +86,11 @@ struct RenameFields {
     keep: ?bool,
 }
 
+struct Chain {
+    name: bytes,
+    next: ?Chain,
+}
+
 union Oddity {
     odd,
     odder,

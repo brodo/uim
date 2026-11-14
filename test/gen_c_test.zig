@@ -1,21 +1,20 @@
-//! Which types `uim-gen` makes C structs of, what it calls them, and what
-//! it says about the others.
+//! The C structs `uim-gen` makes of a machine's types: what it calls them,
+//! how each kind of field is held, and what it refuses.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const uim = @import("uim");
-const gen = uim.gen;
+const compiler = @import("compiler");
+const gen = compiler.gen;
 const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
 const expectEqualStrings = std.testing.expectEqualStrings;
 
 /// What `uim-gen` makes of a machine: the header for the prefix `t`, the
-/// notes about values that stay JSON text, and the problems.
+/// Zig source, and the problems.
 const Output = struct {
     arena: std.heap.ArenaAllocator,
     header: []const u8 = "",
     zig: []const u8 = "",
-    notes: []const u8 = "",
     problems: []const u8 = "",
 
     fn deinit(o: *Output) void {
@@ -41,14 +40,6 @@ const Output = struct {
     fn zigHas(o: *const Output, needle: []const u8) !void {
         if (std.mem.indexOf(u8, o.zig, needle) != null) return;
         std.debug.print("the Zig source has no\n{s}\nit is\n{s}\n", .{ needle, o.zig });
-        return error.TestExpectedContains;
-    }
-
-    /// A note has `needle`, in which `'` stands for `"`.
-    fn hasNote(o: *Output, needle: []const u8) !void {
-        const text = try quoted(o.arena.allocator(), needle);
-        if (std.mem.indexOf(u8, o.notes, text) != null) return;
-        std.debug.print("no note has\n{s}\nthey are\n{s}\n", .{ text, o.notes });
         return error.TestExpectedContains;
     }
 };
@@ -123,25 +114,22 @@ fn generateFor(machine: Machine, prefix: []const u8) !Output {
 
     var diags: gen.Diagnostics = .init(gpa);
     defer diags.deinit();
-    var notes: gen.Diagnostics = .init(gpa);
-    defer notes.deinit();
     var header: std.Io.Writer.Allocating = .init(a);
     var zig: std.Io.Writer.Allocating = .init(a);
     const source: gen.Source = .{ .machine = text, .types = types, .name = "test.ziggy" };
     const failed: ?gen.Error = blk: {
-        gen.generateHeader(gpa, source, prefix, &header.writer, &diags, &notes) catch |e| break :blk e;
+        gen.generateHeader(gpa, source, prefix, &header.writer, &diags) catch |e| break :blk e;
         gen.generate(gpa, source, &zig.writer, &diags) catch |e| break :blk e;
         break :blk null;
     };
     out.header = header.written();
     out.zig = zig.written();
-    out.notes = try std.mem.join(a, "\n", notes.messages.items);
     out.problems = try std.mem.join(a, "\n", diags.messages.items);
     if (failed) |e| if (e != error.InvalidMachine) return e;
     return out;
 }
 
-test "every kind of field that has a C type" {
+test "every kind of field" {
     var out = try generate(.{
         .types =
         \\struct Request {
@@ -159,6 +147,12 @@ test "every kind of field that has a C type" {
         \\    optList: ?[]bytes,
         \\    optKind: ?Kind,
         \\    optInner: ?Deep,
+        \\    labels: {:}bytes,
+        \\    sizes: ?{:}int,
+        \\    deeps: {:}Deep,
+        \\    kinds: {:}Kind,
+        \\    next: ?Request,
+        \\    all: []Request,
         \\}
         \\union Kind { a, b_c }
         \\struct Inner { deep: ?[]Deep }
@@ -168,25 +162,33 @@ test "every kind of field that has a C type" {
     });
     defer out.deinit();
     try expectEqualStrings("", out.problems);
-    try expectEqualStrings("", out.notes);
+    // Every struct is declared before any is defined, so one can point to another.
     try out.has(
+        \\typedef struct t_Inner t_Inner;
+        \\typedef struct t_Deep t_Deep;
+        \\typedef struct t_Request t_Request;
+        \\typedef struct t_bytes_entry t_bytes_entry;
+        \\typedef struct t_int_entry t_int_entry;
+        \\typedef struct t_Deep_entry t_Deep_entry;
+        \\typedef struct t_Kind_entry t_Kind_entry;
+        \\
         \\typedef uint32_t t_Kind;
         \\enum {
         \\    T_Kind_a = 0,
         \\    T_Kind_b_c = 1,
         \\};
         \\
-        \\typedef struct t_Deep {
-        \\    uint8_t x;
-        \\} t_Deep;
-        \\
-        \\typedef struct t_Inner {
+        \\struct t_Inner {
         \\    uint8_t has_deep;
         \\    const t_Deep *deep;
         \\    size_t deep_len;
-        \\} t_Inner;
+        \\};
         \\
-        \\typedef struct t_Request {
+        \\struct t_Deep {
+        \\    uint8_t x;
+        \\};
+        \\
+        \\struct t_Request {
         \\    /* a name
         \\     * constraint: minLength 1 */
         \\    const char *name;
@@ -208,40 +210,83 @@ test "every kind of field that has a C type" {
         \\    t_Kind optKind;
         \\    uint8_t has_optInner;
         \\    t_Deep optInner;
-        \\} t_Request;
+        \\    const t_bytes_entry *labels;
+        \\    size_t labels_len;
+        \\    uint8_t has_sizes;
+        \\    const t_int_entry *sizes;
+        \\    size_t sizes_len;
+        \\    const t_Deep_entry *deeps;
+        \\    size_t deeps_len;
+        \\    const t_Kind_entry *kinds;
+        \\    size_t kinds_len;
+        \\    const t_Request *next; /* NULL if absent */
+        \\    const t_Request *all;
+        \\    size_t all_len;
+        \\};
+        \\
+        \\/* An entry of a map. */
+        \\struct t_bytes_entry {
+        \\    const char *key;
+        \\    const char *value;
+        \\};
+        \\
+        \\/* An entry of a map. */
+        \\struct t_int_entry {
+        \\    const char *key;
+        \\    int64_t value;
+        \\};
+        \\
+        \\/* An entry of a map. */
+        \\struct t_Deep_entry {
+        \\    const char *key;
+        \\    t_Deep value;
+        \\};
+        \\
+        \\/* An entry of a map. */
+        \\struct t_Kind_entry {
+        \\    const char *key;
+        \\    t_Kind value;
+        \\};
         \\
     );
-    try out.has("T_OP_Op_Run = 0, /* payload: t_Request; subject: NULL; result: JSON text */");
-    try out.has(" * payloads of effects: 1 as structs, 0 as JSON text because of their type, 0 without a type\n");
+    try out.has("T_OP_Op_Run = 0, /* payload: t_Request; subject: NULL; result: NULL */");
 
-    // The Zig side: the same structs, and the layout the slot points to.
+    // The Zig side: the same structs, and the type that names its struct.
     try out.zigHas("pub const Request = extern struct {\n        /// a name\n        /// constraint: minLength 1\n" ++
-        "        name: [*:0]const u8,\n");
+        "        name: ?[*:0]const u8,\n");
     try out.zigHas("        has_maybe: u8 = 0,\n        maybe: ?[*:0]const u8 = null,\n");
-    try out.zigHas("        has_optList: u8 = 0,\n        optList: ?[*]const [*:0]const u8 = null,\n");
+    try out.zigHas("        has_optList: u8 = 0,\n        optList: ?[*]const ?[*:0]const u8 = null,\n");
     try out.zigHas("        optList_len: usize = 0,\n");
-    try out.zigHas("        list: ?[*]const f64,\n        list_len: usize,\n        inner: c.Inner,\n");
-    try out.zigHas("pub const Kind = enum(u32) {\n        a,\n        b_c,\n    };");
-    try out.zigHas(", .layout = &layouts.Request");
+    try out.zigHas("        kind: u32,\n        list: ?[*]const f64,\n        list_len: usize,\n");
+    try out.zigHas("        inner: c.Inner,\n");
+    try out.zigHas("        has_optInner: u8 = 0,\n        optInner: c.Deep = undefined,\n");
+    try out.zigHas("        labels: ?[*]const cabi.Entry(?[*:0]const u8),\n        labels_len: usize,\n");
+    try out.zigHas("        sizes: ?[*]const cabi.Entry(i64) = null,\n        sizes_len: usize = 0,\n");
+    try out.zigHas("        deeps: ?[*]const cabi.Entry(c.Deep),\n");
+    try out.zigHas("        kinds: ?[*]const cabi.Entry(u32),\n");
+    try out.zigHas("        next: ?*const c.Request = null,\n        all: ?[*]const c.Request,\n");
+    try out.zigHas("        next: ?*const types.Request = null,\n");
+    try out.zigHas("        pub const C = c.Request;\n");
 }
 
-test "without a type: no params, no payload, and JSON text for an effect" {
+test "without a type there is nothing to pass" {
     var out = try generate(.{});
     defer out.deinit();
-    try expectEqualStrings("", out.notes);
+    try expectEqualStrings("", out.problems);
     try out.has("T_VIEW_Home = 0, /* params: NULL; view model: NULL */");
-    try out.has("T_OP_Op_Run = 0, /* payload: JSON text; subject: NULL; result: JSON text */");
-    try out.has(" * params of views: 0 as structs, 0 as JSON text because of their type, 1 without a type\n");
-    try out.has(" * payloads of actions: 0 as structs, 0 as JSON text because of their type, 1 without a type\n");
+    try out.has("T_OP_Op_Run = 0, /* payload: NULL; subject: NULL; result: NULL */");
+    try out.has("    T_ERROR_UNDECLARED = 0, /* data: NULL */\n");
     try out.has("/* The payloads of t_send, by view and action, and what they point to: no action takes a payload */");
-    try expect(std.mem.indexOf(u8, out.zig, ".layout") == null);
+    try out.has("/* The lists of t_slice, by view, and what their items are: the views have no lists */");
+    try out.has("/* The kinds of t_notify, and what its `data` points to: the machine declares no " ++
+        "notifications, so every kind is refused */");
+    try out.has("/* The forms of t_edit, and what its `fields` point to:\n *   F: NULL */");
+    try out.lacks("JSON");
 }
 
-test "a struct is named as its type, and declared once, after the types it holds" {
+test "a struct is named as its type, and defined once, after the structs it holds" {
     var out = try generate(.{
         .types =
-        \\struct Path { path: ?bytes }
-        \\union Kind { a, b }
         \\struct Paths {
         \\    all: []Path,
         \\    first: Path,
@@ -249,7 +294,9 @@ test "a struct is named as its type, and declared once, after the types it holds
         \\    kind: Kind,
         \\    other: ?Kind,
         \\}
-        \\struct Unused { x: {:}bytes }
+        \\struct Path { path: ?bytes }
+        \\union Kind { a, b }
+        \\struct Unused { x: {:}float }
         ,
         .params = "Path",
         .payload = "Path",
@@ -257,16 +304,15 @@ test "a struct is named as its type, and declared once, after the types it holds
         .result = "Paths",
     });
     defer out.deinit();
-    try expectEqualStrings("", out.notes);
     try expectEqualStrings("", out.problems);
-    try expectEqual(1, std.mem.count(u8, out.header, "typedef struct t_Path {"));
-    try expectEqual(1, std.mem.count(u8, out.header, "typedef struct t_Paths {"));
+    try expectEqual(1, std.mem.count(u8, out.header, "struct t_Path {"));
+    try expectEqual(1, std.mem.count(u8, out.header, "struct t_Paths {"));
     try expectEqual(1, std.mem.count(u8, out.header, "typedef uint32_t t_Kind;"));
     try out.has("T_VIEW_Home = 0, /* params: t_Path; view model: NULL */");
     try out.has("/* The payloads of t_send, by view and action, and what they point to:\n *   Home 'go': t_Path */");
     try out.has("T_OP_Op_Run = 0, /* payload: t_Paths; subject: NULL; result: t_Paths */");
     try out.has(
-        \\typedef struct t_Paths {
+        \\struct t_Paths {
         \\    const t_Path *all;
         \\    size_t all_len;
         \\    t_Path first;
@@ -274,79 +320,51 @@ test "a struct is named as its type, and declared once, after the types it holds
         \\    t_Kind kind;
         \\    uint8_t has_other;
         \\    t_Kind other;
-        \\} t_Paths;
+        \\};
     );
-    const held = std.mem.indexOf(u8, out.header, "typedef struct t_Path {").?;
-    try expect(held < std.mem.indexOf(u8, out.header, "typedef struct t_Paths {").?);
+    const held = std.mem.indexOf(u8, out.header, "struct t_Path {").?;
+    try expect(held < std.mem.indexOf(u8, out.header, "struct t_Paths {").?);
     // Types no value of the ABI has are not declared: the state, and what no slot names.
     try out.lacks("Unused");
     try out.lacks("t_State");
-    try expectEqual(4, std.mem.count(u8, out.zig, ", .layout = &layouts.Path"));
+    try out.lacks("float_entry");
+    // The Zig side has the struct of every type.
+    try out.zigHas("pub const Unused = extern struct {\n        x: ?[*]const cabi.Entry(f64),\n");
+    try out.zigHas("pub const State = extern struct {");
 }
 
-/// A type `Bad` without a C type, and why it has none.
-const Case = struct {
-    types: []const u8,
-    why: []const u8,
-    /// Whether it has a C type as a field of a struct.
-    only_as_a_whole: bool = false,
-};
-
-test "a type without a C type crosses as JSON text, as a whole" {
-    const cases = [_]Case{
-        .{ .types = "struct Bad { a: {:}bytes }", .why = "Bad.a: {:} has no C type" },
-        .{ .types = "struct Bad { a: [][]bytes }", .why = "Bad.a: an array of arrays has no C type" },
-        .{ .types = "struct Bad { a: []?bytes }", .why = "Bad.a: an array of items that may be null has no C type" },
-        .{ .types = "struct Bad { default: bytes }", .why = "Bad.default: the field has no C name" },
-        .{
-            .types = "struct Bad { a: []bytes, a_len: int }",
-            .why = "Bad: the fields a and a_len both need the C name a_len",
-        },
-        .{
-            .types = "struct Bad { has_a: int, a: ?int }",
-            .why = "Bad: the fields has_a and a both need the C name has_a",
-        },
-        .{ .types = "struct Bad { next: ?Bad }", .why = "Bad holds itself, which has no C type" },
-        .{ .types = "struct Bad { deep: Deeper }\nstruct Deeper { x: {:}int }", .why = "Deeper.x: {:} has no C type" },
-        .{ .types = "union Bad { a, b }", .why = "Bad is a union, not a struct", .only_as_a_whole = true },
-    };
-    var scratch: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer scratch.deinit();
-    const a = scratch.allocator();
-    for (cases) |case| {
-        var out = try generate(.{
-            // The same type where it is nested: the whole value is JSON text.
-            .types = try a.print(
-                "{s}\nstruct Outer {{ before: Okay, it: Bad }}\nstruct Okay {{ n: ?int }}",
-                .{case.types},
-            ),
-            .request = "Bad",
-            .result = "Outer",
-        });
-        defer out.deinit();
-        errdefer std.debug.print("for {s}\n", .{case.types});
-        try expectEqualStrings("", out.problems);
-        try out.hasNote(try a.print("Op.Run request: {s}", .{case.why}));
-        const line = "T_OP_Op_Run = 0, /* payload: JSON text (Op.Run request: {s}); subject: NULL; result: ";
-        try out.has(try a.print(line, .{case.why}));
-        if (case.only_as_a_whole) {
-            try out.has("} t_Outer;");
-        } else {
-            try out.lacks("t_Bad");
-            try out.lacks("t_Outer");
-            // Nothing is left of a struct planned before the type turned out to have none.
-            try out.lacks("t_Okay");
-            try expect(std.mem.indexOf(u8, out.zig, "layouts.Outer") == null);
-        }
-    }
-}
-
-test "a payload without a C type is listed with its reason" {
-    var out = try generate(.{ .types = "struct Loose { value: {:}bytes }", .payload = "Loose" });
+test "a union without data and a struct without fields, as a whole value" {
+    var out = try generate(.{
+        .types = "union Kind { a, b }\nstruct Nothing {}\nstruct Holder { nothing: Nothing }",
+        .request = "Kind",
+        .result = "Nothing",
+        .subject = "Holder",
+        .lists = "{'kinds': 'Kind'}",
+    });
     defer out.deinit();
-    try out.has("/* The payloads of t_send, by view and action, and what they point to:\n" ++
-        " *   Home 'go': JSON text (Home 'go' payload: Loose.value: {:} has no C type) */");
-    try out.has(" * payloads of actions: 0 as structs, 1 as JSON text because of their type, 0 without a type\n");
+    try expectEqualStrings("", out.problems);
+    try out.has("T_OP_Op_Run = 0, /* payload: t_Kind, an enum; subject: t_Holder; result: NULL */");
+    try out.has(" *   Home 'kinds': t_Kind, an enum */");
+    try out.has("struct t_Nothing {\n    uint8_t unused; /* C has no struct without fields */\n};");
+    try out.zigHas("pub const Nothing = extern struct {\n        unused: u8 = 0,\n    };");
+}
+
+test "what has no C name fails the generation" {
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "struct Bad { default: bytes }", "Bad.default: the field has no C name" },
+        .{ "struct Bad { a: []bytes, a_len: int }", "Bad: the fields a and a_len both need the C name a_len" },
+        .{ "struct Bad { has_a: int, a: ?int }", "Bad: the fields has_a and a both need the C name has_a" },
+        .{ "struct Bad { a_len: int, a: {:}int }", "Bad: the fields a_len and a both need the C name a_len" },
+    };
+    for (cases) |case| {
+        var out = try generate(.{ .types = case[0], .request = "Bad" });
+        defer out.deinit();
+        try expectEqualStrings(case[1], out.problems);
+    }
+    // A field that only the state has needs no C name: the header leaves its struct out.
+    var out = try generate(.{ .types = "struct Unused { default: bytes }" });
+    defer out.deinit();
+    try expectEqualStrings("", out.problems);
 }
 
 test "names that are not C identifiers get one" {
@@ -361,7 +379,7 @@ test "names that are not C identifiers get one" {
     try expectEqualStrings("", out.problems);
     try out.has("T_VIEW_File_Menu = 1, /* params: t_P; view model: NULL */");
     try out.has(" *   File.Menu 'file.open': t_P");
-    try out.zigHas("        has_type: u8 = 0,\n        type: c.Kind = undefined,\n");
+    try out.zigHas("        has_type: u8 = 0,\n        type: u32 = 0,\n");
 }
 
 test "two things that need the same C name fail the generation" {
@@ -382,6 +400,10 @@ test "two things that need the same C name fail the generation" {
             },
             "the type A and the type A_b both make the C name T_A_b_c",
         },
+        .{
+            .{ .types = "struct int_entry { a: {:}int }", .request = "int_entry" },
+            "the type int_entry and the entries of a map both make the C name t_int_entry",
+        },
     };
     for (cases) |case| {
         var out = try generate(case[0]);
@@ -400,27 +422,24 @@ test "the prefix is a C identifier" {
     defer out.deinit();
     try expectEqualStrings("", out.problems);
     try out.has("#ifndef MY_APP_UIM_H\n");
-    try out.has("typedef struct my_App_P {");
+    try out.has("struct my_App_P {");
     try out.has("MY_APP_VIEW_Home = 0, /* params: my_App_P; view model: NULL */");
     try out.has("void my_App_send(my_App_core *core, uint64_t revision, uint32_t view_id, const char *action,");
     try out.lacks("$p");
     try out.lacks("$P");
 }
 
-test "the data of an error is a struct, selected by an error id" {
+test "the data of an error is selected by an error id" {
     var out = try generate(.{
         .types = "struct Conflict { files: ?[]bytes }\nunion Kind { a, b }",
         .error_data = "{'Git.MergeConflict': 'Conflict', 'Git.Odd': 'Kind'}",
     });
     defer out.deinit();
     try expectEqualStrings("", out.problems);
-    try expectEqualStrings("Git.Odd data: Kind is a union, not a struct", out.notes);
-    try out.has(" * data of errors: 1 as structs, 1 as JSON text because of their type, 0 without a type\n");
-    try out.has("    T_ERROR_UNDECLARED = 0, /* data: JSON text */\n");
+    try out.has("    T_ERROR_UNDECLARED = 0, /* data: NULL */\n");
     try out.has("    T_ERROR_Git_MergeConflict = 1, /* data: t_Conflict */\n");
-    try out.has("    T_ERROR_Git_Odd = 2, /* data: JSON text (Git.Odd data: Kind is a union, not a struct) */\n");
+    try out.has("    T_ERROR_Git_Odd = 2, /* data: t_Kind, an enum */\n");
     try out.zigHas(".{ .name = \"Git.MergeConflict\", .schema = .{ .type = ");
-    try out.zigHas(", .layout = &layouts.Conflict");
 }
 
 test "view models, list items, subjects, notifications and form fields are structs too" {
@@ -430,33 +449,21 @@ test "view models, list items, subjects, notifications and form fields are struc
         \\struct Model { title: ?bytes }
         \\struct Fields { name: ?bytes }
         \\struct Loose { value: {:}bytes }
-        \\union Kind { a, b }
         ,
         .view_model = "Model",
-        .lists = "{'rows': 'Path', 'odd': 'Kind'}",
+        .lists = "{'rows': 'Path'}",
         .subject = "Path",
         .notifications = "{'moved': 'Path', 'any': 'Loose'}",
         .forms = "{'F': 'Fields'}",
     });
     defer out.deinit();
     try expectEqualStrings("", out.problems);
-    try expectEqualStrings(
-        "Home \"odd\" item: Kind is a union, not a struct\nnotification \"any\" data: Loose.value: {:} has no C type",
-        out.notes,
-    );
-    try out.has(" * view models: 1 as structs, 0 as JSON text because of their type, 0 without a type\n");
-    try out.has(" * items of lists: 1 as structs, 1 as JSON text because of their type, 0 without a type\n");
-    try out.has(" * subjects of effects: 1 as structs, 0 as JSON text because of their type, 0 without a type\n");
-    try out.has(" * data of notifications: 1 as structs, 1 as JSON text because of their type, 0 without a type\n");
-    try out.has(" * fields of forms: 1 as structs, 0 as JSON text because of their type, 0 without a type\n");
     try out.has("T_VIEW_Home = 0, /* params: NULL; view model: t_Model */");
-    try out.has("T_OP_Op_Run = 0, /* payload: JSON text; subject: t_Path; result: JSON text */");
-    try out.has("/* The lists of t_slice, by view, and what their items are:\n" ++
-        " *   Home 'rows': t_Path\n" ++
-        " *   Home 'odd': JSON text (Home 'odd' item: Kind is a union, not a struct) */");
+    try out.has("T_OP_Op_Run = 0, /* payload: NULL; subject: t_Path; result: NULL */");
+    try out.has("/* The lists of t_slice, by view, and what their items are:\n *   Home 'rows': t_Path */");
     try out.has("/* The kinds of t_notify, and what its `data` points to:\n" ++
         " *   'moved': t_Path\n" ++
-        " *   'any': JSON text (notification 'any' data: Loose.value: {:} has no C type) */");
+        " *   'any': t_Loose */");
     try out.has("/* The forms of t_edit, and what its `fields` point to:\n *   F: t_Fields */");
     try out.has("typedef struct t_window {");
     try out.has("t_window *t_slice(t_core *core, uint64_t revision, const char *list, uint32_t offset, " ++
@@ -466,16 +473,4 @@ test "view models, list items, subjects, notifications and form fields are struc
     try out.zigHas(".subject = .{ .type = ");
     try out.zigHas(".notifications = &.{");
     try out.zigHas(".form_fields = &.{");
-}
-
-test "without these types there is nothing to pass" {
-    var out = try generate(.{});
-    defer out.deinit();
-    try expectEqualStrings("", out.notes);
-    try out.has("T_VIEW_Home = 0, /* params: NULL; view model: NULL */");
-    try out.has("T_OP_Op_Run = 0, /* payload: JSON text; subject: NULL; result: JSON text */");
-    try out.has("/* The lists of t_slice, by view, and what their items are: the views have no lists */");
-    try out.has("/* The kinds of t_notify, and what its `data` points to: the machine declares no " ++
-        "notifications, so every kind is refused */");
-    try out.has("/* The forms of t_edit, and what its `fields` point to:\n *   F: NULL */");
 }

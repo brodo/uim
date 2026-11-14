@@ -3,8 +3,8 @@
 //! close to a mistake that is accepted.
 
 const std = @import("std");
-const uim = @import("uim");
-const load = uim.load;
+const compiler = @import("compiler");
+const load = compiler.load;
 
 /// A machine file with the format, `start: Home` and a live state with `ok`,
 /// the dictionary `repo` and the struct `user`; `body` adds the rest. Its

@@ -1,4 +1,6 @@
 const std = @import("std");
+const runtime_machines = @import("test/runtime_machines.zig");
+const sim_machines = @import("test/sim_machines.zig");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -8,31 +10,34 @@ pub fn build(b: *std.Build) void {
     // laid out by `ziggy fmt`.
     const ziggy_dep = b.dependency("ziggy", .{});
     const ziggy = ziggy_dep.module("ziggy");
-    const machine_files: []const std.Build.LazyPath = &.{ b.path("test/typed.ziggy"), b.path("test/generated.ziggy") };
+    const machine_files: []const std.Build.LazyPath = &.{
+        b.path("test/typed.ziggy"), b.path("test/generated.ziggy"), b.path("test/host.ziggy"),
+        b.path("test/oom.ziggy"),
+    };
     b.step("fmt", "Lay out the machine files with ziggy fmt")
         .dependOn(fmtOf(b, ziggy_dep.artifact("ziggy"), machine_files, false));
 
-    // The library: machine tables, loader, generator and runtime.
+    // The library an app links: the machine tables, the runtime, the host,
+    // the C ABI and the simulator. It doesn't read Ziggy.
     const uim = b.addModule("uim", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{.{ .name = "ziggy", .module = ziggy }},
     });
 
-    // uim-gen runs at build time, so it is built for the host.
+    // uim-gen runs at build time, so it and the compiler in it are built for
+    // the host. Only the compiler reads Ziggy.
     const gen_exe = b.addExecutable(.{
         .name = "uim-gen",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/gen_main.zig"),
+            .root_source_file = b.path("src/compiler/main.zig"),
             .target = b.graph.host,
             .optimize = optimize,
-            .imports = &.{.{ .name = "uim", .module = b.createModule(.{
+            .imports = &.{.{ .name = "compiler", .module = compilerModule(b, ziggy, b.createModule(.{
                 .root_source_file = b.path("src/root.zig"),
                 .target = b.graph.host,
                 .optimize = optimize,
-                .imports = &.{.{ .name = "ziggy", .module = ziggy }},
-            }) }},
+            })) }},
         }),
     });
     b.installArtifact(gen_exe);
@@ -42,16 +47,33 @@ pub fn build(b: *std.Build) void {
     const lib_tests = b.addTest(.{ .root_module = uim });
     test_step.dependOn(&b.addRunArtifact(lib_tests).step);
 
+    // The compiler's own tests, and those of what it reports and writes.
+    const compiler = compilerModule(b, ziggy, uim);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = compiler })).step);
+    for ([_][]const u8{
+        "test/load_test.zig",  "test/check_test.zig",
+        "test/gen_c_test.zig", "test/compiler_oom_test.zig",
+    }) |path| {
+        const tests = b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(path),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "compiler", .module = compiler },
+                    .{ .name = "uim", .module = uim },
+                },
+            }),
+        });
+        test_step.dependOn(&b.addRunArtifact(tests).step);
+    }
+
     // A machine whose types become C structs, and the header of its ABI as
     // a C compiler reads it. The test calls the core through that header.
     const typed_file = b.path("test/typed.ziggy");
     const typed = machineOf(b, gen_exe, uim, "typed_machine", typed_file);
     const typed_header = b.addTranslateC(.{
-        .root_source_file = headerOf(b, gen_exe, "typed.h", typed_file, "t", &.{
-            "uim-gen: note: JSON text: Home \"loose\" payload: Loose.labels: {:} has no C type",
-            "uim-gen: note: JSON text: Op.Loose result: Tree holds itself, which has no C type",
-            "uim-gen: note: JSON text: Pick.Odd data: Oddity is a union, not a struct",
-        }),
+        .root_source_file = headerOf(b, gen_exe, "typed.h", typed_file, "t"),
         .target = target,
         .optimize = optimize,
     });
@@ -99,20 +121,100 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(generated_tests).step);
 
-    for ([_][]const u8{
-        "test/load_test.zig",  "test/check_test.zig", "test/runtime_test.zig",
-        "test/oom_test.zig",   "test/sim_test.zig",   "test/host_test.zig",
-        "test/gen_c_test.zig",
-    }) |path| {
-        const tests = b.addTest(.{
-            .root_module = b.createModule(.{
-                .root_source_file = b.path(path),
-                .target = target,
-                .optimize = optimize,
-                .imports = &.{.{ .name = "uim", .module = uim }},
-            }),
-        });
-        test_step.dependOn(&b.addRunArtifact(tests).step);
+    // The typed runtime on small machines, each generated from the text in
+    // test/runtime_machines.zig.
+    const runtime_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/runtime_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "uim", .module = uim }},
+        }),
+    });
+    addMachines(b, gen_exe, uim, runtime_tests, "rt", &runtime_machines.machines, runtime_machines.types);
+    test_step.dependOn(&b.addRunArtifact(runtime_tests).step);
+
+    // The host and the C ABI on a machine with operations in every mode.
+    const host_machine = machineOf(b, gen_exe, uim, "host_machine", b.path("test/host.ziggy"));
+    const host_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/host_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "uim", .module = uim },
+                .{ .name = "host_machine", .module = host_machine.module },
+            },
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(host_tests).step);
+
+    // Random sessions on small machines, each generated from the text in
+    // test/sim_machines.zig.
+    const sim_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/sim_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "uim", .module = uim }},
+        }),
+    });
+    addMachines(b, gen_exe, uim, sim_tests, "sim", &sim_machines.machines, sim_machines.types);
+    test_step.dependOn(&b.addRunArtifact(sim_tests).step);
+
+    // A session of the runtime in which each allocation fails once.
+    const oom_machine = machineOf(b, gen_exe, uim, "oom_machine", b.path("test/oom.ziggy"));
+    const oom_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/oom_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "uim", .module = uim },
+                .{ .name = "oom_machine", .module = oom_machine.module },
+            },
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(oom_tests).step);
+}
+
+/// The compiler as a module, for the target of `uim`: it imports Ziggy and
+/// the tables of `uim`.
+fn compilerModule(b: *std.Build, ziggy: *std.Build.Module, uim: *std.Build.Module) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path("src/compiler/root.zig"),
+        .target = uim.resolved_target,
+        .optimize = uim.optimize,
+        .imports = &.{
+            .{ .name = "ziggy", .module = ziggy },
+            .{ .name = "uim", .module = uim },
+        },
+    });
+}
+
+/// Generates each of `machines`, which have a `name` and a `text`, with the
+/// types file `types`, and lets `tests` import it as `<prefix>_<name>`.
+fn addMachines(
+    b: *std.Build,
+    gen_exe: *std.Build.Step.Compile,
+    uim: *std.Build.Module,
+    tests: *std.Build.Step.Compile,
+    prefix: []const u8,
+    machines: anytype,
+    types: []const u8,
+) void {
+    const texts = b.addWriteFiles();
+    for (machines) |machine| {
+        const file = texts.add(b.fmt("{s}_{s}.ziggy", .{ prefix, machine.name }), machine.text);
+        const types_file = texts.add(b.fmt("{s}_{s}.ziggy-schema", .{ prefix, machine.name }), types);
+        const run = b.addRunArtifact(gen_exe);
+        run.addFileInput(types_file);
+        run.addFileArg(file);
+        const name = b.fmt("{s}_{s}", .{ prefix, machine.name });
+        tests.root_module.addImport(name, b.createModule(.{
+            .root_source_file = run.addOutputFileArg(b.fmt("{s}.zig", .{name})),
+            .imports = &.{.{ .name = "uim", .module = uim }},
+        }));
     }
 }
 
@@ -190,23 +292,20 @@ pub fn addMachineHeader(
     machine_file: std.Build.LazyPath,
     prefix: []const u8,
 ) std.Build.LazyPath {
-    return headerOf(b, uim_dep.artifact("uim-gen"), name, machine_file, prefix, &.{});
+    return headerOf(b, uim_dep.artifact("uim-gen"), name, machine_file, prefix);
 }
 
-/// `notes` are lines the run must print: values that cross as JSON text.
 fn headerOf(
     b: *std.Build,
     gen_exe: *std.Build.Step.Compile,
     name: []const u8,
     machine_file: std.Build.LazyPath,
     prefix: []const u8,
-    notes: []const []const u8,
 ) std.Build.LazyPath {
     const run = genRun(b, gen_exe, machine_file);
     run.addArg("--header");
     run.addArg(b.fmt("--prefix={s}", .{prefix}));
     run.addFileArg(machine_file);
-    for (notes) |note| run.expectStdErrMatch(note);
     return run.addOutputFileArg(name);
 }
 

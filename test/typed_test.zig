@@ -1,257 +1,154 @@
-//! The C structs of a machine's types, on the machine in typed.ziggy:
-//! values as structs and back, the memory a struct is written into, and a
-//! session with a core through the C header that `uim-gen` writes for it,
-//! whose operations the shell or an executor runs, and that session running
-//! out of memory.
+//! The C structs of a machine's types, on the machine in typed.ziggy: a
+//! value as its struct and back, and a session with a core through the C
+//! header that `uim-gen` writes for it, whose operations the shell or an
+//! executor runs, and that session running out of memory.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const Value = std.json.Value;
-const ObjectMap = std.json.ObjectMap;
 const uim = @import("uim");
 const abi = uim.abi;
-const cstruct = uim.cstruct;
-const rt_mod = uim.runtime;
+const cabi = uim.cabi;
 const g = @import("typed_machine");
+const t = g.types;
+const Rt = uim.Runtime(g);
+const Host = uim.Host(g);
 /// typed.h, as a C compiler reads it.
 const h = @import("typed_h");
 const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
 const expectEqualStrings = std.testing.expectEqualStrings;
 
-const pick_layout = g.machine.operations[@backingInt(g.Operation.@"Op.Pick")].request.?.layout.?;
-const result_layout = g.machine.operations[@backingInt(g.Operation.@"Op.Pick")].result.?.layout.?;
-const path_layout = g.machine.views[@backingInt(g.View.Detail)].params.?.layout.?;
-
-fn parse(arena: Allocator, text: []const u8) !Value {
-    return std.json.parseFromSliceLeaky(Value, arena, text, .{});
-}
-
-// ---- which schemas become structs ----
-
-test "a schema becomes a struct, JSON text or nothing" {
-    const machine = &g.machine;
-    const home = @backingInt(g.View.Home);
-    const detail = @backingInt(g.View.Detail);
-    try expectEqual(abi.Slot.none, abi.Slot.params(machine, home));
-    try expectEqual(path_layout, abi.Slot.params(machine, detail).@"struct");
-    try expectEqual(path_layout, abi.Slot.payload(machine, home, "open").@"struct");
-    try expectEqual(pick_layout, abi.Slot.payload(machine, home, "pick").@"struct");
-    // The same action has another payload in another view.
-    try expect(abi.Slot.payload(machine, detail, "pick").@"struct" != pick_layout);
-    try expectEqual(abi.Slot.json, abi.Slot.payload(machine, home, "loose"));
-    try expectEqual(abi.Slot.none, abi.Slot.payload(machine, home, "plain"));
-    try expectEqual(abi.Slot.none, abi.Slot.payload(machine, home, "close"));
-    try expectEqual(abi.Slot.none, abi.Slot.payload(machine, 99, "open"));
-    try expectEqual(pick_layout, abi.Slot.request(machine, 0).@"struct");
-    try expectEqual(result_layout, abi.Slot.result(machine, 0).@"struct");
-    try expectEqual(.{ abi.Slot.json, abi.Slot.json }, .{ abi.Slot.request(machine, 1), abi.Slot.result(machine, 1) });
-    try expectEqual(.{ abi.Slot.json, abi.Slot.json }, .{ abi.Slot.request(machine, 2), abi.Slot.result(machine, 2) });
-    try expectEqual(pick_layout, abi.Slot.payload(machine, home, "run").@"struct");
-}
-
-test "a struct is named as its type" {
-    try expectEqual(g.c.Path, @TypeOf(@as(g.c.Path, undefined)));
-    try expect(!@hasDecl(g.c, "Tree")); // holds itself
-    try expect(!@hasDecl(g.c, "Loose")); // holds a map
-    try expect(!@hasDecl(g.c, "State")); // the state never crosses
-}
-
 // ---- a value as a struct, and back ----
 
-/// Writes `text` as the struct of `layout`, reads the struct, and returns that as JSON text.
-fn thereAndBack(arena: Allocator, layout: *const cstruct.Struct, text: []const u8) ![]const u8 {
-    var buffer: cstruct.Buffer = .init(std.testing.allocator);
-    defer buffer.deinit();
-    const at = try buffer.write(layout, try parse(arena, text));
-    buffer.finish();
-    return std.json.Stringify.valueAlloc(arena, try cstruct.read(arena, layout, buffer.at(at)), .{});
+test "every struct of the types file has a C struct of its name" {
+    try expectEqual(g.c.Path, t.Path.C);
+    try expectEqual(g.c.Tree, t.Tree.C); // holds itself in a list
+    try expectEqual(g.c.Chain, t.Chain.C); // holds itself
+    try expectEqual(g.c.Loose, t.Loose.C); // holds a map
+    try expectEqual(g.c.State, t.State.C); // never crosses, so the header leaves it out
+    try expect(!@hasDecl(h, "t_State"));
+    try expectEqual(?*const g.c.Chain, @FieldType(g.c.Chain, "next"));
+    try expectEqual(?[*]const cabi.Entry(?[*:0]const u8), @FieldType(g.c.Loose, "labels"));
+}
+
+const sample: t.Pick = .{
+    .count = 3,
+    .ratio = 0.5,
+    .mode = .slow,
+    .note = "hi \"there\" \u{00e4}\u{20ac}",
+    .items = &.{ .{ .name = "a", .tags = &.{ "x", "y" }, .size = 7 }, .{ .name = "b", .tags = &.{} } },
+    .where = .{ .x = 4 },
+    .modes = &.{ .b, .a },
+};
+
+test "a written struct is the extern struct of the type" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const pick = try cabi.write(arena_state.allocator(), sample);
+    try expectEqual(g.c.Pick, @TypeOf(pick));
+    try expectEqual(3, pick.count);
+    try expectEqual(.{ 1, 0.5 }, .{ pick.has_ratio, pick.ratio });
+    try expectEqual(0, pick.has_flag);
+    try expectEqual(.{ 1, @as(u32, h.T_Speed_slow) }, .{ pick.has_mode, pick.mode });
+    try expectEqual(1, pick.has_note);
+    try expectEqualStrings(sample.note.?, std.mem.span(pick.note.?));
+    try expectEqual(.{ 1, 2 }, .{ pick.has_items, pick.items_len });
+    const items = pick.items.?[0..2];
+    try expectEqualStrings("a", std.mem.span(items[0].name.?));
+    try expectEqual(2, items[0].tags_len);
+    try expectEqualStrings("x", std.mem.span(items[0].tags.?[0].?));
+    try expectEqualStrings("y", std.mem.span(items[0].tags.?[1].?));
+    try expectEqual(.{ 1, 7 }, .{ items[0].has_size, items[0].size });
+    try expectEqualStrings("b", std.mem.span(items[1].name.?));
+    try expectEqual(.{ 0, null, 0 }, .{ items[1].tags_len, items[1].tags, items[1].has_size });
+    try expectEqual(.{ 1, 4, 0 }, .{ pick.has_where, pick.where.x, pick.where.has_label });
+    try expectEqual(.{ 0, 0 }, .{ pick.has_sizes, pick.sizes_len });
+    try expectEqual(.{ 1, 2 }, .{ pick.has_modes, pick.modes_len });
+    try expectEqual(.{ @as(u32, h.T_Letter_b), @as(u32, h.T_Letter_a) }, .{ pick.modes.?[0], pick.modes.?[1] });
+}
+
+/// `x` as JSON text, without what is absent.
+fn text(a: Allocator, x: anytype) ![]const u8 {
+    return std.json.Stringify.valueAlloc(a, x, .{ .emit_null_optional_fields = false });
 }
 
 test "values survive the way through a struct" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    const same = [_][]const u8{
-        // Every property, in the order of the schema.
-        "{\"count\":3,\"ratio\":0.5,\"flag\":true,\"mode\":\"very_slow\"," ++
-            "\"note\":\"hi \\\"there\\\" \u{00e4}\u{20ac}\"," ++
-            "\"items\":[{\"name\":\"a\",\"tags\":[\"x\",\"y\"],\"size\":7},{\"name\":\"\",\"tags\":[]}]," ++
-            "\"where\":{\"x\":-4,\"label\":\"here\"},\"sizes\":[1,-2,9007199254740993],\"modes\":[\"b\",\"a\"]}",
+    var why: []const u8 = "";
+    const picks = [_]t.Pick{
+        sample,
         // Only what is required.
-        "{\"count\":1}",
+        .{ .count = 1 },
         // What is present but empty stays present.
-        "{\"count\":1,\"flag\":false,\"note\":\"\",\"items\":[],\"where\":{\"x\":0},\"sizes\":[],\"modes\":[]}",
+        .{ .count = 1, .flag = false, .note = "", .items = &.{}, .where = .{ .x = 0 }, .sizes = &.{}, .modes = &.{} },
+        .{ .count = 1, .sizes = &.{ 1, -2, 9007199254740993 } },
     };
-    for (same) |text| try expectEqualStrings(text, try thereAndBack(a, pick_layout, text));
-
-    const result = "{\"items\":[{\"name\":\"a\",\"tags\":[\"x\"]}],\"total\":2,\"mode\":\"slow\"}";
-    try expectEqualStrings(result, try thereAndBack(a, result_layout, result));
-    try expectEqualStrings("{\"path\":\"a/b\"}", try thereAndBack(a, path_layout, "{\"path\":\"a/b\"}"));
+    for (picks) |pick| {
+        const back = try cabi.read(t.Pick, a, &try cabi.write(a, pick), &why);
+        try expectEqualStrings(try text(a, pick), try text(a, back));
+    }
+    const labels: []const uim.machine.Entry([]const u8) = &.{
+        .{ .key = "a", .value = "1" },
+        .{ .key = "b", .value = "" },
+    };
+    const loose: t.Loose = .{ .value = "v", .labels = labels };
+    try expectEqualStrings(try text(a, loose), try text(a, try cabi.read(t.Loose, a, &try cabi.write(a, loose), &why)));
+    const tree: t.Tree = .{ .children = &.{ .{}, .{ .children = &.{.{}} } } };
+    try expectEqualStrings(try text(a, tree), try text(a, try cabi.read(t.Tree, a, &try cabi.write(a, tree), &why)));
+    const chain: t.Chain = .{ .name = "a", .next = &.{ .name = "b", .next = &.{ .name = "c" } } };
+    const held = try cabi.write(a, chain);
+    try expectEqualStrings("c", std.mem.span(held.next.?.next.?.name.?));
+    try expectEqualStrings(
+        "{\"name\":\"a\",\"next\":{\"name\":\"b\",\"next\":{\"name\":\"c\"}}}",
+        try text(a, try cabi.read(t.Chain, a, &held, &why)),
+    );
 }
 
-test "what a struct can't tell apart or hold" {
+test "a struct built in C is read as its value, or refused" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    const cases = [_][2][]const u8{
-        // A property that is not required and null is left out.
-        .{
-            "{\"items\":[{\"name\":\"a\",\"tags\":[],\"size\":null}],\"total\":0,\"mode\":null}",
-            "{\"items\":[{\"name\":\"a\",\"tags\":[]}],\"total\":0}",
-        },
-        // A property the schema doesn't name is dropped.
-        .{ "{\"items\":[],\"total\":1,\"more\":true}", "{\"items\":[],\"total\":1}" },
-        // A number without a fraction is an integer.
-        .{ "{\"items\":[],\"total\":3.0}", "{\"items\":[],\"total\":3}" },
-        // What doesn't match its schema, which the runtime refuses before, is zero or empty.
-        .{ "{\"items\":\"x\",\"mode\":\"fast\"}", "{\"items\":[],\"total\":0,\"mode\":\"fast\"}" },
-        .{ "7", "{\"items\":[],\"total\":0}" },
-    };
-    for (cases) |case| try expectEqualStrings(case[1], try thereAndBack(a, result_layout, case[0]));
-    try expectEqualStrings("{\"path\":\"\"}", try thereAndBack(a, path_layout, "{}"));
-}
-
-test "a written struct is the extern struct of the schema" {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena_state.deinit();
-    var buffer: cstruct.Buffer = .init(std.testing.allocator);
-    defer buffer.deinit();
-    const text =
-        \\{"count": 3, "ratio": 0.5, "mode": "slow", "note": "hi",
-        \\ "items": [{"name": "a", "tags": ["x", "y"], "size": 7}, {"name": "b", "tags": []}],
-        \\ "where": {"x": 4}, "modes": ["b", "a"]}
-    ;
-    // Two values in one buffer: the second moves the memory of the first.
-    const first = try buffer.write(path_layout, try parse(arena_state.allocator(), "{\"path\": \"a/b\"}"));
-    const second = try buffer.write(pick_layout, try parse(arena_state.allocator(), text));
-    buffer.finish();
-
-    const path: *const g.c.Path = @ptrCast(@alignCast(buffer.at(first)));
-    try expectEqualStrings("a/b", std.mem.span(path.path));
-
-    const pick: *const g.c.Pick = @ptrCast(@alignCast(buffer.at(second)));
-    try expectEqual(3, pick.count);
-    try expectEqual(.{ 1, 0.5 }, .{ pick.has_ratio, pick.ratio });
-    try expectEqual(0, pick.has_flag);
-    try expectEqual(.{ 1, g.c.Speed.slow }, .{ pick.has_mode, pick.mode });
-    try expectEqual(1, pick.has_note);
-    try expectEqualStrings("hi", std.mem.span(pick.note.?));
-    try expectEqual(.{ 1, 2 }, .{ pick.has_items, pick.items_len });
-    const items = pick.items.?[0..2];
-    try expectEqualStrings("a", std.mem.span(items[0].name));
-    try expectEqual(2, items[0].tags_len);
-    try expectEqualStrings("x", std.mem.span(items[0].tags.?[0]));
-    try expectEqualStrings("y", std.mem.span(items[0].tags.?[1]));
-    try expectEqual(.{ 1, 7 }, .{ items[0].has_size, items[0].size });
-    try expectEqualStrings("b", std.mem.span(items[1].name));
-    try expectEqual(.{ 0, 0 }, .{ items[1].tags_len, items[1].has_size });
-    try expectEqual(.{ 1, 4, 0 }, .{ pick.has_where, pick.where.x, pick.where.has_label });
-    try expectEqual(.{ 0, 0 }, .{ pick.has_sizes, pick.sizes_len });
-    try expectEqual(.{ 1, 2 }, .{ pick.has_modes, pick.modes_len });
-    try expectEqual(.{ g.c.Letter.b, g.c.Letter.a }, .{ pick.modes.?[0], pick.modes.?[1] });
-}
-
-test "a struct built in Zig is read as its value" {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    const tags = [_][*:0]const u8{ "x", "y" };
-    const items = [_]g.c.Item{
+    var why: []const u8 = "";
+    const tags = [_][*c]const u8{ "x", "y" };
+    const items = [_]h.t_Item{
         .{ .name = "a", .tags = &tags, .tags_len = 2, .has_size = 1, .size = 7 },
-        .{ .name = "b", .tags = null, .tags_len = 0 },
+        .{ .name = "b", .tags = null, .tags_len = 0, .has_size = 0, .size = 0 },
     };
-    const pick: g.c.Pick = .{
-        .count = 3,
-        .has_mode = 1,
-        .mode = .very_slow,
-        .has_items = 1,
-        .items = &items,
-        .items_len = items.len,
-    };
+    var pick: h.t_Pick = std.mem.zeroes(h.t_Pick);
+    pick.count = 3;
+    pick.has_mode = 1;
+    pick.mode = h.T_Speed_very_slow;
+    pick.has_items = 1;
+    pick.items = &items;
+    pick.items_len = items.len;
     try expectEqualStrings(
         "{\"count\":3,\"mode\":\"very_slow\"," ++
             "\"items\":[{\"name\":\"a\",\"tags\":[\"x\",\"y\"],\"size\":7},{\"name\":\"b\",\"tags\":[]}]}",
-        try std.json.Stringify.valueAlloc(a, try cstruct.read(a, pick_layout, &pick), .{}),
+        try text(a, try cabi.read(t.Pick, a, @ptrCast(&pick), &why)),
     );
 
-    // What the struct can hold but the type can't, for the type to refuse:
-    // an enum out of range stays a number, a NULL string is null.
-    var broken: h.t_Pick = std.mem.zeroes(h.t_Pick);
-    broken.has_mode = 1;
-    broken.mode = 9;
-    broken.has_note = 1;
-    try expectEqualStrings(
-        "{\"count\":0,\"mode\":9,\"note\":null}",
-        try std.json.Stringify.valueAlloc(a, try cstruct.read(a, pick_layout, &broken), .{}),
-    );
+    // What the struct can hold but the type can't.
+    pick.mode = 9;
+    try expectEqual(error.Invalid, cabi.read(t.Pick, a, @ptrCast(&pick), &why));
+    try expectEqualStrings("Pick.mode is not a case of Speed", why);
+    pick.has_mode = 0;
+    pick.has_note = 1;
+    try expectEqual(error.Invalid, cabi.read(t.Pick, a, @ptrCast(&pick), &why));
+    try expectEqualStrings("Pick.note is NULL", why);
 }
 
-// ---- the memory structs are written into ----
-
-const sample =
-    \\{"count": 3, "ratio": 0.5, "note": "a note that is longer than the other strings",
-    \\ "items": [{"name": "a", "tags": ["x", "y"], "size": 7}, {"name": "b", "tags": ["z"]}],
-    \\ "where": {"x": 4, "label": "here"}, "sizes": [1, 2, 3], "modes": ["b"]}
-;
-
-test "writing a struct allocates nothing once the buffer has grown" {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena_state.deinit();
-    const value = try parse(arena_state.allocator(), sample);
-    var counting: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
-    var buffer: cstruct.Buffer = .init(counting.allocator());
-    defer buffer.deinit();
-    _ = try buffer.write(pick_layout, value);
-    buffer.finish();
-    try expect(counting.allocations > 0);
-    const grown = .{ counting.alloc_index, counting.resize_index, counting.deallocations };
-    for (0..3) |_| {
-        buffer.clear();
-        const at = try buffer.write(pick_layout, value);
-        buffer.finish();
-        const pick: *const g.c.Pick = @ptrCast(@alignCast(buffer.at(at)));
-        try expectEqualStrings("here", std.mem.span(pick.where.label.?));
-    }
-    try expectEqual(grown, .{ counting.alloc_index, counting.resize_index, counting.deallocations });
-}
-
-test "writing a struct reports every failed allocation, and the buffer stays usable" {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena_state.deinit();
-    const value = try parse(arena_state.allocator(), sample);
-    const small = try parse(arena_state.allocator(), "{\"path\": \"p\"}");
-    var fail_index: usize = 0;
-    while (true) : (fail_index += 1) {
-        var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = fail_index });
-        var buffer: cstruct.Buffer = .init(failing.allocator());
-        defer buffer.deinit();
-        const done = if (buffer.write(pick_layout, value)) |_| true else |e| blk: {
-            try expectEqual(error.OutOfMemory, e);
-            break :blk false;
-        };
-        // What the failed write left behind is cleared, pointers included.
-        failing.fail_index = std.math.maxInt(usize);
-        buffer.clear();
-        const at = try buffer.write(path_layout, small);
-        buffer.finish();
-        const path: *const g.c.Path = @ptrCast(@alignCast(buffer.at(at)));
-        try expectEqualStrings("p", std.mem.span(path.path));
-        if (done) break;
-    }
-    try expect(fail_index > 0);
-}
-
-fn shownWith(params: Value) rt_mod.Shown {
+fn shownWith(path: []const u8) Rt.Shown {
     return .{
-        .view = "Detail",
+        .view = .Detail,
         .kind = .dialog,
-        .params = params,
-        .stack = &.{ "Home", "Detail" },
+        .params = .{ .Detail = .{ .path = path } },
+        .stack = &.{ .Home, .Detail },
         .@"error" = null,
-        .view_model = .null,
-        .actions = &.{"close"},
+        .view_model = .{ .Detail = .{} },
+        .actions = &.{.close},
         .busy = null,
         .running = &.{},
         .revision = 2,
@@ -259,37 +156,34 @@ fn shownWith(params: Value) rt_mod.Shown {
 }
 
 test "an event with params as a struct: no allocation once grown, and every failed one reported" {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena_state.deinit();
-    const shown = shownWith(try parse(arena_state.allocator(), "{\"path\": \"some/long/path/to/a/file\"}"));
-    const view: abi.EventBuffer.View = .{ .id = 1, .params = .{ .@"struct" = path_layout } };
-
+    const shown = shownWith("some/long/path/to/a/file");
     var counting: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
-    var buffer: abi.EventBuffer = .init(counting.allocator());
+    var buffer: abi.EventBuffer(g) = .init(counting.allocator());
     defer buffer.deinit();
-    _ = try buffer.fill(.{ .shown = &shown }, view);
+    // The buffer's memory becomes one piece on the fill after it grew.
+    for (0..2) |_| _ = try buffer.fill(.{ .shown = &shown });
     const grown = .{ counting.alloc_index, counting.resize_index, counting.deallocations };
     for (0..3) |_| {
-        const event = try buffer.fill(.{ .shown = &shown }, view);
+        const event = try buffer.fill(.{ .shown = &shown });
         try expectEqual(1, event.shown.?.view_id);
         const params: *const g.c.Path = @ptrCast(@alignCast(event.shown.?.params.?));
-        try expectEqualStrings("some/long/path/to/a/file", std.mem.span(params.path));
+        try expectEqualStrings("some/long/path/to/a/file", std.mem.span(params.path.?));
     }
     try expectEqual(grown, .{ counting.alloc_index, counting.resize_index, counting.deallocations });
 
     var fail_index: usize = 0;
     while (true) : (fail_index += 1) {
         var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = fail_index });
-        var scarce: abi.EventBuffer = .init(failing.allocator());
+        var scarce: abi.EventBuffer(g) = .init(failing.allocator());
         defer scarce.deinit();
-        if (scarce.fill(.{ .shown = &shown }, view)) |event| {
+        if (scarce.fill(.{ .shown = &shown })) |event| {
             const params: *const g.c.Path = @ptrCast(@alignCast(event.shown.?.params.?));
-            try expectEqualStrings("some/long/path/to/a/file", std.mem.span(params.path));
+            try expectEqualStrings("some/long/path/to/a/file", std.mem.span(params.path.?));
             break;
         } else |e| try expectEqual(error.OutOfMemory, e);
-        try expectEqual(abi.EventType.finished, (try scarce.fill(.finished, .{})).type);
+        try expectEqual(abi.EventType.finished, (try scarce.fill(.finished)).type);
     }
-    try expect(fail_index > 1);
+    try expect(fail_index > 0);
 }
 
 // ---- the header ----
@@ -303,10 +197,16 @@ fn expectSameLayout(comptime Zig: type, comptime C: type) !void {
 }
 
 test "the header lays out every struct as Zig does" {
+    comptime var declared = 0;
     inline for (comptime std.meta.declarations(g.c)) |name| {
-        const declared = @field(g.c, name);
-        if (@typeInfo(declared) == .@"struct") try expectSameLayout(declared, @field(h, "t_" ++ name));
+        // The header leaves out what no value of the ABI uses.
+        if (@hasDecl(h, "t_" ++ name)) {
+            try expectSameLayout(@field(g.c, name), @field(h, "t_" ++ name));
+            declared += 1;
+        }
     }
+    try expectEqual(11, declared);
+    try expectSameLayout(cabi.Entry(?[*:0]const u8), h.t_bytes_entry);
     try expectSameLayout(abi.Event, h.t_event);
     try expectSameLayout(abi.Shown, h.t_shown);
     try expectSameLayout(abi.ErrorInfo, h.t_error_info);
@@ -325,8 +225,9 @@ test "the header numbers views, operations and enums as the machine does" {
     try expectEqual(@backingInt(g.Operation.@"Op.Loose"), h.T_OP_Op_Loose);
     try expectEqual(@backingInt(g.Operation.@"Op.Plain"), h.T_OP_Op_Plain);
     try expectEqual(@backingInt(g.Operation.@"Op.Run"), h.T_OP_Op_Run);
-    try expectEqual(@backingInt(g.c.Speed.very_slow), h.T_Speed_very_slow);
-    try expectEqual(@backingInt(g.c.Pace.slow), h.T_Pace_slow);
+    try expectEqual(@backingInt(t.Speed.very_slow), h.T_Speed_very_slow);
+    try expectEqual(@backingInt(t.Pace.slow), h.T_Pace_slow);
+    try expectEqual(@backingInt(t.Oddity.odder), h.T_Oddity_odder);
     try expectEqual(@backingInt(abi.EventType.failed), h.T_EVENT_FAILED);
     try expectEqual(@backingInt(abi.Kind.menu), h.T_KIND_MENU);
     try expectEqual(@backingInt(abi.Mode.concurrent), h.T_MODE_CONCURRENT);
@@ -339,66 +240,72 @@ test "the header numbers views, operations and enums as the machine does" {
 // ---- a session through the header ----
 
 /// The app core: an operation requests what its action was sent with, and
-/// the view model is the last outcome.
+/// the view model is the last outcome, as JSON text.
 const Core = struct {
     arena: Allocator,
-    last: Value = .null,
+    last: ?[]const u8 = null,
 
-    pub fn prepare(_: *Core, a: Allocator, call: *const rt_mod.OpCall) !rt_mod.Prepared {
-        return .{ .request = try uim.json.clone(a, call.payload) };
+    pub fn state(_: *Core, _: Allocator) !t.State {
+        return .{};
     }
 
-    pub fn apply(c: *Core, _: *const rt_mod.OpCall, result: Value) !void {
-        c.last = try uim.json.clone(c.arena, result);
+    /// Keeps the value of `u`'s case as text, or nothing for a case without a type.
+    fn keep(c: *Core, u: anytype) !void {
+        switch (u) {
+            inline else => |x| c.last = if (@TypeOf(x) == void) null else try text(c.arena, x),
+        }
     }
 
-    pub fn applyError(c: *Core, _: *const rt_mod.OpCall, err: rt_mod.OpError) !void {
-        c.last = try uim.json.clone(c.arena, err.data);
+    pub fn prepare(_: *Core, _: Allocator, call: *const Rt.OpCall) !Rt.Prepared {
+        return .{ .request = uim.typed.pickCase(g.Request, call.op, call.payload) orelse return error.MissingField };
+    }
+
+    pub fn apply(c: *Core, _: *const Rt.OpCall, result: ?g.Result) !void {
+        try c.keep(result.?);
+    }
+
+    pub fn applyError(c: *Core, _: *const Rt.OpCall, err: Rt.OpError) !void {
+        if (err.data) |data| try c.keep(data) else c.last = null;
     }
 
     /// Op.Pick acts on a path; the other operations name no subject.
-    pub fn subject(_: *Core, a: Allocator, call: *const rt_mod.OpCall) !Value {
-        if (!std.mem.eql(u8, call.op_name, "Op.Pick")) return .null;
-        var obj: ObjectMap = .empty;
-        try obj.put(a, "path", .{ .string = "here" });
-        return .{ .object = obj };
+    pub fn subject(_: *Core, _: Allocator, call: *const Rt.OpCall) !g.Subject {
+        switch (call.op) {
+            .@"Op.Pick" => return .{ .@"Op.Pick" = .{ .path = "here" } },
+            inline else => |op| return @unionInit(g.Subject, @tagName(op), {}),
+        }
     }
 
-    /// The last outcome as JSON text, or nothing before the first.
-    pub fn viewModel(c: *Core, a: Allocator, _: rt_mod.Frame) !Value {
-        var obj: ObjectMap = .empty;
-        if (c.last != .null) try obj.put(a, "last", .{ .string = try std.json.Stringify.valueAlloc(a, c.last, .{}) });
-        return .{ .object = obj };
+    pub fn viewModel(c: *Core, _: Allocator, frame: Rt.Frame) !g.ViewModel {
+        switch (frame.view) {
+            inline else => |view| return @unionInit(g.ViewModel, @tagName(view), .{ .last = c.last }),
+        }
     }
 
     /// The items `item<n>` from `offset` on, each with the tag `t`.
-    pub fn slice(_: *Core, a: Allocator, _: rt_mod.Frame, _: []const u8, offset: usize, limit: usize) !Value {
-        var items: std.json.Array = .init(a);
-        for (offset..offset + limit) |n| {
-            var tags: std.json.Array = .init(a);
-            try tags.append(.{ .string = "t" });
-            var item: ObjectMap = .empty;
-            try item.put(a, "name", .{ .string = try a.print("item{d}", .{n}) });
-            try item.put(a, "tags", .{ .array = tags });
-            if (n % 2 == 0) try item.put(a, "size", .{ .integer = @intCast(n) });
-            try items.append(.{ .object = item });
-        }
-        return .{ .array = items };
+    pub fn slice(_: *Core, a: Allocator, _: Rt.Frame, _: g.List, offset: usize, limit: usize) ![]const g.Item {
+        const items = try a.alloc(g.Item, limit);
+        for (items, offset..) |*item, number| item.* = .{ .items = .{
+            .name = try a.print("item{d}", .{number}),
+            .tags = &.{"t"},
+            .size = if (number % 2 == 0) @intCast(number) else null,
+        } };
+        return items;
     }
 
-    pub fn onExternal(c: *Core, _: []const u8, data: Value) !void {
-        c.last = try uim.json.clone(c.arena, data);
+    pub fn onExternal(c: *Core, notification: g.Notification) !void {
+        try c.keep(notification);
     }
 
-    pub fn edit(c: *Core, _: []const u8, fields: Value) !void {
-        c.last = try uim.json.clone(c.arena, fields);
+    pub fn edit(c: *Core, fields: g.Fields) !void {
+        try c.keep(fields);
     }
 };
 
 /// Runs `Op.Run`: its result is the request it was handed.
 const Echo = struct {
-    pub fn run(_: *Echo, job: *uim.host.Job) !rt_mod.Outcome {
-        return .{ .result = try uim.json.clone(job.arena, job.payload) };
+    pub fn run(_: *Echo, _: *Host.Job, request: t.Pick) !t.Pick {
+        return request;
     }
 };
 
@@ -406,9 +313,9 @@ const Project = struct {
     arena: std.heap.ArenaAllocator,
     core: Core,
     echo: Echo,
-    table: [1]uim.host.Route,
+    table: [1]Host.Route,
 
-    pub const machine = &g.machine;
+    pub const machine = g;
 
     pub fn allocator() Allocator {
         return core_memory.allocator();
@@ -419,7 +326,7 @@ const Project = struct {
         p.arena = .init(gpa);
         p.core = .{ .arena = p.arena.allocator() };
         p.echo = .{};
-        p.table = .{.{ .op = "Op.Run", .executor = .of(&p.echo) }};
+        p.table = .{.{ .op = .@"Op.Run", .executor = .typed(.@"Op.Run", &p.echo) }};
         return p;
     }
 
@@ -429,11 +336,11 @@ const Project = struct {
         gpa.destroy(p);
     }
 
-    pub fn app(p: *Project) uim.App {
+    pub fn app(p: *Project) Rt.App {
         return .of(&p.core);
     }
 
-    pub fn routes(p: *Project) []const uim.host.Route {
+    pub fn routes(p: *Project) []const Host.Route {
         return &p.table;
     }
 };
@@ -565,10 +472,14 @@ const Log = struct {
             } else w.writeAll(if (subject == null) "NULL " else "? ") catch |e| break :blk e;
             switch (op_id) {
                 h.T_OP_Op_Pick => describePick(w, @ptrCast(@alignCast(payload.?))) catch |e| break :blk e,
-                h.T_OP_Op_Loose, h.T_OP_Op_Plain => {
-                    const text: [*:0]const u8 = @ptrCast(payload.?);
-                    w.print("json={s}", .{text}) catch |e| break :blk e;
+                h.T_OP_Op_Loose => {
+                    const loose: *const h.t_Loose = @ptrCast(@alignCast(payload.?));
+                    w.print("value={s}", .{loose.value}) catch |e| break :blk e;
+                    if (loose.has_labels != 0) for (loose.labels[0..loose.labels_len]) |label| {
+                        w.print(" {s}:{s}", .{ label.key, label.value }) catch |e| break :blk e;
+                    };
                 },
+                h.T_OP_Op_Plain => w.writeAll(if (payload == null) "NULL" else "?") catch |e| break :blk e,
                 else => @panic("an operation the machine doesn't have"),
             }
         }) catch @panic("out of memory");
@@ -614,7 +525,7 @@ fn describePick(w: *Io.Writer, pick: *const h.t_Pick) Io.Writer.Error!void {
         for (0..pick.items_len) |i| {
             const item = pick.items[i];
             try w.print("[{s}", .{item.name});
-            for (0..item.tags_len) |t| try w.print(" #{s}", .{item.tags[t]});
+            for (0..item.tags_len) |tag| try w.print(" #{s}", .{item.tags[tag]});
             if (item.has_size != 0) try w.print(" size={d}", .{item.size});
             try w.writeAll("]");
         }
@@ -645,11 +556,11 @@ test "a session through the C header: structs in, structs out" {
 
     // A payload as a struct becomes the params of the view, as a struct. It
     // is copied before the call returns.
-    const text = try gpa.dupeSentinel(u8, "docs/a b.md", 0);
-    var open: h.t_Path = .{ .path = text.ptr };
+    const path = try gpa.dupeSentinel(u8, "docs/a b.md", 0);
+    var open: h.t_Path = .{ .path = path.ptr };
     h.t_send(core, 1, h.T_VIEW_Home, "open", &open);
-    @memset(text, 'x');
-    gpa.free(text);
+    @memset(path, 'x');
+    gpa.free(path);
     open.path = null;
     try expectEqualStrings("shown Detail revision=2 busy=- params=(path=docs/a b.md) model=null", try log.next());
 
@@ -710,67 +621,68 @@ test "a session through the C header: structs in, structs out" {
         try log.next(),
     );
 
-    // A struct is checked against its type like JSON text: a NULL string is no string.
+    // What a struct can hold but its type can't refuses the message.
     const nameless = [_]h.t_Item{.{ .name = null, .tags = null, .tags_len = 0, .has_size = 0, .size = 0 }};
     pick.items = &nameless;
     pick.items_len = nameless.len;
     h.t_send(core, 3, h.T_VIEW_Home, "pick", &pick);
-    const nameless_pick = "rejected pick: invalid payload: payload.items[0].name: expected";
-    try expect(std.mem.startsWith(u8, try log.next(), nameless_pick));
+    try expectEqualStrings("rejected pick: Item.name is NULL", try log.next());
     pick.items = &items;
     pick.items_len = items.len;
     pick.count = 1;
     pick.mode = 3;
     h.t_send(core, 3, h.T_VIEW_Home, "pick", &pick);
-    const out_of_range = "payload.mode: must be one of [\"fast\",\"slow\",\"very_slow\"]";
-    try expect(std.mem.indexOf(u8, try log.next(), out_of_range) != null);
+    try expectEqualStrings("rejected pick: Pick.mode is not a case of Speed", try log.next());
     h.t_send(core, 3, h.T_VIEW_Home, "open", null);
-    try expectEqualStrings("rejected open: invalid payload: payload: missing \"path\"", try log.next());
+    try expectEqualStrings("rejected open: the payload is NULL", try log.next());
     h.t_send(core, 3, h.T_VIEW_Detail, "pick", &h.t_Sure{ .sure = 1 });
     try expectEqualStrings("rejected pick: sent for another view than the one shown", try log.next());
 
-    // A result that doesn't match its schema fails the effect; so does an error.
+    // A result that can't be read fails the effect; an error is routed.
     pick = std.mem.zeroes(h.t_Pick);
     pick.count = 1;
     h.t_send(core, 3, h.T_VIEW_Home, "pick", &pick);
     try expectEqualStrings("effect Op.Pick subject=(path=here) count=1", try log.next());
     _ = try log.next();
     h.t_resolve(core, log.request, h.T_OP_Op_Pick, &h.t_outcome{ .@"error" = null, .result = null });
-    try expect(std.mem.startsWith(
-        u8,
+    try expectEqualStrings(
+        "shown Err revision=4 busy=- params=NULL error=Internal:the Found is NULL model=null",
         try log.next(),
-        "shown Err revision=4 busy=- params=NULL error=Internal:Op.Pick result does not match its schema",
-    ));
+    );
     h.t_send(core, 4, h.T_VIEW_Err, "close", null);
     _ = try log.next();
     h.t_send(core, 5, h.T_VIEW_Home, "pick", &pick);
     _ = try log.next();
     _ = try log.next();
-    const failure: h.t_op_error = .{ .name = "Pick.Failed", .cause = "no luck", .data = "{\"tried\": 2}" };
+    const failure: h.t_op_error = .{ .name = "Pick.Failed", .cause = "no luck", .error_id = 0, .data = null };
     h.t_resolve(core, log.request, h.T_OP_Op_Pick, &h.t_outcome{ .@"error" = &failure, .result = null });
     try expectEqualStrings(
-        "shown Err revision=6 busy=- params=NULL error=Pick.Failed:no luck model={\"tried\":2}",
+        "shown Err revision=6 busy=- params=NULL error=Pick.Failed:no luck model=null",
         try log.next(),
     );
     h.t_send(core, 6, h.T_VIEW_Err, "close", null);
     _ = try log.next();
 
-    // A schema without a struct: JSON text, in and out.
-    h.t_send(core, 7, h.T_VIEW_Home, "loose", "{\"value\": \"thing\"}");
-    try expectEqualStrings("effect Op.Loose subject=NULL json={\"value\":\"thing\"}", try log.next());
+    // A map, and a result that holds itself.
+    const labels = [_]h.t_bytes_entry{ .{ .key = "a", .value = "1" }, .{ .key = "b", .value = "2" } };
+    const loose: h.t_Loose = .{ .value = "thing", .has_labels = 1, .labels = &labels, .labels_len = labels.len };
+    h.t_send(core, 7, h.T_VIEW_Home, "loose", &loose);
+    try expectEqualStrings("effect Op.Loose subject=NULL value=thing a:1 b:2", try log.next());
     _ = try log.next();
-    h.t_resolve(core, log.request, h.T_OP_Op_Loose, &h.t_outcome{ .@"error" = null, .result = "{\"children\": [{}]}" });
+    const leaves = [_]h.t_Tree{std.mem.zeroes(h.t_Tree)};
+    const tree: h.t_Tree = .{ .has_children = 1, .children = &leaves, .children_len = leaves.len };
+    h.t_resolve(core, log.request, h.T_OP_Op_Loose, &h.t_outcome{ .@"error" = null, .result = &tree });
     try expectEqualStrings("shown Home revision=7 busy=- params=NULL model={\"children\":[{}]}", try log.next());
 
-    // No schema: no payload to send, and JSON text for the effect.
+    // No type: nothing to send, and nothing to resolve with.
     h.t_send(core, 7, h.T_VIEW_Home, "plain", null);
-    try expectEqualStrings("effect Op.Plain subject=NULL json={}", try log.next());
+    try expectEqualStrings("effect Op.Plain subject=NULL NULL", try log.next());
     _ = try log.next();
     h.t_resolve(core, log.request, h.T_OP_Op_Plain, &h.t_outcome{ .@"error" = null, .result = null });
     try expectEqualStrings("shown Home revision=7 busy=- params=NULL model=null", try log.next());
 
     // A payload as a struct, for an operation an executor runs: the executor
-    // gets it as a value, and no effect reaches the shell.
+    // gets it as its Zig struct, and no effect reaches the shell.
     pick = std.mem.zeroes(h.t_Pick);
     pick.count = 2;
     pick.has_mode = 1;
@@ -793,42 +705,51 @@ test "a session through the C header: structs in, structs out" {
             "\"where\":{\"x\":-1},\"modes\":[\"b\",\"a\"]}",
         try log.next(),
     );
-    // It is checked against its type before the executor runs.
+    // It is read before the executor runs.
     pick.has_items = 1;
     pick.items = &nameless;
     pick.items_len = nameless.len;
     h.t_send(core, 7, h.T_VIEW_Home, "run", &pick);
-    const nameless_run = "rejected run: invalid payload: payload.items[0].name: expected";
-    try expect(std.mem.startsWith(u8, try log.next(), nameless_run));
+    try expectEqualStrings("rejected run: Item.name is NULL", try log.next());
 
     // The data of an error whose name the machine declares crosses as its
-    // struct, or as JSON text if its type has none. The error id says which.
+    // struct, or as the number of its case for a union. The error id says which.
     pick = std.mem.zeroes(h.t_Pick);
     pick.count = 1;
     var revision: u64 = 7;
     const conflict: h.t_Path = .{ .path = "a.txt" };
     const empty: h.t_Path = .{ .path = null };
+    const odder: h.t_Oddity = h.T_Oddity_odder;
+    const beyond: h.t_Oddity = 2;
     const cases = [_]struct { failure: h.t_op_error, shown: []const u8 }{
         .{
             .failure = .{ .name = "Pick.Conflict", .error_id = h.T_ERROR_Pick_Conflict, .data = &conflict },
             .shown = "error=Pick.Conflict: model={\"path\":\"a.txt\"}",
         },
         .{
-            .failure = .{ .name = "Pick.Odd", .error_id = h.T_ERROR_Pick_Odd, .data = "\"odder\"" },
+            .failure = .{ .name = "Pick.Odd", .error_id = h.T_ERROR_Pick_Odd, .data = &odder },
             .shown = "error=Pick.Odd: model=\"odder\"",
         },
-        // It is checked against its type like a result.
+        // It is read like a result.
         .{
             .failure = .{ .name = "Pick.Conflict", .error_id = h.T_ERROR_Pick_Conflict, .data = &empty },
-            .shown = "error=Internal:Op.Pick Pick.Conflict: its data does not match its schema",
+            .shown = "error=Internal:Path.path is NULL",
+        },
+        .{
+            .failure = .{ .name = "Pick.Odd", .error_id = h.T_ERROR_Pick_Odd, .data = &beyond },
+            .shown = "error=Internal:Oddity is not a case of Oddity",
+        },
+        .{
+            .failure = .{ .name = "Pick.Odd", .error_id = h.T_ERROR_Pick_Odd, .data = null },
+            .shown = "error=Internal:the Oddity is NULL",
         },
         // An error id that isn't the one of the name fails the effect.
         .{
-            .failure = .{ .name = "Pick.Conflict", .error_id = h.T_ERROR_UNDECLARED, .data = "{}" },
+            .failure = .{ .name = "Pick.Conflict", .error_id = h.T_ERROR_UNDECLARED, .data = null },
             .shown = "error=Internal:resolved with an error id that isn't its name's",
         },
         .{
-            .failure = .{ .name = "Pick.Failed", .error_id = h.T_ERROR_Pick_Odd, .data = "\"odd\"" },
+            .failure = .{ .name = "Pick.Failed", .error_id = h.T_ERROR_Pick_Odd, .data = &odder },
             .shown = "error=Internal:resolved with an error id that isn't its name's",
         },
     };
@@ -841,7 +762,8 @@ test "a session through the C header: structs in, structs out" {
         const prefix = try log.gpa.print("shown Err revision={d} busy=- params=NULL ", .{revision + 1});
         defer log.gpa.free(prefix);
         try expect(std.mem.startsWith(u8, err_shown, prefix));
-        try expect(std.mem.startsWith(u8, err_shown[prefix.len..], case.shown));
+        const rest = err_shown[prefix.len..];
+        try expectEqualStrings(case.shown, rest[0..@min(case.shown.len, rest.len)]);
         h.t_send(core, revision + 1, h.T_VIEW_Err, "close", null);
         _ = try log.next();
         revision += 2;
@@ -880,9 +802,19 @@ test "a view model, the items of a list, a notification and the fields of a form
     h.t_notify(core, "moved", &h.t_Path{ .path = "b.txt" });
     try expectEqualStrings("shown Home revision=1 busy=- params=NULL model={\"path\":\"b.txt\"}", try log.next());
     h.t_notify(core, "moved", &h.t_Path{ .path = null });
-    try expect(std.mem.startsWith(u8, try log.next(), "rejected notify:moved: invalid data: data.path"));
+    try expectEqualStrings("rejected notify:moved: Path.path is NULL", try log.next());
+    h.t_notify(core, "moved", null);
+    try expectEqualStrings("rejected notify:moved: the Path is NULL", try log.next());
     h.t_notify(core, "nobody", null);
     try expectEqualStrings("rejected notify:nobody: the machine declares no such notification", try log.next());
+
+    // A struct that holds itself points to the next one, or to nothing.
+    const tail: h.t_Chain = .{ .name = "b", .next = null };
+    h.t_notify(core, "linked", &h.t_Chain{ .name = "a", .next = &tail });
+    try expectEqualStrings(
+        "shown Home revision=1 busy=- params=NULL model={\"name\":\"a\",\"next\":{\"name\":\"b\"}}",
+        try log.next(),
+    );
 
     // The fields of an edit, as the struct of the form.
     h.t_send(core, 1, h.T_VIEW_Home, "open", &h.t_Path{ .path = "a" });
@@ -892,7 +824,7 @@ test "a view model, the items of a list, a notification and the fields of a form
     h.t_edit(core, 2, "Rename", &h.t_RenameFields{ .has_name = 0, .name = null, .has_keep = 1, .keep = 1 });
     try expectEqualStrings("shown Detail revision=2 busy=- params=(path=a) model={\"keep\":true}", try log.next());
     h.t_edit(core, 2, "Other", null);
-    try expectEqualStrings("rejected edit:Other: no open view has the form Other", try log.next());
+    try expectEqualStrings("rejected edit:Other: the machine has no such form", try log.next());
 }
 
 /// Marks the event for running out of memory that needs no memory.

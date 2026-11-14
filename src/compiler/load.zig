@@ -14,7 +14,7 @@ const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 const ObjectMap = std.json.ObjectMap;
 const ziggy = @import("ziggy");
-const m = @import("machine.zig");
+const m = @import("uim").machine;
 const check = @import("check.zig");
 const types = @import("types.zig");
 
@@ -102,8 +102,9 @@ const view_slots = [_]TypeSlot{
     .{ .key = "viewModel", .struct_only = true },
 };
 const operation_slots = [_]TypeSlot{
-    .{ .key = "params", .struct_only = true },  .{ .key = "request", .struct_only = false },
-    .{ .key = "result", .struct_only = false }, .{ .key = "subject", .struct_only = false },
+    .{ .key = "params", .struct_only = true },    .{ .key = "request", .struct_only = false },
+    .{ .key = "result", .struct_only = false },   .{ .key = "subject", .struct_only = false },
+    .{ .key = "progress", .struct_only = false },
 };
 
 /// The JSON form of the machine `root`: each type it names becomes a `$ref`,
@@ -314,8 +315,9 @@ const Shape = enum {
             .route => &.{ .{ "cases", .cases }, .{ "otherwise", .target } },
             .case => &.{ .{ "when", .data }, .{ "do", .target } },
             .operation => &.{
-                .{ "then", .target },  .{ "errors", .error_routes }, .{ "params", .data },
-                .{ "request", .data }, .{ "result", .data },         .{ "subject", .data },
+                .{ "then", .target },   .{ "errors", .error_routes }, .{ "params", .data },
+                .{ "request", .data },  .{ "result", .data },         .{ "subject", .data },
+                .{ "progress", .data },
             },
             .task => &.{.{ "when", .data }},
             .invariant => &.{.{ "holds", .data }},
@@ -461,7 +463,8 @@ const view_keys = [_][]const u8{
 const action_keys = [_][]const u8{ "do", "then", "when", "validForm", "payload", "params", "drop", "comment" };
 const route_keys = [_][]const u8{ "comment", "cases", "otherwise" };
 const operation_keys = [_][]const u8{
-    "comment", "then", "errors", "mode", "params", "cancellable", "request", "result", "subject",
+    "comment",  "then", "errors", "mode", "params", "cancellable", "request", "result", "subject",
+    "progress",
 };
 const task_keys = [_][]const u8{ "comment", "op", "when" };
 const invariant_keys = [_][]const u8{ "comment", "holds" };
@@ -524,8 +527,7 @@ const Loader = struct {
             .action_names = &.{},
             .form_names = &.{},
             .form_fields = &.{},
-            .state = .{ .type = 0, .json = "{}" },
-            .defs = "{}",
+            .state = .{ .type = 0 },
             .types = l.types,
         };
         if (root != .object) {
@@ -600,7 +602,6 @@ const Loader = struct {
         result.global = try l.actionList(global, "$.global", false);
         result.action_names = l.actions.keys();
         result.form_names = l.forms.keys();
-        result.defs = try l.json(top.get("$defs") orelse Value{ .object = .empty });
         return result;
     }
 
@@ -790,7 +791,6 @@ const Loader = struct {
             if (obj.get("payload")) |p| a.payload = try l.schema(p);
             if (obj.get("params")) |p| {
                 if (p != .object) try l.fail("\"params\" must be an object", .{}, a_at);
-                a.params = try l.json(p);
             }
             if (obj.get("drop")) |d| {
                 if (d != .array or d.array.items.len == 0) {
@@ -880,6 +880,7 @@ const Loader = struct {
         if (obj.get("request")) |s| result.request = try l.schema(s);
         if (obj.get("result")) |s| result.result = try l.schema(s);
         if (obj.get("subject")) |s| result.subject = try l.schema(s);
+        if (obj.get("progress")) |s| result.progress = try l.schema(s);
         return result;
     }
 
@@ -1105,7 +1106,7 @@ const Loader = struct {
         if (v != .object) return null;
         const ref = v.object.get("$ref").?.string;
         const name = ref["#/$defs/".len..];
-        var result: m.Schema = .{ .type = types.find(l.types, name).?, .json = try l.json(v) };
+        var result: m.Schema = .{ .type = types.find(l.types, name).? };
         const resolved = resolveRef(l.doc, v);
         if (resolved == .object) {
             if (resolved.object.get("properties")) |props| if (props == .object) {

@@ -33,7 +33,7 @@ The examples are taken from a notes app that syncs with a server, as in the form
 - Runtime
   - Generic or per project: generic (the library)
   - Does IO?: no
-  - Zig: `Runtime` (`src/runtime.zig`)
+  - Zig: `Runtime(M)` (`src/runtime.zig`), on the Zig types of a generated machine
 - App core
   - Generic or per project: per project
   - Does IO?: no
@@ -45,7 +45,7 @@ The examples are taken from a notes app that syncs with a server, as in the form
 - Executors
   - Generic or per project: per project (some generic: clock, files)
   - Does IO?: **yes**
-  - Zig: `Executor.of(&impl)`, or `Executor.typed(Op, &impl)` on the types of the generated machine file
+  - Zig: `Executor.of(&impl)`, or `Executor.typed(op, &impl)` on the types of the generated machine file
 - Shells
   - Generic or per project: per project and platform
   - Does IO?: UI only
@@ -150,8 +150,8 @@ evaluating any rules.
   - Uses: `Host` + a toy `App` and executor, on real threads
   - Zig: `test/host_test.zig`
 - C header
-  - What: Which types become structs; the header declares every struct with the layout, and
-    every view and operation with the number, the core uses; a session through the header
+  - What: The C struct of every kind of field; the header declares every struct with the layout,
+    and every view and operation with the number, the core uses; a session through the header
   - Uses: `uim-gen` on small machines; the header as a C compiler reads it (`translate-c`)
   - Zig: `test/gen_c_test.zig`, `test/typed_test.zig`
 - Typed executors
@@ -179,17 +179,18 @@ while a context menu is open.
   results and failures of requests in any order, progress, cancelling, tasks, and changes from
   outside. It also sends what a correct shell wouldn't (an unavailable action, a stale revision,
   a bad payload) and checks that those are rejected and change nothing.
-- **Payloads.** Values come from each action's payload type. For names that mean something in
-  the project, such as a note's id, the project says what a user could pick right now.
+- **Payloads.** Values are made from each action's payload type, and the fields of an edit from
+  the type of its form. For names that mean something in the project, such as a note's id, the
+  project says what a user could pick right now.
 - **One seed.** Every choice comes from one seeded random generator and the core is
   deterministic, so running a seed again reproduces its violation. Each seed runs twice and both
   runs must take the same course.
 - **Shrinking.** Each message is also kept as a step that can be replayed without the seed. A
   violation is reported with the shortest sequence of steps the simulator finds that still
-  violates: it replays the steps with chunks left out, then single ones (`sim.shrink`).
+  violates: it replays the steps with chunks left out, then single ones (`shrink`).
 
-The simulator is part of the library (`src/sim.zig`). What it needs to know about a project comes
-from the project's `World`.
+The simulator is part of the library (`src/sim.zig`): `sim.Simulation(M)` for the machine in the
+generated file `M`. What it needs to know about a project comes from the project's `World`.
 
 The invariants live in three places:
 
@@ -287,12 +288,12 @@ timers and two callbacks, and it has one function per message of §6.2.
 - **Events.** Each message ends in at most one event for the callback: `shown`, `rejected`,
   `finished` or `failed`. While the machine waits for a blocking request, the event is a `shown`
   with `busy` set.
-- **Data.** A message carries its data as JSON text, as a `std.json.Value` or as a C struct with
-  its layout (§6.5). The host copies it when the message is queued, a struct as the value it
-  holds, so the runtime and the app core only see values.
+- **Data.** A message carries its data as values of the machine's Zig types. The host copies
+  them when the message is queued. The C ABI builds them from C structs in the message's own
+  memory (§6.5), so the runtime and the app core only see Zig values.
 - **Wrong calls.** A message that breaks the runtime's contract (an action before `start`,
-  cancelling an operation that isn't cancellable, text that isn't JSON, an action sent for a view
-  that isn't on top) ends in `rejected`. A result, a progress report or a cancel for a request
+  cancelling an operation that isn't cancellable, an action sent for a view that isn't on top),
+  or one the C ABI can't read, ends in `rejected`. A result, a progress report or a cancel for a request
   that is no longer in flight is dropped.
 - **Out of memory.** If the host can't queue or handle a message, it reports `failed` with the
   error `OutOfMemory` once and handles nothing after that.
@@ -307,8 +308,8 @@ is compiled into the core, so the shell doesn't pass it.
 
 The shells get the ABI as one C header, which `uim-gen --header --prefix=app` writes from the
 machine file. It declares the functions, the event structs, a constant for every view, operation
-and error name with declared data, and a struct for every type that has one. These are its parts that are the same for
-every machine:
+and error name with declared data, and a struct for every type a value of the ABI uses. These
+are its parts that are the same for every machine:
 
 ```c
 typedef struct app_event {
@@ -343,7 +344,7 @@ typedef struct app_op_error {
     const char *name;              // selects the error route
     const char *cause;             // NULL is the empty string
     uint32_t error_id;             // the APP_ERROR_ constant of `name`; it says what `data` points to
-    const void *data;              // NULL is null
+    const void *data;              // not read for APP_ERROR_UNDECLARED
 } app_op_error;
 typedef struct app_outcome {
     const app_op_error *error;     // NULL if the effect succeeded
@@ -398,11 +399,11 @@ enum {
     …
 };
 enum {
-    APP_OP_Op_CopyToClipboard = 0,   /* payload: app_ClipboardText; subject: app_NoteId; result: JSON text */
+    APP_OP_Op_CopyToClipboard = 0,   /* payload: app_ClipboardText; subject: app_NoteId; result: NULL */
     …
 };
 enum {
-    APP_ERROR_UNDECLARED = 0,        /* data: JSON text */
+    APP_ERROR_UNDECLARED = 0,        /* data: NULL */
     APP_ERROR_Sync_Conflict = 1,     /* data: app_NoteId */
     …
 };
@@ -415,11 +416,14 @@ enum {
 /* The payloads of app_send, by view and action, and what they point to:
  *   NotesView "notes.item.select": app_NoteId */
 
-typedef struct app_NoteId {
+typedef struct app_NoteId app_NoteId;
+typedef struct app_ClipboardText app_ClipboardText;
+
+struct app_NoteId {
     /* constraint: minLength 1 */
     const char *id;
-} app_NoteId;
-typedef struct app_ClipboardText { const char *text; } app_ClipboardText;
+};
+struct app_ClipboardText { const char *text; };
 ```
 
 - **Layout.** A string is UTF-8 and ends with a zero byte. An array is a pointer `x` and a count
@@ -434,13 +438,10 @@ typedef struct app_ClipboardText { const char *text; } app_ClipboardText;
   operation, error name, notification kind and form, and the header says it next to each
   `APP_VIEW_`, `APP_OP_` and `APP_ERROR_` constant and in its lists of the lists, notification
   kinds, forms and payloads:
-  - a struct, if the type is one that becomes a struct (below)
-  - JSON text, a `const char *`, if the type is not. The whole value is then text, never a part
-    of it, and `uim-gen` prints a note that names the value, the type and the reason
-  - without a type, `NULL` for the params and the view model of a view, the payload of an
-    action, the subject of an effect and the fields of a form, since there is nothing to pass,
-    and JSON text for the payload and the result of an effect and the data of an error, since
-    they may be anything. A notification kind the machine doesn't declare is refused
+  - a struct, if the type is a struct with fields
+  - a `uint32_t`, the index of the case, if the type is a union
+  - `NULL` without a type, or for a struct without fields, since there is nothing to pass. A
+    notification kind the machine doesn't declare is refused
 - **Ids.** `view_id` and `op_id` are the indices of the view and the operation in the machine. A
   shell reads `params` and `view_model` by the `view_id` of the event, and an effect's `payload`
   and `subject` by its `op_id`. The name of the notification kind says what `app_notify`'s data
@@ -451,44 +452,48 @@ typedef struct app_ClipboardText { const char *text; } app_ClipboardText;
   `error_id` is one more than the index of its name in `errorData`, or `APP_ERROR_UNDECLARED` (0)
   for a name without declared data; it selects the type of the error's `data`. An action sent for
   another view than the top one is rejected. A request resolved with an unknown `op_id`, without
-  an outcome, or with an `error_id` that isn't the one of the error's name fails as `Internal`.
-- **Structs from types.** A struct of the types file becomes a C struct if it holds nothing but
-  what this list names:
+  an outcome, with an `error_id` that isn't the one of the error's name, or with a result or data
+  the core can't read fails as `Internal`.
+- **Structs from types.** Every struct of the types file has a C struct:
   - a field is a field of the C struct, in the order of the type; a struct is held by value
   - `bytes` is a `const char *`, `bool` a `uint8_t`, `int` an `int64_t`, `float` a `double`
   - a union, whose cases carry no data, is a `uint32_t`, the index of the case, with a constant
     `<PREFIX>_<type>_<case>` for each case
-  - `[]T` is a pointer `x` and a `size_t x_len`. Its items can be anything in this list except
-    `[]T` and `?T`
-  - `?T` has a `uint8_t has_x` in front of it. With `has_x` 0 the value is null or left out, and
-    `x` must not be read
-  - a struct or union is declared once, after the types it holds; a struct that holds itself has
-    no C struct
+  - `[]T` is a pointer `x` and a `size_t x_len`
+  - `{:}T` is a pointer `x` to entries and a `size_t x_len`. An entry is a struct of a
+    `const char *key` and a `value`, called `<prefix>_<T>_entry`
+  - the items of a list and the values of a map are `bytes`, `int`, `float`, `bool` or a type by
+    its name; the types file refuses anything else there
+  - `?T` has a `uint8_t has_x` in front of it. With `has_x` 0 the value is absent, and `x` must
+    not be read
+  - `?T` where `T` holds the struct itself is a pointer, `NULL` when absent
+  - a struct without fields has one `uint8_t unused`, since C has no empty struct
+  - every struct is declared before any is defined, so one can point to another; a struct is
+    defined after the structs it holds by value
 
-  Anything else, such as `{:}T`, makes the whole value JSON text, as does a union where a value
-  is a whole union. Constraints, which only doc comments keep, don't change the struct, and a doc
-  comment is a comment of the C struct or field.
+  Constraints, which only doc comments keep, don't change the struct, and a doc comment is a
+  comment of the C struct or field.
 - **Names.** A struct is called as its type, a field as its field. Only the types a value of the
-  ABI has are declared. A character that can't be part of a C identifier becomes `_`. Two things
-  that need the same C name fail the generation.
+  ABI has are declared. A character of a view, operation, error or case name that can't be part of
+  a C identifier becomes `_`. Two things that need the same C name fail the generation, and so
+  does a field of a declared struct that is called as a word C reserves.
 - **Memory.** What a callback is passed, and everything that points to, is valid only during the
   callback; the shell copies what it keeps. What a function is passed, and everything that points
   to, is copied before the function returns. The window `app_slice` returns, and everything it
   points to, belongs to the shell until it calls `app_free`.
-- **Out of the core.** The core thread writes each event, and each effect's strings and payload
-  struct, into buffers it keeps and reuses (`abi.EventBuffer`, `cstruct.Buffer`), so a callback
-  allocates nothing once they have grown. A struct's pointers are stored as offsets while it is
-  written, because the buffer moves when it grows, and become pointers when it is complete.
-- **Into the core.** A struct a function is passed is read into a `std.json.Value` before the
-  function returns (`cstruct.read`). From there it goes the way of JSON text: the runtime checks
-  it against its type, so a struct that names an enum value out of range or holds a `NULL` string
-  where the type has no `?` is refused like any other invalid payload, result or error data.
-- **Inside the core** nothing is a C struct. The runtime, the `App` hooks and the executors work
-  on `std.json.Value`; C structs exist only at the ABI. A typed executor (`Executor.typed`) works
-  on the Zig types of the generated machine file, and its adapter turns the value into
-  them and back (ADR 0021).
-- **A machine loaded at run time** rather than generated has no struct layouts, so every value
-  with a type crosses as JSON text.
+- **Out of the core.** The core thread writes each event, and each effect's payload and subject,
+  into an arena it keeps and reuses (`abi.EventBuffer`), so a callback allocates nothing once it
+  has grown. `cabi.write` makes the C struct of a Zig value.
+- **Into the core.** What a function is passed is copied into the memory of its message before
+  the function returns: `cabi.read` makes the Zig value of a C struct. It checks what a C struct
+  can hold and its type can't: a string that is `NULL` or not UTF-8, an array that is `NULL`
+  though its count is not 0, and an enum out of range. A message that fails the check, or names
+  an action, a form or a notification kind the machine doesn't have, ends in `rejected` with a
+  reason such as `Item.name is NULL`. A result or error data that fails it fails the effect as
+  `Internal`, with that reason as the cause.
+- **One copy each way.** A value is copied once on its way in and once on its way out. Inside
+  the core nothing is a C struct: the runtime, the `App` hooks and the executors work on the Zig
+  types of the generated machine file (ADR 0026).
 
 Several things stay inside the core and have no ABI functions:
 - the core executors, which return outcomes and report progress

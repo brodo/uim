@@ -3,9 +3,10 @@
 //! checks that need the whole machine are in check_test.zig.
 
 const std = @import("std");
+const compiler = @import("compiler");
 const uim = @import("uim");
 const m = uim.machine;
-const load = uim.load;
+const load = compiler.load;
 const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
 const expectEqualStrings = std.testing.expectEqualStrings;
@@ -638,7 +639,6 @@ test "a well-formed machine becomes tables" {
     try expect(home_view.global and home_view.kind == .main and home_view.form == null);
     const open = home_view.actions[0];
     try expectTarget(.{ .view = 1 }, open.do);
-    try expectEqualStrings("{\"mode\":\"new\"}", open.params.?);
     // The property and required names come from the type.
     try expectEqualStrings("id", open.payload.?.properties[0]);
     try expectEqualStrings("id", open.payload.?.required[0]);
@@ -664,7 +664,6 @@ test "a well-formed machine becomes tables" {
 
     const op = machine.operations[0];
     try expect(op.mode == .detached and op.cancellable and op.request == null);
-    try expectEqualStrings("{\"$ref\":\"#/$defs/Done\"}", op.result.?.json);
     try expectEqualStrings("Done", machine.types[op.result.?.type].name);
     try expectEqualStrings("E.Busy", op.errors[0].error_name.?);
     try expectEqual(0, machine.tasks[0].operation);

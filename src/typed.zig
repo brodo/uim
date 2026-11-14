@@ -1,136 +1,111 @@
-//! Zig values of the types `uim-gen` writes, as `std.json.Value`s and back:
-//! what `host.Executor.typed` turns a job's payload into and its result back
-//! from.
-//!
-//! How a value is typed, as gen_zig.zig writes the types:
-//! - an object is a struct with one field per property, named as the property
-//! - a string is a `[]const u8`, a boolean a `bool`, an integer an `i64`, a
-//!   number an `f64`, a string `enum` a Zig `enum`, an array a `[]const T`
-//! - an object of a `{:}T` is a slice of `machine.Entry(T)`, in its order
-//! - a `*const T` is the `T` it points to, and `void` is null
-//! - a property that is not required is `?T = null`: absent or null, it is
-//!   null, and null, it is left out
-//! - a required property that may be null is `?T` without a default: it must
-//!   be there, and null is written as null
-//! - a schema without a Zig type is a `std.json.Value`, taken and given as it is
+//! Helpers for the Zig values of the types `uim-gen` writes (gen_zig.zig):
+//! a deep copy, and taking the fields of one struct from another by name,
+//! which is how a view's params and an operation's request come out of a
+//! `Context`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const Value = std.json.Value;
 
-pub const Error = error{
-    OutOfMemory,
-    /// A value is not of the type its field says, or not one of an enum's strings.
-    WrongType,
-    /// A field without a default is not in the object.
-    MissingField,
-};
-
-/// The value of type `T` that `v` holds, allocated in `arena`. Properties
-/// that `T` has no field for are ignored. Strings and `std.json.Value`s may
-/// point into `v`.
-pub fn fromValue(comptime T: type, arena: Allocator, v: Value) Error!T {
-    if (T == Value) return v;
-    if (T == void) return;
-    if (T == []const u8) return if (v == .string) v.string else error.WrongType;
+/// A deep copy of `x`, a value of the types `uim-gen` writes, in `arena`.
+pub fn clone(arena: Allocator, x: anytype) Allocator.Error!@TypeOf(x) {
+    const T = @TypeOf(x);
     switch (@typeInfo(T)) {
-        .bool => return if (v == .bool) v.bool else error.WrongType,
-        .int => return switch (v) {
-            .integer => |n| std.math.cast(T, n) orelse error.WrongType,
-            .float => |f| if (@round(f) == f and f >= -0x1p63 and f < 0x1p63)
-                std.math.cast(T, @as(i64, @intFromFloat(f))) orelse error.WrongType
-            else
-                error.WrongType,
-            .number_string => |s| std.fmt.parseInt(T, s, 10) catch error.WrongType,
-            else => error.WrongType,
-        },
-        .float => return switch (v) {
-            .integer => |n| @floatFromInt(n),
-            .float => |f| @floatCast(f),
-            .number_string => |s| std.fmt.parseFloat(T, s) catch error.WrongType,
-            else => error.WrongType,
-        },
-        .@"enum" => {
-            if (v != .string) return error.WrongType;
-            return std.meta.stringToEnum(T, v.string) orelse error.WrongType;
-        },
-        .optional => |o| return if (v == .null) null else try fromValue(o.child, arena, v),
-        .pointer => |p| {
-            if (p.size == .one) {
+        .void, .bool, .int, .float, .@"enum" => return x,
+        .optional => return if (x) |inner| try clone(arena, inner) else null,
+        .pointer => |p| switch (p.size) {
+            .slice => {
+                if (p.child == u8) return arena.dupe(u8, x);
+                if (comptime impossible(p.child)) return &.{};
+                const items = try arena.alloc(p.child, x.len);
+                for (items, x) |*item, from| item.* = try clone(arena, from);
+                return items;
+            },
+            .one => {
                 const item = try arena.create(p.child);
-                item.* = try fromValue(p.child, arena, v);
+                item.* = try clone(arena, x.*);
                 return item;
-            }
-            if (p.size != .slice) @compileError("no JSON value is a " ++ @typeName(T));
-            if (comptime isEntry(p.child)) {
-                if (v != .object) return error.WrongType;
-                const entries = try arena.alloc(p.child, v.object.count());
-                for (entries, v.object.keys(), v.object.values()) |*e, key, from|
-                    e.* = .{ .key = key, .value = try fromValue(@FieldType(p.child, "value"), arena, from) };
-                return entries;
-            }
-            if (v != .array) return error.WrongType;
-            const items = try arena.alloc(p.child, v.array.items.len);
-            for (items, v.array.items) |*item, from| item.* = try fromValue(p.child, arena, from);
-            return items;
+            },
+            else => @compileError("no copy of a " ++ @typeName(T)),
         },
         .@"struct" => |s| {
-            if (v != .object) return error.WrongType;
             var out: T = undefined;
-            inline for (s.field_names, s.field_types, s.field_attrs) |name, Field, attrs| {
-                if (v.object.get(name)) |item| {
-                    @field(out, name) = try fromValue(Field, arena, item);
-                } else if (attrs.defaultValue(Field)) |default| {
-                    @field(out, name) = default;
-                } else return error.MissingField;
-            }
+            inline for (s.field_names) |name| @field(out, name) = try clone(arena, @field(x, name));
             return out;
         },
-        else => @compileError("no JSON value is a " ++ @typeName(T)),
+        .@"union" => switch (x) {
+            inline else => |case, tag| return @unionInit(T, @tagName(tag), try clone(arena, case)),
+        },
+        else => @compileError("no copy of a " ++ @typeName(T)),
     }
 }
 
-/// `x` as a `std.json.Value`, allocated in `arena`. A null field with a
-/// default is left out; other fields are written in the order of the struct.
-/// Strings and `std.json.Value`s point into `x`.
-pub fn toValue(arena: Allocator, x: anytype) Allocator.Error!Value {
-    const T = @TypeOf(x);
-    if (T == Value) return x;
-    if (T == void) return .null;
-    if (T == []const u8 or T == []u8) return .{ .string = x };
+/// Is there no value of `T`? So it is for the enum of the operations of a
+/// machine without operations, and for a struct that holds one. A list of
+/// such a type is always empty.
+fn impossible(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .@"enum" => |e| e.field_names.len == 0,
+        .@"union" => |u| u.field_names.len == 0,
+        .@"struct" => |s| for (s.field_types) |Field| {
+            if (impossible(Field)) break true;
+        } else false,
+        else => false,
+    };
+}
+
+/// Are `a` and `b`, values of the types `uim-gen` writes, the same all the way down?
+pub fn eql(a: anytype, b: @TypeOf(a)) bool {
+    const T = @TypeOf(a);
     switch (@typeInfo(T)) {
-        .bool => return .{ .bool = x },
-        .int, .comptime_int => return .{ .integer = x },
-        .float, .comptime_float => return .{ .float = x },
-        .@"enum" => return .{ .string = @tagName(x) },
-        .enum_literal => return .{ .string = @tagName(x) },
-        .optional => return if (x) |inner| toValue(arena, inner) else .null,
+        .void => return true,
+        .bool, .int, .float, .@"enum" => return a == b,
+        .optional => {
+            if (a == null or b == null) return (a == null) == (b == null);
+            return eql(a.?, b.?);
+        },
         .pointer => |p| switch (p.size) {
-            .slice => if (comptime isEntry(p.child)) {
-                var obj: std.json.ObjectMap = .empty;
-                try obj.ensureTotalCapacity(arena, x.len);
-                for (x) |e| obj.putAssumeCapacity(e.key, try toValue(arena, e.value));
-                return .{ .object = obj };
-            } else {
-                var items: std.json.Array = try .initCapacity(arena, x.len);
-                for (x) |item| items.appendAssumeCapacity(try toValue(arena, item));
-                return .{ .array = items };
+            .slice => {
+                if (a.len != b.len) return false;
+                if (p.child == u8) return std.mem.eql(u8, a, b);
+                if (comptime impossible(p.child)) return true;
+                for (a, b) |x, y| if (!eql(x, y)) return false;
+                return true;
             },
-            // A string literal, or a pointer to a value.
-            .one => return if (@typeInfo(p.child) == .array) .{ .string = x } else toValue(arena, x.*),
-            else => @compileError("no JSON value is a " ++ @typeName(T)),
+            .one => return eql(a.*, b.*),
+            else => @compileError("no comparison of a " ++ @typeName(T)),
         },
         .@"struct" => |s| {
-            var obj: std.json.ObjectMap = .empty;
-            try obj.ensureTotalCapacity(arena, s.field_names.len);
-            inline for (s.field_names, s.field_types, s.field_attrs) |name, Field, attrs| {
-                const item = @field(x, name);
-                const omit = @typeInfo(Field) == .optional and attrs.default_value_ptr != null and item == null;
-                if (!omit) obj.putAssumeCapacity(name, try toValue(arena, item));
-            }
-            return .{ .object = obj };
+            inline for (s.field_names) |name| if (!eql(@field(a, name), @field(b, name))) return false;
+            return true;
         },
-        else => @compileError("no JSON value is a " ++ @typeName(T)),
+        .@"union" => {
+            if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+            switch (a) {
+                inline else => |case, tag| return eql(case, @field(b, @tagName(tag))),
+            }
+        },
+        else => @compileError("no comparison of a " ++ @typeName(T)),
+    }
+}
+
+/// A value of `T`, a type `uim-gen` writes, with nothing in it: the empty
+/// string, 0, false, the first case of a union, an empty list or map, and
+/// null where a value may be absent.
+pub fn blank(comptime T: type) T {
+    if (T == void) return {};
+    if (T == []const u8) return "";
+    switch (@typeInfo(T)) {
+        .bool => return false,
+        .int, .float => return 0,
+        .@"enum" => return @fromBackingInt(@intCast(0)),
+        .optional => return null,
+        .pointer => return &.{},
+        .@"struct" => |s| {
+            var out: T = undefined;
+            inline for (s.field_names, s.field_types) |name, Field| @field(out, name) = blank(Field);
+            return out;
+        },
+        else => @compileError("no blank " ++ @typeName(T)),
     }
 }
 
@@ -199,86 +174,79 @@ pub const Keep = struct {
     }
 };
 
-fn isEntry(comptime T: type) bool {
-    return @typeInfo(T) == .@"struct" and @hasDecl(T, "map_entry");
-}
-
-/// The name and the data of a value of a tagged union whose field names are
-/// error names, such as the `Failure` of a file `uim-gen` wrote.
-pub fn failureOf(arena: Allocator, failure: anytype) Allocator.Error!struct { []const u8, Value } {
-    switch (failure) {
-        inline else => |data, tag| return .{ @tagName(tag), try toValue(arena, data) },
-    }
-}
-
-const Mode = enum { fast, @"very-slow" };
-
 const Item = struct {
     name: []const u8,
     tags: []const []const u8,
     size: ?i64 = null,
 };
 
-const Shape = struct {
-    count: i64,
-    note: ?[]const u8,
-    ratio: ?f64 = null,
-    mode: ?Mode = null,
-    items: ?[]const Item = null,
-    any: Value = .null,
-};
-
-fn parse(arena: Allocator, text: []const u8) !Value {
-    return std.json.parseFromSliceLeaky(Value, arena, text, .{});
-}
-
-fn expectThereAndBack(comptime T: type, arena: Allocator, text: []const u8, back: []const u8) !void {
-    const x = try fromValue(T, arena, try parse(arena, text));
-    const out = try std.json.Stringify.valueAlloc(arena, try toValue(arena, x), .{});
-    try std.testing.expectEqualStrings(back, out);
-}
-
-test "a value as a struct and back: absent fields are left out, required nulls stay" {
+test "a clone shares no memory with its source" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
-    const a = arena_state.allocator();
-    try expectThereAndBack(Shape, a, "{\"count\":2,\"note\":null}", "{\"count\":2,\"note\":null,\"any\":null}");
-    try expectThereAndBack(
-        Shape,
-        a,
-        "{\"items\":[{\"tags\":[\"x\"],\"name\":\"a\",\"size\":null},{\"name\":\"b\",\"tags\":[],\"size\":3}]," ++
-            "\"mode\":\"very-slow\",\"ratio\":1,\"note\":\"n\",\"count\":2.0,\"extra\":true,\"any\":{\"k\":[1]}}",
-        "{\"count\":2,\"note\":\"n\",\"ratio\":1,\"mode\":\"very-slow\"," ++
-            "\"items\":[{\"name\":\"a\",\"tags\":[\"x\"]},{\"name\":\"b\",\"tags\":[],\"size\":3}]," ++
-            "\"any\":{\"k\":[1]}}",
-    );
-}
-
-test "a value that doesn't fit the struct" {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    const cases = [_]struct { []const u8, Error }{
-        .{ "{\"note\":null}", error.MissingField },
-        .{ "{\"count\":1}", error.MissingField },
-        .{ "{\"count\":1.5,\"note\":null}", error.WrongType },
-        .{ "{\"count\":\"1\",\"note\":null}", error.WrongType },
-        .{ "{\"count\":1,\"note\":null,\"mode\":\"slow\"}", error.WrongType },
-        .{ "{\"count\":1,\"note\":null,\"items\":[{\"name\":\"a\"}]}", error.MissingField },
-        .{ "[]", error.WrongType },
+    const Link = struct {
+        const Self = @This();
+        name: []const u8,
+        next: ?*const Self = null,
     };
-    for (cases) |case| {
-        const text, const expected = case;
-        try std.testing.expectError(expected, fromValue(Shape, a, try parse(a, text)));
-    }
+    const Params = union(enum) { none: void, item: Item, link: Link };
+    var name = "abc".*;
+    var tag = "t".*;
+    const tags = [_][]const u8{&tag};
+    const from: Params = .{ .item = .{ .name = &name, .tags = &tags, .size = 3 } };
+    const copy = try clone(arena_state.allocator(), from);
+    name[0] = 'x';
+    tag[0] = 'x';
+    try std.testing.expectEqualStrings("abc", copy.item.name);
+    try std.testing.expectEqualStrings("t", copy.item.tags[0]);
+    try std.testing.expectEqual(3, copy.item.size.?);
+    const tail: Link = .{ .name = "tail" };
+    const head: Params = .{ .link = .{ .name = "head", .next = &tail } };
+    const linked = try clone(arena_state.allocator(), head);
+    try std.testing.expect(linked.link.next.? != &tail);
+    try std.testing.expectEqualStrings("tail", linked.link.next.?.name);
+    const none: Params = .{ .none = {} };
+    try std.testing.expectEqual({}, (try clone(arena_state.allocator(), none)).none);
 }
 
-test "a failure is its tag's name and its data" {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    const Failure = union(enum) { @"Git.Conflict": struct { path: []const u8 }, @"Git.Odd": Value };
-    const name, const data = try failureOf(a, Failure{ .@"Git.Conflict" = .{ .path = "a.txt" } });
-    try std.testing.expectEqualStrings("Git.Conflict", name);
-    try std.testing.expectEqualStrings("a.txt", data.object.get("path").?.string);
+test "values compare all the way down, and a blank one has nothing in it" {
+    const Params = union(enum) { none: void, item: Item };
+    const a: Params = .{ .item = .{ .name = "a", .tags = &.{ "x", "y" }, .size = 3 } };
+    var name = "a".*;
+    const same: Params = .{ .item = .{ .name = &name, .tags = &.{ "x", "y" }, .size = 3 } };
+    const other: Params = .{ .item = .{ .name = "a", .tags = &.{"x"}, .size = 3 } };
+    const sizeless: Params = .{ .item = .{ .name = "a", .tags = &.{ "x", "y" } } };
+    const none: Params = .{ .none = {} };
+    try std.testing.expect(eql(a, same));
+    try std.testing.expect(!eql(a, other));
+    try std.testing.expect(!eql(a, sizeless));
+    try std.testing.expect(!eql(a, none));
+    const empty: Item = .{ .name = "", .tags = &.{} };
+    try std.testing.expect(eql(empty, blank(Item)));
+}
+
+test "a struct picked from a context, and merged back" {
+    const Context = struct { name: ?[]const u8 = null, size: ?i64 = null, other: ?bool = null };
+    const Named = struct { name: []const u8, size: ?i64 };
+    const U = union(enum) { named: Named, nothing: void };
+    const full: Context = .{ .name = "a", .size = 3 };
+    const nameless: Context = .{ .size = 3 };
+    const sizeless: Context = .{ .name = "a" };
+    const named = pick(Named, full).?;
+    try std.testing.expectEqualStrings("a", named.name);
+    try std.testing.expectEqual(3, named.size.?);
+    try std.testing.expectEqual(null, pick(Named, nameless)); // lacks a field it requires
+    try std.testing.expectEqual(null, pick(Named, sizeless).?.size);
+    try std.testing.expectEqual({}, pickCase(U, .nothing, full).?.nothing);
+    try std.testing.expectEqualStrings("a", pickCase(U, .named, full).?.named.name);
+
+    var into: Context = .{ .name = "old", .size = 1, .other = true };
+    const renamed: U = .{ .named = .{ .name = "new", .size = null } };
+    merge(&into, renamed, keep_none);
+    try std.testing.expectEqualStrings("new", into.name.?);
+    try std.testing.expectEqual(1, into.size.?); // an absent field sets nothing
+    const resized: Named = .{ .name = "kept", .size = 9 };
+    const keep_name: Keep = .{ .names = &.{"name"} };
+    merge(&into, resized, keep_name);
+    try std.testing.expectEqualStrings("new", into.name.?);
+    try std.testing.expectEqual(9, into.size.?);
 }

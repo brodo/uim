@@ -1,75 +1,9 @@
-//! Evaluates conditions (ui-machine-format.md, section 6): on the live state
-//! as a `std.json.Value` (`evaluate`), and on the Zig types `uim-gen` writes
-//! (`compare`, which the generated conditions call).
+//! Evaluates the comparisons of conditions (ui-machine-format.md, section 6)
+//! on the Zig types `uim-gen` writes: `compare`, which the generated
+//! conditions call.
 
 const std = @import("std");
-const Value = std.json.Value;
 const m = @import("machine.zig");
-const json = @import("json.zig");
-
-/// What a condition can read. `$.view`, `$.params`, `$.payload` and `$.error`
-/// come from here when set; every other path reads the live state.
-pub const Context = struct {
-    live: Value,
-    view: ?Value = null,
-    params: ?Value = null,
-    payload: ?Value = null,
-    @"error": ?Value = null,
-
-    /// The value at `path`, or null if it doesn't exist. A field left out of
-    /// an object that exists is `.null`, as a `?T` that is null.
-    pub fn lookup(ctx: Context, path: []const []const u8) ?Value {
-        if (path.len == 0) return ctx.live;
-        const extra: ?Value = inline for (.{ "view", "params", "payload", "error" }) |name| {
-            if (std.mem.eql(u8, path[0], name)) break @field(ctx, name);
-        } else return field(ctx.live, path);
-        return field(extra orelse return null, path[1..]);
-    }
-
-    fn field(v: Value, path: []const []const u8) ?Value {
-        if (path.len == 0) return v;
-        const parent = json.lookup(v, path[0 .. path.len - 1]) orelse return null;
-        if (parent != .object) return null;
-        return parent.object.get(path[path.len - 1]) orelse .null;
-    }
-};
-
-/// Whether `cond` holds. A comparison on a missing variable is false, and a
-/// value of the wrong type never matches. A null field and one left out of an
-/// object that exists are the same: not present, and null.
-pub fn evaluate(cond: m.Condition, ctx: Context) bool {
-    return switch (cond) {
-        .all => |items| for (items) |c| {
-            if (!evaluate(c, ctx)) break false;
-        } else true,
-        .any => |items| for (items) |c| {
-            if (evaluate(c, ctx)) break true;
-        } else false,
-        .not => |inner| !evaluate(inner.*, ctx),
-        .compare => |cmp| compareValue(cmp.test_, ctx.lookup(cmp.path)),
-    };
-}
-
-fn compareValue(t: m.Test, found: ?Value) bool {
-    if (t == .is_present) return (found != null and found.? != .null) == t.is_present;
-    const v = found orelse return false;
-    const n = json.number(v);
-    return switch (t) {
-        .string_equals => |s| v == .string and std.mem.eql(u8, v.string, s),
-        .string_matches => |p| v == .string and glob(v.string, p),
-        .numeric_equals => |x| n != null and n.? == x,
-        .numeric_less_than => |x| n != null and n.? < x,
-        .numeric_less_than_equals => |x| n != null and n.? <= x,
-        .numeric_greater_than => |x| n != null and n.? > x,
-        .numeric_greater_than_equals => |x| n != null and n.? >= x,
-        .boolean_equals => |b| v == .bool and v.bool == b,
-        .is_null => |b| (v == .null) == b,
-        .is_string => |b| (v == .string) == b,
-        .is_numeric => |b| (n != null) == b,
-        .is_boolean => |b| (v == .bool) == b,
-        .is_present => unreachable,
-    };
-}
 
 /// What a path finds in a typed value: nothing, a null `?T` at its end, or a value.
 pub fn Found(comptime T: type) type {
@@ -123,9 +57,9 @@ pub fn lookup(comptime path: []const []const u8, x: anytype) Found(Leaf(@TypeOf(
     }
 }
 
-/// Whether the comparison `t` holds for `path` in `x`. As `evaluate`, a
-/// comparison on a missing variable is false, and one on a value of another
-/// type never matches. `IsNull` holds for a `?T` that is null where the path
+/// Whether the comparison `t` holds for `path` in `x`. A comparison on a
+/// missing variable is false, and one on a value of another type never
+/// matches. `IsNull` holds for a `?T` that is null where the path
 /// up to it exists. A union's case is a string.
 pub fn compare(comptime path: []const []const u8, comptime t: m.Test, x: anytype) bool {
     const found = lookup(path, x);
@@ -210,40 +144,7 @@ test "glob" {
     try std.testing.expect(!glob("abc", "ab"));
 }
 
-test "missing variables and wrong types never match" {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena_state.deinit();
-    const live = try std.json.parseFromSliceLeaky(Value, arena_state.allocator(), "{\"a\":{\"b\":true,\"n\":2}}", .{});
-    const ctx: Context = .{ .live = live, .view = .{ .string = "Main" } };
-    const yes: m.Condition = .{ .compare = .{ .path = &.{ "a", "b" }, .test_ = .{ .boolean_equals = true } } };
-    const missing: m.Condition = .{ .compare = .{ .path = &.{ "a", "c" }, .test_ = .{ .boolean_equals = false } } };
-    const wrong: m.Condition = .{ .compare = .{ .path = &.{ "a", "b" }, .test_ = .{ .string_equals = "true" } } };
-    const absent: m.Condition = .{ .compare = .{ .path = &.{ "payload", "x" }, .test_ = .{ .is_present = false } } };
-    const view: m.Condition = .{ .compare = .{ .path = &.{"view"}, .test_ = .{ .string_equals = "Main" } } };
-    const n: m.Condition = .{ .compare = .{ .path = &.{ "a", "n" }, .test_ = .{ .numeric_greater_than = 1 } } };
-    try std.testing.expect(evaluate(yes, ctx));
-    try std.testing.expect(!evaluate(missing, ctx));
-    try std.testing.expect(!evaluate(wrong, ctx));
-    try std.testing.expect(evaluate(absent, ctx));
-    try std.testing.expect(evaluate(view, ctx));
-    try std.testing.expect(evaluate(n, ctx));
-    try std.testing.expect(evaluate(.{ .all = &.{ yes, n, .{ .not = &missing } } }, ctx));
-}
-
-test "a null field and one left out of an object that exists are the same" {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena_state.deinit();
-    const live = try std.json.parseFromSliceLeaky(Value, arena_state.allocator(), "{\"a\":{\"n\":null}}", .{});
-    const ctx: Context = .{ .live = live };
-    for ([_][]const []const u8{ &.{ "a", "n" }, &.{ "a", "x" } }) |path| {
-        try std.testing.expect(evaluate(.{ .compare = .{ .path = path, .test_ = .{ .is_null = true } } }, ctx));
-        try std.testing.expect(evaluate(.{ .compare = .{ .path = path, .test_ = .{ .is_present = false } } }, ctx));
-    }
-    const deeper: m.Condition = .{ .compare = .{ .path = &.{ "b", "x" }, .test_ = .{ .is_null = true } } };
-    try std.testing.expect(!evaluate(deeper, ctx));
-}
-
-test "typed: paths through structs, ?T, pointers, maps and unions" {
+test "paths through structs, ?T, pointers, maps and unions" {
     const Speed = enum { fast, slow };
     const Repo = struct { path: []const u8, operation: ?Speed = null, count: i64 = 0, ratio: ?f64 = null };
     const Link = struct {

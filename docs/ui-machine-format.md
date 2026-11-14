@@ -13,10 +13,10 @@ format gives no name a special meaning beyond the reserved words in section 2.
   message cycle, threads, the host and the C ABI
 - [ui-machine.schema.json](ui-machine.schema.json): JSON Schema of a machine's JSON form
   (section 1.2)
-- [prototype/uim/uim.py](../../prototype/uim/uim.py): Reference checker and runtime. It reads the
-  JSON form. Where this text and the code disagree, the code wins until one of them is fixed
-- [uim/](../README.md): The Zig library: `uim-gen` compiles a machine into Zig tables at build time,
-  and `Runtime` runs them
+- [prototype/uim/uim.py](../../prototype/uim/uim.py): The frozen Python checker and runtime. It
+  reads the JSON form and doesn't follow changes to the format
+- [uim/](../README.md): The Zig library: `uim-gen` compiles a machine into Zig tables and Zig
+  types at build time, and `Runtime(M)` runs them
 
 `uim-gen` checks a machine file whenever it reads one (section 9):
 
@@ -24,7 +24,7 @@ format gives no name a special meaning beyond the reserved words in section 2.
 uim-gen machine.ziggy machine.zig
 ```
 
-The reference checker checks the JSON form:
+The frozen Python checker checks the JSON form:
 
 ```bash
 uim-gen --json machine.ziggy machine.json
@@ -149,9 +149,12 @@ union SyncStatus {
   out, the two mean the same; every other field must be there. A struct has exactly its fields.
 - **Naming types.** Where the machine has a value, it names the type of it: the live state, a
   view's `params`, `viewModel` and `lists`, an action's `payload`, an operation's `params`,
-  `request`, `result` and `subject`, and the values of `errorData`, `notifications` and `forms`.
+  `request`, `result`, `subject` and `progress`, and the values of `errorData`, `notifications` and `forms`.
   The live state, params, view models, payloads and the fields of forms are structs; the others
   may also be unions.
+- **Lists and maps.** An item of a `[]T` and a value of a `{:}T` is `bytes`, `int`, `float`,
+  `bool` or a type by its name. A list of lists, a list of `?T` and a map of either have no C
+  layout, so the inner one gets a struct of its own.
 - **Doc comments** (`///`) are the documentation of a type or a field. Ziggy 0.3.0 accepts them
   on fields and on the first type of the file only. Ziggy schema has no other comments.
 - **Constraints** that a type can't say, such as a string that must not be empty, are kept as a
@@ -422,6 +425,10 @@ The executor's result goes to the app core's reducer, which updates the model th
 - `subject`: The type of the request's subject, what it acts on (section 10). Without it the
   subject is null. The app core builds it, so it is checked where the live state is (section 7):
   a mismatch fails the machine
+- `progress`: The type of the data a progress report of its request carries. Without it a report
+  carries none. The data comes into the core, so it is checked like a payload: a report that
+  doesn't match is `Rejected`. The prototype passes the data of an operation without `progress`
+  on as it is
 
 Any request in flight can report `progress(id, data)`, which the app core folds into its view
 models. `progress`, `cancel` and `resolve` for a request that is no longer in flight are ignored.
@@ -560,10 +567,10 @@ generated file), so a path is resolved when the core is compiled.
 `$.editor`, `$.settings` and `$.forms`.
 - **Loading:** the checker makes sure every variable used in a condition exists in this type: a
   field of a struct, through `?T`, or any key of a `{:}T`.
-- **Running:** the runtime can check what the app core builds against the machine's types: the
-  live state each time it evaluates something, every view model, the items of a list and the
-  subject of every request (`check_app`, on by default in the prototype, in debug builds of the Zig
-  runtime and in simulations).
+- **Running:** the prototype's runtime can check what the app core builds against the machine's
+  types: the live state each time it evaluates something, every view model, the items of a list
+  and the subject of every request (`check_app`, on by default). The Zig runtime works on the
+  machine's types as Zig types, so the compiler has checked them.
 - **Reserved names:** `view`, `params`, `payload` and `error` can't be fields of the state's
   struct; the runtime adds them.
 
@@ -669,12 +676,14 @@ fields of the struct of the state's `forms`, and each key of `forms` must be one
 - A detached operation's `then` leads to a blocking or detached operation, or one of its error
   routes closes a view (section 5.2).
 - The machine names a type that the types file doesn't declare, or a union where it needs a struct
+  (section 1.3). A type has a list of lists, a list of `?T`, or a map of a list, a map or a `?T`
   (section 1.3). In the JSON form: a `$ref` in a schema (`state`, a payload, `params`, a view
-  model, the items of a list, an operation's `request`, `result` or `subject`, error data, the
+  model, the items of a list, an operation's `request`, `result`, `subject` or `progress`, error
+  data, the
   data of a notification, or the fields of a form) can't be resolved.
 - An error name in `errorData` isn't a PascalCase dotted name, or is one the runtime or the host
   raises itself (section 5.3).
-- In the JSON form, a schema uses a keyword the runtime's validator doesn't check. The validator
+- In the JSON form, a schema uses a keyword the prototype's validator doesn't check. The validator
   checks `type`,
   `const`, `enum`, `properties`, `required`, `additionalProperties`, `propertyNames`, `items`,
   `minItems`, `minLength`, `minimum`, `maximum`, `minProperties`, `maxProperties`, `anyOf` and
@@ -699,8 +708,9 @@ These are the events the runtime produces, in the reference runtime's names:
   request in flight with its `mode`, `cancellable` and `cancelling`
 - `Requested(request)`: Run `request` (id, op, payload, subject, mode, cancellable) and report back
   with `resolve`. Returned for blocking operations and tasks
-- `Rejected(action, reason, shown)`: The action, edit or notification was refused and nothing ran:
-  not available, an invalid payload, fields or data, an unknown notification kind, busy, or stale.
+- `Rejected(action, reason, shown)`: The action, edit, notification or progress report was refused
+  and nothing ran: not available, an invalid payload, fields or data, an unknown notification kind,
+  busy, or stale.
   `shown` is the last view shown
 - `Finished`: `quit` was reached
 - `Failed(error, cause)`: The machine is broken: an error with no route, a view opened with a param
@@ -724,7 +734,8 @@ The runtime has this API:
 - `available_actions()` and `is_available(action)` report what can be done in the top view.
 - `violated_invariants()` names the machine's invariants that don't hold right now.
 - `start_task(name)` starts a background task.
-- `progress(request_id, data)` reports progress for a request in flight.
+- `progress(request_id, data)` reports progress for a request in flight. Data that doesn't match
+  the operation's `progress` type is refused (section 5).
 - `cancel(request_id)` marks a cancellable request as cancelling; the host then tells its executor.
 - `slice(list, offset, limit, revision)` returns the items of a window of a long list in the top
   view's view model (section 3.4), or nothing if it is stale. A list the view doesn't declare, or
@@ -779,5 +790,5 @@ The [Zig library](../README.md) implements this contract in Zig names. Over its 
 value with a type is the C struct of its type: the params and the view model of a view, the
 items of its lists, the payload of an action, the `request`, `subject` and `result` of an
 operation, the data of an error that `errorData` declares, the data of a notification and the
-fields of a form. [architecture.md](architecture.md), section 6.5, says what a type may hold to
-become a struct; the values of any other type are JSON text.
+fields of a form. A union crosses as the number of its case. [architecture.md](architecture.md),
+section 6.5, says how each type is laid out.

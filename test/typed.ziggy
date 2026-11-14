@@ -1,5 +1,5 @@
-// A machine whose types become C structs, for typed_test.zig: every kind of
-// field that has a C type, and some that have none. Its types are in
+// A machine whose types cross the C ABI, for typed_test.zig: every kind of
+// field, a map, types that hold themselves and a union. Its types are in
 // typed.ziggy-schema.
 .format = "ui-machine/1",
 .start = "Home",
@@ -26,7 +26,7 @@
     "Op.Run": .{ .then = "stay", .request = "Pick", .result = "Pick" },
 },
 .errors = { "*": "Err" },
-.notifications = { "moved": "Path" },
+.notifications = { "moved": "Path", "linked": "Chain" },
 .forms = { "Rename": "RenameFields" },
 .errorData = { "Pick.Conflict": "Path", "Pick.Odd": "Oddity" },
 
