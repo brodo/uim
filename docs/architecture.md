@@ -623,7 +623,7 @@ It says what the machine does while the request runs:
 - **Across the C ABI.** The same types are the structs a shell gets for an effect's payload and
   subject and passes for its result (§6.5).
 - **Typed executors.** `Executor.typed(op, &impl)` takes the request and returns the result of
-  one operation as their types (ADR 0021).
+  one operation as their types (ADR 0036).
 
 ### 7.4 Long lists: pages in the core, windows for the shell
 
