@@ -32,7 +32,8 @@ The compiler, which `uim-gen` runs. Only it reads Ziggy:
 
 - `src/compiler/machine.zig`: The compiler's form of a machine, which the loader fills and the
   checker and the generators read: what the tables hold, and the fields and doc comments of the
-  types, the trees of the conditions and the constants of each action (ADR 0033)
+  types, the trees of the conditions and the constants of each action (ADR 0033); and `Value`,
+  the tree a machine file is parsed into and the data of a constant
 - `src/compiler/load.zig`: Parses a machine file, which is [Ziggy](https://ziggy-lang.io), and its
   types file into that form and checks it
 - `src/compiler/types.zig`: Reads a types file, which is a Ziggy schema

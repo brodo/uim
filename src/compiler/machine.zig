@@ -4,6 +4,7 @@
 //! (`uim.machine`) leave out: the fields and the doc comments of the types,
 //! the trees of the conditions, and the constants of an action. `uim-gen`
 //! writes the tables, the Zig types, the conditions and the C header from it.
+//! `Value` is what a machine file is parsed into, and the data of a constant.
 //!
 //! Indices (`Index`) point into the slices of the same `Machine`, as in the
 //! tables, which have the same order.
@@ -125,8 +126,101 @@ pub const Action = struct {
 /// machine file has it.
 pub const Constant = struct {
     name: []const u8,
-    value: std.json.Value,
+    value: Value,
 };
+
+/// A value of a machine file: what the loader reads the file into, and the
+/// data of a constant. A struct and a dictionary of the file are both an
+/// `object`, whose keys are in the order they are written.
+pub const Value = union(enum) {
+    null,
+    bool: bool,
+    integer: i64,
+    float: f64,
+    string: []const u8,
+    array: []const Value,
+    object: Object,
+
+    pub const Object = struct {
+        names: []const []const u8 = &.{},
+        items: []const Value = &.{},
+
+        pub const empty: Object = .{};
+
+        pub fn count(o: Object) usize {
+            return o.names.len;
+        }
+
+        pub fn keys(o: Object) []const []const u8 {
+            return o.names;
+        }
+
+        pub fn values(o: Object) []const Value {
+            return o.items;
+        }
+
+        /// The value under `key`, if there is one.
+        pub fn get(o: Object, key: []const u8) ?Value {
+            for (o.names, o.items) |name, item| if (std.mem.eql(u8, name, key)) return item;
+            return null;
+        }
+    };
+
+    /// Writes the value on one line, for a message: strings in double
+    /// quotes, a list in brackets and an object in braces.
+    pub fn format(v: Value, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        switch (v) {
+            .null => try w.writeAll("null"),
+            .bool => |b| try w.print("{}", .{b}),
+            .integer => |n| try w.print("{d}", .{n}),
+            .float => |f| try w.print("{d}", .{f}),
+            .string => |s| try writeString(s, w),
+            .array => |items| {
+                try w.writeByte('[');
+                for (items, 0..) |item, i| {
+                    if (i != 0) try w.writeByte(',');
+                    try item.format(w);
+                }
+                try w.writeByte(']');
+            },
+            .object => |o| {
+                try w.writeByte('{');
+                for (o.names, o.items, 0..) |name, item, i| {
+                    if (i != 0) try w.writeByte(',');
+                    try writeString(name, w);
+                    try w.writeByte(':');
+                    try item.format(w);
+                }
+                try w.writeByte('}');
+            },
+        }
+    }
+
+    fn writeString(s: []const u8, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.writeByte('"');
+        for (s) |c| switch (c) {
+            '"' => try w.writeAll("\\\""),
+            '\\' => try w.writeAll("\\\\"),
+            '\n' => try w.writeAll("\\n"),
+            '\t' => try w.writeAll("\\t"),
+            '\r' => try w.writeAll("\\r"),
+            else => if (c < 0x20) try w.print("\\u{x:0>4}", .{c}) else try w.writeByte(c),
+        };
+        try w.writeByte('"');
+    }
+};
+
+test "a value is written on one line" {
+    const v: Value = .{ .object = .{
+        .names = &.{ "a", "b" },
+        .items = &.{ .{ .array = &.{ .{ .integer = 1 }, .{ .float = 1.5 }, .null, .{ .bool = true } } }, .{ .string = "x\"y\n" } },
+    } };
+    var buffer: [64]u8 = undefined;
+    const text = try std.fmt.bufPrint(&buffer, "{f}", .{v});
+    try std.testing.expectEqualStrings("{\"a\":[1,1.5,null,true],\"b\":\"x\\\"y\\n\"}", text);
+    try std.testing.expectEqual(1.5, v.object.get("a").?.array[1].float);
+    try std.testing.expectEqual(null, v.object.get("c"));
+}
 
 pub const Route = struct {
     name: []const u8,

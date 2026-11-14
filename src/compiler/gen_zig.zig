@@ -22,7 +22,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
-const Value = std.json.Value;
+const Value = m.Value;
 const m = @import("machine.zig");
 const gen_c = @import("gen_c.zig");
 
@@ -216,8 +216,8 @@ fn constantsArm(
             try w.print(" .{f} = ", .{std.zig.fmtId(constant.name)});
             if (!try literal(machine, t, constant.value, no_owner, w)) {
                 try diags.add("{s} {s}: the constant {f} for \"{s}\" doesn't fit its type", .{
-                    arm.where,                         machine.action_names[a.action],
-                    std.json.fmt(constant.value, .{}), constant.name,
+                    arm.where,      machine.action_names[a.action],
+                    constant.value, constant.name,
                 });
                 return error.InvalidMachine;
             }
@@ -271,7 +271,7 @@ fn literal(machine: m.Machine, t: m.Type, v: Value, owner: m.Index, w: *Writer) 
         },
         .array => |item| if (v == .array) {
             try w.writeAll("&.{");
-            for (v.array.items) |x| {
+            for (v.array) |x| {
                 if (!try literal(machine, item.*, x, owner, w)) return false;
                 try w.writeByte(',');
             }

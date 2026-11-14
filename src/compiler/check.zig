@@ -13,7 +13,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const Value = std.json.Value;
+const Value = m.Value;
 const m = @import("machine.zig");
 const load = @import("load.zig");
 const types_file = @import("types.zig");
@@ -455,7 +455,7 @@ const Checker = struct {
                         const value = given.get(f.name) orelse continue;
                         if (try c.misfit(f.type, value)) |problem| try c.fail(
                             "the constant {f} doesn't fit the param \"{s}\" of {s} ({s})",
-                            .{ std.json.fmt(value, .{}), f.name, name, problem },
+                            .{ value, f.name, name, problem },
                             where,
                         );
                     },
@@ -473,9 +473,9 @@ const Checker = struct {
             .bytes => if (v == .string) return null,
             .bool => if (v == .bool) return null,
             .int => if (isInteger(v)) return null,
-            .float => if (v == .integer or v == .float or v == .number_string) return null,
+            .float => if (v == .integer or v == .float) return null,
             .array => |item| if (v == .array) {
-                for (v.array.items) |x| if (try c.misfit(item.*, x)) |problem| return problem;
+                for (v.array) |x| if (try c.misfit(item.*, x)) |problem| return problem;
                 return null;
             },
             .dict => |value| if (v == .object) {
@@ -494,7 +494,7 @@ const Checker = struct {
             },
         }
         return try c.print("expected {s}, got {f}", .{
-            try types_file.print(c.arena, c.machine.types, t), std.json.fmt(v, .{}),
+            try types_file.print(c.arena, c.machine.types, t), v,
         });
     }
 };
@@ -518,10 +518,6 @@ fn isInteger(v: Value) bool {
     return switch (v) {
         .integer => true,
         .float => |x| std.math.isFinite(x) and @floor(x) == x,
-        .number_string => |text| if (std.fmt.parseFloat(f64, text)) |x|
-            std.math.isFinite(x) and @floor(x) == x
-        else |_|
-            false,
         else => false,
     };
 }

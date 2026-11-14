@@ -12,8 +12,8 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const Value = std.json.Value;
-const ObjectMap = std.json.ObjectMap;
+const Value = m.Value;
+const ObjectMap = Value.Object;
 const ziggy = @import("ziggy");
 const m = @import("machine.zig");
 const check = @import("check.zig");
@@ -254,13 +254,13 @@ const Converter = struct {
             },
             .bytes => |s| return .{ .string = s },
             .array => |items| {
-                var list: std.json.Array = try .initCapacity(c.arena, items.len);
+                const list = try c.arena.alloc(Value, items.len);
                 var elements = c.children(node);
-                for (items, 0..) |item, i| {
+                for (list, items, 0..) |*out, item, i| {
                     // An element's value is its first child.
                     const element = if (elements.next()) |e| e + 1 else 0;
                     const item_at = try c.arena.print("{s}[{d}]", .{ at, i });
-                    list.appendAssumeCapacity(try c.value(item, element, shape.element(), item_at));
+                    out.* = try c.value(item, element, shape.element(), item_at);
                 }
                 return .{ .array = list };
             },
@@ -278,20 +278,21 @@ const Converter = struct {
                         try c.fail("must be a dictionary, {{ \"key\": value }}, {s}", .{why}, at);
                     }
                 };
-                var obj: ObjectMap = .empty;
-                try obj.ensureTotalCapacity(c.arena, kv.fields.count());
+                const names = try c.arena.alloc([]const u8, kv.fields.count());
+                const values = try c.arena.alloc(Value, kv.fields.count());
                 // Ziggy keeps the fields in the order they are written.
                 var fields = c.children(node);
-                for (kv.fields.keys(), kv.fields.values()) |key, child| {
+                for (names, values, kv.fields.keys(), kv.fields.values()) |*name, *out, key, child| {
                     // Ziggy hands out a dictionary's keys as they are written.
                     if (std.mem.indexOfScalar(u8, key, '\\') != null)
                         try c.fail("the key \"{s}\" has an escape sequence; keys can't have them", .{key}, at);
                     const child_at = try c.arena.print("{s}.{s}", .{ at, key });
                     // A field's value is its first child.
                     const child_node = if (fields.next()) |f| f + 1 else 0;
-                    obj.putAssumeCapacity(key, try c.value(child, child_node, shape.field(key), child_at));
+                    name.* = key;
+                    out.* = try c.value(child, child_node, shape.field(key), child_at);
                 }
-                return .{ .object = obj };
+                return .{ .object = .{ .names = names, .items = values } };
             },
             .@"enum" => |tag| {
                 try c.fail("the enum literal .{s} is not supported; write \"{s}\"", .{ tag, tag }, at);
@@ -669,11 +670,11 @@ const Loader = struct {
                 }
             }
             if (obj.get("drop")) |d| {
-                if (d != .array or d.array.items.len == 0) {
+                if (d != .array or d.array.len == 0) {
                     try l.fail("\"drop\" must be a non-empty list of param names", .{}, a_at);
                 } else {
-                    const drop = try l.arena.alloc([]const u8, d.array.items.len);
-                    for (drop, d.array.items) |*out, item| {
+                    const drop = try l.arena.alloc([]const u8, d.array.len);
+                    for (drop, d.array) |*out, item| {
                         out.* = if (item == .string and item.string.len != 0) item.string else blk: {
                             try l.fail("\"drop\" must list param names", .{}, a_at);
                             break :blk "";
@@ -696,11 +697,11 @@ const Loader = struct {
         const obj = v.object;
         try l.checkKeys(obj, at, &route_keys);
         const cases = obj.get("cases") orelse Value.null;
-        if (cases != .array or cases.array.items.len == 0) {
+        if (cases != .array or cases.array.len == 0) {
             try l.fail("\"cases\" must be a non-empty list", .{}, at);
         } else {
             var list: std.ArrayList(m.Case) = .empty;
-            for (cases.array.items, 0..) |c, i| {
+            for (cases.array, 0..) |c, i| {
                 const c_at = try l.arena.print("{s}.cases[{d}]", .{ at, i });
                 if (c != .object) {
                     try l.fail("must be an object", .{}, c_at);
@@ -911,12 +912,12 @@ const Loader = struct {
         inline for (.{ .{ "And", "all" }, .{ "Or", "any" } }) |pair| {
             if (obj.get(pair[0])) |list| {
                 if (obj.count() != 1) try l.fail("\"" ++ pair[0] ++ "\" can't be combined with other keys", .{}, at);
-                if (list != .array or list.array.items.len == 0) {
+                if (list != .array or list.array.len == 0) {
                     try l.fail("\"" ++ pair[0] ++ "\" needs a non-empty list of conditions", .{}, at);
                     return empty;
                 }
-                const items = try l.arena.alloc(m.Condition, list.array.items.len);
-                for (items, list.array.items, 0..) |*out, item, i|
+                const items = try l.arena.alloc(m.Condition, list.array.len);
+                for (items, list.array, 0..) |*out, item, i|
                     out.* = try l.condition(item, try l.arena.print("{s}.{s}[{d}]", .{ at, pair[0], i }));
                 return @unionInit(m.Condition, pair[1], items);
             }
@@ -991,10 +992,6 @@ const Loader = struct {
             return null;
         }
         return .{ .type = index };
-    }
-
-    fn json(l: *Loader, v: Value) Error![]const u8 {
-        return std.json.Stringify.valueAlloc(l.arena, v, .{});
     }
 
     fn boolAt(l: *Loader, obj: ObjectMap, key: []const u8, at: []const u8) Error!bool {
