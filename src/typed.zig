@@ -5,35 +5,37 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const must = @import("runtime.zig").must;
 
-/// A deep copy of `x`, a value of the types of a machine, in `arena`.
-pub fn clone(arena: Allocator, x: anytype) Allocator.Error!@TypeOf(x) {
+/// A deep copy of `x`, a value of the types of a machine, in `arena`. Without
+/// memory it aborts, as the runtime does.
+pub fn clone(arena: Allocator, x: anytype) @TypeOf(x) {
     const T = @TypeOf(x);
     switch (@typeInfo(T)) {
         .void, .bool, .int, .float, .@"enum" => return x,
-        .optional => return if (x) |inner| try clone(arena, inner) else null,
+        .optional => return if (x) |inner| clone(arena, inner) else null,
         .pointer => |p| switch (p.size) {
             .slice => {
-                if (p.child == u8) return arena.dupe(u8, x);
+                if (p.child == u8) return must(arena.dupe(u8, x));
                 if (comptime impossible(p.child)) return &.{};
-                const items = try arena.alloc(p.child, x.len);
-                for (items, x) |*item, from| item.* = try clone(arena, from);
+                const items = must(arena.alloc(p.child, x.len));
+                for (items, x) |*item, from| item.* = clone(arena, from);
                 return items;
             },
             .one => {
-                const item = try arena.create(p.child);
-                item.* = try clone(arena, x.*);
+                const item = must(arena.create(p.child));
+                item.* = clone(arena, x.*);
                 return item;
             },
             else => @compileError("no copy of a " ++ @typeName(T)),
         },
         .@"struct" => |s| {
             var out: T = undefined;
-            inline for (s.field_names) |name| @field(out, name) = try clone(arena, @field(x, name));
+            inline for (s.field_names) |name| @field(out, name) = clone(arena, @field(x, name));
             return out;
         },
         .@"union" => switch (x) {
-            inline else => |case, tag| return @unionInit(T, @tagName(tag), try clone(arena, case)),
+            inline else => |case, tag| return @unionInit(T, @tagName(tag), clone(arena, case)),
         },
         else => @compileError("no copy of a " ++ @typeName(T)),
     }
@@ -181,7 +183,7 @@ test "a clone shares no memory with its source" {
     var tag = "t".*;
     const tags = [_][]const u8{&tag};
     const from: Params = .{ .item = .{ .name = &name, .tags = &tags, .size = 3 } };
-    const copy = try clone(arena_state.allocator(), from);
+    const copy = clone(arena_state.allocator(), from);
     name[0] = 'x';
     tag[0] = 'x';
     try std.testing.expectEqualStrings("abc", copy.item.name);
@@ -189,11 +191,11 @@ test "a clone shares no memory with its source" {
     try std.testing.expectEqual(3, copy.item.size.?);
     const tail: Link = .{ .name = "tail" };
     const head: Params = .{ .link = .{ .name = "head", .next = &tail } };
-    const linked = try clone(arena_state.allocator(), head);
+    const linked = clone(arena_state.allocator(), head);
     try std.testing.expect(linked.link.next.? != &tail);
     try std.testing.expectEqualStrings("tail", linked.link.next.?.name);
     const none: Params = .{ .none = {} };
-    try std.testing.expectEqual({}, (try clone(arena_state.allocator(), none)).none);
+    try std.testing.expectEqual({}, clone(arena_state.allocator(), none).none);
 }
 
 test "values compare all the way down, and a blank one has nothing in it" {

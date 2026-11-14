@@ -108,6 +108,12 @@ fn Checker(comptime Context: type) type {
             for (d.operations) |o| {
                 if (o.params) |P| if (@typeInfo(P) != .@"struct")
                     return say("operations." ++ @tagName(o.name), "{s} must be a struct", .{@typeName(P)});
+                if (o.subject and d.subject == null)
+                    return say(
+                        "operations." ++ @tagName(o.name),
+                        "it has a subject, but the machine names no subject type",
+                        .{},
+                    );
             }
             return null;
         }

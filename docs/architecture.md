@@ -37,7 +37,8 @@ The examples are taken from a notes app that syncs with a server, as in the form
 - App core
   - Generic or per project: per project
   - Does IO?: no
-  - Zig: the hooks behind `App.of(&impl)`
+  - Zig: the hooks behind `App.of(&impl)`, each called for one operation, view, list or form
+    with the types of that one
 - Host / bridge
   - Generic or per project: generic
   - Does IO?: no; it calls executors
@@ -45,7 +46,7 @@ The examples are taken from a notes app that syncs with a server, as in the form
 - Executors
   - Generic or per project: per project (some generic: clock, files)
   - Does IO?: **yes**
-  - Zig: `Executor.of(&impl)`, or `Executor.typed(op, &impl)` on the types of its operation
+  - Zig: `Executor.typed(op, &impl)`, on the types of its operation
 - Shells
   - Generic or per project: per project and platform
   - Does IO?: UI only
@@ -208,7 +209,7 @@ The invariants live in two places:
 - The project's own
   - Where: The project's simulation code (the `check` hook of its `World`)
   - Examples: Conflicted notes exist only while signed in. With nothing in flight, the core's
-    notes equal the server's. The app core and the runtime agree on what is in flight
+    notes equal the server's
 
 ## 6. Threads, the core actor and the C ABI
 
@@ -576,9 +577,9 @@ It says what the machine does while the request runs:
 - **Latest wins.** A newer request for a concurrent operation replaces an older one. Selecting
   three notes in a row starts three load requests, and only the last result is applied. The app
   core hears of each replaced request as the error `Superseded`.
-- **Tracked by id.** The app core keeps what it knows about a request in flight (operation,
-  task, progress, subject) under the request's id, so two requests of one operation never share
-  an entry.
+- **One table.** The runtime keeps the requests in flight, each under its id with its
+  operation, task, subject and latest progress data, and hands the list (`running`) to the
+  `state` and `viewModel` hooks. The app core keeps no table of its own.
 - **Tasks.** The machine declares tasks under `tasks`, for example
   `.{ .name = .AutoSync, .op = .@"Op.Sync", .when = .signedIn }`. The host starts them from its timers with
   `start_task(name)`, because time is IO. A task runs its operation as a concurrent request,
@@ -588,12 +589,13 @@ It says what the machine does while the request runs:
   model (for example "Couldn't sync: offline"), not a dialog, so an open dialog and its input
   stay as they are. Only the failure of a detached operation opens a dialog later, and it opens
   on top.
-- **In-flight work in the state.** The app core can show work in flight in the live state. A
-  condition that reads it disables an action, or stops a task from starting, while that work
-  runs.
-- **Requests name their subject.** Every request carries what it acts on (`subject`), for example
+- **In-flight work in the state.** The app core can show work in flight in the live state,
+  from the `running` its `state` hook is handed. A condition that reads it disables an action,
+  or stops a task from starting, while that work runs.
+- **Requests name their subject.** A request carries what it acts on (`subject`), for example
   the notebook that was open when it was made. An executor acts on the subject, not on whatever
-  is current when it runs.
+  is current when it runs. The machine names one subject type, and each operation says whether
+  its requests have a subject.
 - **Late outcomes.** The runtime applies every outcome of a request in flight. Whether an outcome
   still matters (its subject is no longer current, or newer facts arrived first) is the app
   core's decision, in its reducers.
@@ -603,7 +605,8 @@ It says what the machine does while the request runs:
 ### 7.2 Progress and cancelling
 
 - **Progress.** An executor reports progress for any request in flight with
-  `progress(id, data)`. The app core stores it (`App.on_progress`), and view models show it.
+  `progress(id, data)`. The runtime keeps the latest data of each request in `running`, where
+  view models read it, and the app core's `onProgress` hook hears of each report.
 - **Cancelling.** Operations marked `cancellable` in the machine can be cancelled with
   `cancel(id)`:
   1. The runtime marks the request as cancelling and returns the top view shown again, whose
@@ -625,14 +628,16 @@ It says what the machine does while the request runs:
 
 - **Declaring them.** Operations may name the types of their `request` and `result`, Zig
   types that many operations can share.
-- **Checked by the compiler.** The app core builds a request of that type and an executor
-  returns a result of it, so the wrong shape doesn't compile.
-- **The operation they are for** is what a type can't say. A request that is another
-  operation's is an app-core bug: it becomes the error `Internal` and never reaches an executor.
-  A result that is another operation's is an executor bug: it becomes `Internal` and isn't
-  applied.
-- **Subjects.** An operation may name the type of its request's `subject`; without one the
-  request has none.
+- **Checked by the compiler.** A hook of the app core and a typed executor are called for one
+  operation, known at compile time, with its types: the app core builds a request of that
+  type, an executor returns a result of it, and a reducer gets that result. The wrong shape,
+  and the request or the result of another operation, don't compile
+  ([ADR 0039](../../docs/adr/0039-a-hook-is-called-with-the-types-of-its-case.md)).
+- **From outside the core** a value arrives as a case of a union: a shell's `resolve`, a
+  driver's `progress`. A result that is another operation's becomes the error `Internal` and
+  isn't applied; progress data of another operation is `rejected`.
+- **Subjects.** The machine may name the type of a request's `subject`, and an operation
+  whether its requests have one.
 - **Errors** are the cases of the enum `Error`, and carry optional data. `error_data` declares the
   type of an error's data. An error that carries the data of another name, or none, becomes `Internal`.
 - **Across the C ABI.** The same types are the structs a shell gets for an effect's payload and

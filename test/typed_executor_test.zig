@@ -80,38 +80,40 @@ const Core = struct {
     last: ?g.Result = null,
     data: ?g.Failure = null,
 
-    pub fn state(_: *Core, _: Allocator) t.State {
+    pub fn state(_: *Core, _: Allocator, _: []const Rt.Running) t.State {
         return .{};
     }
 
-    pub fn prepare(_: *Core, _: Allocator, call: *const Rt.OpCall) Rt.Prepared {
+    pub fn prepare(_: *Core, _: Allocator, comptime op: g.Operation, call: Rt.Call(op)) Rt.Prepared(op) {
         // The fields of the payload's case, by name.
         var fields: g.Context = .{};
         uim.typed.merge(&fields, call.payload);
-        return .{ .request = uim.typed.pickCase(g.Request, call.op, fields).? };
+        return .{ .request = uim.typed.pick(g.RequestOf(op), fields).? };
     }
 
-    pub fn apply(c: *Core, _: *const Rt.OpCall, result: ?g.Result) void {
-        c.last = uim.must(uim.typed.clone(c.arena, result));
+    /// The test reads the last result of any operation, so it is kept as the runtime stores it.
+    pub fn apply(c: *Core, comptime op: g.Operation, _: Rt.Call(op), result: ?g.ResultOf(op)) void {
+        c.last = if (result) |r| @unionInit(g.Result, @tagName(op), uim.typed.clone(c.arena, r)) else null;
     }
 
-    pub fn applyError(c: *Core, _: *const Rt.OpCall, err: Rt.OpError) void {
+    pub fn applyError(c: *Core, comptime op: g.Operation, _: Rt.Call(op), err: Rt.OpError) void {
         c.last = null;
-        c.data = uim.must(uim.typed.clone(c.arena, err.data));
+        c.data = uim.typed.clone(c.arena, err.data);
     }
 
-    /// Op.Pick acts on a path; the other operations name no subject.
-    pub fn subject(_: *Core, _: Allocator, call: *const Rt.OpCall) g.Subject {
-        switch (call.op) {
-            .@"Op.Pick" => return .{ .@"Op.Pick" = .{ .path = "here" } },
-            inline else => |op| return @unionInit(g.Subject, @tagName(op), {}),
-        }
+    /// Op.Pick acts on a path; the other operations have no subject.
+    pub fn subject(_: *Core, _: Allocator, comptime op: g.Operation, _: Rt.Call(op)) g.Subject {
+        return .{ .path = "here" };
     }
 
-    pub fn viewModel(_: *Core, _: Allocator, frame: Rt.Frame) g.ViewModel {
-        switch (frame.view) {
-            inline else => |view| return @unionInit(g.ViewModel, @tagName(view), .{}),
-        }
+    pub fn viewModel(
+        _: *Core,
+        _: Allocator,
+        comptime view: g.View,
+        _: g.ViewParamsOf(view),
+        _: []const Rt.Running,
+    ) g.ViewModelOf(view) {
+        return .{};
     }
 };
 

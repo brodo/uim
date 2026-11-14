@@ -800,8 +800,9 @@ pub const subjects = struct {
                 },
             },
         },
+        .subject = Repo,
         .operations = &.{
-            .{ .name = .@"Op.Named", .then = .stay, .subject = Repo },
+            .{ .name = .@"Op.Named", .then = .stay, .subject = true },
             .{ .name = .@"Op.Bare", .then = .stay },
         },
     };

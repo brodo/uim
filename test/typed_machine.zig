@@ -132,8 +132,9 @@ pub const machine: uim.Machine = .{
             },
         },
     },
+    .subject = Path,
     .operations = &.{
-        .{ .name = .@"Op.Pick", .then = .stay, .request = Pick, .result = Found, .subject = Path },
+        .{ .name = .@"Op.Pick", .then = .stay, .request = Pick, .result = Found, .subject = true },
         .{ .name = .@"Op.Loose", .then = .stay, .request = Loose, .result = Tree },
         .{ .name = .@"Op.Plain", .then = .stay },
         .{ .name = .@"Op.Run", .then = .stay, .request = Pick, .result = Pick },

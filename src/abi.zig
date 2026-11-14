@@ -9,7 +9,8 @@
 //! a notification and the fields of a form. Each crosses as a `Shaped`: a
 //! pointer to the C struct of its type, to a `uint32_t` for a union without
 //! data, or null where the machine names no type. Which one is fixed per
-//! view, list, action, operation, error name, notification kind and form; the
+//! view, list, action, operation, error name, notification kind and form, and
+//! for the subject per machine, which an operation has or has not; the
 //! header `uim-gen` writes says it. A function names each of those by its id,
 //! a `uint32_t` constant of that header: the index of a view, an operation,
 //! an action, a form, a notification kind, a list or a task in the machine.
@@ -614,7 +615,7 @@ pub fn Abi(comptime Project: type) type {
             _ = core.effects.reset(.retain_capacity);
             const a = core.effects.allocator();
             const payload = cabi.writeCase(a, request.payload) catch oom();
-            const subject = cabi.writeCase(a, request.subject) catch oom();
+            const subject = if (request.subject) |s| cabi.writeValue(a, s) catch oom() else null;
             core.on_effect.?(core.ctx, request.call.id, @backingInt(request.call.op), payload, subject);
         }
     };

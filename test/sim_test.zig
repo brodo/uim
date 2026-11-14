@@ -54,31 +54,34 @@ fn Core(comptime M: type) type {
 
         // ---- the app core ----
 
-        pub fn state(c: *Self, _: Allocator) M.State {
+        pub fn state(c: *Self, _: Allocator, _: []const Rt.Running) M.State {
             return .{ .ok = c.ok, .forms = .{ .F = .{ .valid = c.title.len != 0 } } };
         }
 
-        pub fn prepare(c: *Self, _: Allocator, call: *const Rt.OpCall) Rt.Prepared {
-            if (c.bug == .crashes and call.op == .@"Op.Run") return .{ .request = .{ .@"Op.Flip" = {} } };
+        pub fn prepare(c: *Self, _: Allocator, comptime op: M.Operation, _: Rt.Call(op)) Rt.Prepared(op) {
+            if (c.bug == .crashes and op == .@"Op.Run") return .{ .fail = .{ .name = .Internal, .cause = "crashed" } };
             if (c.bug == .dice and dice.random().boolean()) return .{ .fail = .{ .name = .Sometimes } };
-            if (call.op == .@"Op.Flip") return .none;
-            switch (call.op) {
-                inline else => |op| return .{ .request = @unionInit(M.Request, @tagName(op), {}) },
-            }
+            if (op == .@"Op.Flip") return .none;
+            return .{ .request = {} };
         }
 
-        pub fn apply(c: *Self, call: *const Rt.OpCall, _: ?M.Result) void {
-            if (c.bug == .flips and call.op == .@"Op.Flip") c.ok = false;
-            if (@hasField(M.Operation, "Op.Pick") and call.op == .@"Op.Pick") c.picked += 1;
+        pub fn apply(c: *Self, comptime op: M.Operation, _: Rt.Call(op), _: ?M.ResultOf(op)) void {
+            if (c.bug == .flips and op == .@"Op.Flip") c.ok = false;
+            if (comptime is(op, "Op.Pick")) c.picked += 1;
         }
 
-        pub fn onProgress(c: *Self, _: *const Rt.OpCall, data: M.Progress) void {
-            if (@hasField(M.Operation, "Op.Push") and data == .@"Op.Push") c.progress += 1 + data.@"Op.Push".percent;
+        pub fn onProgress(c: *Self, comptime op: M.Operation, _: Rt.Call(op), data: M.ProgressOf(op)) void {
+            if (comptime is(op, "Op.Push")) c.progress += 1 + data.percent;
         }
 
-        pub fn edit(c: *Self, fields: M.Fields) void {
-            if (fields.F.title) |title| c.title = if (title.len == 0) "" else "set";
-            if (fields.F.amend) |amend| c.amend = amend;
+        pub fn edit(c: *Self, comptime form: M.Form, fields: M.FieldsOf(form)) void {
+            if (fields.title) |title| c.title = if (title.len == 0) "" else "set";
+            if (fields.amend) |amend| c.amend = amend;
+        }
+
+        /// Is `op` the operation called `name`? Not every machine here has it.
+        fn is(comptime op: M.Operation, comptime name: []const u8) bool {
+            return std.mem.eql(u8, @tagName(op), name);
         }
 
         // ---- the world ----

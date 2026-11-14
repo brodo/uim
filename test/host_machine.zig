@@ -85,12 +85,13 @@ pub const machine: uim.Machine = .{
             },
         },
     },
+    .subject = Subject,
     .operations = &.{
-        .{ .name = .@"Op.Save", .then = .to(.Saved), .request = N, .result = N, .subject = Subject },
-        .{ .name = .@"Op.Load", .then = .stay, .mode = .concurrent, .request = N, .result = N, .subject = Subject },
-        .{ .name = .@"Op.Push", .then = .stay, .mode = .detached, .cancellable = true, .request = N, .result = N, .subject = Subject, .progress = Step },
-        .{ .name = .@"Op.Copy", .then = .stay, .request = N, .result = N, .subject = Subject },
-        .{ .name = .@"Op.Bg", .then = .stay, .mode = .concurrent, .request = N, .result = N, .subject = Subject },
+        .{ .name = .@"Op.Save", .then = .to(.Saved), .request = N, .result = N, .subject = true },
+        .{ .name = .@"Op.Load", .then = .stay, .mode = .concurrent, .request = N, .result = N, .subject = true },
+        .{ .name = .@"Op.Push", .then = .stay, .mode = .detached, .cancellable = true, .request = N, .result = N, .subject = true, .progress = Step },
+        .{ .name = .@"Op.Copy", .then = .stay, .request = N, .result = N, .subject = true },
+        .{ .name = .@"Op.Bg", .then = .stay, .mode = .concurrent, .request = N, .result = N, .subject = true },
     },
     .tasks = &.{
         .{ .name = .Tick, .op = .@"Op.Bg" },

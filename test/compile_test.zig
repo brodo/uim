@@ -80,7 +80,9 @@ test "the unions of the hooks have a case for each view and operation" {
     try expectEqual(void, @FieldType(g.OpParams, "Op.Sync"));
     try expectEqual(t.Tagged, @FieldType(g.Request, "Op.Tag"));
     try expectEqual(t.Repo, @FieldType(g.Result, "Op.Tag"));
-    try expectEqual(void, @FieldType(g.Subject, "Op.Tag"));
+    try expectEqual(void, g.Subject); // the machine names no subject type
+    try expectEqual(t.Tagged, g.RequestOf(.@"Op.Tag"));
+    try expectEqual(t.Path, g.ViewParamsOf(.Detail));
     try expectEqual(void, @FieldType(g.ViewModel, "Detail"));
     try expectEqual(0, @typeInfo(g.Fields).@"union".field_names.len);
     try expectEqual(0, @typeInfo(g.Notification).@"union".field_names.len);

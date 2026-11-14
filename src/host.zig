@@ -106,8 +106,9 @@ pub fn Host(comptime M: type) type {
             op: M.Operation,
             /// The case of `op`.
             payload: M.Request,
-            /// What the request acts on, as the app core named it: the case of `op`.
-            subject: M.Subject,
+            /// What the request acts on, as the app core named it, for an
+            /// operation with a subject.
+            subject: ?M.Subject,
             /// Lives as long as the job. The outcome `run` returns is allocated here.
             arena: Allocator,
             io: Io,
@@ -176,28 +177,14 @@ pub fn Host(comptime M: type) type {
                 cancel: *const fn (*anyopaque, *Job) void,
             };
 
-            /// Wraps a pointer to an implementation. It declares
-            /// `run(job: *Job) !Outcome`, and may declare
-            /// `cancel(job: *Job) void`. An error from `run` is the error
-            /// `Internal` of the operation; `error.Canceled` is the error
-            /// `Cancelled`, and the error of `job.fail` the error it was given.
-            pub fn of(impl: anytype) Executor {
-                const T = @typeInfo(@TypeOf(impl)).pointer.child;
-                const Wrap = struct {
-                    fn runJob(p: *anyopaque, job: *Job) Outcome {
-                        return implOf(T, p).run(job) catch |e| job.failed(e);
-                    }
-                    const vtable: VTable = .{ .run = runJob, .cancel = cancelOf(T) };
-                };
-                return .{ .ptr = impl, .vtable = &Wrap.vtable };
-            }
-
             /// Wraps a pointer to an implementation of the operation `op`. It
-            /// declares `run(job: *Job, request: Request) !Result`, with the
-            /// types of `op`'s cases of `M.Request` and `M.Result`, `void`
-            /// for one the operation doesn't declare, and may declare
-            /// `cancel(job: *Job) void`. Errors are those of `of`. Routed to
-            /// another operation, it fails the request as `Internal`.
+            /// declares `run(job: *Job, request: M.RequestOf(op)) !M.ResultOf(op)`,
+            /// `void` for a type the operation doesn't declare, and may
+            /// declare `cancel(job: *Job) void`. An error from `run` is the
+            /// error `Internal` of the operation; `error.Canceled` is the
+            /// error `Cancelled`, and the error of `job.fail` the error it
+            /// was given. Routed to another operation, it fails the request
+            /// as `Internal`.
             pub fn typed(comptime op: M.Operation, impl: anytype) Executor {
                 const T = @typeInfo(@TypeOf(impl)).pointer.child;
                 const name = @tagName(op);
@@ -373,7 +360,7 @@ pub fn Host(comptime M: type) type {
             const d = host.draft();
             d.post(.{ .send = .{
                 .action = action,
-                .payload = must(typed.clone(d.arena, payload)),
+                .payload = typed.clone(d.arena, payload),
                 .revision = revision,
             } });
         }
@@ -381,20 +368,20 @@ pub fn Host(comptime M: type) type {
         /// Reports edited form fields.
         pub fn edit(host: *Self, fields: M.Fields, revision: ?u64) void {
             const d = host.draft();
-            d.post(.{ .edit = .{ .fields = must(typed.clone(d.arena, fields)), .revision = revision } });
+            d.post(.{ .edit = .{ .fields = typed.clone(d.arena, fields), .revision = revision } });
         }
 
         /// Reports the outcome of a shell effect: a result of the case of
         /// the request's operation, or an error.
         pub fn resolve(host: *Self, request_id: u64, outcome: Outcome) void {
             const d = host.draft();
-            d.post(.{ .resolve = .{ .id = request_id, .outcome = must(typed.clone(d.arena, outcome)) } });
+            d.post(.{ .resolve = .{ .id = request_id, .outcome = typed.clone(d.arena, outcome) } });
         }
 
         /// Reports progress of a request in flight: the case of its operation.
         pub fn progress(host: *Self, request_id: u64, data: M.Progress) void {
             const d = host.draft();
-            d.post(.{ .progress = .{ .id = request_id, .data = must(typed.clone(d.arena, data)) } });
+            d.post(.{ .progress = .{ .id = request_id, .data = typed.clone(d.arena, data) } });
         }
 
         /// Asks to cancel a request in flight. Its executor is told.
@@ -405,7 +392,7 @@ pub fn Host(comptime M: type) type {
         /// Reports a change from outside, such as a file watcher.
         pub fn notify(host: *Self, notification: M.Notification) void {
             const d = host.draft();
-            d.post(.{ .notify = must(typed.clone(d.arena, notification)) });
+            d.post(.{ .notify = typed.clone(d.arena, notification) });
         }
 
         /// Starts a background task. Nothing is reported if it can't start now.
@@ -526,13 +513,9 @@ pub fn Host(comptime M: type) type {
 
         fn answer(host: *Self, q: *const Query) ?Window {
             const rt = host.runtime;
-            const failed_before = rt.status == .failed;
             // The caller waits, so its arena is this thread's to use.
-            const items = rt.slice(q.arena, q.list, q.offset, q.limit, q.revision);
-            // Items of another list fail the machine.
-            if (!failed_before and rt.status == .failed)
-                host.options.onEvent(host.options.ctx, .{ .failed = rt.failed });
-            return .{ .items = items orelse return null, .view = rt.top().?.view };
+            const items = rt.slice(q.arena, q.list, q.offset, q.limit, q.revision) orelse return null;
+            return .{ .items = items, .view = rt.top().?.view };
         }
 
         // ---- requests ----
@@ -592,8 +575,8 @@ pub fn Host(comptime M: type) type {
                 .arena_state = .init(host.gpa),
             };
             job.arena = job.arena_state.allocator();
-            job.payload = must(typed.clone(job.arena, request.payload));
-            job.subject = must(typed.clone(job.arena, request.subject));
+            job.payload = typed.clone(job.arena, request.payload);
+            job.subject = typed.clone(job.arena, request.subject);
             must(host.jobs.put(host.gpa, job.id, job));
             return job;
         }

@@ -56,6 +56,8 @@ pub const M = uim.Compiled(machine);
 - `other_errors` (optional): The errors without data and without a route of their own (section 5.4)
 - `notifications` (optional): The type of the data of each kind of `notify` (section 7.2)
 - `forms` (optional): The type of the fields an edit of each form sends, a struct (section 8)
+- `subject` (optional): The type of what a request acts on, one for the whole machine
+  (section 5)
 
 ### 1.1 Syntax
 
@@ -98,8 +100,8 @@ pub const SyncStatus = enum { idle, busy };
 
 - **Naming types.** Where the machine has a value, it names the type of it: the live state, a
   view's `params`, `view_model` and `lists`, an action's `payload`, an operation's `params`,
-  `request`, `result`, `subject` and `progress`, and the types of `error_data`, `notifications`
-  and `forms`. The live state, params, view models, payloads and the fields of forms are
+  `request`, `result` and `progress`, the machine's `subject`, and the types of `error_data`,
+  `notifications` and `forms`. The live state, params, view models, payloads and the fields of forms are
   structs; the others may also be enums.
 - **What crosses the C ABI** is a type the ABI can lay out: `[]const u8` (a string), an int of
   8, 16, 32 or 64 bits, `f32` and `f64`, `bool`, an enum, a struct of these, `[]const T` and
@@ -175,8 +177,8 @@ always a main view. Showing a view changes the stack according to its kind:
   on top whose rank is the same or higher, then opens on top. So a menu can open over a foldout,
   while a second foldout replaces the first
 
-For each view opened or closed the runtime calls the app core's `on_open(frame)` and
-`on_close(frame)`. The core uses these to set up and discard per-view state, such as a dialog's form.
+For each view opened or closed the runtime calls the app core's `on_open(view, params)` and
+`on_close(view, params)`. The core uses these to set up and discard per-view state, such as a dialog's form.
 
 ### 3.1 Actions
 
@@ -289,15 +291,16 @@ another device.
 },
 ```
 
-The app core builds a view model for the top view, `view_model(frame)`, and the shell renders
-it. `view_model` is its type, a struct like `params`; `NotesModel` is in the example of section
+The app core builds a view model for the top view, `view_model(view, params, running)`, and the
+shell renders it. `view_model` is its type, a struct like `params`; `NotesModel` is in the example of section
 1.2. A view model carries only the first part of a long list; the shell reads the rest with
 `slice(list, offset, limit)`, which returns the items in that window. `lists` names those lists
 and gives the type of their items.
 
-- **Checking.** The view model and the items are typed, so Zig's compiler checks what the app
-  core builds. What a type can't say is which view or list a value is for: a view model of
-  another view, or items of another list, fail the machine: `Failed` with the reason `internal`.
+- **Checking.** The view model and the items are typed, and the app core builds them in a hook
+  that is called for one view, or one list of it, known at compile time (section 10). So Zig's
+  compiler checks what the app core builds: a view model of another view, or items of another
+  list, don't compile.
 - **Lists.** `slice` for a list that the top view doesn't name in `lists` returns nothing, as
   does one the app core has no items for. The machine doesn't change.
 - **One item type per name.** A list has the same item type in every view that names it
@@ -338,9 +341,9 @@ state, the top view, the action's context, the current action's payload and the 
 },
 ```
 
-The runtime is pure, so it doesn't run operations itself. When it reaches one, it builds an
-`OpCall` (the operation name, the user's action, its payload, the operation's params, and the
-view stack) and hands it to the app core. The app core turns it into **one effect request**, or
+The runtime is pure, so it doesn't run operations itself. When it reaches one, it builds a
+call (the operation, the user's action, its payload, the operation's params, the form the
+action submitted, and the view stack) and hands it to the app core. The app core turns it into **one effect request**, or
 into none:
 - **One request.** Whoever drives the runtime runs it and reports back with `resolve(id, …)`.
   What the machine does meanwhile depends on the operation's `mode` (section 5.2).
@@ -364,7 +367,7 @@ The executor's result goes to the app core's reducer, which updates the model th
 
   If none exists, the session fails with `Failed` and the reason `no_error_route`, because that's
   a bug in the machine. `Failed` has a reason and a cause; the other reasons are `internal`
-  (the app core broke its contract), `no_view` and `loop`. An
+  (a view that may not be shown has no view below it, or a param is missing), `no_view` and `loop`. An
   unexpected crash in an executor is routed as the error `Internal`.
 - **The error itself**, `{name, cause}`, is attached to every `Shown` event until the user's
   next accepted action clears it. A dialog that a failure leads to, such as `ErrorDialog`,
@@ -381,17 +384,19 @@ The executor's result goes to the app core's reducer, which updates the model th
   fails it with the error `Cancelled`, which is routed like any other error
 - `request`: The type of the request's payload, which the app core builds
 - `result`: The type of a successful result
-- `subject`: The type of the request's subject, what it acts on (section 10). Without it the
-  request has none
+- `subject`: `true` means the request names what it acts on (section 10): a value of the
+  machine's `subject` type. Without it the request has none
 - `progress`: The type of the data a progress report of its request carries. Without it a
   report carries none
 
-A request, a result, a subject or progress data of another operation than the one it is for is
-what a type can't rule out: a request or a result is then the error `Internal` of the
-operation, a subject fails the machine, and a progress report is `Rejected`.
+The app core builds a request and reads a result in hooks that are called for one operation
+with its types (section 10), so the request or the result of another operation doesn't
+compile there. A driver hands a result and progress data in from outside: a result of another
+operation than the request's is the error `Internal` of the operation, and such a progress
+report is `Rejected`.
 
-Any request in flight can report `progress(id, data)`, which the app core folds into its view
-models. `progress`, `cancel` and `resolve` for a request that is no longer in flight are
+Any request in flight can report `progress(id, data)`. The runtime keeps the latest data with
+the request, where the app core's view models read it. `progress`, `cancel` and `resolve` for a request that is no longer in flight are
 ignored; for an id the runtime never handed out they are `Rejected`.
 
 ### 5.1 Tasks
@@ -609,6 +614,7 @@ such as `views.Home.actions.open: reaches Item without its required params: id`:
   main view.
 - `valid_form` is used on a view without a form or on a global action, or a name of `forms`
   isn't a field of the state's `forms`.
+- An operation has `subject = true` and the machine names no `subject` type.
 - `then` is used on an action whose `do` isn't an operation.
 - A view other than a main view has no actions.
 - `error_data` declares an error the runtime raises itself (section 5.3).
@@ -633,7 +639,8 @@ These are the events the runtime produces, in the reference runtime's names:
   view changed, was shown again, or its data changed. Render `view_model` (section 3.4) and enable
   exactly `actions`. `revision` changes whenever the view stack changes. `busy` names the blocking operation
   the machine waits for; then `actions` holds at most actions that quit. `running` lists every
-  request in flight with its `mode`, `cancellable` and `cancelling`
+  request in flight with its `mode`, `cancellable`, `cancelling`, its subject and the data of
+  its latest progress report
 - `Waiting`: The machine waits for a blocking request and no view is open yet, as it can at
   `start`. There is nothing to show
 - `Rejected(message, reason, detail)`: The message was refused and nothing ran. It is the one
@@ -659,8 +666,8 @@ These are the events the runtime produces, in the reference runtime's names:
 - `Finished`: `quit` was reached
 - `Failed(error, cause)`: The machine is broken: an error with no route, a view opened with a param
   of the wrong type, more than 1000 steps through routes and operations in one message (also when
-  an error route leads back to the operation that failed), a view whose `requires` doesn't hold
-  with no view below it to go back to, or an app core that broke its contract (below). Every later
+  an error route leads back to the operation that failed), or a view whose `requires` doesn't hold
+  with no view below it to go back to. Every later
   message returns the same event
 
 The runtime has this API:
@@ -702,33 +709,49 @@ the same views doesn't change the revision.
 The project supplies an `App` with these hooks; none of them may do IO, and none can fail. When
 memory runs out, the runtime aborts, so a hook allocates with `uim.must` and returns its value.
 `prepare` fails its operation by returning an error of the machine, and `slice` returns nothing
-for a list the view doesn't have. A view model, a subject or the items of a list that are those of another
-view, operation or list fail the machine: `Failed` with the reason `internal`.
+for a list the app core has no items for.
+
+**Typed per case.** A hook that is about an operation, a view, a list, a form or a notification
+kind is called for one of them, known at compile time, with the types the machine names for
+it: the params, the request, the result and the progress data of that operation, the params
+and the view model of that view, the items of that list, the fields of that form. The app core
+never names a case of a union, so a request, a result, a view model or an item of another
+operation, view or list doesn't compile. A hook with a `switch` on its operation or view only
+compiles the branch of each one.
 
 Calls and requests:
-- A call carries the id of the request it makes (`call.id`), so the app core can keep what it
-  knows about a request under that id.
+- A call carries the id of the request it makes (`call.id`), the form its action submitted
+  (`call.form`: the form of the view the action was sent in, for an action with `valid_form`;
+  only the first operation the action runs has it), and, once the request is made, its
+  subject (`call.subject`).
 - Every call that `prepare` built a request for ends in exactly one `apply` or `apply_error`. A
   concurrent request that a newer one replaced ends with the error `Superseded`.
-- `subject(call)` says what the request acts on, for example which notebook. The runtime
-  passes it on as `request.subject` and doesn't read it; its type is the operation's `subject`
-  (section 5). An executor acts on the subject and never on whatever is current when the
-  request reaches it.
+- `subject(op, call)` says what the request acts on, for example which notebook, for an
+  operation with `subject = true`. The runtime passes it on as `request.subject` and doesn't
+  read it; its type is the machine's `subject` (section 1). An executor acts on the subject
+  and never on whatever is current when the request reaches it.
+- `running` is the list of the requests in flight, each with its id, operation, task, mode,
+  subject and latest progress data. The runtime keeps it; `state` and `view_model` are handed
+  it, so the app core keeps no table of its own.
+- The live state is built once per message, and again after a hook that can change the model
+  (`prepare`, `apply`, `apply_error`, `on_progress`, `edit`, `on_open`, `on_close`,
+  `on_external`) or when the requests in flight change. `state`, `view_model` and `slice`
+  must not change the model.
 
 The hooks:
-- `state()`
-- `prepare(call)`
-- `subject(call)`
+- `state(running)`
+- `prepare(op, call)`: a request of the operation's type, none, or an error
+- `subject(op, call)`
 - `edit(form, fields)`
-- `apply(call, result)`
-- `apply_error(call, error)`
-- `view_model(frame)`
-- `on_open(frame)`
-- `on_close(frame)`
+- `apply(op, call, result)`
+- `apply_error(op, call, error)`
+- `view_model(view, params, running)`
+- `on_open(view, params)`
+- `on_close(view, params)`
 - `on_external(kind, data)`
-- `on_progress(call, data)`
-- `slice(frame, list, offset, limit)`: the items of the window, as a list, or nothing if the
-  view has no such list
+- `on_progress(op, call, data)`
+- `slice(view, list, params, offset, limit)`: the items of the window, as a list, or nothing
+  if the app core has none
 
 The [Zig library](../README.md) implements this contract in Zig names. Over its C ABI every
 value with a type is the C struct of its type: the params and the view model of a view, the

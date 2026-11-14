@@ -269,62 +269,71 @@ const Core = struct {
     arena: Allocator,
     last: ?[]const u8 = null,
 
-    pub fn state(_: *Core, _: Allocator) t.State {
+    pub fn state(_: *Core, _: Allocator, _: []const Rt.Running) t.State {
         return .{};
     }
 
-    /// Keeps the value of `u`'s case as text, or nothing for a case without a type.
-    fn keep(c: *Core, u: anytype) void {
-        switch (u) {
-            inline else => |x| c.last = if (@TypeOf(x) == void) null else uim.must(text(c.arena, x)),
-        }
+    /// Keeps `x` as text, or nothing for a value without a type.
+    fn keep(c: *Core, x: anytype) void {
+        c.last = if (@TypeOf(x) == void) null else uim.must(text(c.arena, x));
     }
 
-    pub fn prepare(_: *Core, _: Allocator, call: *const Rt.OpCall) Rt.Prepared {
+    pub fn prepare(_: *Core, _: Allocator, comptime op: g.Operation, call: Rt.Call(op)) Rt.Prepared(op) {
         // The fields of the payload's case, by name.
         var fields: g.Context = .{};
         uim.typed.merge(&fields, call.payload);
-        return .{ .request = uim.typed.pickCase(g.Request, call.op, fields).? };
+        return .{ .request = uim.typed.pick(g.RequestOf(op), fields).? };
     }
 
-    pub fn apply(c: *Core, _: *const Rt.OpCall, result: ?g.Result) void {
+    pub fn apply(c: *Core, comptime op: g.Operation, _: Rt.Call(op), result: ?g.ResultOf(op)) void {
         c.keep(result.?);
     }
 
-    pub fn applyError(c: *Core, _: *const Rt.OpCall, err: Rt.OpError) void {
-        if (err.data) |data| c.keep(data) else c.last = null;
+    pub fn applyError(c: *Core, comptime op: g.Operation, _: Rt.Call(op), err: Rt.OpError) void {
+        if (err.data) |data| switch (data) {
+            inline else => |of_error| c.keep(of_error),
+        } else c.last = null;
     }
 
-    /// Op.Pick acts on a path; the other operations name no subject.
-    pub fn subject(_: *Core, _: Allocator, call: *const Rt.OpCall) g.Subject {
-        switch (call.op) {
-            .@"Op.Pick" => return .{ .@"Op.Pick" = .{ .path = "here" } },
-            inline else => |op| return @unionInit(g.Subject, @tagName(op), {}),
-        }
+    /// Op.Pick acts on a path; the other operations have no subject.
+    pub fn subject(_: *Core, _: Allocator, comptime op: g.Operation, _: Rt.Call(op)) g.Subject {
+        return .{ .path = "here" };
     }
 
-    pub fn viewModel(c: *Core, _: Allocator, frame: Rt.Frame) g.ViewModel {
-        switch (frame.view) {
-            inline else => |view| return @unionInit(g.ViewModel, @tagName(view), .{ .last = c.last }),
-        }
+    pub fn viewModel(
+        c: *Core,
+        _: Allocator,
+        comptime view: g.View,
+        _: g.ViewParamsOf(view),
+        _: []const Rt.Running,
+    ) g.ViewModelOf(view) {
+        return .{ .last = c.last };
     }
 
     /// The items `item<n>` from `offset` on, each with the tag `t`.
-    pub fn slice(_: *Core, a: Allocator, _: Rt.Frame, _: g.List, offset: usize, limit: usize) ?[]const g.Item {
-        const items = uim.must(a.alloc(g.Item, limit));
-        for (items, offset..) |*item, number| item.* = .{ .items = .{
+    pub fn slice(
+        _: *Core,
+        a: Allocator,
+        comptime view: g.View,
+        comptime list: g.List,
+        _: g.ViewParamsOf(view),
+        offset: usize,
+        limit: usize,
+    ) ?[]const g.ItemOf(list) {
+        const items = uim.must(a.alloc(g.ItemOf(list), limit));
+        for (items, offset..) |*item, number| item.* = .{
             .name = uim.must(a.print("item{d}", .{number})),
             .tags = &.{"t"},
             .size = if (number % 2 == 0) @intCast(number) else null,
-        } };
+        };
         return items;
     }
 
-    pub fn onExternal(c: *Core, notification: g.Notification) void {
-        c.keep(notification);
+    pub fn onExternal(c: *Core, comptime kind: g.NotificationKind, data: g.NotificationOf(kind)) void {
+        c.keep(data);
     }
 
-    pub fn edit(c: *Core, fields: g.Fields) void {
+    pub fn edit(c: *Core, comptime form: g.Form, fields: g.FieldsOf(form)) void {
         c.keep(fields);
     }
 };

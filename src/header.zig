@@ -118,7 +118,7 @@ pub fn write(comptime M: type, prefix: []const u8, w: *Writer) Writer.Error!void
             try w.print("    {s}_OP_{s} = {d}, /* payload: ", .{ upper, comptime ident(@tagName(o.name)), i });
             try h.pointee(o.request);
             try w.writeAll("; subject: ");
-            try h.pointee(o.subject);
+            try h.pointee(if (o.subject) d.subject else null);
             try w.writeAll("; result: ");
             try h.pointee(o.result);
             try w.writeAll(" */\n");

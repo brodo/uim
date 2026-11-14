@@ -495,7 +495,7 @@ pub fn Simulation(comptime M: type) type {
             fn begin(sim: *Simulator, step: Step) Allocator.Error!void {
                 const a = sim.record.allocator();
                 sim.defers = .empty;
-                try sim.steps.append(a, .{ .step = try typed.clone(a, step) });
+                try sim.steps.append(a, .{ .step = typed.clone(a, step) });
             }
 
             /// Whether the request that was just handed out stays in flight.
@@ -570,7 +570,7 @@ pub fn Simulation(comptime M: type) type {
                 h.* = .{ .arena = .init(sim.gpa), .request = undefined };
                 errdefer sim.freeHeld(h);
                 const copy = try h.arena.allocator().create(Request);
-                copy.* = try typed.clone(h.arena.allocator(), r.*);
+                copy.* = typed.clone(h.arena.allocator(), r.*);
                 h.request = copy;
                 return h;
             }
@@ -1000,7 +1000,7 @@ pub fn Simulation(comptime M: type) type {
                     .shown => |s| {
                         try sim.remember(s);
                         const copy = try sim.scratch.allocator().create(Shown);
-                        copy.* = try typed.clone(sim.scratch.allocator(), s.*);
+                        copy.* = typed.clone(sim.scratch.allocator(), s.*);
                         return copy;
                     },
                     .failed => |f| return sim.violate("the machine failed: {t} — {s}", .{ f.reason, f.cause }),
@@ -1015,7 +1015,7 @@ pub fn Simulation(comptime M: type) type {
             }
 
             fn liveState(sim: *Simulator) Rt.State {
-                return sim.rt.app.vtable.state(sim.scratch.allocator(), sim.rt.app.ptr);
+                return sim.rt.state().*;
             }
 
             fn check(sim: *Simulator, shown: ?*const Shown) Err!void {

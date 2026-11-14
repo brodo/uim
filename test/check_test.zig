@@ -106,6 +106,12 @@ test "the parts of a machine fit" {
     comptime var own = machineOf(&.{home(&.{})}, &.{});
     own.error_data = comptime &.{.{ .name = .Cancelled, .type = Id }};
     try expectProblem(own, "error_data.Cancelled: the runtime raises this error itself, without data");
+    try expectProblem(
+        machineOf(&.{home(&.{.{ .name = .run, .do = .to(.@"Op.X") }})}, &.{
+            .{ .name = .@"Op.X", .then = .stay, .subject = true },
+        }),
+        "operations.Op.X: it has a subject, but the machine names no subject type",
+    );
     comptime var with_form = home(&.{.{ .name = .submit, .do = .stay, .valid_form = true }});
     with_form.form = .F;
     comptime var fine = machineOf(&.{with_form}, &.{});

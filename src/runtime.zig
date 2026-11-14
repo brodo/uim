@@ -14,6 +14,12 @@
 //! runtime aborts, as the host does: no message and no hook returns
 //! `OutOfMemory`.
 //!
+//! Types: the runtime stores the values of a machine in its unions, one case
+//! per view, operation, form or list. A hook of the app core never sees one:
+//! it is called for a view, an operation, a form or a list that is known at
+//! compile time, with the types of that case. A driver hands a union in, with
+//! `resolve`, `progress`, `edit` and `notify`, and the runtime checks its case.
+//!
 //! Who owns a value: a request in flight owns one copy of the context and
 //! the payload of the action behind it, which its call, its `then` and its
 //! error routes read. An open view owns its params, and a view that closes
@@ -37,7 +43,8 @@ pub const Failed = struct {
     cause: []const u8,
 
     pub const Reason = enum(u32) {
-        /// The app core broke its contract.
+        /// The app core and the machine disagree: a view that may not be
+        /// shown has no view below it, or a param is missing.
         internal = 0,
         /// A target that needs an open view was reached with none open.
         no_view = 1,
@@ -81,7 +88,7 @@ pub const RejectedReason = enum(u32) {
     unreadable = 12,
 };
 
-/// The app core broke its contract where no operation can take the blame.
+/// The app core and the machine disagree where no operation can take the blame.
 const Broken = error{Broken};
 
 /// `result`, or the end of the process if memory ran out.
@@ -132,13 +139,16 @@ pub fn Runtime(comptime M: type) type {
 
         /// The context of an operation: which one, the user action behind it,
         /// and where it happened. For a background task `action` is null and
-        /// `task` names the task. `id` is the id of the request the call
-        /// makes, if it makes one.
+        /// `task` names the task. `form` is the form the action submitted:
+        /// that of the view it was sent in, for an action that needs a valid
+        /// form; only the first operation the action runs has it. `id` is
+        /// the id of the request the call makes, if it makes one.
         pub const OpCall = struct {
             op: M.Operation,
             action: ?M.Action,
             payload: M.Payload,
             params: M.OpParams,
+            form: ?M.Form = null,
             view: ?M.View,
             stack: []const M.View,
             task: ?M.Task = null,
@@ -146,14 +156,34 @@ pub fn Runtime(comptime M: type) type {
             id: u64,
         };
 
+        /// The call of the operation `op` as a hook of the app core gets it:
+        /// what an `OpCall` holds, with the params of `op`. `subject` is what
+        /// its request acts on: null before the request is made, for a call
+        /// that makes none, and for an operation without a subject.
+        pub fn Call(comptime op: M.Operation) type {
+            return struct {
+                action: ?M.Action,
+                payload: M.Payload,
+                params: M.OpParamsOf(op),
+                form: ?M.Form,
+                view: ?M.View,
+                stack: []const M.View,
+                task: ?M.Task,
+                mode: m.Mode,
+                id: u64,
+                subject: ?M.Subject,
+            };
+        }
+
         /// One effect request. `call` says which operation it is for, under
-        /// which id and in which mode. The app core builds `payload`;
-        /// `subject` is what the request acts on, as the app core named it.
+        /// which id and in which mode. The app core builds `payload`, the
+        /// case of the call's operation; `subject` is what the request acts
+        /// on, as the app core named it, for an operation with a subject.
         pub const Request = struct {
             call: OpCall,
             payload: M.Request,
             cancellable: bool,
-            subject: M.Subject,
+            subject: ?M.Subject,
 
             /// The outcome never navigates: a concurrent operation, or a task.
             pub fn background(r: *const Request) bool {
@@ -161,13 +191,22 @@ pub fn Runtime(comptime M: type) type {
             }
         };
 
-        /// What `App.prepare` makes of an operation.
-        pub const Prepared = union(enum) {
-            /// One effect request with this payload, the case of the call's operation.
+        /// What the `prepare` hook makes of the operation `op`.
+        pub fn Prepared(comptime op: M.Operation) type {
+            return union(enum) {
+                /// One effect request with this payload.
+                request: M.RequestOf(op),
+                /// No IO needed; the runtime calls `apply` with no result at once.
+                none,
+                /// Fail before any request, e.g. `Form.Invalid`.
+                fail: OpError,
+            };
+        }
+
+        /// What a `prepare` hook made, with the request as the runtime stores it.
+        const Made = union(enum) {
             request: M.Request,
-            /// No IO needed; the runtime calls `App.apply` with no result at once.
             none,
-            /// Fail before any request, e.g. `Form.Invalid`.
             fail: OpError,
         };
 
@@ -185,6 +224,10 @@ pub fn Runtime(comptime M: type) type {
             task: ?M.Task,
             cancellable: bool,
             cancelling: bool,
+            /// What the request acts on, for an operation with a subject.
+            subject: ?M.Subject,
+            /// The data of its latest progress report: the case of `op`.
+            progress: ?M.Progress,
         };
 
         /// The top view changed, was shown again, or its data changed. Render
@@ -246,14 +289,16 @@ pub fn Runtime(comptime M: type) type {
             ptr: *anyopaque,
             vtable: *const VTable,
 
+            /// The hooks on the runtime's unions. `of` builds them from the
+            /// typed hooks of an implementation.
             pub const VTable = struct {
-                state: *const fn (Allocator, *anyopaque) State,
-                prepare: *const fn (Allocator, *anyopaque, *const OpCall) Prepared,
+                state: *const fn (Allocator, *anyopaque, []const Running) State,
+                prepare: *const fn (Allocator, *anyopaque, *const OpCall) Made,
                 subject: *const fn (Allocator, *anyopaque, *const OpCall) M.Subject,
-                apply: *const fn (*anyopaque, *const OpCall, ?M.Result) void,
-                applyError: *const fn (*anyopaque, *const OpCall, OpError) void,
-                onProgress: *const fn (*anyopaque, *const OpCall, M.Progress) void,
-                viewModel: *const fn (Allocator, *anyopaque, Frame) M.ViewModel,
+                apply: *const fn (*anyopaque, *const OpCall, ?M.Subject, ?M.Result) void,
+                applyError: *const fn (*anyopaque, *const OpCall, ?M.Subject, OpError) void,
+                onProgress: *const fn (*anyopaque, *const OpCall, ?M.Subject, M.Progress) void,
+                viewModel: *const fn (Allocator, *anyopaque, Frame, []const Running) M.ViewModel,
                 slice: *const fn (Allocator, *anyopaque, Frame, M.List, usize, usize) ?[]const M.Item,
                 edit: *const fn (*anyopaque, M.Fields) void,
                 onOpen: *const fn (*anyopaque, Frame) void,
@@ -261,59 +306,123 @@ pub fn Runtime(comptime M: type) type {
                 onExternal: *const fn (*anyopaque, M.Notification) void,
             };
 
-            /// Wraps a pointer to an implementation. It declares:
-            /// - `state(arena) State`: the live state the conditions read.
-            /// - `prepare(arena, call) Prepared`: the request for an operation. It may be left
-            ///   out if no operation has a request type; every operation then makes an empty request.
-            /// - `subject(arena, call) M.Subject`: what the request acts on. It may be left out if
-            ///   no operation has a subject type.
-            /// - `viewModel(arena, frame) M.ViewModel`: what the shell renders. It may be left out
-            ///   if no view has a view model type.
+            /// Wraps a pointer to an implementation. Each hook that is about
+            /// an operation, a view, a list, a form or a notification kind
+            /// takes it as a `comptime` parameter and is called with the
+            /// types of that one: `M.OpParamsOf(op)` in `Call(op)`,
+            /// `M.RequestOf(op)` in `Prepared(op)`, `M.ResultOf(op)`,
+            /// `M.ProgressOf(op)`, `M.ViewParamsOf(view)`, `M.ViewModelOf(view)`,
+            /// `M.ItemOf(list)`, `M.FieldsOf(form)` and `M.NotificationOf(kind)`,
+            /// each `void` for one without a type. `running` are the requests
+            /// in flight. The implementation declares:
+            /// - `state(arena, running) State`: the live state the conditions read.
+            /// - `prepare(arena, comptime op, call: Call(op)) Prepared(op)`: the request for an
+            ///   operation. It may be left out if no operation has a request type; every
+            ///   operation then makes an empty request.
+            /// - `subject(arena, comptime op, call: Call(op)) M.Subject`: what the request acts
+            ///   on, asked for an operation with a subject. It may be left out if there is none.
+            /// - `viewModel(arena, comptime view, params, running) M.ViewModelOf(view)`: what the
+            ///   shell renders. It may be left out if no view has a view model type.
             /// And any of:
-            /// - `apply(call, result) void`, `applyError(call, err) void`: the reducers. The
-            ///   result is null for a call that made no request.
-            /// - `onProgress(call, data) void`, `edit(fields) void`, `onExternal(notification) void`.
-            /// - `slice(arena, frame, list, offset, limit) ?[]const M.Item`: a window of a long
-            ///   list, or null if the view has no such list. Default: null.
-            /// - `onOpen(frame) void`, `onClose(frame) void`: set up and discard per-view state.
+            /// - `apply(comptime op, call: Call(op), result: ?M.ResultOf(op)) void`,
+            ///   `applyError(comptime op, call: Call(op), err) void`: the reducers. The result
+            ///   is null for a call that made no request.
+            /// - `onProgress(comptime op, call: Call(op), data: M.ProgressOf(op)) void`.
+            /// - `edit(comptime form, fields: M.FieldsOf(form)) void`.
+            /// - `onExternal(comptime kind, data: M.NotificationOf(kind)) void`.
+            /// - `slice(arena, comptime view, comptime list, params, offset, limit) ?[]const M.ItemOf(list)`:
+            ///   a window of a long list of the view, or null if the app core has none.
+            ///   Default: null.
+            /// - `onOpen(comptime view, params) void`, `onClose(comptime view, params) void`:
+            ///   set up and discard per-view state.
             pub fn of(impl: anytype) App {
                 const T = @typeInfo(@TypeOf(impl)).pointer.child;
                 comptime {
                     if (!@hasDecl(T, "state")) @compileError(@typeName(T) ++ " has no `state` hook");
-                    const typed_hooks = .{ "prepare", "subject", "viewModel" };
-                    for (typed_hooks, .{ M.Request, M.Subject, M.ViewModel }) |hook_name, U| {
+                    for (.{ "prepare", "viewModel" }, .{ M.Request, M.ViewModel }) |hook_name, U| {
                         if (@hasDecl(T, hook_name) or allVoid(U)) continue;
                         @compileError(@typeName(T) ++ " has no `" ++ hook_name ++ "` hook for the machine's types");
                     }
+                    if (!@hasDecl(T, "subject")) for (tables.operations) |o| {
+                        if (o.subject) @compileError(@typeName(T) ++ " has no `subject` hook for " ++ o.name);
+                    };
                 }
                 const Wrap = struct {
                     fn self(p: *anyopaque) *T {
                         return @ptrCast(@alignCast(p));
                     }
-                    fn state(a: Allocator, p: *anyopaque) State {
-                        return self(p).state(a);
+                    fn callOf(comptime op: M.Operation, call: *const OpCall, subject_of: ?M.Subject) Call(op) {
+                        return .{
+                            .action = call.action,
+                            .payload = call.payload,
+                            .params = @field(call.params, @tagName(op)),
+                            .form = call.form,
+                            .view = call.view,
+                            .stack = call.stack,
+                            .task = call.task,
+                            .mode = call.mode,
+                            .id = call.id,
+                            .subject = subject_of,
+                        };
                     }
-                    fn prepare(a: Allocator, p: *anyopaque, call: *const OpCall) Prepared {
+                    fn stateHook(a: Allocator, p: *anyopaque, in_flight: []const Running) State {
+                        return self(p).state(a, in_flight);
+                    }
+                    fn prepare(a: Allocator, p: *anyopaque, call: *const OpCall) Made {
                         if (comptime !has_operations) unreachable;
-                        if (@hasDecl(T, "prepare")) return self(p).prepare(a, call);
-                        return .{ .request = voidCase(M.Request, call.op) };
+                        switch (call.op) {
+                            inline else => |op| {
+                                const name = @tagName(op);
+                                if (comptime !@hasDecl(T, "prepare"))
+                                    return .{ .request = @unionInit(M.Request, name, {}) };
+                                const prepared: Prepared(op) = self(p).prepare(a, op, callOf(op, call, null));
+                                return switch (prepared) {
+                                    .request => |request| .{ .request = @unionInit(M.Request, name, request) },
+                                    .none => .none,
+                                    .fail => |err| .{ .fail = err },
+                                };
+                            },
+                        }
                     }
                     fn subject(a: Allocator, p: *anyopaque, call: *const OpCall) M.Subject {
-                        if (comptime !has_operations) unreachable;
-                        return if (@hasDecl(T, "subject")) self(p).subject(a, call) else voidCase(M.Subject, call.op);
+                        if (comptime !has_operations or !@hasDecl(T, "subject")) unreachable;
+                        switch (call.op) {
+                            inline else => |op| {
+                                if (comptime !tables.operations[@backingInt(op)].subject) unreachable;
+                                return self(p).subject(a, op, callOf(op, call, null));
+                            },
+                        }
                     }
-                    fn apply(p: *anyopaque, call: *const OpCall, result: ?M.Result) void {
-                        if (@hasDecl(T, "apply")) self(p).apply(call, result);
+                    fn apply(p: *anyopaque, call: *const OpCall, subject_of: ?M.Subject, result: ?M.Result) void {
+                        if (comptime !has_operations or !@hasDecl(T, "apply")) return;
+                        switch (call.op) {
+                            inline else => |op| {
+                                const of_op: ?M.ResultOf(op) = if (result) |r| @field(r, @tagName(op)) else null;
+                                self(p).apply(op, callOf(op, call, subject_of), of_op);
+                            },
+                        }
                     }
-                    fn applyError(p: *anyopaque, call: *const OpCall, err: OpError) void {
-                        if (@hasDecl(T, "applyError")) self(p).applyError(call, err);
+                    fn applyError(p: *anyopaque, call: *const OpCall, subject_of: ?M.Subject, err: OpError) void {
+                        if (comptime !has_operations or !@hasDecl(T, "applyError")) return;
+                        switch (call.op) {
+                            inline else => |op| self(p).applyError(op, callOf(op, call, subject_of), err),
+                        }
                     }
-                    fn onProgress(p: *anyopaque, call: *const OpCall, data: M.Progress) void {
-                        if (@hasDecl(T, "onProgress")) self(p).onProgress(call, data);
+                    fn onProgress(p: *anyopaque, call: *const OpCall, subject_of: ?M.Subject, data: M.Progress) void {
+                        if (comptime !has_operations or !@hasDecl(T, "onProgress")) return;
+                        switch (data) {
+                            inline else => |of_op, op| self(p).onProgress(op, callOf(op, call, subject_of), of_op),
+                        }
                     }
-                    fn viewModel(a: Allocator, p: *anyopaque, frame: Frame) M.ViewModel {
-                        if (@hasDecl(T, "viewModel")) return self(p).viewModel(a, frame);
-                        return voidCase(M.ViewModel, frame.view);
+                    fn viewModel(a: Allocator, p: *anyopaque, frame: Frame, in_flight: []const Running) M.ViewModel {
+                        switch (frame.params) {
+                            inline else => |params, view| {
+                                const name = @tagName(view);
+                                if (comptime !@hasDecl(T, "viewModel")) return @unionInit(M.ViewModel, name, {});
+                                const model: M.ViewModelOf(view) = self(p).viewModel(a, view, params, in_flight);
+                                return @unionInit(M.ViewModel, name, model);
+                            },
+                        }
                     }
                     fn sliceHook(
                         a: Allocator,
@@ -323,23 +432,51 @@ pub fn Runtime(comptime M: type) type {
                         offset: usize,
                         limit: usize,
                     ) ?[]const M.Item {
-                        if (@hasDecl(T, "slice")) return self(p).slice(a, frame, list, offset, limit);
-                        return null;
+                        if (comptime !@hasDecl(T, "slice")) return null;
+                        switch (frame.params) {
+                            inline else => |params, view| {
+                                // Only a list the view declares is asked for.
+                                inline for (comptime tables.views[@backingInt(view)].lists) |index| {
+                                    const of_view = comptime toEnum(M.List, index);
+                                    if (list == of_view) {
+                                        const items: []const M.ItemOf(of_view) =
+                                            self(p).slice(a, view, of_view, params, offset, limit) orelse return null;
+                                        const out = must(a.alloc(M.Item, items.len));
+                                        for (out, items) |*item, from|
+                                            item.* = @unionInit(M.Item, @tagName(of_view), from);
+                                        return out;
+                                    }
+                                }
+                                return null;
+                            },
+                        }
                     }
                     fn editHook(p: *anyopaque, fields: M.Fields) void {
-                        if (@hasDecl(T, "edit")) self(p).edit(fields);
+                        if (comptime noCase(M.Fields) or !@hasDecl(T, "edit")) return;
+                        switch (fields) {
+                            inline else => |of_form, form| self(p).edit(form, of_form),
+                        }
                     }
                     fn onOpen(p: *anyopaque, frame: Frame) void {
-                        if (@hasDecl(T, "onOpen")) self(p).onOpen(frame);
+                        if (comptime !@hasDecl(T, "onOpen")) return;
+                        switch (frame.params) {
+                            inline else => |params, view| self(p).onOpen(view, params),
+                        }
                     }
                     fn onClose(p: *anyopaque, frame: Frame) void {
-                        if (@hasDecl(T, "onClose")) self(p).onClose(frame);
+                        if (comptime !@hasDecl(T, "onClose")) return;
+                        switch (frame.params) {
+                            inline else => |params, view| self(p).onClose(view, params),
+                        }
                     }
                     fn onExternal(p: *anyopaque, notification: M.Notification) void {
-                        if (@hasDecl(T, "onExternal")) self(p).onExternal(notification);
+                        if (comptime noCase(M.Notification) or !@hasDecl(T, "onExternal")) return;
+                        switch (notification) {
+                            inline else => |data, kind| self(p).onExternal(kind, data),
+                        }
                     }
                     const vtable: VTable = .{
-                        .state = state,
+                        .state = stateHook,
                         .prepare = prepare,
                         .subject = subject,
                         .apply = apply,
@@ -366,6 +503,9 @@ pub fn Runtime(comptime M: type) type {
             /// The context of the action behind it. The params of the call
             /// point into it; its `then` and its error routes read it.
             context: M.Context = .{},
+            /// The data of the latest progress report, in `progress_arena`.
+            progress: ?M.Progress = null,
+            progress_arena: ArenaAllocator,
         };
 
         const FrameBox = struct {
@@ -419,6 +559,11 @@ pub fn Runtime(comptime M: type) type {
         scratch: ArenaAllocator,
         /// Holds query results; reset with each query.
         query: ArenaAllocator,
+        /// The live state as the app core published it last, in `live_arena`.
+        /// Null once a hook may have changed the model, or the requests in
+        /// flight changed: it is built again when something reads it.
+        live: ?State = null,
+        live_arena: ArenaAllocator,
         broken_cause: []const u8 = "",
         /// Steps the current message has taken in `resolveTarget`.
         steps: usize = 0,
@@ -433,6 +578,7 @@ pub fn Runtime(comptime M: type) type {
                 .shown_arena = .init(gpa),
                 .scratch = .init(gpa),
                 .query = .init(gpa),
+                .live_arena = .init(gpa),
             };
             return rt;
         }
@@ -452,6 +598,7 @@ pub fn Runtime(comptime M: type) type {
             rt.shown_arena.deinit();
             rt.scratch.deinit();
             rt.query.deinit();
+            rt.live_arena.deinit();
             const gpa = rt.gpa;
             gpa.destroy(rt);
         }
@@ -463,7 +610,7 @@ pub fn Runtime(comptime M: type) type {
             if (rt.status != .new) return reject(.start, .already_started, "the session has already started");
             rt.status = .running;
             rt.begin();
-            return rt.guard(rt.resolveTarget(tables.start, null, .none, .{}, null));
+            return rt.guard(rt.resolveTarget(tables.start, null, .none, .{}, null, null));
         }
 
         /// How many views are open.
@@ -486,6 +633,13 @@ pub fn Runtime(comptime M: type) type {
         pub fn waiting(rt: *const Self) ?*const Request {
             const p = rt.pending orelse return null;
             return if (p.request.call.mode == .blocking) &p.request else null;
+        }
+
+        /// The live state as the app core publishes it now, for a driver's
+        /// own checks. Valid until the next call.
+        pub fn state(rt: *Self) *const State {
+            rt.changed();
+            return rt.liveState();
         }
 
         /// Is the request still in flight? False once it was resolved or
@@ -535,13 +689,17 @@ pub fn Runtime(comptime M: type) type {
             if (rt.gate(message, true)) |ev| return ev;
             if (!rt.handedOut(request_id)) return unknown(message);
             rt.begin();
-            if (rt.find(request_id)) |r| {
+            if (rt.findBox(request_id)) |box| {
+                const r = &box.request;
                 if (std.meta.activeTag(data) != r.call.op) return reject(message, .wrong_payload, print(
                     rt.scratch.allocator(),
                     "the data is that of {t}, not of {t}",
                     .{ std.meta.activeTag(data), r.call.op },
                 ));
-                rt.app.vtable.onProgress(rt.app.ptr, &r.call, data);
+                _ = box.progress_arena.reset(.retain_capacity);
+                box.progress = typed.clone(box.progress_arena.allocator(), data);
+                rt.app.vtable.onProgress(rt.app.ptr, &r.call, r.subject, data);
+                rt.changed();
             }
             return rt.guard(rt.snapshot());
         }
@@ -560,6 +718,7 @@ pub fn Runtime(comptime M: type) type {
                 if (!request.cancellable)
                     return reject(message, .not_cancellable, "the operation can't be cancelled");
                 must(rt.cancelling.put(rt.gpa, request_id, {}));
+                rt.changed();
             }
             return rt.guard(rt.snapshot());
         }
@@ -569,6 +728,7 @@ pub fn Runtime(comptime M: type) type {
             if (rt.gate(.{ .notify = std.meta.activeTag(notification) }, true)) |ev| return ev;
             rt.begin();
             rt.app.vtable.onExternal(rt.app.ptr, notification);
+            rt.changed();
             return rt.guard(rt.snapshot());
         }
 
@@ -598,14 +758,14 @@ pub fn Runtime(comptime M: type) type {
                 .{form},
             ));
             rt.app.vtable.edit(rt.app.ptr, fields);
+            rt.changed();
             return rt.guard(rt.snapshot());
         }
 
         /// The items of a window into a long list of the top view's view
         /// model, allocated in `arena`, where the `slice` hook builds them.
         /// Null if the request is stale, or if the top view declares no such
-        /// list or the app core has none. An item of another list fails the
-        /// machine.
+        /// list or the app core has none.
         pub fn slice(
             rt: *Self,
             arena: Allocator,
@@ -620,16 +780,7 @@ pub fn Runtime(comptime M: type) type {
             for (viewDef(frame.view).lists) |l| {
                 if (l == indexOf(list)) break;
             } else return null;
-            const items = rt.app.vtable.slice(arena, rt.app.ptr, frame, list, offset, limit) orelse return null;
-            for (items) |item| if (std.meta.activeTag(item) != list) {
-                _ = rt.fail(.internal, print(
-                    rt.scratch.allocator(),
-                    "slice: an item of {t} in {t} is an item of {t}",
-                    .{ list, frame.view, std.meta.activeTag(item) },
-                ));
-                return null;
-            };
-            return items;
+            return rt.app.vtable.slice(arena, rt.app.ptr, frame, list, offset, limit);
         }
 
         /// The requests started since the last call that are still in
@@ -647,6 +798,7 @@ pub fn Runtime(comptime M: type) type {
         /// The actions available in the top view.
         pub fn availableActions(rt: *Self) []const M.Action {
             _ = rt.query.reset(.retain_capacity);
+            rt.changed();
             return rt.available(rt.query.allocator());
         }
 
@@ -676,9 +828,10 @@ pub fn Runtime(comptime M: type) type {
             rt.closed.clearRetainingCapacity();
             _ = rt.scratch.reset(.retain_capacity);
             rt.steps = 0;
+            rt.changed();
         }
 
-        /// A broken app core fails the machine.
+        /// What is broken fails the machine.
         fn guard(rt: *Self, result: Broken!Event) Event {
             return result catch rt.fail(.internal, rt.broken_cause);
         }
@@ -692,8 +845,7 @@ pub fn Runtime(comptime M: type) type {
             if (rt.busy(found)) return reject(message, .busy, rt.waitingFor());
             const info = found orelse
                 return reject(message, .no_such_action, print(a, "{t} has no action {t}", .{ frame.view, action }));
-            const live = rt.liveState(a);
-            if (rt.refusal(info, &live)) |reason| return reject(message, reason, switch (reason) {
+            if (rt.refusal(info, rt.liveState())) |reason| return reject(message, reason, switch (reason) {
                 .busy => rt.waitingFor(),
                 .form_not_valid => print(a, "the form of {t} is not valid", .{frame.view}),
                 else => "not available in the current state",
@@ -713,7 +865,11 @@ pub fn Runtime(comptime M: type) type {
             typed.clear(&context, info.def.clears);
             typed.merge(&context, M.actionConstants(sourceOf(info), info.place));
             typed.merge(&context, payload);
-            return rt.resolveTarget(info.def.do, action, payload, context, info.def.then);
+            const form: ?M.Form = if (info.def.valid_form)
+                if (viewDef(frame.view).form) |index| toEnum(M.Form, index) else null
+            else
+                null;
+            return rt.resolveTarget(info.def.do, action, payload, context, info.def.then, form);
         }
 
         fn startTaskInner(rt: *Self, task: M.Task) Broken!Event {
@@ -723,8 +879,7 @@ pub fn Runtime(comptime M: type) type {
             for (rt.background.values()) |b| {
                 if (b.request.call.task) |t| if (t == task) return reject(message, .already_running, "");
             }
-            const live = rt.liveState(a);
-            const cx: StateCx = .{ .state = &live, .view = frame.view };
+            const cx: StateCx = .{ .state = rt.liveState(), .view = frame.view };
             if (!M.conditions.taskWhen(task, cx))
                 return reject(message, .not_available, "not available in the current state");
             const op = toEnum(M.Operation, taskDef(task).operation);
@@ -747,12 +902,11 @@ pub fn Runtime(comptime M: type) type {
                 .id = rt.next_id,
             };
             const call = &box.request.call;
-            switch (rt.app.vtable.prepare(ba, rt.app.ptr, call)) {
-                .fail => |err| return rt.settle(call, null, rt.checkError(op, err)),
-                .none => return rt.settle(call, null, null),
+            switch (rt.prepareCall(ba, call)) {
+                .fail => |err| return rt.settle(call, null, null, rt.checkError(op, err)),
+                .none => return rt.settle(call, null, null, null),
                 .request => |payload| {
-                    if (rt.requestError(op, payload)) |err| return rt.settle(call, null, err);
-                    try rt.fillRequest(box, payload);
+                    rt.fillRequest(box, payload);
                     must(rt.background.put(rt.gpa, call.id, box));
                     keep = true;
                     must(rt.started.append(rt.gpa, call.id));
@@ -767,9 +921,10 @@ pub fn Runtime(comptime M: type) type {
                 const box = entry.value;
                 defer rt.freeBox(box);
                 const call = &box.request.call;
+                const subject = box.request.subject;
                 return switch (outcome) {
-                    .failure => |err| rt.settle(call, null, rt.checkError(call.op, err)),
-                    .result => |result| rt.settle(call, result, rt.resultError(call.op, result)),
+                    .failure => |err| rt.settle(call, subject, null, rt.checkError(call.op, err)),
+                    .result => |result| rt.settle(call, subject, result, rt.resultError(call.op, result)),
                 };
             }
             const box = rt.pending orelse return rt.snapshot(); // late: a newer request replaced it
@@ -781,31 +936,33 @@ pub fn Runtime(comptime M: type) type {
                 .failure => |e| rt.checkError(call.op, e),
                 .result => |result| rt.resultError(call.op, result),
             };
-            if (err) |e| return rt.onError(call.op, e, call, call.action, call.payload, box.context);
-            rt.app.vtable.apply(rt.app.ptr, call, outcome.result);
+            if (err) |e| return rt.onError(call.op, e, &box.request, call.action, call.payload, box.context);
+            rt.app.vtable.apply(rt.app.ptr, call, box.request.subject, outcome.result);
+            rt.changed();
             if (box.request.call.mode == .detached) return rt.snapshot();
             const target = box.then_override orelse opDef(call.op).then;
-            return rt.resolveTarget(target, call.action, call.payload, box.context, null);
+            return rt.resolveTarget(target, call.action, call.payload, box.context, null, null);
         }
 
         /// Hands the outcome of a task or a concurrent operation to the app
         /// core. It never navigates.
-        fn settle(rt: *Self, call: *const OpCall, result: ?M.Result, err: ?OpError) Broken!Event {
+        fn settle(rt: *Self, call: *const OpCall, subject: ?M.Subject, result: ?M.Result, err: ?OpError) Broken!Event {
             if (err) |e|
-                rt.app.vtable.applyError(rt.app.ptr, call, e)
+                rt.app.vtable.applyError(rt.app.ptr, call, subject, e)
             else
-                rt.app.vtable.apply(rt.app.ptr, call, result);
+                rt.app.vtable.apply(rt.app.ptr, call, subject, result);
+            rt.changed();
             return rt.snapshot();
         }
 
         /// Follows the error route of `err`, whose name and cause are copied
-        /// here, once. `call` is set if a request was made: the app core
+        /// here, once. `request` is set if `prepare` made one: the app core
         /// then hears of the error.
         fn onError(
             rt: *Self,
             op: M.Operation,
             err: OpError,
-            call: ?*const OpCall,
+            request: ?*const Request,
             action: ?M.Action,
             payload: M.Payload,
             context: M.Context,
@@ -813,7 +970,10 @@ pub fn Runtime(comptime M: type) type {
             rt.err = null; // it points into the arena
             _ = rt.err_arena.reset(.retain_capacity);
             rt.err = .{ .name = err.name, .cause = must(rt.err_arena.allocator().dupe(u8, err.cause)) };
-            if (call) |c| rt.app.vtable.applyError(rt.app.ptr, c, err);
+            if (request) |r| {
+                rt.app.vtable.applyError(rt.app.ptr, &r.call, r.subject, err);
+                rt.changed();
+            }
             const id = indexOf(err.name);
             const next = errorRoute(opDef(op).errors, id) orelse errorRoute(tables.errors, id) orelse
                 return rt.fail(.no_error_route, print(
@@ -821,9 +981,13 @@ pub fn Runtime(comptime M: type) type {
                     "{t}: {t} has no error route ({s})",
                     .{ op, err.name, err.cause },
                 ));
-            return rt.resolveTarget(next, action, payload, context, null);
+            return rt.resolveTarget(next, action, payload, context, null, null);
         }
 
+        /// Goes to `first` and on from there, until a view is shown or the
+        /// machine waits. `first_then` and `first_form` are for the first
+        /// operation on the way: the `then` that replaces its own, and the
+        /// form the action submitted.
         fn resolveTarget(
             rt: *Self,
             first: m.Target,
@@ -831,10 +995,12 @@ pub fn Runtime(comptime M: type) type {
             payload: M.Payload,
             context: M.Context,
             first_then: ?m.Target,
+            first_form: ?M.Form,
         ) Broken!Event {
             const a = rt.scratch.allocator();
             var target = first;
             var then_override = first_then;
+            var form = first_form;
             // The count is the message's, not this call's: an error route can lead back here.
             while (rt.steps < max_steps) {
                 rt.steps += 1;
@@ -861,9 +1027,8 @@ pub fn Runtime(comptime M: type) type {
                     },
                     .route => |r| {
                         const route = routeDef(r);
-                        const live = rt.liveState(a);
                         const cx: RouteCx = .{
-                            .state = &live,
+                            .state = rt.liveState(),
                             .view = if (rt.top()) |f| f.view else null,
                             .params = context,
                             .payload = payload,
@@ -876,9 +1041,11 @@ pub fn Runtime(comptime M: type) type {
                     },
                     .operation => |o| {
                         const op = toEnum(M.Operation, o);
-                        if (try rt.runOperation(op, action, payload, context, then_override)) |event| return event;
+                        if (try rt.runOperation(op, action, payload, context, then_override, form)) |event|
+                            return event;
                         target = then_override orelse opDef(op).then;
                         then_override = null;
+                        form = null;
                     },
                 }
             }
@@ -894,6 +1061,7 @@ pub fn Runtime(comptime M: type) type {
             payload: M.Payload,
             context: M.Context,
             then_override: ?m.Target,
+            form: ?M.Form,
         ) Broken!?Event {
             const a = rt.scratch.allocator();
             const mode = opDef(op).mode;
@@ -903,38 +1071,42 @@ pub fn Runtime(comptime M: type) type {
             const ba = box.arena.allocator();
             // The one copy of the context and the payload: the call and the
             // request `prepare` builds may point into it.
-            box.context = must(typed.clone(ba, context));
+            box.context = typed.clone(ba, context);
             // The checker makes sure every way to an operation supplies its params.
             const params = typed.pickCase(M.OpParams, op, box.context) orelse
                 return rt.broken(print(a, "{t} is called without a param it requires", .{op}));
             box.request.call = .{
                 .op = op,
                 .action = action,
-                .payload = must(typed.clone(ba, payload)),
+                .payload = typed.clone(ba, payload),
                 .params = params,
+                .form = form,
                 .view = if (rt.top()) |f| f.view else null,
                 .stack = rt.stackViews(ba),
                 .mode = mode,
                 .id = rt.next_id,
             };
             const call = &box.request.call;
-            switch (rt.app.vtable.prepare(ba, rt.app.ptr, call)) {
+            switch (rt.prepareCall(ba, call)) {
                 .fail => |raised| return try rt.onError(op, rt.checkError(op, raised), null, action, payload, context),
                 .none => {
-                    rt.app.vtable.apply(rt.app.ptr, call, null);
+                    rt.app.vtable.apply(rt.app.ptr, call, null, null);
+                    rt.changed();
                     return null;
                 },
                 .request => |request_payload| {
-                    if (rt.requestError(op, request_payload)) |err|
-                        return try rt.onError(op, err, call, action, payload, context);
                     if (mode != .concurrent) if (rt.pending) |p| {
+                        // The request is not made, and has no subject.
+                        box.request.payload = request_payload;
+                        box.request.cancellable = opDef(op).cancellable;
+                        box.request.subject = null;
                         const busy_now: OpError = .{
                             .name = .Busy,
                             .cause = print(a, "waiting for {t}", .{p.request.call.op}),
                         };
-                        return try rt.onError(op, busy_now, call, action, payload, context);
+                        return try rt.onError(op, busy_now, &box.request, action, payload, context);
                     };
-                    try rt.fillRequest(box, request_payload);
+                    rt.fillRequest(box, request_payload);
                     if (mode == .concurrent) {
                         // The latest request for an operation wins; tasks' requests aren't replaced.
                         var i: usize = 0;
@@ -951,7 +1123,7 @@ pub fn Runtime(comptime M: type) type {
                                 .name = .Superseded,
                                 .cause = print(a, "request {d} replaced it", .{call.id}),
                             };
-                            rt.app.vtable.applyError(rt.app.ptr, &old.request.call, superseded);
+                            rt.app.vtable.applyError(rt.app.ptr, &old.request.call, old.request.subject, superseded);
                         }
                         must(rt.background.put(rt.gpa, call.id, box));
                     } else {
@@ -959,6 +1131,7 @@ pub fn Runtime(comptime M: type) type {
                         rt.pending = box;
                     }
                     keep = true;
+                    rt.changed();
                     must(rt.started.append(rt.gpa, call.id));
                     // The machine waits for a blocking request; any other continues at once.
                     return if (mode == .blocking) try rt.snapshot() else null;
@@ -995,10 +1168,11 @@ pub fn Runtime(comptime M: type) type {
         fn push(rt: *Self, view: M.View, params: M.ViewParams) void {
             const fb = must(rt.gpa.create(FrameBox));
             fb.arena = .init(rt.gpa);
-            fb.frame = .{ .view = view, .params = must(typed.clone(fb.arena.allocator(), params)) };
+            fb.frame = .{ .view = view, .params = typed.clone(fb.arena.allocator(), params) };
             must(rt.stack.append(rt.gpa, fb));
             rt.revision += 1;
             rt.app.vtable.onOpen(rt.app.ptr, fb.frame);
+            rt.changed();
         }
 
         /// Closes the top view. Its params stay until the next message
@@ -1008,6 +1182,7 @@ pub fn Runtime(comptime M: type) type {
             must(rt.closed.append(rt.gpa, fb));
             rt.revision += 1;
             rt.app.vtable.onClose(rt.app.ptr, fb.frame);
+            rt.changed();
         }
 
         /// A view with `requires` is only shown while it holds; otherwise the
@@ -1019,8 +1194,7 @@ pub fn Runtime(comptime M: type) type {
                 const frame = rt.top() orelse return;
                 const otherwise = viewDef(frame.view).requires orelse return;
                 if (rt.waiting() != null) return;
-                const live = rt.liveState(a);
-                const cx: ViewCx = .{ .state = &live, .view = frame.view, .params = frame.params };
+                const cx: ViewCx = .{ .state = rt.liveState(), .view = frame.view, .params = frame.params };
                 if (M.conditions.requires(frame.view, cx)) return;
                 if (otherwise != .view and rt.stack.items.len == 1) return rt.broken(print(
                     a,
@@ -1042,12 +1216,8 @@ pub fn Runtime(comptime M: type) type {
             _ = rt.shown_arena.reset(.retain_capacity);
             const a = rt.shown_arena.allocator();
             const frame = rt.top().?;
-            const view_model = rt.app.vtable.viewModel(a, rt.app.ptr, frame);
-            if (std.meta.activeTag(view_model) != frame.view) return rt.broken(print(
-                rt.scratch.allocator(),
-                "the view model of {t} is that of {t}",
-                .{ frame.view, std.meta.activeTag(view_model) },
-            ));
+            const running = rt.runningList(a);
+            const view_model = rt.app.vtable.viewModel(a, rt.app.ptr, frame, running);
             const shown = must(a.create(Shown));
             shown.* = .{
                 .view = frame.view,
@@ -1058,7 +1228,7 @@ pub fn Runtime(comptime M: type) type {
                 .view_model = view_model,
                 .actions = rt.available(a),
                 .busy = if (rt.waiting()) |w| w.call.op else null,
-                .running = rt.runningList(a),
+                .running = running,
                 .revision = rt.revision,
             };
             return shown;
@@ -1082,10 +1252,10 @@ pub fn Runtime(comptime M: type) type {
         fn available(rt: *Self, a: Allocator) []const M.Action {
             if (rt.status != .running) return &.{};
             const frame = rt.top() orelse return &.{};
-            const live = rt.liveState(a);
+            const live = rt.liveState();
             var out: std.ArrayList(M.Action) = .empty;
             for (viewDef(frame.view).accepts) |*info| {
-                if (rt.refusal(info, &live) == null) must(out.append(a, toEnum(M.Action, info.def.action)));
+                if (rt.refusal(info, live) == null) must(out.append(a, toEnum(M.Action, info.def.action)));
             }
             return out.items;
         }
@@ -1172,19 +1342,29 @@ pub fn Runtime(comptime M: type) type {
             return error.Broken;
         }
 
-        fn liveState(rt: *const Self, a: Allocator) State {
-            return rt.app.vtable.state(a, rt.app.ptr);
+        /// The live state: built by the app core when it is first read, and
+        /// again after `changed`. Valid until then.
+        fn liveState(rt: *Self) *const State {
+            if (rt.live == null) {
+                _ = rt.live_arena.reset(.retain_capacity);
+                const a = rt.live_arena.allocator();
+                rt.live = rt.app.vtable.state(a, rt.app.ptr, rt.runningList(a));
+            }
+            return &rt.live.?;
         }
 
-        /// The error `Internal` if `prepare` built the request of another operation.
-        fn requestError(rt: *Self, op: M.Operation, request: M.Request) ?OpError {
-            const of = std.meta.activeTag(request);
-            if (of == op) return null;
-            const cause = print(rt.scratch.allocator(), "{t} request is that of {t}", .{ op, of });
-            return .{ .name = .Internal, .cause = cause };
+        /// A hook that can change the model was called, or the requests in
+        /// flight changed: the live state is no longer the one held.
+        fn changed(rt: *Self) void {
+            rt.live = null;
         }
 
-        /// The error `Internal` if a request was resolved with the result of another operation.
+        fn prepareCall(rt: *Self, a: Allocator, call: *const OpCall) Made {
+            defer rt.changed();
+            return rt.app.vtable.prepare(a, rt.app.ptr, call);
+        }
+
+        /// The error `Internal` if a driver resolved a request with the result of another operation.
         fn resultError(rt: *Self, op: M.Operation, result: M.Result) ?OpError {
             const of = std.meta.activeTag(result);
             if (of == op) return null;
@@ -1210,8 +1390,12 @@ pub fn Runtime(comptime M: type) type {
 
         /// The request with this id that the runtime holds.
         fn find(rt: *const Self, request_id: u64) ?*const Request {
-            if (rt.background.get(request_id)) |b| return &b.request;
-            if (rt.pending) |p| if (p.request.call.id == request_id) return &p.request;
+            return if (rt.findBox(request_id)) |box| &box.request else null;
+        }
+
+        fn findBox(rt: *const Self, request_id: u64) ?*Box {
+            if (rt.background.get(request_id)) |b| return b;
+            if (rt.pending) |p| if (p.request.call.id == request_id) return p;
             return null;
         }
 
@@ -1222,12 +1406,13 @@ pub fn Runtime(comptime M: type) type {
 
         fn runningList(rt: *Self, a: Allocator) []const Running {
             var out: std.ArrayList(Running) = .empty;
-            if (rt.pending) |p| must(out.append(a, rt.running(&p.request)));
-            for (rt.background.values()) |b| must(out.append(a, rt.running(&b.request)));
+            if (rt.pending) |p| must(out.append(a, rt.runningOf(p)));
+            for (rt.background.values()) |b| must(out.append(a, rt.runningOf(b)));
             return out.items;
         }
 
-        fn running(rt: *Self, r: *const Request) Running {
+        fn runningOf(rt: *Self, box: *const Box) Running {
+            const r = &box.request;
             return .{
                 .id = r.call.id,
                 .op = r.call.op,
@@ -1235,6 +1420,8 @@ pub fn Runtime(comptime M: type) type {
                 .task = r.call.task,
                 .cancellable = r.cancellable,
                 .cancelling = rt.cancelling.contains(r.call.id),
+                .subject = r.subject,
+                .progress = box.progress,
             };
         }
 
@@ -1247,28 +1434,27 @@ pub fn Runtime(comptime M: type) type {
         fn newBox(rt: *Self) *Box {
             if (comptime !has_operations) unreachable;
             const box = must(rt.gpa.create(Box));
-            box.* = .{ .arena = .init(rt.gpa), .request = undefined };
+            box.* = .{ .arena = .init(rt.gpa), .request = undefined, .progress_arena = .init(rt.gpa) };
             return box;
         }
 
-        /// Completes the request of `box`, whose `call` is set.
-        fn fillRequest(rt: *Self, box: *Box, payload: M.Request) Broken!void {
+        /// Completes the request of `box`, whose `call` is set: it is made.
+        fn fillRequest(rt: *Self, box: *Box, payload: M.Request) void {
             const call = &box.request.call;
-            const subject = rt.app.vtable.subject(box.arena.allocator(), rt.app.ptr, call);
-            if (std.meta.activeTag(subject) != call.op) return rt.broken(print(
-                rt.scratch.allocator(),
-                "the subject of {t} is that of {t}",
-                .{ call.op, std.meta.activeTag(subject) },
-            ));
+            const def = opDef(call.op);
             box.request.payload = payload;
-            box.request.cancellable = opDef(call.op).cancellable;
-            box.request.subject = subject;
+            box.request.cancellable = def.cancellable;
+            box.request.subject = if (def.subject)
+                rt.app.vtable.subject(box.arena.allocator(), rt.app.ptr, call)
+            else
+                null;
             rt.next_id = call.id + 1;
         }
 
         fn freeBox(rt: *Self, box: *Box) void {
             if (comptime !has_operations) unreachable;
             box.arena.deinit();
+            box.progress_arena.deinit();
             rt.gpa.destroy(box);
         }
 
@@ -1327,11 +1513,9 @@ fn allVoid(comptime U: type) bool {
     return true;
 }
 
-/// The case `tag` of `U`, a union whose cases are all `void`.
-fn voidCase(comptime U: type, tag: anytype) U {
-    switch (tag) {
-        inline else => |t| return @unionInit(U, @tagName(t), {}),
-    }
+/// Whether the tagged union `U` has no case, and so no value.
+fn noCase(comptime U: type) bool {
+    return @typeInfo(U).@"union".field_names.len == 0;
 }
 
 fn errorRoute(routes: []const m.ErrorRoute, id: m.Index) ?m.Target {

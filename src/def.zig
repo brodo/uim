@@ -55,6 +55,9 @@ pub const Machine = struct {
     notifications: []const Typed = &.{},
     /// The type of the fields an edit of each form sends, a struct.
     forms: []const Typed = &.{},
+    /// The type of what a request acts on: one for the whole machine. An
+    /// operation with `subject = true` names one with each request.
+    subject: ?type = null,
 };
 
 /// A name the machine chooses, with the type of its values.
@@ -179,8 +182,8 @@ pub const Operation = struct {
     request: ?type = null,
     /// The type of a successful result.
     result: ?type = null,
-    /// The type of what the request acts on.
-    subject: ?type = null,
+    /// The request names what it acts on: a value of the machine's `subject`.
+    subject: bool = false,
     /// The type of the data a progress report carries.
     progress: ?type = null,
 };

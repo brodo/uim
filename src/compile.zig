@@ -8,9 +8,12 @@
 //! - `Context`, with a `?T` field for every param and payload field name
 //! - `Payload`, a union with a case for every type an action names as its
 //!   payload, and `none`
-//! - the unions the app core's hooks and the executors take and return, one
-//!   case per view, operation, form, notification kind, list or error name
-//!   with data; `void` for a case without a type
+//! - the unions the runtime and the host hold values in, one case per view,
+//!   operation, form, notification kind, list or error name with data;
+//!   `void` for a case without a type
+//! - the type of one case of each, such as `RequestOf(op)`: what a hook of
+//!   the app core and an executor take and return
+//! - `Subject`, the machine's one type of what a request acts on
 //! - `machine`, the tables (machine.zig), with the actions each view accepts
 //! - `conditions`, which calls the condition a place names, and
 //!   `actionConstants`, the constant params of an action as a `Context`
@@ -83,8 +86,9 @@ pub fn Compiled(comptime d: def.Machine) type {
         pub const Request = UnionOf(Operation, namesOf(d.operations), fieldTypes(d.operations, "request"));
         /// The result of an operation's request.
         pub const Result = UnionOf(Operation, namesOf(d.operations), fieldTypes(d.operations, "result"));
-        /// What an operation's request acts on.
-        pub const Subject = UnionOf(Operation, namesOf(d.operations), fieldTypes(d.operations, "subject"));
+        /// What a request acts on, for an operation with a subject: one type
+        /// for the whole machine, `void` for a machine that names none.
+        pub const Subject = d.subject orelse void;
         /// What an operation's request reports progress with.
         pub const Progress = UnionOf(Operation, namesOf(d.operations), fieldTypes(d.operations, "progress"));
         /// The fields an edit of a form sends.
@@ -93,6 +97,38 @@ pub fn Compiled(comptime d: def.Machine) type {
         pub const Notification = UnionOf(NotificationKind, namesOf(d.notifications), typesOf(d.notifications));
         /// An item of a list.
         pub const Item = UnionOf(List, list_names, list_items);
+
+        // The type of one case of each union: what a hook of the app core
+        // and a typed executor take and return for the view, the operation,
+        // the form, the notification kind or the list they are called for.
+
+        pub fn ViewParamsOf(comptime view: View) type {
+            return @FieldType(ViewParams, @tagName(view));
+        }
+        pub fn ViewModelOf(comptime view: View) type {
+            return @FieldType(ViewModel, @tagName(view));
+        }
+        pub fn OpParamsOf(comptime op: Operation) type {
+            return @FieldType(OpParams, @tagName(op));
+        }
+        pub fn RequestOf(comptime op: Operation) type {
+            return @FieldType(Request, @tagName(op));
+        }
+        pub fn ResultOf(comptime op: Operation) type {
+            return @FieldType(Result, @tagName(op));
+        }
+        pub fn ProgressOf(comptime op: Operation) type {
+            return @FieldType(Progress, @tagName(op));
+        }
+        pub fn FieldsOf(comptime form: Form) type {
+            return @FieldType(Fields, @tagName(form));
+        }
+        pub fn NotificationOf(comptime kind: NotificationKind) type {
+            return @FieldType(Notification, @tagName(kind));
+        }
+        pub fn ItemOf(comptime list: List) type {
+            return @FieldType(Item, @tagName(list));
+        }
 
         /// The tables. A machine with a problem has none: it doesn't compile.
         pub const machine: m.Tables = if (problem) |p| @compileError(p) else tables;
@@ -110,8 +146,8 @@ pub fn Compiled(comptime d: def.Machine) type {
 
         /// The types of the values that cross the C ABI, each once: the
         /// params and the view model of a view, the items of its lists, the
-        /// payload of an action, the request, the subject and the result of
-        /// an operation, the data of an error and of a notification, and the
+        /// payload of an action, the request and the result of an operation,
+        /// the subject, the data of an error and of a notification, and the
         /// fields of a form. Every one has a C layout, or the machine
         /// doesn't compile.
         pub const crossing: []const type = blk: {
@@ -125,9 +161,9 @@ pub fn Compiled(comptime d: def.Machine) type {
             for (payload_types) |P| out = with(out, P);
             for (d.operations) |o| {
                 out = with(out, o.request);
-                out = with(out, o.subject);
                 out = with(out, o.result);
             }
+            out = with(out, d.subject);
             for (d.error_data) |e| out = with(out, e.type);
             for (d.notifications) |n| out = with(out, n.type);
             for (d.forms) |f| out = with(out, f.type);
@@ -405,6 +441,7 @@ pub fn Compiled(comptime d: def.Machine) type {
                 .errors = errorRoutes(o.errors, "operations." ++ @tagName(o.name)),
                 .mode = o.mode,
                 .cancellable = o.cancellable,
+                .subject = o.subject,
             };
             var tasks: [d.tasks.len]m.Task = undefined;
             for (&tasks, d.tasks) |*out, t| out.* = .{

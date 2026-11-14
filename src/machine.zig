@@ -101,6 +101,8 @@ pub const Operation = struct {
     errors: []const ErrorRoute = &.{},
     mode: Mode = .blocking,
     cancellable: bool = false,
+    /// Its request names what it acts on.
+    subject: bool = false,
 };
 
 pub const Task = struct {

@@ -26,68 +26,71 @@ const Core = struct {
     progress: i64 = 0,
     external: i64 = 0,
 
-    pub fn state(_: *Core, _: Allocator) types.State {
+    pub fn state(_: *Core, _: Allocator, _: []const Rt.Running) types.State {
         return .{};
     }
 
-    pub fn prepare(_: *Core, _: Allocator, call: *const Rt.OpCall) Rt.Prepared {
-        switch (call.op) {
-            inline else => |op| {
-                const n = switch (call.payload) {
-                    .none => null,
-                    .N => |payload| payload.n,
-                };
-                return .{ .request = @unionInit(g.Request, @tagName(op), .{ .n = n }) };
-            },
-        }
+    pub fn prepare(_: *Core, _: Allocator, comptime op: g.Operation, call: Rt.Call(op)) Rt.Prepared(op) {
+        const n = switch (call.payload) {
+            .none => null,
+            .N => |payload| payload.n,
+        };
+        return .{ .request = .{ .n = n } };
     }
 
-    pub fn subject(_: *Core, _: Allocator, call: *const Rt.OpCall) g.Subject {
-        switch (call.op) {
-            inline else => |op| return @unionInit(g.Subject, @tagName(op), .{ .repo = "/repo" }),
-        }
+    pub fn subject(_: *Core, _: Allocator, comptime op: g.Operation, _: Rt.Call(op)) g.Subject {
+        return .{ .repo = "/repo" };
     }
 
-    pub fn apply(c: *Core, call: *const Rt.OpCall, result: ?g.Result) void {
-        const n: ?i64 = if (result) |r| switch (r) {
-            inline else => |x| x.n,
-        } else null;
+    pub fn apply(c: *Core, comptime op: g.Operation, _: Rt.Call(op), result: ?g.ResultOf(op)) void {
+        const n: ?i64 = if (result) |r| r.n else null;
         must(c.applied.append(c.a, must(if (n) |v|
-            c.a.print("{t} ok {d}", .{ call.op, v })
+            c.a.print("{t} ok {d}", .{ op, v })
         else
-            c.a.print("{t} ok", .{call.op}))));
+            c.a.print("{t} ok", .{op}))));
     }
 
-    pub fn applyError(c: *Core, call: *const Rt.OpCall, err: Rt.OpError) void {
-        must(c.applied.append(c.a, must(c.a.print("{t} {t}", .{ call.op, err.name }))));
+    pub fn applyError(c: *Core, comptime op: g.Operation, _: Rt.Call(op), err: Rt.OpError) void {
+        must(c.applied.append(c.a, must(c.a.print("{t} {t}", .{ op, err.name }))));
     }
 
-    pub fn onProgress(c: *Core, _: *const Rt.OpCall, data: g.Progress) void {
-        c.progress += data.@"Op.Push".n;
+    pub fn onProgress(c: *Core, comptime op: g.Operation, _: Rt.Call(op), data: g.ProgressOf(op)) void {
+        if (g.ProgressOf(op) != void) c.progress += data.n;
     }
 
-    pub fn onExternal(c: *Core, _: g.Notification) void {
+    pub fn onExternal(c: *Core, comptime kind: g.NotificationKind, _: g.NotificationOf(kind)) void {
         c.external += 1;
     }
 
     /// The last three outcomes, and how many there were.
-    pub fn viewModel(c: *Core, a: Allocator, frame: Rt.Frame) g.ViewModel {
+    pub fn viewModel(
+        c: *Core,
+        a: Allocator,
+        comptime view: g.View,
+        _: g.ViewParamsOf(view),
+        _: []const Rt.Running,
+    ) g.ViewModelOf(view) {
         const items = c.applied.items;
-        const model: types.Model = .{
+        return .{
             .last = must(a.dupe([]const u8, items[items.len -| 3..])),
             .settled = @intCast(items.len),
             .progress = c.progress,
             .external = c.external,
         };
-        switch (frame.view) {
-            inline else => |view| return @unionInit(g.ViewModel, @tagName(view), model),
-        }
     }
 
-    pub fn slice(_: *Core, a: Allocator, frame: Rt.Frame, _: g.List, offset: usize, limit: usize) ?[]const g.Item {
-        if (frame.view == .Err) return null;
-        const rows = must(a.alloc(g.Item, limit));
-        for (rows, offset..) |*row, i| row.* = .{ .rows = .{ .n = @intCast(i) } };
+    pub fn slice(
+        _: *Core,
+        a: Allocator,
+        comptime view: g.View,
+        comptime list: g.List,
+        _: g.ViewParamsOf(view),
+        offset: usize,
+        limit: usize,
+    ) ?[]const g.ItemOf(list) {
+        if (view == .Err) return null;
+        const rows = must(a.alloc(g.ItemOf(list), limit));
+        for (rows, offset..) |*row, i| row.* = .{ .n = @intCast(i) };
         return rows;
     }
 };
@@ -101,22 +104,18 @@ const Gate = struct {
     stopped: std.atomic.Value(usize) = .init(0),
     told: std.atomic.Value(usize) = .init(0),
 
-    pub fn run(gate: *Gate, job: *Job) !Host.Outcome {
+    pub fn run(gate: *Gate, job: *Job, request: types.N) !types.N {
         _ = gate.runs.fetchAdd(1, .monotonic);
-        switch (job.subject) {
-            inline else => |s| try expectEqualStrings("/repo", s.repo),
-        }
+        try expectEqualStrings("/repo", job.subject.?.repo);
         while (gate.held.load(.acquire)) {
             if (job.isCancelled()) {
                 _ = gate.stopped.fetchAdd(1, .monotonic);
-                return .{ .failure = .{ .name = .Cancelled } };
+                return error.Canceled;
             }
             try gate.io.sleep(.fromMilliseconds(1), .awake);
         }
         if (job.op == .@"Op.Push") job.progress(.{ .@"Op.Push" = .{ .n = 5 } });
-        switch (job.payload) {
-            inline else => |payload, op| return .{ .result = @unionInit(g.Result, @tagName(op), .{ .n = payload.n }) },
-        }
+        return .{ .n = request.n };
     }
 
     pub fn cancel(gate: *Gate, _: *Job) void {
@@ -379,13 +378,12 @@ const Fixture = struct {
         f.recorder = .{ .gpa = gpa, .io = io };
         f.rt = Rt.create(gpa, .of(&f.core));
         errdefer f.rt.destroy();
-        const executor: Host.Executor = .of(&f.gate);
         f.host = try Host.create(gpa, io, f.rt, .{
             .routes = &.{
-                .{ .op = .@"Op.Save", .executor = executor },
-                .{ .op = .@"Op.Load", .executor = executor },
-                .{ .op = .@"Op.Push", .executor = executor },
-                .{ .op = .@"Op.Bg", .executor = executor },
+                .{ .op = .@"Op.Save", .executor = .typed(.@"Op.Save", &f.gate) },
+                .{ .op = .@"Op.Load", .executor = .typed(.@"Op.Load", &f.gate) },
+                .{ .op = .@"Op.Push", .executor = .typed(.@"Op.Push", &f.gate) },
+                .{ .op = .@"Op.Bg", .executor = .typed(.@"Op.Bg", &f.gate) },
             },
             .timers = config.timers,
             .ctx = &f.recorder,
@@ -719,7 +717,7 @@ const Project = struct {
         p.arena = .init(gpa);
         p.core = .{ .a = p.arena.allocator() };
         p.gate = .{ .io = io };
-        p.table = .{.{ .op = .@"Op.Save", .executor = .of(&p.gate) }};
+        p.table = .{.{ .op = .@"Op.Save", .executor = .typed(.@"Op.Save", &p.gate) }};
         return p;
     }
 
@@ -971,7 +969,16 @@ fn inFlight(
     cancellable: bool,
     cancelling: bool,
 ) Rt.Running {
-    return .{ .id = id, .op = op, .mode = mode, .task = task, .cancellable = cancellable, .cancelling = cancelling };
+    return .{
+        .id = id,
+        .op = op,
+        .mode = mode,
+        .task = task,
+        .cancellable = cancellable,
+        .cancelling = cancelling,
+        .subject = null,
+        .progress = null,
+    };
 }
 
 fn modelOf(shown: *const abi.Shown) *const Held(types.Model) {

@@ -321,13 +321,17 @@ pub fn readCase(
 /// Null for a case of `void` or of a struct without fields.
 pub fn writeCase(arena: Allocator, u: anytype) Allocator.Error!?*const anyopaque {
     if (comptime isEmpty(@TypeOf(u))) unreachable else switch (u) {
-        inline else => |x| {
-            if (@TypeOf(x) == void or comptime isBare(@TypeOf(x))) return null;
-            const out = try arena.create(Held(@TypeOf(x)));
-            out.* = try write(arena, x);
-            return out;
-        },
+        inline else => |x| return writeValue(arena, x),
     }
+}
+
+/// A pointer to `x` as it is held in C, in `arena`. Null for `void` and for
+/// a struct without fields.
+pub fn writeValue(arena: Allocator, x: anytype) Allocator.Error!?*const anyopaque {
+    if (@TypeOf(x) == void or comptime isBare(@TypeOf(x))) return null;
+    const out = try arena.create(Held(@TypeOf(x)));
+    out.* = try write(arena, x);
+    return out;
 }
 
 /// A pointer to `items`, each of the case `tag`, one after another as they

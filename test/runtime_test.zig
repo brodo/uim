@@ -30,9 +30,6 @@ const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
 const expectEqualStrings = std.testing.expectEqualStrings;
 
-/// What a hook returns instead of the case it was asked for.
-const Wrong = enum { nothing, request, subject, view_model, item };
-
 /// The app core and the executor for tests on the machine `M`: every
 /// operation becomes one request.
 fn World(comptime M: type) type {
@@ -67,92 +64,98 @@ fn World(comptime M: type) type {
         subject_repo: []const u8 = "",
         /// The `n` of a result that has one.
         n: ?i64 = null,
-        wrong: Wrong = .nothing,
+        /// "Op.A F" for each call `prepare` got, "Op.A -" for one that submits no form.
+        submitted: std.ArrayList([]const u8) = .empty,
+        /// How often the live state was built.
+        states: usize = 0,
+        /// The requests in flight as `state` and `viewModel` saw them last: "id Op.A {progress}".
+        state_running: []const []const u8 = &.{},
+        view_model_running: []const []const u8 = &.{},
 
-        pub fn state(w: *Self, _: Allocator) M.State {
+        pub fn state(w: *Self, _: Allocator, running: []const R.Running) M.State {
+            w.states += 1;
+            w.state_running = w.runningText(running);
             return w.live;
         }
 
-        pub fn prepare(w: *Self, _: Allocator, call: *const R.OpCall) R.Prepared {
-            if (comptime M.machine.operations.len == 0) unreachable;
-            if (w.prepare_fails) |e| return .{ .fail = e };
-            for (w.pure) |p| if (p == call.op) return .none;
-            if (w.wrong == .request) return .{ .request = other(M.Request, call.op) };
-            switch (call.op) {
-                inline else => |op| {
-                    const Case = @FieldType(M.Request, @tagName(op));
-                    const request: Case = if (Case == void) {} else .{ .op = @tagName(op) };
-                    return .{ .request = @unionInit(M.Request, @tagName(op), request) };
-                },
+        fn runningText(w: *Self, running: []const R.Running) []const []const u8 {
+            const out = must(w.a.alloc([]const u8, running.len));
+            for (out, running) |*text, r| {
+                const progress = if (r.progress) |data| caseJson(w.a, data) else "-";
+                text.* = must(w.a.print("{d} {t} {s}", .{ r.id, r.op, progress }));
             }
+            return out;
         }
 
-        pub fn apply(w: *Self, call: *const R.OpCall, result: ?M.Result) void {
-            const text = if (result) |r| caseJson(w.a, r) else "null";
-            must(w.applied.append(w.a, must(w.a.print("{t} {s}", .{ call.op, text }))));
+        pub fn prepare(w: *Self, _: Allocator, comptime op: M.Operation, call: R.Call(op)) R.Prepared(op) {
+            const form = if (call.form) |f| @tagName(f) else "-";
+            must(w.submitted.append(w.a, must(w.a.print("{t} {s}", .{ op, form }))));
+            if (w.prepare_fails) |e| return .{ .fail = e };
+            for (w.pure) |p| if (p == op) return .none;
+            return .{ .request = if (M.RequestOf(op) == void) {} else .{ .op = @tagName(op) } };
         }
 
-        pub fn applyError(w: *Self, call: *const R.OpCall, err: R.OpError) void {
-            must(w.applied.append(w.a, must(w.a.print("{t} {t}", .{ call.op, err.name }))));
+        pub fn apply(w: *Self, comptime op: M.Operation, _: R.Call(op), result: ?M.ResultOf(op)) void {
+            const text = if (result) |r| json(w.a, r) else "null";
+            must(w.applied.append(w.a, must(w.a.print("{t} {s}", .{ op, text }))));
+        }
+
+        pub fn applyError(w: *Self, comptime op: M.Operation, _: R.Call(op), err: R.OpError) void {
+            must(w.applied.append(w.a, must(w.a.print("{t} {t}", .{ op, err.name }))));
             w.error_data = if (err.data) |d| caseJson(w.a, d) else "";
         }
 
-        pub fn onProgress(w: *Self, _: *const R.OpCall, data: M.Progress) void {
-            must(w.progress.append(w.a, caseJson(w.a, data)));
+        pub fn onProgress(w: *Self, comptime op: M.Operation, _: R.Call(op), data: M.ProgressOf(op)) void {
+            must(w.progress.append(w.a, json(w.a, data)));
         }
 
-        pub fn subject(w: *Self, _: Allocator, call: *const R.OpCall) M.Subject {
-            if (w.wrong == .subject) return other(M.Subject, call.op);
-            switch (call.op) {
-                inline else => |op| {
-                    const Case = @FieldType(M.Subject, @tagName(op));
-                    const value: Case = if (Case == void) {} else .{ .repo = w.subject_repo };
-                    return @unionInit(M.Subject, @tagName(op), value);
-                },
-            }
+        pub fn subject(w: *Self, _: Allocator, comptime op: M.Operation, _: R.Call(op)) M.Subject {
+            return .{ .repo = w.subject_repo };
         }
 
-        pub fn viewModel(w: *Self, _: Allocator, frame: R.Frame) M.ViewModel {
-            if (w.wrong == .view_model) return other(M.ViewModel, frame.view);
-            const named = std.mem.indexOfScalar(M.View, w.named_views, frame.view) != null;
-            switch (frame.view) {
-                inline else => |view| {
-                    const Case = @FieldType(M.ViewModel, @tagName(view));
-                    const model: Case = if (Case == void) {} else .{ .view = if (named) @tagName(view) else null };
-                    return @unionInit(M.ViewModel, @tagName(view), model);
-                },
-            }
+        pub fn viewModel(
+            w: *Self,
+            _: Allocator,
+            comptime view: M.View,
+            _: M.ViewParamsOf(view),
+            running: []const R.Running,
+        ) M.ViewModelOf(view) {
+            w.view_model_running = w.runningText(running);
+            if (M.ViewModelOf(view) == void) return {};
+            const named = std.mem.indexOfScalar(M.View, w.named_views, view) != null;
+            return .{ .view = if (named) @tagName(view) else null };
         }
 
-        pub fn slice(w: *Self, a: Allocator, _: R.Frame, list: M.List, _: usize, _: usize) ?[]const M.Item {
-            if (comptime !@hasField(M.Item, "rows")) return null;
-            if (list != .rows) return null;
-            const items = must(a.alloc(M.Item, w.rows.len));
-            for (items, w.rows) |*item, n| {
-                item.* = if (comptime @hasField(M.Item, "cols"))
-                    if (w.wrong == .item) .{ .cols = .{ .n = n } } else .{ .rows = .{ .n = n } }
-                else
-                    .{ .rows = .{ .n = n } };
-            }
+        pub fn slice(
+            w: *Self,
+            a: Allocator,
+            comptime view: M.View,
+            comptime list: M.List,
+            _: M.ViewParamsOf(view),
+            _: usize,
+            _: usize,
+        ) ?[]const M.ItemOf(list) {
+            if (comptime !std.mem.eql(u8, @tagName(list), "rows")) return null;
+            const items = must(a.alloc(M.ItemOf(list), w.rows.len));
+            for (items, w.rows) |*item, n| item.* = .{ .n = n };
             return items;
         }
 
-        pub fn edit(w: *Self, fields: M.Fields) void {
-            const text = caseJson(w.a, fields);
-            must(w.edits.append(w.a, must(w.a.print("{t} {s}", .{ std.meta.activeTag(fields), text }))));
+        pub fn edit(w: *Self, comptime form: M.Form, fields: M.FieldsOf(form)) void {
+            must(w.edits.append(w.a, must(w.a.print("{t} {s}", .{ form, json(w.a, fields) }))));
         }
 
-        pub fn onOpen(w: *Self, frame: R.Frame) void {
-            must(w.opened.append(w.a, frame.view));
+        pub fn onOpen(w: *Self, comptime view: M.View, _: M.ViewParamsOf(view)) void {
+            must(w.opened.append(w.a, view));
         }
 
-        pub fn onClose(w: *Self, frame: R.Frame) void {
-            must(w.closed.append(w.a, frame.view));
+        pub fn onClose(w: *Self, comptime view: M.View, _: M.ViewParamsOf(view)) void {
+            must(w.closed.append(w.a, view));
         }
 
-        pub fn onExternal(w: *Self, notification: M.Notification) void {
-            if (notification.watcher.ok) |ok| w.live.ok = ok;
-            if (notification.watcher.x) |x| w.live.x = x;
+        pub fn onExternal(w: *Self, comptime kind: M.NotificationKind, data: M.NotificationOf(kind)) void {
+            if (data.ok) |ok| w.live.ok = ok;
+            if (data.x) |x| w.live.x = x;
         }
 
         /// The result an executor returns for `op`.
@@ -171,7 +174,7 @@ fn World(comptime M: type) type {
 
         /// The executor: fails as scripted, otherwise the operation's result.
         fn execute(w: *Self, op: M.Operation, params: M.OpParams) R.Outcome {
-            must(w.calls.append(w.a, .{ .op = op, .params = must(uim.typed.clone(w.a, params)) }));
+            must(w.calls.append(w.a, .{ .op = op, .params = uim.typed.clone(w.a, params) }));
             if (w.fail.fetchRemove(op)) |entry| return switch (entry.value) {
                 .op_error => |e| .{ .failure = e },
                 .crash => .{ .failure = .{ .name = .Internal, .cause = "crash" } },
@@ -181,22 +184,17 @@ fn World(comptime M: type) type {
     };
 }
 
-/// A case of `U` that isn't `tag`'s and holds nothing.
-fn other(comptime U: type, tag: std.meta.Tag(U)) U {
-    inline for (@typeInfo(U).@"union".field_names, @typeInfo(U).@"union".field_types) |name, Case| {
-        if (Case == void and !std.mem.eql(u8, name, @tagName(tag))) return @unionInit(U, name, {});
-    }
-    unreachable;
-}
-
-/// The active case of a tagged union as JSON text, `{}` for a case without a type.
+/// The active case of a tagged union as JSON text.
 fn caseJson(a: Allocator, value: anytype) []const u8 {
     switch (value) {
-        inline else => |case| {
-            if (@TypeOf(case) == void) return "{}";
-            return must(a.print("{f}", .{std.json.fmt(case, .{ .emit_null_optional_fields = false })}));
-        },
+        inline else => |case| return json(a, case),
     }
+}
+
+/// `value` as JSON text, `{}` for one without a type.
+fn json(a: Allocator, value: anytype) []const u8 {
+    if (@TypeOf(value) == void) return "{}";
+    return must(a.print("{f}", .{std.json.fmt(value, .{ .emit_null_optional_fields = false })}));
 }
 
 fn Session(comptime M: type) type {
@@ -277,7 +275,7 @@ fn Session(comptime M: type) type {
                     must(started.append(a, .{
                         .id = r.call.id,
                         .op = r.call.op,
-                        .params = must(uim.typed.clone(a, r.call.params)),
+                        .params = uim.typed.clone(a, r.call.params),
                     }));
                 if (started.items.len == 0) return ev;
                 for (started.items) |r| ev = s.run(r.id, r.op, r.params);
@@ -574,6 +572,17 @@ test "the validForm gate" {
     try expectEqual(.Home, (try Act.shown(s.hsend(.submit, .none))).view);
 }
 
+test "the call of a submit carries the form of its view, and no other call does" {
+    const s = try Act.create();
+    defer s.destroy();
+    _ = s.hstart();
+    _ = s.hsend(.g, .none); // sent in a view without a form
+    _ = s.hsend(.withParams, .{ .X = .{} });
+    s.world.live.forms.F = .{ .valid = true };
+    _ = s.hsend(.submit, .none);
+    try expectStrings(&.{ "Op.A -", "Op.A F" }, s.world.submitted.items);
+}
+
 test "an action's then overrides the operation's" {
     const s = try Act.create();
     defer s.destroy();
@@ -720,7 +729,7 @@ test "a slice for a list the view doesn't have is null, for that call only" {
     _ = try Lists.shown(s.rt.refresh()); // the machine runs on
 }
 
-test "slice returns the items of the list, and an item of another list fails the machine" {
+test "slice returns the items of the list" {
     const s = try Lists.create();
     defer s.destroy();
     _ = s.rt.start();
@@ -730,37 +739,27 @@ test "slice returns the items of the list, and an item of another list fails the
     try expectEqual(1, items[0].rows.n.?);
     try expectEqual(null, items[1].rows.n);
     try expect(s.rt.slice(s.arena.allocator(), .rows, 0, 2, 99) == null); // stale
-    s.world.wrong = .item;
-    try expect(s.rt.slice(s.arena.allocator(), .rows, 0, 2, null) == null);
-    try expectContains((try Lists.failed(s.rt.refresh())).cause, "an item of rows in Home is an item of cols");
 }
 
-test "a view model of another view fails the machine" {
+test "a view model is that of its view, and nothing for a view without a type" {
     const Models = Session(rt_view_models);
     const s = try Models.create();
     defer s.destroy();
     s.world.named_views = &.{.Home};
     try expectEqualStrings("Home", (try Models.shown(s.rt.start())).view_model.Home.view.?);
     try expectEqual({}, (try Models.shown(s.send(.open, .none))).view_model.Bare); // no type: nothing to render
-    s.world.wrong = .view_model;
-    _ = s.send(.close, .none);
-    const cause = (try Models.failed(s.rt.refresh())).cause;
-    try expectContains(cause, "the view model of Home is that of Bare");
 }
 
-test "a request carries its subject, and the subject of another operation fails the machine" {
+test "a request carries its subject if its operation has one" {
     const Subjects = Session(rt_subjects);
     const s = try Subjects.create();
     defer s.destroy();
     _ = s.rt.start();
     s.world.subject_repo = "a";
-    try expectEqualStrings("a", (try s.requested(s.send(.named, .none))).subject.@"Op.Named".repo);
+    try expectEqualStrings("a", (try s.requested(s.send(.named, .none))).subject.?.repo);
     _ = s.resolveOk(1, .@"Op.Named");
-    try expectEqual({}, (try s.requested(s.send(.bare, .none))).subject.@"Op.Bare");
+    try expectEqual(null, (try s.requested(s.send(.bare, .none))).subject);
     _ = s.resolveOk(2, .@"Op.Bare");
-    s.world.wrong = .subject;
-    const cause = (try Subjects.failed(s.send(.named, .none))).cause;
-    try expectContains(cause, "the subject of Op.Named is that of Op.Bare");
 }
 
 // ---- sessions ----
@@ -883,20 +882,14 @@ test "prepare can fail early, without a request" {
     try expectEqual(.@"Form.Invalid", ev.@"error".?.name);
 }
 
-test "the request and the result of another operation are the error Internal" {
+test "a request resolved with the result of another operation is the error Internal" {
     const s = try Requests.create();
     defer s.destroy();
     _ = s.rt.start();
-    s.world.wrong = .request;
-    var ev = try Requests.shown(s.send(.run, .none));
+    const id = (try s.requested(s.send(.run, .none))).call.id;
+    const ev = try Requests.shown(s.resolveOk(id, .@"Op.P"));
     try expectEqual(.Err, ev.view);
     try expectEqual(.Internal, ev.@"error".?.name);
-    try expectContains(ev.@"error".?.cause, "Op.A request is that of Op.P");
-    s.world.wrong = .nothing;
-    _ = s.send(.close, .none);
-    const id = (try s.requested(s.send(.run, .none))).call.id;
-    ev = try Requests.shown(s.resolveOk(id, .@"Op.P"));
-    try expectEqual(.Err, ev.view);
     try expectContains(ev.@"error".?.cause, "Op.A result is that of Op.P");
     try expectEqualStrings("Op.A Internal", s.world.applied.items[s.world.applied.items.len - 1]);
 }
@@ -910,6 +903,28 @@ test "Shown carries the view model and the available actions" {
     const ev = try Requests.shown(s.rt.refresh());
     try expectEqualStrings("Home", ev.view_model.Home.view.?);
     try expectEqualSlices(ev.actions, &.{ .run, .pure, .check });
+}
+
+test "the live state is built once per message, and again when a hook may have changed the model" {
+    const s = try Requests.create();
+    defer s.destroy();
+    _ = s.rt.start();
+    // The actions of a view are checked against one live state.
+    var before = s.world.states;
+    _ = try Requests.shown(s.rt.refresh());
+    try expectEqual(1, s.world.states - before);
+    // The `when` of an action reads it too.
+    s.world.live.ok = false;
+    before = s.world.states;
+    _ = try Requests.rejected(s.send(.guarded, .none));
+    try expectEqual(1, s.world.states - before);
+    // A request made changes what is in flight; `apply` may change the model.
+    before = s.world.states;
+    const id = (try s.requested(s.send(.run, .none))).call.id;
+    try expectEqual(2, s.world.states - before); // for the action, and after `prepare`
+    before = s.world.states;
+    _ = try Requests.shown(s.resolveOk(id, .@"Op.A"));
+    try expectEqual(1, s.world.states - before); // after `apply`
 }
 
 test "notify updates the app and shows the view again" {
@@ -966,8 +981,13 @@ test "progress and cancel" {
     _ = s.rt.start();
     const req = try s.requested(s.send(.slow, .none));
     const id = req.call.id;
+    try expectStrings(&.{"1 Op.Slow -"}, s.world.state_running);
+    try expectStrings(&.{"1 Op.Slow -"}, s.world.view_model_running);
     try expect((try Tasks.shown(s.rt.progress(id, .{ .@"Op.Slow" = .{ .percent = 5 } }))).running[0].cancellable);
     try expectStrings(&.{"{\"percent\":5}"}, s.world.progress.items);
+    // The live state and the view model see the request in flight, with its latest progress.
+    try expectStrings(&.{"1 Op.Slow {\"percent\":5}"}, s.world.state_running);
+    try expectStrings(&.{"1 Op.Slow {\"percent\":5}"}, s.world.view_model_running);
     // The data of another operation never reaches the app core.
     const r = try Tasks.rejected(s.rt.progress(id, .{ .@"Op.Bg" = {} }));
     try expectEqual(id, r.message.progress);
@@ -1240,7 +1260,7 @@ const BareProject = struct {
     pub const machine = rt_bare;
     const R = uim.Runtime(rt_bare);
 
-    pub fn state(_: *BareProject, _: Allocator) machines.Bare {
+    pub fn state(_: *BareProject, _: Allocator, _: []const R.Running) machines.Bare {
         return .{};
     }
 
