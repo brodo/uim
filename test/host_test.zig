@@ -1022,7 +1022,7 @@ test "rejected, finished and failed events as structs" {
     var buffer: abi.EventBuffer(g) = .init(std.testing.allocator);
     defer buffer.deinit();
 
-    const rejected = try buffer.fill(.{ .rejected = .{ .action = "save", .reason = "stale", .shown = null } });
+    const rejected = try buffer.fill(.{ .rejected = .{ .action = "save", .reason = "stale" } });
     try expectEqual(abi.EventType.rejected, rejected.type);
     try expectEqualStrings("save", std.mem.span(rejected.rejected.?.action));
     try expectEqualStrings("stale", std.mem.span(rejected.rejected.?.reason));
@@ -1065,7 +1065,7 @@ test "building an event allocates nothing once the buffer has grown" {
     defer buffer.deinit();
     const events = [_]Rt.Event{
         .{ .shown = &sample_shown },
-        .{ .rejected = .{ .action = "save", .reason = "stale", .shown = null } },
+        .{ .rejected = .{ .action = "save", .reason = "stale" } },
         .finished,
         .{ .failed = .{ .name = "Internal", .cause = "a hook failed" } },
     };

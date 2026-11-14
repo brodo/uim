@@ -471,8 +471,8 @@ test "when follows the live state and the view" {
     _ = try s.hstart();
     try expect(try s.rt.isAvailable(.guarded));
     s.world.live.ok = false;
-    const r = try Act.rejected(try s.hsend(.guarded, .{}));
-    try expectEqual(.Home, r.shown.?.view);
+    _ = try Act.rejected(try s.hsend(.guarded, .{}));
+    try expectEqual(.Home, (try Act.shown(try s.rt.refresh())).view);
     try expectEqual(0, s.world.calls.items.len);
     try expect(!try s.rt.isAvailable(.notHere));
 }
@@ -560,6 +560,18 @@ test "an action can drop params of its view" {
     const fresh = (try Act.shown(try s.hsend(.fresh, .{}))).params.D;
     try expectEqualStrings("squash", fresh.mode.?);
     try expectEqual(null, fresh.x);
+}
+
+test "Shown points at the open view's params, and a closed view's last until the next message" {
+    const s = try Act.create();
+    defer s.destroy();
+    _ = try s.hstart();
+    _ = try s.hsend(.withParams, .{ .x = "1" });
+    const closed = s.rt.top().?.params.D.x.?;
+    const again = try Act.shown(try s.hsend(.again, .{})); // closes D and opens it from its own params
+    try expectEqual(s.rt.top().?.params.D.x.?.ptr, again.params.D.x.?.ptr);
+    try expect(closed.ptr != again.params.D.x.?.ptr);
+    try expectEqualStrings("1", closed);
 }
 
 test "the validForm gate" {
@@ -701,7 +713,7 @@ test "an error in a hook fails the machine" {
             ev = try s.send(.close, .{});
         } else if (std.mem.eql(u8, hook, "slice")) {
             s.world.boom = hook;
-            try expect(try s.rt.slice(.rows, 0, 1, null) == null);
+            try expect(try s.rt.slice(s.arena.allocator(), .rows, 0, 1, null) == null);
             ev = try s.rt.refresh();
         } else {
             s.world.boom = hook;
@@ -720,7 +732,7 @@ test "an error in a hook fails the machine" {
         try expectContains(f.cause, hook);
         try expectEqualStrings(f.cause, (try Hooks.failed(try s.notify(.{}))).cause); // a failed machine stays failed
         try expectEqual(0, (try s.rt.availableActions()).len);
-        try expect(try s.rt.slice(.rows, 0, 1, null) == null);
+        try expect(try s.rt.slice(s.arena.allocator(), .rows, 0, 1, null) == null);
     }
 }
 
@@ -732,9 +744,9 @@ test "a slice for a list the view doesn't have is refused for that call only" {
     const s = try Lists.create();
     defer s.destroy();
     _ = try s.rt.start();
-    try std.testing.expectError(error.NoSuchList, s.rt.slice(.others, 0, 1, null)); // a list of another view
-    try std.testing.expectError(error.NoSuchList, s.rt.slice(.cols, 0, 1, null)); // the app core has none
-    try expect(try s.rt.slice(.rows, 0, 1, null) != null);
+    try std.testing.expectError(error.NoSuchList, s.rt.slice(s.arena.allocator(), .others, 0, 1, null)); // a list of another view
+    try std.testing.expectError(error.NoSuchList, s.rt.slice(s.arena.allocator(), .cols, 0, 1, null)); // the app core has none
+    try expect(try s.rt.slice(s.arena.allocator(), .rows, 0, 1, null) != null);
     _ = try Lists.shown(try s.rt.refresh()); // the machine runs on
 }
 
@@ -743,13 +755,13 @@ test "slice returns the items of the list, and an item of another list fails the
     defer s.destroy();
     _ = try s.rt.start();
     s.world.rows = &.{ 1, null };
-    const items = (try s.rt.slice(.rows, 0, 2, null)).?;
+    const items = (try s.rt.slice(s.arena.allocator(), .rows, 0, 2, null)).?;
     try expectEqual(2, items.len);
     try expectEqual(1, items[0].rows.n.?);
     try expectEqual(null, items[1].rows.n);
-    try expect(try s.rt.slice(.rows, 0, 2, 99) == null); // stale
+    try expect(try s.rt.slice(s.arena.allocator(), .rows, 0, 2, 99) == null); // stale
     s.world.wrong = .item;
-    try expect(try s.rt.slice(.rows, 0, 2, null) == null);
+    try expect(try s.rt.slice(s.arena.allocator(), .rows, 0, 2, null) == null);
     try expectContains((try Lists.failed(try s.rt.refresh())).cause, "an item of rows in Home is an item of cols");
 }
 
@@ -845,7 +857,6 @@ test "busy while a request is pending" {
     try expectEqual(0, (try s.rt.availableActions()).len);
     const r = try Requests.rejected(try s.send(.run, .{}));
     try expectContains(r.reason, "busy: waiting for Op.A");
-    try expectEqual(.Home, r.shown.?.view); // the last view shown
     try std.testing.expectError(error.UnknownRequest, s.resolveOk(99, .@"Op.A"));
 }
 
@@ -1142,6 +1153,20 @@ test "the latest concurrent request wins, and its outcome never navigates" {
     try expectEqual(.Home, failed_ev.view);
     try expect(failed_ev.@"error" == null);
     try expectEqualStrings("Op.Load Boom", s.world.applied.items[2]);
+}
+
+test "a held request outlives its place in the runtime" {
+    const s = try Modes.create();
+    defer s.destroy();
+    _ = try s.rt.start();
+    _ = try s.send(.load, .{ .n = 1 });
+    const first = (try s.rt.takeStarted())[0];
+    s.rt.retain(first);
+    _ = try s.send(.load, .{ .n = 2 }); // replaces it
+    try expect(!s.rt.isInFlight(first.call.id));
+    try expectEqual(.@"Op.Load", first.call.op);
+    try expectEqual(1, first.call.payload.n.?);
+    s.rt.release(first);
 }
 
 test "a concurrent operation runs beside a blocking one, but not the other way round" {

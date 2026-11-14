@@ -708,10 +708,9 @@ These are the events the runtime produces, in the reference runtime's names:
   request in flight with its `mode`, `cancellable` and `cancelling`
 - `Requested(request)`: Run `request` (id, op, payload, subject, mode, cancellable) and report back
   with `resolve`. Returned for blocking operations and tasks
-- `Rejected(action, reason, shown)`: The action, edit, notification or progress report was refused
+- `Rejected(action, reason)`: The action, edit, notification or progress report was refused
   and nothing ran: not available, an invalid payload, fields or data, an unknown notification kind,
-  busy, or stale.
-  `shown` is the last view shown
+  busy, or stale
 - `Finished`: `quit` was reached
 - `Failed(error, cause)`: The machine is broken: an error with no route, a view opened with a param
   of the wrong type, more than 1000 steps through routes and operations in one message (also when

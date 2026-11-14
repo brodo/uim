@@ -277,8 +277,9 @@ timers and two callbacks, and it has one function per message of §6.2.
 
 - **The mailbox** is an unbounded queue. A message call copies its data, queues it and returns;
   it never waits for the core thread.
-- **Executors.** A route names the executor of an operation. The host copies the request into a
-  *job* and runs the executor on a thread of the `Io`. The executor returns the outcome or reports
+- **Executors.** A route names the executor of an operation. The host makes a *job* that holds
+  the runtime's request, so the executor reads its payload and its subject without a copy, and
+  runs the executor on a thread of the `Io`. The executor returns the outcome or reports
   progress through the job. A request that is cancelled, or that a newer one replaced, has its job
   marked as cancelled, and the executor is told.
 - **Shell effects.** An operation without a route goes to the effect callback. The shell reports
@@ -494,6 +495,11 @@ struct app_ClipboardText { const char *text; };
 - **One copy each way.** A value is copied once on its way in and once on its way out. Inside
   the core nothing is a C struct: the runtime, the `App` hooks and the executors work on the Zig
   types of the generated machine file (ADR 0026).
+- **Inside the core** a value has one owner (ADR 0030). A request in flight owns one copy of the
+  context and the payload of its action. It is counted: the runtime and the job of its executor
+  each hold it, and it is freed when both let go. An open view owns its params; an event points
+  at them, and a view that closes is freed when the next message begins. The items of a window
+  are built once, in the memory of the caller of `slice`, and converted once.
 
 Several things stay inside the core and have no ABI functions:
 - the core executors, which return outcomes and report progress

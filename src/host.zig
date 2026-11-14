@@ -10,7 +10,10 @@
 //! the runtime and the app core.
 //!
 //! Memory: what a callback is handed is valid only during the callback. What
-//! a message call is handed is copied before the call returns.
+//! a message call is handed is copied before the call returns. A job holds
+//! the runtime's request (`Runtime.retain`) and reads its payload and its
+//! subject, so a request is not copied for its executor. A window is built
+//! in the arena of the caller of `slice`, who waits for it.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -97,6 +100,8 @@ pub fn Host(comptime M: type) type {
 
         /// One request on its way through an executor. `run` gets it on a
         /// worker thread and may use every field but `host`'s internals.
+        /// `payload` and `subject` are the runtime's request's: they live as
+        /// long as the job and must not be changed.
         pub const Job = struct {
             id: u64,
             op: M.Operation,
@@ -104,6 +109,8 @@ pub fn Host(comptime M: type) type {
             payload: M.Request,
             /// What the request acts on, as the app core named it: the case of `op`.
             subject: M.Subject,
+            /// The runtime's request, which the job holds until it is freed.
+            request: *const Request,
             /// Lives as long as the job. The outcome `run` returns is allocated here.
             arena: Allocator,
             io: Io,
@@ -131,10 +138,10 @@ pub fn Host(comptime M: type) type {
 
             /// Ends the request with an error: `return job.fail(err, cause)`
             /// from `run`. `err` is an error name, or a value of `M.Failure`,
-            /// whose case is the name and carries the data. The name and the
-            /// cause must live as long as the job; the data is copied into
-            /// its arena.
-            pub fn fail(job: *Job, err: anytype, cause: []const u8) error{ OpFailed, OutOfMemory } {
+            /// whose case is the name and carries the data. The name, the
+            /// cause and what the data points to must live as long as the
+            /// job: the executor builds them in the job's arena.
+            pub fn fail(job: *Job, err: anytype, cause: []const u8) error{OpFailed} {
                 job.failure = switch (@typeInfo(@TypeOf(err))) {
                     .pointer => .{ .name = err, .cause = cause },
                     else => blk: {
@@ -142,7 +149,7 @@ pub fn Host(comptime M: type) type {
                         const name = switch (failure) {
                             inline else => |_, tag| @tagName(tag),
                         };
-                        break :blk .{ .name = name, .cause = cause, .data = try typed.clone(job.arena, failure) };
+                        break :blk .{ .name = name, .cause = cause, .data = failure };
                     },
                 };
                 return error.OpFailed;
@@ -597,24 +604,21 @@ pub fn Host(comptime M: type) type {
         }
 
         fn reject(host: *Self, label: []const u8, reason: []const u8) void {
-            host.options.onEvent(host.options.ctx, .{ .rejected = .{
-                .action = label,
-                .reason = reason,
-                .shown = host.runtime.last_shown,
-            } });
+            host.options.onEvent(host.options.ctx, .{ .rejected = .{ .action = label, .reason = reason } });
         }
 
         fn answer(host: *Self, q: *const Query) Allocator.Error!?Window {
             const rt = host.runtime;
             const failed_before = rt.status == .failed;
-            const items = rt.slice(q.list, q.offset, q.limit, q.revision) catch |e| switch (e) {
+            // The caller waits, so its arena is this thread's to use.
+            const items = rt.slice(q.arena, q.list, q.offset, q.limit, q.revision) catch |e| switch (e) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return null,
             };
             // A `slice` hook that broke its contract fails the machine.
             if (!failed_before and rt.status == .failed)
                 host.options.onEvent(host.options.ctx, .{ .failed = rt.failed });
-            return .{ .view = rt.top().?.view, .items = try typed.clone(q.arena, items orelse return null) };
+            return .{ .view = rt.top().?.view, .items = items orelse return null };
         }
 
         // ---- requests ----
@@ -657,14 +661,17 @@ pub fn Host(comptime M: type) type {
             }
         }
 
-        /// The executor works on a copy: the runtime frees a request that a newer one replaced.
+        /// The job holds the request, so its payload and its subject stay
+        /// while the executor reads them, also once a newer request replaced it.
         fn newJob(host: *Self, request: *const Request, executor: ?Executor) Allocator.Error!*Job {
             const job = try host.gpa.create(Job);
+            host.runtime.retain(request);
             job.* = .{
                 .id = request.call.id,
                 .op = request.call.op,
-                .payload = undefined,
-                .subject = undefined,
+                .payload = request.payload,
+                .subject = request.subject,
+                .request = request,
                 .arena = undefined,
                 .io = host.io,
                 .host = host,
@@ -674,8 +681,6 @@ pub fn Host(comptime M: type) type {
             };
             errdefer host.freeJob(job);
             job.arena = job.arena_state.allocator();
-            job.payload = try typed.clone(job.arena, request.payload);
-            job.subject = try typed.clone(job.arena, request.subject);
             try host.jobs.put(host.gpa, job.id, job);
             return job;
         }
@@ -688,6 +693,7 @@ pub fn Host(comptime M: type) type {
 
         fn freeJob(host: *Self, job: *Job) void {
             if (comptime !has_operations) unreachable;
+            host.runtime.release(job.request);
             job.arena_state.deinit();
             host.gpa.destroy(job);
         }

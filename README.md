@@ -155,6 +155,13 @@ const ev = try rt.send(.@"note.open", .{ .id = "n1" }, revision);
 - **Memory.** An `Event` and what it points to stay valid until the next call that changes the
   runtime. Values passed to a hook are valid during the hook; values a hook returns are allocated
   with the allocator it is given.
+- **Who owns a value.** A request in flight owns one copy of the context and the payload of the
+  action behind it; its call, its `then` and its error routes read that copy. An open view owns
+  its params, and a `Shown` points at them. A view that closes while a message is handled is
+  freed when the next message begins, so the context of an action points into the top view's
+  params. An error's name and cause are copied once, and a `Shown` points at that copy.
+- **Held requests.** A request is counted. The runtime holds it while it is in flight; a driver
+  that reads it longer calls `retain(request)` and later `release(request)`, on the core thread.
 - **Out of memory.** A call that returns `error.OutOfMemory` may have handled part of its
   message. The runtime can still be queried and destroyed, and it leaks nothing, but the session
   can't be relied on to continue.
@@ -164,8 +171,9 @@ const ev = try rt.send(.@"note.open", .{ .id = "n1" }, revision);
   the session finished, or naming a request that was never made returns an error (`AlreadyStarted`,
   `NotRunning`, `UnknownRequest`, `NotCancellable`). After the session finished, `notify`,
   `refresh`, `edit` and `progress` return `finished` and call no hook.
-- **Lists.** `slice` returns the items of the window. For a list the `slice` hook returns
-  `NoSuchList` for, it returns `NoSuchList`. The machine doesn't change.
+- **Lists.** `slice` takes the arena the items go into, hands it to the `slice` hook and returns
+  the items of the window. For a list the `slice` hook returns `NoSuchList` for, it returns
+  `NoSuchList`. The machine doesn't change.
 
 ## Simulation
 
@@ -229,8 +237,11 @@ thread, also from inside a callback.
   takes any type with `run(job) !Outcome`, which runs on a thread of the `Io` and may block, and
   optionally `cancel(job)`. A `Job` has the request's `id`, `op`, `payload` (an `M.Request`) and
   `subject` (an `M.Subject`), an `arena` for the outcome, `progress(data)` and `isCancelled()`.
+  The payload and the subject are those of the runtime's request, which the job holds: they
+  aren't copied, and they stay while the executor runs, also once a newer request replaced it.
   An error from `run` is the error `Internal`; `error.Canceled` is `Cancelled`.
-  `return job.fail(name, cause)` ends the request with the error `name`.
+  `return job.fail(name, cause)` ends the request with the error `name`; the name, the cause
+  and the data live as long as the job, so an executor builds them in the job's arena.
 - **Typed executors.** `Executor.typed(.@"Op.X", &impl)` takes any type with
   `run(job, request) !Result`, where the two types are the cases of that operation in `M.Request`
   and `M.Result`, `void` for one the operation doesn't declare. Nothing is converted. A typed
@@ -242,7 +253,8 @@ thread, also from inside a callback.
   rejected unless that view is the top one.
 - **Timers.** `Options.timers` starts an `M.Task` at an interval.
 - **Queries.** `slice` waits for the core thread and returns a `Window`: the view and its items,
-  copied into the caller's arena. Inside a callback it returns `error.WouldDeadlock`.
+  which the `slice` hook builds in the caller's arena. Inside a callback it returns
+  `error.WouldDeadlock`.
 - **Wrong calls** end in a `rejected` event; late results, progress and cancels are dropped.
 - **Out of memory.** A message function returns `error.OutOfMemory` and queues nothing. If the
   core thread runs out, or the caller reports a lost message with `reportOutOfMemory`, the host

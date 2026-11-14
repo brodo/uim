@@ -254,10 +254,12 @@ pub fn Simulation(comptime M: type) type {
             }
         };
 
-        /// A request in flight that the simulator finishes, fails or cancels later.
+        /// A request the simulator finishes, fails or cancels later. It
+        /// holds the runtime's request (`Runtime.retain`), also after a newer
+        /// one replaced it. `arena` holds the outcome its executor builds.
         const Held = struct {
             arena: ArenaAllocator,
-            request: Request,
+            request: *const Request,
         };
 
         pub const Simulator = struct {
@@ -279,6 +281,8 @@ pub fn Simulation(comptime M: type) type {
             steps: std.ArrayList(Recorded) = .empty,
             /// What each message led to; two runs of one seed must agree on it.
             trace: std.ArrayList([]const u8) = .empty,
+            /// The stack of the last `Shown`, for the trace of a rejection.
+            last_stack: std.ArrayList(M.View) = .empty,
             /// The session ended with `quit`.
             finished: bool = false,
             /// The deferral decisions of the step that runs.
@@ -305,6 +309,7 @@ pub fn Simulation(comptime M: type) type {
             pub fn deinit(sim: *Simulator) void {
                 if (has_operations) for (sim.held.items) |h| sim.freeHeld(h);
                 sim.held.deinit(sim.gpa);
+                sim.last_stack.deinit(sim.gpa);
                 sim.record.deinit();
                 sim.scratch.deinit();
                 sim.* = undefined;
@@ -429,7 +434,7 @@ pub fn Simulation(comptime M: type) type {
                     .cancel => {
                         var cancellable: std.ArrayList(usize) = .empty;
                         for (try sim.flying()) |i| {
-                            const request = &sim.held.items[i].request;
+                            const request = sim.held.items[i].request;
                             if (request.cancellable) try cancellable.append(sim.scratch.allocator(), i);
                         }
                         if (cancellable.items.len == 0) return false;
@@ -560,24 +565,24 @@ pub fn Simulation(comptime M: type) type {
 
             fn execute(sim: *Simulator, h: *Held) Allocator.Error!Outcome {
                 const a = h.arena.allocator();
-                return sim.world.vtable.execute(a, sim.world.ptr, &h.request) catch |e| {
+                return sim.world.vtable.execute(a, sim.world.ptr, h.request) catch |e| {
                     if (e == error.OutOfMemory) return error.OutOfMemory;
                     return .{ .failure = .{ .name = "Internal", .cause = try a.print("{t}", .{e}) } };
                 };
             }
 
-            /// A copy of `r`, which the runtime frees when the request ends.
+            /// Holds `r`, which the runtime would free when the request ends.
             fn hold(sim: *Simulator, r: *const Request) Allocator.Error!*Held {
                 if (comptime !has_operations) unreachable;
                 const h = try sim.gpa.create(Held);
-                h.arena = .init(sim.gpa);
-                errdefer sim.freeHeld(h);
-                h.request = try typed.clone(h.arena.allocator(), r.*);
+                sim.rt.retain(r);
+                h.* = .{ .arena = .init(sim.gpa), .request = r };
                 return h;
             }
 
             fn freeHeld(sim: *Simulator, h: *Held) void {
                 if (comptime !has_operations) unreachable;
+                sim.rt.release(h.request);
                 h.arena.deinit();
                 sim.gpa.destroy(h);
             }
@@ -794,7 +799,7 @@ pub fn Simulation(comptime M: type) type {
                 try sim.begin(.{ .fail = .{ .ref = ref, .error_name = error_name } });
                 const h = sim.held.orderedRemove(index);
                 defer sim.freeHeld(h);
-                const err = sim.world.vtable.fail(h.arena.allocator(), sim.world.ptr, &h.request, error_name) catch |e|
+                const err = sim.world.vtable.fail(h.arena.allocator(), sim.world.ptr, h.request, error_name) catch |e|
                     return sim.hookFailed("fail", e);
                 const call = &h.request.call;
                 const what = try a.print("fail {t} #{d} with {s}", .{ call.op, call.id, err.name });
@@ -970,12 +975,9 @@ pub fn Simulation(comptime M: type) type {
                 sim.finished = ev == .finished;
                 var line: std.ArrayList(u8) = .empty;
                 try line.print(a, "{s} -> {t}", .{ what, ev });
-                const stack: ?[]const M.View = switch (ev) {
-                    .shown => |s| s.stack,
-                    .rejected => |r| if (r.shown) |s| s.stack else null,
-                    else => null,
-                };
-                if (stack) |views| for (views) |view| try line.print(a, " {t}", .{view});
+                if (ev == .shown) try sim.remember(ev.shown);
+                if (ev == .shown or ev == .rejected)
+                    for (sim.last_stack.items) |view| try line.print(a, " {t}", .{view});
                 if (ev == .rejected) try line.print(a, ": {s}", .{ev.rejected.reason});
                 try sim.trace.append(a, line.items);
                 if (ev == .failed)
@@ -989,6 +991,7 @@ pub fn Simulation(comptime M: type) type {
                 if (sim.rt.depth() == 0) return null;
                 switch (try sim.rt.refresh()) {
                     .shown => |s| {
+                        try sim.remember(s);
                         const copy = try sim.scratch.allocator().create(Shown);
                         copy.* = try typed.clone(sim.scratch.allocator(), s.*);
                         return copy;
@@ -996,6 +999,12 @@ pub fn Simulation(comptime M: type) type {
                     .failed => |f| return sim.violate("the machine failed: {s} — {s}", .{ f.name, f.cause }),
                     else => return null,
                 }
+            }
+
+            /// Keeps the stack of `shown`, which the trace of a later rejection names.
+            fn remember(sim: *Simulator, shown: *const Shown) Allocator.Error!void {
+                sim.last_stack.clearRetainingCapacity();
+                try sim.last_stack.appendSlice(sim.gpa, shown.stack);
             }
 
             fn liveState(sim: *Simulator) Err!Rt.State {

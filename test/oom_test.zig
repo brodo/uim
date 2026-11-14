@@ -132,7 +132,9 @@ fn session(gpa: Allocator) !void {
     // A view that loses its ground, a slice, rejections, and the end.
     try expectView(.Dlg, try rt.send(.open, .{ .id = "x1" }, null));
     try expectView(.Home, try rt.notify(.{ .watcher = .{ .ok = false } }));
-    try expectEqual(3, (try rt.slice(.rows, 0, 3, null)).?.len);
+    var window: std.heap.ArenaAllocator = .init(gpa);
+    defer window.deinit();
+    try expectEqual(3, (try rt.slice(window.allocator(), .rows, 0, 3, null)).?.len);
     try expectEvent(.rejected, try rt.send(.load, .{}, 0));
     try expectEvent(.rejected, try rt.send(.open, .{}, null)); // the payload lacks "id"
     try expectEvent(.rejected, try rt.send(.submit, .{}, null)); // Home has no such action
