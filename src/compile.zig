@@ -11,7 +11,7 @@
 //! - the unions the app core's hooks and the executors take and return, one
 //!   case per view, operation, form, notification kind, list or error name
 //!   with data; `void` for a case without a type
-//! - `machine`, the tables (machine.zig)
+//! - `machine`, the tables (machine.zig), with the actions each view accepts
 //! - `conditions`, which calls the condition a place names, and
 //!   `actionConstants`, the constant params of an action as a `Context`
 //!
@@ -412,24 +412,55 @@ pub fn Compiled(comptime d: def.Machine) type {
                 .operation = indexOf(namesOf(d.operations), @tagName(t.op)) orelse
                     @compileError("tasks." ++ @tagName(t.name) ++ ": \"" ++ @tagName(t.op) ++ "\" is not an operation"),
             };
-            const done_views = views;
             const done_routes = routes;
             const done_operations = operations;
             const done_tasks = tasks;
-            return .{
+            // What a view accepts is found on the tables without it.
+            const base_views = views;
+            const base: m.Tables = .{
                 .start = target(d.start, "start"),
                 .errors = errorRoutes(d.errors, "errors"),
-                .error_names = error_names,
-                .notification_names = namesOf(d.notifications),
-                .views = &done_views,
+                .views = &base_views,
                 .routes = &done_routes,
                 .operations = &done_operations,
                 .tasks = &done_tasks,
                 .global = actionsOf(d.global, "global"),
-                .action_names = action_names,
-                .form_names = form_names,
-                .payload_names = payload_names,
-                .list_names = list_names,
+            };
+            var global: [base.global.len]m.Accepted = undefined;
+            for (&global, base.global, 0..) |*out, *g, i| out.* = accepted(&base, g, null, i);
+            for (&views, 0..) |*v, vi| {
+                var accepts: []const m.Accepted = &.{};
+                if (v.global) for (global) |g| {
+                    const own = for (v.actions, 0..) |*a, ai| {
+                        if (a.action == g.def.action) break accepted(&base, a, vi, ai);
+                    } else g;
+                    accepts = accepts ++ .{own};
+                };
+                for (v.actions, 0..) |*a, ai| {
+                    const replaced = v.global and for (global) |g| {
+                        if (g.def.action == a.action) break true;
+                    } else false;
+                    if (!replaced) accepts = accepts ++ .{accepted(&base, a, vi, ai)};
+                }
+                v.accepts = accepts;
+            }
+            const done_views = views;
+            var done = base;
+            done.views = &done_views;
+            return done;
+        }
+
+        fn accepted(
+            comptime base: *const m.Tables,
+            comptime action: *const m.Action,
+            comptime source: ?m.Index,
+            comptime place: m.Index,
+        ) m.Accepted {
+            return .{
+                .def = action,
+                .source = source,
+                .place = place,
+                .exclusive = check.startsExclusive(base, action.do, action.then),
             };
         }
 
@@ -551,6 +582,13 @@ pub fn shortName(comptime T: type) []const u8 {
 pub fn indexOf(comptime names: []const []const u8, comptime name: []const u8) ?m.Index {
     for (names, 0..) |n, i| if (std.mem.eql(u8, n, name)) return i;
     return null;
+}
+
+/// The names of the values of the enum `E`, in their order.
+pub fn tagNames(comptime E: type) []const []const u8 {
+    var out: []const []const u8 = &.{};
+    for (@typeInfo(E).@"enum".field_names) |name| out = out ++ .{name};
+    return out;
 }
 
 /// The `name` of each of `items`.

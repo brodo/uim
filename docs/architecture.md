@@ -295,12 +295,15 @@ timers and two callbacks, and it has one function per message of §6.2.
 - **Data.** A message carries its data as values of the machine's Zig types. The host copies
   them when the message is queued. The C ABI builds them from C structs in the message's own
   memory (§6.5), so the runtime and the app core only see Zig values.
-- **Wrong calls.** A message that breaks the runtime's contract (an action before `start`,
-  cancelling an operation that isn't cancellable), or one the C ABI can't read, ends in
-  `rejected`. A result, a progress report or a cancel for a request
-  that is no longer in flight is dropped.
-- **Out of memory.** The host aborts. The runtime, which an app can drive without the host,
-  returns `OutOfMemory`.
+- **Wrong calls.** The runtime refuses a message with a `rejected` event, and the host passes
+  that on as it is: an action before `start`, a second `start`, cancelling an operation that
+  isn't cancellable, a request id the runtime never handed out. A message the C ABI can't read
+  is `rejected` as `unreadable`, and a shell's `resolve` for a request an executor runs as
+  `not_available`. A result, a progress report or a cancel for a request that is no longer in
+  flight is an ordinary race, and dropped without an event.
+- **Out of memory.** The host and the runtime abort: an app with a UI can't go on without its
+  core. No message and no hook of the app core returns `OutOfMemory`; a hook allocates with
+  `uim.must`.
 - **Shutting down.** Destroying the host handles the messages queued so far, tells every executor
   to stop, and waits for them.
 
@@ -341,8 +344,12 @@ typedef struct app_shown {
 } app_shown;
 
 // `message` is an APP_MESSAGE_ constant: which function was refused. `id` is what it was about:
-// an action, a form, a notification kind, a task or a request.
-typedef struct app_rejected { app_message message; uint8_t has_id; uint64_t id; const char *reason; } app_rejected;
+// an action, a form, a notification kind, a task or a request. `reason` is an APP_REJECTED_
+// constant, which a shell compares; `detail` says more, for logs.
+typedef struct app_rejected {
+    app_message message; uint8_t has_id; uint64_t id;
+    app_rejected_reason reason; const char *detail;
+} app_rejected;
 typedef struct app_failed { app_failed_reason reason; const char *cause; } app_failed; // an APP_FAILED_ constant
 
 // The outcome of a shell effect.
@@ -451,6 +458,12 @@ struct app_ClipboardText { const char *text; };
   `x_len`; the pointer must not be read when the count is 0. What can be absent is a `NULL`
   pointer. An enum is a `uint32_t`, a flag a `uint8_t` that is 0 or 1.
 - **Events** are an `app_event`: `shown`, `rejected`, `finished` or `failed`.
+- **Why a message was refused** is the `reason` of `app_rejected`, a `uint32_t` with an
+  `APP_REJECTED_` constant per reason: `NOT_RUNNING`, `ALREADY_STARTED`, `STALE`, `BUSY`,
+  `NO_SUCH_ACTION`, `NOT_AVAILABLE`, `FORM_NOT_VALID`, `WRONG_PAYLOAD`, `NO_FORM`,
+  `UNKNOWN_REQUEST`, `NOT_CANCELLABLE`, `ALREADY_RUNNING` and `UNREADABLE`. A shell drops a
+  `STALE` one without a word and treats the others as it sees fit; most are its own bugs. The
+  `detail` beside it is text for logs.
 - **Values with a type.** Every value that crosses has a type in the machine (ADR 0017): the
   params and the view model of a view, the items of its lists, the payload of an action, the
   payload of an effect (the operation's `request`), its subject and its result, the data of an
@@ -515,9 +528,9 @@ struct app_ClipboardText { const char *text; };
   the function returns: `cabi.read` makes the Zig value of a C struct. It checks what a C struct
   can hold and its type can't: a string that is `NULL` or not UTF-8, an array that is `NULL`
   though its count is not 0, and an enum out of range. A message that fails the check, or names
-  an action, a form or a notification kind the machine doesn't have, ends in `rejected` with a
-  reason such as `Item.name is NULL`. A result or error data that fails it fails the effect as
-  `Internal`, with that reason as the cause.
+  an action, a form or a notification kind the machine doesn't have, ends in `rejected` with the
+  reason `unreadable` and a detail such as `Item.name is NULL`. A result or error data that
+  fails it fails the effect as `Internal`, with that detail as the cause.
 - **One copy each way.** A value is copied once on its way in and once on its way out. Inside
   the core nothing is a C struct: the runtime, the `App` hooks and the executors work on the Zig
   types the machine names (ADR 0017).
@@ -593,15 +606,17 @@ It says what the machine does while the request runs:
   `progress(id, data)`. The app core stores it (`App.on_progress`), and view models show it.
 - **Cancelling.** Operations marked `cancellable` in the machine can be cancelled with
   `cancel(id)`:
-  1. The runtime marks the request as cancelling, and `Shown.running` shows that.
-  2. The host tells the executor.
+  1. The runtime marks the request as cancelling and returns the top view shown again, whose
+     `running` shows that. `cancel` for an operation that isn't cancellable is `rejected`.
+  2. The host tells the executor of a request it holds a job for.
   3. The executor stops and fails the request with the error `Cancelled`, or resolves it normally
      if it was too late.
   4. `Cancelled` is routed like any other error. Routed to `stay`, a cancelled operation leaves
      its dialog open with its input.
 - **Late messages.** `progress`, `cancel` and `resolve` for a request that is no longer in flight
   are ignored. They are ordinary races: the user presses Cancel as the result arrives, or a newer
-  request replaced the one that just finished.
+  request replaced the one that just finished. An id the runtime never handed out is a bug of the
+  driver, and `rejected` as `unknown_request`.
 - **What the shell sees.** `request.cancellable` and `Shown.running`, which lists every
   request in flight with `cancellable` and `cancelling`. The shell uses them to show Cancel
   buttons.

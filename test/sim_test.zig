@@ -54,11 +54,11 @@ fn Core(comptime M: type) type {
 
         // ---- the app core ----
 
-        pub fn state(c: *Self, _: Allocator) !M.State {
+        pub fn state(c: *Self, _: Allocator) M.State {
             return .{ .ok = c.ok, .forms = .{ .F = .{ .valid = c.title.len != 0 } } };
         }
 
-        pub fn prepare(c: *Self, _: Allocator, call: *const Rt.OpCall) !Rt.Prepared {
+        pub fn prepare(c: *Self, _: Allocator, call: *const Rt.OpCall) Rt.Prepared {
             if (c.bug == .crashes and call.op == .@"Op.Run") return .{ .request = .{ .@"Op.Flip" = {} } };
             if (c.bug == .dice and dice.random().boolean()) return .{ .fail = .{ .name = .Sometimes } };
             if (call.op == .@"Op.Flip") return .none;
@@ -67,16 +67,16 @@ fn Core(comptime M: type) type {
             }
         }
 
-        pub fn apply(c: *Self, call: *const Rt.OpCall, _: ?M.Result) !void {
+        pub fn apply(c: *Self, call: *const Rt.OpCall, _: ?M.Result) void {
             if (c.bug == .flips and call.op == .@"Op.Flip") c.ok = false;
             if (@hasField(M.Operation, "Op.Pick") and call.op == .@"Op.Pick") c.picked += 1;
         }
 
-        pub fn onProgress(c: *Self, _: *const Rt.OpCall, data: M.Progress) !void {
+        pub fn onProgress(c: *Self, _: *const Rt.OpCall, data: M.Progress) void {
             if (@hasField(M.Operation, "Op.Push") and data == .@"Op.Push") c.progress += 1 + data.@"Op.Push".percent;
         }
 
-        pub fn edit(c: *Self, fields: M.Fields) !void {
+        pub fn edit(c: *Self, fields: M.Fields) void {
             if (fields.F.title) |title| c.title = if (title.len == 0) "" else "set";
             if (fields.F.amend) |amend| c.amend = amend;
         }
@@ -119,7 +119,7 @@ fn Maker(comptime M: type) type {
                 .never_in_dialog = mk.never_in_dialog,
                 .always_ok = mk.always_ok,
             };
-            c.runtime = try S.Rt.create(gpa, .of(c));
+            c.runtime = S.Rt.create(gpa, .of(c));
             return c;
         }
 

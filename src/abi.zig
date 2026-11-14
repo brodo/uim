@@ -117,7 +117,7 @@ pub const Shown = extern struct {
 };
 
 pub const ErrorInfo = extern struct {
-    /// The id of the error: its index in `Tables.error_names`.
+    /// The id of the error: its value in the machine's `Error` enum.
     error_id: u32,
     cause: [*:0]const u8,
 };
@@ -152,12 +152,14 @@ pub const MessageKind = enum(u32) {
 /// of the form of an `edit`, of the kind of a `notify` and of the task of
 /// a `start_task`, and the request id of a `progress`, a `resolve` and a
 /// `cancel`. `has_id` is 0 for a `start`, and for an id the machine
-/// doesn't have.
+/// doesn't have. `reason` says why, and is what a shell compares; `detail`
+/// says more, for logs.
 pub const Rejected = extern struct {
     message: MessageKind,
     has_id: u8,
     id: u64,
-    reason: [*:0]const u8,
+    reason: rt_mod.RejectedReason,
+    detail: [*:0]const u8,
 };
 
 /// The machine is broken: a bug, not a user error.
@@ -184,8 +186,8 @@ pub const Window = extern struct {
 
 /// A failed effect. The error selects the error route.
 pub const OpError = extern struct {
-    /// The id of the error: its index in `Tables.error_names`. It says what
-    /// `data` points to.
+    /// The id of the error: its value in the machine's `Error` enum. It
+    /// says what `data` points to.
     error_id: u32,
     /// Null is the empty string.
     cause: ?[*:0]const u8 = null,
@@ -284,7 +286,8 @@ pub fn EventBuffer(comptime M: type) type {
                         },
                         .has_id = @intFromBool(id != null),
                         .id = id orelse 0,
-                        .reason = try text(a, rejected.reason),
+                        .reason = rejected.reason,
+                        .detail = try text(a, rejected.detail),
                     };
                     b.event = .{ .type = .rejected, .rejected = &b.rejected };
                 },
@@ -353,7 +356,7 @@ pub fn Abi(comptime Project: type) type {
             const io = core.threaded.io();
             core.project = try Project.create(gpa, io);
             errdefer core.project.destroy();
-            core.runtime = try Rt.create(gpa, core.project.app());
+            core.runtime = Rt.create(gpa, core.project.app());
             errdefer core.runtime.destroy();
             core.host = try H.create(gpa, io, core.runtime, .{
                 .routes = if (@hasDecl(Project, "routes")) core.project.routes() else &.{},
@@ -391,7 +394,11 @@ pub fn Abi(comptime Project: type) type {
             var why: []const u8 = "";
             const body = @call(.auto, build, .{ d.arena, &why } ++ args) catch |e| switch (e) {
                 error.OutOfMemory => oom(),
-                error.Invalid => return d.post(.{ .refuse = .{ .message = label, .reason = why } }),
+                error.Invalid => return d.post(.{ .refuse = .{
+                    .message = label,
+                    .reason = .unreadable,
+                    .detail = why,
+                } }),
             };
             d.post(body);
         }
@@ -406,7 +413,7 @@ pub fn Abi(comptime Project: type) type {
         /// `action` say what `payload` points to; `view_id` is used for
         /// nothing else.
         pub fn send(core: *Core, revision: u64, view_id: u32, action: u32, payload: Shaped) callconv(.c) void {
-            const known: ?M.Action = if (action < tables.action_names.len) @fromBackingInt(@intCast(action)) else null;
+            const known: ?M.Action = if (action < count(M.Action)) @fromBackingInt(@intCast(action)) else null;
             post(core, .{ .send = known }, sendBody, .{ revision, view_id, action, payload });
         }
 
@@ -419,7 +426,7 @@ pub fn Abi(comptime Project: type) type {
             payload: Shaped,
         ) cabi.ReadError!H.Message.Body {
             if (view_id >= tables.views.len) return invalid(why, "the machine has no such view");
-            if (action_id >= tables.action_names.len) return invalid(why, "the machine has no such action");
+            if (action_id >= count(M.Action)) return invalid(why, "the machine has no such action");
             const view: M.View = @fromBackingInt(@intCast(view_id));
             const action: M.Action = @fromBackingInt(@intCast(action_id));
             return .{ .send = .{
@@ -460,7 +467,7 @@ pub fn Abi(comptime Project: type) type {
 
         /// `form` is the id of the form. It says what `fields` points to.
         pub fn edit(core: *Core, revision: u64, form: u32, fields: Shaped) callconv(.c) void {
-            const known: ?M.Form = if (form < tables.form_names.len) @fromBackingInt(@intCast(form)) else null;
+            const known: ?M.Form = if (form < count(M.Form)) @fromBackingInt(@intCast(form)) else null;
             post(core, .{ .edit = known }, editBody, .{ revision, form, fields });
         }
 
@@ -471,7 +478,7 @@ pub fn Abi(comptime Project: type) type {
             form_id: u32,
             fields: Shaped,
         ) cabi.ReadError!H.Message.Body {
-            if (form_id >= tables.form_names.len) return invalid(why, "the machine has no such form");
+            if (form_id >= count(M.Form)) return invalid(why, "the machine has no such form");
             const form: M.Form = @fromBackingInt(@intCast(form_id));
             return .{ .edit = .{ .fields = try cabi.readCase(M.Fields, a, form, fields, why), .revision = revision } };
         }
@@ -511,7 +518,7 @@ pub fn Abi(comptime Project: type) type {
         }
 
         fn failureOf(a: Allocator, e: *const OpError, why: *[]const u8) cabi.ReadError!Rt.OpError {
-            if (e.error_id >= tables.error_names.len) return invalid(why, "resolved with an unknown error id");
+            if (e.error_id >= count(M.Error)) return invalid(why, "resolved with an unknown error id");
             const name: M.Error = @fromBackingInt(@intCast(e.error_id));
             const cause = if (e.cause) |cause| try cabi.readText(a, "the cause of the error", cause, why) else "";
             inline for (@typeInfo(M.Failure).@"union".field_names, 0..) |with_data, i| {
@@ -530,12 +537,12 @@ pub fn Abi(comptime Project: type) type {
         /// `kind` is the id of the notification kind. It says what `data` points to.
         pub fn notify(core: *Core, kind: u32, data: Shaped) callconv(.c) void {
             const known: ?M.NotificationKind =
-                if (kind < tables.notification_names.len) @fromBackingInt(@intCast(kind)) else null;
+                if (kind < count(M.NotificationKind)) @fromBackingInt(@intCast(kind)) else null;
             post(core, .{ .notify = known }, notifyBody, .{ kind, data });
         }
 
         fn notifyBody(a: Allocator, why: *[]const u8, kind_id: u32, data: Shaped) cabi.ReadError!H.Message.Body {
-            if (kind_id >= tables.notification_names.len)
+            if (kind_id >= count(M.NotificationKind))
                 return invalid(why, "the machine declares no such notification");
             const kind: M.NotificationKind = @fromBackingInt(@intCast(kind_id));
             return .{ .notify = try cabi.readCase(M.Notification, a, kind, data, why) };
@@ -548,7 +555,7 @@ pub fn Abi(comptime Project: type) type {
         /// is stale, the view has no such list, or it is called from inside
         /// a callback.
         pub fn slice(core: *Core, revision: u64, list: u32, offset: u32, limit: u32) callconv(.c) ?*Window {
-            if (list >= @typeInfo(M.List).@"enum".field_names.len) return null;
+            if (list >= count(M.List)) return null;
             const which: M.List = @fromBackingInt(@intCast(list));
             return trySlice(core, revision, which, offset, limit) catch |e| switch (e) {
                 error.OutOfMemory => oom(),
@@ -630,6 +637,11 @@ pub fn exportAll(comptime Project: type, comptime prefix: []const u8) void {
     inline for (function_names) |name| {
         @export(&@field(F, name), .{ .name = prefix ++ "_" ++ name });
     }
+}
+
+/// How many values an enum of a compiled machine has: its ids are below it.
+fn count(comptime E: type) comptime_int {
+    return @typeInfo(E).@"enum".field_names.len;
 }
 
 /// The id of a value of an enum of a compiled machine.

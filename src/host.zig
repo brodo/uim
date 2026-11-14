@@ -24,6 +24,7 @@ const ArenaAllocator = std.heap.ArenaAllocator;
 const Io = std.Io;
 const typed = @import("typed.zig");
 const rt_mod = @import("runtime.zig");
+const must = rt_mod.must;
 
 /// Messages in arrival order. Queuing never fails and never waits for the
 /// core thread.
@@ -246,7 +247,8 @@ pub fn Host(comptime M: type) type {
             /// Passed to the callbacks.
             ctx: ?*anyopaque = null,
             /// Called on the core thread with `shown`, `rejected`, `finished`
-            /// and `failed` events, never with `waiting`.
+            /// and `failed` events, never with `waiting`. A `rejected` event
+            /// is the runtime's, passed on as it is.
             onEvent: *const fn (ctx: ?*anyopaque, event: Event) void,
             /// Called on the core thread with a shell effect to run. The
             /// shell reports back with `resolve`. Without it, a shell effect
@@ -271,7 +273,7 @@ pub fn Host(comptime M: type) type {
                 cancel: u64,
                 notify: M.Notification,
                 start_task: M.Task,
-                /// A message that could not be read: it is rejected with `reason`.
+                /// A message that could not be read: it is rejected as it says.
                 refuse: Rt.Rejected,
                 done: *Job,
                 slice: *Query,
@@ -460,113 +462,89 @@ pub fn Host(comptime M: type) type {
                 _ = host.scratch.reset(.retain_capacity);
                 // Handling a message that is part of a job or a query may free it.
                 const owned = msg.arena != null;
-                must(host.handle(msg));
+                host.handle(msg);
                 if (owned) host.release(msg);
                 if (last) return;
             }
         }
 
-        fn handle(host: *Self, msg: *Message) Allocator.Error!void {
+        fn handle(host: *Self, msg: *Message) void {
             const rt = host.runtime;
             switch (msg.body) {
                 .stop => return,
-                .start => try host.deliver(.start, rt.start()),
-                .refuse => |r| return host.reject(r.message, r.reason),
-                .send => |s| try host.deliver(.{ .send = s.action }, rt.send(s.action, s.payload, s.revision)),
-                .edit => |e| try host.deliver(.{ .edit = std.meta.activeTag(e.fields) }, rt.edit(e.fields, e.revision)),
-                .notify => |n| try host.deliver(.{ .notify = std.meta.activeTag(n) }, rt.notify(n)),
+                .start => host.emit(rt.start()),
+                .refuse => |r| return host.options.onEvent(host.options.ctx, .{ .rejected = r }),
+                .send => |s| host.emit(rt.send(s.action, s.payload, s.revision)),
+                .edit => |e| host.emit(rt.edit(e.fields, e.revision)),
+                .notify => |n| host.emit(rt.notify(n)),
+                // A message about a request that ended is an ordinary race, and dropped.
                 .progress => |p| {
                     if (comptime !has_operations) unreachable;
-                    if (!rt.isInFlight(p.id)) return;
-                    try host.deliver(.{ .progress = p.id }, rt.progress(p.id, p.data));
+                    if (rt.isLate(p.id)) return;
+                    host.emit(rt.progress(p.id, p.data));
                 },
                 .resolve => |r| {
                     if (comptime !has_operations) unreachable;
-                    if (!rt.isInFlight(r.id)) return;
-                    const label: Rt.Message = .{ .resolve = r.id };
-                    if (host.jobs.contains(r.id)) return host.reject(label, "an executor runs this request");
-                    try host.deliver(label, rt.resolve(r.id, r.outcome));
+                    if (rt.isLate(r.id)) return;
+                    if (host.jobs.contains(r.id)) return host.options.onEvent(host.options.ctx, .{ .rejected = .{
+                        .message = .{ .resolve = r.id },
+                        .reason = .not_available,
+                        .detail = "an executor runs this request",
+                    } });
+                    host.emit(rt.resolve(r.id, r.outcome));
                 },
                 .cancel => |id| {
-                    const label: Rt.Message = .{ .cancel = id };
-                    const request = rt.cancel(id) catch |e| switch (e) {
-                        error.OutOfMemory => return error.OutOfMemory,
-                        else => return host.reject(label, reasonOf(e)),
-                    };
-                    if (request == null) return;
-                    if (host.jobs.get(id)) |job| job.cancel();
-                    try host.deliver(label, rt.refresh());
+                    if (rt.isLate(id)) return;
+                    const event = rt.cancel(id);
+                    if (event == .shown) if (host.jobs.get(id)) |job| job.cancel();
+                    host.emit(event);
                 },
                 .start_task => |task| {
                     // A task that can't start now is not the shell's business.
-                    const event = rt.startTask(task) catch |e| switch (e) {
-                        error.OutOfMemory => return error.OutOfMemory,
-                        else => return,
-                    };
-                    if (event != .rejected) try host.emit(event);
+                    const event = rt.startTask(task);
+                    if (event != .rejected) host.emit(event);
                 },
                 .done => |job| {
                     defer host.forget(job);
-                    if (rt.isInFlight(job.id)) try host.deliver(.{ .resolve = job.id }, rt.resolve(job.id, job.outcome));
+                    if (rt.isInFlight(job.id)) host.emit(rt.resolve(job.id, job.outcome));
                 },
                 .slice => |q| {
                     defer q.done.set(host.io);
-                    q.result = try host.answer(q);
+                    q.result = host.answer(q);
                 },
             }
             // Work nobody waits for any more is told to stop.
             if (has_operations) for (host.jobs.values()) |job| if (!rt.isInFlight(job.id)) job.cancel();
         }
 
-        /// Hands on what the runtime made of a message. A call that broke
-        /// the runtime's contract is rejected.
-        fn deliver(host: *Self, label: Rt.Message, result: rt_mod.Error!Event) Allocator.Error!void {
-            const event = result catch |e| switch (e) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return host.reject(label, reasonOf(e)),
-            };
-            try host.emit(event);
-        }
-
         /// Runs the requests the message started and pushes its event.
-        fn emit(host: *Self, event: Event) Allocator.Error!void {
-            const started = host.runtime.takeStarted() catch |e| switch (e) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => unreachable, // it only allocates
-            };
-            for (started) |request| try host.dispatch(request);
+        fn emit(host: *Self, event: Event) void {
+            for (host.runtime.takeStarted()) |request| host.dispatch(request);
             // With no view open yet, there is nothing to show while the machine waits.
             if (event != .waiting) host.options.onEvent(host.options.ctx, event);
         }
 
-        fn reject(host: *Self, message: Rt.Message, reason: []const u8) void {
-            host.options.onEvent(host.options.ctx, .{ .rejected = .{ .message = message, .reason = reason } });
-        }
-
-        fn answer(host: *Self, q: *const Query) Allocator.Error!?Window {
+        fn answer(host: *Self, q: *const Query) ?Window {
             const rt = host.runtime;
             const failed_before = rt.status == .failed;
             // The caller waits, so its arena is this thread's to use.
-            const items = rt.slice(q.arena, q.list, q.offset, q.limit, q.revision) catch |e| switch (e) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return null,
-            };
+            const items = rt.slice(q.arena, q.list, q.offset, q.limit, q.revision);
             // Items of another list fail the machine.
             if (!failed_before and rt.status == .failed)
                 host.options.onEvent(host.options.ctx, .{ .failed = rt.failed });
-            return .{ .view = rt.top().?.view, .items = items orelse return null };
+            return .{ .items = items orelse return null, .view = rt.top().?.view };
         }
 
         // ---- requests ----
 
         /// Passes a request on: to its executor on a worker thread, or to the shell.
-        fn dispatch(host: *Self, request: *const Request) Allocator.Error!void {
+        fn dispatch(host: *Self, request: *const Request) void {
             if (comptime !has_operations) unreachable;
             const executor = host.executors[@backingInt(request.call.op)] orelse {
                 if (host.options.onEffect) |onEffect| return onEffect(host.options.ctx, request);
                 return host.failLater(request, "no executor and no shell runs this operation");
             };
-            const job = try host.newJob(request, executor);
+            const job = host.newJob(request, executor);
             host.group.concurrent(host.io, work, .{job}) catch {
                 job.outcome = .{ .failure = .{ .name = .Internal, .cause = "no thread to run the executor on" } };
                 host.mailbox.push(host.io, &job.done);
@@ -574,8 +552,8 @@ pub fn Host(comptime M: type) type {
         }
 
         /// Fails a request once the current message is handled.
-        fn failLater(host: *Self, request: *const Request, cause: []const u8) Allocator.Error!void {
-            const job = try host.newJob(request, null);
+        fn failLater(host: *Self, request: *const Request, cause: []const u8) void {
+            const job = host.newJob(request, null);
             job.outcome = .{ .failure = .{ .name = .Internal, .cause = cause } };
             host.mailbox.push(host.io, &job.done);
         }
@@ -599,8 +577,8 @@ pub fn Host(comptime M: type) type {
         /// The job copies the payload and the subject of the request: the
         /// executor reads them on another thread, also once the runtime has
         /// freed a request that ended or that a newer one replaced.
-        fn newJob(host: *Self, request: *const Request, executor: ?Executor) Allocator.Error!*Job {
-            const job = try host.gpa.create(Job);
+        fn newJob(host: *Self, request: *const Request, executor: ?Executor) *Job {
+            const job = must(host.gpa.create(Job));
             job.* = .{
                 .id = request.call.id,
                 .op = request.call.op,
@@ -613,11 +591,10 @@ pub fn Host(comptime M: type) type {
                 .done = .{ .body = .{ .done = job } },
                 .arena_state = .init(host.gpa),
             };
-            errdefer host.freeJob(job);
             job.arena = job.arena_state.allocator();
-            job.payload = try typed.clone(job.arena, request.payload);
-            job.subject = try typed.clone(job.arena, request.subject);
-            try host.jobs.put(host.gpa, job.id, job);
+            job.payload = must(typed.clone(job.arena, request.payload));
+            job.subject = must(typed.clone(job.arena, request.subject));
+            must(host.jobs.put(host.gpa, job.id, job));
             return job;
         }
 
@@ -642,24 +619,8 @@ pub fn Host(comptime M: type) type {
     };
 }
 
-/// `result`, or the end of the process if memory ran out.
-fn must(result: anytype) @typeInfo(@TypeOf(result)).error_union.payload {
-    return result catch @panic("the host ran out of memory");
-}
-
 /// The name of a value of an enum of a compiled machine.
 pub fn nameOf(tag: anytype) [:0]const u8 {
     if (comptime @typeInfo(@TypeOf(tag)).@"enum".field_names.len == 0) unreachable;
     return @tagName(tag);
-}
-
-fn reasonOf(e: rt_mod.Error) []const u8 {
-    return switch (e) {
-        error.OutOfMemory => unreachable, // handled by the caller
-        error.AlreadyStarted => "the session has already started",
-        error.NotRunning => "no session is running",
-        error.UnknownRequest => "no such request",
-        error.NotCancellable => "the operation can't be cancelled",
-        error.NoSuchList => "no such list",
-    };
 }

@@ -80,35 +80,35 @@ const Core = struct {
     last: ?g.Result = null,
     data: ?g.Failure = null,
 
-    pub fn state(_: *Core, _: Allocator) !t.State {
+    pub fn state(_: *Core, _: Allocator) t.State {
         return .{};
     }
 
-    pub fn prepare(_: *Core, _: Allocator, call: *const Rt.OpCall) !Rt.Prepared {
+    pub fn prepare(_: *Core, _: Allocator, call: *const Rt.OpCall) Rt.Prepared {
         // The fields of the payload's case, by name.
         var fields: g.Context = .{};
         uim.typed.merge(&fields, call.payload);
         return .{ .request = uim.typed.pickCase(g.Request, call.op, fields).? };
     }
 
-    pub fn apply(c: *Core, _: *const Rt.OpCall, result: ?g.Result) !void {
-        c.last = try uim.typed.clone(c.arena, result);
+    pub fn apply(c: *Core, _: *const Rt.OpCall, result: ?g.Result) void {
+        c.last = uim.must(uim.typed.clone(c.arena, result));
     }
 
-    pub fn applyError(c: *Core, _: *const Rt.OpCall, err: Rt.OpError) !void {
+    pub fn applyError(c: *Core, _: *const Rt.OpCall, err: Rt.OpError) void {
         c.last = null;
-        c.data = try uim.typed.clone(c.arena, err.data);
+        c.data = uim.must(uim.typed.clone(c.arena, err.data));
     }
 
     /// Op.Pick acts on a path; the other operations name no subject.
-    pub fn subject(_: *Core, _: Allocator, call: *const Rt.OpCall) !g.Subject {
+    pub fn subject(_: *Core, _: Allocator, call: *const Rt.OpCall) g.Subject {
         switch (call.op) {
             .@"Op.Pick" => return .{ .@"Op.Pick" = .{ .path = "here" } },
             inline else => |op| return @unionInit(g.Subject, @tagName(op), {}),
         }
     }
 
-    pub fn viewModel(_: *Core, _: Allocator, frame: Rt.Frame) !g.ViewModel {
+    pub fn viewModel(_: *Core, _: Allocator, frame: Rt.Frame) g.ViewModel {
         switch (frame.view) {
             inline else => |view| return @unionInit(g.ViewModel, @tagName(view), .{}),
         }
@@ -136,7 +136,9 @@ const Recorder = struct {
         const shown = switch (event) {
             .shown => |s| s,
             .rejected => |rejected| {
-                std.debug.print("rejected {t}: {s}\n", .{ std.meta.activeTag(rejected.message), rejected.reason });
+                std.debug.print("rejected {t}: {t} ({s})\n", .{
+                    std.meta.activeTag(rejected.message), rejected.reason, rejected.detail,
+                });
                 return;
             },
             else => return,
@@ -189,7 +191,7 @@ const Fixture = struct {
         };
         f.core = .{ .arena = f.arena.allocator() };
         errdefer f.arena.deinit();
-        f.rt = try Rt.create(gpa, .of(&f.core));
+        f.rt = Rt.create(gpa, .of(&f.core));
         errdefer f.rt.destroy();
         f.host = try Host.create(gpa, io, f.rt, .{
             .routes = &.{

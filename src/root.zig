@@ -19,6 +19,9 @@ pub const Machine = def.Machine;
 pub const Compiled = compile.Compiled;
 pub const Runtime = runtime.Runtime;
 pub const Host = host.Host;
+/// `result`, or the end of the process if memory ran out: how a hook of an
+/// app core allocates.
+pub const must = runtime.must;
 
 test {
     _ = def;

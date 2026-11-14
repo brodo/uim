@@ -17,9 +17,8 @@ pub fn build(b: *std.Build) void {
 
     // The tests, each on machines written in Zig beside it.
     for ([_][]const u8{
-        "test/compile_test.zig",        "test/check_test.zig", "test/runtime_test.zig",
-        "test/host_test.zig",           "test/sim_test.zig",   "test/oom_test.zig",
-        "test/typed_executor_test.zig",
+        "test/compile_test.zig", "test/check_test.zig", "test/runtime_test.zig",
+        "test/host_test.zig",    "test/sim_test.zig",   "test/typed_executor_test.zig",
     }) |path| {
         const tests = b.addTest(.{
             .root_module = b.createModule(.{

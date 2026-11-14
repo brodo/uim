@@ -156,15 +156,8 @@ fn Checker(comptime Context: type) type {
             return c.t.views.len + c.t.routes.len + c.t.operations.len;
         }
 
-        /// The node a target leads to; null for `back`, `home`, `stay` and `quit`.
         fn id(comptime c: Self, comptime target: m.Target) ?usize {
-            return switch (target) {
-                .view => |i| i,
-                .route => |i| c.t.views.len + i,
-                .operation => |i| c.t.views.len + c.t.routes.len + i,
-                .replace => |inner| c.id(inner.*),
-                .back, .home, .stay, .quit => null,
-            };
+            return nodeOf(c.t, target);
         }
 
         fn nodeName(comptime c: Self, comptime n: usize) []const u8 {
@@ -231,36 +224,6 @@ fn Checker(comptime Context: type) type {
 
         // ---- 3. detached operations ----
 
-        /// Can resolving `target` start a blocking or detached operation
-        /// before it shows a view? A route may take any case, and a
-        /// concurrent operation continues with its `then` at once.
-        fn reachesExclusive(
-            comptime c: Self,
-            comptime target: m.Target,
-            comptime then_override: ?m.Target,
-            comptime seen: []bool,
-        ) bool {
-            const n = c.id(target) orelse return false;
-            if (seen[n]) return false;
-            seen[n] = true;
-            const views = c.t.views.len;
-            const routes = c.t.routes.len;
-            if (n < views) return false;
-            if (n < views + routes) {
-                const r = c.t.routes[n - views];
-                for (r.cases) |case| if (c.reachesExclusive(case, then_override, seen)) return true;
-                return c.reachesExclusive(r.otherwise, then_override, seen);
-            }
-            const op = c.t.operations[n - views - routes];
-            if (op.mode != .concurrent) return true;
-            return c.reachesExclusive(then_override orelse op.then, null, seen);
-        }
-
-        fn startsExclusive(comptime c: Self, comptime target: m.Target) bool {
-            var seen: [c.nodeCount()]bool = @splat(false);
-            return c.reachesExclusive(target, null, &seen);
-        }
-
         fn closes(comptime target: m.Target) bool {
             return target == .back or target == .home or target == .replace;
         }
@@ -271,27 +234,27 @@ fn Checker(comptime Context: type) type {
         /// may be gone when it ends.
         fn detached(comptime c: Self) ?[]const u8 {
             var any = false;
-            for (c.t.operations) |op| {
+            for (c.d.operations, c.t.operations) |o, op| {
                 if (op.mode != .detached) continue;
                 any = true;
-                if (c.startsExclusive(op.then)) return say("operations." ++ op.name, exclusive, .{});
-                for (op.errors) |e| if (closes(e.target)) return say(
-                    "operations." ++ op.name ++ ".errors." ++ (if (e.@"error") |i| c.t.error_names[i] else "any"),
+                if (startsExclusive(c.t, op.then, null)) return say("operations." ++ op.name, exclusive, .{});
+                for (o.errors, op.errors) |e, route| if (closes(route.target)) return say(
+                    "operations." ++ op.name ++ ".errors." ++ @tagName(e.name),
                     "the error route of a detached operation can't close a view",
                     .{},
                 );
             }
             if (!any) return null;
-            for (c.t.errors) |e| if (closes(e.target)) return say(
-                "errors." ++ (if (e.@"error") |i| c.t.error_names[i] else "any"),
+            for (c.d.errors, c.t.errors) |e, route| if (closes(route.target)) return say(
+                "errors." ++ @tagName(e.name),
                 "detached operations use this route, so it can't close a view",
                 .{},
             );
-            for (c.t.global) |a| {
-                if (c.detachedThen("global.actions." ++ c.t.action_names[a.action], a)) |p| return p;
+            for (c.d.global, c.t.global) |a, action| {
+                if (c.detachedThen("global.actions." ++ @tagName(a.name), action)) |p| return p;
             }
-            for (c.t.views) |v| for (v.actions) |a| {
-                if (c.detachedThen("views." ++ v.name ++ ".actions." ++ c.t.action_names[a.action], a)) |p| return p;
+            for (c.d.views, c.t.views) |v, view| for (v.actions, view.actions) |a, action| {
+                if (c.detachedThen("views." ++ view.name ++ ".actions." ++ @tagName(a.name), action)) |p| return p;
             };
             return null;
         }
@@ -299,7 +262,7 @@ fn Checker(comptime Context: type) type {
         fn detachedThen(comptime c: Self, comptime at: []const u8, comptime a: m.Action) ?[]const u8 {
             const then = a.then orelse return null;
             if (a.do != .operation or c.t.operations[a.do.operation].mode != .detached) return null;
-            if (c.startsExclusive(then)) return say(at, exclusive, .{});
+            if (startsExclusive(c.t, then, null)) return say(at, exclusive, .{});
             return null;
         }
 
@@ -422,6 +385,50 @@ fn Checker(comptime Context: type) type {
             return null;
         }
     };
+}
+
+/// The node a target leads to, the views first, then the routes, then the
+/// operations; null for `back`, `home`, `stay` and `quit`.
+fn nodeOf(comptime t: *const m.Tables, comptime target: m.Target) ?usize {
+    return switch (target) {
+        .view => |i| i,
+        .route => |i| t.views.len + i,
+        .operation => |i| t.views.len + t.routes.len + i,
+        .replace => |inner| nodeOf(t, inner.*),
+        .back, .home, .stay, .quit => null,
+    };
+}
+
+/// Can resolving `target` start a blocking or detached operation before it
+/// shows a view? A route may take any case, and a concurrent operation
+/// continues at once with `then`, or with its own `then` if that is null.
+/// Reads the views, the routes and the operations of `t`, not what its
+/// views accept.
+pub fn startsExclusive(comptime t: *const m.Tables, comptime target: m.Target, comptime then: ?m.Target) bool {
+    var seen: [t.views.len + t.routes.len + t.operations.len]bool = @splat(false);
+    return reachesExclusive(t, target, then, &seen);
+}
+
+fn reachesExclusive(
+    comptime t: *const m.Tables,
+    comptime target: m.Target,
+    comptime then_override: ?m.Target,
+    comptime seen: []bool,
+) bool {
+    const n = nodeOf(t, target) orelse return false;
+    if (seen[n]) return false;
+    seen[n] = true;
+    const views = t.views.len;
+    const routes = t.routes.len;
+    if (n < views) return false;
+    if (n < views + routes) {
+        const r = t.routes[n - views];
+        for (r.cases) |case| if (reachesExclusive(t, case, then_override, seen)) return true;
+        return reachesExclusive(t, r.otherwise, then_override, seen);
+    }
+    const op = t.operations[n - views - routes];
+    if (op.mode != .concurrent) return true;
+    return reachesExclusive(t, then_override orelse op.then, null, seen);
 }
 
 fn contains(comptime names: []const []const u8, comptime name: []const u8) bool {

@@ -34,10 +34,11 @@ const ArenaAllocator = std.heap.ArenaAllocator;
 const m = @import("machine.zig");
 const typed = @import("typed.zig");
 const rt_mod = @import("runtime.zig");
+const RejectedReason = rt_mod.RejectedReason;
 
-/// Errors of the simulator's public functions: those of the runtime. A
-/// violation is not an error; it is returned.
-pub const Error = rt_mod.Error;
+/// Errors of the simulator's public functions: it ran out of memory for its
+/// own record. A violation is not an error; it is returned.
+pub const Error = Allocator.Error;
 const Err = Error || error{Violation};
 const GenError = Err || error{NoValue};
 
@@ -104,7 +105,7 @@ pub fn Simulation(comptime M: type) type {
         // value of their types, so no step holds one.
         const has_operations = tables.operations.len != 0;
         const has_tasks = tables.tasks.len != 0;
-        const has_forms = tables.form_names.len != 0;
+        const has_forms = @typeInfo(M.Form).@"enum".field_names.len != 0;
 
         /// A held request, named by its operation and its place among the
         /// requests held for that operation, oldest first. Unlike an id, it
@@ -161,8 +162,9 @@ pub fn Simulation(comptime M: type) type {
         /// What the simulator needs to know about a project: its executor,
         /// the values a user could pick, how the world changes from outside,
         /// and the project's own invariants. Build one with `World.of(&impl)`;
-        /// every hook the implementation doesn't declare has a default. A
-        /// hook error other than `OutOfMemory` is a violation, except in
+        /// every hook the implementation doesn't declare has a default. These
+        /// hooks may fail, unlike those of the app core: an error other
+        /// than `OutOfMemory` is a violation, except in
         /// `execute`, where it is the error `Internal` of the request.
         pub const World = struct {
             ptr: *anyopaque,
@@ -520,7 +522,7 @@ pub fn Simulation(comptime M: type) type {
                     // Resolving a request invalidates the list, so the requests are held first.
                     var started: std.ArrayList(*Held) = .empty;
                     errdefer for (started.items) |h| sim.freeHeld(h);
-                    for (try sim.rt.takeStarted()) |r| {
+                    for (sim.rt.takeStarted()) |r| {
                         const h = try sim.hold(r);
                         started.append(sim.scratch.allocator(), h) catch |e| {
                             sim.freeHeld(h);
@@ -550,8 +552,7 @@ pub fn Simulation(comptime M: type) type {
                     return null;
                 }
                 defer sim.freeHeld(h);
-                const ev = try sim.rt.resolve(h.request.call.id, try sim.execute(h));
-                return ev;
+                return sim.rt.resolve(h.request.call.id, try sim.execute(h));
             }
 
             fn execute(sim: *Simulator, h: *Held) Allocator.Error!Outcome {
@@ -724,7 +725,7 @@ pub fn Simulation(comptime M: type) type {
 
             fn start(sim: *Simulator) Err!bool {
                 try sim.begin(.start);
-                try sim.did("start", try sim.drive(try sim.rt.start()), true);
+                try sim.did("start", try sim.drive(sim.rt.start()), true);
                 return true;
             }
 
@@ -733,8 +734,8 @@ pub fn Simulation(comptime M: type) type {
                 const shown = try sim.shownNow() orelse return false;
                 if (!contains(shown.actions, action)) return false;
                 try sim.begin(.{ .send = .{ .action = action, .payload = payload } });
-                const ev = try sim.drive(try sim.rt.send(action, payload, shown.revision));
-                const reason = if (ev == .rejected) try a.dupe(u8, ev.rejected.reason) else null;
+                const ev = try sim.drive(sim.rt.send(action, payload, shown.revision));
+                const reason = try whyRejected(a, ev);
                 const text = switch (payload) {
                     inline else => |case| try show(a, case),
                 };
@@ -755,8 +756,8 @@ pub fn Simulation(comptime M: type) type {
                 } else false;
                 if (!open) return false;
                 try sim.begin(.{ .edit = fields });
-                const ev = try sim.rt.edit(fields, shown.revision);
-                const reason = if (ev == .rejected) try a.dupe(u8, ev.rejected.reason) else null;
+                const ev = sim.rt.edit(fields, shown.revision);
+                const reason = try whyRejected(a, ev);
                 const text = switch (fields) {
                     inline else => |x| try show(a, x),
                 };
@@ -772,10 +773,14 @@ pub fn Simulation(comptime M: type) type {
                 if (contains(shown.actions, action) == (kind == .unavailable)) return false;
                 try sim.begin(.{ .misuse = .{ .kind = kind, .action = action, .payload = payload } });
                 const revision = shown.revision - @intFromBool(kind == .stale);
-                const ev = try sim.drive(try sim.rt.send(action, payload, revision));
-                const was_rejected = ev == .rejected;
+                const ev = try sim.drive(sim.rt.send(action, payload, revision));
+                const was_rejected = ev == .rejected and ev.rejected.reason == switch (kind) {
+                    .stale => RejectedReason.stale,
+                    .payload => .wrong_payload,
+                    .unavailable => ev.rejected.reason, // busy, not available or the form not valid
+                };
                 try sim.did(try a.print("misuse ({t})", .{kind}), ev, false);
-                if (!was_rejected) return sim.violate("a {t} message was not rejected", .{kind});
+                if (!was_rejected) return sim.violate("a {t} message was not rejected as one", .{kind});
                 const after = try sim.shownNow();
                 if (after == null or !typed.eql(after.?.*, shown.*))
                     return sim.violate("a rejected {t} message changed what is shown", .{kind});
@@ -796,7 +801,7 @@ pub fn Simulation(comptime M: type) type {
                     .result => try a.print("finish {t} #{d}", .{ call.op, call.id }),
                     .failure => |e| try a.print("finish {t} #{d} with {t}", .{ call.op, call.id, e.name }),
                 };
-                try sim.did(what, try sim.drive(try sim.rt.resolve(h.request.call.id, outcome)), true);
+                try sim.did(what, try sim.drive(sim.rt.resolve(h.request.call.id, outcome)), true);
                 return true;
             }
 
@@ -811,7 +816,7 @@ pub fn Simulation(comptime M: type) type {
                     return sim.hookFailed("fail", e);
                 const call = &h.request.call;
                 const what = try a.print("fail {t} #{d} with {t}", .{ call.op, call.id, err.name });
-                try sim.did(what, try sim.drive(try sim.rt.resolve(call.id, .{ .failure = err })), true);
+                try sim.did(what, try sim.drive(sim.rt.resolve(call.id, .{ .failure = err })), true);
                 return true;
             }
 
@@ -838,7 +843,7 @@ pub fn Simulation(comptime M: type) type {
                 };
                 try sim.begin(.{ .progress = .{ .ref = ref, .seed = seed } });
                 const what = try a.print("progress #{d}", .{call.id});
-                try sim.did(what, try sim.rt.progress(call.id, data), true);
+                try sim.did(what, sim.rt.progress(call.id, data), true);
                 return true;
             }
 
@@ -850,14 +855,18 @@ pub fn Simulation(comptime M: type) type {
                 const id = sim.held.items[index].request.call.id;
                 if (!sim.inFlight(id) or !sim.held.items[index].request.cancellable) return false;
                 try sim.begin(.{ .cancel = ref });
-                const ev = if (try sim.rt.cancel(id) == null) try sim.rt.refresh() else blk: {
+                const marked = sim.rt.cancel(id);
+                const reason = try whyRejected(a, marked);
+                const ev = if (marked != .shown) marked else blk: {
                     const h = sim.held.orderedRemove(index);
                     defer sim.freeHeld(h);
                     const cause = try a.print("{t} was cancelled", .{h.request.call.op});
                     const cancelled: Outcome = .{ .failure = .{ .name = .Cancelled, .cause = cause } };
-                    break :blk try sim.drive(try sim.rt.resolve(id, cancelled));
+                    break :blk try sim.drive(sim.rt.resolve(id, cancelled));
                 };
                 try sim.did(try a.print("cancel #{d}", .{id}), ev, true);
+                if (reason) |why|
+                    return sim.violate("cancelling a cancellable request in flight was rejected: {s}", .{why});
                 return true;
             }
 
@@ -866,7 +875,7 @@ pub fn Simulation(comptime M: type) type {
                 if (sim.rt.depth() == 0) return false;
                 try sim.begin(.{ .task = which });
                 const what = try sim.scratch.allocator().print("task {t}", .{which});
-                try sim.did(what, try sim.drive(try sim.rt.startTask(which)), true);
+                try sim.did(what, try sim.drive(sim.rt.startTask(which)), true);
                 return true;
             }
 
@@ -881,8 +890,8 @@ pub fn Simulation(comptime M: type) type {
                     inline else => |_, tag| @tagName(tag),
                 };
                 try sim.begin(.{ .notify = seed });
-                const ev = try sim.drive(try sim.rt.notify(notification));
-                const reason = if (ev == .rejected) try a.dupe(u8, ev.rejected.reason) else null;
+                const ev = try sim.drive(sim.rt.notify(notification));
+                const reason = try whyRejected(a, ev);
                 try sim.did(try a.print("notify {s}", .{kind}), ev, true);
                 if (reason) |why| return sim.violate("the notification {s} was rejected: {s}", .{ kind, why });
                 return true;
@@ -976,7 +985,7 @@ pub fn Simulation(comptime M: type) type {
                 if (ev == .shown) try sim.remember(ev.shown);
                 if (ev == .shown or ev == .rejected)
                     for (sim.last_stack.items) |view| try line.print(a, " {t}", .{view});
-                if (ev == .rejected) try line.print(a, ": {s}", .{ev.rejected.reason});
+                if (ev == .rejected) try line.print(a, ": {t} ({s})", .{ ev.rejected.reason, ev.rejected.detail });
                 try sim.trace.append(a, line.items);
                 if (ev == .failed)
                     return sim.violate("the machine failed: {t} — {s}", .{ ev.failed.reason, ev.failed.cause });
@@ -987,7 +996,7 @@ pub fn Simulation(comptime M: type) type {
             /// start operation is still in flight) and after the session finished.
             fn shownNow(sim: *Simulator) Err!?*const Shown {
                 if (sim.rt.depth() == 0) return null;
-                switch (try sim.rt.refresh()) {
+                switch (sim.rt.refresh()) {
                     .shown => |s| {
                         try sim.remember(s);
                         const copy = try sim.scratch.allocator().create(Shown);
@@ -1005,9 +1014,8 @@ pub fn Simulation(comptime M: type) type {
                 try sim.last_stack.appendSlice(sim.gpa, shown.stack);
             }
 
-            fn liveState(sim: *Simulator) Err!Rt.State {
-                return sim.rt.app.vtable.state(sim.scratch.allocator(), sim.rt.app.ptr) catch |e|
-                    return sim.hookFailed("state", e);
+            fn liveState(sim: *Simulator) Rt.State {
+                return sim.rt.app.vtable.state(sim.scratch.allocator(), sim.rt.app.ptr);
             }
 
             fn check(sim: *Simulator, shown: ?*const Shown) Err!void {
@@ -1030,7 +1038,7 @@ pub fn Simulation(comptime M: type) type {
                 if (!one_main)
                     try problems.add("the stack must be one main view with others on top, but has {d} views", .{depth});
 
-                const available = try sim.rt.availableActions();
+                const available = sim.rt.availableActions();
                 if (!std.mem.eql(M.Action, available, shown.actions))
                     try problems.add("Shown.actions differs from availableActions()", .{});
 
@@ -1051,7 +1059,7 @@ pub fn Simulation(comptime M: type) type {
                 }
 
                 if (has_forms) {
-                    const live = try sim.liveState();
+                    const live = sim.liveState();
                     for (0..depth) |i| {
                         const frame = sim.rt.frameAt(i);
                         const form: M.Form = @fromBackingInt(@intCast(viewOf(frame.view).form orelse continue));
@@ -1190,6 +1198,13 @@ pub fn Simulation(comptime M: type) type {
                 }
             }
             return best;
+        }
+
+        /// Why `ev` is a rejection, copied into `a`: the reason and the
+        /// detail. Null if it is none.
+        fn whyRejected(a: Allocator, ev: Event) Allocator.Error!?[]const u8 {
+            if (ev != .rejected) return null;
+            return try a.print("{t} ({s})", .{ ev.rejected.reason, ev.rejected.detail });
         }
 
         // ---- the machine's tables ----

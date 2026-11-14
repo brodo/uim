@@ -217,7 +217,16 @@ test "the header lays out every struct as Zig does" {
 test "the header numbers actions, forms, notification kinds and lists as the machine does" {
     inline for (@typeInfo(g.Action).@"enum".field_names) |name|
         try expectEqual(@backingInt(@field(g.Action, name)), @field(h, "T_ACTION_" ++ name));
-    try expectEqualStrings("pick", g.machine.action_names[h.T_ACTION_pick]);
+    try expectEqual(@backingInt(g.Action.pick), h.T_ACTION_pick);
+    // A reason a message is refused with has the value of the library's enum.
+    inline for (@typeInfo(uim.runtime.RejectedReason).@"enum".field_names) |name| {
+        const constant = comptime blk: {
+            var upper: [name.len]u8 = undefined;
+            _ = std.ascii.upperString(&upper, name);
+            break :blk "T_REJECTED_" ++ upper;
+        };
+        try expectEqual(@backingInt(@field(uim.runtime.RejectedReason, name)), @field(h, constant));
+    }
     try expectEqual(@backingInt(g.Form.Rename), h.T_FORM_Rename);
     try expectEqual(@backingInt(g.NotificationKind.moved), h.T_NOTIFICATION_moved);
     try expectEqual(@backingInt(g.NotificationKind.linked), h.T_NOTIFICATION_linked);
@@ -260,63 +269,63 @@ const Core = struct {
     arena: Allocator,
     last: ?[]const u8 = null,
 
-    pub fn state(_: *Core, _: Allocator) !t.State {
+    pub fn state(_: *Core, _: Allocator) t.State {
         return .{};
     }
 
     /// Keeps the value of `u`'s case as text, or nothing for a case without a type.
-    fn keep(c: *Core, u: anytype) !void {
+    fn keep(c: *Core, u: anytype) void {
         switch (u) {
-            inline else => |x| c.last = if (@TypeOf(x) == void) null else try text(c.arena, x),
+            inline else => |x| c.last = if (@TypeOf(x) == void) null else uim.must(text(c.arena, x)),
         }
     }
 
-    pub fn prepare(_: *Core, _: Allocator, call: *const Rt.OpCall) !Rt.Prepared {
+    pub fn prepare(_: *Core, _: Allocator, call: *const Rt.OpCall) Rt.Prepared {
         // The fields of the payload's case, by name.
         var fields: g.Context = .{};
         uim.typed.merge(&fields, call.payload);
         return .{ .request = uim.typed.pickCase(g.Request, call.op, fields).? };
     }
 
-    pub fn apply(c: *Core, _: *const Rt.OpCall, result: ?g.Result) !void {
-        try c.keep(result.?);
+    pub fn apply(c: *Core, _: *const Rt.OpCall, result: ?g.Result) void {
+        c.keep(result.?);
     }
 
-    pub fn applyError(c: *Core, _: *const Rt.OpCall, err: Rt.OpError) !void {
-        if (err.data) |data| try c.keep(data) else c.last = null;
+    pub fn applyError(c: *Core, _: *const Rt.OpCall, err: Rt.OpError) void {
+        if (err.data) |data| c.keep(data) else c.last = null;
     }
 
     /// Op.Pick acts on a path; the other operations name no subject.
-    pub fn subject(_: *Core, _: Allocator, call: *const Rt.OpCall) !g.Subject {
+    pub fn subject(_: *Core, _: Allocator, call: *const Rt.OpCall) g.Subject {
         switch (call.op) {
             .@"Op.Pick" => return .{ .@"Op.Pick" = .{ .path = "here" } },
             inline else => |op| return @unionInit(g.Subject, @tagName(op), {}),
         }
     }
 
-    pub fn viewModel(c: *Core, _: Allocator, frame: Rt.Frame) !g.ViewModel {
+    pub fn viewModel(c: *Core, _: Allocator, frame: Rt.Frame) g.ViewModel {
         switch (frame.view) {
             inline else => |view| return @unionInit(g.ViewModel, @tagName(view), .{ .last = c.last }),
         }
     }
 
     /// The items `item<n>` from `offset` on, each with the tag `t`.
-    pub fn slice(_: *Core, a: Allocator, _: Rt.Frame, _: g.List, offset: usize, limit: usize) ![]const g.Item {
-        const items = try a.alloc(g.Item, limit);
+    pub fn slice(_: *Core, a: Allocator, _: Rt.Frame, _: g.List, offset: usize, limit: usize) ?[]const g.Item {
+        const items = uim.must(a.alloc(g.Item, limit));
         for (items, offset..) |*item, number| item.* = .{ .items = .{
-            .name = try a.print("item{d}", .{number}),
+            .name = uim.must(a.print("item{d}", .{number})),
             .tags = &.{"t"},
             .size = if (number % 2 == 0) @intCast(number) else null,
         } };
         return items;
     }
 
-    pub fn onExternal(c: *Core, notification: g.Notification) !void {
-        try c.keep(notification);
+    pub fn onExternal(c: *Core, notification: g.Notification) void {
+        c.keep(notification);
     }
 
-    pub fn edit(c: *Core, fields: g.Fields) !void {
-        try c.keep(fields);
+    pub fn edit(c: *Core, fields: g.Fields) void {
+        c.keep(fields);
     }
 };
 
@@ -477,7 +486,8 @@ fn describeEvent(w: *Io.Writer, event: *const h.t_event) Io.Writer.Error!void {
                 h.T_MESSAGE_NOTIFY => if (known) try w.print("notify:{s}", .{h.t_notification_names[r.id]}) else try w.writeAll("notify"),
                 else => try w.print("message {d}", .{r.message}),
             }
-            try w.print(": {s}", .{r.reason});
+            const reason: uim.runtime.RejectedReason = @fromBackingInt(r.reason);
+            try w.print(": {t}: {s}", .{ reason, r.detail });
         },
         h.T_EVENT_FINISHED => try w.writeAll("finished"),
         h.T_EVENT_FAILED => try w.print("failed {d}: {s}", .{ event.failed.*.reason, event.failed.*.cause }),
@@ -597,22 +607,22 @@ test "a session through the C header: structs in, structs out" {
     pick.items = &nameless;
     pick.items_len = nameless.len;
     h.t_send(core, 3, h.T_VIEW_Home, h.T_ACTION_pick, &pick);
-    try expectEqualStrings("rejected pick: Item.name is NULL", try log.next());
+    try expectEqualStrings("rejected pick: unreadable: Item.name is NULL", try log.next());
     pick.items = &items;
     pick.items_len = items.len;
     pick.count = 1;
     pick.mode = 3;
     h.t_send(core, 3, h.T_VIEW_Home, h.T_ACTION_pick, &pick);
-    try expectEqualStrings("rejected pick: Pick.mode is not a case of Speed", try log.next());
+    try expectEqualStrings("rejected pick: unreadable: Pick.mode is not a case of Speed", try log.next());
     h.t_send(core, 3, h.T_VIEW_Home, h.T_ACTION_open, null);
-    try expectEqualStrings("rejected open: the payload is NULL", try log.next());
+    try expectEqualStrings("rejected open: unreadable: the payload is NULL", try log.next());
     // The view only says what the payload points to: here a `Sure`, which `pick` doesn't take in Home.
     h.t_send(core, 3, h.T_VIEW_Detail, h.T_ACTION_pick, &h.t_Sure{ .sure = 1 });
-    try expectEqualStrings("rejected pick: invalid payload: pick takes Pick, not Sure", try log.next());
+    try expectEqualStrings("rejected pick: wrong_payload: pick takes Pick, not Sure", try log.next());
     h.t_send(core, 3, 99, h.T_ACTION_pick, &pick);
-    try expectEqualStrings("rejected pick: the machine has no such view", try log.next());
+    try expectEqualStrings("rejected pick: unreadable: the machine has no such view", try log.next());
     h.t_send(core, 3, h.T_VIEW_Home, 99, &pick);
-    try expectEqualStrings("rejected send: the machine has no such action", try log.next());
+    try expectEqualStrings("rejected send: unreadable: the machine has no such action", try log.next());
 
     // A result that can't be read fails the effect; an error is routed.
     pick = std.mem.zeroes(h.t_Pick);
@@ -686,7 +696,7 @@ test "a session through the C header: structs in, structs out" {
     pick.items = &nameless;
     pick.items_len = nameless.len;
     h.t_send(core, 7, h.T_VIEW_Home, h.T_ACTION_run, &pick);
-    try expectEqualStrings("rejected run: Item.name is NULL", try log.next());
+    try expectEqualStrings("rejected run: unreadable: Item.name is NULL", try log.next());
 
     // The data of an error whose name the machine declares crosses as its
     // struct, or as the number of its case for a union. The error id says which.
@@ -774,11 +784,11 @@ test "a view model, the items of a list, a notification and the fields of a form
     h.t_notify(core, h.T_NOTIFICATION_moved, &h.t_Path{ .path = "b.txt" });
     try expectEqualStrings("shown Home revision=1 busy=- params=NULL model={\"path\":\"b.txt\"}", try log.next());
     h.t_notify(core, h.T_NOTIFICATION_moved, &h.t_Path{ .path = null });
-    try expectEqualStrings("rejected notify:moved: Path.path is NULL", try log.next());
+    try expectEqualStrings("rejected notify:moved: unreadable: Path.path is NULL", try log.next());
     h.t_notify(core, h.T_NOTIFICATION_moved, null);
-    try expectEqualStrings("rejected notify:moved: the Path is NULL", try log.next());
+    try expectEqualStrings("rejected notify:moved: unreadable: the Path is NULL", try log.next());
     h.t_notify(core, 99, null);
-    try expectEqualStrings("rejected notify: the machine declares no such notification", try log.next());
+    try expectEqualStrings("rejected notify: unreadable: the machine declares no such notification", try log.next());
 
     // A struct that holds itself points to the next one, or to nothing.
     const tail: h.t_Chain = .{ .name = "b", .next = null };
@@ -796,5 +806,5 @@ test "a view model, the items of a list, a notification and the fields of a form
     h.t_edit(core, 2, h.T_FORM_Rename, &h.t_RenameFields{ .has_name = 0, .name = null, .has_keep = 1, .keep = 1 });
     try expectEqualStrings("shown Detail revision=2 busy=- params=(path=a) model={\"keep\":true}", try log.next());
     h.t_edit(core, 2, 99, null);
-    try expectEqualStrings("rejected edit: the machine has no such form", try log.next());
+    try expectEqualStrings("rejected edit: unreadable: the machine has no such form", try log.next());
 }

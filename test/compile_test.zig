@@ -31,7 +31,7 @@ test "the enums name the views, routes, operations, tasks and actions in their o
     // The global actions come first, then each view's.
     const actions = [_][]const u8{ "count", "plain", "free", "sync", "open", "pick", "fixed", "tagged", "close", "reveal" };
     try expectEqual(actions.len, @typeInfo(g.Action).@"enum".field_names.len);
-    for (actions, g.machine.action_names) |want, have| try expectEqualStrings(want, have);
+    for (actions, comptime uim.compile.tagNames(g.Action)) |want, have| try expectEqualStrings(want, have);
     try expectEqual(8, @backingInt(g.Action.close));
     // A machine without forms, notifications, lists or error data has enums without names.
     inline for (.{ g.Form, g.NotificationKind, g.List }) |E| try expectEqual(0, @typeInfo(E).@"enum".field_names.len);
@@ -47,9 +47,10 @@ test "the tables hold targets, modes and the case of each payload" {
     try expect(home.global and home.kind == .main and home.requires == null);
     try expectEqual(uim.machine.Target{ .operation = 0 }, home.actions[2].do);
     try expectEqual(uim.machine.Target{ .route = 0 }, home.actions[4].do);
-    try expectEqualStrings("none", tables.payload_names[home.actions[0].payload]);
-    try expectEqualStrings("Path", tables.payload_names[home.actions[3].payload]);
-    try expectEqualStrings("Pick", tables.payload_names[home.actions[4].payload]);
+    const payloads = @typeInfo(g.Payload).@"union".field_names;
+    try expectEqualStrings("none", payloads[home.actions[0].payload]);
+    try expectEqualStrings("Path", payloads[home.actions[3].payload]);
+    try expectEqualStrings("Pick", payloads[home.actions[4].payload]);
     try expectEqual(uim.machine.Target.back, tables.views[1].requires.?);
     try expectEqual(2, tables.routes[0].cases.len);
     try expectEqual(uim.machine.Target.stay, tables.routes[0].otherwise);

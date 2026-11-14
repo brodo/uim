@@ -20,6 +20,7 @@ const Writer = std.Io.Writer;
 const abi = @import("abi.zig");
 const cabi = @import("cabi.zig");
 const compile = @import("compile.zig");
+const rt_mod = @import("runtime.zig");
 
 /// Is `prefix` one a header can be written for: a C identifier?
 pub fn isPrefix(prefix: []const u8) bool {
@@ -131,22 +132,21 @@ pub fn write(comptime M: type, prefix: []const u8, w: *Writer) Writer.Error!void
         \\enum {{
         \\
     , .{prefix});
-    inline for (comptime M.machine.error_names, 0..) |name, i| {
+    inline for (comptime compile.tagNames(M.Error), 0..) |name, i| {
         try w.print("    {s}_ERROR_{s} = {d}, /* data: ", .{ upper, comptime ident(name), i });
         if (@hasField(M.Failure, name)) try h.pointee(@FieldType(M.Failure, name)) else try w.writeAll("NULL");
         try w.writeAll(" */\n");
     }
     try w.writeAll("};\n");
-    try h.nameTable("error", comptime M.machine.error_names);
+    try h.nameTable("error", comptime compile.tagNames(M.Error));
 
-    const tables = M.machine;
     try h.ids("The actions: `action` of {s}_send, and the `actions` of {s}_shown.", "the machine has no actions", .{
         .kind = "action",
-        .names = tables.action_names,
+        .names = comptime compile.tagNames(M.Action),
     });
     try h.ids("The forms: `form` of {s}_edit, and what its `fields` point to.", "the machine has no forms", .{
         .kind = "form",
-        .names = tables.form_names,
+        .names = comptime compile.tagNames(M.Form),
         .types = comptime caseTypes(M.Fields),
         .what = "fields",
     });
@@ -155,14 +155,14 @@ pub fn write(comptime M: type, prefix: []const u8, w: *Writer) Writer.Error!void
         "the machine declares no notifications",
         .{
             .kind = "notification",
-            .names = tables.notification_names,
+            .names = comptime compile.tagNames(M.NotificationKind),
             .types = comptime caseTypes(M.Notification),
             .what = "data",
         },
     );
     try h.ids("The lists: `list` of {s}_slice.", "the views have no lists", .{
         .kind = "list",
-        .names = tables.list_names,
+        .names = comptime compile.tagNames(M.List),
     });
     try h.ids("The tasks: `task` of {s}_running.", "the machine has no tasks", .{
         .kind = "task",
@@ -170,13 +170,13 @@ pub fn write(comptime M: type, prefix: []const u8, w: *Writer) Writer.Error!void
     });
 
     try w.print("/* The lists of {s}_slice, by view, and what their items are:", .{prefix});
-    if (tables.list_names.len == 0) try w.writeAll(" the views have no lists");
+    if (@typeInfo(M.List).@"enum".field_names.len == 0) try w.writeAll(" the views have no lists");
     inline for (d.views) |v| inline for (v.lists) |l| {
         try w.print("\n *   {s} \"{s}\": ", .{ @tagName(v.name), @tagName(l.name) });
         try h.pointee(l.type);
     };
     try w.print(" */\n\n/* The payloads of {s}_send, by view and action, and what they point to:", .{prefix});
-    if (tables.payload_names.len == 1) try w.writeAll(" no action takes a payload");
+    if (@typeInfo(M.Payload).@"union".field_names.len == 1) try w.writeAll(" no action takes a payload");
     inline for (d.views) |v| {
         inline for (v.actions) |a| if (a.payload) |P| {
             try w.print("\n *   {s} \"{s}\": ", .{ @tagName(v.name), @tagName(a.name) });
@@ -406,13 +406,12 @@ fn checkNames(comptime M: type, comptime types: Types) void {
     for (fixed_constants) |name| upper.add(name, "the ABI");
     for (d.views) |v| upper.add("VIEW_" ++ ident(@tagName(v.name)), "the view " ++ @tagName(v.name));
     for (d.operations) |o| upper.add("OP_" ++ ident(@tagName(o.name)), "the operation " ++ @tagName(o.name));
-    for (M.machine.error_names) |name| upper.add("ERROR_" ++ ident(name), "the error " ++ name);
-    const tables = M.machine;
+    for (compile.tagNames(M.Error)) |name| upper.add("ERROR_" ++ ident(name), "the error " ++ name);
     for (.{
-        .{ "action", tables.action_names },
-        .{ "form", tables.form_names },
-        .{ "notification", tables.notification_names },
-        .{ "list", tables.list_names },
+        .{ "action", compile.tagNames(M.Action) },
+        .{ "form", compile.tagNames(M.Form) },
+        .{ "notification", compile.tagNames(M.NotificationKind) },
+        .{ "list", compile.tagNames(M.List) },
         .{ "task", compile.namesOf(d.tasks) },
     }) |kind| {
         for (kind[1]) |name| upper.add(upperOf(kind[0]) ++ "_" ++ ident(name), "the " ++ kind[0] ++ " " ++ name);
@@ -526,15 +525,42 @@ const fixed_types =
     \\    $P_MESSAGE_START_TASK = 7,
     \\};
     \\
+    \\/* Why a message was refused: no session runs; the session has already
+    \\ * started; it was sent for an older revision; the machine waits for a
+    \\ * request; the view has no such action; the action or the task is not
+    \\ * available now; the view's form is not valid; the payload or the progress
+    \\ * data is of another type; no open view has the form; the core made no
+    \\ * request with this id; the operation can't be cancelled; the task runs
+    \\ * already; or a value could not be read. A stale message is an ordinary
+    \\ * race, which a shell drops; most of the others are bugs of the shell. */
+    \\typedef uint32_t $p_rejected_reason;
+    \\enum {
+    \\    $P_REJECTED_NOT_RUNNING = 0,
+    \\    $P_REJECTED_ALREADY_STARTED = 1,
+    \\    $P_REJECTED_STALE = 2,
+    \\    $P_REJECTED_BUSY = 3,
+    \\    $P_REJECTED_NO_SUCH_ACTION = 4,
+    \\    $P_REJECTED_NOT_AVAILABLE = 5,
+    \\    $P_REJECTED_FORM_NOT_VALID = 6,
+    \\    $P_REJECTED_WRONG_PAYLOAD = 7,
+    \\    $P_REJECTED_NO_FORM = 8,
+    \\    $P_REJECTED_UNKNOWN_REQUEST = 9,
+    \\    $P_REJECTED_NOT_CANCELLABLE = 10,
+    \\    $P_REJECTED_ALREADY_RUNNING = 11,
+    \\    $P_REJECTED_UNREADABLE = 12,
+    \\};
+    \\
     \\/* A message was refused and nothing ran. `message` says which function
     \\ * sent it, and `id` what it was about: the id of the action of a send, of
     \\ * the form of an edit, of the kind of a notify and of the task of a
-    \\ * start_task, and the request id of a progress, a resolve and a cancel. */
+    \\ * start_task, and the request id of a progress, a resolve and a cancel.
+    \\ * Compare `reason`; `detail` says more, for logs. */
     \\typedef struct $p_rejected {
     \\    $p_message message;
     \\    uint8_t has_id; /* 0 for a start, and for an id the machine doesn't have */
     \\    uint64_t id;
-    \\    const char *reason;
+    \\    $p_rejected_reason reason;
+    \\    const char *detail;
     \\} $p_rejected;
     \\
     \\/* Why the machine is broken: the app core broke its contract, a target
@@ -625,9 +651,9 @@ const fixed_functions =
 
 /// The names `fixed_types` and `fixed_functions` declare, without the prefix.
 const fixed_names = [_][]const u8{
-    "core",     "event_type", "kind",   "mode",          "error_info", "running",  "shown",
-    "message",  "rejected",   "failed", "failed_reason", "event",      "op_error", "outcome",
-    "event_fn", "effect_fn",  "window",
+    "core",     "event_type", "kind",   "mode",            "error_info", "running",  "shown",
+    "message",  "rejected",   "failed", "failed_reason",   "event",      "op_error", "outcome",
+    "event_fn", "effect_fn",  "window", "rejected_reason",
 } ++ abi.function_names;
 
 const fixed_constants = [_][]const u8{
@@ -635,4 +661,21 @@ const fixed_constants = [_][]const u8{
     "KIND_FOLDOUT",    "KIND_POPOVER",   "KIND_MENU",        "MODE_BLOCKING",         "MODE_DETACHED",  "MODE_CONCURRENT",
     "FAILED_INTERNAL", "FAILED_NO_VIEW", "FAILED_LOOP",      "FAILED_NO_ERROR_ROUTE", "MESSAGE_START",  "MESSAGE_SEND",
     "MESSAGE_EDIT",    "MESSAGE_NOTIFY", "MESSAGE_PROGRESS", "MESSAGE_RESOLVE",       "MESSAGE_CANCEL", "MESSAGE_START_TASK",
+} ++ rejected_constants;
+
+/// `REJECTED_<REASON>` for every reason a message is refused with.
+const rejected_constants = blk: {
+    const reasons = @typeInfo(rt_mod.RejectedReason).@"enum".field_names;
+    var out: [reasons.len][]const u8 = undefined;
+    for (&out, reasons) |*name, reason| name.* = "REJECTED_" ++ upperOf(reason);
+    break :blk out;
 };
+
+test "the header has a constant for every reason a message is refused with" {
+    inline for (rejected_constants, 0..) |name, value| {
+        const line = std.fmt.comptimePrint("    $P_{s} = {d},\n", .{ name, value });
+        try std.testing.expect(std.mem.indexOf(u8, fixed_types, line) != null);
+        const reason = @typeInfo(rt_mod.RejectedReason).@"enum".field_names[value];
+        try std.testing.expectEqual(value, @backingInt(@field(rt_mod.RejectedReason, reason)));
+    }
+}

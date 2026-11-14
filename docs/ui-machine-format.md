@@ -210,7 +210,7 @@ check, `Runtime.is_available(action)`, or read `actions` from the `Shown` event.
 
 **Sending** an action, `send(action, payload)`, works like this:
 1. The action is rejected, and nothing happens, if it isn't available or the payload isn't a
-   value of its type. The result is a `Rejected` event that gives the reason.
+   value of its type. The result is a `Rejected` event that gives the reason (section 10).
 2. Otherwise the current error is cleared, the action's context is made (section 3.2), and the
    runtime resolves `do` until a view is shown, the session ends, or the machine fails.
 
@@ -298,8 +298,8 @@ and gives the type of their items.
 - **Checking.** The view model and the items are typed, so Zig's compiler checks what the app
   core builds. What a type can't say is which view or list a value is for: a view model of
   another view, or items of another list, fail the machine: `Failed` with the reason `internal`.
-- **Lists.** `slice` for a list that the top view doesn't name in `lists` is refused for that
-  call (`NoSuchList`), as is one the app core has no items for.
+- **Lists.** `slice` for a list that the top view doesn't name in `lists` returns nothing, as
+  does one the app core has no items for. The machine doesn't change.
 - **One item type per name.** A list has the same item type in every view that names it
   (section 9).
 
@@ -392,7 +392,7 @@ operation, a subject fails the machine, and a progress report is `Rejected`.
 
 Any request in flight can report `progress(id, data)`, which the app core folds into its view
 models. `progress`, `cancel` and `resolve` for a request that is no longer in flight are
-ignored.
+ignored; for an id the runtime never handed out they are `Rejected`.
 
 ### 5.1 Tasks
 
@@ -636,9 +636,26 @@ These are the events the runtime produces, in the reference runtime's names:
   request in flight with its `mode`, `cancellable` and `cancelling`
 - `Waiting`: The machine waits for a blocking request and no view is open yet, as it can at
   `start`. There is nothing to show
-- `Rejected(message, reason)`: The action, edit, notification or progress report was refused
-  and nothing ran: not available, an invalid payload, fields or data, an unknown notification kind,
-  busy, or stale
+- `Rejected(message, reason, detail)`: The message was refused and nothing ran. It is the one
+  way a message is refused. `message` says which message it was and what it was about.
+  `reason` is one of the library's reasons, which a shell and a test compare; `detail` is text
+  that says more, for logs. The reasons:
+  - `not_running`: a message before `start`, or an action or a task after `quit`
+  - `already_started`: a second `start`
+  - `stale`: sent for an older view stack (below)
+  - `busy`: the machine waits for a request that keeps the action out (section 5.1), or no view
+    is open yet
+  - `no_such_action`: the top view has no such action
+  - `not_available`: the `when` of the action or the task doesn't hold; from a host, also a
+    request that is not the shell's to resolve
+  - `form_not_valid`: the action needs a valid form
+  - `wrong_payload`: the payload is not a value of the action's type, or the progress data is
+    that of another operation
+  - `no_form`: no open view has the form of the edit
+  - `unknown_request`: a request id the runtime never handed out
+  - `not_cancellable`: `cancel` for an operation that isn't `cancellable`
+  - `already_running`: the task runs already
+  - `unreadable`: a value the C ABI can't read, or an id the machine doesn't have
 - `Finished`: `quit` was reached
 - `Failed(error, cause)`: The machine is broken: an error with no route, a view opened with a param
   of the wrong type, more than 1000 steps through routes and operations in one message (also when
@@ -663,26 +680,29 @@ The runtime has this API:
 - `start_task(name)` starts a background task.
 - `progress(request_id, data)` reports progress for a request in flight. Data of another
   operation is refused (section 5).
-- `cancel(request_id)` marks a cancellable request as cancelling; the host then tells its executor.
+- `cancel(request_id)` marks a cancellable request as cancelling and shows the top view again;
+  the host then tells its executor.
 - `slice(list, offset, limit, revision)` returns the items of a window of a long list in the top
   view's view model (section 3.4), or nothing if it is stale. A list the view doesn't declare, or
-  the app core has no items for, is refused for that call only (`NoSuchList`): the shell may ask by
-  a name that is out of date. It is a view-model call, so
-  it does no IO and the machine doesn't change state.
+  the app core has no items for, returns nothing too: the shell may ask by a name that is out of
+  date. It is a view-model call, so it does no IO and the machine doesn't change state.
 
-**Outside a session.** A message before `start` is a bug in the caller (`NotRunning`), and so is
-an action or a task after `quit`. After `quit`, `notify`, `refresh`, `edit` and `progress` return
-`Finished` and call no hook. `slice` returns nothing outside a session.
+Every message returns an event; none returns an error.
+
+**Outside a session.** A message before `start` is a bug in the caller, and so is an action or
+a task after `quit`: both are `Rejected` as `not_running`. After `quit`, `notify`, `refresh`,
+`edit`, `progress`, `resolve` and `cancel` return `Finished` and call no hook. `slice` returns
+nothing outside a session.
 
 **Stale messages.** `send`, `edit` and `slice` take the `revision` of the `Shown` event the shell
 acted on. If the view stack has changed since, the message may be meant for a view that is no
-longer on top, so it is refused: `Rejected` with a reason that starts with `stale`. New data in
+longer on top, so it is refused: `Rejected` with the reason `stale`. New data in
 the same views doesn't change the revision.
 
-The project supplies an `App` with these hooks; none of them may do IO. A hook fails only when
-memory runs out, and the runtime passes that on to its caller. `prepare` fails its operation by
-returning an error, and `slice` may refuse a list with `NoSuchList`, which the runtime passes to
-the caller of `slice`. A view model, a subject or the items of a list that are those of another
+The project supplies an `App` with these hooks; none of them may do IO, and none can fail. When
+memory runs out, the runtime aborts, so a hook allocates with `uim.must` and returns its value.
+`prepare` fails its operation by returning an error of the machine, and `slice` returns nothing
+for a list the view doesn't have. A view model, a subject or the items of a list that are those of another
 view, operation or list fail the machine: `Failed` with the reason `internal`.
 
 Calls and requests:
@@ -707,8 +727,8 @@ The hooks:
 - `on_close(frame)`
 - `on_external(kind, data)`
 - `on_progress(call, data)`
-- `slice(frame, list, offset, limit)`: the items of the window, as a list; refuses with `NoSuchList` if
-  the view has no such list
+- `slice(frame, list, offset, limit)`: the items of the window, as a list, or nothing if the
+  view has no such list
 
 The [Zig library](../README.md) implements this contract in Zig names. Over its C ABI every
 value with a type is the C struct of its type: the params and the view model of a view, the
