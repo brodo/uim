@@ -337,6 +337,18 @@ test "a param or payload field has one type in the whole machine" {
     });
 }
 
+test "a list has one item type in the whole machine" {
+    const home = "\"Home\": .{ .kind = \"main\", .lists = {\"rows\": \"Repo\"}, .actions = {" ++
+        "\"open\": .{ .do = \"Other\" }} }, ";
+    const other = "\"Other\": .{ .kind = \"main\", .lists = {\"rows\": ";
+    try expectProblems(&.{.{
+        .machine = doc(".views = {" ++ home ++ other ++ "\"User\"}, .actions = {} }}, .operations = {}"),
+        .problem = "$.views.Other.lists.rows: the list \"rows\" holds User, but Repo in $.views.Home.lists.rows; " ++
+            "a list has one item type in the whole machine",
+    }});
+    try expectAccepted(&.{doc(".views = {" ++ home ++ other ++ "\"Repo\"}, .actions = {} }}, .operations = {}")});
+}
+
 test "a constant fits the type of the param it gives" {
     const home = "\"Home\": .{ .kind = \"main\", .actions = {\"open\": .{ .do = \"Item\", ";
     const dialog = "\"Item\": .{ .kind = \"dialog\", .params = " ++ number ++ ", .actions = {" ++ close;

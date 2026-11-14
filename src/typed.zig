@@ -1,11 +1,13 @@
-//! Zig values of the types `uim-gen --zig` writes, as `std.json.Value`s and
-//! back: what `host.Executor.typed` turns a job's payload into and its result
-//! back from.
+//! Zig values of the types `uim-gen` writes, as `std.json.Value`s and back:
+//! what `host.Executor.typed` turns a job's payload into and its result back
+//! from.
 //!
 //! How a value is typed, as gen_zig.zig writes the types:
 //! - an object is a struct with one field per property, named as the property
 //! - a string is a `[]const u8`, a boolean a `bool`, an integer an `i64`, a
 //!   number an `f64`, a string `enum` a Zig `enum`, an array a `[]const T`
+//! - an object of a `{:}T` is a slice of `machine.Entry(T)`, in its order
+//! - a `*const T` is the `T` it points to, and `void` is null
 //! - a property that is not required is `?T = null`: absent or null, it is
 //!   null, and null, it is left out
 //! - a required property that may be null is `?T` without a default: it must
@@ -29,6 +31,7 @@ pub const Error = error{
 /// point into `v`.
 pub fn fromValue(comptime T: type, arena: Allocator, v: Value) Error!T {
     if (T == Value) return v;
+    if (T == void) return;
     if (T == []const u8) return if (v == .string) v.string else error.WrongType;
     switch (@typeInfo(T)) {
         .bool => return if (v == .bool) v.bool else error.WrongType,
@@ -53,7 +56,19 @@ pub fn fromValue(comptime T: type, arena: Allocator, v: Value) Error!T {
         },
         .optional => |o| return if (v == .null) null else try fromValue(o.child, arena, v),
         .pointer => |p| {
+            if (p.size == .one) {
+                const item = try arena.create(p.child);
+                item.* = try fromValue(p.child, arena, v);
+                return item;
+            }
             if (p.size != .slice) @compileError("no JSON value is a " ++ @typeName(T));
+            if (comptime isEntry(p.child)) {
+                if (v != .object) return error.WrongType;
+                const entries = try arena.alloc(p.child, v.object.count());
+                for (entries, v.object.keys(), v.object.values()) |*e, key, from|
+                    e.* = .{ .key = key, .value = try fromValue(@FieldType(p.child, "value"), arena, from) };
+                return entries;
+            }
             if (v != .array) return error.WrongType;
             const items = try arena.alloc(p.child, v.array.items.len);
             for (items, v.array.items) |*item, from| item.* = try fromValue(p.child, arena, from);
@@ -81,6 +96,7 @@ pub fn fromValue(comptime T: type, arena: Allocator, v: Value) Error!T {
 pub fn toValue(arena: Allocator, x: anytype) Allocator.Error!Value {
     const T = @TypeOf(x);
     if (T == Value) return x;
+    if (T == void) return .null;
     if (T == []const u8 or T == []u8) return .{ .string = x };
     switch (@typeInfo(T)) {
         .bool => return .{ .bool = x },
@@ -90,7 +106,12 @@ pub fn toValue(arena: Allocator, x: anytype) Allocator.Error!Value {
         .enum_literal => return .{ .string = @tagName(x) },
         .optional => return if (x) |inner| toValue(arena, inner) else .null,
         .pointer => |p| switch (p.size) {
-            .slice => {
+            .slice => if (comptime isEntry(p.child)) {
+                var obj: std.json.ObjectMap = .empty;
+                try obj.ensureTotalCapacity(arena, x.len);
+                for (x) |e| obj.putAssumeCapacity(e.key, try toValue(arena, e.value));
+                return .{ .object = obj };
+            } else {
                 var items: std.json.Array = try .initCapacity(arena, x.len);
                 for (x) |item| items.appendAssumeCapacity(try toValue(arena, item));
                 return .{ .array = items };
@@ -113,8 +134,77 @@ pub fn toValue(arena: Allocator, x: anytype) Allocator.Error!Value {
     }
 }
 
+/// The struct `T` with each field taken from the field of the same name of
+/// `from`, such as a view's params from a `Context`. A field of `from` is
+/// `?X`, and `T`'s is `X` or `?X`. Null if `from` lacks a field `T` requires.
+/// `T` may be `void`, which takes nothing.
+pub fn pick(comptime T: type, from: anytype) ?T {
+    if (T == void) return {};
+    var out: T = undefined;
+    const s = @typeInfo(T).@"struct";
+    inline for (s.field_names, s.field_types) |name, F| {
+        const v = @field(from, name);
+        @field(out, name) = if (@typeInfo(F) == .optional) v else v orelse return null;
+    }
+    return out;
+}
+
+/// The case `tag` of the tagged union `U`, picked from `from` (`pick`).
+pub fn pickCase(comptime U: type, tag: std.meta.Tag(U), from: anytype) ?U {
+    switch (tag) {
+        inline else => |t| {
+            const case = pick(@FieldType(U, @tagName(t)), from) orelse return null;
+            return @unionInit(U, @tagName(t), case);
+        },
+    }
+}
+
+/// Sets each field of `into`, such as a `Context`, that `from` has and holds
+/// a value: `from` is a struct, `void`, or a tagged union of them.
+/// `skip(name)` keeps a field as it is.
+pub fn merge(into: anytype, from: anytype, skip: anytype) void {
+    const T = @TypeOf(from);
+    switch (@typeInfo(T)) {
+        .void => {},
+        .@"union" => switch (from) {
+            inline else => |case| merge(into, case, skip),
+        },
+        .@"struct" => |s| inline for (s.field_names, s.field_types) |name, F| {
+            if (!skip.skip(name)) {
+                const v = @field(from, name);
+                if (@typeInfo(F) == .optional) {
+                    if (v) |x| @field(into, name) = x;
+                } else @field(into, name) = v;
+            }
+        },
+        else => @compileError("no fields in " ++ @typeName(T)),
+    }
+}
+
+/// A `skip` for `merge` that keeps no field.
+pub const KeepNone = struct {
+    pub fn skip(_: KeepNone, _: []const u8) bool {
+        return false;
+    }
+};
+pub const keep_none: KeepNone = .{};
+
+/// A `skip` for `merge` that keeps the fields named in `names`.
+pub const Keep = struct {
+    names: []const []const u8,
+
+    pub fn skip(k: Keep, name: []const u8) bool {
+        for (k.names) |n| if (std.mem.eql(u8, n, name)) return true;
+        return false;
+    }
+};
+
+fn isEntry(comptime T: type) bool {
+    return @typeInfo(T) == .@"struct" and @hasDecl(T, "map_entry");
+}
+
 /// The name and the data of a value of a tagged union whose field names are
-/// error names, such as the `Failure` of a file `uim-gen --zig` wrote.
+/// error names, such as the `Failure` of a file `uim-gen` wrote.
 pub fn failureOf(arena: Allocator, failure: anytype) Allocator.Error!struct { []const u8, Value } {
     switch (failure) {
         inline else => |data, tag| return .{ @tagName(tag), try toValue(arena, data) },

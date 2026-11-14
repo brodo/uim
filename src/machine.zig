@@ -52,6 +52,16 @@ pub const Machine = struct {
     types: []const TypeDef = &.{},
 };
 
+/// An entry of a `{:}T` in the Zig types `uim-gen` writes: a map is a slice of them.
+pub fn Entry(comptime V: type) type {
+    return struct {
+        key: []const u8,
+        value: V,
+        /// Tells a map's entries from the items of a list of structs.
+        pub const map_entry = true;
+    };
+}
+
 /// A type expression of the types file.
 pub const Type = union(enum) {
     bytes,

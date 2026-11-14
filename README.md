@@ -11,21 +11,24 @@ The Zig side of the UI machine library ([architecture](docs/architecture.md),
 - `src/types.zig`: Reads a types file, which is a Ziggy schema, and makes JSON Schema of its types
 - `src/check.zig`: The checks that need the whole machine: variables and their scope, dropped
   params, reachability, detached operations, and required params and their types
-- `src/gen.zig`: Writes a loaded `Machine` as Zig source with one `machine` value and the enums
-  `View`, `Route`, `Operation`, `Task`, `Invariant`, `Action` and `Form`; writes a machine file as
-  JSON; writes the C header of a machine's ABI and the Zig types of its executors
+- `src/gen.zig`: Writes a loaded `Machine` as Zig source with one `machine` value, the enums
+  `View`, `Route`, `Operation`, `Task`, `Invariant`, `Action` and `Form`, the machine's Zig types
+  and its conditions as Zig code; writes a machine file as JSON; writes the C header of a
+  machine's ABI
 - `src/gen_c.zig`: Plans which types of a machine become C structs, and writes them as Zig
   `extern struct`s with their layouts and as the C header
-- `src/gen_zig.zig`: Writes the requests, results and error data of a machine's operations as
-  Zig types, for typed executors
-- `src/typed.zig`: Values of those types as `std.json.Value`s and back
+- `src/gen_zig.zig`: Writes the types of a machine as Zig types (`types`), and the requests and
+  results of its operations (`Op`) and its errors with data (`Failure`) in them
+- `src/typed.zig`: Values of those types as `std.json.Value`s and back; `pick` and `merge`, which
+  copy fields by name between them and a `Context`
 - `src/cstruct.zig`: The layout of such a struct (`Struct`); `read` makes a `std.json.Value` of a
   struct, and `Buffer` writes a value as one
 - `src/gen_main.zig`: `uim-gen`, the command-line front end
 - `src/runtime.zig`: `Runtime`, which runs a `Machine` against an `App` (format section 10);
   `App.of(&impl)` wraps the project's hooks
 - `src/condition.zig`: Evaluates conditions against the live state, `$.view`, `$.params`,
-  `$.payload` and `$.error`
+  `$.payload` and `$.error` as `std.json.Value`s, and `compare`, which the generated conditions
+  call on values of the machine's Zig types
 - `src/sim.zig`: `Simulator`, which sends random messages from one seed and checks invariants
   after each; `World.of(&impl)` wraps what the project tells it; `simulate`, `replay` and `shrink`
 - `src/host.zig`: `Host`, the core thread: a mailbox for messages from any thread, callbacks for
@@ -50,12 +53,15 @@ The Zig side of the UI machine library ([architecture](docs/architecture.md),
   header of that machine compared with the Zig structs, and sessions through the header: with
   the shell and an executor running operations; view models, windows of a list, notifications
   and form edits as structs; and running out of memory
-- `test/typed_executor_test.zig`: The Zig types of the executors of the same machine, and typed
-  executors on them through a host: requests, results, typed errors, and types that stay
-  `std.json.Value`
+- `test/typed_executor_test.zig`: The Zig types of the same machine, and typed executors on them
+  through a host: requests, results, typed errors, maps, a type that holds itself, and operations
+  without a type
+- `test/generated_test.zig`: The generated code of the machine in `test/generated.ziggy`: its
+  conditions in every place one stands, `Context`, `Payload`, the constants of actions, the
+  unions of the hooks, and params taken from a context
 - `build.zig`: Builds the module `uim` and `uim-gen`; `addMachine` compiles a machine file in the
   build of a project that uses the package, `addMachineHeader` writes the C header of its ABI
-  there, `addMachineTypes` the Zig types of its executors, `addMachineJson` its JSON form, and
+  there, `addMachineJson` its JSON form, and
   `addMachineFmt` lays it and its types file out with `ziggy fmt`
 
 `uim-gen <machine.ziggy> <out.zig>` writes a machine as one Zig file, which imports `uim`. It
@@ -81,8 +87,9 @@ steps, and each step only runs on a machine without problems so far:
 2. Every view, route and operation can be reached from `start` or a task.
 3. A detached operation doesn't continue with a blocking or detached one, and its error routes
    don't close a view.
-4. Every param and payload field of the same name has the same type, every required param is
-   supplied on every way to a view or operation, and every constant fits the param it reaches.
+4. Every param and payload field of the same name has the same type, and so do the items of every
+   list of the same name; every required param is supplied on every way to a view or operation,
+   and every constant fits the param it reaches.
 
 ## Runtime
 
@@ -177,12 +184,12 @@ their data, queue it and return; they are safe from any thread, also from inside
   `arena` for the outcome, `progress(data)` and `isCancelled()`. An error from `run` is the error
   `Internal`; `error.Canceled` is `Cancelled`. `return job.fail(name, cause)` ends the request
   with the error `name`.
-- **Typed executors.** `Executor.typed(Op, &impl)` takes one of the `Op` namespace of the file
-  `uim-gen --zig` writes (see below) and any type with `run(job, request: Op.Request) !Op.Result`.
-  The job's payload is parsed into the request struct, and the result is turned back into a
-  value, which the runtime checks against its type as before. A request or a result whose type
-  has no Zig type is a `std.json.Value`. A typed error carries its data struct: `return
-  job.fail(types.Failure{ .@"Git.MergeConflict" = .{ ... } }, cause)`.
+- **Typed executors.** `Executor.typed(Op, &impl)` takes one of the `Op` namespace of the
+  machine's generated file (see below) and any type with `run(job, request: Op.Request)
+  !Op.Result`. The job's payload is parsed into the request type, and the result is turned back
+  into a value, which the runtime checks against its type as before. An operation without a
+  request or result type has `void` there. A typed error carries its data: `return
+  job.fail(g.Failure{ .@"Git.MergeConflict" = .{ ... } }, cause)`.
 - **Shell effects.** An operation without a route goes to `Options.onEffect`. The shell reports
   with `resolve`, which takes a `Reported`: a `result`, or a `failure` with a name, a cause and
   data.
@@ -279,17 +286,25 @@ const header = @import("uim").addMachineHeader(b, uim_dep, "app.h", b.path("ui.z
 b.getInstallStep().dependOn(&b.addInstallHeaderFile(header, "app.h").step);
 ```
 
-`uim-gen --zig <machine.ziggy> <out.zig>` writes the Zig types of the machine's executors: for
-each type of a request, a result or error data that becomes a C struct, a Zig struct of the same
-name and fields (`src/typed.zig` says which Zig type a value has); for each operation
-`Op.@"<name>"` with its `name`, `Request` and `Result`; and `Failure`, a union of the errors with
-declared data. A type without a C struct is a `std.json.Value`. The file imports only `std`. In a build script it is `addMachineTypes`, which
-returns the same as `addMachine`:
-
-```zig
-const types = @import("uim").addMachineTypes(b, uim_dep, "app_types", b.path("ui.ziggy"));
-core.root_module.addImport("app_types", types.module);
-```
+The generated file also holds the machine's Zig types (`src/gen_zig.zig`):
+- `types`: every struct and union of the types file, named as there. `bytes` is `[]const u8`,
+  `int` `i64`, `float` `f64`, `[]T` `[]const T`, `{:}T` `[]const uim.machine.Entry(T)`, `?T`
+  `?T = null` (`?*const T` where `T` holds the struct itself), and a union an `enum`.
+- `Op.@"<name>"` for each operation, with its `name`, `Request` and `Result`, `void` where it has
+  no type.
+- `Failure`, a union of the errors with declared data.
+- `Context` and `Payload`: a `?T` field for every param and payload field name, and for every
+  payload field name (ADR 0025). `actionConstants(view, action)` is an action's constant `params`
+  as a `Context`; a name no view or operation declares is left out.
+- The unions the app core's hooks will take: `ViewParams` and `ViewModel` (`union(View)`),
+  `OpParams`, `Request`, `Result` and `Subject` (`union(Operation)`), `Fields` (`union(Form)`),
+  `Notification` (over `NotificationKind`) and `Item` (over `List`). A case without a type is
+  `void`.
+- `conditions`: the machine's conditions as Zig code. `when(view, action, cx)`, `requires(view,
+  cx)`, `routeCase(route, case, cx)`, `taskWhen(task, cx)` and `invariantHolds(invariant, cx)`
+  take where a condition stands and a `cx` with `state` and `view`, `params` where a condition may
+  read them, and `payload` and `error` in a route. A place without a condition holds. The runtime
+  doesn't call them yet; it evaluates `machine`'s conditions on `std.json.Value`.
 
 `uim-gen --json [--schema=<ref>] <machine.ziggy> <out.json>` writes the machine's JSON form
 (format section 1.2) for tools that don't read Ziggy; `--schema` gives it a root `$schema`. In a

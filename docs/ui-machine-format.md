@@ -347,6 +347,8 @@ and gives the type of their items.
   match: `Failed` with the error `Internal`.
 - **Lists.** `slice` for a list that the top view doesn't name in `lists` is refused for that call
   (`NoSuchList`), as is one the app core has no items for.
+- **One item type per name.** A list has the same item type in every view that names it
+  (section 9).
 
 ## 4. Routes
 
@@ -519,8 +521,9 @@ A comparison has a `Variable` (a path such as `$.sync.status`) and exactly one o
 - `NumericEquals`, `NumericLessThan`, `NumericLessThanEquals`, `NumericGreaterThan`,
   `NumericGreaterThanEquals`: is a number comparing that way
 - `BooleanEquals`: is that boolean
-- `IsPresent`: exists (`true`) or doesn't exist (`false`)
-- `IsNull`, `IsString`, `IsNumeric`, `IsBoolean`: has (`true`) or hasn't (`false`) that type
+- `IsPresent`: exists and isn't null (`true`), or doesn't (`false`)
+- `IsNull`, `IsString`, `IsNumeric`, `IsBoolean`: has (`true`) or hasn't (`false`) that type; a
+  union's case is a string
 
 A combinator holds a list or a single condition:
 
@@ -543,6 +546,13 @@ A value of the wrong type never matches. For example, `StringEquals` on a boolea
 comparison on a **missing variable is false**, so missing data disables an action rather than
 crashing the UI. The check of the live state against its type (section 7) catches the bugs this
 could hide.
+
+A `?T` that is null and one left out are the same (section 1.3): the variable exists and is
+null. So `IsNull: true` holds for `$.repo.operation` when `repo` exists and `operation` is null or
+left out, and is false when `repo` itself is missing.
+
+`uim-gen` writes the conditions as Zig code over the machine's Zig types (`conditions` in the
+generated file), so a path is resolved when the core is compiled.
 
 ## 7. Live state
 
@@ -644,6 +654,8 @@ fields of the struct of the state's `forms`, and each key of `forms` must be one
   3.2). `uim.py check` doesn't check this; it rejects a payload field or param of the view whose
   type admits a value the receiver's type refuses. Where a field is `{}`, only its runtime can
   tell (the error `Internal`).
+- Two lists of the same name have different item types (section 3.4). `uim.py check` doesn't
+  check this.
 - An action drops a param that its view doesn't declare.
 - A view's `requires.otherwise` isn't `back`, `home` or another view; it is `back` or `home` on a
   main view; or it names a view with required params.

@@ -45,7 +45,7 @@ The examples are taken from a notes app that syncs with a server, as in the form
 - Executors
   - Generic or per project: per project (some generic: clock, files)
   - Does IO?: **yes**
-  - Zig: `Executor.of(&impl)`, or `Executor.typed(Op, &impl)` on the types `uim-gen --zig` writes
+  - Zig: `Executor.of(&impl)`, or `Executor.typed(Op, &impl)` on the types of the generated machine file
 - Shells
   - Generic or per project: per project and platform
   - Does IO?: UI only
@@ -156,7 +156,7 @@ evaluating any rules.
   - Zig: `test/gen_c_test.zig`, `test/typed_test.zig`
 - Typed executors
   - What: The Zig types of a machine's executors; typed executors through a host
-  - Uses: `uim-gen --zig` on a small machine; `Host` + typed executors, on real threads
+  - Uses: the Zig types of a small generated machine; `Host` + typed executors, on real threads
   - Zig: `test/typed_executor_test.zig`
 - Executors
   - What: Real IO against temporary files or a test server
@@ -485,7 +485,7 @@ typedef struct app_ClipboardText { const char *text; } app_ClipboardText;
   where the type has no `?` is refused like any other invalid payload, result or error data.
 - **Inside the core** nothing is a C struct. The runtime, the `App` hooks and the executors work
   on `std.json.Value`; C structs exist only at the ABI. A typed executor (`Executor.typed`) works
-  on the Zig types `uim-gen --zig` writes from the same plan, and its adapter turns the value into
+  on the Zig types of the generated machine file, and its adapter turns the value into
   them and back (ADR 0021).
 - **A machine loaded at run time** rather than generated has no struct layouts, so every value
   with a type crosses as JSON text.
@@ -584,7 +584,7 @@ It says what the machine does while the request runs:
   data, and the runtime checks it like a result.
 - **Across the C ABI.** The same types are the structs a shell gets for an effect's payload and
   subject and passes for its result (§6.5).
-- **Typed executors.** `uim-gen --zig` writes Zig types of the same types (ADR 0021).
+- **Typed executors.** The generated machine file holds Zig types of the same types (ADR 0021, ADR 0026).
 
 ### 7.4 Long lists: pages in the core, windows for the shell
 

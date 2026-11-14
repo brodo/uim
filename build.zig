@@ -8,7 +8,7 @@ pub fn build(b: *std.Build) void {
     // laid out by `ziggy fmt`.
     const ziggy_dep = b.dependency("ziggy", .{});
     const ziggy = ziggy_dep.module("ziggy");
-    const machine_files: []const std.Build.LazyPath = &.{b.path("test/typed.ziggy")};
+    const machine_files: []const std.Build.LazyPath = &.{ b.path("test/typed.ziggy"), b.path("test/generated.ziggy") };
     b.step("fmt", "Lay out the machine files with ziggy fmt")
         .dependOn(fmtOf(b, ziggy_dep.artifact("ziggy"), machine_files, false));
 
@@ -78,11 +78,26 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "uim", .module = uim },
                 .{ .name = "typed_machine", .module = typed.module },
-                .{ .name = "typed_types", .module = typesOf(b, gen_exe, "typed_types", typed_file).module },
             },
         }),
     });
     test_step.dependOn(&b.addRunArtifact(executor_tests).step);
+
+    // The generated code of a machine: conditions in every place, Context,
+    // Payload and the unions of the hooks.
+    const generated = machineOf(b, gen_exe, uim, "generated_machine", b.path("test/generated.ziggy"));
+    const generated_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/generated_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "uim", .module = uim },
+                .{ .name = "generated_machine", .module = generated.module },
+            },
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(generated_tests).step);
 
     for ([_][]const u8{
         "test/load_test.zig",  "test/check_test.zig", "test/runtime_test.zig",
@@ -193,36 +208,6 @@ fn headerOf(
     run.addFileArg(machine_file);
     for (notes) |note| run.expectStdErrMatch(note);
     return run.addOutputFileArg(name);
-}
-
-/// For the build script of a project that depends on this package: runs
-/// `uim-gen --zig` on `machine_file` and its types file whenever they change.
-/// `name` names the generated file, `<name>.zig`: the types of the requests,
-/// results and error data of the machine's operations, for
-/// `uim.host.Executor.typed`.
-///
-///     const types = @import("uim").addMachineTypes(b, uim_dep, "app_types", b.path("ui.ziggy"));
-///     exe.root_module.addImport("app_types", types.module);
-pub fn addMachineTypes(
-    b: *std.Build,
-    uim_dep: *std.Build.Dependency,
-    name: []const u8,
-    machine_file: std.Build.LazyPath,
-) Machine {
-    return typesOf(b, uim_dep.artifact("uim-gen"), name, machine_file);
-}
-
-fn typesOf(
-    b: *std.Build,
-    gen_exe: *std.Build.Step.Compile,
-    name: []const u8,
-    machine_file: std.Build.LazyPath,
-) Machine {
-    const run = genRun(b, gen_exe, machine_file);
-    run.addArg("--zig");
-    run.addFileArg(machine_file);
-    const source = run.addOutputFileArg(b.fmt("{s}.zig", .{name}));
-    return .{ .source = source, .module = b.createModule(.{ .root_source_file = source }) };
 }
 
 /// For the build script of a project that depends on this package: lays out

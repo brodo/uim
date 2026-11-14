@@ -1,0 +1,40 @@
+$ = any
+
+struct State {
+    sync: Sync,
+    repo: ?Repo,
+}
+
+struct Sync {
+    status: Status,
+    labels: {:}bytes,
+}
+
+union Status {
+    idle,
+    busy,
+}
+
+struct Repo {
+    open: bool,
+}
+
+struct Path {
+    path: bytes,
+}
+
+struct Pick {
+    count: int,
+    label: ?bytes,
+}
+
+struct Tagged {
+    tags: ?{:}Status,
+    where: ?Where,
+    label: ?bytes,
+}
+
+struct Where {
+    x: int,
+    next: ?Where,
+}

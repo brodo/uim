@@ -1,8 +1,8 @@
-//! The Zig types `uim-gen --zig` writes for the machine in typed.ziggy, and
+//! The Zig types `uim-gen` writes for the machine in typed.ziggy, and
 //! executors written on them that run through a `Host`: the payload of a job
-//! parsed into the request struct, the result and the data of a typed error
-//! turned back into values, and the schemas without a Zig type left as
-//! `std.json.Value`.
+//! parsed into the request struct, and the result and the data of a typed
+//! error turned back into values, with maps, a type that holds itself and
+//! operations without a type.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -10,12 +10,13 @@ const Io = std.Io;
 const Value = std.json.Value;
 const ObjectMap = std.json.ObjectMap;
 const uim = @import("uim");
+const m = uim.machine;
 const rt_mod = uim.runtime;
 const Host = uim.Host;
 const Job = uim.host.Job;
 const Executor = uim.host.Executor;
 const g = @import("typed_machine");
-const t = @import("typed_types");
+const t = g.types;
 const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
 const expectEqualStrings = std.testing.expectEqualStrings;
@@ -31,12 +32,12 @@ fn hasDefault(comptime T: type, comptime field: []const u8) bool {
 }
 
 test "a request, a result and error data are the C structs, in Zig types" {
-    const pick = t.Op.@"Op.Pick";
+    const pick = g.Op.@"Op.Pick";
     try expectEqualStrings("Op.Pick", pick.name);
     try expectEqual(t.Pick, pick.Request);
     try expectEqual(t.Found, pick.Result);
-    try expectEqual(t.Pick, t.Op.@"Op.Run".Result);
-    try expectEqual(t.Path, @FieldType(t.Failure, "Pick.Conflict"));
+    try expectEqual(t.Pick, g.Op.@"Op.Run".Result);
+    try expectEqual(t.Path, @FieldType(g.Failure, "Pick.Conflict"));
     // Named as the C structs are, field by field.
     inline for (.{ "Pick", "Item", "Path", "Found" }) |name| {
         const c_struct = @field(g.c, name);
@@ -57,27 +58,28 @@ test "a request, a result and error data are the C structs, in Zig types" {
     try expectEqual(?t.Where, @FieldType(t.Pick, "where"));
     try expectEqual([]const t.Item, @FieldType(t.Found, "items"));
 
-    // Types that only views and actions use are no executor's.
-    try expect(!@hasDecl(t, "Sure"));
-    try expect(!@hasDecl(t, "Model"));
+    // Every type, also those only views and actions use.
+    try expect(@hasDecl(t, "Sure"));
+    try expect(@hasDecl(t, "Model"));
 }
 
-test "a type outside the struct subset stays std.json.Value" {
-    try expectEqual(Value, t.Op.@"Op.Loose".Request); // holds a map
-    try expectEqual(Value, t.Op.@"Op.Loose".Result); // Tree holds itself
-    try expectEqual(Value, t.Op.@"Op.Plain".Request); // no type
-    try expectEqual(Value, t.Op.@"Op.Plain".Result);
-    try expectEqual(Value, @FieldType(t.Failure, "Pick.Odd")); // a union
-    try expect(!@hasDecl(t, "Tree"));
+test "maps, types that hold themselves, unions and no type" {
+    try expectEqual(t.Loose, g.Op.@"Op.Loose".Request);
+    try expectEqual(?[]const m.Entry([]const u8), @FieldType(t.Loose, "labels"));
+    try expectEqual(t.Tree, g.Op.@"Op.Loose".Result);
+    try expectEqual(?[]const t.Tree, @FieldType(t.Tree, "children"));
+    try expectEqual(void, g.Op.@"Op.Plain".Request);
+    try expectEqual(void, g.Op.@"Op.Plain".Result);
+    try expectEqual(t.Oddity, @FieldType(g.Failure, "Pick.Odd"));
 }
 
 // ---- executors through a host ----
 
 /// Runs `Op.Pick` on the generated types.
 const Picker = struct {
-    pub fn run(_: *Picker, job: *Job, request: t.Op.@"Op.Pick".Request) !t.Op.@"Op.Pick".Result {
+    pub fn run(_: *Picker, job: *Job, request: g.Op.@"Op.Pick".Request) !g.Op.@"Op.Pick".Result {
         if (request.where) |where| if (where.x < 0)
-            return job.fail(t.Failure{ .@"Pick.Conflict" = .{ .path = where.label orelse "?" } }, "it moved");
+            return job.fail(g.Failure{ .@"Pick.Conflict" = .{ .path = where.label orelse "?" } }, "it moved");
         if (request.flag orelse false) return job.fail("Pick.Gone", "nothing to pick");
         const items = request.items orelse &.{};
         return .{
@@ -93,20 +95,22 @@ const Picker = struct {
 
 /// Runs `Op.Run`: its result is the request it was handed.
 const Echo = struct {
-    pub fn run(_: *Echo, _: *Job, request: t.Op.@"Op.Run".Request) !t.Op.@"Op.Run".Result {
+    pub fn run(_: *Echo, _: *Job, request: g.Op.@"Op.Run".Request) !g.Op.@"Op.Run".Result {
         return request;
     }
 };
 
-/// Runs `Op.Loose`, whose request and result have no Zig type: a tree with a
-/// child for each property of the request.
+/// Runs `Op.Loose`, whose request holds a map and whose result holds itself:
+/// a tree with a child for the value and one for each label.
 const Grower = struct {
-    pub fn run(_: *Grower, job: *Job, request: t.Op.@"Op.Loose".Request) !t.Op.@"Op.Loose".Result {
-        var children: std.json.Array = .init(job.arena);
-        for (request.object.keys()) |_| try children.append(.{ .object = .empty });
-        var tree: std.json.ObjectMap = .empty;
-        try tree.put(job.arena, "children", .{ .array = children });
-        return .{ .object = tree };
+    pub fn run(_: *Grower, job: *Job, request: g.Op.@"Op.Loose".Request) !g.Op.@"Op.Loose".Result {
+        const labels = request.labels orelse &.{};
+        const children = try job.arena.alloc(t.Tree, 1 + labels.len);
+        for (children, 0..) |*child, i| child.* = if (i == 0 or !std.mem.eql(u8, labels[i - 1].value, "deep"))
+            .{}
+        else
+            .{ .children = &.{.{}} };
+        return .{ .children = children };
     }
 };
 
@@ -235,9 +239,9 @@ const Fixture = struct {
         errdefer f.rt.destroy();
         f.host = try Host.create(gpa, io, f.rt, .{
             .routes = &.{
-                .{ .op = t.Op.@"Op.Pick".name, .executor = .typed(t.Op.@"Op.Pick", &f.picker) },
-                .{ .op = t.Op.@"Op.Run".name, .executor = .typed(t.Op.@"Op.Run", &f.echo) },
-                .{ .op = t.Op.@"Op.Loose".name, .executor = .typed(t.Op.@"Op.Loose", &f.grower) },
+                .{ .op = g.Op.@"Op.Pick".name, .executor = .typed(g.Op.@"Op.Pick", &f.picker) },
+                .{ .op = g.Op.@"Op.Run".name, .executor = .typed(g.Op.@"Op.Run", &f.echo) },
+                .{ .op = g.Op.@"Op.Loose".name, .executor = .typed(g.Op.@"Op.Loose", &f.grower) },
             },
             .ctx = &f.recorder,
             .onEvent = Recorder.onEvent,
@@ -308,11 +312,12 @@ test "a typed error carries its data struct; an error without declared data has 
     );
 }
 
-test "a typed executor of a type without a Zig type works on std.json.Value" {
+test "a typed executor takes a map and returns a type that holds itself" {
     const f = try Fixture.create();
     defer f.destroy();
     try expectEqualStrings(
-        "{\"view\":\"Home\",\"busy\":null,\"error\":null,\"cause\":null,\"model\":{\"children\":[{}]}}",
-        try f.run("loose", "{\"value\":\"x\"}"),
+        "{\"view\":\"Home\",\"busy\":null,\"error\":null,\"cause\":null," ++
+            "\"model\":{\"children\":[{},{},{\"children\":[{}]}]}}",
+        try f.run("loose", "{\"value\":\"x\",\"labels\":{\"a\":\"flat\",\"b\":\"deep\"}}"),
     );
 }

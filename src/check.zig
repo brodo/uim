@@ -340,6 +340,7 @@ const Checker = struct {
 
     /// Every param and payload field of the same name has the same type, up to
     /// `?`, in the whole machine: they are one field of an action's context.
+    /// Every list of the same name has the same item type.
     fn oneTypePerName(c: *Checker) Allocator.Error!void {
         const mc = c.machine;
         var seen: std.array_hash_map.String(Declared) = .empty;
@@ -355,6 +356,26 @@ const Checker = struct {
             try c.declare(&seen, a.payload, try c.print("$.global.{s}.payload", .{c.actionName(a)}));
         for (mc.operations) |op|
             try c.declare(&seen, op.params, try c.print("$.operations.{s}.params", .{op.name}));
+
+        // A list has one item type too: the items of `slice` are one union over the list names.
+        var lists: std.array_hash_map.String(Declared) = .empty;
+        for (mc.views) |v| for (v.lists) |l| {
+            const t: m.Type = .{ .named = l.item.type };
+            const at = try c.print("$.views.{s}.lists.{s}", .{ v.name, l.name });
+            const entry = try lists.getOrPut(c.arena, l.name);
+            if (!entry.found_existing) {
+                entry.value_ptr.* = .{ .type = t, .at = at };
+                continue;
+            }
+            const first = entry.value_ptr.*;
+            if (types_file.eql(first.type, t)) continue;
+            try c.fail("the list \"{s}\" holds {s}, but {s} in {s}; a list has one item type in the whole machine", .{
+                l.name,
+                c.machine.types[l.item.type].name,
+                try types_file.print(c.arena, c.machine.types, first.type),
+                first.at,
+            }, at);
+        };
     }
 
     fn declare(
