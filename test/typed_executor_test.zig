@@ -1,8 +1,7 @@
-//! The Zig types `uim-gen` writes for the machine in typed.ziggy, and
-//! executors written on them that run through a `Host`: a job's request is
-//! the struct of its operation, and so are its result and the data of a
-//! typed error, with maps, a type that holds itself and operations without
-//! a type.
+//! Executors written on the types of the machine in typed_machine.zig, run
+//! through a `Host`: a job's request is the struct of its operation, and so
+//! are its result and the data of a typed error, with a list of labels, a
+//! type that holds itself and operations without a type.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;

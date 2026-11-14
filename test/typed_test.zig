@@ -1,7 +1,7 @@
-//! The C structs of a machine's types, on the machine in typed.ziggy: a
-//! value as its struct and back, and a session with a core through the C
+//! The C structs of a machine's types, on the machine in typed_machine.zig:
+//! a value as its struct and back, and a session with a core through the C
 //! header that `uim-gen` writes for it, whose operations the shell or an
-//! executor runs, and that session running out of memory.
+//! executor runs.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;

@@ -1,5 +1,5 @@
 //! Running out of memory in the runtime: every allocation of a session on
-//! the machine in oom.ziggy is made to fail once. Each must report
+//! the machine in oom_machine.zig is made to fail once. Each must report
 //! `error.OutOfMemory` and leak nothing.
 
 const std = @import("std");

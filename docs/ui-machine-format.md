@@ -630,8 +630,7 @@ These are the events the runtime produces, in the reference runtime's names:
 The runtime has this API:
 - `start()` begins.
 - `send(action, payload, revision)` delivers a user action.
-- `edit(form, fields, revision)` reports edited form fields and shows the top view again. Fields
-  that don't match the form's type are refused (section 8).
+- `edit(form, fields, revision)` reports edited form fields and shows the top view again.
 - `resolve(request_id, result=… | error=…)` reports an effect's outcome.
 - `take_started()` returns the requests started since the last call that are still in flight, in
   any mode; one that a newer request already replaced isn't included. Every request leaves the
@@ -639,12 +638,12 @@ The runtime has this API:
   payload, subject, mode, cancellable) and reports back with `resolve`. Over the C ABI a request
   without an executor in the core is passed to the effect callback.
 - `notify(kind, data)` reports a change from outside, such as a file watcher. A kind the machine
-  doesn't declare, or data that doesn't match its type, is refused (section 7.2).
+  doesn't declare is refused (section 7.2).
 - `refresh()` shows the top view again.
 - `available_actions()` and `is_available(action)` report what can be done in the top view.
 - `start_task(name)` starts a background task.
-- `progress(request_id, data)` reports progress for a request in flight. Data that doesn't match
-  the operation's `progress` type is refused (section 5).
+- `progress(request_id, data)` reports progress for a request in flight. Data of another
+  operation is refused (section 5).
 - `cancel(request_id)` marks a cancellable request as cancelling; the host then tells its executor.
 - `slice(list, offset, limit, revision)` returns the items of a window of a long list in the top
   view's view model (section 3.4), or nothing if it is stale. A list the view doesn't declare, or
@@ -673,9 +672,9 @@ Calls and requests:
 - Every call that `prepare` built a request for ends in exactly one `apply` or `apply_error`. A
   concurrent request that a newer one replaced ends with the error `Superseded`.
 - `subject(call)` says what the request acts on, for example which notebook. The runtime
-  passes it on as `request.subject` and doesn't read it, but checks it against the operation's
-  `subject` type (section 5). An executor acts on the subject and
-  never on whatever is current when the request reaches it.
+  passes it on as `request.subject` and doesn't read it; its type is the operation's `subject`
+  (section 5). An executor acts on the subject and never on whatever is current when the
+  request reaches it.
 
 The hooks:
 - `state()`
@@ -689,7 +688,7 @@ The hooks:
 - `on_close(frame)`
 - `on_external(kind, data)`
 - `on_progress(call, data)`
-- `slice(frame, list, offset, limit)`: the items of the window, as a list; raises `NoSuchList` if
+- `slice(frame, list, offset, limit)`: the items of the window, as a list; refuses with `NoSuchList` if
   the view has no such list
 
 The [Zig library](../README.md) implements this contract in Zig names. Over its C ABI every

@@ -5,8 +5,8 @@ injected into it, and thin native shells that render. The design borrows from
 [Crux](https://github.com/redbadger/crux), with one big difference: Crux runs all IO in the
 shells, while this library lets the core's side run IO too, injected as **executors**.
 
-- [ui-machine-format.md](ui-machine-format.md): The machine file, which is written in Ziggy, and
-  the runtime's contract (section 10). This document uses that contract's names
+- [ui-machine-format.md](ui-machine-format.md): The machine, which is written in Zig, and the
+  runtime's contract (section 10). This document uses that contract's names
 - [uim/](../README.md): The Zig library, which implements the contract in Zig names
 
 The examples are taken from a notes app that syncs with a server, as in the format.
@@ -16,13 +16,13 @@ The examples are taken from a notes app that syncs with a server, as in the form
 ```
  shells (one per platform) ──────── render view models, send actions and form edits,
         │                            run platform effects (clipboard, open URL, pickers)
-        │  C ABI: messages in (queued) · events out (callback)   (C structs, generated header)
+        │  C ABI: messages in (queued) · events out (callback)   (C structs, one header)
  ┌──────┴────────────────────────────────────────────────────────────┐
  │ bridge / host: routes each effect request to an executor            │
  │   ├─ core executors: files, network, clock          ← injected       │
  │   └─ shell executors: platform effects               ← over the ABI  │
  ├────────────────────────────────────────────────────────────────────┤
- │ runtime (generic library, pure): the machine file, view stack,       │
+ │ runtime (generic library, pure): the machine, the view stack,       │
  │   availability, routes, error routing, the requests in flight        │
  ├────────────────────────────────────────────────────────────────────┤
  │ app core (per project, pure): model, reducers, request builders,     │
@@ -33,7 +33,7 @@ The examples are taken from a notes app that syncs with a server, as in the form
 - Runtime
   - Generic or per project: generic (the library)
   - Does IO?: no
-  - Zig: `Runtime(M)` (`src/runtime.zig`), on the Zig types of a generated machine
+  - Zig: `Runtime(M)` (`src/runtime.zig`), on the compiled machine `M = uim.Compiled(machine)`
 - App core
   - Generic or per project: per project
   - Does IO?: no
@@ -45,7 +45,7 @@ The examples are taken from a notes app that syncs with a server, as in the form
 - Executors
   - Generic or per project: per project (some generic: clock, files)
   - Does IO?: **yes**
-  - Zig: `Executor.of(&impl)`, or `Executor.typed(op, &impl)` on the types of the generated machine file
+  - Zig: `Executor.of(&impl)`, or `Executor.typed(op, &impl)` on the types of its operation
 - Shells
   - Generic or per project: per project and platform
   - Does IO?: UI only
@@ -69,9 +69,9 @@ replays exactly. That makes it useful for bug reports.
    - For a **detached** or **concurrent** operation the machine continues at once, so the user
      can go on while the request runs.
    - Some operations need no IO, such as changing a sort order. For those, `prepare` returns
-     `None`. The app core applies them immediately and no request is made.
-   - `prepare` can also fail early by raising `OpError`. For example, it re-checks a form and
-     raises `Form.Invalid`.
+     no request. The app core applies them immediately.
+   - `prepare` can also fail early by returning an error. For example, it re-checks a form and
+     returns `Form.Invalid`.
 4. The host takes the requests the message started from the runtime (`take_started`) and passes
    each to an executor, chosen by the operation's name.
 5. The host reports the outcome with `resolve(id, result=…)` or `resolve(id, error=OpError(…))`.
@@ -85,10 +85,10 @@ Multi-step IO, such as writing a note, uploading it and reading the notebook aga
 one executor call, which returns one result.
 
 **Changes from outside the app** are reported with `notify(kind, data)`: a file watcher, or the
-app becoming active again. The machine declares each kind and the type of its data; the runtime
-refuses any other kind and data that doesn't match. The app core folds them in
-(`App.on_external`), and the runtime shows the top view again. **Background work that needs IO**, such as a periodic sync, is a *task*
-(§7.1).
+app becoming active again. The machine declares each kind and the type of its data; over the C
+ABI any other kind, and data that can't be read, is refused. The app core folds them in
+(`App.on_external`), and the runtime shows the top view again. **Background work that needs
+IO**, such as a periodic sync, is a *task* (§7.1).
 
 **Form edits** go through `edit(form, fields)`, which the runtime checks against the type the
 machine declares for the form's fields and hands to the app core (`App.edit`, §4). They are not
@@ -97,7 +97,7 @@ actions: they change the model and re-validate it, and the shell re-renders.
 ## 3. Executors and routing
 
 The host routes each request to an executor by the operation's name. That mapping is
-configuration passed in when the host is built, not part of the machine file, so the format stays
+configuration passed in when the host is built, not part of the machine, so the format stays
 generic:
 
 - core
@@ -108,7 +108,7 @@ generic:
   - Runs in: the shell, over the C ABI
 - none
   - Examples: changing a sort order or an option
-  - Runs in: the app core itself (`prepare` returns `None`)
+  - Runs in: the app core itself (`prepare` makes no request)
 
 Tests inject fake or scripted executors in the same place.
 
@@ -119,15 +119,19 @@ reads it, or if it must survive a restart**. Everything else is visual and stays
 
 - Facts about the app's data
   - Owner: core
-  - The app core owns a **model**. Machine conditions read `App.state()`, a projection of that model
-that matches the `state` type of the machine. Each view gets its own **view model**
-(`App.view_model`), so shells render data without computing anything. The machine has a type
-for each view model; debug builds, tests and simulations check every view model against it. Each
-`Shown` event also carries `actions`, the available actions, so shells enable controls without
-evaluating any rules.
+  - The app core owns a **model**. Machine conditions read `App.state()`, a projection of that
+    model of the `state` type of the machine. Each view gets its own **view model**
+    (`App.view_model`), so shells render data without computing anything. The machine names a
+    type for each view model, so the compiler checks what the app core builds. Each `Shown`
+    event also carries `actions`, the available actions, so shells enable controls without
+    evaluating any rules.
 
 ## 5. Testing
 
+- Machine
+  - What: What a machine compiles into, and the mistakes that keep one from compiling
+  - Uses: Small machines, each with one mistake
+  - Zig: `test/compile_test.zig`, `test/check_test.zig`
 - Runtime
   - What: Format semantics: the stack, availability, payloads, requests and resolve, errors
   - Uses: A toy `App`; the test acts as the host
@@ -154,11 +158,11 @@ evaluating any rules.
 - C header
   - What: The C struct of every kind of field; the header declares every struct with the layout,
     and every view and operation with the number, the core uses; a session through the header
-  - Uses: `uim-gen` on small machines; the header as a C compiler reads it (`translate-c`)
-  - Zig: `test/gen_c_test.zig`, `test/typed_test.zig`
+  - Uses: `uim-gen` on a small machine; the header as a C compiler reads it (`translate-c`)
+  - Zig: `test/typed_test.zig`
 - Typed executors
   - What: The Zig types of a machine's executors; typed executors through a host
-  - Uses: the Zig types of a small generated machine; `Host` + typed executors, on real threads
+  - Uses: the types of a small machine; `Host` + typed executors, on real threads
   - Zig: `test/typed_executor_test.zig`
 - Executors
   - What: Real IO against temporary files or a test server
@@ -191,8 +195,8 @@ while a context menu is open.
   violation is reported with the shortest sequence of steps the simulator finds that still
   violates: it replays the steps with chunks left out, then single ones (`shrink`).
 
-The simulator is part of the library (`src/sim.zig`): `sim.Simulation(M)` for the machine in the
-generated file `M`. What it needs to know about a project comes from the project's `World`.
+The simulator is part of the library (`src/sim.zig`): `sim.Simulation(M)` for the compiled
+machine `M`. What it needs to know about a project comes from the project's `World`.
 
 The invariants live in two places:
 
@@ -306,8 +310,8 @@ The functions are `abi.Abi(Project)` (`src/abi.zig`), generic over the project's
 and timers. `abi.exportAll(Project, "app")` exports them under a prefix, here `app`. The machine
 is compiled into the core, so the shell doesn't pass it.
 
-The shells get the ABI as one C header, which `uim-gen --header --prefix=app` writes from the
-machine file. It declares the functions, the event structs, a constant for every view, operation
+The shells get the ABI as one C header, which `uim-gen --prefix=app` writes from the machine
+and its Zig types at build time. It declares the functions, the event structs, a constant for every view, operation
 and error name with declared data, and a struct for every type a value of the ABI uses. These
 are its parts that are the same for every machine:
 
@@ -446,16 +450,16 @@ struct app_ClipboardText { const char *text; };
   `x_len`; the pointer must not be read when the count is 0. What can be absent is a `NULL`
   pointer. An enum is a `uint32_t`, a flag a `uint8_t` that is 0 or 1.
 - **Events** are an `app_event`: `shown`, `rejected`, `finished` or `failed`.
-- **Values with a type.** Every value that crosses has a type in the machine (ADR 0022): the
+- **Values with a type.** Every value that crosses has a type in the machine (ADR 0017): the
   params and the view model of a view, the items of its lists, the payload of an action, the
   payload of an effect (the operation's `request`), its subject and its result, the data of an
-  error whose name the machine's `errorData` declares, the data of a notification and the fields
+  error whose name the machine's `error_data` declares, the data of a notification and the fields
   of a form. Each crosses as a `const void *`. What it points to is fixed per view, list, action,
   operation, error name, notification kind and form, and the header says it next to each
   `APP_VIEW_`, `APP_OP_`, `APP_ERROR_`, `APP_NOTIFICATION_` and `APP_FORM_` constant and in its
   lists of the lists and the payloads by view:
   - a struct, if the type is a struct with fields
-  - a `uint32_t`, the index of the case, if the type is a union
+  - a `uint32_t`, the index of the case, if the type is an enum
   - `NULL` without a type, or for a struct without fields, since there is nothing to pass
 - **Ids.** A function names a view, an operation, an action, a form, a notification kind and a
   list by its id, a `uint32_t` constant of the header: its index in the machine (ADR 0034). An
@@ -470,34 +474,35 @@ struct app_ClipboardText { const char *text; };
   revision what the items of `app_slice` are. It
   passes the `view_id` back with `app_send`, where it and the action select the payload's
   type, and the `op_id` back with `app_resolve`, where it selects the result's type. An error's
-  `error_id` is one more than the index of its name in `errorData`, or `APP_ERROR_UNDECLARED` (0)
+  `error_id` is one more than the index of its name in `error_data`, or `APP_ERROR_UNDECLARED` (0)
   for a name without declared data; it selects the type of the error's `data`. The `view_id` of
   `app_send` is not compared with the top view: the revision already refuses a message sent for
   another view stack, and the runtime a payload of another type than the action's. A request resolved with an unknown `op_id`, without
   an outcome, with an `error_id` that isn't the one of the error's name, or with a result or data
   the core can't read fails as `Internal`.
-- **Structs from types.** Every struct of the types file has a C struct:
+- **Structs from types.** Every struct a value of the ABI has gets a C struct, built from the
+  Zig type:
   - a field is a field of the C struct, in the order of the type; a struct is held by value
-  - `bytes` is a `const char *`, `bool` a `uint8_t`, `int` an `int64_t`, `float` a `double`
-  - a union, whose cases carry no data, is a `uint32_t`, the index of the case, with a constant
-    `<PREFIX>_<type>_<case>` for each case
-  - `[]T` is a pointer `x` and a `size_t x_len`
-  - `{:}T` is a pointer `x` to entries and a `size_t x_len`. An entry is a struct of a
-    `const char *key` and a `value`, called `<prefix>_<T>_entry`
-  - the items of a list and the values of a map are `bytes`, `int`, `float`, `bool` or a type by
-    its name; the types file refuses anything else there
+  - `[]const u8` is a `const char *`, `bool` a `uint8_t`, `f32` a `float`, `f64` a `double`
+  - an int keeps its width: an `i32` is an `int32_t`, a `u64` a `uint64_t`
+  - an enum is a `uint32_t`, the index of the case, with a constant `<PREFIX>_<type>_<case>`
+    for each case
+  - `[]const T` is a pointer `x` and a `size_t x_len`; its items are strings, numbers, bools,
+    enums or structs
   - `?T` has a `uint8_t has_x` in front of it. With `has_x` 0 the value is absent, and `x` must
     not be read
-  - `?T` where `T` holds the struct itself is a pointer, `NULL` when absent
+  - `?*const T`, for a struct that holds itself, is a pointer, `NULL` when absent
   - a struct without fields has one `uint8_t unused`, since C has no empty struct
   - every struct is declared before any is defined, so one can point to another; a struct is
     defined after the structs it holds by value
 
-  A doc comment is a comment of the C struct or field.
-- **Names.** A struct is called as its type, a field as its field. Only the types a value of the
-  ABI has are declared. A character of a view, operation, error or case name that can't be part of
-  a C identifier becomes `_`. Two things that need the same C name fail the generation, and so
-  does a field of a declared struct that is called as a word C reserves.
+  A type C has no layout for, such as an `i128`, a hash map or a list of lists, is a compile
+  error.
+- **Names.** A struct is called as its Zig type without its namespace, a field as its field.
+  Only the types a value of the ABI has are declared. A character of a view, operation, error
+  or case name that can't be part of a C identifier becomes `_`. Two things that need the same
+  C name don't compile, and neither does a field of a declared struct that is called as a word
+  C reserves.
 - **Memory.** What a callback is passed, and everything that points to, is valid only during the
   callback; the shell copies what it keeps. What a function is passed, and everything that points
   to, is copied before the function returns. The window `app_slice` returns, and everything it
@@ -514,7 +519,7 @@ struct app_ClipboardText { const char *text; };
   `Internal`, with that reason as the cause.
 - **One copy each way.** A value is copied once on its way in and once on its way out. Inside
   the core nothing is a C struct: the runtime, the `App` hooks and the executors work on the Zig
-  types of the generated machine file (ADR 0026).
+  types the machine names (ADR 0017).
 - **Inside the core** a value has one owner (ADR 0030). A request in flight owns one copy of the
   context and the payload of its action, and the job of its executor a copy of its payload and
   its subject. An open view owns its params; an event points
@@ -532,7 +537,7 @@ The shells see only the events and the shell effects.
 
 ### 7.1 Operation modes and tasks
 
-Each operation has a **mode** in the machine file ([format](ui-machine-format.md), section 5.2).
+Each operation has a **mode** in the machine ([format](ui-machine-format.md), section 5.2).
 It says what the machine does while the request runs:
 
 - `blocking` (default)
@@ -560,8 +565,8 @@ It says what the machine does while the request runs:
 - **Tracked by id.** The app core keeps what it knows about a request in flight (operation,
   task, progress, subject) under the request's id, so two requests of one operation never share
   an entry.
-- **Tasks.** The machine file declares tasks under `tasks`, for example
-  `AutoSync: {op: Op.Sync, when: …}`. The host starts them from its timers with
+- **Tasks.** The machine declares tasks under `tasks`, for example
+  `.{ .name = "AutoSync", .op = "Op.Sync", .when = "signedIn" }`. The host starts them from its timers with
   `start_task(name)`, because time is IO. A task runs its operation as a concurrent request,
   only while its `when` holds, and never twice at once.
 - **No navigation without the user.** The outcome of a concurrent request or a task goes to the
@@ -585,7 +590,7 @@ It says what the machine does while the request runs:
 
 - **Progress.** An executor reports progress for any request in flight with
   `progress(id, data)`. The app core stores it (`App.on_progress`), and view models show it.
-- **Cancelling.** Operations marked `cancellable` in the machine file can be cancelled with
+- **Cancelling.** Operations marked `cancellable` in the machine can be cancelled with
   `cancel(id)`:
   1. The runtime marks the request as cancelling, and `Shown.running` shows that.
   2. The host tells the executor.
@@ -602,20 +607,22 @@ It says what the machine does while the request runs:
 
 ### 7.3 Typed requests and results
 
-- **Declaring them.** Operations may name the types of their `request` and `result`, from the
-  types file, which many operations can share.
-- **Requests.** The runtime checks a request before it leaves the core. A bad request is an app-core
-  bug: it becomes the error `Internal` and never reaches an executor.
-- **Results.** The runtime checks a result when it is resolved. A bad result is an executor bug: it
-  becomes `Internal` and isn't applied.
+- **Declaring them.** Operations may name the types of their `request` and `result`, Zig
+  types that many operations can share.
+- **Checked by the compiler.** The app core builds a request of that type and an executor
+  returns a result of it, so the wrong shape doesn't compile.
+- **The operation they are for** is what a type can't say. A request that is another
+  operation's is an app-core bug: it becomes the error `Internal` and never reaches an executor.
+  A result that is another operation's is an executor bug: it becomes `Internal` and isn't
+  applied.
 - **Subjects.** An operation may name the type of its request's `subject`; without one the
-  subject is null. Debug builds, tests and simulations check every subject against it, as they
-  check view models.
-- **Errors** carry a name and optional data. `errorData` declares the type of an error name's
-  data, and the runtime checks it like a result.
+  request has none.
+- **Errors** carry a name and optional data. `error_data` declares the type of an error name's
+  data. An error that carries the data of another name, or none, becomes `Internal`.
 - **Across the C ABI.** The same types are the structs a shell gets for an effect's payload and
   subject and passes for its result (§6.5).
-- **Typed executors.** The generated machine file holds Zig types of the same types (ADR 0021, ADR 0026).
+- **Typed executors.** `Executor.typed(op, &impl)` takes the request and returns the result of
+  one operation as their types (ADR 0021).
 
 ### 7.4 Long lists: pages in the core, windows for the shell
 
