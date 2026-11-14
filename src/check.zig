@@ -276,14 +276,14 @@ fn Checker(comptime Context: type) type {
                 any = true;
                 if (c.startsExclusive(op.then)) return say("operations." ++ op.name, exclusive, .{});
                 for (op.errors) |e| if (closes(e.target)) return say(
-                    "operations." ++ op.name ++ ".errors." ++ (e.error_name orelse "any"),
+                    "operations." ++ op.name ++ ".errors." ++ (if (e.@"error") |i| c.t.error_names[i] else "any"),
                     "the error route of a detached operation can't close a view",
                     .{},
                 );
             }
             if (!any) return null;
             for (c.t.errors) |e| if (closes(e.target)) return say(
-                "errors." ++ (e.error_name orelse "any"),
+                "errors." ++ (if (e.@"error") |i| c.t.error_names[i] else "any"),
                 "detached operations use this route, so it can't close a view",
                 .{},
             );

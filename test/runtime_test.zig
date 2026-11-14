@@ -92,7 +92,7 @@ fn World(comptime M: type) type {
         }
 
         pub fn applyError(w: *Self, call: *const R.OpCall, err: R.OpError) !void {
-            try w.applied.append(w.a, try w.a.print("{t} {s}", .{ call.op, err.name }));
+            try w.applied.append(w.a, try w.a.print("{t} {t}", .{ call.op, err.name }));
             w.error_data = if (err.data) |d| try caseJson(w.a, d) else "";
         }
 
@@ -173,7 +173,7 @@ fn World(comptime M: type) type {
             try w.calls.append(w.a, .{ .op = op, .params = try uim.typed.clone(w.a, params) });
             if (w.fail.fetchRemove(op)) |entry| return switch (entry.value) {
                 .op_error => |e| .{ .failure = e },
-                .crash => .{ .failure = .{ .name = "Internal", .cause = "crash" } },
+                .crash => .{ .failure = .{ .name = .Internal, .cause = "crash" } },
             };
             return .{ .result = w.resultOf(op) };
         }
@@ -239,7 +239,7 @@ fn Session(comptime M: type) type {
             return s.rt.resolve(id, .{ .result = s.world.resultOf(op) });
         }
 
-        fn resolveErr(s: *Self, id: u64, name: []const u8) !R.Event {
+        fn resolveErr(s: *Self, id: u64, name: M.Error) !R.Event {
             return s.rt.resolve(id, .{ .failure = .{ .name = name } });
         }
 
@@ -401,11 +401,11 @@ test "error routes, and the error is cleared on the next action" {
     defer s.destroy();
     _ = try s.hstart();
     _ = try s.hsend(.open, .none);
-    try s.world.fail.put(s.world.a, .@"Op.Fails", .{ .op_error = .{ .name = "E.Other", .cause = "boom" } });
+    try s.world.fail.put(s.world.a, .@"Op.Fails", .{ .op_error = .{ .name = .@"E.Other", .cause = "boom" } });
     const ev = try Nav.shown(try s.hsend(.fail, .none));
     try expectEqual(.Err, ev.view);
     try expectEqualSlices(ev.stack, &.{ .Home, .Dlg, .Err });
-    try expectEqualStrings("E.Other", ev.@"error".?.name);
+    try expectEqual(.@"E.Other", ev.@"error".?.name);
     try expectEqualStrings("boom", ev.@"error".?.cause);
     try expect((try Nav.shown(try s.hsend(.close, .none))).@"error" == null);
 }
@@ -415,14 +415,14 @@ test "replace and stay" {
     defer s.destroy();
     _ = try s.hstart();
     _ = try s.hsend(.open, .none);
-    try s.world.fail.put(s.world.a, .@"Op.Fails", .{ .op_error = .{ .name = "E.Swap" } });
+    try s.world.fail.put(s.world.a, .@"Op.Fails", .{ .op_error = .{ .name = .@"E.Swap" } });
     try expectEqualSlices((try Nav.shown(try s.hsend(.fail, .none))).stack, &.{ .Home, .Swap });
     _ = try s.hsend(.close, .none);
     _ = try s.hsend(.open, .none);
-    try s.world.fail.put(s.world.a, .@"Op.Fails", .{ .op_error = .{ .name = "E.Stay", .cause = "try again" } });
+    try s.world.fail.put(s.world.a, .@"Op.Fails", .{ .op_error = .{ .name = .@"E.Stay", .cause = "try again" } });
     const ev = try Nav.shown(try s.hsend(.fail, .none));
     try expectEqual(.Dlg, ev.view);
-    try expectEqualStrings("E.Stay", ev.@"error".?.name);
+    try expectEqual(.@"E.Stay", ev.@"error".?.name);
     try expectEqual(2, count(s.world.opened.items, .Dlg)); // stay does not reopen the dialog
 }
 
@@ -434,7 +434,7 @@ test "an executor crash becomes the error Internal" {
     try s.world.fail.put(s.world.a, .@"Op.Fails", .crash);
     const ev = try Nav.shown(try s.hsend(.fail, .none));
     try expectEqual(.Err, ev.view);
-    try expectEqualStrings("Internal", ev.@"error".?.name);
+    try expectEqual(.Internal, ev.@"error".?.name);
 }
 
 /// Compares two slices of the same type, such as a stack of views with the expected one.
@@ -644,7 +644,7 @@ test "an unrouted error and a loop fail the machine" {
     const s = try Unrouted.create();
     defer s.destroy();
     _ = try s.hstart();
-    try s.world.fail.put(s.world.a, .@"Op.X", .{ .op_error = .{ .name = "Unrouted" } });
+    try s.world.fail.put(s.world.a, .@"Op.X", .{ .op_error = .{ .name = .Unrouted } });
     try expectEqualStrings("Unrouted", (try Unrouted.failed(try s.hsend(.a, .none))).name);
 
     const Loop = Session(rt_loop);
@@ -659,7 +659,7 @@ test "an error route that leads back to the failing operation fails the machine"
     const s = try ErrorLoop.create();
     defer s.destroy();
     _ = try s.hstart();
-    s.world.prepare_fails = .{ .name = "E.X" };
+    s.world.prepare_fails = .{ .name = .@"E.X" };
     try expectEqualStrings("Machine.Loop", (try ErrorLoop.failed(try s.send(.go, .none))).name);
 }
 
@@ -815,9 +815,9 @@ test "an error outcome reaches applyError and routes" {
     defer s.destroy();
     _ = try s.rt.start();
     _ = try s.send(.run, .none);
-    const ev = try Requests.shown(try s.rt.resolve(1, .{ .failure = .{ .name = "Git.Boom", .cause = "bad" } }));
+    const ev = try Requests.shown(try s.rt.resolve(1, .{ .failure = .{ .name = .@"Git.Boom", .cause = "bad" } }));
     try expectEqual(.Err, ev.view);
-    try expectEqualStrings("Git.Boom", ev.@"error".?.name);
+    try expectEqual(.@"Git.Boom", ev.@"error".?.name);
     try expectEqualStrings("bad", ev.@"error".?.cause);
     try expectStrings(&.{"Op.A Git.Boom"}, s.world.applied.items);
 }
@@ -835,10 +835,10 @@ test "prepare can fail early, without a request" {
     const s = try Requests.create();
     defer s.destroy();
     _ = try s.rt.start();
-    s.world.prepare_fails = .{ .name = "Form.Invalid", .cause = "name taken" };
+    s.world.prepare_fails = .{ .name = .@"Form.Invalid", .cause = "name taken" };
     const ev = try Requests.shown(try s.send(.check, .none));
     try expectEqual(.Home, ev.view);
-    try expectEqualStrings("Form.Invalid", ev.@"error".?.name);
+    try expectEqual(.@"Form.Invalid", ev.@"error".?.name);
 }
 
 test "the request and the result of another operation are the error Internal" {
@@ -848,7 +848,7 @@ test "the request and the result of another operation are the error Internal" {
     s.world.wrong = .request;
     var ev = try Requests.shown(try s.send(.run, .none));
     try expectEqual(.Err, ev.view);
-    try expectEqualStrings("Internal", ev.@"error".?.name);
+    try expectEqual(.Internal, ev.@"error".?.name);
     try expectContains(ev.@"error".?.cause, "Op.A request is that of Op.P");
     s.world.wrong = .nothing;
     _ = try s.send(.close, .none);
@@ -932,9 +932,9 @@ test "progress and cancel" {
     try expectEqual(1, s.world.progress.items.len);
     try expectEqual(req, (try s.rt.cancel(id)).?);
     try expect((try Tasks.shown(try s.rt.refresh())).running[0].cancelling);
-    const ev = try Tasks.shown(try s.resolveErr(id, "Cancelled"));
+    const ev = try Tasks.shown(try s.resolveErr(id, .Cancelled));
     try expectEqual(.Home, ev.view);
-    try expectEqualStrings("Cancelled", ev.@"error".?.name);
+    try expectEqual(.Cancelled, ev.@"error".?.name);
     const run = (try s.requested(try s.send(.run, .none))).call.id;
     try std.testing.expectError(error.NotCancellable, s.rt.cancel(run));
 }
@@ -1046,9 +1046,9 @@ test "a detached failure follows its error route when it arrives" {
     _ = try s.send(.push, .none);
     const push = (try s.rt.takeStarted())[0].call.id;
     _ = try s.send(.open, .none);
-    const ev = try Modes.shown(try s.resolveErr(push, "Rejected"));
+    const ev = try Modes.shown(try s.resolveErr(push, .Rejected));
     try expectEqualSlices(ev.stack, &.{ .Home, .Dlg, .Err });
-    try expectEqualStrings("Rejected", ev.@"error".?.name);
+    try expectEqual(.Rejected, ev.@"error".?.name);
 }
 
 test "the latest concurrent request wins, and its outcome never navigates" {
@@ -1072,7 +1072,7 @@ test "the latest concurrent request wins, and its outcome never navigates" {
     try expectEqualStrings("Op.Load {\"n\":2}", s.world.applied.items[1]);
     _ = try s.send(.load, .{ .MaybeN = .{} });
     const third = (try s.rt.takeStarted())[0].call.id;
-    const failed_ev = try Modes.shown(try s.resolveErr(third, "Boom"));
+    const failed_ev = try Modes.shown(try s.resolveErr(third, .Boom));
     try expectEqual(.Home, failed_ev.view);
     try expect(failed_ev.@"error" == null);
     try expectEqualStrings("Op.Load Boom", s.world.applied.items[2]);
@@ -1118,10 +1118,10 @@ test "the host runs requests the machine doesn't wait for" {
     defer s.destroy();
     _ = try s.hstart();
     _ = try s.hsend(.open, .none);
-    try s.world.fail.put(s.world.a, .@"Op.Push", .{ .op_error = .{ .name = "Rejected" } });
+    try s.world.fail.put(s.world.a, .@"Op.Push", .{ .op_error = .{ .name = .Rejected } });
     const ev = try Modes.shown(try s.hsend(.push, .none));
     try expectEqualSlices(ev.stack, &.{ .Home, .Err });
-    try expectEqualStrings("Rejected", ev.@"error".?.name);
+    try expectEqual(.Rejected, ev.@"error".?.name);
     try expectEqual(1, s.world.calls.items.len);
     try expectEqual(.@"Op.Push", s.world.calls.items[0].op);
 }
@@ -1136,7 +1136,7 @@ test "an error with declared data carries the data of its name" {
     _ = try s.rt.start();
     var id = (try s.requested(try s.send(.go, .none))).call.id;
     const conflict: ErrorData.R.OpError = .{
-        .name = "E.Conflict",
+        .name = .@"E.Conflict",
         .data = .{ .@"E.Conflict" = .{ .files = &.{"a.txt"} } },
     };
     var ev = try ErrorData.shown(try s.rt.resolve(id, .{ .failure = conflict }));
@@ -1146,25 +1146,25 @@ test "an error with declared data carries the data of its name" {
 
     // The data of another error is an executor bug.
     id = (try s.requested(try s.send(.go, .none))).call.id;
-    const wrong: ErrorData.R.OpError = .{ .name = "E.Conflict", .data = .{ .@"E.Lost" = .{ .done = "x" } } };
+    const wrong: ErrorData.R.OpError = .{ .name = .@"E.Conflict", .data = .{ .@"E.Lost" = .{ .done = "x" } } };
     ev = try ErrorData.shown(try s.rt.resolve(id, .{ .failure = wrong }));
     try expectEqual(.Err, ev.view);
-    try expectEqualStrings("Internal", ev.@"error".?.name);
+    try expectEqual(.Internal, ev.@"error".?.name);
     try expectContains(ev.@"error".?.cause, "Op.Go E.Conflict: its data is that of E.Lost");
     try expectEqualStrings("Op.Go Internal", s.world.applied.items[1]);
     _ = try s.send(.close, .none);
 
     // So is no data.
     id = (try s.requested(try s.send(.go, .none))).call.id;
-    ev = try ErrorData.shown(try s.resolveErr(id, "E.Conflict"));
-    try expectEqualStrings("Internal", ev.@"error".?.name);
+    ev = try ErrorData.shown(try s.resolveErr(id, .@"E.Conflict"));
+    try expectEqual(.Internal, ev.@"error".?.name);
     try expectContains(ev.@"error".?.cause, "Op.Go E.Conflict: it has no data");
     _ = try s.send(.close, .none);
 
     // An error without declared data carries none.
     id = (try s.requested(try s.send(.go, .none))).call.id;
-    ev = try ErrorData.shown(try s.resolveErr(id, "E.Other"));
-    try expectEqualStrings("E.Other", ev.@"error".?.name);
+    ev = try ErrorData.shown(try s.resolveErr(id, .@"E.Other"));
+    try expectEqual(.@"E.Other", ev.@"error".?.name);
     try expectEqualStrings("", s.world.error_data);
 }
 
@@ -1172,15 +1172,15 @@ test "the data of an error from prepare or from a task is checked too" {
     const s = try ErrorData.create();
     defer s.destroy();
     _ = try s.rt.start();
-    s.world.prepare_fails = .{ .name = "E.Conflict" };
+    s.world.prepare_fails = .{ .name = .@"E.Conflict" };
     const ev = try ErrorData.shown(try s.send(.go, .none));
     try expectEqual(.Err, ev.view);
-    try expectEqualStrings("Internal", ev.@"error".?.name);
+    try expectEqual(.Internal, ev.@"error".?.name);
     _ = try s.send(.close, .none);
 
     s.world.prepare_fails = null;
     const id = (try s.requested(try s.rt.startTask(.Tick))).call.id;
-    _ = try ErrorData.shown(try s.resolveErr(id, "E.Conflict"));
+    _ = try ErrorData.shown(try s.resolveErr(id, .@"E.Conflict"));
     try expectEqualStrings("Op.Bg Internal", s.world.applied.items[s.world.applied.items.len - 1]);
 }
 

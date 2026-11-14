@@ -53,6 +53,7 @@ pub const M = uim.Compiled(machine);
   toolbar and shortcuts
 - `errors` (optional): Default error routing for all operations
 - `error_data` (optional): The type of the data an error carries, by error name (section 5.3)
+- `other_errors` (optional): The errors without data and without a route of their own (section 5.4)
 - `notifications` (optional): The type of the data of each kind of `notify` (section 7.2)
 - `forms` (optional): The type of the fields an edit of each form sends, a struct (section 8)
 
@@ -465,9 +466,21 @@ about. `error_data` declares its type once per error name, because an error name
 - **Checking.** An error whose name is declared carries the data of that name, from the
   executor on `resolve` or from the app core's `prepare`. One that carries the data of another
   name, or none, is a bug in whoever raised it: the failure becomes the error `Internal`.
-- **Undeclared names.** An error whose name `error_data` doesn't declare carries no data.
+- **Errors without data.** An error whose name `error_data` doesn't declare carries no data.
 - **The runtime's own errors** carry no data, so `error_data` can't declare `Internal`, `Busy`,
   `Superseded` or `Cancelled`.
+
+### 5.4 The errors of the machine
+
+```zig
+.other_errors = &.{ .@"Sync.Failed", .@"Disk.Full" },
+```
+
+The errors of a machine are a closed set, the enum `Error`: the runtime's own (`Internal`,
+`Busy`, `Superseded`, `Cancelled`), those `error_data` declares, those an error route names, and
+the `other_errors`. An executor and the app core fail an operation with one of them, so a name
+the machine doesn't have is a compile error. `other_errors` lists the errors that have no data
+and no route of their own: an `.any` route takes them.
 
 ## 6. Conditions
 
@@ -498,7 +511,7 @@ A condition takes what it reads, in this order, and may stop after any of them:
 | the top view | `View`; `?View` in a route, where no view may be open yet | everywhere |
 | the params | the view's params type in its own action and its `requires`; `ViewParams` in a global action; `Context` in a route | not in a task |
 | the payload | `Payload` | a route |
-| the error | `?uim.runtime.ErrorInfo` | a route |
+| the error | `?ErrorInfo` | a route |
 
 `View`, `ViewParams`, `Context` and `Payload` are those of the compiled machine,
 `M = uim.Compiled(machine)`. A condition can name them because the machine holds its name, not

@@ -60,7 +60,7 @@ fn Core(comptime M: type) type {
 
         pub fn prepare(c: *Self, _: Allocator, call: *const Rt.OpCall) !Rt.Prepared {
             if (c.bug == .crashes and call.op == .@"Op.Run") return .{ .request = .{ .@"Op.Flip" = {} } };
-            if (c.bug == .dice and dice.random().boolean()) return .{ .fail = .{ .name = "Sometimes" } };
+            if (c.bug == .dice and dice.random().boolean()) return .{ .fail = .{ .name = .Sometimes } };
             if (call.op == .@"Op.Flip") return .none;
             switch (call.op) {
                 inline else => |op| return .{ .request = @unionInit(M.Request, @tagName(op), {}) },

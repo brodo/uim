@@ -39,7 +39,7 @@ const Picker = struct {
     pub fn run(_: *Picker, job: *Job, request: t.Pick) !t.Found {
         if (request.where) |where| if (where.x < 0)
             return job.fail(g.Failure{ .@"Pick.Conflict" = .{ .path = where.label orelse "?" } }, "it moved");
-        if (request.flag orelse false) return job.fail("Pick.Gone", "nothing to pick");
+        if (request.flag orelse false) return job.fail(.@"Pick.Gone", "nothing to pick");
         const items = request.items orelse &.{};
         return .{
             .items = items,
@@ -144,7 +144,7 @@ const Recorder = struct {
         // The core is busy: the view comes again when the operation is done.
         if (shown.busy != null) return;
         const text = if (shown.@"error") |e|
-            r.gpa.print("{t}: {s}, {s}", .{ shown.view, e.name, e.cause })
+            r.gpa.print("{t}: {t}, {s}", .{ shown.view, e.name, e.cause })
         else
             r.gpa.print("{t}", .{shown.view});
         r.mutex.lockUncancelable(r.io);

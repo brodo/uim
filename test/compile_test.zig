@@ -150,9 +150,9 @@ test "requires, routes and tasks" {
         view: ?g.View = .Home,
         params: g.Context = .{},
         payload: g.Payload,
-        @"error": ?uim.runtime.ErrorInfo = null,
+        @"error": ?g.ErrorInfo = null,
     };
-    const failed: ?uim.runtime.ErrorInfo = .{ .name = "Sync.Failed", .cause = "" };
+    const failed: ?g.ErrorInfo = .{ .name = .@"Sync.Failed", .cause = "" };
     try expect(c.routeCase(.Pick, 0, RouteCx{ .state = &none, .payload = .{ .Pick = .{ .count = 2 } } }));
     try expect(!c.routeCase(.Pick, 0, RouteCx{ .state = &none, .payload = .{ .Pick = .{ .count = 1 } } }));
     // A payload of another type, or none, has no count.

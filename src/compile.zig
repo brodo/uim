@@ -51,6 +51,13 @@ pub fn Compiled(comptime d: def.Machine) type {
         /// The lists `slice` reads.
         pub const List = EnumOf(list_names);
 
+        /// The errors of the machine: those the runtime raises itself, those
+        /// `error_data` declares, those an error route names and the
+        /// `other_errors`.
+        pub const Error = EnumOf(error_names);
+        /// The error that led to a view.
+        pub const ErrorInfo = struct { name: Error, cause: []const u8 };
+
         /// The errors the machine declares data for, each with its data: what
         /// `Job.fail` of a host takes. An error without declared data is
         /// failed by name.
@@ -237,6 +244,23 @@ pub fn Compiled(comptime d: def.Machine) type {
 
         const quota = 100_000_000;
 
+        const error_names: []const []const u8 = blk: {
+            @setEvalBranchQuota(quota);
+            var out: []const []const u8 = &check.own_errors;
+            for (d.error_data) |e| {
+                if (indexOf(out, @tagName(e.name)) == null) out = out ++ .{@tagName(e.name)};
+            }
+            var lists: []const []const def.ErrorRoute = &.{d.errors};
+            for (d.operations) |o| lists = lists ++ .{o.errors};
+            for (lists) |list| for (list) |e| {
+                if (e.name != .any and indexOf(out, @tagName(e.name)) == null) out = out ++ .{@tagName(e.name)};
+            };
+            for (d.other_errors) |name| {
+                if (indexOf(out, @tagName(name)) == null) out = out ++ .{@tagName(name)};
+            }
+            break :blk out;
+        };
+
         const action_names: []const []const u8 = blk: {
             @setEvalBranchQuota(quota);
             var out: []const []const u8 = &.{};
@@ -395,7 +419,7 @@ pub fn Compiled(comptime d: def.Machine) type {
             return .{
                 .start = target(d.start, "start"),
                 .errors = errorRoutes(d.errors, "errors"),
-                .error_names = namesOf(d.error_data),
+                .error_names = error_names,
                 .notification_names = namesOf(d.notifications),
                 .views = &done_views,
                 .routes = &done_routes,
@@ -436,7 +460,7 @@ pub fn Compiled(comptime d: def.Machine) type {
         fn errorRoutes(comptime list: []const def.ErrorRoute, comptime at: []const u8) []const m.ErrorRoute {
             var out: [list.len]m.ErrorRoute = undefined;
             for (&out, list) |*route, e| route.* = .{
-                .error_name = if (e.name == .any) null else @tagName(e.name),
+                .@"error" = if (e.name == .any) null else indexOf(error_names, @tagName(e.name)).?,
                 .target = target(e.do, at ++ ".errors." ++ @tagName(e.name)),
             };
             const done = out;

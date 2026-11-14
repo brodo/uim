@@ -59,6 +59,7 @@ pub const Label = struct { key: []const u8, value: []const u8 };
 pub const machine: uim.Machine = .{
     .start = .to(.@"Op.Init"),
     .state = State,
+    .other_errors = &.{.@"E.Bad"},
     .conditions = conditions,
     .errors = &.{.{ .name = .any, .do = .to(.Err) }},
     .error_data = &.{.{ .name = .@"E.Net", .type = Subject }},

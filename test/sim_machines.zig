@@ -46,6 +46,7 @@ pub const busy = struct {
     pub const machine: uim.Machine = .{
         .start = .to(.Home),
         .state = State,
+        .other_errors = &.{.Sometimes},
         .conditions = conditions,
         .errors = &.{.{ .name = .any, .do = .to(.Err) }},
         .error_data = &.{.{ .name = .@"E.Slow", .type = Why }},
@@ -116,6 +117,7 @@ pub const no_way_out = struct {
     pub const machine: uim.Machine = .{
         .start = .to(.Home),
         .state = State,
+        .other_errors = &.{.Sometimes},
         .conditions = conditions,
         .errors = &.{.{ .name = .any, .do = .to(.Err) }},
         .notifications = &.{.{ .name = .watcher, .type = Watched }},
@@ -168,6 +170,7 @@ pub const plain = struct {
     pub const machine: uim.Machine = .{
         .start = .to(.Home),
         .state = State,
+        .other_errors = &.{.Sometimes},
         .conditions = conditions,
         .errors = &.{.{ .name = .any, .do = .to(.Err) }},
         .notifications = &.{.{ .name = .watcher, .type = Watched }},

@@ -171,8 +171,8 @@ const ev = try rt.send(.@"notes.item.select", .{ .NoteId = .{ .id = "n1" } }, re
   can return the case of another one. The request `prepare` built or the result a request was
   resolved with is then the error `Internal` of the operation. A view model, a subject or an item
   of a list fails the machine. Progress data is `rejected`. Nothing else is checked at run time.
-- **Error data.** An `OpError` holds a `?M.Failure`. An error whose name `error_data` declares must
-  carry the data of that name; otherwise it becomes `Internal`. An error with another name carries
+- **Error data.** An `OpError` holds an `M.Error` and a `?M.Failure`. An error whose name `error_data`
+  declares must carry the data of that name; otherwise it becomes `Internal`. Another error carries
   none.
 - **Conditions** are the functions the machine names, called through `M.conditions`.
 - **A machine without operations** has no value of `M.Operation`, so it has no call and no request.
@@ -305,8 +305,8 @@ machine, `create(gpa, io)`, `destroy`, `app`, and optionally `routes`, `timers` 
   `Shown.view_id` and the `op_id` of the effect callback are the indices of the view and the
   operation, which say what the pointers point to; the ids of the notification kind, the form
   and the list say it for the others. `resolve` takes the `op_id` and an `Outcome`. The
-  `error_id` of an `OpError` is one more than the index of its name in `error_data`, or
-  `abi.error_undeclared`, and says what its data points to.
+  `error_id` of an `OpError` and of an `ErrorInfo` is the index of the error in `M.Error`; it says
+  what the data of an `OpError` points to.
 - **Ids.** Every function names a thing of the machine by its id, a `u32`: `send` takes the id
   of the action, `edit` that of the form, `notify` that of the kind and `slice` that of the
   list, each its index in the machine. An id out of range refuses the message. Events carry

@@ -121,7 +121,7 @@ pub fn Simulation(comptime M: type) type {
             edit: Maybe(M.Fields, has_forms),
             misuse: struct { kind: Misuse, action: M.Action, payload: M.Payload },
             finish: Ref,
-            fail: Maybe(struct { ref: Ref, error_name: []const u8 }, has_operations),
+            fail: Maybe(struct { ref: Ref, error_name: M.Error }, has_operations),
             /// The seed drives the data of the report.
             progress: Maybe(struct { ref: Ref, seed: u64 }, has_operations),
             cancel: Ref,
@@ -172,7 +172,7 @@ pub fn Simulation(comptime M: type) type {
                 execute: *const fn (Allocator, *anyopaque, *const Request) anyerror!Outcome,
                 candidates: *const fn (Allocator, *anyopaque, []const u8, *const Shown) anyerror!?Candidates,
                 disturb: *const fn (Allocator, *anyopaque, std.Random) anyerror!?M.Notification,
-                fail: *const fn (Allocator, *anyopaque, *const Request, []const u8) anyerror!OpError,
+                fail: *const fn (Allocator, *anyopaque, *const Request, M.Error) anyerror!OpError,
                 check: *const fn (*anyopaque, *const Simulator, *const Shown, *Problems) anyerror!void,
             };
 
@@ -188,7 +188,7 @@ pub fn Simulation(comptime M: type) type {
             ///   returns what to notify the core with. Default: null.
             /// - `fail(arena, request, error_name) !OpError`: the error an executor would report
             ///   for `request`, with the data it carries. Default: the name, with the cause
-            ///   "simulated" and, for a name `errorData` declares, data with nothing in it.
+            ///   "simulated" and, for an error `error_data` declares, data with nothing in it.
             /// - `check(sim, shown, problems) !void`: the project's invariants. `sim.quiet()` is
             ///   true when no request is in flight.
             pub fn of(impl: anytype) World {
@@ -221,14 +221,14 @@ pub fn Simulation(comptime M: type) type {
                         a: Allocator,
                         p: *anyopaque,
                         request: *const Request,
-                        error_name: []const u8,
+                        error_name: M.Error,
                     ) anyerror!OpError {
                         if (@hasDecl(T, "fail")) return self(p).fail(a, request, error_name);
                         inline for (@typeInfo(M.Failure).@"union".field_names) |name| {
-                            if (std.mem.eql(u8, name, error_name)) {
+                            if (std.mem.eql(u8, name, @tagName(error_name))) {
                                 const blank = typed.blank(@FieldType(M.Failure, name));
                                 const data = @unionInit(M.Failure, name, blank);
-                                return .{ .name = name, .cause = "simulated", .data = data };
+                                return .{ .name = error_name, .cause = "simulated", .data = data };
                             }
                         }
                         return .{ .name = error_name, .cause = "simulated" };
@@ -558,7 +558,7 @@ pub fn Simulation(comptime M: type) type {
                 const a = h.arena.allocator();
                 return sim.world.vtable.execute(a, sim.world.ptr, h.request) catch |e| {
                     if (e == error.OutOfMemory) return error.OutOfMemory;
-                    return .{ .failure = .{ .name = "Internal", .cause = try a.print("{t}", .{e}) } };
+                    return .{ .failure = .{ .name = .Internal, .cause = try a.print("{t}", .{e}) } };
                 };
             }
 
@@ -672,20 +672,37 @@ pub fn Simulation(comptime M: type) type {
                 }
             }
 
+            /// Can an executor report the error? Not those the runtime raises
+            /// itself, nor `Form.Invalid`, which the app core raises before a request.
+            fn reportable(name: M.Error) bool {
+                return switch (name) {
+                    .Busy, .Superseded, .Cancelled => false,
+                    else => !eql(@tagName(name), "Form.Invalid"),
+                };
+            }
+
             fn pickFail(sim: *Simulator, index: usize) Err!bool {
                 const a = sim.scratch.allocator();
                 const op = sim.held.items[index].request.call.op;
-                var names: std.ArrayList([]const u8) = .empty;
+                // The errors with a route of their own here, then one of the others.
+                var names: std.ArrayList(M.Error) = .empty;
                 for ([_][]const m.ErrorRoute{ tables.operations[@backingInt(op)].errors, tables.errors }) |routes| {
                     for (routes) |route| {
-                        const name = route.error_name orelse continue;
-                        if (eql(name, "Form.Invalid") or eql(name, "Cancelled")) continue;
-                        if (containsName(names.items, name)) continue;
+                        const name: M.Error = @fromBackingInt(@intCast(route.@"error" orelse continue));
+                        if (!reportable(name)) continue;
+                        if (std.mem.indexOfScalar(M.Error, names.items, name) != null) continue;
                         try names.append(a, name);
                     }
                 }
-                try names.append(a, "Sim.Unknown");
-                return sim.fail(sim.refOf(index), sim.choose([]const u8, names.items));
+                var others: std.ArrayList(M.Error) = .empty;
+                for (std.enums.values(M.Error)) |name| {
+                    if (!reportable(name) or name == .Internal) continue;
+                    if (std.mem.indexOfScalar(M.Error, names.items, name) != null) continue;
+                    try others.append(a, name);
+                }
+                if (others.items.len != 0) try names.append(a, sim.choose(M.Error, others.items));
+                if (names.items.len == 0) return false;
+                return sim.fail(sim.refOf(index), sim.choose(M.Error, names.items));
             }
 
             // ---- running steps (each returns false if it doesn't apply now) ----
@@ -777,13 +794,13 @@ pub fn Simulation(comptime M: type) type {
                 const call = &h.request.call;
                 const what = switch (outcome) {
                     .result => try a.print("finish {t} #{d}", .{ call.op, call.id }),
-                    .failure => |e| try a.print("finish {t} #{d} with {s}", .{ call.op, call.id, e.name }),
+                    .failure => |e| try a.print("finish {t} #{d} with {t}", .{ call.op, call.id, e.name }),
                 };
                 try sim.did(what, try sim.drive(try sim.rt.resolve(h.request.call.id, outcome)), true);
                 return true;
             }
 
-            fn fail(sim: *Simulator, ref: Ref, error_name: []const u8) Err!bool {
+            fn fail(sim: *Simulator, ref: Ref, error_name: M.Error) Err!bool {
                 if (comptime !has_operations) return false;
                 const a = sim.scratch.allocator();
                 const index = sim.heldIndex(ref) orelse return false;
@@ -793,7 +810,7 @@ pub fn Simulation(comptime M: type) type {
                 const err = sim.world.vtable.fail(h.arena.allocator(), sim.world.ptr, h.request, error_name) catch |e|
                     return sim.hookFailed("fail", e);
                 const call = &h.request.call;
-                const what = try a.print("fail {t} #{d} with {s}", .{ call.op, call.id, err.name });
+                const what = try a.print("fail {t} #{d} with {t}", .{ call.op, call.id, err.name });
                 try sim.did(what, try sim.drive(try sim.rt.resolve(call.id, .{ .failure = err })), true);
                 return true;
             }
@@ -837,7 +854,7 @@ pub fn Simulation(comptime M: type) type {
                     const h = sim.held.orderedRemove(index);
                     defer sim.freeHeld(h);
                     const cause = try a.print("{t} was cancelled", .{h.request.call.op});
-                    const cancelled: Outcome = .{ .failure = .{ .name = "Cancelled", .cause = cause } };
+                    const cancelled: Outcome = .{ .failure = .{ .name = .Cancelled, .cause = cause } };
                     break :blk try sim.drive(try sim.rt.resolve(id, cancelled));
                 };
                 try sim.did(try a.print("cancel #{d}", .{id}), ev, true);
@@ -1005,7 +1022,7 @@ pub fn Simulation(comptime M: type) type {
             fn generic(sim: *Simulator, shown: *const Shown, problems: *Problems) Err!void {
                 const depth = sim.rt.depth();
                 if (depth == 0) return;
-                if (shown.@"error") |e| if (eql(e.name, "Internal"))
+                if (shown.@"error") |e| if (e.name == .Internal)
                     try problems.add("an operation ended in Internal: {s}", .{e.cause});
 
                 var one_main = viewOf(sim.rt.frameAt(0).view).kind == .main;

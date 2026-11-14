@@ -47,6 +47,10 @@ pub const Machine = struct {
     errors: []const ErrorRoute = &.{},
     /// The type of the data of each error name that carries data.
     error_data: []const Typed = &.{},
+    /// The errors the app raises that have no data and no route of their
+    /// own. With the runtime's own errors, those of `error_data` and those
+    /// an error route names, they are the errors of the machine: `Error`.
+    other_errors: []const Name = &.{},
     /// The type of the data of each kind of `notify`.
     notifications: []const Typed = &.{},
     /// The type of the fields an edit of each form sends, a struct.

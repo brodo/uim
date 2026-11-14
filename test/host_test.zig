@@ -58,7 +58,7 @@ const Core = struct {
     }
 
     pub fn applyError(c: *Core, call: *const Rt.OpCall, err: Rt.OpError) !void {
-        try c.applied.append(c.a, try c.a.print("{t} {s}", .{ call.op, err.name }));
+        try c.applied.append(c.a, try c.a.print("{t} {t}", .{ call.op, err.name }));
     }
 
     pub fn onProgress(c: *Core, _: *const Rt.OpCall, data: g.Progress) !void {
@@ -108,7 +108,7 @@ const Gate = struct {
         while (gate.held.load(.acquire)) {
             if (job.isCancelled()) {
                 _ = gate.stopped.fetchAdd(1, .monotonic);
-                return .{ .failure = .{ .name = "Cancelled" } };
+                return .{ .failure = .{ .name = .Cancelled } };
             }
             try gate.io.sleep(.fromMilliseconds(1), .awake);
         }
@@ -153,7 +153,7 @@ fn describe(w: *Io.Writer, event: *const abi.Event) Io.Writer.Error!void {
             if (shown.@"error") |e| {
                 try s.beginObject();
                 try s.objectField("name");
-                try s.write(std.mem.span(e.name));
+                try s.write(g.machine.error_names[e.error_id]);
                 try s.objectField("cause");
                 try s.write(std.mem.span(e.cause));
                 try s.endObject();
@@ -524,7 +524,7 @@ test "an operation without a route is a shell effect, resolved by the shell" {
 
     f.host.send(.copy, .none, null);
     const second = try f.recorder.effect(1);
-    f.host.resolve(second.id, .{ .failure = .{ .name = "Clipboard.Denied", .cause = "no" } });
+    f.host.resolve(second.id, .{ .failure = .{ .name = .@"Clipboard.Denied", .cause = "no" } });
     const failed = try f.recorder.next("\"view\":\"Err\"");
     try expectContains(failed, "\"error\":{\"name\":\"Clipboard.Denied\",\"cause\":\"no\"}");
     try expectContains(failed, "\"stack\":[\"Home\",\"Err\"]");
@@ -535,7 +535,7 @@ test "an outcome of another operation, or data of another error, fails the effec
     defer f.destroy();
     const outcomes = [_]Host.Outcome{
         .{ .result = .{ .@"Op.Save" = .{} } },
-        .{ .failure = .{ .name = "Clipboard.Denied", .data = .{ .@"Clipboard.Busy" = .{ .repo = "/r" } } } },
+        .{ .failure = .{ .name = .@"Clipboard.Denied", .data = .{ .@"Clipboard.Busy" = .{ .repo = "/r" } } } },
     };
     for (outcomes, 0..) |outcome, i| {
         f.host.send(.copy, .none, null);
@@ -818,7 +818,7 @@ test "the C ABI: a session through the exported functions" {
 
     C.send(core, 5, home, act(.copy), null);
     const failing = try recorder.effect(2);
-    const denied: abi.OpError = .{ .name = "Clipboard.Denied", .cause = "no" };
+    const denied: abi.OpError = .{ .error_id = @backingInt(g.Error.@"Clipboard.Denied"), .cause = "no" };
     C.resolve(core, failing.id, opId("Op.Copy"), &.{ .@"error" = &denied });
     const refused = try recorder.next("\"view\":\"Err\"");
     try expectContains(refused, "\"error\":{\"name\":\"Clipboard.Denied\",\"cause\":\"no\"}");
@@ -827,12 +827,15 @@ test "the C ABI: a session through the exported functions" {
 
     // An outcome the core can't read fails the effect.
     var revision: u64 = 7;
-    const busy: abi.OpError = .{ .name = "Clipboard.Busy", .error_id = 1, .data = &Held(types.Subject){ .repo = "\xff" } };
+    const busy: abi.OpError = .{
+        .error_id = @backingInt(g.Error.@"Clipboard.Busy"),
+        .data = &Held(types.Subject){ .repo = "\xff" },
+    };
     const unreadable = [_]struct { u32, ?*const abi.Outcome, []const u8 }{
         .{ opId("Op.Copy"), null, "resolved without an outcome" },
         .{ 99, &.{}, "resolved with an unknown operation id" },
         .{ opId("Op.Copy"), &.{}, "the N is NULL" },
-        .{ opId("Op.Copy"), &.{ .@"error" = &.{ .name = "Clipboard.Busy" } }, "an error id that isn't its name's" },
+        .{ opId("Op.Copy"), &.{ .@"error" = &.{ .error_id = 99 } }, "resolved with an unknown error id" },
         .{ opId("Op.Copy"), &.{ .@"error" = &busy }, "Subject.repo is not UTF-8" },
     };
     for (unreadable, 3..) |case, index| {
@@ -905,11 +908,8 @@ test "the event structs are laid out as C lays them out" {
     try expectEqual(.{ word, 2 * word }, .{ @offsetOf(abi.Failed, "cause"), @sizeOf(abi.Failed) });
     try expectEqual(.{ word, 2 * word }, .{ @offsetOf(abi.Outcome, "result"), @sizeOf(abi.Outcome) });
     try expectEqual(
-        .{ word, 2 * word, 3 * word, 4 * word },
-        .{
-            @offsetOf(abi.OpError, "cause"), @offsetOf(abi.OpError, "error_id"),
-            @offsetOf(abi.OpError, "data"),  @sizeOf(abi.OpError),
-        },
+        .{ word, 2 * word, 3 * word },
+        .{ @offsetOf(abi.OpError, "cause"), @offsetOf(abi.OpError, "data"), @sizeOf(abi.OpError) },
     );
 }
 
@@ -938,7 +938,7 @@ test "a shown event as a struct: strings, arrays, and what can be absent" {
         .kind = .dialog,
         .params = .{ .Err = {} },
         .stack = &.{ .Home, .Err },
-        .@"error" = .{ .name = "Git.Failed", .cause = "exit 1" },
+        .@"error" = .{ .name = .@"Git.Failed", .cause = "exit 1" },
         .view_model = .{ .Err = .{ .last = &.{"a\"b"}, .settled = 3, .progress = 0, .external = 0 } },
         .actions = &.{ .close, .save, .quit },
         .busy = .@"Op.Save",
@@ -963,7 +963,7 @@ test "a shown event as a struct: strings, arrays, and what can be absent" {
     try expectEqual(2, shown.stack_len);
     try expectEqual(home, shown.stack[0]);
     try expectEqual(err_view, shown.stack[1]);
-    try expectEqualStrings("Git.Failed", std.mem.span(shown.@"error".?.name));
+    try expectEqual(@backingInt(g.Error.@"Git.Failed"), shown.@"error".?.error_id);
     try expectEqualStrings("exit 1", std.mem.span(shown.@"error".?.cause));
     try expectEqual(3, shown.actions_len);
     try expectEqual(act(.close), shown.actions[0]);
@@ -1039,7 +1039,7 @@ const sample_shown: Rt.Shown = .{
     .kind = .main,
     .params = .{ .Home = {} },
     .stack = &.{ .Home, .Home, .Home },
-    .@"error" = .{ .name = "E", .cause = "because" },
+    .@"error" = .{ .name = .@"Git.Failed", .cause = "because" },
     .view_model = .{ .Home = .{
         .last = &.{ "a line that is longer than the other strings", "another" },
         .settled = 2,

@@ -49,6 +49,7 @@ pub const StatusLabel = struct { key: []const u8, value: Status };
 pub const machine: uim.Machine = .{
     .start = .to(.Home),
     .state = State,
+    .other_errors = &.{.@"Sync.Failed"},
     .conditions = conditions,
     .global = &.{
         .{ .name = .count, .do = .stay, .when = .onDetailWithPath },
@@ -137,10 +138,10 @@ pub const conditions = struct {
         _: ?View,
         context: Context,
         _: Payload,
-        failed: ?uim.runtime.ErrorInfo,
+        failed: ?M.ErrorInfo,
     ) bool {
         const e = failed orelse return false;
-        return std.mem.eql(u8, e.name, "Sync.Failed") and context.label == null;
+        return e.name == .@"Sync.Failed" and context.label == null;
     }
 
     /// A task reads the state and the top view.

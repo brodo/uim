@@ -29,8 +29,6 @@ const typed = @import("typed.zig");
 /// error routes without showing a view fails the machine.
 pub const max_steps = 1000;
 
-pub const ErrorInfo = struct { name: []const u8, cause: []const u8 };
-
 /// The machine is broken: a bug, not a user error. Every later message returns it again.
 pub const Failed = struct {
     name: []const u8,
@@ -71,13 +69,16 @@ pub fn Runtime(comptime M: type) type {
         /// The live state the conditions read.
         pub const State = M.State;
 
+        /// The error that led to a view.
+        pub const ErrorInfo = M.ErrorInfo;
+
         /// A failed operation. `name` selects the error route, e.g.
-        /// "Git.MergeConflict". `data` reaches `App.applyError`. An error whose
-        /// name the machine declares in `errorData` carries the data of that
+        /// `Git.MergeConflict`. `data` reaches `App.applyError`. An error whose
+        /// name the machine declares in `error_data` carries the data of that
         /// name; one from an executor or from `App.prepare` that doesn't
         /// becomes `Internal`.
         pub const OpError = struct {
-            name: []const u8,
+            name: M.Error,
             cause: []const u8 = "",
             data: ?M.Failure = null,
         };
@@ -774,14 +775,12 @@ pub fn Runtime(comptime M: type) type {
             const a = rt.scratch.allocator();
             rt.err = null; // it points into the arena
             _ = rt.err_arena.reset(.retain_capacity);
-            rt.err = .{
-                .name = try rt.err_arena.allocator().dupe(u8, err.name),
-                .cause = try rt.err_arena.allocator().dupe(u8, err.cause),
-            };
+            rt.err = .{ .name = err.name, .cause = try rt.err_arena.allocator().dupe(u8, err.cause) };
             if (call) |c| try rt.app.vtable.applyError(rt.app.ptr, c, err);
-            const next = errorRoute(rt.machine.operations[@backingInt(op)].errors, err.name) orelse
-                errorRoute(rt.machine.errors, err.name) orelse
-                return rt.fail(err.name, try a.print("{t}: {s} (no error route)", .{ op, err.cause }));
+            const id = @backingInt(err.name);
+            const next = errorRoute(rt.machine.operations[@backingInt(op)].errors, id) orelse
+                errorRoute(rt.machine.errors, id) orelse
+                return rt.fail(@tagName(err.name), try a.print("{t}: {s} (no error route)", .{ op, err.cause }));
             return rt.resolveTarget(next, action, payload, context, null);
         }
 
@@ -892,7 +891,7 @@ pub fn Runtime(comptime M: type) type {
                         return try rt.onError(op, err, call, action, payload, context);
                     if (mode != .concurrent) if (rt.pending) |p| {
                         const cause = try a.print("waiting for {t}", .{p.request.call.op});
-                        const busy: OpError = .{ .name = "Busy", .cause = cause };
+                        const busy: OpError = .{ .name = .Busy, .cause = cause };
                         return try rt.onError(op, busy, call, action, payload, context);
                     };
                     try rt.fillRequest(box, request_payload);
@@ -910,7 +909,7 @@ pub fn Runtime(comptime M: type) type {
                             _ = rt.cancelling.remove(old.request.call.id);
                             defer rt.freeBox(old);
                             const superseded: OpError = .{
-                                .name = "Superseded",
+                                .name = .Superseded,
                                 .cause = try a.print("request {d} replaced it", .{box.request.call.id}),
                             };
                             try rt.app.vtable.applyError(rt.app.ptr, &old.request.call, superseded);
@@ -1144,7 +1143,7 @@ pub fn Runtime(comptime M: type) type {
             const of = std.meta.activeTag(request);
             if (of == op) return null;
             const cause = try rt.scratch.allocator().print("{t} request is that of {t}", .{ op, of });
-            return .{ .name = "Internal", .cause = cause };
+            return .{ .name = .Internal, .cause = cause };
         }
 
         /// The error `Internal` if a request was resolved with the result of another operation.
@@ -1152,7 +1151,7 @@ pub fn Runtime(comptime M: type) type {
             const of = std.meta.activeTag(result);
             if (of == op) return null;
             const cause = try rt.scratch.allocator().print("{t} result is that of {t}", .{ op, of });
-            return .{ .name = "Internal", .cause = cause };
+            return .{ .name = .Internal, .cause = cause };
         }
 
         /// `err`, or the error `Internal` if it doesn't carry the data the
@@ -1161,14 +1160,14 @@ pub fn Runtime(comptime M: type) type {
             const a = rt.scratch.allocator();
             if (err.data) |data| {
                 const of = @tagName(std.meta.activeTag(data));
-                if (std.mem.eql(u8, of, err.name)) return err;
-                const cause = try a.print("{t} {s}: its data is that of {s}", .{ op, err.name, of });
-                return .{ .name = "Internal", .cause = cause };
+                if (std.mem.eql(u8, of, @tagName(err.name))) return err;
+                const cause = try a.print("{t} {t}: its data is that of {s}", .{ op, err.name, of });
+                return .{ .name = .Internal, .cause = cause };
             }
-            for (rt.machine.error_names) |declared| {
-                if (std.mem.eql(u8, declared, err.name)) break;
+            for (@typeInfo(M.Failure).@"union".field_names) |declared| {
+                if (std.mem.eql(u8, declared, @tagName(err.name))) break;
             } else return err;
-            return .{ .name = "Internal", .cause = try a.print("{t} {s}: it has no data", .{ op, err.name }) };
+            return .{ .name = .Internal, .cause = try a.print("{t} {t}: it has no data", .{ op, err.name }) };
         }
 
         fn inFlight(rt: *Self, request_id: u64) Error!?*const Request {
@@ -1293,9 +1292,9 @@ fn voidCase(comptime U: type, tag: anytype) U {
     }
 }
 
-fn errorRoute(routes: []const m.ErrorRoute, name: []const u8) ?m.Target {
-    for (routes) |r| if (r.error_name) |n| if (std.mem.eql(u8, n, name)) return r.target;
-    for (routes) |r| if (r.error_name == null) return r.target;
+fn errorRoute(routes: []const m.ErrorRoute, id: m.Index) ?m.Target {
+    for (routes) |r| if (r.@"error") |e| if (e == id) return r.target;
+    for (routes) |r| if (r.@"error" == null) return r.target;
     return null;
 }
 

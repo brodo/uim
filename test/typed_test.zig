@@ -238,9 +238,9 @@ test "the header numbers views, operations and enums as the machine does" {
     try expectEqual(@backingInt(abi.EventType.failed), h.T_EVENT_FAILED);
     try expectEqual(@backingInt(abi.Kind.menu), h.T_KIND_MENU);
     try expectEqual(@backingInt(abi.Mode.concurrent), h.T_MODE_CONCURRENT);
-    try expectEqual(abi.error_undeclared, h.T_ERROR_UNDECLARED);
-    try expectEqualStrings("Pick.Conflict", g.machine.error_names[h.T_ERROR_Pick_Conflict - 1]);
-    try expectEqualStrings("Pick.Odd", g.machine.error_names[h.T_ERROR_Pick_Odd - 1]);
+    try expectEqual(@backingInt(g.Error.@"Pick.Conflict"), h.T_ERROR_Pick_Conflict);
+    try expectEqual(@backingInt(g.Error.Internal), h.T_ERROR_Internal);
+    try expectEqualStrings("Pick.Odd", std.mem.span(h.t_error_names[h.T_ERROR_Pick_Odd]));
     // The names of the ids, for logging.
     try expectEqualStrings("Detail", std.mem.span(h.t_view_names[h.T_VIEW_Detail]));
     try expectEqualStrings("Op.Loose", std.mem.span(h.t_op_names[h.T_OP_Op_Loose]));
@@ -461,7 +461,7 @@ fn describeEvent(w: *Io.Writer, event: *const h.t_event) Io.Writer.Error!void {
                 h.T_VIEW_Home, h.T_VIEW_Err => try w.writeAll(if (shown.params == null) "NULL" else "?"),
                 else => @panic("a view the machine doesn't have"),
             }
-            if (shown.@"error") |e| try w.print(" error={s}:{s}", .{ e.*.name, e.*.cause });
+            if (shown.@"error") |e| try w.print(" error={s}:{s}", .{ h.t_error_names[e.*.error_id], e.*.cause });
             // Every view's view model is a Model.
             const model: *const h.t_Model = @ptrCast(@alignCast(shown.view_model.?));
             try w.print(" model={s}", .{if (model.has_last != 0) std.mem.span(model.last) else "null"});
@@ -618,7 +618,7 @@ test "a session through the C header: structs in, structs out" {
     h.t_send(core, 5, h.T_VIEW_Home, h.T_ACTION_pick, &pick);
     _ = try log.next();
     _ = try log.next();
-    const failure: h.t_op_error = .{ .name = "Pick.Failed", .cause = "no luck", .error_id = 0, .data = null };
+    const failure: h.t_op_error = .{ .error_id = h.T_ERROR_Pick_Failed, .cause = "no luck", .data = null };
     h.t_resolve(core, log.request, h.T_OP_Op_Pick, &h.t_outcome{ .@"error" = &failure, .result = null });
     try expectEqualStrings(
         "shown Err revision=6 busy=- params=NULL error=Pick.Failed:no luck model=null",
@@ -687,34 +687,30 @@ test "a session through the C header: structs in, structs out" {
     const beyond: h.t_Oddity = 2;
     const cases = [_]struct { failure: h.t_op_error, shown: []const u8 }{
         .{
-            .failure = .{ .name = "Pick.Conflict", .error_id = h.T_ERROR_Pick_Conflict, .data = &conflict },
+            .failure = .{ .error_id = h.T_ERROR_Pick_Conflict, .data = &conflict },
             .shown = "error=Pick.Conflict: model={\"path\":\"a.txt\"}",
         },
         .{
-            .failure = .{ .name = "Pick.Odd", .error_id = h.T_ERROR_Pick_Odd, .data = &odder },
+            .failure = .{ .error_id = h.T_ERROR_Pick_Odd, .data = &odder },
             .shown = "error=Pick.Odd: model=\"odder\"",
         },
         // It is read like a result.
         .{
-            .failure = .{ .name = "Pick.Conflict", .error_id = h.T_ERROR_Pick_Conflict, .data = &empty },
+            .failure = .{ .error_id = h.T_ERROR_Pick_Conflict, .data = &empty },
             .shown = "error=Internal:Path.path is NULL",
         },
         .{
-            .failure = .{ .name = "Pick.Odd", .error_id = h.T_ERROR_Pick_Odd, .data = &beyond },
+            .failure = .{ .error_id = h.T_ERROR_Pick_Odd, .data = &beyond },
             .shown = "error=Internal:Oddity is not a case of Oddity",
         },
         .{
-            .failure = .{ .name = "Pick.Odd", .error_id = h.T_ERROR_Pick_Odd, .data = null },
+            .failure = .{ .error_id = h.T_ERROR_Pick_Odd, .data = null },
             .shown = "error=Internal:the Oddity is NULL",
         },
-        // An error id that isn't the one of the name fails the effect.
+        // An error id the machine doesn't have fails the effect.
         .{
-            .failure = .{ .name = "Pick.Conflict", .error_id = h.T_ERROR_UNDECLARED, .data = null },
-            .shown = "error=Internal:resolved with an error id that isn't its name's",
-        },
-        .{
-            .failure = .{ .name = "Pick.Failed", .error_id = h.T_ERROR_Pick_Odd, .data = &odder },
-            .shown = "error=Internal:resolved with an error id that isn't its name's",
+            .failure = .{ .error_id = 99, .data = null },
+            .shown = "error=Internal:resolved with an unknown error id",
         },
     };
     for (cases) |case| {

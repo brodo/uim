@@ -218,6 +218,7 @@ pub const error_data = struct {
     pub const machine: uim.Machine = .{
         .start = .to(.Home),
         .state = State,
+        .other_errors = &.{.@"E.Other"},
         .conditions = conditions,
         .errors = &.{.{ .name = .any, .do = .to(.Err) }},
         .error_data = &.{ .{ .name = .@"E.Conflict", .type = Conflict }, .{ .name = .@"E.Lost", .type = Done } },
@@ -268,6 +269,7 @@ pub const error_loop = struct {
     pub const machine: uim.Machine = .{
         .start = .to(.Home),
         .state = State,
+        .other_errors = &.{.@"E.X"},
         .conditions = conditions,
         .errors = &.{.{ .name = .any, .do = .to(.@"Op.A") }},
         .notifications = &.{.{ .name = .watcher, .type = Watcher }},
@@ -399,6 +401,7 @@ pub const modes = struct {
     pub const machine: uim.Machine = .{
         .start = .to(.Home),
         .state = State,
+        .other_errors = &.{ .Rejected, .Boom },
         .conditions = conditions,
         .errors = &.{.{ .name = .any, .do = .to(.Err) }},
         .notifications = &.{.{ .name = .watcher, .type = Watcher }},
@@ -468,6 +471,7 @@ pub const navigation = struct {
     pub const machine: uim.Machine = .{
         .start = .to(.Home),
         .state = State,
+        .other_errors = &.{.@"E.Other"},
         .conditions = conditions,
         .errors = &.{.{ .name = .any, .do = .to(.Err) }},
         .notifications = &.{.{ .name = .watcher, .type = Watcher }},
@@ -618,6 +622,7 @@ pub const requests = struct {
     pub const machine: uim.Machine = .{
         .start = .to(.Home),
         .state = State,
+        .other_errors = &.{.@"Git.Boom"},
         .conditions = conditions,
         .errors = &.{.{ .name = .any, .do = .to(.Err) }},
         .notifications = &.{.{ .name = .watcher, .type = Watcher }},
@@ -866,6 +871,7 @@ pub const unrouted = struct {
     pub const machine: uim.Machine = .{
         .start = .to(.Home),
         .state = State,
+        .other_errors = &.{.Unrouted},
         .conditions = conditions,
         .notifications = &.{.{ .name = .watcher, .type = Watcher }},
         .forms = &.{.{ .name = .F, .type = FFields }},

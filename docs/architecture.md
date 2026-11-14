@@ -312,7 +312,7 @@ is compiled into the core, so the shell doesn't pass it.
 
 The shells get the ABI as one C header, which `uim-gen --prefix=app` writes from the machine
 and its Zig types at build time. It declares the functions, the event structs, a constant for every view, operation
-and error name with declared data, and a struct for every type a value of the ABI uses. These
+and error, and a struct for every type a value of the ABI uses. These
 are its parts that are the same for every machine:
 
 ```c
@@ -330,7 +330,7 @@ typedef struct app_shown {
     const void *params;
     const uint32_t *stack;         // the APP_VIEW_ constants of the open views, the top one last
     size_t stack_len;
-    const app_error_info *error;   // {name, cause} of the error that led to this view, or NULL
+    const app_error_info *error;   // {error_id, cause} of the error that led to this view, or NULL
     const void *view_model;
     const uint32_t *actions;       // the APP_ACTION_ constants of the available actions
     size_t actions_len;
@@ -345,10 +345,9 @@ typedef struct app_failed { const char *error; const char *cause; } app_failed;
 
 // The outcome of a shell effect.
 typedef struct app_op_error {
-    const char *name;              // selects the error route
+    uint32_t error_id;             // an APP_ERROR_ constant: selects the error route, says what `data` points to
     const char *cause;             // NULL is the empty string
-    uint32_t error_id;             // the APP_ERROR_ constant of `name`; it says what `data` points to
-    const void *data;              // not read for APP_ERROR_UNDECLARED
+    const void *data;              // not read for an error without data
 } app_op_error;
 typedef struct app_outcome {
     const app_op_error *error;     // NULL if the effect succeeded
@@ -411,8 +410,8 @@ enum {
     …
 };
 enum {
-    APP_ERROR_UNDECLARED = 0,        /* data: NULL */
-    APP_ERROR_Sync_Conflict = 1,     /* data: app_NoteId */
+    APP_ERROR_Internal = 0,          /* data: NULL */
+    APP_ERROR_Sync_Conflict = 4,     /* data: app_NoteId */
     …
 };
 /* The actions: `action` of app_send, and the `actions` of app_shown. */
@@ -474,8 +473,8 @@ struct app_ClipboardText { const char *text; };
   revision what the items of `app_slice` are. It
   passes the `view_id` back with `app_send`, where it and the action select the payload's
   type, and the `op_id` back with `app_resolve`, where it selects the result's type. An error's
-  `error_id` is one more than the index of its name in `error_data`, or `APP_ERROR_UNDECLARED` (0)
-  for a name without declared data; it selects the type of the error's `data`. The `view_id` of
+  `error_id` is the index of the error among the errors of the machine; it selects the error route
+  and the type of the error's `data`. The `view_id` of
   `app_send` is not compared with the top view: the revision already refuses a message sent for
   another view stack, and the runtime a payload of another type than the action's. A request resolved with an unknown `op_id`, without
   an outcome, with an `error_id` that isn't the one of the error's name, or with a result or data
@@ -617,8 +616,8 @@ It says what the machine does while the request runs:
   applied.
 - **Subjects.** An operation may name the type of its request's `subject`; without one the
   request has none.
-- **Errors** carry a name and optional data. `error_data` declares the type of an error name's
-  data. An error that carries the data of another name, or none, becomes `Internal`.
+- **Errors** are the cases of the enum `Error`, and carry optional data. `error_data` declares the
+  type of an error's data. An error that carries the data of another name, or none, becomes `Internal`.
 - **Across the C ABI.** The same types are the structs a shell gets for an effect's payload and
   subject and passes for its result (§6.5).
 - **Typed executors.** `Executor.typed(op, &impl)` takes the request and returns the result of

@@ -48,6 +48,7 @@ pub const Subject = struct {
 pub const machine: uim.Machine = .{
     .start = .to(.Home),
     .state = State,
+    .other_errors = &.{ .@"Clipboard.Denied", .@"Git.Failed" },
     .conditions = conditions,
     .errors = &.{ .{ .name = .Cancelled, .do = .stay }, .{ .name = .any, .do = .to(.Err) } },
     .error_data = &.{.{ .name = .@"Clipboard.Busy", .type = Subject }},

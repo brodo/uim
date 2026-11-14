@@ -23,7 +23,7 @@ const App = struct {
     pub fn prepare(_: *App, a: Allocator, call: *const Rt.OpCall) !Rt.Prepared {
         switch (call.op) {
             .@"Op.Pure" => return .none,
-            .@"Op.Bad" => return .{ .fail = .{ .name = "E.Bad", .cause = try a.dupe(u8, "prepare said no") } },
+            .@"Op.Bad" => return .{ .fail = .{ .name = .@"E.Bad", .cause = try a.dupe(u8, "prepare said no") } },
             inline else => |op| {
                 const request: types.Subject = .{ .op = try a.dupe(u8, @tagName(op)) };
                 return .{ .request = @unionInit(g.Request, @tagName(op), request) };
@@ -114,7 +114,7 @@ fn session(gpa: Allocator) !void {
     try expectView(.Home, try rt.send(.sync, .none, null));
     const sync = try started(rt);
     const failure: Rt.Outcome = .{ .failure = .{
-        .name = "E.Net",
+        .name = .@"E.Net",
         .cause = "offline",
         .data = .{ .@"E.Net" = .{ .op = "sync" } },
     } };

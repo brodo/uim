@@ -132,20 +132,20 @@ pub fn Host(comptime M: type) type {
             }
 
             /// Ends the request with an error: `return job.fail(err, cause)`
-            /// from `run`. `err` is an error name, or a value of `M.Failure`,
-            /// whose case is the name and carries the data. The name, the
+            /// from `run`. `err` is an `M.Error`, or a value of `M.Failure`,
+            /// whose case is the error and carries the data. The
             /// cause and what the data points to must live as long as the
             /// job: the executor builds them in the job's arena.
             pub fn fail(job: *Job, err: anytype, cause: []const u8) error{OpFailed} {
-                job.failure = switch (@typeInfo(@TypeOf(err))) {
-                    .pointer => .{ .name = err, .cause = cause },
-                    else => blk: {
-                        const failure: M.Failure = err;
-                        const name = switch (failure) {
-                            inline else => |_, tag| @tagName(tag),
-                        };
-                        break :blk .{ .name = name, .cause = cause, .data = failure };
-                    },
+                const T = @TypeOf(err);
+                job.failure = if (T == M.Error or T == @TypeOf(.name))
+                    .{ .name = err, .cause = cause }
+                else blk: {
+                    const failure: M.Failure = err;
+                    const name = switch (failure) {
+                        inline else => |_, tag| @field(M.Error, @tagName(tag)),
+                    };
+                    break :blk .{ .name = name, .cause = cause, .data = failure };
                 };
                 return error.OpFailed;
             }
@@ -153,8 +153,8 @@ pub fn Host(comptime M: type) type {
             /// The outcome of an error `run` returned.
             fn failed(job: *Job, err: anyerror) Outcome {
                 if (err == error.OpFailed) if (job.failure) |f| return .{ .failure = f };
-                if (err == error.Canceled) return .{ .failure = .{ .name = "Cancelled" } };
-                return .{ .failure = .{ .name = "Internal", .cause = @errorName(err) } };
+                if (err == error.Canceled) return .{ .failure = .{ .name = .Cancelled } };
+                return .{ .failure = .{ .name = .Internal, .cause = @errorName(err) } };
             }
 
             fn cancel(job: *Job) void {
@@ -203,7 +203,7 @@ pub fn Host(comptime M: type) type {
                 const Wrap = struct {
                     fn runJob(p: *anyopaque, job: *Job) Outcome {
                         if (job.op != op) return .{ .failure = .{
-                            .name = "Internal",
+                            .name = .Internal,
                             .cause = "the executor of " ++ name ++ " was routed to another operation",
                         } };
                         const result = implOf(T, p).run(job, @field(job.payload, name)) catch |e| return job.failed(e);
@@ -569,7 +569,7 @@ pub fn Host(comptime M: type) type {
             };
             const job = try host.newJob(request, executor);
             host.group.concurrent(host.io, work, .{job}) catch {
-                job.outcome = .{ .failure = .{ .name = "Internal", .cause = "no thread to run the executor on" } };
+                job.outcome = .{ .failure = .{ .name = .Internal, .cause = "no thread to run the executor on" } };
                 host.mailbox.push(host.io, &job.done);
             };
         }
@@ -577,7 +577,7 @@ pub fn Host(comptime M: type) type {
         /// Fails a request once the current message is handled.
         fn failLater(host: *Self, request: *const Request, cause: []const u8) Allocator.Error!void {
             const job = try host.newJob(request, null);
-            job.outcome = .{ .failure = .{ .name = "Internal", .cause = cause } };
+            job.outcome = .{ .failure = .{ .name = .Internal, .cause = cause } };
             host.mailbox.push(host.io, &job.done);
         }
 

@@ -126,18 +126,18 @@ pub fn write(comptime M: type, prefix: []const u8, w: *Writer) Writer.Error!void
     }
     try h.nameTable("op", comptime compile.namesOf(d.operations));
     try w.print(
-        \\/* The errors: `error_id` of {0s}_op_error, and what its `data` points to.
-        \\ * {1s}_ERROR_UNDECLARED is for a name the machine declares no data for. */
+        \\/* The errors: `error_id` of {0s}_error_info and {0s}_op_error, and what the
+        \\ * `data` of the latter points to. */
         \\enum {{
-        \\    {1s}_ERROR_UNDECLARED = 0, /* data: NULL */
         \\
-    , .{ prefix, upper });
-    inline for (d.error_data, 1..) |e, i| {
-        try w.print("    {s}_ERROR_{s} = {d}, /* data: ", .{ upper, comptime ident(@tagName(e.name)), i });
-        try h.pointee(e.type);
+    , .{prefix});
+    inline for (comptime M.machine.error_names, 0..) |name, i| {
+        try w.print("    {s}_ERROR_{s} = {d}, /* data: ", .{ upper, comptime ident(name), i });
+        if (@hasField(M.Failure, name)) try h.pointee(@FieldType(M.Failure, name)) else try w.writeAll("NULL");
         try w.writeAll(" */\n");
     }
-    try w.writeAll("};\n\n");
+    try w.writeAll("};\n");
+    try h.nameTable("error", comptime M.machine.error_names);
 
     const tables = M.machine;
     try h.ids("The actions: `action` of {s}_send, and the `actions` of {s}_shown.", "the machine has no actions", .{
@@ -406,7 +406,7 @@ fn checkNames(comptime M: type, comptime types: Types) void {
     for (fixed_constants) |name| upper.add(name, "the ABI");
     for (d.views) |v| upper.add("VIEW_" ++ ident(@tagName(v.name)), "the view " ++ @tagName(v.name));
     for (d.operations) |o| upper.add("OP_" ++ ident(@tagName(o.name)), "the operation " ++ @tagName(o.name));
-    for (d.error_data) |e| upper.add("ERROR_" ++ ident(@tagName(e.name)), "the error " ++ @tagName(e.name));
+    for (M.machine.error_names) |name| upper.add("ERROR_" ++ ident(name), "the error " ++ name);
     const tables = M.machine;
     for (.{
         .{ "action", tables.action_names },
@@ -478,7 +478,7 @@ const fixed_types =
     \\enum { $P_MODE_BLOCKING = 0, $P_MODE_DETACHED = 1, $P_MODE_CONCURRENT = 2 };
     \\
     \\typedef struct $p_error_info {
-    \\    const char *name;
+    \\    uint32_t error_id; /* a $P_ERROR_ constant */
     \\    const char *cause;
     \\} $p_error_info;
     \\
@@ -535,12 +535,11 @@ const fixed_types =
     \\    const $p_failed *failed;
     \\} $p_event;
     \\
-    \\/* A failed effect. `name` selects the error route. */
+    \\/* A failed effect. The error selects the error route. */
     \\typedef struct $p_op_error {
-    \\    const char *name;
+    \\    uint32_t error_id; /* a $P_ERROR_ constant; it says what `data` points to */
     \\    const char *cause; /* NULL is the empty string */
-    \\    uint32_t error_id; /* the $P_ERROR_ constant of `name`; it says what `data` points to */
-    \\    const void *data; /* not read for $P_ERROR_UNDECLARED */
+    \\    const void *data; /* not read for an error without data */
     \\} $p_op_error;
     \\
     \\/* A window of a long list, from $p_slice. `items` points to `items_len`
@@ -609,7 +608,6 @@ const fixed_names = [_][]const u8{
 } ++ abi.function_names;
 
 const fixed_constants = [_][]const u8{
-    "EVENT_SHOWN",      "EVENT_REJECTED", "EVENT_FINISHED", "EVENT_FAILED",  "KIND_MAIN",     "KIND_DIALOG",
-    "KIND_FOLDOUT",     "KIND_POPOVER",   "KIND_MENU",      "MODE_BLOCKING", "MODE_DETACHED", "MODE_CONCURRENT",
-    "ERROR_UNDECLARED",
+    "EVENT_SHOWN",  "EVENT_REJECTED", "EVENT_FINISHED", "EVENT_FAILED",  "KIND_MAIN",     "KIND_DIALOG",
+    "KIND_FOLDOUT", "KIND_POPOVER",   "KIND_MENU",      "MODE_BLOCKING", "MODE_DETACHED", "MODE_CONCURRENT",
 };

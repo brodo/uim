@@ -91,6 +91,7 @@ pub const Label = struct { key: []const u8, value: []const u8 };
 pub const machine: uim.Machine = .{
     .start = .to(.Home),
     .state = State,
+    .other_errors = &.{ .@"Pick.Gone", .@"Pick.Failed" },
     .conditions = conditions,
     .errors = &.{.{ .name = .any, .do = .to(.Err) }},
     .error_data = &.{ .{ .name = .@"Pick.Conflict", .type = Path }, .{ .name = .@"Pick.Odd", .type = Oddity } },

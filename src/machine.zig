@@ -15,8 +15,7 @@ pub const Tables = struct {
     start: Target,
     /// Error routes that apply to every operation, after its own.
     errors: []const ErrorRoute,
-    /// The error names that carry data. An error's id on the C ABI is its
-    /// index here plus one; 0 is an error without declared data.
+    /// The names of the errors, in the order of the `Error` enum.
     error_names: []const []const u8,
     /// The kinds of `notify`. A kind it doesn't name is refused.
     notification_names: []const []const u8,
@@ -102,8 +101,9 @@ pub const Task = struct {
 };
 
 pub const ErrorRoute = struct {
-    /// An error name, or null for every other error (`.any`).
-    error_name: ?[]const u8,
+    /// The error: an index into `error_names`, or null for every other
+    /// error (`.any`).
+    @"error": ?Index,
     target: Target,
 };
 

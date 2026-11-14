@@ -5,7 +5,7 @@
 //! Every value that crosses has a type in the machine: the params and the
 //! view model of a view, the items of its lists, the payload of an action,
 //! the payload of an effect (the operation's `request`), its subject and its
-//! result, the data of an error whose name `errorData` declares, the data of
+//! result, the data of an error whose name `error_data` declares, the data of
 //! a notification and the fields of a form. Each crosses as a `Shaped`: a
 //! pointer to the C struct of its type, to a `uint32_t` for a union without
 //! data, or null where the machine names no type. Which one is fixed per
@@ -117,7 +117,8 @@ pub const Shown = extern struct {
 };
 
 pub const ErrorInfo = extern struct {
-    name: [*:0]const u8,
+    /// The id of the error: its index in `Tables.error_names`.
+    error_id: u32,
     cause: [*:0]const u8,
 };
 
@@ -163,18 +164,14 @@ pub const Window = extern struct {
     items_len: usize,
 };
 
-/// The `error_id` of an error whose name the machine declares no data for.
-pub const error_undeclared: u32 = 0;
-
-/// A failed effect. `name` selects the error route.
+/// A failed effect. The error selects the error route.
 pub const OpError = extern struct {
-    name: [*:0]const u8,
+    /// The id of the error: its index in `Tables.error_names`. It says what
+    /// `data` points to.
+    error_id: u32,
     /// Null is the empty string.
     cause: ?[*:0]const u8 = null,
-    /// The id of `name`: one more than its index in `Tables.error_names`, or
-    /// `error_undeclared`. It says what `data` points to.
-    error_id: u32 = error_undeclared,
-    /// The data of the error. Not read for `error_undeclared`.
+    /// The data of the error. Not read for an error without data.
     data: Shaped = null,
 };
 
@@ -229,7 +226,7 @@ pub fn EventBuffer(comptime M: type) type {
                         .cancelling = @intFromBool(r.cancelling),
                     };
                     if (shown.@"error") |e|
-                        b.error_info = .{ .name = try text(a, e.name), .cause = try text(a, e.cause) };
+                        b.error_info = .{ .error_id = @backingInt(e.name), .cause = try text(a, e.cause) };
                     b.shown = .{
                         .revision = shown.revision,
                         .view_id = @backingInt(shown.view),
@@ -458,8 +455,8 @@ pub fn Abi(comptime Project: type) type {
 
         /// The outcome of the shell effect `request_id`. `op_id` is the one
         /// the effect callback was passed; it says what `outcome.result`
-        /// points to. An unknown `op_id`, a null `outcome`, an `error_id`
-        /// that isn't the one of the error's name, or a result or data that
+        /// points to. An unknown `op_id`, a null `outcome`, an unknown
+        /// `error_id`, or a result or data that
         /// can't be read fails the request as `Internal`.
         pub fn resolve(core: *Core, request_id: u64, op_id: u32, outcome: ?*const Outcome) callconv(.c) void {
             if (comptime !has_operations) return;
@@ -469,7 +466,7 @@ pub fn Abi(comptime Project: type) type {
         }
 
         fn internal(cause: []const u8) Rt.Outcome {
-            return .{ .failure = .{ .name = "Internal", .cause = cause } };
+            return .{ .failure = .{ .name = .Internal, .cause = cause } };
         }
 
         fn outcomeOf(a: Allocator, op_id: u32, outcome: ?*const Outcome) Allocator.Error!Rt.Outcome {
@@ -491,18 +488,16 @@ pub fn Abi(comptime Project: type) type {
         }
 
         fn failureOf(a: Allocator, e: *const OpError, why: *[]const u8) cabi.ReadError!Rt.OpError {
-            const name = try cabi.readText(a, "the name of the error", e.name, why);
+            if (e.error_id >= tables.error_names.len) return invalid(why, "resolved with an unknown error id");
+            const name: M.Error = @fromBackingInt(@intCast(e.error_id));
             const cause = if (e.cause) |cause| try cabi.readText(a, "the cause of the error", cause, why) else "";
-            if (e.error_id != errorId(name)) return invalid(why, "resolved with an error id that isn't its name's");
-            if (e.error_id == error_undeclared) return .{ .name = name, .cause = cause };
-            const tag: std.meta.Tag(M.Failure) = @fromBackingInt(@intCast(e.error_id - 1));
-            return .{ .name = name, .cause = cause, .data = try cabi.readCase(M.Failure, a, tag, e.data, why) };
-        }
-
-        /// One more than the index of `name` in the machine's `errorData`, or `error_undeclared`.
-        fn errorId(name: []const u8) u32 {
-            for (tables.error_names, 1..) |declared, id| if (std.mem.eql(u8, declared, name)) return @intCast(id);
-            return error_undeclared;
+            inline for (@typeInfo(M.Failure).@"union".field_names, 0..) |with_data, i| {
+                if (std.mem.eql(u8, with_data, @tagName(name))) {
+                    const tag: std.meta.Tag(M.Failure) = @fromBackingInt(i);
+                    return .{ .name = name, .cause = cause, .data = try cabi.readCase(M.Failure, a, tag, e.data, why) };
+                }
+            }
+            return .{ .name = name, .cause = cause };
         }
 
         pub fn cancel(core: *Core, request_id: u64) callconv(.c) void {
