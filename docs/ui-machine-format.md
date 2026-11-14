@@ -3,7 +3,7 @@
 A UI machine is a [Ziggy](https://ziggy-lang.io) file, edited by hand, that describes an app's
 user interface: its views, the actions each view accepts, and the routes and operations between
 them. The values it describes have types, which a Ziggy schema file beside it declares (section
-1.3). The app core runs the machine; the shells use it to know what to render and which controls
+1.2). The app core runs the machine; the shells use it to know what to render and which controls
 to enable. This document specifies the file format.
 
 The examples are taken from a notes app that syncs with a server. They are illustrations; the
@@ -11,10 +11,9 @@ format gives no name a special meaning beyond the reserved words in section 2.
 
 - [architecture.md](architecture.md): How an app is built around a machine: the layers, the
   message cycle, threads, the host and the C ABI
-- [ui-machine.schema.json](ui-machine.schema.json): JSON Schema of a machine's JSON form
-  (section 1.2)
 - [prototype/uim/uim.py](../../prototype/uim/uim.py): The frozen Python checker and runtime. It
-  reads the JSON form and doesn't follow changes to the format
+  reads a JSON copy of a machine, which nothing writes, against
+  [ui-machine.schema.json](ui-machine.schema.json), and doesn't follow changes to the format
 - [uim/](../README.md): The Zig library: `uim-gen` compiles a machine into Zig tables and Zig
   types at build time, and `Runtime(M)` runs them
 
@@ -22,16 +21,6 @@ format gives no name a special meaning beyond the reserved words in section 2.
 
 ```bash
 uim-gen machine.ziggy machine.zig
-```
-
-The frozen Python checker checks the JSON form:
-
-```bash
-uim-gen --json machine.ziggy machine.json
-```
-
-```bash
-python3 prototype/uim/uim.py check machine.json
 ```
 
 ## 1. Top level
@@ -79,7 +68,7 @@ who chose the keys:
 - **A dictionary, `{ "key": value }`,** is a map whose keys the machine chooses: `views`,
   `actions`, `global`, `routes`, `operations`, `tasks`, `invariants`, `errors`, `errorData`,
   `notifications`, `forms`, a view's `lists` and an action's constant `params`. Conditions and
-  constants are dictionaries all the way down, so they read as they do in JSON.
+  constants are dictionaries all the way down, so they read as JSON does.
 
 ```ziggy
 .views = {
@@ -94,7 +83,7 @@ who chose the keys:
 },
 ```
 
-- **Types** are named by their name, a string: `.payload = "Path"` (section 1.3).
+- **Types** are named by their name, a string: `.payload = "Path"` (section 1.2).
 - **Empty objects** are written `{}`, whether the format asks for a struct or a dictionary.
 - **Strings** are quoted; a string over several lines can be written as lines that start with
   `\\`. Names, kinds, modes and reserved targets are strings: `.kind = "main"`, not `.kind = .main`.
@@ -102,16 +91,7 @@ who chose the keys:
 - **Not allowed:** a struct where the format asks for a dictionary and the other way round, enum
   literals, tagged unions, `nan` and `inf`, a backslash in a dictionary key, and a root `$schema`.
 
-### 1.2 The JSON form
-
-`uim-gen --json` writes a machine file as JSON: the same keys in the same order, without the `//`
-comments, with `{ "$ref": "#/$defs/Name" }` where the machine names a type, and with the JSON
-Schema of every type under `$defs`, last (section 1.3). `--schema=<ref>` adds a root `$schema`,
-so that an editor finds [ui-machine.schema.json](ui-machine.schema.json). The JSON form is for
-tools that don't read Ziggy, such as the reference checker. It is generated; the machine is
-edited in the Ziggy files.
-
-### 1.3 Types
+### 1.2 Types
 
 The types of a machine file are in a [Ziggy schema](https://ziggy-lang.io) file beside it, named
 as the machine file with `-schema` after it: `ui.ziggy-schema` for `ui.ziggy`.
@@ -160,11 +140,6 @@ union SyncStatus {
 - **Constraints** that a type can't say, such as a string that must not be empty, are kept as a
   doc comment of the field, `/// constraint: minLength 1`, or `/// constraint: items minLength 1`
   for the items of a list. Nothing checks them.
-- **As JSON Schema** (the JSON form, and what the runtime checks with): a struct is an object
-  with `properties`, `required` for each field that isn't `?T`, and `additionalProperties`
-  `false`; a union is an `enum` of its cases' names; `?T` also admits null; `[]T` is an array
-  with `items`, `{:}T` an object with `additionalProperties`. A doc comment is
-  a `description`, without its constraint lines.
 
 ## 2. Names and targets
 
@@ -339,7 +314,7 @@ another device.
 ```
 
 The app core builds a view model for the top view, `view_model(frame)`, and the shell renders it.
-`viewModel` is its type, a struct like `params`; `NotesModel` is in the example of section 1.3. A
+`viewModel` is its type, a struct like `params`; `NotesModel` is in the example of section 1.2. A
 view model carries only the first part of a long list; the shell reads the rest with
 `slice(list, offset, limit)`, which returns the items in that window. `lists` names those lists
 and gives the type of their items.
@@ -556,7 +531,7 @@ comparison on a **missing variable is false**, so missing data disables an actio
 crashing the UI. The check of the live state against its type (section 7) catches the bugs this
 could hide.
 
-A `?T` that is null and one left out are the same (section 1.3): the variable exists and is
+A `?T` that is null and one left out are the same (section 1.2): the variable exists and is
 null. So `IsNull: true` holds for `$.repo.operation` when `repo` exists and `operation` is null or
 left out, and is false when `repo` itself is missing.
 
@@ -643,10 +618,10 @@ fields of the struct of the state's `forms`, and each key of `forms` must be one
 ## 9. Checks
 
 `uim.py check`, `Machine(...)` and `uim-gen` reject a machine that has any of these problems:
-- It doesn't have the structure this document describes; for the JSON form that is
-  `ui-machine.schema.json`. `uim-gen` also rejects a file that isn't valid Ziggy or that uses what
-  section 1.1 doesn't allow, and a types file that isn't valid Ziggy schema or has what section
-  1.3 doesn't allow: a type declared inside another, or a union whose cases carry data.
+- It doesn't have the structure this document describes. `uim-gen` also rejects a file that
+  isn't valid Ziggy or that uses what section 1.1 doesn't allow, and a types file that isn't
+  valid Ziggy schema or has what section 1.2 doesn't allow: a type declared inside another, or a
+  union whose cases carry data.
 - A name is defined twice, or uses a reserved target word. A task can't have the name of a view,
   route or operation either.
 - A target is unknown, or `.{ .replace = … }` is given a reserved word.
@@ -678,19 +653,10 @@ fields of the struct of the state's `forms`, and each key of `forms` must be one
 - A detached operation's `then` leads to a blocking or detached operation, or one of its error
   routes closes a view (section 5.2).
 - The machine names a type that the types file doesn't declare, or a union where it needs a struct
-  (section 1.3). A type has a list of lists, a list of `?T`, or a map of a list, a map or a `?T`
-  (section 1.3). In the JSON form: a `$ref` in a schema (`state`, a payload, `params`, a view
-  model, the items of a list, an operation's `request`, `result`, `subject` or `progress`, error
-  data, the
-  data of a notification, or the fields of a form) can't be resolved.
+  (section 1.2). A type has a list of lists, a list of `?T`, or a map of a list, a map or a `?T`
+  (section 1.2).
 - An error name in `errorData` isn't a PascalCase dotted name, or is one the runtime or the host
   raises itself (section 5.3).
-- In the JSON form, a schema uses a keyword the prototype's validator doesn't check. The validator
-  checks `type`,
-  `const`, `enum`, `properties`, `required`, `additionalProperties`, `propertyNames`, `items`,
-  `minItems`, `minLength`, `minimum`, `maximum`, `minProperties`, `maxProperties`, `anyOf` and
-  `$ref`; annotations such as `title`, `description` and `default` are allowed. A number without a
-  fractional part, such as `3.0`, is an `integer`.
 - A view, route or operation can't be reached from `start` or from a task.
 
 Both checkers report a problem as `location: message`, where the location is a path into the

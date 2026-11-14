@@ -34,15 +34,13 @@ The compiler, which `uim-gen` runs. Only it reads Ziggy:
   checker and the generators read: what the tables hold, and the fields and doc comments of the
   types, the trees of the conditions and the constants of each action (ADR 0033)
 - `src/compiler/load.zig`: Parses a machine file, which is [Ziggy](https://ziggy-lang.io), and its
-  types file into that form, checks it, and makes its JSON form
-- `src/compiler/types.zig`: Reads a types file, which is a Ziggy schema, and makes JSON Schema of
-  its types
+  types file into that form and checks it
+- `src/compiler/types.zig`: Reads a types file, which is a Ziggy schema
 - `src/compiler/check.zig`: The checks that need the whole machine: variables and their scope,
   dropped params, reachability, detached operations, and required params and their types
 - `src/compiler/gen.zig`: Writes a loaded machine as Zig source with one `machine` value (the
   tables), the enums `View`, `Route`, `Operation`, `Task`, `Invariant`, `Action` and `Form`, the machine's Zig
-  types and its conditions as Zig code; writes a machine file as JSON; writes the C header of a
-  machine's ABI
+  types and its conditions as Zig code; writes the C header of a machine's ABI
 - `src/compiler/gen_c.zig`: Plans the C struct of every type of a machine, and writes them as Zig
   `extern struct`s (the namespace `c`) and as the C header
 - `src/compiler/gen_zig.zig`: Writes the types of a machine as Zig types (`types`), its errors
@@ -81,11 +79,11 @@ The tests:
   unions of the hooks, and params taken from a context
 - `build.zig`: Builds the module `uim` and `uim-gen`; `addMachine` compiles a machine file in the
   build of a project that uses the package, `addMachineHeader` writes the C header of its ABI
-  there, `addMachineJson` its JSON form, and
+  there, and
   `addMachineFmt` lays it and its types file out with `ziggy fmt`
 
 `uim-gen <machine.ziggy> <out.zig>` writes a machine as one Zig file, which imports `uim`. It
-reads the types file beside the machine file, `<machine.ziggy>-schema` (format section 1.3).
+reads the types file beside the machine file, `<machine.ziggy>-schema` (format section 1.2).
 Indices in the tables follow the enums, so `@backingInt(View.ChangesView)` is that view's index in
 `machine.views`. `machine.types` names the types, and a `Schema` is the index of a type there.
 The tables hold no condition and no field of a type: the conditions are the functions of
@@ -382,14 +380,6 @@ The generated file also holds the machine's Zig types (`src/gen_zig.zig`):
   take where a condition stands and a `cx` with `state` and `view`, `params` where a condition may
   read them, and `payload` and `error` in a route. A place without a condition holds. The
   runtime calls them.
-
-`uim-gen --json [--schema=<ref>] <machine.ziggy> <out.json>` writes the machine's JSON form
-(format section 1.2) for tools that don't read Ziggy; `--schema` gives it a root `$schema`. In a
-build script it is `addMachineJson`, which returns the JSON file:
-
-```zig
-const json = @import("uim").addMachineJson(b, uim_dep, "ui.json", b.path("ui.ziggy"), null);
-```
 
 Each of these reads the types file beside the machine file, and runs again when either changes.
 The machine file must be a file of the project's source tree.

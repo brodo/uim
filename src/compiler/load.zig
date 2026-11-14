@@ -56,25 +56,6 @@ pub fn load(
     source_name: []const u8,
     diags: *Diagnostics,
 ) Error!m.Machine {
-    return (try loadForm(arena, text, types_text, source_name, diags)).machine;
-}
-
-pub const Loaded = struct {
-    machine: m.Machine,
-    /// The machine's JSON form (format section 1.2): the machine file with a
-    /// `$ref` where it names a type, and the JSON Schema of every type under
-    /// `$defs`, last.
-    form: Value,
-};
-
-/// `load`, which also returns the machine's JSON form.
-pub fn loadForm(
-    arena: Allocator,
-    text: []const u8,
-    types_text: []const u8,
-    source_name: []const u8,
-    diags: *Diagnostics,
-) Error!Loaded {
     const before = diags.messages.items.len;
     const root = try parse(arena, text, source_name, diags);
     const type_defs = types.parse(arena, types_text, try typesName(arena, source_name), diags) catch |e| switch (e) {
@@ -82,12 +63,11 @@ pub fn loadForm(
         error.InvalidMachine => &.{},
     };
     if (diags.messages.items.len != before) return error.InvalidMachine;
-    const form = try jsonForm(arena, root, type_defs, source_name, diags);
     var l: Loader = .{ .arena = arena, .diags = diags, .source_name = source_name, .types = type_defs };
-    const result = try l.run(form);
-    if (form == .object) try check.run(arena, result, source_name, diags, before);
+    const result = try l.run(root);
+    if (root == .object) try check.run(arena, result, source_name, diags, before);
     if (diags.messages.items.len != before) return error.InvalidMachine;
-    return .{ .machine = result, .form = form };
+    return result;
 }
 
 /// The name of the types file of the machine file `source_name`: the same
@@ -96,116 +76,7 @@ pub fn typesName(arena: Allocator, source_name: []const u8) Allocator.Error![]co
     return std.mem.concat(arena, u8, &.{ source_name, "-schema" });
 }
 
-/// Where a machine file names a type, and what kind of type it must be.
-const TypeSlot = struct { key: []const u8, struct_only: bool };
-const view_slots = [_]TypeSlot{
-    .{ .key = "params", .struct_only = true },
-    .{ .key = "viewModel", .struct_only = true },
-};
-const operation_slots = [_]TypeSlot{
-    .{ .key = "params", .struct_only = true },    .{ .key = "request", .struct_only = false },
-    .{ .key = "result", .struct_only = false },   .{ .key = "subject", .struct_only = false },
-    .{ .key = "progress", .struct_only = false },
-};
-
-/// The JSON form of the machine `root`: each type it names becomes a `$ref`,
-/// and the types become `$defs`. A name that is no type, or a union where the
-/// machine needs a struct, is reported and becomes null.
-fn jsonForm(
-    arena: Allocator,
-    root: Value,
-    type_defs: []const m.TypeDef,
-    source_name: []const u8,
-    diags: *Diagnostics,
-) Error!Value {
-    if (root != .object) return root;
-    var f: FormMaker = .{ .arena = arena, .types = type_defs, .source_name = source_name, .diags = diags };
-    var top = try root.object.clone(arena);
-    try f.slot(&top, "state", "$", true);
-    inline for (.{ "errorData", "notifications", "forms" }) |key| {
-        try f.each(&top, key, "$", key[0] == 'f');
-    }
-    try f.actions(&top, "global", "$");
-    if (try f.objects(&top, "views")) |views| for (views.keys(), views.values()) |name, *v| {
-        const at = try arena.print("$.views.{s}", .{name});
-        if (v.* != .object) continue;
-        for (view_slots) |s| try f.slot(&v.object, s.key, at, s.struct_only);
-        try f.each(&v.object, "lists", at, false);
-        try f.actions(&v.object, "actions", at);
-    };
-    if (try f.objects(&top, "operations")) |ops| for (ops.keys(), ops.values()) |name, *v| {
-        if (v.* != .object) continue;
-        const at = try arena.print("$.operations.{s}", .{name});
-        for (operation_slots) |s| try f.slot(&v.object, s.key, at, s.struct_only);
-    };
-    try top.put(arena, "$defs", try types.defs(arena, type_defs));
-    return .{ .object = top };
-}
-
-const FormMaker = struct {
-    arena: Allocator,
-    types: []const m.TypeDef,
-    source_name: []const u8,
-    diags: *Diagnostics,
-
-    fn fail(f: *FormMaker, comptime fmt: []const u8, args: anytype, at: []const u8) Allocator.Error!void {
-        const message = try f.arena.print(fmt, args);
-        try f.diags.add("{s}: {s}: {s}", .{ f.source_name, at, message });
-    }
-
-    /// A copy of the object under `key`, put in place of it, or null if there is none.
-    fn objects(f: *FormMaker, obj: *ObjectMap, key: []const u8) Allocator.Error!?*ObjectMap {
-        const v = obj.getPtr(key) orelse return null;
-        if (v.* != .object) return null; // the loader reports it
-        v.* = .{ .object = try v.object.clone(f.arena) };
-        for (v.object.values()) |*child| if (child.* == .object) {
-            child.* = .{ .object = try child.object.clone(f.arena) };
-        };
-        return &v.object;
-    }
-
-    /// Every value of the dictionary under `key` names a type.
-    fn each(f: *FormMaker, obj: *ObjectMap, key: []const u8, at: []const u8, struct_only: bool) Allocator.Error!void {
-        const v = obj.getPtr(key) orelse return;
-        if (v.* != .object) return;
-        v.* = .{ .object = try v.object.clone(f.arena) };
-        const where = try f.arena.print("{s}.{s}", .{ at, key });
-        for (v.object.keys(), v.object.values()) |name, *child|
-            child.* = try f.named(child.*, try f.arena.print("{s}.{s}", .{ where, name }), struct_only);
-    }
-
-    /// The payload of every action in the dictionary under `key` names a struct.
-    fn actions(f: *FormMaker, obj: *ObjectMap, key: []const u8, at: []const u8) Allocator.Error!void {
-        const list = try f.objects(obj, key) orelse return;
-        for (list.keys(), list.values()) |name, *a| if (a.* == .object)
-            try f.slot(&a.object, "payload", try f.arena.print("{s}.{s}.{s}", .{ at, key, name }), true);
-    }
-
-    fn slot(f: *FormMaker, obj: *ObjectMap, key: []const u8, at: []const u8, struct_only: bool) Allocator.Error!void {
-        const v = obj.getPtr(key) orelse return;
-        v.* = try f.named(v.*, try f.arena.print("{s}.{s}", .{ at, key }), struct_only);
-    }
-
-    /// The `$ref` of the type `v` names, or null after a problem.
-    fn named(f: *FormMaker, v: Value, at: []const u8, struct_only: bool) Allocator.Error!Value {
-        if (v != .string) {
-            try f.fail("must name a type of the types file, such as \"Path\"", .{}, at);
-            return .null;
-        }
-        const index = types.find(f.types, v.string) orelse {
-            try f.fail("no type is called \"{s}\"", .{v.string}, at);
-            return .null;
-        };
-        if (struct_only and f.types[index].body != .@"struct") {
-            try f.fail("\"{s}\" is a union; this must be a struct", .{v.string}, at);
-            return .null;
-        }
-        return types.ref(f.arena, v.string);
-    }
-};
-
-/// Parses the Ziggy document `text` into the tree the loader and the checker
-/// walk. A struct and a dictionary both become an object; the parser reports
+/// Parses the Ziggy document `text` into the tree the loader walks. A struct and a dictionary both become an object; the parser reports
 /// one written where the format asks for the other (section 1.1). On
 /// `error.InvalidMachine` the problems are in `diags`.
 pub fn parse(arena: Allocator, text: []const u8, source_name: []const u8, diags: *Diagnostics) Error!Value {
@@ -338,8 +209,8 @@ const Shape = enum {
     }
 };
 
-/// Turns a Ziggy value into a JSON value and reports what JSON can't hold
-/// and objects written in the wrong container.
+/// Turns a Ziggy value into the tree the loader walks, and reports what a
+/// machine file can't hold and objects written in the wrong container.
 const Converter = struct {
     arena: Allocator,
     diags: *Diagnostics,
@@ -451,9 +322,9 @@ const Namespace = enum {
 const NameRef = struct { ns: Namespace, index: usize };
 
 const top_level_keys = [_][]const u8{
-    "format",     "comment",       "start",  "state", "$defs",  "errors",
-    "errorData",  "invariants",    "global", "views", "routes", "tasks",
-    "operations", "notifications", "forms",
+    "format",        "comment", "start", "state",  "errors", "errorData",
+    "invariants",    "global",  "views", "routes", "tasks",  "operations",
+    "notifications", "forms",
 };
 
 /// The errors the runtime and the host raise themselves. They carry no data.
@@ -472,20 +343,20 @@ const invariant_keys = [_][]const u8{ "comment", "holds" };
 
 const Operand = enum { string, number, boolean };
 
-const comparisons = [_]struct { json: []const u8, tag: std.meta.Tag(m.Test), operand: Operand }{
-    .{ .json = "StringEquals", .tag = .string_equals, .operand = .string },
-    .{ .json = "StringMatches", .tag = .string_matches, .operand = .string },
-    .{ .json = "NumericEquals", .tag = .numeric_equals, .operand = .number },
-    .{ .json = "NumericLessThan", .tag = .numeric_less_than, .operand = .number },
-    .{ .json = "NumericLessThanEquals", .tag = .numeric_less_than_equals, .operand = .number },
-    .{ .json = "NumericGreaterThan", .tag = .numeric_greater_than, .operand = .number },
-    .{ .json = "NumericGreaterThanEquals", .tag = .numeric_greater_than_equals, .operand = .number },
-    .{ .json = "BooleanEquals", .tag = .boolean_equals, .operand = .boolean },
-    .{ .json = "IsPresent", .tag = .is_present, .operand = .boolean },
-    .{ .json = "IsNull", .tag = .is_null, .operand = .boolean },
-    .{ .json = "IsString", .tag = .is_string, .operand = .boolean },
-    .{ .json = "IsNumeric", .tag = .is_numeric, .operand = .boolean },
-    .{ .json = "IsBoolean", .tag = .is_boolean, .operand = .boolean },
+const comparisons = [_]struct { name: []const u8, tag: std.meta.Tag(m.Test), operand: Operand }{
+    .{ .name = "StringEquals", .tag = .string_equals, .operand = .string },
+    .{ .name = "StringMatches", .tag = .string_matches, .operand = .string },
+    .{ .name = "NumericEquals", .tag = .numeric_equals, .operand = .number },
+    .{ .name = "NumericLessThan", .tag = .numeric_less_than, .operand = .number },
+    .{ .name = "NumericLessThanEquals", .tag = .numeric_less_than_equals, .operand = .number },
+    .{ .name = "NumericGreaterThan", .tag = .numeric_greater_than, .operand = .number },
+    .{ .name = "NumericGreaterThanEquals", .tag = .numeric_greater_than_equals, .operand = .number },
+    .{ .name = "BooleanEquals", .tag = .boolean_equals, .operand = .boolean },
+    .{ .name = "IsPresent", .tag = .is_present, .operand = .boolean },
+    .{ .name = "IsNull", .tag = .is_null, .operand = .boolean },
+    .{ .name = "IsString", .tag = .is_string, .operand = .boolean },
+    .{ .name = "IsNumeric", .tag = .is_numeric, .operand = .boolean },
+    .{ .name = "IsBoolean", .tag = .is_boolean, .operand = .boolean },
 };
 
 const Loader = struct {
@@ -498,8 +369,6 @@ const Loader = struct {
     operations: ObjectMap = .empty,
     tasks: ObjectMap = .empty,
     invariants: ObjectMap = .empty,
-    /// The machine's JSON form; every `$ref` resolves against it.
-    doc: Value = .null,
     types: []const m.TypeDef,
     names: std.StringArrayHashMapUnmanaged(NameRef) = .empty,
     actions: std.StringArrayHashMapUnmanaged(void) = .empty,
@@ -536,7 +405,6 @@ const Loader = struct {
             return result;
         }
         const top = root.object;
-        l.doc = root;
         try l.checkKeys(top, "$", &top_level_keys);
 
         const format = top.get("format") orelse Value.null;
@@ -553,7 +421,7 @@ const Loader = struct {
         const error_data = try l.objectAt(top, "errorData", "$", false);
         const notification_map = try l.objectAt(top, "notifications", "$", false);
         const form_map = try l.objectAt(top, "forms", "$", false);
-        const state = if (top.get("state")) |s| try l.schema(s) else blk: {
+        const state = if (top.get("state")) |s| try l.schema(s, "$.state", true) else blk: {
             try l.fail("missing \"state\"", .{}, "$");
             break :blk null;
         };
@@ -712,8 +580,8 @@ const Loader = struct {
             } else try l.fail("form \"{s}\" is not a field of the state's \"forms\"", .{f.string}, at);
         }
 
-        if (obj.get("params")) |p| result.params = try l.schema(p);
-        if (obj.get("viewModel")) |p| result.view_model = try l.schema(p);
+        if (obj.get("params")) |p| result.params = try l.schema(p, try l.sub(at, "params"), true);
+        if (obj.get("viewModel")) |p| result.view_model = try l.schema(p, try l.sub(at, "viewModel"), true);
         if (obj.get("lists")) |ls| result.lists = try l.lists(ls, try l.sub(at, "lists"));
         if (obj.get("requires")) |r|
             result.requires = try l.requires(r, try l.sub(at, "requires"), name, result.kind == .main);
@@ -789,7 +657,7 @@ const Loader = struct {
                 if (!has_form) try l.fail("\"validForm\" is used on a view without a form", .{}, a_at);
                 a.valid_form = true;
             }
-            if (obj.get("payload")) |p| a.payload = try l.schema(p);
+            if (obj.get("payload")) |p| a.payload = try l.schema(p, try l.sub(a_at, "payload"), true);
             if (obj.get("params")) |p| {
                 if (p != .object) {
                     try l.fail("\"params\" must be an object", .{}, a_at);
@@ -884,11 +752,10 @@ const Loader = struct {
             } else try l.fail("\"mode\" must be blocking, detached or concurrent", .{}, at);
         }
         result.cancellable = try l.boolAt(obj, "cancellable", at);
-        if (obj.get("params")) |s| result.params = try l.schema(s);
-        if (obj.get("request")) |s| result.request = try l.schema(s);
-        if (obj.get("result")) |s| result.result = try l.schema(s);
-        if (obj.get("subject")) |s| result.subject = try l.schema(s);
-        if (obj.get("progress")) |s| result.progress = try l.schema(s);
+        if (obj.get("params")) |s| result.params = try l.schema(s, try l.sub(at, "params"), true);
+        inline for (.{ "request", "result", "subject", "progress" }) |key| {
+            if (obj.get(key)) |s| @field(result, key) = try l.schema(s, try l.sub(at, key), false);
+        }
         return result;
     }
 
@@ -947,7 +814,7 @@ const Loader = struct {
                 try l.fail("{s} is raised by the runtime or the host, without data", .{name}, "$.errorData");
                 continue;
             }
-            const s = try l.schema(v) orelse continue;
+            const s = try l.schema(v, try l.sub("$.errorData", name), false) orelse continue;
             try list.append(l.arena, .{ .name = name, .schema = s });
         }
         return list.items;
@@ -964,7 +831,7 @@ const Loader = struct {
                 try l.fail("\"{s}\" is not a lowerCamel dotted list name", .{name}, at);
                 continue;
             }
-            const s = try l.schema(item) orelse continue;
+            const s = try l.schema(item, try l.sub(at, name), false) orelse continue;
             try list.append(l.arena, .{ .name = name, .item = s });
         }
         return list.items;
@@ -977,7 +844,7 @@ const Loader = struct {
                 try l.fail("\"{s}\" is not a lowerCamel dotted notification kind", .{kind}, "$.notifications");
                 continue;
             }
-            const s = try l.schema(v) orelse continue;
+            const s = try l.schema(v, try l.sub("$.notifications", kind), false) orelse continue;
             try list.append(l.arena, .{ .kind = kind, .schema = s });
         }
         return list.items;
@@ -988,7 +855,7 @@ const Loader = struct {
         const fields = try l.arena.alloc(?m.Schema, l.forms.count());
         @memset(fields, null);
         for (map.keys(), map.values()) |name, v| {
-            const s = try l.schema(v);
+            const s = try l.schema(v, try l.sub("$.forms", name), true);
             if (l.forms.getIndex(name)) |i| {
                 fields[i] = s;
             } else {
@@ -1078,26 +945,26 @@ const Loader = struct {
         while (it.next()) |seg| try path.append(l.arena, seg);
 
         inline for (comparisons) |c| {
-            if (obj.get(c.json)) |operand| {
+            if (obj.get(c.name)) |operand| {
                 const t: m.Test = switch (c.operand) {
                     .string => if (operand == .string)
                         @unionInit(m.Test, @tagName(c.tag), operand.string)
                     else blk: {
-                        try l.fail("\"" ++ c.json ++ "\" needs a string", .{}, at);
+                        try l.fail("\"" ++ c.name ++ "\" needs a string", .{}, at);
                         break :blk @unionInit(m.Test, @tagName(c.tag), "");
                     },
                     .number => @unionInit(m.Test, @tagName(c.tag), switch (operand) {
                         .integer => |n| @floatFromInt(n),
                         .float => |f| f,
                         else => blk: {
-                            try l.fail("\"" ++ c.json ++ "\" needs a number", .{}, at);
+                            try l.fail("\"" ++ c.name ++ "\" needs a number", .{}, at);
                             break :blk 0;
                         },
                     }),
                     .boolean => if (operand == .bool)
                         @unionInit(m.Test, @tagName(c.tag), operand.bool)
                     else blk: {
-                        try l.fail("\"" ++ c.json ++ "\" needs a boolean", .{}, at);
+                        try l.fail("\"" ++ c.name ++ "\" needs a boolean", .{}, at);
                         break :blk @unionInit(m.Test, @tagName(c.tag), false);
                     },
                 };
@@ -1108,13 +975,22 @@ const Loader = struct {
         return empty;
     }
 
-    /// The type a `$ref` names, or null where the machine named no type:
-    /// `jsonForm` reported that.
-    fn schema(l: *Loader, v: Value) Error!?m.Schema {
-        if (v != .object) return null;
-        const ref = v.object.get("$ref").?.string;
-        const name = ref["#/$defs/".len..];
-        return .{ .type = types.find(l.types, name).? };
+    /// The type `v` names, by its index. A value that names no type, or a
+    /// union where the machine needs a struct, is reported and is null.
+    fn schema(l: *Loader, v: Value, at: []const u8, struct_only: bool) Error!?m.Schema {
+        if (v != .string) {
+            try l.fail("must name a type of the types file, such as \"Path\"", .{}, at);
+            return null;
+        }
+        const index = types.find(l.types, v.string) orelse {
+            try l.fail("no type is called \"{s}\"", .{v.string}, at);
+            return null;
+        };
+        if (struct_only and l.types[index].body != .@"struct") {
+            try l.fail("\"{s}\" is a union; this must be a struct", .{v.string}, at);
+            return null;
+        }
+        return .{ .type = index };
     }
 
     fn json(l: *Loader, v: Value) Error![]const u8 {
@@ -1137,31 +1013,6 @@ fn reserved(s: []const u8) ?m.Target {
     if (std.mem.eql(u8, s, "stay")) return .stay;
     if (std.mem.eql(u8, s, "quit")) return .quit;
     return null;
-}
-
-/// Resolves a local JSON pointer such as `#/$defs/Path` against `root`.
-pub fn lookupRef(root: Value, ref: []const u8) ?Value {
-    if (!std.mem.startsWith(u8, ref, "#/")) return null;
-    var node = root;
-    var it = std.mem.splitScalar(u8, ref[2..], '/');
-    while (it.next()) |part| {
-        if (node != .object) return null;
-        node = node.object.get(part) orelse return null;
-    }
-    return node;
-}
-
-/// Follows top-level `$ref`s. Returns `v` itself if it has none or a reference
-/// doesn't resolve.
-pub fn resolveRef(root: Value, v: Value) Value {
-    var cur = v;
-    for (0..32) |_| {
-        if (cur != .object) return cur;
-        const ref = cur.object.get("$ref") orelse return cur;
-        if (ref != .string) return cur;
-        cur = lookupRef(root, ref.string) orelse return cur;
-    }
-    return cur;
 }
 
 /// `^[A-Z][A-Za-z0-9]*(\.[A-Z][A-Za-z0-9]*)*$`

@@ -342,21 +342,3 @@ fn fmtOf(
     run.has_side_effects = !check;
     return &run.step;
 }
-
-/// For the build script of a project that depends on this package: runs
-/// `uim-gen --json` on `machine_file` and its types file whenever they change
-/// and returns the machine's JSON form, called `name`. `schema`, if given,
-/// becomes its root `$schema`.
-pub fn addMachineJson(
-    b: *std.Build,
-    uim_dep: *std.Build.Dependency,
-    name: []const u8,
-    machine_file: std.Build.LazyPath,
-    schema: ?[]const u8,
-) std.Build.LazyPath {
-    const run = genRun(b, uim_dep.artifact("uim-gen"), machine_file);
-    run.addArg("--json");
-    if (schema) |ref| run.addArg(b.fmt("--schema={s}", .{ref}));
-    run.addFileArg(machine_file);
-    return run.addOutputFileArg(name);
-}

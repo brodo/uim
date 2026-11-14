@@ -1,13 +1,11 @@
 //! uim-gen: compiles a UI machine file into Zig source, or writes the C header
-//! of its ABI, or writes it as JSON.
+//! of its ABI.
 //!
 //!     uim-gen <machine.ziggy> <out.zig>
 //!     uim-gen --header --prefix=<prefix> <machine.ziggy> <out.h>
-//!     uim-gen --json [--schema=<ref>] <machine.ziggy> <out.json>
 //!
 //! The types file is read from beside the machine file: `<machine.ziggy>-schema`.
 //! `--prefix` is the one the project passes to `uim.abi.exportAll`.
-//! `--schema` gives the JSON a root `$schema`.
 
 const std = @import("std");
 const gen = @import("compiler").gen;
@@ -15,7 +13,6 @@ const gen = @import("compiler").gen;
 const usage =
     \\usage: uim-gen <machine.ziggy> <out.zig>
     \\       uim-gen --header --prefix=<prefix> <machine.ziggy> <out.h>
-    \\       uim-gen --json [--schema=<ref>] <machine.ziggy> <out.json>
     \\
 ;
 
@@ -24,22 +21,16 @@ pub fn main(init: std.process.Init) !u8 {
     const gpa = init.gpa;
     const io = init.io;
 
-    var json = false;
     var header = false;
     var prefix: ?[]const u8 = null;
-    var schema: ?[]const u8 = null;
     var paths: [2][]const u8 = undefined;
     var path_count: usize = 0;
     const args = try init.minimal.args.toSlice(arena);
     for (args[1..]) |arg| {
-        if (std.mem.eql(u8, arg, "--json")) {
-            json = true;
-        } else if (std.mem.eql(u8, arg, "--header")) {
+        if (std.mem.eql(u8, arg, "--header")) {
             header = true;
         } else if (std.mem.startsWith(u8, arg, "--prefix=")) {
             prefix = arg["--prefix=".len..];
-        } else if (std.mem.startsWith(u8, arg, "--schema=")) {
-            schema = arg["--schema=".len..];
         } else if (std.mem.startsWith(u8, arg, "--") or path_count == paths.len) {
             path_count = 0;
             break;
@@ -48,9 +39,7 @@ pub fn main(init: std.process.Init) !u8 {
             path_count += 1;
         }
     }
-    if (path_count != paths.len or (schema != null and !json) or (prefix != null) != header or
-        @as(u8, @intFromBool(json)) + @intFromBool(header) > 1)
-    {
+    if (path_count != paths.len or (prefix != null) != header) {
         std.debug.print(usage, .{});
         return 2;
     }
@@ -76,9 +65,7 @@ pub fn main(init: std.process.Init) !u8 {
     defer out.deinit();
 
     const source: gen.Source = .{ .machine = text, .types = types_text, .name = std.fs.path.basename(in_path) };
-    const result = if (json)
-        gen.generateJson(gpa, source, schema, &out.writer, &diags)
-    else if (header)
+    const result = if (header)
         gen.generateHeader(gpa, source, prefix.?, &out.writer, &diags)
     else
         gen.generate(gpa, source, &out.writer, &diags);

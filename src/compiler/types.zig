@@ -1,6 +1,5 @@
 //! Reads the types file of a machine, a Ziggy schema (ADR 0024), into
-//! `machine.TypeDef`s, and makes JSON Schema of them for the runtime's
-//! validator and for the machine's JSON form.
+//! `machine.TypeDef`s.
 //!
 //! Every type is declared at the top level, as a struct or as a union whose
 //! cases carry no data. The root expression `$ = …` that a Ziggy schema needs
@@ -8,8 +7,6 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const Value = std.json.Value;
-const ObjectMap = std.json.ObjectMap;
 const ziggy = @import("ziggy");
 const Ast = ziggy.schema.Ast;
 const Tokenizer = ziggy.schema.Tokenizer;
@@ -17,10 +14,6 @@ const m = @import("machine.zig");
 const load = @import("load.zig");
 
 pub const Error = error{ InvalidMachine, OutOfMemory };
-
-/// A doc comment line that keeps a constraint JSON Schema could say and a type
-/// can't, such as `constraint: minLength 1` (ADR 0024). It isn't a description.
-pub const constraint_prefix = "constraint:";
 
 /// Reads the Ziggy schema in `text`. Everything it returns is allocated in
 /// `arena`. On `error.InvalidMachine` the problems are in `diags`, each as
@@ -214,107 +207,6 @@ pub fn print(arena: Allocator, types: []const m.TypeDef, t: m.Type) Allocator.Er
     };
 }
 
-/// `{"$ref": "#/$defs/<name>"}`
-pub fn ref(arena: Allocator, name: []const u8) Allocator.Error!Value {
-    var out: ObjectMap = .empty;
-    try out.put(arena, "$ref", .{ .string = try arena.print("#/$defs/{s}", .{name}) });
-    return .{ .object = out };
-}
-
-/// The JSON Schema of every type, by name: the machine's `$defs`. A struct is
-/// an object that has exactly its fields and requires those that aren't
-/// optional; a union is an `enum` of its cases' names; a doc comment is a
-/// `description`, without its constraint lines.
-pub fn defs(arena: Allocator, types: []const m.TypeDef) Allocator.Error!Value {
-    var out: ObjectMap = .empty;
-    for (types) |t| {
-        var schema: ObjectMap = .empty;
-        if (try description(arena, t.doc)) |d| try schema.put(arena, "description", d);
-        switch (t.body) {
-            .@"struct" => |fields| {
-                try schema.put(arena, "type", .{ .string = "object" });
-                var props: ObjectMap = .empty;
-                var required: std.json.Array = .init(arena);
-                for (fields) |f| {
-                    var prop = try typeSchema(arena, types, f.type);
-                    if (try description(arena, f.doc)) |d| {
-                        var with: ObjectMap = .empty;
-                        try with.put(arena, "description", d);
-                        for (prop.object.keys(), prop.object.values()) |k, v| try with.put(arena, k, v);
-                        prop = .{ .object = with };
-                    }
-                    try props.put(arena, f.name, prop);
-                    if (f.type != .optional) try required.append(.{ .string = f.name });
-                }
-                try schema.put(arena, "properties", .{ .object = props });
-                if (required.items.len != 0) try schema.put(arena, "required", .{ .array = required });
-                try schema.put(arena, "additionalProperties", .{ .bool = false });
-            },
-            .@"enum" => |cases| {
-                var list: std.json.Array = .init(arena);
-                for (cases) |c| try list.append(.{ .string = c });
-                try schema.put(arena, "enum", .{ .array = list });
-            },
-        }
-        try out.put(arena, t.name, .{ .object = schema });
-    }
-    return .{ .object = out };
-}
-
-/// The JSON Schema of a type expression. `?T` also admits null.
-fn typeSchema(arena: Allocator, types: []const m.TypeDef, t: m.Type) Allocator.Error!Value {
-    var out: ObjectMap = .empty;
-    switch (t) {
-        .bytes, .int, .float, .bool => try out.put(arena, "type", .{ .string = jsonType(t) }),
-        .named => |i| return ref(arena, types[i].name),
-        .array => |item| {
-            try out.put(arena, "type", .{ .string = "array" });
-            try out.put(arena, "items", try typeSchema(arena, types, item.*));
-        },
-        .dict => |value| {
-            try out.put(arena, "type", .{ .string = "object" });
-            try out.put(arena, "additionalProperties", try typeSchema(arena, types, value.*));
-        },
-        .optional => |inner| switch (inner.*) {
-            .named => |i| {
-                var any: std.json.Array = .init(arena);
-                try any.append(try ref(arena, types[i].name));
-                var null_schema: ObjectMap = .empty;
-                try null_schema.put(arena, "type", .{ .string = "null" });
-                try any.append(.{ .object = null_schema });
-                try out.put(arena, "anyOf", .{ .array = any });
-            },
-            else => {
-                var schema = try typeSchema(arena, types, inner.*);
-                var both: std.json.Array = .init(arena);
-                try both.append(schema.object.get("type").?);
-                try both.append(.{ .string = "null" });
-                try schema.object.put(arena, "type", .{ .array = both });
-                return schema;
-            },
-        },
-    }
-    return .{ .object = out };
-}
-
-fn jsonType(t: m.Type) []const u8 {
-    return switch (t) {
-        .bytes => "string",
-        .int => "integer",
-        .float => "number",
-        .bool => "boolean",
-        else => unreachable,
-    };
-}
-
-/// A doc comment as one line, without its constraint lines; null if nothing is left.
-fn description(arena: Allocator, doc: []const []const u8) Allocator.Error!?Value {
-    var kept: std.ArrayList([]const u8) = .empty;
-    for (doc) |line| if (!std.mem.startsWith(u8, line, constraint_prefix)) try kept.append(arena, line);
-    if (kept.items.len == 0) return null;
-    return .{ .string = try std.mem.join(arena, " ", kept.items) };
-}
-
 test "reads structs, unions, docs and every kind of type expression" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
@@ -351,23 +243,6 @@ test "reads structs, unions, docs and every kind of type expression" {
     try std.testing.expectEqual(m.Type.int, fields[1].type.optional.*);
     try std.testing.expectEqual(1, fields[3].type.optional.named);
     try std.testing.expectEqualStrings("slow", types[1].body.@"enum"[1]);
-
-    const json = try std.json.Stringify.valueAlloc(arena, try defs(arena, types), .{});
-    try std.testing.expectEqualStrings(
-        \\{"Thing":{"description":"A thing.","type":"object","properties":{
-    ++
-        \\"name":{"description":"Its name.","type":"string"},
-    ++
-        \\"size":{"type":["integer","null"]},"tags":{"type":"array","items":{"type":"string"}},
-    ++
-        \\"mode":{"anyOf":[{"$ref":"#/$defs/Mode"},{"type":"null"}]},
-    ++
-        \\"extra":{"type":"object","additionalProperties":{"type":"string"}},
-    ++
-        \\"ratio":{"type":["number","null"]}},"required":["name","tags","extra"],"additionalProperties":false},
-    ++
-        \\"Mode":{"enum":["fast","slow"]}}
-    , json);
 }
 
 test "refuses nested types and unions whose cases carry data" {

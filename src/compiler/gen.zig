@@ -4,14 +4,12 @@
 //! and one `machine` value of type `uim.machine.Machine`, the tables the
 //! runtime indexes, the conditions as functions, the Zig types of its types
 //! file (gen_zig.zig) and their C structs (gen_c.zig). All of it is written
-//! from the compiler's form of the machine (machine.zig). `generateHeader` writes the C header of the ABI for the
-//! machine, and `generateJson` the machine's JSON form, for tools that don't
-//! read Ziggy.
+//! from the compiler's form of the machine (machine.zig). `generateHeader`
+//! writes the C header of the ABI for the machine.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
-const Value = std.json.Value;
 const m = @import("machine.zig");
 const load = @import("load.zig");
 const gen_c = @import("gen_c.zig");
@@ -103,133 +101,6 @@ pub fn generateHeader(
         error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
     };
     try out.writeAll(header.written());
-}
-
-/// Writes the JSON form of the machine of `source` to `out`: the machine file
-/// with the same keys in the same order, a `$ref` where it names a type, and
-/// the JSON Schema of every type under `$defs`, last (load.zig). `schema`, if
-/// given, becomes the root's first key, `$schema`. An object or array that
-/// fits on a line of `json_width` characters stays on one line. On
-/// `error.InvalidMachine` the problems are in `diags` and nothing has been
-/// written.
-pub fn generateJson(
-    gpa: Allocator,
-    source: Source,
-    schema: ?[]const u8,
-    out: *Writer,
-    diags: *Diagnostics,
-) Error!void {
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    var root = (try load.loadForm(arena, source.machine, source.types, source.name, diags)).form;
-    if (schema) |ref| {
-        var with_schema: std.json.ObjectMap = .empty;
-        try with_schema.ensureTotalCapacity(arena, root.object.count() + 1);
-        with_schema.putAssumeCapacity("$schema", .{ .string = ref });
-        for (root.object.keys(), root.object.values()) |key, child| with_schema.putAssumeCapacity(key, child);
-        root = .{ .object = with_schema };
-    }
-
-    // Rendered into memory first, so that `WriteFailed` is only ever about `out`.
-    var rendered: Writer.Allocating = .init(arena);
-    writeJson(arena, root, 0, &rendered.writer) catch return error.OutOfMemory;
-    rendered.writer.writeByte('\n') catch return error.OutOfMemory;
-    try out.writeAll(rendered.written());
-}
-
-/// The longest line `generateJson` puts an object or array on.
-pub const json_width = 110;
-
-const JsonError = Writer.Error || Allocator.Error;
-
-/// Writes `v`, whose first line starts at column `indent`.
-fn writeJson(arena: Allocator, v: Value, indent: usize, w: *Writer) JsonError!void {
-    var flat: Writer.Allocating = .init(arena);
-    try writeJsonFlat(v, &flat.writer);
-    const line = flat.written();
-    const fits = indent + (std.unicode.utf8CountCodepoints(line) catch line.len) <= json_width;
-    switch (v) {
-        .object => |obj| if (!fits) {
-            try w.writeAll("{\n");
-            for (obj.keys(), obj.values(), 0..) |key, child, i| {
-                if (i != 0) try w.writeAll(",\n");
-                try w.splatByteAll(' ', indent + 2);
-                try writeJsonString(key, w);
-                try w.writeAll(": ");
-                try writeJson(arena, child, indent + 2, w);
-            }
-            try w.writeByte('\n');
-            try w.splatByteAll(' ', indent);
-            return w.writeByte('}');
-        },
-        .array => |arr| if (!fits) {
-            try w.writeAll("[\n");
-            for (arr.items, 0..) |child, i| {
-                if (i != 0) try w.writeAll(",\n");
-                try w.splatByteAll(' ', indent + 2);
-                try writeJson(arena, child, indent + 2, w);
-            }
-            try w.writeByte('\n');
-            try w.splatByteAll(' ', indent);
-            return w.writeByte(']');
-        },
-        else => {},
-    }
-    try w.writeAll(line);
-}
-
-/// Writes `v` on one line.
-fn writeJsonFlat(v: Value, w: *Writer) Writer.Error!void {
-    switch (v) {
-        .null => try w.writeAll("null"),
-        .bool => |b| try w.writeAll(if (b) "true" else "false"),
-        .integer => |n| try w.print("{d}", .{n}),
-        .float => |f| {
-            // A float keeps a fraction, so that it reads back as a float.
-            var buf: [64]u8 = undefined;
-            const digits = std.fmt.bufPrint(&buf, "{d}", .{f}) catch unreachable;
-            try w.writeAll(digits);
-            if (std.mem.indexOfAny(u8, digits, ".e") == null) try w.writeAll(".0");
-        },
-        .number_string => |s| try w.writeAll(s),
-        .string => |s| try writeJsonString(s, w),
-        .array => |arr| {
-            try w.writeByte('[');
-            for (arr.items, 0..) |child, i| {
-                if (i != 0) try w.writeAll(", ");
-                try writeJsonFlat(child, w);
-            }
-            try w.writeByte(']');
-        },
-        .object => |obj| {
-            try w.writeByte('{');
-            for (obj.keys(), obj.values(), 0..) |key, child, i| {
-                if (i != 0) try w.writeAll(", ");
-                try writeJsonString(key, w);
-                try w.writeAll(": ");
-                try writeJsonFlat(child, w);
-            }
-            try w.writeByte('}');
-        },
-    }
-}
-
-/// Writes `bytes` as a JSON string. Only what JSON requires is escaped.
-fn writeJsonString(bytes: []const u8, w: *Writer) Writer.Error!void {
-    try w.writeByte('"');
-    for (bytes) |c| switch (c) {
-        '"' => try w.writeAll("\\\""),
-        '\\' => try w.writeAll("\\\\"),
-        '\n' => try w.writeAll("\\n"),
-        '\r' => try w.writeAll("\\r"),
-        '\t' => try w.writeAll("\\t"),
-        0x08 => try w.writeAll("\\b"),
-        0x0c => try w.writeAll("\\f"),
-        else => if (c < 0x20) try w.print("\\u{x:0>4}", .{c}) else try w.writeByte(c),
-    };
-    try w.writeByte('"');
 }
 
 /// Writes `machine` as Zig source, unformatted: its enums, its Zig types,
@@ -715,54 +586,6 @@ test "generates a parseable table for a minimal machine" {
     const tables = src[std.mem.indexOf(u8, src, "pub const machine: m.Machine").?..];
     for ([_][]const u8{ ".when", ".holds", ".compare", "m.Type", ".doc" }) |gone|
         try std.testing.expect(std.mem.indexOf(u8, tables, gone) == null);
-}
-
-test "writes the JSON form of a machine, short containers on one line" {
-    const machine =
-        \\// The app.
-        \\.format = "ui-machine/1",
-        \\.start = "Main",
-        \\.state = "State",
-        \\.views = { "Main": .{ .kind = "main", .comment = "a \"quoted\" word", .actions = {} } },
-        \\.operations = {},
-    ;
-    const types =
-        \\$ = any
-        \\
-        \\/// What the conditions read.
-        \\struct State {
-        \\    name: bytes,
-        \\    /// constraint: minimum 0
-        \\    count: ?int,
-        \\}
-    ;
-    const expected =
-        \\{
-        \\  "$schema": "ui-machine.schema.json",
-        \\  "format": "ui-machine/1",
-        \\  "start": "Main",
-        \\  "state": {"$ref": "#/$defs/State"},
-        \\  "views": {"Main": {"kind": "main", "comment": "a \"quoted\" word", "actions": {}}},
-        \\  "operations": {},
-        \\  "$defs": {
-        \\    "State": {
-        \\      "description": "What the conditions read.",
-        \\      "type": "object",
-        \\      "properties": {"name": {"type": "string"}, "count": {"type": ["integer", "null"]}},
-        \\      "required": ["name"],
-        \\      "additionalProperties": false
-        \\    }
-        \\  }
-        \\}
-        \\
-    ;
-    var diags: Diagnostics = .init(std.testing.allocator);
-    defer diags.deinit();
-    var out: Writer.Allocating = .init(std.testing.allocator);
-    defer out.deinit();
-    const source: Source = .{ .machine = machine, .types = types, .name = "test.ziggy" };
-    try generateJson(std.testing.allocator, source, "ui-machine.schema.json", &out.writer, &diags);
-    try std.testing.expectEqualStrings(expected, out.written());
 }
 
 test "the Zig types point to a type that holds itself and refuse the name types" {
