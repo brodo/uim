@@ -87,62 +87,62 @@ pub const Label = struct { key: []const u8, value: []const u8 };
 
 pub const actions = struct {
     pub const machine: uim.Machine = .{
-        .start = .to("Home"),
+        .start = .to(.Home),
         .state = State,
         .conditions = conditions,
-        .notifications = &.{.{ .name = "watcher", .type = Watcher }},
-        .forms = &.{.{ .name = "F", .type = FFields }},
+        .notifications = &.{.{ .name = .watcher, .type = Watcher }},
+        .forms = &.{.{ .name = .F, .type = FFields }},
         .global = &.{
-            .{ .name = "g", .do = .to("Op.A") },
-            .{ .name = "guarded", .do = .to("Op.A") },
+            .{ .name = .g, .do = .to(.@"Op.A") },
+            .{ .name = .guarded, .do = .to(.@"Op.A") },
         },
         .views = &.{
             .{
-                .name = "Home",
+                .name = .Home,
                 .kind = .main,
                 .global = true,
                 .actions = &.{
-                    .{ .name = "guarded", .do = .to("Op.A"), .when = "ok" },
-                    .{ .name = "notHere", .do = .to("Op.A"), .when = "notViewIsHome" },
-                    .{ .name = "typed", .do = .to("R"), .payload = N },
-                    .{ .name = "withParams", .do = .to("D"), .payload = X, .params = .of(.{ .mode = "squash" }) },
-                    .{ .name = "constant", .do = .to("ByMode"), .params = .of(.{ .mode = "squash" }) },
-                    .{ .name = "byMode", .do = .to("ByMode"), .payload = Mode },
-                    .{ .name = "override", .do = .to("Op.A"), .then = .to("D") },
+                    .{ .name = .guarded, .do = .to(.@"Op.A"), .when = .ok },
+                    .{ .name = .notHere, .do = .to(.@"Op.A"), .when = .notViewIsHome },
+                    .{ .name = .typed, .do = .to(.R), .payload = N },
+                    .{ .name = .withParams, .do = .to(.D), .payload = X, .params = .of(.{ .mode = "squash" }) },
+                    .{ .name = .constant, .do = .to(.ByMode), .params = .of(.{ .mode = "squash" }) },
+                    .{ .name = .byMode, .do = .to(.ByMode), .payload = Mode },
+                    .{ .name = .override, .do = .to(.@"Op.A"), .then = .to(.D) },
                 },
             },
             .{
-                .name = "D",
+                .name = .D,
                 .kind = .dialog,
-                .form = "F",
+                .form = .F,
                 .params = ModeX,
                 .actions = &.{
-                    .{ .name = "submit", .do = .to("Op.A"), .valid_form = true },
-                    .{ .name = "close", .do = .back },
-                    .{ .name = "onX", .do = .to("Home"), .when = "hasParamsXInModeX" },
-                    .{ .name = "again", .do = .replace("D") },
-                    .{ .name = "fresh", .do = .replace("D"), .params = .of(.{ .x = null }) },
+                    .{ .name = .submit, .do = .to(.@"Op.A"), .valid_form = true },
+                    .{ .name = .close, .do = .back },
+                    .{ .name = .onX, .do = .to(.Home), .when = .hasParamsXInModeX },
+                    .{ .name = .again, .do = .replace(.D) },
+                    .{ .name = .fresh, .do = .replace(.D), .params = .of(.{ .x = null }) },
                 },
             },
             .{
-                .name = "Big",
+                .name = .Big,
                 .kind = .main,
             },
             .{
-                .name = "Small",
+                .name = .Small,
                 .kind = .main,
             },
         },
         .routes = &.{
-            .{ .name = "R", .cases = &.{
-                .{ .when = "payloadNAbove10", .do = .to("Big") },
-            }, .otherwise = .to("Small") },
-            .{ .name = "ByMode", .cases = &.{
-                .{ .when = "hasPayloadMode", .do = .to("Big") },
-            }, .otherwise = .to("Small") },
+            .{ .name = .R, .cases = &.{
+                .{ .when = .payloadNAbove10, .do = .to(.Big) },
+            }, .otherwise = .to(.Small) },
+            .{ .name = .ByMode, .cases = &.{
+                .{ .when = .hasPayloadMode, .do = .to(.Big) },
+            }, .otherwise = .to(.Small) },
         },
         .operations = &.{
-            .{ .name = "Op.A", .then = .back, .params = Mode },
+            .{ .name = .@"Op.A", .then = .back, .params = Mode },
         },
     };
 
@@ -183,23 +183,23 @@ pub const actions = struct {
 
 pub const bare = struct {
     pub const machine: uim.Machine = .{
-        .start = .to("Home"),
+        .start = .to(.Home),
         .state = Bare,
         .conditions = conditions,
         .views = &.{
             .{
-                .name = "Home",
+                .name = .Home,
                 .kind = .main,
                 .actions = &.{
-                    .{ .name = "open", .do = .to("Dlg") },
-                    .{ .name = "quit", .do = .quit },
+                    .{ .name = .open, .do = .to(.Dlg) },
+                    .{ .name = .quit, .do = .quit },
                 },
             },
             .{
-                .name = "Dlg",
+                .name = .Dlg,
                 .kind = .dialog,
                 .actions = &.{
-                    .{ .name = "close", .do = .back },
+                    .{ .name = .close, .do = .back },
                 },
             },
         },
@@ -216,42 +216,42 @@ pub const bare = struct {
 
 pub const error_data = struct {
     pub const machine: uim.Machine = .{
-        .start = .to("Home"),
+        .start = .to(.Home),
         .state = State,
         .conditions = conditions,
-        .errors = &.{.{ .name = "*", .do = .to("Err") }},
-        .error_data = &.{ .{ .name = "E.Conflict", .type = Conflict }, .{ .name = "E.Lost", .type = Done } },
-        .notifications = &.{.{ .name = "watcher", .type = Watcher }},
-        .forms = &.{.{ .name = "F", .type = FFields }},
+        .errors = &.{.{ .name = .any, .do = .to(.Err) }},
+        .error_data = &.{ .{ .name = .@"E.Conflict", .type = Conflict }, .{ .name = .@"E.Lost", .type = Done } },
+        .notifications = &.{.{ .name = .watcher, .type = Watcher }},
+        .forms = &.{.{ .name = .F, .type = FFields }},
         .views = &.{
             .{
-                .name = "Home",
+                .name = .Home,
                 .kind = .main,
                 .actions = &.{
-                    .{ .name = "go", .do = .to("Op.Go") },
+                    .{ .name = .go, .do = .to(.@"Op.Go") },
                 },
             },
             .{
-                .name = "Conflicts",
+                .name = .Conflicts,
                 .kind = .dialog,
                 .actions = &.{
-                    .{ .name = "close", .do = .back },
+                    .{ .name = .close, .do = .back },
                 },
             },
             .{
-                .name = "Err",
+                .name = .Err,
                 .kind = .dialog,
                 .actions = &.{
-                    .{ .name = "close", .do = .back },
+                    .{ .name = .close, .do = .back },
                 },
             },
         },
         .operations = &.{
-            .{ .name = "Op.Go", .then = .stay, .errors = &.{.{ .name = "E.Conflict", .do = .to("Conflicts") }} },
-            .{ .name = "Op.Bg", .then = .stay },
+            .{ .name = .@"Op.Go", .then = .stay, .errors = &.{.{ .name = .@"E.Conflict", .do = .to(.Conflicts) }} },
+            .{ .name = .@"Op.Bg", .then = .stay },
         },
         .tasks = &.{
-            .{ .name = "Tick", .op = "Op.Bg" },
+            .{ .name = .Tick, .op = .@"Op.Bg" },
         },
     };
 
@@ -266,23 +266,23 @@ pub const error_data = struct {
 
 pub const error_loop = struct {
     pub const machine: uim.Machine = .{
-        .start = .to("Home"),
+        .start = .to(.Home),
         .state = State,
         .conditions = conditions,
-        .errors = &.{.{ .name = "*", .do = .to("Op.A") }},
-        .notifications = &.{.{ .name = "watcher", .type = Watcher }},
-        .forms = &.{.{ .name = "F", .type = FFields }},
+        .errors = &.{.{ .name = .any, .do = .to(.@"Op.A") }},
+        .notifications = &.{.{ .name = .watcher, .type = Watcher }},
+        .forms = &.{.{ .name = .F, .type = FFields }},
         .views = &.{
             .{
-                .name = "Home",
+                .name = .Home,
                 .kind = .main,
                 .actions = &.{
-                    .{ .name = "go", .do = .to("Op.A") },
+                    .{ .name = .go, .do = .to(.@"Op.A") },
                 },
             },
         },
         .operations = &.{
-            .{ .name = "Op.A", .then = .stay },
+            .{ .name = .@"Op.A", .then = .stay },
         },
     };
 
@@ -297,18 +297,18 @@ pub const error_loop = struct {
 
 pub const form = struct {
     pub const machine: uim.Machine = .{
-        .start = .to("Home"),
+        .start = .to(.Home),
         .state = State,
         .conditions = conditions,
-        .notifications = &.{.{ .name = "watcher", .type = Watcher }},
-        .forms = &.{.{ .name = "F", .type = FFields }},
+        .notifications = &.{.{ .name = .watcher, .type = Watcher }},
+        .forms = &.{.{ .name = .F, .type = FFields }},
         .views = &.{
             .{
-                .name = "Home",
+                .name = .Home,
                 .kind = .main,
-                .form = "F",
+                .form = .F,
                 .actions = &.{
-                    .{ .name = "q", .do = .quit },
+                    .{ .name = .q, .do = .quit },
                 },
             },
         },
@@ -325,26 +325,26 @@ pub const form = struct {
 
 pub const lists = struct {
     pub const machine: uim.Machine = .{
-        .start = .to("Home"),
+        .start = .to(.Home),
         .state = State,
         .conditions = conditions,
-        .notifications = &.{.{ .name = "watcher", .type = Watcher }},
-        .forms = &.{.{ .name = "F", .type = FFields }},
+        .notifications = &.{.{ .name = .watcher, .type = Watcher }},
+        .forms = &.{.{ .name = .F, .type = FFields }},
         .views = &.{
             .{
-                .name = "Home",
+                .name = .Home,
                 .kind = .main,
-                .lists = &.{ .{ .name = "rows", .type = Row }, .{ .name = "cols", .type = Row } },
+                .lists = &.{ .{ .name = .rows, .type = Row }, .{ .name = .cols, .type = Row } },
                 .actions = &.{
-                    .{ .name = "open", .do = .to("Dlg") },
+                    .{ .name = .open, .do = .to(.Dlg) },
                 },
             },
             .{
-                .name = "Dlg",
+                .name = .Dlg,
                 .kind = .dialog,
-                .lists = &.{.{ .name = "others", .type = Row }},
+                .lists = &.{.{ .name = .others, .type = Row }},
                 .actions = &.{
-                    .{ .name = "close", .do = .back },
+                    .{ .name = .close, .do = .back },
                 },
             },
         },
@@ -361,24 +361,24 @@ pub const lists = struct {
 
 pub const loop = struct {
     pub const machine: uim.Machine = .{
-        .start = .to("Home"),
+        .start = .to(.Home),
         .state = State,
         .conditions = conditions,
-        .notifications = &.{.{ .name = "watcher", .type = Watcher }},
-        .forms = &.{.{ .name = "F", .type = FFields }},
+        .notifications = &.{.{ .name = .watcher, .type = Watcher }},
+        .forms = &.{.{ .name = .F, .type = FFields }},
         .views = &.{
             .{
-                .name = "Home",
+                .name = .Home,
                 .kind = .main,
                 .actions = &.{
-                    .{ .name = "loop", .do = .to("R") },
+                    .{ .name = .loop, .do = .to(.R) },
                 },
             },
         },
         .routes = &.{
-            .{ .name = "R", .cases = &.{
-                .{ .when = "ok", .do = .to("R") },
-            }, .otherwise = .to("Home") },
+            .{ .name = .R, .cases = &.{
+                .{ .when = .ok, .do = .to(.R) },
+            }, .otherwise = .to(.Home) },
         },
     };
 
@@ -397,57 +397,57 @@ pub const loop = struct {
 
 pub const modes = struct {
     pub const machine: uim.Machine = .{
-        .start = .to("Home"),
+        .start = .to(.Home),
         .state = State,
         .conditions = conditions,
-        .errors = &.{.{ .name = "*", .do = .to("Err") }},
-        .notifications = &.{.{ .name = "watcher", .type = Watcher }},
-        .forms = &.{.{ .name = "F", .type = FFields }},
+        .errors = &.{.{ .name = .any, .do = .to(.Err) }},
+        .notifications = &.{.{ .name = .watcher, .type = Watcher }},
+        .forms = &.{.{ .name = .F, .type = FFields }},
         .views = &.{
             .{
-                .name = "Home",
+                .name = .Home,
                 .kind = .main,
                 .actions = &.{
-                    .{ .name = "load", .do = .to("Op.Load"), .payload = MaybeN },
-                    .{ .name = "save", .do = .to("Op.Save") },
-                    .{ .name = "maybeSave", .do = .to("R") },
-                    .{ .name = "loadThenSave", .do = .to("Op.Load"), .then = .to("Op.Save") },
-                    .{ .name = "open", .do = .to("Dlg") },
-                    .{ .name = "quit", .do = .quit },
+                    .{ .name = .load, .do = .to(.@"Op.Load"), .payload = MaybeN },
+                    .{ .name = .save, .do = .to(.@"Op.Save") },
+                    .{ .name = .maybeSave, .do = .to(.R) },
+                    .{ .name = .loadThenSave, .do = .to(.@"Op.Load"), .then = .to(.@"Op.Save") },
+                    .{ .name = .open, .do = .to(.Dlg) },
+                    .{ .name = .quit, .do = .quit },
                 },
             },
             .{
-                .name = "Dlg",
+                .name = .Dlg,
                 .kind = .dialog,
                 .actions = &.{
-                    .{ .name = "push", .do = .to("Op.Push") },
-                    .{ .name = "close", .do = .back },
+                    .{ .name = .push, .do = .to(.@"Op.Push") },
+                    .{ .name = .close, .do = .back },
                 },
             },
             .{
-                .name = "Other",
+                .name = .Other,
                 .kind = .main,
                 .actions = &.{
-                    .{ .name = "home", .do = .to("Home") },
+                    .{ .name = .home, .do = .to(.Home) },
                 },
             },
             .{
-                .name = "Err",
+                .name = .Err,
                 .kind = .dialog,
                 .actions = &.{
-                    .{ .name = "close", .do = .back },
+                    .{ .name = .close, .do = .back },
                 },
             },
         },
         .routes = &.{
-            .{ .name = "R", .cases = &.{
-                .{ .when = "ok", .do = .to("Other") },
-            }, .otherwise = .to("Op.Save") },
+            .{ .name = .R, .cases = &.{
+                .{ .when = .ok, .do = .to(.Other) },
+            }, .otherwise = .to(.@"Op.Save") },
         },
         .operations = &.{
-            .{ .name = "Op.Load", .then = .stay, .mode = .concurrent, .result = MaybeN },
-            .{ .name = "Op.Push", .then = .back, .mode = .detached, .cancellable = true },
-            .{ .name = "Op.Save", .then = .to("Other") },
+            .{ .name = .@"Op.Load", .then = .stay, .mode = .concurrent, .result = MaybeN },
+            .{ .name = .@"Op.Push", .then = .back, .mode = .detached, .cancellable = true },
+            .{ .name = .@"Op.Save", .then = .to(.Other) },
         },
     };
 
@@ -466,83 +466,83 @@ pub const modes = struct {
 
 pub const navigation = struct {
     pub const machine: uim.Machine = .{
-        .start = .to("Home"),
+        .start = .to(.Home),
         .state = State,
         .conditions = conditions,
-        .errors = &.{.{ .name = "*", .do = .to("Err") }},
-        .notifications = &.{.{ .name = "watcher", .type = Watcher }},
-        .forms = &.{.{ .name = "F", .type = FFields }},
+        .errors = &.{.{ .name = .any, .do = .to(.Err) }},
+        .notifications = &.{.{ .name = .watcher, .type = Watcher }},
+        .forms = &.{.{ .name = .F, .type = FFields }},
         .views = &.{
             .{
-                .name = "Home",
+                .name = .Home,
                 .kind = .main,
                 .actions = &.{
-                    .{ .name = "open", .do = .to("Dlg") },
-                    .{ .name = "menu", .do = .to("Menu") },
-                    .{ .name = "fold", .do = .to("Fold") },
-                    .{ .name = "other", .do = .to("Other") },
+                    .{ .name = .open, .do = .to(.Dlg) },
+                    .{ .name = .menu, .do = .to(.Menu) },
+                    .{ .name = .fold, .do = .to(.Fold) },
+                    .{ .name = .other, .do = .to(.Other) },
                 },
             },
             .{
-                .name = "Other",
+                .name = .Other,
                 .kind = .main,
                 .actions = &.{
-                    .{ .name = "home", .do = .to("Home") },
+                    .{ .name = .home, .do = .to(.Home) },
                 },
             },
             .{
-                .name = "Dlg",
+                .name = .Dlg,
                 .kind = .dialog,
                 .actions = &.{
-                    .{ .name = "inner", .do = .to("Dlg2") },
-                    .{ .name = "close", .do = .back },
-                    .{ .name = "run", .do = .to("Op.Done") },
-                    .{ .name = "fail", .do = .to("Op.Fails") },
+                    .{ .name = .inner, .do = .to(.Dlg2) },
+                    .{ .name = .close, .do = .back },
+                    .{ .name = .run, .do = .to(.@"Op.Done") },
+                    .{ .name = .fail, .do = .to(.@"Op.Fails") },
                 },
             },
             .{
-                .name = "Dlg2",
+                .name = .Dlg2,
                 .kind = .dialog,
                 .actions = &.{
-                    .{ .name = "close", .do = .back },
-                    .{ .name = "home", .do = .home },
+                    .{ .name = .close, .do = .back },
+                    .{ .name = .home, .do = .home },
                 },
             },
             .{
-                .name = "Fold",
+                .name = .Fold,
                 .kind = .foldout,
                 .actions = &.{
-                    .{ .name = "menu", .do = .to("Menu") },
-                    .{ .name = "dlg", .do = .to("Dlg") },
-                    .{ .name = "close", .do = .back },
+                    .{ .name = .menu, .do = .to(.Menu) },
+                    .{ .name = .dlg, .do = .to(.Dlg) },
+                    .{ .name = .close, .do = .back },
                 },
             },
             .{
-                .name = "Menu",
+                .name = .Menu,
                 .kind = .menu,
                 .actions = &.{
-                    .{ .name = "close", .do = .back },
-                    .{ .name = "fold", .do = .to("Fold") },
+                    .{ .name = .close, .do = .back },
+                    .{ .name = .fold, .do = .to(.Fold) },
                 },
             },
             .{
-                .name = "Err",
+                .name = .Err,
                 .kind = .dialog,
                 .actions = &.{
-                    .{ .name = "close", .do = .back },
+                    .{ .name = .close, .do = .back },
                 },
             },
             .{
-                .name = "Swap",
+                .name = .Swap,
                 .kind = .dialog,
                 .actions = &.{
-                    .{ .name = "close", .do = .back },
+                    .{ .name = .close, .do = .back },
                 },
             },
         },
         .operations = &.{
-            .{ .name = "Op.Done", .then = .back },
-            .{ .name = "Op.Fails", .then = .stay, .errors = &.{ .{ .name = "E.Swap", .do = .replace("Swap") }, .{ .name = "E.Stay", .do = .stay } } },
+            .{ .name = .@"Op.Done", .then = .back },
+            .{ .name = .@"Op.Fails", .then = .stay, .errors = &.{ .{ .name = .@"E.Swap", .do = .replace(.Swap) }, .{ .name = .@"E.Stay", .do = .stay } } },
         },
     };
 
@@ -557,18 +557,18 @@ pub const navigation = struct {
 
 pub const no_ground = struct {
     pub const machine: uim.Machine = .{
-        .start = .to("Home"),
+        .start = .to(.Home),
         .state = State,
         .conditions = conditions,
-        .notifications = &.{.{ .name = "watcher", .type = Watcher }},
-        .forms = &.{.{ .name = "F", .type = FFields }},
+        .notifications = &.{.{ .name = .watcher, .type = Watcher }},
+        .forms = &.{.{ .name = .F, .type = FFields }},
         .views = &.{
             .{
-                .name = "Home",
+                .name = .Home,
                 .kind = .dialog,
-                .requires = .{ .holds = "ok", .otherwise = .back },
+                .requires = .{ .holds = .ok, .otherwise = .back },
                 .actions = &.{
-                    .{ .name = "x", .do = .stay },
+                    .{ .name = .x, .do = .stay },
                 },
             },
         },
@@ -589,17 +589,17 @@ pub const no_ground = struct {
 
 pub const quit = struct {
     pub const machine: uim.Machine = .{
-        .start = .to("Home"),
+        .start = .to(.Home),
         .state = State,
         .conditions = conditions,
-        .notifications = &.{.{ .name = "watcher", .type = Watcher }},
-        .forms = &.{.{ .name = "F", .type = FFields }},
+        .notifications = &.{.{ .name = .watcher, .type = Watcher }},
+        .forms = &.{.{ .name = .F, .type = FFields }},
         .views = &.{
             .{
-                .name = "Home",
+                .name = .Home,
                 .kind = .main,
                 .actions = &.{
-                    .{ .name = "q", .do = .quit },
+                    .{ .name = .q, .do = .quit },
                 },
             },
         },
@@ -616,43 +616,43 @@ pub const quit = struct {
 
 pub const requests = struct {
     pub const machine: uim.Machine = .{
-        .start = .to("Home"),
+        .start = .to(.Home),
         .state = State,
         .conditions = conditions,
-        .errors = &.{.{ .name = "*", .do = .to("Err") }},
-        .notifications = &.{.{ .name = "watcher", .type = Watcher }},
-        .forms = &.{.{ .name = "F", .type = FFields }},
+        .errors = &.{.{ .name = .any, .do = .to(.Err) }},
+        .notifications = &.{.{ .name = .watcher, .type = Watcher }},
+        .forms = &.{.{ .name = .F, .type = FFields }},
         .views = &.{
             .{
-                .name = "Home",
+                .name = .Home,
                 .kind = .main,
                 .view_model = Named,
                 .actions = &.{
-                    .{ .name = "run", .do = .to("Op.A") },
-                    .{ .name = "pure", .do = .to("Op.P") },
-                    .{ .name = "check", .do = .to("Op.Check") },
-                    .{ .name = "guarded", .do = .to("Op.A"), .when = "ok" },
+                    .{ .name = .run, .do = .to(.@"Op.A") },
+                    .{ .name = .pure, .do = .to(.@"Op.P") },
+                    .{ .name = .check, .do = .to(.@"Op.Check") },
+                    .{ .name = .guarded, .do = .to(.@"Op.A"), .when = .ok },
                 },
             },
             .{
-                .name = "Err",
+                .name = .Err,
                 .kind = .dialog,
                 .actions = &.{
-                    .{ .name = "close", .do = .back },
+                    .{ .name = .close, .do = .back },
                 },
             },
             .{
-                .name = "Done",
+                .name = .Done,
                 .kind = .main,
                 .actions = &.{
-                    .{ .name = "home", .do = .to("Home") },
+                    .{ .name = .home, .do = .to(.Home) },
                 },
             },
         },
         .operations = &.{
-            .{ .name = "Op.A", .then = .to("Done") },
-            .{ .name = "Op.P", .then = .to("Done") },
-            .{ .name = "Op.Check", .then = .to("Done"), .errors = &.{.{ .name = "Form.Invalid", .do = .stay }} },
+            .{ .name = .@"Op.A", .then = .to(.Done) },
+            .{ .name = .@"Op.P", .then = .to(.Done) },
+            .{ .name = .@"Op.Check", .then = .to(.Done), .errors = &.{.{ .name = .@"Form.Invalid", .do = .stay }} },
         },
     };
 
@@ -671,49 +671,49 @@ pub const requests = struct {
 
 pub const requires = struct {
     pub const machine: uim.Machine = .{
-        .start = .to("Home"),
+        .start = .to(.Home),
         .state = State,
         .conditions = conditions,
-        .notifications = &.{.{ .name = "watcher", .type = Watcher }},
-        .forms = &.{.{ .name = "F", .type = FFields }},
+        .notifications = &.{.{ .name = .watcher, .type = Watcher }},
+        .forms = &.{.{ .name = .F, .type = FFields }},
         .views = &.{
             .{
-                .name = "Home",
+                .name = .Home,
                 .kind = .main,
                 .actions = &.{
-                    .{ .name = "extra", .do = .to("Extra") },
-                    .{ .name = "ask", .do = .to("Ask") },
+                    .{ .name = .extra, .do = .to(.Extra) },
+                    .{ .name = .ask, .do = .to(.Ask) },
                 },
             },
             .{
-                .name = "Extra",
+                .name = .Extra,
                 .kind = .main,
-                .requires = .{ .holds = "ok", .otherwise = .to("Home") },
+                .requires = .{ .holds = .ok, .otherwise = .to(.Home) },
                 .actions = &.{
-                    .{ .name = "ask", .do = .to("Ask") },
-                    .{ .name = "run", .do = .to("Op.Slow") },
+                    .{ .name = .ask, .do = .to(.Ask) },
+                    .{ .name = .run, .do = .to(.@"Op.Slow") },
                 },
             },
             .{
-                .name = "Ask",
+                .name = .Ask,
                 .kind = .dialog,
-                .requires = .{ .holds = "ok", .otherwise = .back },
+                .requires = .{ .holds = .ok, .otherwise = .back },
                 .actions = &.{
-                    .{ .name = "close", .do = .back },
-                    .{ .name = "more", .do = .to("More") },
+                    .{ .name = .close, .do = .back },
+                    .{ .name = .more, .do = .to(.More) },
                 },
             },
             .{
-                .name = "More",
+                .name = .More,
                 .kind = .dialog,
-                .requires = .{ .holds = "ok", .otherwise = .home },
+                .requires = .{ .holds = .ok, .otherwise = .home },
                 .actions = &.{
-                    .{ .name = "close", .do = .back },
+                    .{ .name = .close, .do = .back },
                 },
             },
         },
         .operations = &.{
-            .{ .name = "Op.Slow", .then = .stay },
+            .{ .name = .@"Op.Slow", .then = .stay },
         },
     };
 
@@ -732,40 +732,40 @@ pub const requires = struct {
 
 pub const revisions = struct {
     pub const machine: uim.Machine = .{
-        .start = .to("Home"),
+        .start = .to(.Home),
         .state = State,
         .conditions = conditions,
-        .notifications = &.{.{ .name = "watcher", .type = Watcher }},
-        .forms = &.{.{ .name = "F", .type = FFields }},
+        .notifications = &.{.{ .name = .watcher, .type = Watcher }},
+        .forms = &.{.{ .name = .F, .type = FFields }},
         .views = &.{
             .{
-                .name = "Home",
+                .name = .Home,
                 .kind = .main,
                 .actions = &.{
-                    .{ .name = "open", .do = .to("Ask") },
+                    .{ .name = .open, .do = .to(.Ask) },
                 },
             },
             .{
-                .name = "Ask",
+                .name = .Ask,
                 .kind = .dialog,
-                .form = "F",
+                .form = .F,
                 .actions = &.{
-                    .{ .name = "submit", .do = .to("Op.A") },
-                    .{ .name = "cancel", .do = .back },
+                    .{ .name = .submit, .do = .to(.@"Op.A") },
+                    .{ .name = .cancel, .do = .back },
                 },
             },
             .{
-                .name = "Sure",
+                .name = .Sure,
                 .kind = .dialog,
                 .actions = &.{
-                    .{ .name = "submit", .do = .to("Op.B") },
-                    .{ .name = "cancel", .do = .back },
+                    .{ .name = .submit, .do = .to(.@"Op.B") },
+                    .{ .name = .cancel, .do = .back },
                 },
             },
         },
         .operations = &.{
-            .{ .name = "Op.A", .then = .to("Sure") },
-            .{ .name = "Op.B", .then = .home },
+            .{ .name = .@"Op.A", .then = .to(.Sure) },
+            .{ .name = .@"Op.B", .then = .home },
         },
     };
 
@@ -780,24 +780,24 @@ pub const revisions = struct {
 
 pub const subjects = struct {
     pub const machine: uim.Machine = .{
-        .start = .to("Home"),
+        .start = .to(.Home),
         .state = State,
         .conditions = conditions,
-        .notifications = &.{.{ .name = "watcher", .type = Watcher }},
-        .forms = &.{.{ .name = "F", .type = FFields }},
+        .notifications = &.{.{ .name = .watcher, .type = Watcher }},
+        .forms = &.{.{ .name = .F, .type = FFields }},
         .views = &.{
             .{
-                .name = "Home",
+                .name = .Home,
                 .kind = .main,
                 .actions = &.{
-                    .{ .name = "named", .do = .to("Op.Named") },
-                    .{ .name = "bare", .do = .to("Op.Bare") },
+                    .{ .name = .named, .do = .to(.@"Op.Named") },
+                    .{ .name = .bare, .do = .to(.@"Op.Bare") },
                 },
             },
         },
         .operations = &.{
-            .{ .name = "Op.Named", .then = .stay, .subject = Repo },
-            .{ .name = "Op.Bare", .then = .stay },
+            .{ .name = .@"Op.Named", .then = .stay, .subject = Repo },
+            .{ .name = .@"Op.Bare", .then = .stay },
         },
     };
 
@@ -812,40 +812,40 @@ pub const subjects = struct {
 
 pub const tasks = struct {
     pub const machine: uim.Machine = .{
-        .start = .to("Home"),
+        .start = .to(.Home),
         .state = State,
         .conditions = conditions,
-        .errors = &.{ .{ .name = "Cancelled", .do = .stay }, .{ .name = "*", .do = .to("Err") } },
-        .notifications = &.{.{ .name = "watcher", .type = Watcher }},
-        .forms = &.{.{ .name = "F", .type = FFields }},
+        .errors = &.{ .{ .name = .Cancelled, .do = .stay }, .{ .name = .any, .do = .to(.Err) } },
+        .notifications = &.{.{ .name = .watcher, .type = Watcher }},
+        .forms = &.{.{ .name = .F, .type = FFields }},
         .views = &.{
             .{
-                .name = "Home",
+                .name = .Home,
                 .kind = .main,
                 .actions = &.{
-                    .{ .name = "run", .do = .to("Op.A") },
-                    .{ .name = "slow", .do = .to("Op.Slow") },
+                    .{ .name = .run, .do = .to(.@"Op.A") },
+                    .{ .name = .slow, .do = .to(.@"Op.Slow") },
                 },
             },
             .{
-                .name = "Err",
+                .name = .Err,
                 .kind = .dialog,
                 .actions = &.{
-                    .{ .name = "close", .do = .back },
+                    .{ .name = .close, .do = .back },
                 },
             },
             .{
-                .name = "Elsewhere",
+                .name = .Elsewhere,
                 .kind = .main,
             },
         },
         .operations = &.{
-            .{ .name = "Op.A", .then = .to("Elsewhere"), .request = OpRequest, .result = Done },
-            .{ .name = "Op.Slow", .then = .to("Elsewhere"), .cancellable = true, .progress = Percent },
-            .{ .name = "Op.Bg", .then = .to("Elsewhere") },
+            .{ .name = .@"Op.A", .then = .to(.Elsewhere), .request = OpRequest, .result = Done },
+            .{ .name = .@"Op.Slow", .then = .to(.Elsewhere), .cancellable = true, .progress = Percent },
+            .{ .name = .@"Op.Bg", .then = .to(.Elsewhere) },
         },
         .tasks = &.{
-            .{ .name = "Tick", .op = "Op.Bg", .when = "ok" },
+            .{ .name = .Tick, .op = .@"Op.Bg", .when = .ok },
         },
     };
 
@@ -864,22 +864,22 @@ pub const tasks = struct {
 
 pub const unrouted = struct {
     pub const machine: uim.Machine = .{
-        .start = .to("Home"),
+        .start = .to(.Home),
         .state = State,
         .conditions = conditions,
-        .notifications = &.{.{ .name = "watcher", .type = Watcher }},
-        .forms = &.{.{ .name = "F", .type = FFields }},
+        .notifications = &.{.{ .name = .watcher, .type = Watcher }},
+        .forms = &.{.{ .name = .F, .type = FFields }},
         .views = &.{
             .{
-                .name = "Home",
+                .name = .Home,
                 .kind = .main,
                 .actions = &.{
-                    .{ .name = "a", .do = .to("Op.X") },
+                    .{ .name = .a, .do = .to(.@"Op.X") },
                 },
             },
         },
         .operations = &.{
-            .{ .name = "Op.X", .then = .back },
+            .{ .name = .@"Op.X", .then = .back },
         },
     };
 
@@ -894,25 +894,25 @@ pub const unrouted = struct {
 
 pub const view_models = struct {
     pub const machine: uim.Machine = .{
-        .start = .to("Home"),
+        .start = .to(.Home),
         .state = State,
         .conditions = conditions,
-        .notifications = &.{.{ .name = "watcher", .type = Watcher }},
-        .forms = &.{.{ .name = "F", .type = FFields }},
+        .notifications = &.{.{ .name = .watcher, .type = Watcher }},
+        .forms = &.{.{ .name = .F, .type = FFields }},
         .views = &.{
             .{
-                .name = "Home",
+                .name = .Home,
                 .kind = .main,
                 .view_model = Named,
                 .actions = &.{
-                    .{ .name = "open", .do = .to("Bare") },
+                    .{ .name = .open, .do = .to(.Bare) },
                 },
             },
             .{
-                .name = "Bare",
+                .name = .Bare,
                 .kind = .dialog,
                 .actions = &.{
-                    .{ .name = "close", .do = .back },
+                    .{ .name = .close, .do = .back },
                 },
             },
         },

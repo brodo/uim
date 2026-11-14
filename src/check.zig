@@ -59,30 +59,30 @@ fn Checker(comptime Context: type) type {
 
             var names: []const []const u8 = &.{};
             for (.{ "views", "routes", "operations" }) |kind| for (@field(d, kind)) |item| {
-                if (contains(names, item.name)) return say(kind ++ "." ++ item.name, "the name is already defined", .{});
-                names = names ++ .{item.name};
+                if (contains(names, @tagName(item.name))) return say(kind ++ "." ++ @tagName(item.name), "the name is already defined", .{});
+                names = names ++ .{@tagName(item.name)};
             };
             var tasks: []const []const u8 = &.{};
             for (d.tasks) |task| {
-                if (contains(names, task.name) or contains(tasks, task.name))
-                    return say("tasks." ++ task.name, "the name is already defined", .{});
-                tasks = tasks ++ .{task.name};
-                if (c.condition("tasks." ++ task.name, task.when)) |p| return p;
+                if (contains(names, @tagName(task.name)) or contains(tasks, @tagName(task.name)))
+                    return say("tasks." ++ @tagName(task.name), "the name is already defined", .{});
+                tasks = tasks ++ .{@tagName(task.name)};
+                if (c.condition("tasks." ++ @tagName(task.name), task.when)) |p| return p;
             }
             if (unique("error_data", d.error_data)) |p| return p;
             if (unique("notifications", d.notifications)) |p| return p;
             if (unique("forms", d.forms)) |p| return p;
-            for (d.error_data) |e| if (contains(&own_errors, e.name))
-                return say("error_data." ++ e.name, "the runtime raises this error itself, without data", .{});
+            for (d.error_data) |e| if (contains(&own_errors, @tagName(e.name)))
+                return say("error_data." ++ @tagName(e.name), "the runtime raises this error itself, without data", .{});
             for (d.forms) |f| {
-                if (!contains(form_names, f.name))
-                    return say("forms." ++ f.name, "the form is not a field of the state's forms", .{});
-                if (@typeInfo(f.type) != .@"struct") return say("forms." ++ f.name, "the fields of a form are a struct", .{});
+                if (!contains(form_names, @tagName(f.name)))
+                    return say("forms." ++ @tagName(f.name), "the form is not a field of the state's forms", .{});
+                if (@typeInfo(f.type) != .@"struct") return say("forms." ++ @tagName(f.name), "the fields of a form are a struct", .{});
             }
 
             if (c.actions("global", d.global, false, true)) |p| return p;
             for (d.views) |v| {
-                const at = "views." ++ v.name;
+                const at = "views." ++ @tagName(v.name);
                 if (v.kind != .main and v.actions.len == 0 and !(v.global and d.global.len != 0))
                     return say(at, "a view that is not a main view needs an action, so it can be left", .{});
                 for (.{ v.params, v.view_model }) |T| if (T) |S| {
@@ -93,7 +93,7 @@ fn Checker(comptime Context: type) type {
                 if (v.requires) |r| {
                     if (c.condition(at ++ ".requires", r.holds)) |p| return p;
                     const leads_to_view = r.otherwise.where == .name and !r.otherwise.replaces and
-                        contains(namesOf(d.views), r.otherwise.name);
+                        contains(namesOf(d.views), @tagName(r.otherwise.name.?));
                     const leaves = r.otherwise.where == .back or r.otherwise.where == .home;
                     if (!leads_to_view and !(leaves and v.kind != .main)) return say(
                         at ++ ".requires",
@@ -103,11 +103,11 @@ fn Checker(comptime Context: type) type {
                 }
             }
             for (d.routes) |r| for (r.cases, 0..) |case, i| {
-                if (c.condition(std.fmt.comptimePrint("routes.{s}.cases[{d}]", .{ r.name, i }), case.when)) |p| return p;
+                if (c.condition(std.fmt.comptimePrint("routes.{s}.cases[{d}]", .{ @tagName(r.name), i }), case.when)) |p| return p;
             };
             for (d.operations) |o| {
                 if (o.params) |P| if (@typeInfo(P) != .@"struct")
-                    return say("operations." ++ o.name, "{s} must be a struct", .{@typeName(P)});
+                    return say("operations." ++ @tagName(o.name), "{s} must be a struct", .{@typeName(P)});
             }
             return null;
         }
@@ -121,22 +121,22 @@ fn Checker(comptime Context: type) type {
         ) ?[]const u8 {
             var names: []const []const u8 = &.{};
             for (list) |a| {
-                const here = at ++ ".actions." ++ a.name;
-                if (contains(names, a.name)) return say(here, "the action is already defined", .{});
-                names = names ++ .{a.name};
+                const here = at ++ ".actions." ++ @tagName(a.name);
+                if (contains(names, @tagName(a.name))) return say(here, "the action is already defined", .{});
+                names = names ++ .{@tagName(a.name)};
                 if (c.condition(here, a.when)) |p| return p;
                 if (a.payload) |P| if (@typeInfo(P) != .@"struct") return say(here, "a payload is a struct", .{});
                 if (a.valid_form and global) return say(here, "\"valid_form\" is used on a global action", .{});
                 if (a.valid_form and !has_form) return say(here, "\"valid_form\" is used on a view without a form", .{});
-                const runs_operation = a.do.where == .name and contains(namesOf(c.d.operations), a.do.name);
+                const runs_operation = a.do.where == .name and contains(namesOf(c.d.operations), @tagName(a.do.name.?));
                 if (a.then != null and !runs_operation)
                     return say(here, "\"then\" needs a \"do\" that is an operation", .{});
             }
             return null;
         }
 
-        fn condition(comptime c: Self, comptime at: []const u8, comptime name: ?[]const u8) ?[]const u8 {
-            const n = name orelse return null;
+        fn condition(comptime c: Self, comptime at: []const u8, comptime name: ?def.Name) ?[]const u8 {
+            const n = @tagName(name orelse return null);
             if (!@hasDecl(c.d.conditions, n)) return say(at, "the conditions have no \"{s}\"", .{n});
             return null;
         }
@@ -144,8 +144,8 @@ fn Checker(comptime Context: type) type {
         fn unique(comptime at: []const u8, comptime items: []const def.Typed) ?[]const u8 {
             var names: []const []const u8 = &.{};
             for (items) |item| {
-                if (contains(names, item.name)) return say(at ++ "." ++ item.name, "the name is already defined", .{});
-                names = names ++ .{item.name};
+                if (contains(names, @tagName(item.name))) return say(at ++ "." ++ @tagName(item.name), "the name is already defined", .{});
+                names = names ++ .{@tagName(item.name)};
             }
             return null;
         }
@@ -276,14 +276,14 @@ fn Checker(comptime Context: type) type {
                 any = true;
                 if (c.startsExclusive(op.then)) return say("operations." ++ op.name, exclusive, .{});
                 for (op.errors) |e| if (closes(e.target)) return say(
-                    "operations." ++ op.name ++ ".errors." ++ (e.error_name orelse "*"),
+                    "operations." ++ op.name ++ ".errors." ++ (e.error_name orelse "any"),
                     "the error route of a detached operation can't close a view",
                     .{},
                 );
             }
             if (!any) return null;
             for (c.t.errors) |e| if (closes(e.target)) return say(
-                "errors." ++ (e.error_name orelse "*"),
+                "errors." ++ (e.error_name orelse "any"),
                 "detached operations use this route, so it can't close a view",
                 .{},
             );
@@ -335,21 +335,21 @@ fn Checker(comptime Context: type) type {
                 global_declared |= fields(v.params, .all);
             };
             for (d.global) |a| {
-                if (clearsDeclared("global.actions." ++ a.name, a, global_declared)) |p| return p;
+                if (clearsDeclared("global.actions." ++ @tagName(a.name), a, global_declared)) |p| return p;
             }
 
             for (d.views, c.t.views, 0..) |v, tv, vi| {
                 for (d.global, c.t.global) |a, ta| if (inherits(tv, ta)) {
-                    const at = "global.actions." ++ a.name ++ " (sent in " ++ v.name ++ ")";
+                    const at = "global.actions." ++ @tagName(a.name) ++ " (sent in " ++ @tagName(v.name) ++ ")";
                     if (c.walk(at, ta, supplied(a, view_required[vi]), &required)) |p| return p;
                 };
                 for (v.actions, tv.actions) |a, ta| {
-                    const at = "views." ++ v.name ++ ".actions." ++ a.name;
+                    const at = "views." ++ @tagName(v.name) ++ ".actions." ++ @tagName(a.name);
                     if (clearsDeclared(at, a, fields(v.params, .all))) |p| return p;
                     if (c.walk(at, ta, supplied(a, view_required[vi]), &required)) |p| return p;
                 }
                 if (tv.requires) |otherwise| {
-                    if (c.follow("views." ++ v.name ++ ".requires", &.{otherwise}, 0, &required)) |p| return p;
+                    if (c.follow("views." ++ @tagName(v.name) ++ ".requires", &.{otherwise}, 0, &required)) |p| return p;
                 }
             }
             if (c.follow("start", &.{c.t.start}, 0, &required)) |p| return p;
@@ -431,6 +431,6 @@ fn contains(comptime names: []const []const u8, comptime name: []const u8) bool 
 
 fn namesOf(comptime items: anytype) []const []const u8 {
     var out: []const []const u8 = &.{};
-    for (items) |item| out = out ++ .{item.name};
+    for (items) |item| out = out ++ .{@tagName(item.name)};
     return out;
 }

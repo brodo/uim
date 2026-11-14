@@ -44,62 +44,62 @@ pub const Why = struct {
 
 pub const busy = struct {
     pub const machine: uim.Machine = .{
-        .start = .to("Home"),
+        .start = .to(.Home),
         .state = State,
         .conditions = conditions,
-        .errors = &.{.{ .name = "*", .do = .to("Err") }},
-        .error_data = &.{.{ .name = "E.Slow", .type = Why }},
-        .notifications = &.{.{ .name = "watcher", .type = Watched }},
-        .forms = &.{.{ .name = "F", .type = FFields }},
+        .errors = &.{.{ .name = .any, .do = .to(.Err) }},
+        .error_data = &.{.{ .name = .@"E.Slow", .type = Why }},
+        .notifications = &.{.{ .name = .watcher, .type = Watched }},
+        .forms = &.{.{ .name = .F, .type = FFields }},
         .views = &.{
             .{
-                .name = "Home",
+                .name = .Home,
                 .kind = .main,
                 .actions = &.{
-                    .{ .name = "open", .do = .to("Dlg") },
-                    .{ .name = "ask", .do = .to("Ask") },
-                    .{ .name = "flip", .do = .to("Op.Flip") },
-                    .{ .name = "pick", .do = .to("Op.Pick"), .payload = Pick },
-                    .{ .name = "slow", .do = .to("Op.Slow") },
-                    .{ .name = "push", .do = .to("Op.Push") },
-                    .{ .name = "q", .do = .quit },
+                    .{ .name = .open, .do = .to(.Dlg) },
+                    .{ .name = .ask, .do = .to(.Ask) },
+                    .{ .name = .flip, .do = .to(.@"Op.Flip") },
+                    .{ .name = .pick, .do = .to(.@"Op.Pick"), .payload = Pick },
+                    .{ .name = .slow, .do = .to(.@"Op.Slow") },
+                    .{ .name = .push, .do = .to(.@"Op.Push") },
+                    .{ .name = .q, .do = .quit },
                 },
             },
             .{
-                .name = "Dlg",
+                .name = .Dlg,
                 .kind = .dialog,
                 .actions = &.{
-                    .{ .name = "run", .do = .to("Op.Run") },
-                    .{ .name = "close", .do = .back },
+                    .{ .name = .run, .do = .to(.@"Op.Run") },
+                    .{ .name = .close, .do = .back },
                 },
             },
             .{
-                .name = "Ask",
+                .name = .Ask,
                 .kind = .dialog,
-                .form = "F",
+                .form = .F,
                 .actions = &.{
-                    .{ .name = "submit", .do = .to("Op.Run"), .valid_form = true },
-                    .{ .name = "cancel", .do = .back },
+                    .{ .name = .submit, .do = .to(.@"Op.Run"), .valid_form = true },
+                    .{ .name = .cancel, .do = .back },
                 },
             },
             .{
-                .name = "Err",
+                .name = .Err,
                 .kind = .dialog,
                 .actions = &.{
-                    .{ .name = "close", .do = .back },
+                    .{ .name = .close, .do = .back },
                 },
             },
         },
         .operations = &.{
-            .{ .name = "Op.Run", .then = .back },
-            .{ .name = "Op.Flip", .then = .stay, .mode = .concurrent },
-            .{ .name = "Op.Pick", .then = .stay, .mode = .concurrent },
-            .{ .name = "Op.Slow", .then = .stay, .errors = &.{.{ .name = "E.Slow", .do = .stay }}, .cancellable = true },
-            .{ .name = "Op.Push", .then = .stay, .mode = .detached, .cancellable = true, .progress = Percent },
-            .{ .name = "Op.Bg", .then = .stay, .mode = .concurrent },
+            .{ .name = .@"Op.Run", .then = .back },
+            .{ .name = .@"Op.Flip", .then = .stay, .mode = .concurrent },
+            .{ .name = .@"Op.Pick", .then = .stay, .mode = .concurrent },
+            .{ .name = .@"Op.Slow", .then = .stay, .errors = &.{.{ .name = .@"E.Slow", .do = .stay }}, .cancellable = true },
+            .{ .name = .@"Op.Push", .then = .stay, .mode = .detached, .cancellable = true, .progress = Percent },
+            .{ .name = .@"Op.Bg", .then = .stay, .mode = .concurrent },
         },
         .tasks = &.{
-            .{ .name = "Tick", .op = "Op.Bg" },
+            .{ .name = .Tick, .op = .@"Op.Bg" },
         },
     };
 
@@ -114,40 +114,40 @@ pub const busy = struct {
 
 pub const no_way_out = struct {
     pub const machine: uim.Machine = .{
-        .start = .to("Home"),
+        .start = .to(.Home),
         .state = State,
         .conditions = conditions,
-        .errors = &.{.{ .name = "*", .do = .to("Err") }},
-        .notifications = &.{.{ .name = "watcher", .type = Watched }},
-        .forms = &.{.{ .name = "F", .type = FFields }},
+        .errors = &.{.{ .name = .any, .do = .to(.Err) }},
+        .notifications = &.{.{ .name = .watcher, .type = Watched }},
+        .forms = &.{.{ .name = .F, .type = FFields }},
         .views = &.{
             .{
-                .name = "Home",
+                .name = .Home,
                 .kind = .main,
                 .actions = &.{
-                    .{ .name = "open", .do = .to("Dlg") },
-                    .{ .name = "flip", .do = .to("Op.Flip") },
+                    .{ .name = .open, .do = .to(.Dlg) },
+                    .{ .name = .flip, .do = .to(.@"Op.Flip") },
                 },
             },
             .{
-                .name = "Dlg",
+                .name = .Dlg,
                 .kind = .dialog,
                 .actions = &.{
-                    .{ .name = "run", .do = .to("Op.Run") },
-                    .{ .name = "close", .do = .back, .when = "notOk" },
+                    .{ .name = .run, .do = .to(.@"Op.Run") },
+                    .{ .name = .close, .do = .back, .when = .notOk },
                 },
             },
             .{
-                .name = "Err",
+                .name = .Err,
                 .kind = .dialog,
                 .actions = &.{
-                    .{ .name = "close", .do = .back },
+                    .{ .name = .close, .do = .back },
                 },
             },
         },
         .operations = &.{
-            .{ .name = "Op.Run", .then = .back },
-            .{ .name = "Op.Flip", .then = .stay, .mode = .concurrent },
+            .{ .name = .@"Op.Run", .then = .back },
+            .{ .name = .@"Op.Flip", .then = .stay, .mode = .concurrent },
         },
     };
 
@@ -166,40 +166,40 @@ pub const no_way_out = struct {
 
 pub const plain = struct {
     pub const machine: uim.Machine = .{
-        .start = .to("Home"),
+        .start = .to(.Home),
         .state = State,
         .conditions = conditions,
-        .errors = &.{.{ .name = "*", .do = .to("Err") }},
-        .notifications = &.{.{ .name = "watcher", .type = Watched }},
-        .forms = &.{.{ .name = "F", .type = FFields }},
+        .errors = &.{.{ .name = .any, .do = .to(.Err) }},
+        .notifications = &.{.{ .name = .watcher, .type = Watched }},
+        .forms = &.{.{ .name = .F, .type = FFields }},
         .views = &.{
             .{
-                .name = "Home",
+                .name = .Home,
                 .kind = .main,
                 .actions = &.{
-                    .{ .name = "open", .do = .to("Dlg") },
-                    .{ .name = "flip", .do = .to("Op.Flip") },
+                    .{ .name = .open, .do = .to(.Dlg) },
+                    .{ .name = .flip, .do = .to(.@"Op.Flip") },
                 },
             },
             .{
-                .name = "Dlg",
+                .name = .Dlg,
                 .kind = .dialog,
                 .actions = &.{
-                    .{ .name = "run", .do = .to("Op.Run") },
-                    .{ .name = "close", .do = .back },
+                    .{ .name = .run, .do = .to(.@"Op.Run") },
+                    .{ .name = .close, .do = .back },
                 },
             },
             .{
-                .name = "Err",
+                .name = .Err,
                 .kind = .dialog,
                 .actions = &.{
-                    .{ .name = "close", .do = .back },
+                    .{ .name = .close, .do = .back },
                 },
             },
         },
         .operations = &.{
-            .{ .name = "Op.Run", .then = .back },
-            .{ .name = "Op.Flip", .then = .stay, .mode = .concurrent },
+            .{ .name = .@"Op.Run", .then = .back },
+            .{ .name = .@"Op.Flip", .then = .stay, .mode = .concurrent },
         },
     };
 

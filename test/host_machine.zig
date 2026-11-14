@@ -46,53 +46,53 @@ pub const Subject = struct {
 };
 
 pub const machine: uim.Machine = .{
-    .start = .to("Home"),
+    .start = .to(.Home),
     .state = State,
     .conditions = conditions,
-    .errors = &.{ .{ .name = "Cancelled", .do = .stay }, .{ .name = "*", .do = .to("Err") } },
-    .error_data = &.{.{ .name = "Clipboard.Busy", .type = Subject }},
-    .notifications = &.{ .{ .name = "watcher", .type = Watched }, .{ .name = "appActivated", .type = Nothing } },
+    .errors = &.{ .{ .name = .Cancelled, .do = .stay }, .{ .name = .any, .do = .to(.Err) } },
+    .error_data = &.{.{ .name = .@"Clipboard.Busy", .type = Subject }},
+    .notifications = &.{ .{ .name = .watcher, .type = Watched }, .{ .name = .appActivated, .type = Nothing } },
     .views = &.{
         .{
-            .name = "Home",
+            .name = .Home,
             .kind = .main,
             .view_model = Model,
-            .lists = &.{.{ .name = "rows", .type = Row }},
+            .lists = &.{.{ .name = .rows, .type = Row }},
             .actions = &.{
-                .{ .name = "save", .do = .to("Op.Save") },
-                .{ .name = "load", .do = .to("Op.Load"), .payload = N },
-                .{ .name = "push", .do = .to("Op.Push") },
-                .{ .name = "copy", .do = .to("Op.Copy") },
-                .{ .name = "quit", .do = .quit },
+                .{ .name = .save, .do = .to(.@"Op.Save") },
+                .{ .name = .load, .do = .to(.@"Op.Load"), .payload = N },
+                .{ .name = .push, .do = .to(.@"Op.Push") },
+                .{ .name = .copy, .do = .to(.@"Op.Copy") },
+                .{ .name = .quit, .do = .quit },
             },
         },
         .{
-            .name = "Saved",
+            .name = .Saved,
             .kind = .main,
             .view_model = Model,
-            .lists = &.{.{ .name = "rows", .type = Row }},
+            .lists = &.{.{ .name = .rows, .type = Row }},
             .actions = &.{
-                .{ .name = "home", .do = .to("Home") },
+                .{ .name = .home, .do = .to(.Home) },
             },
         },
         .{
-            .name = "Err",
+            .name = .Err,
             .kind = .dialog,
             .view_model = Model,
             .actions = &.{
-                .{ .name = "close", .do = .back },
+                .{ .name = .close, .do = .back },
             },
         },
     },
     .operations = &.{
-        .{ .name = "Op.Save", .then = .to("Saved"), .request = N, .result = N, .subject = Subject },
-        .{ .name = "Op.Load", .then = .stay, .mode = .concurrent, .request = N, .result = N, .subject = Subject },
-        .{ .name = "Op.Push", .then = .stay, .mode = .detached, .cancellable = true, .request = N, .result = N, .subject = Subject, .progress = Step },
-        .{ .name = "Op.Copy", .then = .stay, .request = N, .result = N, .subject = Subject },
-        .{ .name = "Op.Bg", .then = .stay, .mode = .concurrent, .request = N, .result = N, .subject = Subject },
+        .{ .name = .@"Op.Save", .then = .to(.Saved), .request = N, .result = N, .subject = Subject },
+        .{ .name = .@"Op.Load", .then = .stay, .mode = .concurrent, .request = N, .result = N, .subject = Subject },
+        .{ .name = .@"Op.Push", .then = .stay, .mode = .detached, .cancellable = true, .request = N, .result = N, .subject = Subject, .progress = Step },
+        .{ .name = .@"Op.Copy", .then = .stay, .request = N, .result = N, .subject = Subject },
+        .{ .name = .@"Op.Bg", .then = .stay, .mode = .concurrent, .request = N, .result = N, .subject = Subject },
     },
     .tasks = &.{
-        .{ .name = "Tick", .op = "Op.Bg" },
+        .{ .name = .Tick, .op = .@"Op.Bg" },
     },
 };
 

@@ -566,7 +566,7 @@ It says what the machine does while the request runs:
   task, progress, subject) under the request's id, so two requests of one operation never share
   an entry.
 - **Tasks.** The machine declares tasks under `tasks`, for example
-  `.{ .name = "AutoSync", .op = "Op.Sync", .when = "signedIn" }`. The host starts them from its timers with
+  `.{ .name = .AutoSync, .op = .@"Op.Sync", .when = .signedIn }`. The host starts them from its timers with
   `start_task(name)`, because time is IO. A task runs its operation as a concurrent request,
   only while its `when` holds, and never twice at once.
 - **No navigation without the user.** The outcome of a concurrent request or a task goes to the

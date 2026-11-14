@@ -159,7 +159,7 @@ pub fn Compiled(comptime d: def.Machine) type {
                 if (view) |v| {
                     inline for (d.views, 0..) |dv, vi| if (@backingInt(v) == vi) {
                         inline for (dv.actions, 0..) |a, ai| if (a.when) |name| {
-                            if (ai == action) return holds(name, .{ cx.state, v, paramsOf(dv.name, cx.params) });
+                            if (ai == action) return holds(name, .{ cx.state, v, paramsOf(@tagName(dv.name), cx.params) });
                         };
                     };
                 } else {
@@ -173,7 +173,7 @@ pub fn Compiled(comptime d: def.Machine) type {
             /// The `requires` of `view`, which is on top.
             pub fn requires(view: View, cx: anytype) bool {
                 inline for (d.views, 0..) |dv, vi| if (dv.requires) |r| {
-                    if (@backingInt(view) == vi) return holds(r.holds, .{ cx.state, view, paramsOf(dv.name, cx.params) });
+                    if (@backingInt(view) == vi) return holds(r.holds, .{ cx.state, view, paramsOf(@tagName(dv.name), cx.params) });
                 };
                 return true;
             }
@@ -211,7 +211,8 @@ pub fn Compiled(comptime d: def.Machine) type {
             }
 
             /// Calls the condition `name` with as many of `args` as it takes.
-            fn holds(comptime name: []const u8, args: anytype) bool {
+            fn holds(comptime condition: def.Name, args: anytype) bool {
+                const name = @tagName(condition);
                 const f = @field(d.conditions, name);
                 const info = @typeInfo(@TypeOf(f)).@"fn";
                 const n = info.param_types.len;
@@ -242,7 +243,7 @@ pub fn Compiled(comptime d: def.Machine) type {
             var lists: []const []const def.Action = &.{d.global};
             for (d.views) |v| lists = lists ++ .{v.actions};
             for (lists) |list| for (list) |a| {
-                if (indexOf(out, a.name) == null) out = out ++ .{a.name};
+                if (indexOf(out, @tagName(a.name)) == null) out = out ++ .{@tagName(a.name)};
             };
             break :blk out;
         };
@@ -265,7 +266,7 @@ pub fn Compiled(comptime d: def.Machine) type {
             var out: []const type = &.{};
             for (form_names) |name| {
                 const T = for (d.forms) |f| {
-                    if (std.mem.eql(u8, f.name, name)) break f.type;
+                    if (std.mem.eql(u8, @tagName(f.name), name)) break f.type;
                 } else void;
                 out = out ++ .{T};
             }
@@ -313,7 +314,7 @@ pub fn Compiled(comptime d: def.Machine) type {
         const list_names: []const []const u8 = blk: {
             var out: []const []const u8 = &.{};
             for (d.views) |v| for (v.lists) |l| {
-                if (indexOf(out, l.name) == null) out = out ++ .{l.name};
+                if (indexOf(out, @tagName(l.name)) == null) out = out ++ .{@tagName(l.name)};
             };
             break :blk out;
         };
@@ -322,11 +323,11 @@ pub fn Compiled(comptime d: def.Machine) type {
         const list_items: []const type = blk: {
             var out: [list_names.len]type = @splat(void);
             for (d.views) |v| for (v.lists) |l| {
-                const i = indexOf(list_names, l.name).?;
+                const i = indexOf(list_names, @tagName(l.name)).?;
                 if (out[i] != void and out[i] != l.type) @compileError(std.fmt.comptimePrint(
                     "views.{s}.lists.{s}: the list holds {s}, but {s} in another view; " ++
                         "a list has one item type in the whole machine",
-                    .{ v.name, l.name, @typeName(l.type), @typeName(out[i]) },
+                    .{ @tagName(v.name), @tagName(l.name), @typeName(l.type), @typeName(out[i]) },
                 ));
                 out[i] = l.type;
             };
@@ -348,44 +349,44 @@ pub fn Compiled(comptime d: def.Machine) type {
             var views: [d.views.len]m.View = undefined;
             for (&views, d.views) |*out, v| {
                 var lists: [v.lists.len]m.Index = undefined;
-                for (&lists, v.lists) |*index, l| index.* = indexOf(list_names, l.name).?;
+                for (&lists, v.lists) |*index, l| index.* = indexOf(list_names, @tagName(l.name)).?;
                 const view_lists = lists;
                 out.* = .{
-                    .name = v.name,
+                    .name = @tagName(v.name),
                     .kind = v.kind,
                     .global = v.global,
-                    .form = if (v.form) |form| indexOf(form_names, form) orelse @compileError(
-                        "views." ++ v.name ++ ": the form \"" ++ form ++ "\" is not a field of the state's forms",
+                    .form = if (v.form) |form| indexOf(form_names, @tagName(form)) orelse @compileError(
+                        "views." ++ @tagName(v.name) ++ ": the form \"" ++ @tagName(form) ++ "\" is not a field of the state's forms",
                     ) else null,
                     .lists = &view_lists,
-                    .requires = if (v.requires) |r| target(r.otherwise, "views." ++ v.name ++ ".requires") else null,
-                    .actions = actionsOf(v.actions, "views." ++ v.name),
+                    .requires = if (v.requires) |r| target(r.otherwise, "views." ++ @tagName(v.name) ++ ".requires") else null,
+                    .actions = actionsOf(v.actions, "views." ++ @tagName(v.name)),
                 };
             }
             var routes: [d.routes.len]m.Route = undefined;
             for (&routes, d.routes) |*out, r| {
                 var cases: [r.cases.len]m.Target = undefined;
-                for (&cases, r.cases) |*case, c| case.* = target(c.do, "routes." ++ r.name);
+                for (&cases, r.cases) |*case, c| case.* = target(c.do, "routes." ++ @tagName(r.name));
                 const route_cases = cases;
                 out.* = .{
-                    .name = r.name,
+                    .name = @tagName(r.name),
                     .cases = &route_cases,
-                    .otherwise = target(r.otherwise, "routes." ++ r.name),
+                    .otherwise = target(r.otherwise, "routes." ++ @tagName(r.name)),
                 };
             }
             var operations: [d.operations.len]m.Operation = undefined;
             for (&operations, d.operations) |*out, o| out.* = .{
-                .name = o.name,
-                .then = target(o.then, "operations." ++ o.name),
-                .errors = errorRoutes(o.errors, "operations." ++ o.name),
+                .name = @tagName(o.name),
+                .then = target(o.then, "operations." ++ @tagName(o.name)),
+                .errors = errorRoutes(o.errors, "operations." ++ @tagName(o.name)),
                 .mode = o.mode,
                 .cancellable = o.cancellable,
             };
             var tasks: [d.tasks.len]m.Task = undefined;
             for (&tasks, d.tasks) |*out, t| out.* = .{
-                .name = t.name,
-                .operation = indexOf(namesOf(d.operations), t.op) orelse
-                    @compileError("tasks." ++ t.name ++ ": \"" ++ t.op ++ "\" is not an operation"),
+                .name = @tagName(t.name),
+                .operation = indexOf(namesOf(d.operations), @tagName(t.op)) orelse
+                    @compileError("tasks." ++ @tagName(t.name) ++ ": \"" ++ @tagName(t.op) ++ "\" is not an operation"),
             };
             const done_views = views;
             const done_routes = routes;
@@ -411,7 +412,7 @@ pub fn Compiled(comptime d: def.Machine) type {
         fn actionsOf(comptime list: []const def.Action, comptime at: []const u8) []const m.Action {
             var out: [list.len]m.Action = undefined;
             for (&out, list) |*action, a| {
-                const here = at ++ ".actions." ++ a.name;
+                const here = at ++ ".actions." ++ @tagName(a.name);
                 var clears: []const []const u8 = &.{};
                 if (a.params) |c| for (c.names()) |name| {
                     if (!@hasField(Context, name)) @compileError(
@@ -420,7 +421,7 @@ pub fn Compiled(comptime d: def.Machine) type {
                     if (c.clears(name)) clears = clears ++ .{name};
                 };
                 action.* = .{
-                    .action = indexOf(action_names, a.name).?,
+                    .action = indexOf(action_names, @tagName(a.name)).?,
                     .do = target(a.do, here),
                     .then = if (a.then) |t| target(t, here) else null,
                     .valid_form = a.valid_form,
@@ -435,8 +436,8 @@ pub fn Compiled(comptime d: def.Machine) type {
         fn errorRoutes(comptime list: []const def.ErrorRoute, comptime at: []const u8) []const m.ErrorRoute {
             var out: [list.len]m.ErrorRoute = undefined;
             for (&out, list) |*route, e| route.* = .{
-                .error_name = if (std.mem.eql(u8, e.name, "*")) null else e.name,
-                .target = target(e.do, at ++ ".errors." ++ e.name),
+                .error_name = if (e.name == .any) null else @tagName(e.name),
+                .target = target(e.do, at ++ ".errors." ++ @tagName(e.name)),
             };
             const done = out;
             return &done;
@@ -448,14 +449,14 @@ pub fn Compiled(comptime d: def.Machine) type {
                 .home => return .home,
                 .stay => return .stay,
                 .quit => return .quit,
-                .name => if (indexOf(namesOf(d.views), t.name)) |i|
+                .name => if (indexOf(namesOf(d.views), @tagName(t.name.?))) |i|
                     .{ .view = i }
-                else if (indexOf(namesOf(d.routes), t.name)) |i|
+                else if (indexOf(namesOf(d.routes), @tagName(t.name.?))) |i|
                     .{ .route = i }
-                else if (indexOf(namesOf(d.operations), t.name)) |i|
+                else if (indexOf(namesOf(d.operations), @tagName(t.name.?))) |i|
                     .{ .operation = i }
                 else
-                    @compileError(at ++ ": \"" ++ t.name ++ "\" is not a view, a route or an operation"),
+                    @compileError(at ++ ": \"" ++ @tagName(t.name.?) ++ "\" is not a view, a route or an operation"),
             };
             return if (t.replaces) .{ .replace = &named } else named;
         }
@@ -531,7 +532,7 @@ pub fn indexOf(comptime names: []const []const u8, comptime name: []const u8) ?m
 /// The `name` of each of `items`.
 pub fn namesOf(comptime items: anytype) []const []const u8 {
     var out: [items.len][]const u8 = undefined;
-    for (&out, items) |*name, item| name.* = item.name;
+    for (&out, items) |*name, item| name.* = @tagName(item.name);
     const done = out;
     return &done;
 }

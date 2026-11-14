@@ -57,68 +57,68 @@ pub const Broken = struct {
 pub const Label = struct { key: []const u8, value: []const u8 };
 
 pub const machine: uim.Machine = .{
-    .start = .to("Op.Init"),
+    .start = .to(.@"Op.Init"),
     .state = State,
     .conditions = conditions,
-    .errors = &.{.{ .name = "*", .do = .to("Err") }},
-    .error_data = &.{.{ .name = "E.Net", .type = Subject }},
-    .notifications = &.{.{ .name = "watcher", .type = Watched }},
-    .forms = &.{.{ .name = "F", .type = FFields }},
+    .errors = &.{.{ .name = .any, .do = .to(.Err) }},
+    .error_data = &.{.{ .name = .@"E.Net", .type = Subject }},
+    .notifications = &.{.{ .name = .watcher, .type = Watched }},
+    .forms = &.{.{ .name = .F, .type = FFields }},
     .global = &.{
-        .{ .name = "quit", .do = .quit },
+        .{ .name = .quit, .do = .quit },
     },
     .views = &.{
         .{
-            .name = "Home",
+            .name = .Home,
             .kind = .main,
             .global = true,
             .view_model = Title,
-            .lists = &.{.{ .name = "rows", .type = Row }},
+            .lists = &.{.{ .name = .rows, .type = Row }},
             .actions = &.{
-                .{ .name = "open", .do = .to("Dlg"), .payload = Id },
-                .{ .name = "load", .do = .to("Op.Load") },
-                .{ .name = "sync", .do = .to("Op.Sync") },
-                .{ .name = "pure", .do = .to("Op.Pure") },
-                .{ .name = "bad", .do = .to("Op.Bad") },
+                .{ .name = .open, .do = .to(.Dlg), .payload = Id },
+                .{ .name = .load, .do = .to(.@"Op.Load") },
+                .{ .name = .sync, .do = .to(.@"Op.Sync") },
+                .{ .name = .pure, .do = .to(.@"Op.Pure") },
+                .{ .name = .bad, .do = .to(.@"Op.Bad") },
             },
         },
         .{
-            .name = "Dlg",
+            .name = .Dlg,
             .kind = .dialog,
-            .form = "F",
+            .form = .F,
             .params = Id,
             .view_model = Title,
-            .requires = .{ .holds = "ok", .otherwise = .back },
+            .requires = .{ .holds = .ok, .otherwise = .back },
             .actions = &.{
-                .{ .name = "submit", .do = .to("Pick"), .valid_form = true },
-                .{ .name = "close", .do = .back },
+                .{ .name = .submit, .do = .to(.Pick), .valid_form = true },
+                .{ .name = .close, .do = .back },
             },
         },
         .{
-            .name = "Err",
+            .name = .Err,
             .kind = .dialog,
             .view_model = Title,
             .actions = &.{
-                .{ .name = "close", .do = .back },
+                .{ .name = .close, .do = .back },
             },
         },
     },
     .routes = &.{
-        .{ .name = "Pick", .cases = &.{
-            .{ .when = "paramsIdMatchesX", .do = .to("Op.Save") },
+        .{ .name = .Pick, .cases = &.{
+            .{ .when = .paramsIdMatchesX, .do = .to(.@"Op.Save") },
         }, .otherwise = .back },
     },
     .operations = &.{
-        .{ .name = "Op.Init", .then = .to("Home"), .request = Subject, .subject = Subject },
-        .{ .name = "Op.Save", .then = .back, .cancellable = true, .params = Id, .request = Subject, .result = Done, .subject = Subject, .progress = Step },
-        .{ .name = "Op.Load", .then = .stay, .mode = .concurrent, .request = Subject, .subject = Subject },
-        .{ .name = "Op.Sync", .then = .stay, .mode = .detached, .request = Subject, .subject = Subject },
-        .{ .name = "Op.Pure", .then = .stay },
-        .{ .name = "Op.Bad", .then = .stay },
-        .{ .name = "Op.Tick", .then = .stay, .request = Subject, .subject = Subject },
+        .{ .name = .@"Op.Init", .then = .to(.Home), .request = Subject, .subject = Subject },
+        .{ .name = .@"Op.Save", .then = .back, .cancellable = true, .params = Id, .request = Subject, .result = Done, .subject = Subject, .progress = Step },
+        .{ .name = .@"Op.Load", .then = .stay, .mode = .concurrent, .request = Subject, .subject = Subject },
+        .{ .name = .@"Op.Sync", .then = .stay, .mode = .detached, .request = Subject, .subject = Subject },
+        .{ .name = .@"Op.Pure", .then = .stay },
+        .{ .name = .@"Op.Bad", .then = .stay },
+        .{ .name = .@"Op.Tick", .then = .stay, .request = Subject, .subject = Subject },
     },
     .tasks = &.{
-        .{ .name = "Tick", .op = "Op.Tick", .when = "ok" },
+        .{ .name = .Tick, .op = .@"Op.Tick", .when = .ok },
     },
 };
 

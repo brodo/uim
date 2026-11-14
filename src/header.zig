@@ -98,7 +98,7 @@ pub fn write(comptime M: type, prefix: []const u8, w: *Writer) Writer.Error!void
         .{prefix},
     );
     inline for (d.views, 0..) |v, i| {
-        try w.print("    {s}_VIEW_{s} = {d}, /* params: ", .{ upper, comptime ident(v.name), i });
+        try w.print("    {s}_VIEW_{s} = {d}, /* params: ", .{ upper, comptime ident(@tagName(v.name)), i });
         try h.pointee(v.params);
         try w.writeAll("; view model: ");
         try h.pointee(v.view_model);
@@ -114,7 +114,7 @@ pub fn write(comptime M: type, prefix: []const u8, w: *Writer) Writer.Error!void
     if (d.operations.len == 0) try w.writeAll("/* None: the machine has no operations. */\n") else {
         try w.writeAll("enum {\n");
         inline for (d.operations, 0..) |o, i| {
-            try w.print("    {s}_OP_{s} = {d}, /* payload: ", .{ upper, comptime ident(o.name), i });
+            try w.print("    {s}_OP_{s} = {d}, /* payload: ", .{ upper, comptime ident(@tagName(o.name)), i });
             try h.pointee(o.request);
             try w.writeAll("; subject: ");
             try h.pointee(o.subject);
@@ -133,7 +133,7 @@ pub fn write(comptime M: type, prefix: []const u8, w: *Writer) Writer.Error!void
         \\
     , .{ prefix, upper });
     inline for (d.error_data, 1..) |e, i| {
-        try w.print("    {s}_ERROR_{s} = {d}, /* data: ", .{ upper, comptime ident(e.name), i });
+        try w.print("    {s}_ERROR_{s} = {d}, /* data: ", .{ upper, comptime ident(@tagName(e.name)), i });
         try h.pointee(e.type);
         try w.writeAll(" */\n");
     }
@@ -172,22 +172,22 @@ pub fn write(comptime M: type, prefix: []const u8, w: *Writer) Writer.Error!void
     try w.print("/* The lists of {s}_slice, by view, and what their items are:", .{prefix});
     if (tables.list_names.len == 0) try w.writeAll(" the views have no lists");
     inline for (d.views) |v| inline for (v.lists) |l| {
-        try w.print("\n *   {s} \"{s}\": ", .{ v.name, l.name });
+        try w.print("\n *   {s} \"{s}\": ", .{ @tagName(v.name), @tagName(l.name) });
         try h.pointee(l.type);
     };
     try w.print(" */\n\n/* The payloads of {s}_send, by view and action, and what they point to:", .{prefix});
     if (tables.payload_names.len == 1) try w.writeAll(" no action takes a payload");
     inline for (d.views) |v| {
         inline for (v.actions) |a| if (a.payload) |P| {
-            try w.print("\n *   {s} \"{s}\": ", .{ v.name, a.name });
+            try w.print("\n *   {s} \"{s}\": ", .{ @tagName(v.name), @tagName(a.name) });
             try h.pointee(P);
         };
         if (v.global) inline for (d.global) |a| if (a.payload) |P| {
             const own = comptime for (v.actions) |mine| {
-                if (std.mem.eql(u8, mine.name, a.name)) break true;
+                if (std.mem.eql(u8, @tagName(mine.name), @tagName(a.name))) break true;
             } else false;
             if (!own) {
-                try w.print("\n *   {s} \"{s}\": ", .{ v.name, a.name });
+                try w.print("\n *   {s} \"{s}\": ", .{ @tagName(v.name), @tagName(a.name) });
                 try h.pointee(P);
             }
         };
@@ -404,9 +404,9 @@ fn checkNames(comptime M: type, comptime types: Types) void {
     var upper: Declared = .{};
     for (fixed_names) |name| lower.add(name, "the ABI");
     for (fixed_constants) |name| upper.add(name, "the ABI");
-    for (d.views) |v| upper.add("VIEW_" ++ ident(v.name), "the view " ++ v.name);
-    for (d.operations) |o| upper.add("OP_" ++ ident(o.name), "the operation " ++ o.name);
-    for (d.error_data) |e| upper.add("ERROR_" ++ ident(e.name), "the error " ++ e.name);
+    for (d.views) |v| upper.add("VIEW_" ++ ident(@tagName(v.name)), "the view " ++ @tagName(v.name));
+    for (d.operations) |o| upper.add("OP_" ++ ident(@tagName(o.name)), "the operation " ++ @tagName(o.name));
+    for (d.error_data) |e| upper.add("ERROR_" ++ ident(@tagName(e.name)), "the error " ++ @tagName(e.name));
     const tables = M.machine;
     for (.{
         .{ "action", tables.action_names },

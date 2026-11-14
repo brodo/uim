@@ -102,7 +102,7 @@ pub const Task = struct {
 };
 
 pub const ErrorRoute = struct {
-    /// An error name, or null for `"*"`.
+    /// An error name, or null for every other error (`.any`).
     error_name: ?[]const u8,
     target: Target,
 };

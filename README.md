@@ -68,17 +68,17 @@ pub const State = struct { account: Account, notebook: Notebook, forms: Forms };
 pub const NoteId = struct { id: []const u8 };
 
 pub const machine: uim.Machine = .{
-    .start = .to("Op.LoadAppState"),
+    .start = .to(.@"Op.LoadAppState"),
     .state = State,
     .conditions = conditions,
     .views = &.{
-        .{ .name = "NotesView", .kind = .main, .actions = &.{
-            .{ .name = "notes.item.select", .do = .to("Op.LoadNote"), .when = "isOpen", .payload = NoteId },
+        .{ .name = .NotesView, .kind = .main, .actions = &.{
+            .{ .name = .@"notes.item.select", .do = .to(.@"Op.LoadNote"), .when = .isOpen, .payload = NoteId },
         } },
     },
     .operations = &.{
-        .{ .name = "Op.LoadAppState", .then = .to("NotesView") },
-        .{ .name = "Op.LoadNote", .then = .stay, .mode = .concurrent, .params = NoteId },
+        .{ .name = .@"Op.LoadAppState", .then = .to(.NotesView) },
+        .{ .name = .@"Op.LoadNote", .then = .stay, .mode = .concurrent, .params = NoteId },
     },
 };
 

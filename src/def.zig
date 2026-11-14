@@ -4,18 +4,22 @@
 //! `Compiled` (compile.zig) checks one and builds what the runtime runs.
 //!
 //!     pub const machine: uim.Machine = .{
-//!         .start = .to("Op.LoadAppState"),
+//!         .start = .to(.@"Op.LoadAppState"),
 //!         .state = State,
 //!         .conditions = conditions,
 //!         .views = &.{
-//!             .{ .name = "NotesView", .kind = .main, .actions = &.{
-//!                 .{ .name = "trash.open", .do = .to("TrashView"), .when = "hasTrash" },
+//!             .{ .name = .NotesView, .kind = .main, .actions = &.{
+//!                 .{ .name = .@"trash.open", .do = .to(.TrashView), .when = .hasTrash },
 //!             } },
 //!         },
 //!     };
 
 const std = @import("std");
 const tables = @import("machine.zig");
+
+/// A name in a machine, written as an enum literal: `.NotesView`, or
+/// `.@"Op.Sync"` for one that is not a Zig identifier.
+pub const Name = @TypeOf(.name);
 
 pub const Kind = tables.Kind;
 pub const Mode = tables.Mode;
@@ -51,15 +55,15 @@ pub const Machine = struct {
 
 /// A name the machine chooses, with the type of its values.
 pub const Typed = struct {
-    name: []const u8,
+    name: Name,
     type: type,
 };
 
-/// Where to go next: `.to("Name")` for a view, a route or an operation,
-/// `.back`, `.home`, `.stay`, `.quit`, or `.replace("Name")`.
+/// Where to go next: `.to(.Name)` for a view, a route or an operation,
+/// `.back`, `.home`, `.stay`, `.quit`, or `.replace(.Name)`.
 pub const Target = struct {
     where: enum { name, back, home, stay, quit },
-    name: []const u8 = "",
+    name: ?Name = null,
     /// Close the top view unless it is a main view, then continue with `name`.
     replaces: bool = false,
 
@@ -73,23 +77,23 @@ pub const Target = struct {
     pub const quit: Target = .{ .where = .quit };
 
     /// The view, route or operation called `name`.
-    pub fn to(name: []const u8) Target {
+    pub fn to(name: Name) Target {
         return .{ .where = .name, .name = name };
     }
 
     /// Close the top view unless it is a main view, then go to `name`.
-    pub fn replace(name: []const u8) Target {
+    pub fn replace(name: Name) Target {
         return .{ .where = .name, .name = name, .replaces = true };
     }
 };
 
 pub const View = struct {
-    name: []const u8,
+    name: Name,
     kind: Kind,
     /// Also accepts the machine's `global` actions.
     global: bool = false,
     /// A form id: a field of the struct of the state's `forms`.
-    form: ?[]const u8 = null,
+    form: ?Name = null,
     /// The type of the params the view holds, a struct.
     params: ?type = null,
     /// The type of the view model, a struct.
@@ -102,17 +106,17 @@ pub const View = struct {
 
 /// The view is shown only while the condition `holds`.
 pub const Requires = struct {
-    holds: []const u8,
+    holds: Name,
     otherwise: Target,
 };
 
 pub const Action = struct {
-    name: []const u8,
+    name: Name,
     do: Target,
     /// Replaces the `then` of the operation `do` names.
     then: ?Target = null,
     /// The name of a condition: the action is available while it holds.
-    when: ?[]const u8 = null,
+    when: ?Name = null,
     /// The action also needs the view's form to be valid.
     valid_form: bool = false,
     /// The type of the payload, a struct.
@@ -147,7 +151,7 @@ pub const Constants = struct {
 };
 
 pub const Route = struct {
-    name: []const u8,
+    name: Name,
     /// Checked in order; the first whose condition holds wins.
     cases: []const Case,
     otherwise: Target,
@@ -155,12 +159,12 @@ pub const Route = struct {
 
 pub const Case = struct {
     /// The name of a condition.
-    when: []const u8,
+    when: Name,
     do: Target,
 };
 
 pub const Operation = struct {
-    name: []const u8,
+    name: Name,
     then: Target,
     errors: []const ErrorRoute = &.{},
     mode: Mode = .blocking,
@@ -178,15 +182,15 @@ pub const Operation = struct {
 };
 
 pub const ErrorRoute = struct {
-    /// An error name, or `"*"` for every other error.
-    name: []const u8,
+    /// An error name, or `.any` for every other error.
+    name: Name,
     do: Target,
 };
 
 pub const Task = struct {
-    name: []const u8,
+    name: Name,
     /// The operation it runs, as a concurrent request.
-    op: []const u8,
+    op: Name,
     /// The name of a condition: the task starts only while it holds.
-    when: ?[]const u8 = null,
+    when: ?Name = null,
 };

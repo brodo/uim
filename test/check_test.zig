@@ -23,18 +23,18 @@ const conditions = struct {
     }
 };
 
-const close: Action = .{ .name = "close", .do = .back };
+const close: Action = .{ .name = .close, .do = .back };
 
 /// A main view `Home` with `actions`.
 fn home(comptime actions: []const Action) View {
-    return .{ .name = "Home", .kind = .main, .actions = actions };
+    return .{ .name = .Home, .kind = .main, .actions = actions };
 }
 
 /// A dialog `Item` that requires an `id`.
-const item: View = .{ .name = "Item", .kind = .dialog, .params = Id, .actions = &.{close} };
+const item: View = .{ .name = .Item, .kind = .dialog, .params = Id, .actions = &.{close} };
 
 fn machineOf(comptime views: []const View, comptime operations: []const Operation) Machine {
-    return .{ .start = .to("Home"), .state = State, .conditions = conditions, .views = views, .operations = operations };
+    return .{ .start = .to(.Home), .state = State, .conditions = conditions, .views = views, .operations = operations };
 }
 
 fn expectProblem(comptime machine: Machine, expected: []const u8) !void {
@@ -49,26 +49,26 @@ fn expectFine(comptime machine: Machine) !void {
 
 test "everything can be reached from start or a task" {
     try expectProblem(
-        machineOf(&.{ home(&.{}), .{ .name = "Lost", .kind = .main } }, &.{}),
+        machineOf(&.{ home(&.{}), .{ .name = .Lost, .kind = .main } }, &.{}),
         "views.Lost: can't be reached from \"start\" or a task",
     );
     try expectProblem(
-        machineOf(&.{home(&.{})}, &.{.{ .name = "Op.Idle", .then = .stay }}),
+        machineOf(&.{home(&.{})}, &.{.{ .name = .@"Op.Idle", .then = .stay }}),
         "operations.Op.Idle: can't be reached from \"start\" or a task",
     );
     // A task reaches its operation, an error route its view, a requires its otherwise.
     comptime var machine = machineOf(
         &.{
-            home(&.{.{ .name = "go", .do = .to("Op.Go") }}),
-            .{ .name = "Err", .kind = .dialog, .actions = &.{close} },
-            .{ .name = "Else", .kind = .main, .requires = .{ .holds = "ok", .otherwise = .to("Home") } },
+            home(&.{.{ .name = .go, .do = .to(.@"Op.Go") }}),
+            .{ .name = .Err, .kind = .dialog, .actions = &.{close} },
+            .{ .name = .Else, .kind = .main, .requires = .{ .holds = .ok, .otherwise = .to(.Home) } },
         },
         &.{
-            .{ .name = "Op.Go", .then = .to("Else"), .errors = &.{.{ .name = "*", .do = .to("Err") }} },
-            .{ .name = "Op.Bg", .then = .stay },
+            .{ .name = .@"Op.Go", .then = .to(.Else), .errors = &.{.{ .name = .any, .do = .to(.Err) }} },
+            .{ .name = .@"Op.Bg", .then = .stay },
         },
     );
-    machine.tasks = comptime &.{.{ .name = "Tick", .op = "Op.Bg", .when = "ok" }};
+    machine.tasks = comptime &.{.{ .name = .Tick, .op = .@"Op.Bg", .when = .ok }};
     try expectFine(machine);
 }
 
@@ -82,153 +82,153 @@ test "the parts of a machine fit" {
         "views.Home.actions.close: the action is already defined",
     );
     try expectProblem(
-        machineOf(&.{home(&.{.{ .name = "go", .do = .stay, .when = "missing" }})}, &.{}),
+        machineOf(&.{home(&.{.{ .name = .go, .do = .stay, .when = .missing }})}, &.{}),
         "views.Home.actions.go: the conditions have no \"missing\"",
     );
     try expectProblem(
-        machineOf(&.{home(&.{.{ .name = "go", .do = .stay, .valid_form = true }})}, &.{}),
+        machineOf(&.{home(&.{.{ .name = .go, .do = .stay, .valid_form = true }})}, &.{}),
         "views.Home.actions.go: \"valid_form\" is used on a view without a form",
     );
     try expectProblem(
-        machineOf(&.{home(&.{.{ .name = "go", .do = .stay, .then = .back }})}, &.{}),
+        machineOf(&.{home(&.{.{ .name = .go, .do = .stay, .then = .back }})}, &.{}),
         "views.Home.actions.go: \"then\" needs a \"do\" that is an operation",
     );
     try expectProblem(
-        machineOf(&.{ home(&.{.{ .name = "open", .do = .to("Dlg") }}), .{ .name = "Dlg", .kind = .dialog } }, &.{}),
+        machineOf(&.{ home(&.{.{ .name = .open, .do = .to(.Dlg) }}), .{ .name = .Dlg, .kind = .dialog } }, &.{}),
         "views.Dlg: a view that is not a main view needs an action, so it can be left",
     );
     comptime var main_requires = home(&.{});
-    main_requires.requires = comptime .{ .holds = "ok", .otherwise = .back };
+    main_requires.requires = comptime .{ .holds = .ok, .otherwise = .back };
     try expectProblem(machineOf(&.{main_requires}, &.{}), "views.Home.requires: \"otherwise\" must be a view");
     comptime var forms = machineOf(&.{home(&.{})}, &.{});
-    forms.forms = comptime &.{.{ .name = "G", .type = Name }};
+    forms.forms = comptime &.{.{ .name = .G, .type = Name }};
     try expectProblem(forms, "forms.G: the form is not a field of the state's forms");
     comptime var own = machineOf(&.{home(&.{})}, &.{});
-    own.error_data = comptime &.{.{ .name = "Cancelled", .type = Id }};
+    own.error_data = comptime &.{.{ .name = .Cancelled, .type = Id }};
     try expectProblem(own, "error_data.Cancelled: the runtime raises this error itself, without data");
-    comptime var with_form = home(&.{.{ .name = "submit", .do = .stay, .valid_form = true }});
-    with_form.form = "F";
+    comptime var with_form = home(&.{.{ .name = .submit, .do = .stay, .valid_form = true }});
+    with_form.form = .F;
     comptime var fine = machineOf(&.{with_form}, &.{});
-    fine.forms = comptime &.{.{ .name = "F", .type = Name }};
+    fine.forms = comptime &.{.{ .name = .F, .type = Name }};
     try expectFine(fine);
 }
 
 test "every required param is supplied on every way to a view or operation" {
-    const open: Action = comptime .{ .name = "open", .do = .to("Item") };
+    const open: Action = comptime .{ .name = .open, .do = .to(.Item) };
     try expectProblem(
         machineOf(&.{ home(&.{open}), item }, &.{}),
         "views.Home.actions.open: reaches Item without its required params: id",
     );
     try expectProblem(
-        machineOf(&.{home(&.{.{ .name = "open", .do = .to("Op.X") }})}, &.{
-            .{ .name = "Op.X", .then = .stay, .params = Id },
+        machineOf(&.{home(&.{.{ .name = .open, .do = .to(.@"Op.X") }})}, &.{
+            .{ .name = .@"Op.X", .then = .stay, .params = Id },
         }),
         "views.Home.actions.open: reaches Op.X without its required params: id",
     );
     // Through a route, and through the `then` of an operation.
-    comptime var routed = machineOf(&.{ home(&.{.{ .name = "open", .do = .to("Pick") }}), item }, &.{
-        .{ .name = "Op.X", .then = .to("Item") },
+    comptime var routed = machineOf(&.{ home(&.{.{ .name = .open, .do = .to(.Pick) }}), item }, &.{
+        .{ .name = .@"Op.X", .then = .to(.Item) },
     });
-    routed.routes = comptime &.{.{ .name = "Pick", .cases = &.{.{ .when = "ok", .do = .stay }}, .otherwise = .to("Op.X") }};
+    routed.routes = comptime &.{.{ .name = .Pick, .cases = &.{.{ .when = .ok, .do = .stay }}, .otherwise = .to(.@"Op.X") }};
     try expectProblem(routed, "views.Home.actions.open: reaches Item without its required params: id");
     // `start`, a task and a `requires` supply nothing.
     comptime var started = machineOf(&.{ home(&.{}), item }, &.{});
-    started.start = comptime .to("Item");
+    started.start = comptime .to(.Item);
     try expectProblem(started, "views.Home: can't be reached from \"start\" or a task");
-    comptime var ticking = machineOf(&.{home(&.{})}, &.{.{ .name = "Op.X", .then = .stay, .params = Id }});
-    ticking.tasks = comptime &.{.{ .name = "Tick", .op = "Op.X" }};
+    comptime var ticking = machineOf(&.{home(&.{})}, &.{.{ .name = .@"Op.X", .then = .stay, .params = Id }});
+    ticking.tasks = comptime &.{.{ .name = .Tick, .op = .@"Op.X" }};
     try expectProblem(ticking, "tasks.Tick: reaches Op.X without its required params: id");
 
     // Supplied by the payload, by a constant, or by the view the action is sent in.
-    try expectFine(machineOf(&.{ home(&.{.{ .name = "open", .do = .to("Item"), .payload = Id }}), item }, &.{}));
+    try expectFine(machineOf(&.{ home(&.{.{ .name = .open, .do = .to(.Item), .payload = Id }}), item }, &.{}));
     try expectFine(machineOf(
-        &.{ home(&.{.{ .name = "open", .do = .to("Item"), .params = .of(.{ .id = "7" }) }}), item },
+        &.{ home(&.{.{ .name = .open, .do = .to(.Item), .params = .of(.{ .id = "7" }) }}), item },
         &.{},
     ));
-    const again: View = comptime .{ .name = "Item", .kind = .dialog, .params = Id, .actions = &.{
+    const again: View = comptime .{ .name = .Item, .kind = .dialog, .params = Id, .actions = &.{
         close,
-        .{ .name = "more", .do = .to("Op.X") },
+        .{ .name = .more, .do = .to(.@"Op.X") },
     } };
-    const with_payload = comptime home(&.{.{ .name = "open", .do = .to("Item"), .payload = Id }});
-    try expectFine(machineOf(&.{ with_payload, again }, &.{.{ .name = "Op.X", .then = .back, .params = Id }}));
+    const with_payload = comptime home(&.{.{ .name = .open, .do = .to(.Item), .payload = Id }});
+    try expectFine(machineOf(&.{ with_payload, again }, &.{.{ .name = .@"Op.X", .then = .back, .params = Id }}));
     // A payload supplies only the fields that aren't optional.
     try expectProblem(
-        machineOf(&.{ home(&.{.{ .name = "open", .do = .to("Item"), .payload = MaybeId }}), item }, &.{}),
+        machineOf(&.{ home(&.{.{ .name = .open, .do = .to(.Item), .payload = MaybeId }}), item }, &.{}),
         "views.Home.actions.open: reaches Item without its required params: id",
     );
 }
 
 test "a null constant clears a param of the view, which is then not supplied" {
-    const cleared: View = comptime .{ .name = "Item", .kind = .dialog, .params = Id, .actions = &.{
+    const cleared: View = comptime .{ .name = .Item, .kind = .dialog, .params = Id, .actions = &.{
         close,
-        .{ .name = "more", .do = .replace("Item"), .params = .of(.{ .id = null }) },
+        .{ .name = .more, .do = .replace(.Item), .params = .of(.{ .id = null }) },
     } };
     try expectProblem(
-        machineOf(&.{ home(&.{.{ .name = "open", .do = .to("Item"), .payload = Id }}), cleared }, &.{}),
+        machineOf(&.{ home(&.{.{ .name = .open, .do = .to(.Item), .payload = Id }}), cleared }, &.{}),
         "views.Item.actions.more: reaches Item without its required params: id",
     );
     try expectProblem(
         machineOf(&.{ home(&.{
-            .{ .name = "open", .do = .to("Item"), .payload = Id },
-            .{ .name = "a", .do = .stay, .params = .of(.{ .id = null }) },
+            .{ .name = .open, .do = .to(.Item), .payload = Id },
+            .{ .name = .a, .do = .stay, .params = .of(.{ .id = null }) },
         }), item }, &.{}),
         "views.Home.actions.a: clears \"id\", which is not a declared param of the view",
     );
 }
 
 test "a global action is checked in every global view it is sent in" {
-    comptime var with_params = home(&.{.{ .name = "open", .do = .to("Item"), .payload = Id }});
+    comptime var with_params = home(&.{.{ .name = .open, .do = .to(.Item), .payload = Id }});
     with_params.global = true;
     comptime var global_item = item;
     global_item.global = true;
-    comptime var machine = machineOf(&.{ with_params, global_item }, &.{.{ .name = "Op.X", .then = .stay, .params = Id }});
-    machine.global = comptime &.{.{ .name = "run", .do = .to("Op.X") }};
+    comptime var machine = machineOf(&.{ with_params, global_item }, &.{.{ .name = .@"Op.X", .then = .stay, .params = Id }});
+    machine.global = comptime &.{.{ .name = .run, .do = .to(.@"Op.X") }};
     try expectProblem(machine, "global.actions.run (sent in Home): reaches Op.X without its required params: id");
     // A view's own action of that name wins.
     with_params.actions = comptime &.{
-        .{ .name = "open", .do = .to("Item"), .payload = Id },
-        .{ .name = "run", .do = .stay },
+        .{ .name = .open, .do = .to(.Item), .payload = Id },
+        .{ .name = .run, .do = .stay },
     };
     machine.views = comptime &.{ with_params, global_item };
     try expectFine(machine);
 }
 
 test "a detached operation doesn't continue with a blocking one, and its error routes close no view" {
-    const go = comptime home(&.{.{ .name = "go", .do = .to("Op.Sync") }});
+    const go = comptime home(&.{.{ .name = .go, .do = .to(.@"Op.Sync") }});
     try expectProblem(
         machineOf(&.{go}, &.{
-            .{ .name = "Op.Sync", .mode = .detached, .then = .to("Op.Save") },
-            .{ .name = "Op.Save", .then = .stay },
+            .{ .name = .@"Op.Sync", .mode = .detached, .then = .to(.@"Op.Save") },
+            .{ .name = .@"Op.Save", .then = .stay },
         }),
         "operations.Op.Sync: the \"then\" of a detached operation can't start a blocking or detached one",
     );
     try expectProblem(
         machineOf(&.{go}, &.{
-            .{ .name = "Op.Sync", .mode = .detached, .then = .stay, .errors = &.{.{ .name = "E.X", .do = .back }} },
+            .{ .name = .@"Op.Sync", .mode = .detached, .then = .stay, .errors = &.{.{ .name = .@"E.X", .do = .back }} },
         }),
         "operations.Op.Sync.errors.E.X: the error route of a detached operation can't close a view",
     );
-    comptime var global_route = machineOf(&.{go}, &.{.{ .name = "Op.Sync", .mode = .detached, .then = .stay }});
-    global_route.errors = comptime &.{.{ .name = "*", .do = .home }};
-    try expectProblem(global_route, "errors.*: detached operations use this route, so it can't close a view");
+    comptime var global_route = machineOf(&.{go}, &.{.{ .name = .@"Op.Sync", .mode = .detached, .then = .stay }});
+    global_route.errors = comptime &.{.{ .name = .any, .do = .home }};
+    try expectProblem(global_route, "errors.any: detached operations use this route, so it can't close a view");
     try expectProblem(
-        machineOf(&.{home(&.{.{ .name = "go", .do = .to("Op.Sync"), .then = .to("Op.Save") }})}, &.{
-            .{ .name = "Op.Sync", .mode = .detached, .then = .stay },
-            .{ .name = "Op.Save", .then = .stay },
+        machineOf(&.{home(&.{.{ .name = .go, .do = .to(.@"Op.Sync"), .then = .to(.@"Op.Save") }})}, &.{
+            .{ .name = .@"Op.Sync", .mode = .detached, .then = .stay },
+            .{ .name = .@"Op.Save", .then = .stay },
         }),
         "views.Home.actions.go: the \"then\" of a detached operation can't start a blocking or detached one",
     );
     // A concurrent operation in between is followed to its `then`.
     try expectProblem(
         machineOf(&.{go}, &.{
-            .{ .name = "Op.Sync", .mode = .detached, .then = .to("Op.Load") },
-            .{ .name = "Op.Load", .mode = .concurrent, .then = .to("Op.Save") },
-            .{ .name = "Op.Save", .then = .stay },
+            .{ .name = .@"Op.Sync", .mode = .detached, .then = .to(.@"Op.Load") },
+            .{ .name = .@"Op.Load", .mode = .concurrent, .then = .to(.@"Op.Save") },
+            .{ .name = .@"Op.Save", .then = .stay },
         }),
         "operations.Op.Sync: the \"then\" of a detached operation can't start a blocking or detached one",
     );
     try expectFine(machineOf(&.{go}, &.{
-        .{ .name = "Op.Sync", .mode = .detached, .then = .to("Op.Load") },
-        .{ .name = "Op.Load", .mode = .concurrent, .then = .stay },
+        .{ .name = .@"Op.Sync", .mode = .detached, .then = .to(.@"Op.Load") },
+        .{ .name = .@"Op.Load", .mode = .concurrent, .then = .stay },
     }));
 }

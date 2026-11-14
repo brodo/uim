@@ -47,51 +47,51 @@ pub const Label = struct { key: []const u8, value: []const u8 };
 pub const StatusLabel = struct { key: []const u8, value: Status };
 
 pub const machine: uim.Machine = .{
-    .start = .to("Home"),
+    .start = .to(.Home),
     .state = State,
     .conditions = conditions,
     .global = &.{
-        .{ .name = "count", .do = .stay, .when = "onDetailWithPath" },
+        .{ .name = .count, .do = .stay, .when = .onDetailWithPath },
     },
     .views = &.{
         .{
-            .name = "Home",
+            .name = .Home,
             .kind = .main,
             .global = true,
             .actions = &.{
-                .{ .name = "plain", .do = .stay },
-                .{ .name = "free", .do = .stay, .when = "always" },
-                .{ .name = "sync", .do = .to("Op.Sync"), .when = "notBusy" },
-                .{ .name = "open", .do = .to("Detail"), .payload = Path },
-                .{ .name = "pick", .do = .to("Pick"), .payload = Pick },
-                .{ .name = "fixed", .do = .to("Detail"), .params = .of(.{ .path = "/fixed", .label = "f" }) },
-                .{ .name = "tagged", .do = .to("Op.Tag"), .params = .of(.{ .tags = .{.{ .key = "a", .value = .idle }}, .where = .{ .x = 2, .next = &.{ .x = 3 } } }) },
+                .{ .name = .plain, .do = .stay },
+                .{ .name = .free, .do = .stay, .when = .always },
+                .{ .name = .sync, .do = .to(.@"Op.Sync"), .when = .notBusy },
+                .{ .name = .open, .do = .to(.Detail), .payload = Path },
+                .{ .name = .pick, .do = .to(.Pick), .payload = Pick },
+                .{ .name = .fixed, .do = .to(.Detail), .params = .of(.{ .path = "/fixed", .label = "f" }) },
+                .{ .name = .tagged, .do = .to(.@"Op.Tag"), .params = .of(.{ .tags = .{.{ .key = "a", .value = .idle }}, .where = .{ .x = 2, .next = &.{ .x = 3 } } }) },
             },
         },
         .{
-            .name = "Detail",
+            .name = .Detail,
             .kind = .dialog,
             .global = true,
             .params = Path,
-            .requires = .{ .holds = "repoOpen", .otherwise = .back },
+            .requires = .{ .holds = .repoOpen, .otherwise = .back },
             .actions = &.{
-                .{ .name = "close", .do = .back },
-                .{ .name = "reveal", .do = .back, .when = "pathIsAbsolute" },
+                .{ .name = .close, .do = .back },
+                .{ .name = .reveal, .do = .back, .when = .pathIsAbsolute },
             },
         },
     },
     .routes = &.{
-        .{ .name = "Pick", .cases = &.{
-            .{ .when = "atLeastTwo", .do = .to("Home") },
-            .{ .when = "syncFailedWithoutLabel", .do = .stay },
+        .{ .name = .Pick, .cases = &.{
+            .{ .when = .atLeastTwo, .do = .to(.Home) },
+            .{ .when = .syncFailedWithoutLabel, .do = .stay },
         }, .otherwise = .stay },
     },
     .operations = &.{
-        .{ .name = "Op.Sync", .then = .stay, .mode = .concurrent },
-        .{ .name = "Op.Tag", .then = .stay, .params = Tagged, .request = Tagged, .result = Repo },
+        .{ .name = .@"Op.Sync", .then = .stay, .mode = .concurrent },
+        .{ .name = .@"Op.Tag", .then = .stay, .params = Tagged, .request = Tagged, .result = Repo },
     },
     .tasks = &.{
-        .{ .name = "AutoSync", .op = "Op.Sync", .when = "autoIsOn" },
+        .{ .name = .AutoSync, .op = .@"Op.Sync", .when = .autoIsOn },
     },
 };
 

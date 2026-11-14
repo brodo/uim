@@ -22,10 +22,10 @@ A machine is checked when the core is compiled (section 9): one with a mistake d
 const uim = @import("uim");
 
 pub const machine: uim.Machine = .{
-    .start = .to("Op.LoadAppState"),
+    .start = .to(.@"Op.LoadAppState"),
     .state = State, // the type of the live state
     .conditions = conditions, // the namespace of the conditions
-    .errors = &.{.{ .name = "*", .do = .to("ErrorDialog") }},
+    .errors = &.{.{ .name = .any, .do = .to(.ErrorDialog) }},
     .error_data = &.{ … }, // the type of the data of each error name
     .notifications = &.{ … }, // the type of the data of each kind of notify
     .forms = &.{ … }, // the type of the fields of each form
@@ -61,12 +61,14 @@ pub const M = uim.Compiled(machine);
 The machine is one Zig value, so Zig's compiler checks its shape: a field the format doesn't
 have, a value of the wrong type and a missing required field are compile errors.
 
-- **Lists** are slices of structs with a `name`: `.views = &.{ .{ .name = "NotesView", … } }`.
+- **Lists** are slices of structs with a `name`: `.views = &.{ .{ .name = .NotesView, … } }`.
   The order of a list is the order of its ids on the C ABI.
-- **Names** of views, routes, operations, actions, tasks, errors, forms and lists are strings.
-  A name that isn't defined is a compile error where it is used.
+- **Names** of views, routes, operations, actions, tasks, errors, forms, lists and conditions
+  are enum literals, where they are defined and where they are used: `.NotesView`. A name
+  that isn't a Zig identifier is quoted: `.@"Op.Sync"`. A name that isn't defined is a compile
+  error where it is used.
 - **Types** are named as Zig types: `.payload = NoteId` (section 1.2).
-- **Conditions** are named by the name of a function: `.when = "isOpen"` (section 6).
+- **Conditions** are functions, named where they are used: `.when = .isOpen` (section 6).
 - **Comments** are Zig comments.
 
 ### 1.2 Types
@@ -120,14 +122,14 @@ pub const SyncStatus = enum { idle, busy };
 
 A **target** says where to go next. It can be any of these:
 
-- `.to("Name")`: A view, a route or an operation by its name. A view is shown, following the
+- `.to(.Name)`: A view, a route or an operation by its name. A view is shown, following the
   stack rules in section 3. A route is evaluated, and the machine continues with its result. An
   operation is run, and the machine continues with its `then` or its error route
 - `.back`: Close the top view. The bottom main view is never closed
 - `.home`: Close everything above the main view
 - `.stay`: Show the top view again (for example after an operation that changed its data)
 - `.quit`: End the session
-- `.replace("Name")`: Close the top view unless it's a main view, then continue with the view,
+- `.replace(.Name)`: Close the top view unless it's a main view, then continue with the view,
   route or operation of that name. Used when a result dialog takes the place of the dialog that
   caused it (a sync conflict)
 
@@ -136,12 +138,12 @@ A **target** says where to go next. It can be any of these:
 ```zig
 // New note in the current folder.
 .{
-    .name = "CreateNoteDialog",
+    .name = .CreateNoteDialog,
     .kind = .dialog,
-    .form = "CreateNoteDialog",
+    .form = .CreateNoteDialog,
     .actions = &.{
-        .{ .name = "dialog.submit", .do = .to("Op.CreateNote"), .valid_form = true },
-        .{ .name = "dialog.cancel", .do = .back },
+        .{ .name = .@"dialog.submit", .do = .to(.@"Op.CreateNote"), .valid_form = true },
+        .{ .name = .@"dialog.cancel", .do = .back },
     },
 },
 ```
@@ -159,7 +161,7 @@ A **target** says where to go next. It can be any of these:
 - `view_model`: The type of the view model (section 3.4). Without it the view has none
 - `lists`: The long lists of the view model that `slice` reads, each with the type of its items
   (section 3.4). Without it the view has none
-- `requires`: `.{ .holds = "condition", .otherwise = target }`: the view is shown only while
+- `requires`: `.{ .holds = .condition, .otherwise = target }`: the view is shown only while
   the condition holds (section 3.3)
 
 The runtime keeps a **stack** of open views, each with its **params**. The bottom of the stack is
@@ -178,7 +180,7 @@ For each view opened or closed the runtime calls the app core's `on_open(frame)`
 ### 3.1 Actions
 
 ```zig
-.{ .name = "notes.item.select", .do = .to("Op.LoadNote"), .when = "isOpen", .payload = NoteId },
+.{ .name = .@"notes.item.select", .do = .to(.@"Op.LoadNote"), .when = .isOpen, .payload = NoteId },
 ```
 
 - `name`: Required
@@ -216,8 +218,8 @@ check, `Runtime.is_available(action)`, or read `actions` from the `Shown` event.
 Params carry context from one view to the next, such as the note a context menu was opened on.
 
 ```zig
-.{ .name = "NoteContextMenu", .kind = .menu, .params = NoteId, .actions = &.{ … } },
-.{ .name = "ConfirmDeleteNoteDialog", .kind = .dialog, .params = NoteTitle, .actions = &.{ … } },
+.{ .name = .NoteContextMenu, .kind = .menu, .params = NoteId, .actions = &.{ … } },
+.{ .name = .ConfirmDeleteNoteDialog, .kind = .dialog, .params = NoteTitle, .actions = &.{ … } },
 ```
 
 - **Context.** Each action has a context: the top view's params, plus the action's `params`,
@@ -253,9 +255,9 @@ A view can name what it rests on. When that is gone, the machine leaves the view
 
 ```zig
 .{
-    .name = "TrashView",
+    .name = .TrashView,
     .kind = .main,
-    .requires = .{ .holds = "hasTrash", .otherwise = .to("NotesView") },
+    .requires = .{ .holds = .hasTrash, .otherwise = .to(.NotesView) },
     .actions = &.{ … },
 },
 ```
@@ -278,10 +280,10 @@ another device.
 
 ```zig
 .{
-    .name = "NotesView",
+    .name = .NotesView,
     .kind = .main,
     .view_model = NotesModel,
-    .lists = &.{.{ .name = "notes", .type = NoteInfo }},
+    .lists = &.{.{ .name = .notes, .type = NoteInfo }},
     .actions = &.{ … },
 },
 ```
@@ -307,12 +309,12 @@ depends on the state or the settings are routes.
 
 ```zig
 .{
-    .name = "CloseNote.Route",
+    .name = .@"CloseNote.Route",
     .cases = &.{
-        .{ .when = "nothingToSave", .do = .to("Op.CloseNote") },
-        .{ .when = "asksBeforeClosing", .do = .to("UnsavedChangesDialog") },
+        .{ .when = .nothingToSave, .do = .to(.@"Op.CloseNote") },
+        .{ .when = .asksBeforeClosing, .do = .to(.UnsavedChangesDialog) },
     },
-    .otherwise = .to("Op.SaveAndCloseNote"),
+    .otherwise = .to(.@"Op.SaveAndCloseNote"),
 },
 ```
 
@@ -326,11 +328,11 @@ state, the top view, the action's context, the current action's payload and the 
 ```zig
 // Upload local changes and download the server's.
 .{
-    .name = "Op.Sync",
+    .name = .@"Op.Sync",
     .then = .back,
     .errors = &.{
-        .{ .name = "Sync.Conflict", .do = .to("SyncConflictDialog") },
-        .{ .name = "Auth.Required", .do = .to("SignInDialog") },
+        .{ .name = .@"Sync.Conflict", .do = .to(.SyncConflictDialog) },
+        .{ .name = .@"Auth.Required", .do = .to(.SignInDialog) },
     },
 },
 ```
@@ -353,9 +355,11 @@ The executor's result goes to the app core's reducer, which updates the model th
   from the executor, or from the app core before any request. The runtime picks the first
   target it finds, in this order:
   1. the operation's entry for that error name
-  2. the operation's `"*"` entry
+  2. the operation's `.any` entry
   3. the top-level `errors` entry for that error name
-  4. the top-level `"*"` entry
+  4. the top-level `.any` entry
+
+  An `.any` entry is for every error without an entry of its own, so no error is called `any`.
 
   If none exists, the session fails with `Failed`, because that's a bug in the machine. An
   unexpected crash in an executor is routed as the error `Internal`.
@@ -391,7 +395,7 @@ ignored.
 
 ```zig
 .tasks = &.{
-    .{ .name = "AutoSync", .op = "Op.Sync", .when = "signedIn" },
+    .{ .name = .AutoSync, .op = .@"Op.Sync", .when = .signedIn },
 },
 ```
 
@@ -407,8 +411,8 @@ ignored.
 ### 5.2 Modes
 
 ```zig
-.{ .name = "Op.Sync", .mode = .detached, .then = .back, .errors = &.{ … } },
-.{ .name = "Op.LoadNote", .mode = .concurrent, .then = .back },
+.{ .name = .@"Op.Sync", .mode = .detached, .then = .back, .errors = &.{ … } },
+.{ .name = .@"Op.LoadNote", .mode = .concurrent, .then = .back },
 ```
 
 An operation's `mode` says what the machine does while its request runs:
@@ -450,7 +454,7 @@ including the top-level `errors`, can't be `.back`, `.home` or `.replace(…)`.
 
 ```zig
 .error_data = &.{
-    .{ .name = "Sync.Conflict", .type = NoteId },
+    .{ .name = .@"Sync.Conflict", .type = NoteId },
 },
 ```
 
@@ -524,8 +528,8 @@ section 5.1).
 
 ```zig
 .notifications = &.{
-    .{ .name = "watcher", .type = NotebookStatus },
-    .{ .name = "appActivated", .type = Nothing }, // const Nothing = struct {};
+    .{ .name = .watcher, .type = NotebookStatus },
+    .{ .name = .appActivated, .type = Nothing }, // const Nothing = struct {};
 },
 ```
 
@@ -546,7 +550,7 @@ pub const Forms = struct {
 };
 
 .forms = &.{
-    .{ .name = "CreateNoteDialog", .type = NoteFields }, // struct { title: ?[]const u8 = null, … }
+    .{ .name = .CreateNoteDialog, .type = NoteFields }, // struct { title: ?[]const u8 = null, … }
 },
 ```
 
