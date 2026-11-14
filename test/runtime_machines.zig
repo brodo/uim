@@ -132,13 +132,6 @@ pub const machines = [_]Machine{
         \\  .requires = .{ .holds = {"Variable": "$.ok", "BooleanEquals": true}, .otherwise = "back" } }},
         \\.operations = {}
     ) },
-    .{ .name = "hooks", .text = doc(
-        \\.views = {"Home": .{ .kind = "main", .lists = {"rows": "Row"},
-        \\                   .actions = {"open": .{ .do = "Dlg" }} },
-        \\          "Dlg": .{ .kind = "dialog", .form = "F", .actions = {"close": .{ .do = "back" }} }},
-        \\.operations = {"Op.Bg": .{ .then = "stay" }},
-        \\.tasks = {"Tick": .{ .op = "Op.Bg" }}
-    ) },
     .{ .name = "lists", .text = doc(
         \\.views = {"Home": .{ .kind = "main", .lists = {"rows": "Row", "cols": "Row"},
         \\  .actions = {"open": .{ .do = "Dlg" }} },

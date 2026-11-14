@@ -121,7 +121,8 @@ const Gate = struct {
     }
 };
 
-/// Writes an event of the ABI as one JSON object with a `type`, for the tests to search:
+/// Writes an event of the ABI as one JSON object with a `type`, for the tests to search,
+/// with the names of the ids it carries:
 /// - `shown`: `view`, `kind`, `params`, `stack`, `error` (null or `name` and `cause`),
 ///   `viewModel`, `actions`, `busy` (null or an operation), `running` (each with `id`, `op`,
 ///   `mode`, `task`, `cancellable`, `cancelling`) and `revision`
@@ -137,14 +138,14 @@ fn describe(w: *Io.Writer, event: *const abi.Event) Io.Writer.Error!void {
         .shown => {
             const shown = event.shown.?;
             try s.objectField("view");
-            try s.write(std.mem.span(shown.view));
+            try s.write(g.machine.views[shown.view_id].name);
             try s.objectField("kind");
             try s.write(@tagName(shown.kind));
             try s.objectField("params");
             try s.write(shown.params != null);
             try s.objectField("stack");
             try s.beginArray();
-            for (shown.stack[0..shown.stack_len]) |name| try s.write(std.mem.span(name));
+            for (shown.stack[0..shown.stack_len]) |id| try s.write(g.machine.views[id].name);
             try s.endArray();
             try s.objectField("error");
             if (shown.@"error") |e| {
@@ -174,7 +175,7 @@ fn describe(w: *Io.Writer, event: *const abi.Event) Io.Writer.Error!void {
             for (shown.actions[0..shown.actions_len]) |id| try s.write(g.machine.action_names[id]);
             try s.endArray();
             try s.objectField("busy");
-            try s.write(if (shown.busy) |op| std.mem.span(op) else null);
+            try s.write(if (shown.has_busy != 0) g.machine.operations[shown.busy].name else null);
             try s.objectField("running");
             try s.beginArray();
             for (shown.running[0..shown.running_len]) |r| {
@@ -182,11 +183,11 @@ fn describe(w: *Io.Writer, event: *const abi.Event) Io.Writer.Error!void {
                 try s.objectField("id");
                 try s.write(r.id);
                 try s.objectField("op");
-                try s.write(std.mem.span(r.op));
+                try s.write(g.machine.operations[r.op].name);
                 try s.objectField("mode");
                 try s.write(@tagName(r.mode));
                 try s.objectField("task");
-                try s.write(if (r.task) |task| std.mem.span(task) else null);
+                try s.write(if (r.has_task != 0) g.machine.tasks[r.task].name else null);
                 try s.objectField("cancellable");
                 try s.write(r.cancellable == 1);
                 try s.objectField("cancelling");
@@ -383,7 +384,7 @@ const Fixture = struct {
     fn started(config: Config) !*Fixture {
         const f = try create(config);
         errdefer f.destroy();
-        try f.host.start();
+        f.host.start();
         _ = try f.recorder.next("\"view\":\"Home\"");
         return f;
     }
@@ -422,7 +423,7 @@ fn runningId(event: []const u8) !u64 {
 test "a blocking request is shown as busy, run by its executor and followed" {
     const f = try Fixture.started(.{});
     defer f.destroy();
-    try f.host.send(.save, .none, 1);
+    f.host.send(.save, .none, 1);
     const busy = try f.recorder.next("\"type\":\"shown\"");
     try expectContains(busy, "\"view\":\"Home\"");
     try expectContains(busy, "\"busy\":\"Op.Save\"");
@@ -439,7 +440,7 @@ test "a concurrent request runs beside the user; its payload reaches the executo
     const f = try Fixture.started(.{});
     defer f.destroy();
     f.gate.held.store(true, .release);
-    try f.host.send(.load, .{ .N = .{ .n = 7 } }, null);
+    f.host.send(.load, .{ .N = .{ .n = 7 } }, null);
     const running = try f.recorder.next("\"op\":\"Op.Load\"");
     try expectContains(running, "\"busy\":null");
     try expectContains(running, "\"mode\":\"concurrent\"");
@@ -451,8 +452,8 @@ test "a request that a newer one replaced is told to stop, and its outcome is dr
     const f = try Fixture.started(.{});
     defer f.destroy();
     f.gate.held.store(true, .release);
-    try f.host.send(.load, .{ .N = .{} }, null);
-    try f.host.send(.load, .{ .N = .{ .n = 2 } }, null);
+    f.host.send(.load, .{ .N = .{} }, null);
+    f.host.send(.load, .{ .N = .{ .n = 2 } }, null);
     try f.stopped(1);
     try expectEqual(1, f.gate.told.load(.monotonic));
     f.gate.held.store(false, .release);
@@ -465,11 +466,11 @@ test "cancelling tells the executor, and the error Cancelled is routed" {
     const f = try Fixture.started(.{});
     defer f.destroy();
     f.gate.held.store(true, .release);
-    try f.host.send(.push, .none, null);
+    f.host.send(.push, .none, null);
     const running = try f.recorder.next("\"op\":\"Op.Push\"");
     try expectContains(running, "\"cancellable\":true,\"cancelling\":false");
     const id = try runningId(running);
-    try f.host.cancel(id);
+    f.host.cancel(id);
     _ = try f.recorder.next("\"cancelling\":true");
     const done = try f.recorder.next("\"running\":[]");
     try expectContains(done, "\"view\":\"Home\"");
@@ -477,8 +478,8 @@ test "cancelling tells the executor, and the error Cancelled is routed" {
     try expectEqual(1, f.gate.told.load(.monotonic));
     // Late: the request is gone, so nothing is reported.
     const before = f.recorder.count();
-    try f.host.cancel(id);
-    try f.host.send(.quit, .none, null);
+    f.host.cancel(id);
+    f.host.send(.quit, .none, null);
     _ = try f.recorder.next("\"type\":\"finished\"");
     try expectEqual(before + 1, f.recorder.count());
 }
@@ -486,7 +487,7 @@ test "cancelling tells the executor, and the error Cancelled is routed" {
 test "progress from an executor reaches the app core" {
     const f = try Fixture.started(.{});
     defer f.destroy();
-    try f.host.send(.push, .none, null);
+    f.host.send(.push, .none, null);
     _ = try f.recorder.next("\"progress\":5");
     _ = try f.recorder.next("\"last\":[\"Op.Push ok\"]");
 }
@@ -494,9 +495,9 @@ test "progress from an executor reaches the app core" {
 test "notify and edit are handled in order" {
     const f = try Fixture.started(.{});
     defer f.destroy();
-    try f.host.notify(.{ .watcher = .{} });
-    try f.host.notify(.{ .watcher = .{} });
-    try f.host.edit(.{ .Rename = {} }, null);
+    f.host.notify(.{ .watcher = .{} });
+    f.host.notify(.{ .watcher = .{} });
+    f.host.edit(.{ .Rename = {} }, null);
     _ = try f.recorder.next("\"external\":1");
     _ = try f.recorder.next("\"external\":2");
     const rejected = try f.recorder.next("\"type\":\"rejected\"");
@@ -508,20 +509,20 @@ test "notify and edit are handled in order" {
 test "an operation without a route is a shell effect, resolved by the shell" {
     const f = try Fixture.started(.{});
     defer f.destroy();
-    try f.host.send(.copy, .none, null);
+    f.host.send(.copy, .none, null);
     const effect = try f.recorder.effect(0);
     try expectEqualStrings("Op.Copy", effect.op);
     try expectEqualStrings("{}", effect.payload);
     _ = try f.recorder.next("\"busy\":\"Op.Copy\"");
-    try f.host.resolve(effect.id, .{ .result = .{ .@"Op.Copy" = .{ .n = 4 } } });
+    f.host.resolve(effect.id, .{ .result = .{ .@"Op.Copy" = .{ .n = 4 } } });
     const done = try f.recorder.next("\"busy\":null");
     try expectContains(done, "\"last\":[\"Op.Copy ok 4\"]");
     // Late: the effect was resolved already.
-    try f.host.resolve(effect.id, .{ .result = .{ .@"Op.Copy" = .{} } });
+    f.host.resolve(effect.id, .{ .result = .{ .@"Op.Copy" = .{} } });
 
-    try f.host.send(.copy, .none, null);
+    f.host.send(.copy, .none, null);
     const second = try f.recorder.effect(1);
-    try f.host.resolve(second.id, .{ .failure = .{ .name = "Clipboard.Denied", .cause = "no" } });
+    f.host.resolve(second.id, .{ .failure = .{ .name = "Clipboard.Denied", .cause = "no" } });
     const failed = try f.recorder.next("\"view\":\"Err\"");
     try expectContains(failed, "\"error\":{\"name\":\"Clipboard.Denied\",\"cause\":\"no\"}");
     try expectContains(failed, "\"stack\":[\"Home\",\"Err\"]");
@@ -535,19 +536,19 @@ test "an outcome of another operation, or data of another error, fails the effec
         .{ .failure = .{ .name = "Clipboard.Denied", .data = .{ .@"Clipboard.Busy" = .{ .repo = "/r" } } } },
     };
     for (outcomes, 0..) |outcome, i| {
-        try f.host.send(.copy, .none, null);
+        f.host.send(.copy, .none, null);
         const effect = try f.recorder.effect(i);
-        try f.host.resolve(effect.id, outcome);
+        f.host.resolve(effect.id, outcome);
         const failed = try f.recorder.next("\"view\":\"Err\"");
         try expectContains(failed, "\"error\":{\"name\":\"Internal\"");
-        try f.host.send(.close, .none, null);
+        f.host.send(.close, .none, null);
     }
 }
 
 test "without a shell, an operation without a route fails as Internal" {
     const f = try Fixture.started(.{ .shell = false });
     defer f.destroy();
-    try f.host.send(.copy, .none, null);
+    f.host.send(.copy, .none, null);
     const failed = try f.recorder.next("\"view\":\"Err\"");
     try expectContains(failed, "no executor and no shell runs this operation");
 }
@@ -556,9 +557,9 @@ test "the shell can't resolve a request an executor runs" {
     const f = try Fixture.started(.{});
     defer f.destroy();
     f.gate.held.store(true, .release);
-    try f.host.send(.push, .none, null);
+    f.host.send(.push, .none, null);
     const id = try runningId(try f.recorder.next("\"op\":\"Op.Push\""));
-    try f.host.resolve(id, .{ .result = .{ .@"Op.Push" = .{} } });
+    f.host.resolve(id, .{ .result = .{ .@"Op.Push" = .{} } });
     const rejected = try f.recorder.next("\"type\":\"rejected\"");
     try expectContains(rejected, "an executor runs this request");
 }
@@ -568,20 +569,20 @@ test "the shell can't resolve a request an executor runs" {
 test "a call that breaks the runtime's contract is rejected" {
     const f = try Fixture.create(.{});
     defer f.destroy();
-    try f.host.send(.save, .none, null);
+    f.host.send(.save, .none, null);
     try expectContains(try f.recorder.next("rejected"), "\"action\":\"save\",\"reason\":\"no session is running\"");
-    try f.host.start();
-    try f.host.start();
+    f.host.start();
+    f.host.start();
     try expectContains(try f.recorder.next("rejected"), "\"reason\":\"the session has already started\"");
-    try f.host.send(.save, .none, 99);
+    f.host.send(.save, .none, 99);
     try expectContains(try f.recorder.next("rejected"), "\"reason\":\"stale");
-    try f.host.cancel(99);
+    f.host.cancel(99);
     try expectContains(try f.recorder.next("rejected"), "\"action\":\"cancel:99\",\"reason\":\"no such request\"");
 
     f.gate.held.store(true, .release);
-    try f.host.send(.save, .none, null);
+    f.host.send(.save, .none, null);
     const id = try runningId(try f.recorder.next("\"busy\":\"Op.Save\""));
-    try f.host.cancel(id);
+    f.host.cancel(id);
     try expectContains(try f.recorder.next("rejected"), "the operation can't be cancelled");
 }
 
@@ -589,12 +590,12 @@ test "after quit, actions are rejected and results are dropped" {
     const f = try Fixture.started(.{});
     defer f.destroy();
     f.gate.held.store(true, .release);
-    try f.host.send(.load, .{ .N = .{} }, null);
+    f.host.send(.load, .{ .N = .{} }, null);
     _ = try f.recorder.next("\"op\":\"Op.Load\"");
-    try f.host.send(.quit, .none, null);
+    f.host.send(.quit, .none, null);
     _ = try f.recorder.next("\"type\":\"finished\"");
     try f.stopped(1); // work nobody waits for is told to stop
-    try f.host.send(.save, .none, null);
+    f.host.send(.save, .none, null);
     try expectContains(try f.recorder.next("rejected"), "no session is running");
 }
 
@@ -614,7 +615,7 @@ test "slice answers from the core thread, and refuses to wait for itself" {
     try expect(try f.host.slice(arena.allocator(), .rows, 0, 1, 99) == null); // stale
 
     f.recorder.slice_from_callback = f.host;
-    try f.host.notify(.{ .watcher = .{} });
+    f.host.notify(.{ .watcher = .{} });
     _ = try f.recorder.next("\"external\":1");
     try expectEqual(error.WouldDeadlock, f.recorder.slice_error.?);
 }
@@ -628,30 +629,16 @@ test "a timer starts its task again and again" {
     try expect(f.gate.runs.load(.monotonic) >= 3);
 }
 
-// ---- shutting down and running out of memory ----
+// ---- shutting down ----
 
 test "destroy stops requests in flight and frees what is queued" {
     const f = try Fixture.started(.{});
     f.gate.held.store(true, .release);
-    try f.host.send(.push, .none, null);
-    try f.host.send(.load, .{ .N = .{ .n = 1 } }, null);
+    f.host.send(.push, .none, null);
+    f.host.send(.load, .{ .N = .{ .n = 1 } }, null);
     _ = try f.recorder.next("\"op\":\"Op.Load\"");
-    for (0..50) |_| try f.host.notify(.{ .watcher = .{ .a = &.{ 1, 2, 3 } } });
+    for (0..50) |_| f.host.notify(.{ .watcher = .{ .a = &.{ 1, 2, 3 } } });
     f.destroy();
-}
-
-test "a lost message fails the host once; later messages are dropped" {
-    const gpa = std.testing.allocator;
-    const f = try Fixture.started(.{});
-    defer f.destroy();
-    f.host.reportOutOfMemory();
-    f.host.reportOutOfMemory();
-    const failed = try f.recorder.next("\"type\":\"failed\"");
-    try expectContains(failed, "\"error\":\"OutOfMemory\"");
-    const before = f.recorder.count();
-    try f.host.send(.save, .none, null);
-    try expectEqual(null, try f.host.slice(gpa, .rows, 0, 1, null)); // also waits for the send
-    try expectEqual(before, f.recorder.count());
 }
 
 // ---- many threads ----
@@ -662,9 +649,9 @@ const sends_each = 150;
 fn sender(host: *Host, index: usize) void {
     for (0..sends_each) |i| {
         if (i % 3 == index % 3)
-            host.notify(.{ .watcher = .{} }) catch @panic("out of memory")
+            host.notify(.{ .watcher = .{} })
         else
-            host.send(.load, .{ .N = .{ .n = 1 } }, null) catch @panic("out of memory");
+            host.send(.load, .{ .N = .{ .n = 1 } }, null);
     }
 }
 
@@ -728,20 +715,12 @@ fn cEvent(ctx: ?*anyopaque, event: *const abi.Event) callconv(.c) void {
     r.addEvent(event);
 }
 
-fn cEffect(
-    ctx: ?*anyopaque,
-    id: u64,
-    op_id: u32,
-    op: [*:0]const u8,
-    payload: abi.Shaped,
-    subject: abi.Shaped,
-) callconv(.c) void {
+fn cEffect(ctx: ?*anyopaque, id: u64, op_id: u32, payload: abi.Shaped, subject: abi.Shaped) callconv(.c) void {
     const r: *Recorder = @ptrCast(@alignCast(ctx.?));
     const about: *const g.c.Subject = @ptrCast(@alignCast(subject.?));
     expectEqualStrings("/repo", std.mem.span(about.repo.?)) catch @panic("wrong subject");
-    expectEqual(opId(std.mem.span(op)), op_id) catch @panic("wrong operation id");
     const request: *const g.c.N = @ptrCast(@alignCast(payload.?));
-    r.addEffect(id, std.mem.span(op), nText(r.gpa, if (request.has_n != 0) request.n else null));
+    r.addEffect(id, g.machine.operations[op_id].name, nText(r.gpa, if (request.has_n != 0) request.n else null));
 }
 
 /// The index of an operation of the machine.
@@ -895,28 +874,29 @@ test "the event structs are laid out as C lays them out" {
     try expectEqual(4 * word, @sizeOf(abi.Event));
 
     try expectEqual(0, @offsetOf(abi.Shown, "revision"));
-    try expectEqual(8, @offsetOf(abi.Shown, "view"));
-    try expectEqual(8 + word, @offsetOf(abi.Shown, "view_id"));
-    try expectEqual(12 + word, @offsetOf(abi.Shown, "kind"));
-    try expectEqual(16 + word, @offsetOf(abi.Shown, "params"));
-    try expectEqual(16 + 2 * word, @offsetOf(abi.Shown, "stack"));
-    try expectEqual(16 + 3 * word, @offsetOf(abi.Shown, "stack_len"));
-    try expectEqual(16 + 4 * word, @offsetOf(abi.Shown, "error"));
-    try expectEqual(16 + 5 * word, @offsetOf(abi.Shown, "view_model"));
-    try expectEqual(16 + 6 * word, @offsetOf(abi.Shown, "actions"));
-    try expectEqual(16 + 7 * word, @offsetOf(abi.Shown, "actions_len"));
-    try expectEqual(16 + 8 * word, @offsetOf(abi.Shown, "busy"));
-    try expectEqual(16 + 9 * word, @offsetOf(abi.Shown, "running"));
-    try expectEqual(16 + 10 * word, @offsetOf(abi.Shown, "running_len"));
-    try expectEqual(16 + 11 * word, @sizeOf(abi.Shown));
+    try expectEqual(8, @offsetOf(abi.Shown, "view_id"));
+    try expectEqual(12, @offsetOf(abi.Shown, "kind"));
+    try expectEqual(16, @offsetOf(abi.Shown, "params"));
+    try expectEqual(16 + word, @offsetOf(abi.Shown, "stack"));
+    try expectEqual(16 + 2 * word, @offsetOf(abi.Shown, "stack_len"));
+    try expectEqual(16 + 3 * word, @offsetOf(abi.Shown, "error"));
+    try expectEqual(16 + 4 * word, @offsetOf(abi.Shown, "view_model"));
+    try expectEqual(16 + 5 * word, @offsetOf(abi.Shown, "actions"));
+    try expectEqual(16 + 6 * word, @offsetOf(abi.Shown, "actions_len"));
+    try expectEqual(16 + 7 * word, @offsetOf(abi.Shown, "has_busy"));
+    try expectEqual(20 + 7 * word, @offsetOf(abi.Shown, "busy"));
+    try expectEqual(24 + 7 * word, @offsetOf(abi.Shown, "running"));
+    try expectEqual(24 + 8 * word, @offsetOf(abi.Shown, "running_len"));
+    try expectEqual(24 + 9 * word, @sizeOf(abi.Shown));
 
     try expectEqual(0, @offsetOf(abi.Running, "id"));
     try expectEqual(8, @offsetOf(abi.Running, "op"));
-    try expectEqual(8 + word, @offsetOf(abi.Running, "task"));
-    try expectEqual(8 + 2 * word, @offsetOf(abi.Running, "mode"));
-    try expectEqual(12 + 2 * word, @offsetOf(abi.Running, "cancellable"));
-    try expectEqual(13 + 2 * word, @offsetOf(abi.Running, "cancelling"));
-    try expectEqual(16 + 2 * word, @sizeOf(abi.Running));
+    try expectEqual(12, @offsetOf(abi.Running, "has_task"));
+    try expectEqual(16, @offsetOf(abi.Running, "task"));
+    try expectEqual(20, @offsetOf(abi.Running, "mode"));
+    try expectEqual(24, @offsetOf(abi.Running, "cancellable"));
+    try expectEqual(25, @offsetOf(abi.Running, "cancelling"));
+    try expectEqual(32, @sizeOf(abi.Running));
 
     try expectEqual(.{ word, 2 * word }, .{ @offsetOf(abi.ErrorInfo, "cause"), @sizeOf(abi.ErrorInfo) });
     try expectEqual(.{ word, 2 * word }, .{ @offsetOf(abi.Rejected, "reason"), @sizeOf(abi.Rejected) });
@@ -973,37 +953,38 @@ test "a shown event as a struct: strings, arrays, and what can be absent" {
     try expectEqual(null, event.failed);
     const shown = event.shown.?;
     try expectEqual(12, shown.revision);
-    try expectEqualStrings("Err", std.mem.span(shown.view));
     try expectEqual(abi.Kind.dialog, shown.kind);
-    try expectEqual(2, shown.view_id);
+    try expectEqual(@backingInt(g.View.Err), shown.view_id);
     try expectEqual(null, shown.params); // a view without a params type
     try expectEqualStrings("a\"b", std.mem.span(modelOf(shown).last.?[0].?));
     try expectEqual(3, modelOf(shown).settled);
     try expectEqual(2, shown.stack_len);
-    try expectEqualStrings("Home", std.mem.span(shown.stack[0]));
-    try expectEqualStrings("Err", std.mem.span(shown.stack[1]));
+    try expectEqual(home, shown.stack[0]);
+    try expectEqual(err_view, shown.stack[1]);
     try expectEqualStrings("Git.Failed", std.mem.span(shown.@"error".?.name));
     try expectEqualStrings("exit 1", std.mem.span(shown.@"error".?.cause));
     try expectEqual(3, shown.actions_len);
     try expectEqual(act(.close), shown.actions[0]);
     try expectEqual(act(.save), shown.actions[1]);
     try expectEqual(act(.quit), shown.actions[2]);
-    try expectEqualStrings("Op.Save", std.mem.span(shown.busy.?));
+    try expectEqual(1, shown.has_busy);
+    try expectEqual(opId("Op.Save"), shown.busy);
     try expectEqual(3, shown.running_len);
     const first = shown.running[0];
     try expectEqual(7, first.id);
-    try expectEqualStrings("Op.Save", std.mem.span(first.op));
-    try expectEqual(null, first.task);
+    try expectEqual(opId("Op.Save"), first.op);
+    try expectEqual(0, first.has_task);
     try expectEqual(abi.Mode.blocking, first.mode);
     try expectEqual(.{ 0, 0 }, .{ first.cancellable, first.cancelling });
     const second = shown.running[1];
     try expectEqual(8, second.id);
-    try expectEqualStrings("Op.Bg", std.mem.span(second.op));
-    try expectEqualStrings("Tick", std.mem.span(second.task.?));
+    try expectEqual(opId("Op.Bg"), second.op);
+    try expectEqual(1, second.has_task);
+    try expectEqual(@backingInt(g.Task.Tick), second.task);
     try expectEqual(abi.Mode.concurrent, second.mode);
     try expectEqual(.{ 1, 1 }, .{ second.cancellable, second.cancelling });
     const third = shown.running[2];
-    try expectEqualStrings("Op.Push", std.mem.span(third.op));
+    try expectEqual(opId("Op.Push"), third.op);
     try expectEqual(abi.Mode.detached, third.mode);
     try expectEqual(.{ 1, 0 }, .{ third.cancellable, third.cancelling });
 
@@ -1022,11 +1003,11 @@ test "a shown event as a struct: strings, arrays, and what can be absent" {
     };
     const again = try buffer.fill(.{ .shown = &bare });
     try expectEqual(event, again);
-    try expectEqualStrings("Home", std.mem.span(again.shown.?.view));
+    try expectEqual(home, again.shown.?.view_id);
     try expectEqual(abi.Kind.menu, again.shown.?.kind);
     try expectEqual(.{ null, 0 }, .{ modelOf(again.shown.?).last, modelOf(again.shown.?).last_len });
     try expectEqual(null, again.shown.?.@"error");
-    try expectEqual(null, again.shown.?.busy);
+    try expectEqual(0, again.shown.?.has_busy);
     try expectEqual(.{ 0, 0, 0 }, .{ again.shown.?.stack_len, again.shown.?.actions_len, again.shown.?.running_len });
 }
 
@@ -1044,10 +1025,10 @@ test "rejected, finished and failed events as structs" {
     try expectEqual(abi.EventType.finished, finished.type);
     try expectEqual(.{ null, null, null }, .{ finished.shown, finished.rejected, finished.failed });
 
-    const failed = try buffer.fill(.{ .failed = .{ .name = "Internal", .cause = "a hook failed" } });
+    const failed = try buffer.fill(.{ .failed = .{ .name = "Internal", .cause = "no view is open" } });
     try expectEqual(abi.EventType.failed, failed.type);
     try expectEqualStrings("Internal", std.mem.span(failed.failed.?.@"error"));
-    try expectEqualStrings("a hook failed", std.mem.span(failed.failed.?.cause));
+    try expectEqualStrings("no view is open", std.mem.span(failed.failed.?.cause));
     try expectEqual(.{ null, null }, .{ failed.shown, failed.rejected });
 }
 
@@ -1079,7 +1060,7 @@ test "building an event allocates nothing once the buffer has grown" {
         .{ .shown = &sample_shown },
         .{ .rejected = .{ .action = "save", .reason = "stale" } },
         .finished,
-        .{ .failed = .{ .name = "Internal", .cause = "a hook failed" } },
+        .{ .failed = .{ .name = "Internal", .cause = "no view is open" } },
     };
     // The buffer's memory becomes one piece on the fill after it grew.
     for (0..2) |_| for (events) |event| {
@@ -1091,27 +1072,4 @@ test "building an event allocates nothing once the buffer has grown" {
         _ = try buffer.fill(event);
     };
     try expectEqual(grown, .{ counting.alloc_index, counting.resize_index, counting.deallocations });
-}
-
-test "building an event reports every failed allocation, and the buffer stays usable" {
-    var fail_index: usize = 0;
-    while (true) : (fail_index += 1) {
-        var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = fail_index });
-        var buffer: abi.EventBuffer(g) = .init(failing.allocator());
-        defer buffer.deinit();
-        if (buffer.fill(.{ .shown = &sample_shown })) |event| {
-            try expect(fail_index > 0);
-            try expectEqualStrings("Tick", std.mem.span(event.shown.?.running[0].task.?));
-            break;
-        } else |e| try expectEqual(error.OutOfMemory, e);
-        try expectEqual(abi.EventType.finished, (try buffer.fill(.finished)).type);
-    }
-}
-
-test "the event for running out of memory is static" {
-    const event = &abi.out_of_memory_event;
-    try expectEqual(abi.EventType.failed, event.type);
-    try expectEqual(.{ null, null }, .{ event.shown, event.rejected });
-    try expectEqualStrings("OutOfMemory", std.mem.span(event.failed.?.@"error"));
-    try expectEqualStrings("the host ran out of memory", std.mem.span(event.failed.?.cause));
 }

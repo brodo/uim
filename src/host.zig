@@ -10,10 +10,13 @@
 //! the runtime and the app core.
 //!
 //! Memory: what a callback is handed is valid only during the callback. What
-//! a message call is handed is copied before the call returns. A job holds
-//! the runtime's request (`Runtime.retain`) and reads its payload and its
-//! subject, so a request is not copied for its executor. A window is built
-//! in the arena of the caller of `slice`, who waits for it.
+//! a message call is handed is copied before the call returns. A job holds a
+//! copy of its request's payload and subject, which its executor reads on
+//! another thread. A window is built in the arena of the caller of `slice`,
+//! who waits for it.
+//!
+//! When memory runs out, the host aborts: an app with a UI can't go on
+//! without its core.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -89,10 +92,6 @@ pub fn Host(comptime M: type) type {
         core: Io.Future(void) = undefined,
         /// Holds what one message needs; reset when the next one starts.
         scratch: ArenaAllocator,
-        /// Memory ran out: nothing is handled any more.
-        dead: bool = false,
-        lost_a_message: std.atomic.Value(bool) = .init(false),
-        out_of_memory: Message = .{ .body = .out_of_memory },
         stop: Message = .{ .body = .stop },
 
         /// The host whose core thread this is.
@@ -100,8 +99,7 @@ pub fn Host(comptime M: type) type {
 
         /// One request on its way through an executor. `run` gets it on a
         /// worker thread and may use every field but `host`'s internals.
-        /// `payload` and `subject` are the runtime's request's: they live as
-        /// long as the job and must not be changed.
+        /// `payload` and `subject` are the job's copies of the request's.
         pub const Job = struct {
             id: u64,
             op: M.Operation,
@@ -109,8 +107,6 @@ pub fn Host(comptime M: type) type {
             payload: M.Request,
             /// What the request acts on, as the app core named it: the case of `op`.
             subject: M.Subject,
-            /// The runtime's request, which the job holds until it is freed.
-            request: *const Request,
             /// Lives as long as the job. The outcome `run` returns is allocated here.
             arena: Allocator,
             io: Io,
@@ -130,10 +126,9 @@ pub fn Host(comptime M: type) type {
                 return job.cancelled.load(.acquire);
             }
 
-            /// Reports progress: the case of the job's operation. A report
-            /// is dropped if memory runs out.
+            /// Reports progress: the case of the job's operation.
             pub fn progress(job: *Job, data: M.Progress) void {
-                job.host.progress(job.id, data) catch return;
+                job.host.progress(job.id, data);
             }
 
             /// Ends the request with an error: `return job.fail(err, cause)`
@@ -280,7 +275,6 @@ pub fn Host(comptime M: type) type {
                 refuse: struct { label: []const u8, reason: []const u8 },
                 done: *Job,
                 slice: *Query,
-                out_of_memory,
                 stop,
             };
         };
@@ -291,7 +285,7 @@ pub fn Host(comptime M: type) type {
             limit: usize,
             revision: ?u64,
             arena: Allocator,
-            result: Allocator.Error!?Window = null,
+            result: ?Window = null,
             done: Io.Event = .unset,
             message: Message,
         };
@@ -361,78 +355,65 @@ pub fn Host(comptime M: type) type {
             }
         };
 
-        pub fn draft(host: *Self) Allocator.Error!Draft {
-            const msg = try host.gpa.create(Message);
+        pub fn draft(host: *Self) Draft {
+            const msg = must(host.gpa.create(Message));
             msg.* = .{ .body = undefined, .arena = .init(host.gpa) };
             return .{ .host = host, .message = msg, .arena = msg.arena.?.allocator() };
         }
 
         /// Begins the session.
-        pub fn start(host: *Self) Allocator.Error!void {
-            (try host.draft()).post(.start);
+        pub fn start(host: *Self) void {
+            host.draft().post(.start);
         }
 
         /// Delivers a user action. `revision` is that of the `shown` event the user acted on.
-        pub fn send(host: *Self, action: M.Action, payload: M.Payload, revision: ?u64) Allocator.Error!void {
-            const d = try host.draft();
-            errdefer d.discard();
+        pub fn send(host: *Self, action: M.Action, payload: M.Payload, revision: ?u64) void {
+            const d = host.draft();
             d.post(.{ .send = .{
                 .action = action,
-                .payload = try typed.clone(d.arena, payload),
+                .payload = must(typed.clone(d.arena, payload)),
                 .revision = revision,
             } });
         }
 
         /// Reports edited form fields.
-        pub fn edit(host: *Self, fields: M.Fields, revision: ?u64) Allocator.Error!void {
-            const d = try host.draft();
-            errdefer d.discard();
-            d.post(.{ .edit = .{ .fields = try typed.clone(d.arena, fields), .revision = revision } });
+        pub fn edit(host: *Self, fields: M.Fields, revision: ?u64) void {
+            const d = host.draft();
+            d.post(.{ .edit = .{ .fields = must(typed.clone(d.arena, fields)), .revision = revision } });
         }
 
         /// Reports the outcome of a shell effect: a result of the case of
         /// the request's operation, or an error.
-        pub fn resolve(host: *Self, request_id: u64, outcome: Outcome) Allocator.Error!void {
-            const d = try host.draft();
-            errdefer d.discard();
-            d.post(.{ .resolve = .{ .id = request_id, .outcome = try typed.clone(d.arena, outcome) } });
+        pub fn resolve(host: *Self, request_id: u64, outcome: Outcome) void {
+            const d = host.draft();
+            d.post(.{ .resolve = .{ .id = request_id, .outcome = must(typed.clone(d.arena, outcome)) } });
         }
 
         /// Reports progress of a request in flight: the case of its operation.
-        pub fn progress(host: *Self, request_id: u64, data: M.Progress) Allocator.Error!void {
-            const d = try host.draft();
-            errdefer d.discard();
-            d.post(.{ .progress = .{ .id = request_id, .data = try typed.clone(d.arena, data) } });
+        pub fn progress(host: *Self, request_id: u64, data: M.Progress) void {
+            const d = host.draft();
+            d.post(.{ .progress = .{ .id = request_id, .data = must(typed.clone(d.arena, data)) } });
         }
 
         /// Asks to cancel a request in flight. Its executor is told.
-        pub fn cancel(host: *Self, request_id: u64) Allocator.Error!void {
-            (try host.draft()).post(.{ .cancel = request_id });
+        pub fn cancel(host: *Self, request_id: u64) void {
+            host.draft().post(.{ .cancel = request_id });
         }
 
         /// Reports a change from outside, such as a file watcher.
-        pub fn notify(host: *Self, notification: M.Notification) Allocator.Error!void {
-            const d = try host.draft();
-            errdefer d.discard();
-            d.post(.{ .notify = try typed.clone(d.arena, notification) });
+        pub fn notify(host: *Self, notification: M.Notification) void {
+            const d = host.draft();
+            d.post(.{ .notify = must(typed.clone(d.arena, notification)) });
         }
 
         /// Starts a background task. Nothing is reported if it can't start now.
-        pub fn startTask(host: *Self, task: M.Task) Allocator.Error!void {
-            (try host.draft()).post(.{ .start_task = task });
-        }
-
-        /// For a caller that can't report a failed message call: the host
-        /// fails with `OutOfMemory`, as it does when the core thread runs
-        /// out of memory.
-        pub fn reportOutOfMemory(host: *Self) void {
-            if (host.lost_a_message.swap(true, .acq_rel)) return;
-            host.mailbox.push(host.io, &host.out_of_memory);
+        pub fn startTask(host: *Self, task: M.Task) void {
+            host.draft().post(.{ .start_task = task });
         }
 
         // ---- queries; they wait for the core thread ----
 
-        pub const SliceError = Allocator.Error || error{WouldDeadlock};
+        pub const SliceError = error{WouldDeadlock};
 
         /// A window into a long list of the top view's view model.
         pub const Window = struct {
@@ -479,32 +460,17 @@ pub fn Host(comptime M: type) type {
                 _ = host.scratch.reset(.retain_capacity);
                 // Handling a message that is part of a job or a query may free it.
                 const owned = msg.arena != null;
-                host.handle(msg) catch host.die();
+                must(host.handle(msg));
                 if (owned) host.release(msg);
                 if (last) return;
             }
         }
 
-        fn die(host: *Self) void {
-            if (host.dead) return;
-            host.dead = true;
-            host.options.onEvent(host.options.ctx, .{ .failed = .{
-                .name = "OutOfMemory",
-                .cause = "the host ran out of memory",
-            } });
-        }
-
         fn handle(host: *Self, msg: *Message) Allocator.Error!void {
             const rt = host.runtime;
             const a = host.scratch.allocator();
-            if (host.dead) return switch (msg.body) {
-                .slice => |q| q.done.set(host.io),
-                .done => |job| host.forget(job),
-                else => {},
-            };
             switch (msg.body) {
                 .stop => return,
-                .out_of_memory => return host.die(),
                 .start => try host.deliver("start", rt.start()),
                 .refuse => |r| return host.reject(r.label, r.reason),
                 .send => |s| try host.deliver(nameOf(s.action), rt.send(s.action, s.payload, s.revision)),
@@ -546,7 +512,7 @@ pub fn Host(comptime M: type) type {
                 },
                 .slice => |q| {
                     defer q.done.set(host.io);
-                    q.result = host.answer(q);
+                    q.result = try host.answer(q);
                 },
             }
             // Work nobody waits for any more is told to stop.
@@ -586,7 +552,7 @@ pub fn Host(comptime M: type) type {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return null,
             };
-            // A `slice` hook that broke its contract fails the machine.
+            // Items of another list fail the machine.
             if (!failed_before and rt.status == .failed)
                 host.options.onEvent(host.options.ctx, .{ .failed = rt.failed });
             return .{ .view = rt.top().?.view, .items = items orelse return null };
@@ -627,22 +593,20 @@ pub fn Host(comptime M: type) type {
         fn tick(host: *Self, task: M.Task, every: Io.Duration) Io.Cancelable!void {
             while (true) {
                 try host.io.sleep(every, .awake);
-                // A tick is skipped if memory runs out.
-                host.startTask(task) catch continue;
+                host.startTask(task);
             }
         }
 
-        /// The job holds the request, so its payload and its subject stay
-        /// while the executor reads them, also once a newer request replaced it.
+        /// The job copies the payload and the subject of the request: the
+        /// executor reads them on another thread, also once the runtime has
+        /// freed a request that ended or that a newer one replaced.
         fn newJob(host: *Self, request: *const Request, executor: ?Executor) Allocator.Error!*Job {
             const job = try host.gpa.create(Job);
-            host.runtime.retain(request);
             job.* = .{
                 .id = request.call.id,
                 .op = request.call.op,
-                .payload = request.payload,
-                .subject = request.subject,
-                .request = request,
+                .payload = undefined,
+                .subject = undefined,
                 .arena = undefined,
                 .io = host.io,
                 .host = host,
@@ -652,6 +616,8 @@ pub fn Host(comptime M: type) type {
             };
             errdefer host.freeJob(job);
             job.arena = job.arena_state.allocator();
+            job.payload = try typed.clone(job.arena, request.payload);
+            job.subject = try typed.clone(job.arena, request.subject);
             try host.jobs.put(host.gpa, job.id, job);
             return job;
         }
@@ -664,7 +630,6 @@ pub fn Host(comptime M: type) type {
 
         fn freeJob(host: *Self, job: *Job) void {
             if (comptime !has_operations) unreachable;
-            host.runtime.release(job.request);
             job.arena_state.deinit();
             host.gpa.destroy(job);
         }
@@ -676,6 +641,11 @@ pub fn Host(comptime M: type) type {
             }
         }
     };
+}
+
+/// `result`, or the end of the process if memory ran out.
+fn must(result: anytype) @typeInfo(@TypeOf(result)).error_union.payload {
+    return result catch @panic("the host ran out of memory");
 }
 
 /// The name of a value of an enum of a generated file.

@@ -255,9 +255,9 @@ pub fn Simulation(comptime M: type) type {
             }
         };
 
-        /// A request the simulator finishes, fails or cancels later. It
-        /// holds the runtime's request (`Runtime.retain`), also after a newer
-        /// one replaced it. `arena` holds the outcome its executor builds.
+        /// A request the simulator finishes, fails or cancels later, also
+        /// after a newer one replaced it. `arena` holds its copy of the
+        /// runtime's request and the outcome its executor builds.
         const Held = struct {
             arena: ArenaAllocator,
             request: *const Request,
@@ -564,18 +564,20 @@ pub fn Simulation(comptime M: type) type {
                 };
             }
 
-            /// Holds `r`, which the runtime would free when the request ends.
+            /// Copies `r`, which the runtime frees when the request ends.
             fn hold(sim: *Simulator, r: *const Request) Allocator.Error!*Held {
                 if (comptime !has_operations) unreachable;
                 const h = try sim.gpa.create(Held);
-                sim.rt.retain(r);
-                h.* = .{ .arena = .init(sim.gpa), .request = r };
+                h.* = .{ .arena = .init(sim.gpa), .request = undefined };
+                errdefer sim.freeHeld(h);
+                const copy = try h.arena.allocator().create(Request);
+                copy.* = try typed.clone(h.arena.allocator(), r.*);
+                h.request = copy;
                 return h;
             }
 
             fn freeHeld(sim: *Simulator, h: *Held) void {
                 if (comptime !has_operations) unreachable;
-                sim.rt.release(h.request);
                 h.arena.deinit();
                 sim.gpa.destroy(h);
             }

@@ -12,9 +12,11 @@
 //! view, list, action, operation, error name, notification kind and form; the
 //! header `uim-gen` writes says it. A function names each of those by its id,
 //! a `uint32_t` constant of that header: the index of a view, an operation,
-//! an action, a form, a notification kind or a list in the machine. An id
-//! out of range refuses the message. Events carry the names beside the ids. cabi.zig copies a value between its Zig
-//! type and its C struct, once in each direction, and checks what comes in.
+//! an action, a form, a notification kind, a list or a task in the machine.
+//! An id out of range refuses the message. Events carry ids too; the header
+//! has a table of the names of each kind of id, for logging. cabi.zig copies
+//! a value between its Zig type and its C struct, once in each direction, and
+//! checks what comes in.
 //! A value that fails the check refuses its message with a `rejected` event,
 //! or fails its effect as `Internal`.
 //!
@@ -34,7 +36,7 @@
 //! only during the callback. What a function is passed, and everything that
 //! points to, is copied before the function returns. The window `slice`
 //! returns, and everything it points to, belongs to the caller, who frees it
-//! with `free`.
+//! with `free`. When memory runs out, the core aborts.
 //!
 //! Layout: the structs are `extern`, so they are laid out as a C compiler
 //! lays out the same fields in the same order. A string is UTF-8 and ends
@@ -57,13 +59,12 @@ const nameOf = host_mod.nameOf;
 pub const EventFn = *const fn (ctx: ?*anyopaque, event: *const Event) callconv(.c) void;
 
 /// Receives a shell effect to run, on the core thread. `op_id` is the index
-/// of the operation `op` in the machine. The shell reports the outcome with
+/// of the operation in the machine. The shell reports the outcome with
 /// `resolve`.
 pub const EffectFn = *const fn (
     ctx: ?*anyopaque,
     request_id: u64,
     op_id: u32,
-    op: [*:0]const u8,
     payload: Shaped,
     subject: Shaped,
 ) callconv(.c) void;
@@ -94,14 +95,13 @@ pub const Event = extern struct {
 /// back with `send`, `edit` and `slice`, and `view_id` with `send`.
 pub const Shown = extern struct {
     revision: u64,
-    view: [*:0]const u8,
-    /// The index of `view` in the machine. It says what `params` and
+    /// The index of the view in the machine. It says what `params` and
     /// `view_model` point to.
     view_id: u32,
     kind: Kind,
     params: Shaped,
-    /// The open views, the top one last.
-    stack: [*]const [*:0]const u8,
+    /// The ids of the open views, the top one last.
+    stack: [*]const u32,
     stack_len: usize,
     /// The error that led to this view, or null.
     @"error": ?*const ErrorInfo,
@@ -109,8 +109,9 @@ pub const Shown = extern struct {
     /// The ids of the actions that are available.
     actions: [*]const u32,
     actions_len: usize,
-    /// The blocking operation the machine waits for, or null.
-    busy: ?[*:0]const u8,
+    /// Whether the machine waits for a blocking operation: `busy` is its id.
+    has_busy: u8,
+    busy: u32,
     running: [*]const Running,
     running_len: usize,
 };
@@ -123,15 +124,18 @@ pub const ErrorInfo = extern struct {
 /// A request in flight. `id` is what `cancel` takes.
 pub const Running = extern struct {
     id: u64,
-    op: [*:0]const u8,
-    /// The background task it belongs to, or null.
-    task: ?[*:0]const u8,
+    /// The id of its operation.
+    op: u32,
+    /// Whether it belongs to a background task: `task` is the task's id.
+    has_task: u8,
+    task: u32,
     mode: Mode,
     cancellable: u8,
     cancelling: u8,
 };
 
-/// An action, edit or task was refused and nothing ran.
+/// A message was refused and nothing ran. `action` says which: the name of
+/// the action, or what the message was, such as `edit:<form>`.
 pub const Rejected = extern struct {
     action: [*:0]const u8,
     reason: [*:0]const u8,
@@ -174,11 +178,6 @@ pub const OpError = extern struct {
     data: Shaped = null,
 };
 
-const out_of_memory_failed: Failed = .{ .@"error" = "OutOfMemory", .cause = "the host ran out of memory" };
-
-/// What the shell gets when even the event can't be built.
-pub const out_of_memory_event: Event = .{ .type = .failed, .failed = &out_of_memory_failed };
-
 /// Builds the `Event` of an event of `Runtime(M)` in memory it keeps and
 /// reuses, so building one allocates nothing once that memory has grown.
 /// Used by one thread.
@@ -211,15 +210,16 @@ pub fn EventBuffer(comptime M: type) type {
             const a = b.arena.allocator();
             switch (event) {
                 .shown => |shown| {
-                    const names = try a.alloc([*:0]const u8, shown.stack.len);
-                    for (names, shown.stack) |*name, view| name.* = nameOf(view).ptr;
+                    const stack = try a.alloc(u32, shown.stack.len);
+                    for (stack, shown.stack) |*id, view| id.* = @backingInt(view);
                     const actions = try a.alloc(u32, shown.actions.len);
                     for (actions, shown.actions) |*id, action| id.* = @backingInt(action);
                     const running = try a.alloc(Running, shown.running.len);
                     for (running, shown.running) |*out, r| out.* = .{
                         .id = r.id,
-                        .op = nameOf(r.op).ptr,
-                        .task = if (r.task) |task| nameOf(task).ptr else null,
+                        .op = @backingInt(r.op),
+                        .has_task = @intFromBool(r.task != null),
+                        .task = if (r.task) |task| @backingInt(task) else 0,
                         .mode = switch (r.mode) {
                             .blocking => .blocking,
                             .detached => .detached,
@@ -232,7 +232,6 @@ pub fn EventBuffer(comptime M: type) type {
                         b.error_info = .{ .name = try text(a, e.name), .cause = try text(a, e.cause) };
                     b.shown = .{
                         .revision = shown.revision,
-                        .view = nameOf(shown.view).ptr,
                         .view_id = @backingInt(shown.view),
                         .kind = switch (shown.kind) {
                             .main => .main,
@@ -242,13 +241,14 @@ pub fn EventBuffer(comptime M: type) type {
                             .menu => .menu,
                         },
                         .params = try cabi.writeCase(a, shown.params),
-                        .stack = names.ptr,
+                        .stack = stack.ptr,
                         .stack_len = shown.stack.len,
                         .@"error" = if (shown.@"error" != null) &b.error_info else null,
                         .view_model = try cabi.writeCase(a, shown.view_model),
                         .actions = actions.ptr,
                         .actions_len = shown.actions.len,
-                        .busy = if (shown.busy) |op| nameOf(op).ptr else null,
+                        .has_busy = @intFromBool(shown.busy != null),
+                        .busy = if (shown.busy) |op| @backingInt(op) else 0,
                         .running = running.ptr,
                         .running_len = running.len,
                     };
@@ -351,26 +351,17 @@ pub fn Abi(comptime Project: type) type {
         // ---- messages: queued for the core thread; they return at once ----
 
         pub fn start(core: *Core) callconv(.c) void {
-            core.host.start() catch core.host.reportOutOfMemory();
+            core.host.start();
         }
 
         /// Queues the message `build` makes in the draft's arena. One it
         /// can't read is queued as refused, with `label`.
         fn post(core: *Core, label: []const u8, build: anytype, args: anytype) void {
-            const d = core.host.draft() catch return core.host.reportOutOfMemory();
+            const d = core.host.draft();
             var why: []const u8 = "";
             const body = @call(.auto, build, .{ d.arena, &why } ++ args) catch |e| switch (e) {
-                error.OutOfMemory => {
-                    d.discard();
-                    return core.host.reportOutOfMemory();
-                },
-                error.Invalid => {
-                    const copy = d.arena.dupe(u8, label) catch {
-                        d.discard();
-                        return core.host.reportOutOfMemory();
-                    };
-                    return d.post(.{ .refuse = .{ .label = copy, .reason = why } });
-                },
+                error.OutOfMemory => oom(),
+                error.Invalid => return d.post(.{ .refuse = .{ .label = label, .reason = why } }),
             };
             d.post(body);
         }
@@ -472,11 +463,8 @@ pub fn Abi(comptime Project: type) type {
         /// can't be read fails the request as `Internal`.
         pub fn resolve(core: *Core, request_id: u64, op_id: u32, outcome: ?*const Outcome) callconv(.c) void {
             if (comptime !has_operations) return;
-            const d = core.host.draft() catch return core.host.reportOutOfMemory();
-            const reported = outcomeOf(d.arena, op_id, outcome) catch {
-                d.discard();
-                return core.host.reportOutOfMemory();
-            };
+            const d = core.host.draft();
+            const reported = outcomeOf(d.arena, op_id, outcome) catch oom();
             d.post(.{ .resolve = .{ .id = request_id, .outcome = reported } });
         }
 
@@ -518,7 +506,7 @@ pub fn Abi(comptime Project: type) type {
         }
 
         pub fn cancel(core: *Core, request_id: u64) callconv(.c) void {
-            core.host.cancel(request_id) catch core.host.reportOutOfMemory();
+            core.host.cancel(request_id);
         }
 
         /// `kind` is the id of the notification kind. It says what `data` points to.
@@ -543,10 +531,7 @@ pub fn Abi(comptime Project: type) type {
             if (list >= @typeInfo(M.List).@"enum".field_names.len) return null;
             const which: M.List = @fromBackingInt(@intCast(list));
             return trySlice(core, revision, which, offset, limit) catch |e| switch (e) {
-                error.OutOfMemory => {
-                    core.host.reportOutOfMemory();
-                    return null;
-                },
+                error.OutOfMemory => oom(),
                 error.WouldDeadlock => return null,
             };
         }
@@ -557,7 +542,13 @@ pub fn Abi(comptime Project: type) type {
             arena: ArenaAllocator,
         };
 
-        fn trySlice(core: *Core, revision: u64, list: M.List, offset: u32, limit: u32) H.SliceError!?*Window {
+        fn trySlice(
+            core: *Core,
+            revision: u64,
+            list: M.List,
+            offset: u32,
+            limit: u32,
+        ) (Allocator.Error || H.SliceError)!?*Window {
             var arena: ArenaAllocator = .init(core.gpa);
             errdefer arena.deinit();
             const a = arena.allocator();
@@ -587,13 +578,7 @@ pub fn Abi(comptime Project: type) type {
 
         fn onEvent(ctx: ?*anyopaque, event: Rt.Event) void {
             const core: *Core = @ptrCast(@alignCast(ctx.?));
-            const built = core.events.fill(event) catch {
-                // The host reports that once, with an event that needs no memory.
-                core.host.reportOutOfMemory();
-                if (event == .failed) core.on_event(core.ctx, &out_of_memory_event);
-                return;
-            };
-            core.on_event(core.ctx, built);
+            core.on_event(core.ctx, core.events.fill(event) catch oom());
         }
 
         fn onEffect(ctx: ?*anyopaque, request: *const Rt.Request) void {
@@ -601,12 +586,15 @@ pub fn Abi(comptime Project: type) type {
             const core: *Core = @ptrCast(@alignCast(ctx.?));
             _ = core.effects.reset(.retain_capacity);
             const a = core.effects.allocator();
-            const payload = cabi.writeCase(a, request.payload) catch return core.host.reportOutOfMemory();
-            const subject = cabi.writeCase(a, request.subject) catch return core.host.reportOutOfMemory();
-            const op = request.call.op;
-            core.on_effect.?(core.ctx, request.call.id, @backingInt(op), nameOf(op).ptr, payload, subject);
+            const payload = cabi.writeCase(a, request.payload) catch oom();
+            const subject = cabi.writeCase(a, request.subject) catch oom();
+            core.on_effect.?(core.ctx, request.call.id, @backingInt(request.call.op), payload, subject);
         }
     };
+}
+
+fn oom() noreturn {
+    @panic("the core ran out of memory");
 }
 
 /// The functions `exportAll` exports, without the prefix.

@@ -145,9 +145,8 @@ const ev = try rt.send(.@"note.open", .{ .id = "n1" }, revision);
   `prepare`, `subject`, `apply`, `applyError`, `onProgress`, `viewModel`, `slice`, `edit`,
   `onOpen`, `onClose`, `onExternal`. It needs `state`. It needs `prepare`, `subject` or
   `viewModel` if an operation has a request type or a subject type, or a view a view model type;
-  without those types the request, the subject and the view model are empty. A hook returns an
-  error instead of raising: in `prepare`, `apply` and `applyError` it is the error `Internal` of
-  that operation, in any other hook it fails the machine. `prepare` returns a `Prepared`: a
+  without those types the request, the subject and the view model are empty. A hook fails only
+  with `error.OutOfMemory`; `slice` may also return `error.NoSuchList`. `prepare` returns a `Prepared`: a
   request, `none`, or an early `fail`. `apply` gets a null result for a call that made no request.
 - **What a type can't hold.** A union says which view, operation or list a value is for, and a hook
   can return the case of another one. The request `prepare` built or the result a request was
@@ -166,8 +165,8 @@ const ev = try rt.send(.@"note.open", .{ .id = "n1" }, revision);
   its params, and a `Shown` points at them. A view that closes while a message is handled is
   freed when the next message begins, so the context of an action points into the top view's
   params. An error's name and cause are copied once, and a `Shown` points at that copy.
-- **Held requests.** A request is counted. The runtime holds it while it is in flight; a driver
-  that reads it longer calls `retain(request)` and later `release(request)`, on the core thread.
+- **Requests.** A request lives while it is in flight. A driver that reads it longer, such as
+  the host for the job of an executor, copies it.
 - **Out of memory.** A call that returns `error.OutOfMemory` may have handled part of its
   message. The runtime can still be queried and destroyed, and it leaks nothing, but the session
   can't be relied on to continue.
@@ -265,9 +264,7 @@ thread, also from inside a callback.
   which the `slice` hook builds in the caller's arena. Inside a callback it returns
   `error.WouldDeadlock`.
 - **Wrong calls** end in a `rejected` event; late results, progress and cancels are dropped.
-- **Out of memory.** A message function returns `error.OutOfMemory` and queues nothing. If the
-  core thread runs out, or the caller reports a lost message with `reportOutOfMemory`, the host
-  pushes `failed` with the error `OutOfMemory` once and handles nothing after that.
+- **Out of memory.** The host aborts. A message function returns nothing.
 - **The allocator** must be thread-safe.
 
 `destroy` handles what is queued, tells the executors to stop and waits for them.
@@ -294,8 +291,10 @@ file, `create(gpa, io)`, `destroy`, `app`, and optionally `routes`, `timers` and
   `abi.error_undeclared`, and says what its data points to.
 - **Ids.** Every function names a thing of the machine by its id, a `u32`: `send` takes the id
   of the action, `edit` that of the form, `notify` that of the kind and `slice` that of the
-  list, each its index in the machine. An id out of range refuses the message. Events keep the
-  names beside the ids, and `Shown.actions` is a list of action ids. `send` also takes the
+  list, each its index in the machine. An id out of range refuses the message. Events carry
+  ids too: the view, the stack, the actions, the operation the machine waits for and the
+  operation and the task of a request in flight. The header has a table of the names of each
+  kind of id, such as `app_view_names`, for logging. `send` also takes the
   `view_id`, which only says what the payload points to, since an action's payload type can
   differ by view: the host doesn't compare it with the top view. The revision refuses a message
   sent for another view stack, and the runtime a payload of another type than the action's.

@@ -155,7 +155,7 @@ fn shownWith(path: []const u8) Rt.Shown {
     };
 }
 
-test "an event with params as a struct: no allocation once grown, and every failed one reported" {
+test "an event with params as a struct allocates nothing once the buffer has grown" {
     const shown = shownWith("some/long/path/to/a/file");
     var counting: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
     var buffer: abi.EventBuffer(g) = .init(counting.allocator());
@@ -170,20 +170,6 @@ test "an event with params as a struct: no allocation once grown, and every fail
         try expectEqualStrings("some/long/path/to/a/file", std.mem.span(params.path.?));
     }
     try expectEqual(grown, .{ counting.alloc_index, counting.resize_index, counting.deallocations });
-
-    var fail_index: usize = 0;
-    while (true) : (fail_index += 1) {
-        var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = fail_index });
-        var scarce: abi.EventBuffer(g) = .init(failing.allocator());
-        defer scarce.deinit();
-        if (scarce.fill(.{ .shown = &shown })) |event| {
-            const params: *const g.c.Path = @ptrCast(@alignCast(event.shown.?.params.?));
-            try expectEqualStrings("some/long/path/to/a/file", std.mem.span(params.path.?));
-            break;
-        } else |e| try expectEqual(error.OutOfMemory, e);
-        try expectEqual(abi.EventType.finished, (try scarce.fill(.finished)).type);
-    }
-    try expect(fail_index > 0);
 }
 
 // ---- the header ----
@@ -270,7 +256,7 @@ const Core = struct {
         // The fields of the payload's case, by name.
         var fields: g.Context = .{};
         uim.typed.merge(&fields, call.payload, uim.typed.keep_none);
-        return .{ .request = uim.typed.pickCase(g.Request, call.op, fields) orelse return error.MissingField };
+        return .{ .request = uim.typed.pickCase(g.Request, call.op, fields).? };
     }
 
     pub fn apply(c: *Core, _: *const Rt.OpCall, result: ?g.Result) !void {
@@ -331,7 +317,7 @@ const Project = struct {
     pub const machine = g;
 
     pub fn allocator() Allocator {
-        return core_memory.allocator();
+        return std.testing.allocator;
     }
 
     pub fn create(gpa: Allocator, _: Io) !*Project {
@@ -361,65 +347,6 @@ const Project = struct {
 comptime {
     abi.exportAll(Project, "t");
 }
-
-/// The allocator of every core: the testing allocator, which fails from an
-/// allocation on once `failAfter` says so. The core thread and the caller's
-/// allocate at once, so a mutex guards it.
-var core_memory: Scarce = .{};
-
-const Scarce = struct {
-    mutex: Io.Mutex = .init,
-    failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{}),
-
-    fn allocator(s: *Scarce) Allocator {
-        return .{ .ptr = s, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
-    }
-
-    /// Allocations fail from the `count`th one from now on; null: none fails.
-    fn failAfter(s: *Scarce, count: ?usize) void {
-        s.mutex.lockUncancelable(std.testing.io);
-        defer s.mutex.unlock(std.testing.io);
-        s.failing.fail_index = if (count) |n| s.failing.alloc_index + n else std.math.maxInt(usize);
-        s.failing.has_induced_failure = false;
-    }
-
-    fn failed(s: *Scarce) bool {
-        s.mutex.lockUncancelable(std.testing.io);
-        defer s.mutex.unlock(std.testing.io);
-        return s.failing.has_induced_failure;
-    }
-
-    fn locked(p: *anyopaque) Allocator {
-        const s: *Scarce = @ptrCast(@alignCast(p));
-        s.mutex.lockUncancelable(std.testing.io);
-        return s.failing.allocator();
-    }
-
-    fn unlock(p: *anyopaque) void {
-        const s: *Scarce = @ptrCast(@alignCast(p));
-        s.mutex.unlock(std.testing.io);
-    }
-
-    fn alloc(p: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
-        defer unlock(p);
-        return locked(p).rawAlloc(len, alignment, ret);
-    }
-
-    fn resize(p: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ret: usize) bool {
-        defer unlock(p);
-        return locked(p).rawResize(memory, alignment, len, ret);
-    }
-
-    fn remap(p: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ret: usize) ?[*]u8 {
-        defer unlock(p);
-        return locked(p).rawRemap(memory, alignment, len, ret);
-    }
-
-    fn free(p: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret: usize) void {
-        defer unlock(p);
-        locked(p).rawFree(memory, alignment, ret);
-    }
-};
 
 /// What the callbacks were handed, as lines of text, for the test thread.
 const Log = struct {
@@ -470,7 +397,6 @@ const Log = struct {
         ctx: ?*anyopaque,
         request_id: u64,
         op_id: u32,
-        op: [*c]const u8,
         payload: ?*const anyopaque,
         subject: ?*const anyopaque,
     ) callconv(.c) void {
@@ -478,7 +404,7 @@ const Log = struct {
         var out: Io.Writer.Allocating = .init(log.gpa);
         const w = &out.writer;
         (blk: {
-            w.print("effect {s} subject=", .{op}) catch |e| break :blk e;
+            w.print("effect {s} subject=", .{h.t_op_names[op_id]}) catch |e| break :blk e;
             if (op_id == h.T_OP_Op_Pick) {
                 const path: *const h.t_Path = @ptrCast(@alignCast(subject.?));
                 w.print("(path={s}) ", .{path.path}) catch |e| break :blk e;
@@ -505,7 +431,9 @@ fn describeEvent(w: *Io.Writer, event: *const h.t_event) Io.Writer.Error!void {
         h.T_EVENT_SHOWN => {
             const shown: *const h.t_shown = event.shown;
             try w.print("shown {s} revision={d} busy={s} params=", .{
-                shown.view, shown.revision, if (shown.busy) |op| std.mem.span(op) else "-",
+                h.t_view_names[shown.view_id],
+                shown.revision,
+                if (shown.has_busy != 0) std.mem.span(h.t_op_names[shown.busy]) else "-",
             });
             switch (shown.view_id) {
                 h.T_VIEW_Detail => {
@@ -843,74 +771,4 @@ test "a view model, the items of a list, a notification and the fields of a form
     try expectEqualStrings("shown Detail revision=2 busy=- params=(path=a) model={\"keep\":true}", try log.next());
     h.t_edit(core, 2, 99, null);
     try expectEqualStrings("rejected edit: the machine has no such form", try log.next());
-}
-
-/// Marks the event for running out of memory that needs no memory.
-fn onEventMarkingStatic(ctx: ?*anyopaque, event: [*c]const h.t_event) callconv(.c) void {
-    const log: *Log = @ptrCast(@alignCast(ctx.?));
-    if (@intFromPtr(event) == @intFromPtr(&abi.out_of_memory_event)) {
-        var out: Io.Writer.Allocating = .init(log.gpa);
-        out.writer.writeAll("static ") catch @panic("out of memory");
-        describeEvent(&out.writer, event) catch @panic("out of memory");
-        log.add(&out, null);
-    } else Log.onEvent(ctx, event);
-}
-
-test "a session that runs out of memory ends in one failed event, built or static" {
-    const gpa = std.testing.allocator;
-    const full = [_][]const u8{
-        "shown Home revision=1 busy=- params=NULL model=null",
-        "shown Detail revision=2 busy=- params=(path=a/b) model=null",
-        "shown Home revision=3 busy=- params=NULL model=null",
-        "finished",
-    };
-    const out_of_memory = "failed OutOfMemory: the host ran out of memory";
-    var built: usize = 0;
-    var static: usize = 0;
-    var after: usize = 0;
-    while (true) : (after += 1) {
-        var log: Log = .{ .gpa = gpa, .io = std.testing.io };
-        defer log.deinit();
-        const core = h.t_create(onEventMarkingStatic, Log.onEffect, &log).?;
-        core_memory.failAfter(after);
-        defer core_memory.failAfter(null);
-        // Queued at once: the revisions are those the session shows.
-        h.t_start(core);
-        h.t_send(core, 1, h.T_VIEW_Home, h.T_ACTION_open, &h.t_Path{ .path = "a/b" });
-        h.t_send(core, 2, h.T_VIEW_Detail, h.T_ACTION_close, null);
-        h.t_send(core, 3, h.T_VIEW_Home, h.T_ACTION_quit, null);
-        // A core that lost a message says so before it stops; `destroy` would
-        // drop what is queued after it.
-        while (true) {
-            const line = try log.next();
-            if (std.mem.endsWith(u8, line, out_of_memory)) break;
-            if (std.mem.eql(u8, line, "finished") and !core_memory.failed()) break;
-        }
-        h.t_destroy(core);
-
-        const lines = log.lines.items;
-        if (!core_memory.failed()) {
-            try expectEqual(full.len, lines.len);
-            for (full, lines) |want, line| try expectEqualStrings(want, line);
-            break;
-        }
-        // Events may be lost on the way, but those that come are in order,
-        // and the last says the core ran out of memory.
-        try expect(lines.len > 0);
-        const last = lines[lines.len - 1];
-        if (std.mem.eql(u8, last, "static " ++ out_of_memory)) {
-            static += 1;
-        } else {
-            try expectEqualStrings(out_of_memory, last);
-            built += 1;
-        }
-        var next: usize = 0;
-        for (lines[0 .. lines.len - 1]) |line| {
-            while (next < full.len and !std.mem.eql(u8, full[next], line)) next += 1;
-            try expect(next < full.len);
-            next += 1;
-        }
-    }
-    try expect(built > 0);
-    try expect(static > 0);
 }

@@ -7,18 +7,17 @@
 //! after every message.
 //!
 //! Memory: an `Event` and everything it points to stay valid until the next
-//! call that changes the runtime (every call except `takeStarted`, `cancel`,
-//! `retain`, `release` and the queries). Values the runtime hands to `App`
-//! hooks are valid only during the hook; the hooks copy what they keep.
-//! Values a hook returns are allocated with the allocator it is given.
+//! call that changes the runtime (every call except `takeStarted`, `cancel`
+//! and the queries). Values the runtime hands to `App` hooks are valid only
+//! during the hook; the hooks copy what they keep. Values a hook returns are
+//! allocated with the allocator it is given.
 //!
 //! Who owns a value: a request in flight owns one copy of the context and
 //! the payload of the action behind it, which its call, its `then` and its
 //! error routes read. An open view owns its params, and a view that closes
 //! while a message is handled lives until the next message begins, so the
-//! context of an action points into the top view's params. A request is
-//! counted: the runtime holds it while it is in flight, and a driver that
-//! needs it longer holds it with `retain` and lets go with `release`.
+//! context of an action points into the top view's params. A request lives
+//! while it is in flight; a driver that needs it longer copies it.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -198,29 +197,32 @@ pub fn Runtime(comptime M: type) type {
         };
 
         /// The project-specific, side-effect-free part of the core. Build one
-        /// with `App.of(&impl)`. A hook error in `prepare`, `apply` or
-        /// `applyError` is the error `Internal` of that operation; in any
-        /// other hook it fails the machine.
+        /// with `App.of(&impl)`. A hook fails only when memory runs out;
+        /// `prepare` fails its operation by returning `fail`.
         pub const App = struct {
             ptr: *anyopaque,
             vtable: *const VTable,
 
+            /// What the `slice` hook fails with.
+            pub const SliceError = Allocator.Error || error{NoSuchList};
+
             pub const VTable = struct {
-                state: *const fn (Allocator, *anyopaque) anyerror!State,
-                prepare: *const fn (Allocator, *anyopaque, *const OpCall) anyerror!Prepared,
-                subject: *const fn (Allocator, *anyopaque, *const OpCall) anyerror!M.Subject,
-                apply: *const fn (*anyopaque, *const OpCall, ?M.Result) anyerror!void,
-                applyError: *const fn (*anyopaque, *const OpCall, OpError) anyerror!void,
-                onProgress: *const fn (*anyopaque, *const OpCall, M.Progress) anyerror!void,
-                viewModel: *const fn (Allocator, *anyopaque, Frame) anyerror!M.ViewModel,
-                slice: *const fn (Allocator, *anyopaque, Frame, M.List, usize, usize) anyerror![]const M.Item,
-                edit: *const fn (*anyopaque, M.Fields) anyerror!void,
-                onOpen: *const fn (*anyopaque, Frame) anyerror!void,
-                onClose: *const fn (*anyopaque, Frame) anyerror!void,
-                onExternal: *const fn (*anyopaque, M.Notification) anyerror!void,
+                state: *const fn (Allocator, *anyopaque) Allocator.Error!State,
+                prepare: *const fn (Allocator, *anyopaque, *const OpCall) Allocator.Error!Prepared,
+                subject: *const fn (Allocator, *anyopaque, *const OpCall) Allocator.Error!M.Subject,
+                apply: *const fn (*anyopaque, *const OpCall, ?M.Result) Allocator.Error!void,
+                applyError: *const fn (*anyopaque, *const OpCall, OpError) Allocator.Error!void,
+                onProgress: *const fn (*anyopaque, *const OpCall, M.Progress) Allocator.Error!void,
+                viewModel: *const fn (Allocator, *anyopaque, Frame) Allocator.Error!M.ViewModel,
+                slice: *const fn (Allocator, *anyopaque, Frame, M.List, usize, usize) SliceError![]const M.Item,
+                edit: *const fn (*anyopaque, M.Fields) Allocator.Error!void,
+                onOpen: *const fn (*anyopaque, Frame) Allocator.Error!void,
+                onClose: *const fn (*anyopaque, Frame) Allocator.Error!void,
+                onExternal: *const fn (*anyopaque, M.Notification) Allocator.Error!void,
             };
 
-            /// Wraps a pointer to an implementation. It declares:
+            /// Wraps a pointer to an implementation. A hook returns
+            /// `Allocator.Error!T`, written `!T` below. It declares:
             /// - `state(arena) !State`: the live state the conditions read.
             /// - `prepare(arena, call) !Prepared`: the request for an operation. It may be left
             ///   out if no operation has a request type; every operation then makes an empty request.
@@ -233,7 +235,8 @@ pub fn Runtime(comptime M: type) type {
             ///   result is null for a call that made no request.
             /// - `onProgress(call, data) !void`, `edit(fields) !void`, `onExternal(notification) !void`.
             /// - `slice(arena, frame, list, offset, limit) ![]const M.Item`: a window of a long
-            ///   list, or `error.NoSuchList` if the view has no such list. Default: `error.NoSuchList`.
+            ///   list, or `error.NoSuchList` if the view has no such list, the one other error a
+            ///   hook returns. Default: `error.NoSuchList`.
             /// - `onOpen(frame) !void`, `onClose(frame) !void`: set up and discard per-view state.
             pub fn of(impl: anytype) App {
                 const T = @typeInfo(@TypeOf(impl)).pointer.child;
@@ -249,28 +252,28 @@ pub fn Runtime(comptime M: type) type {
                     fn self(p: *anyopaque) *T {
                         return @ptrCast(@alignCast(p));
                     }
-                    fn state(a: Allocator, p: *anyopaque) anyerror!State {
+                    fn state(a: Allocator, p: *anyopaque) Allocator.Error!State {
                         return self(p).state(a);
                     }
-                    fn prepare(a: Allocator, p: *anyopaque, call: *const OpCall) anyerror!Prepared {
+                    fn prepare(a: Allocator, p: *anyopaque, call: *const OpCall) Allocator.Error!Prepared {
                         if (comptime !has_operations) unreachable;
                         if (@hasDecl(T, "prepare")) return self(p).prepare(a, call);
                         return .{ .request = voidCase(M.Request, call.op) };
                     }
-                    fn subject(a: Allocator, p: *anyopaque, call: *const OpCall) anyerror!M.Subject {
+                    fn subject(a: Allocator, p: *anyopaque, call: *const OpCall) Allocator.Error!M.Subject {
                         if (comptime !has_operations) unreachable;
                         return if (@hasDecl(T, "subject")) self(p).subject(a, call) else voidCase(M.Subject, call.op);
                     }
-                    fn apply(p: *anyopaque, call: *const OpCall, result: ?M.Result) anyerror!void {
+                    fn apply(p: *anyopaque, call: *const OpCall, result: ?M.Result) Allocator.Error!void {
                         if (@hasDecl(T, "apply")) return self(p).apply(call, result);
                     }
-                    fn applyError(p: *anyopaque, call: *const OpCall, err: OpError) anyerror!void {
+                    fn applyError(p: *anyopaque, call: *const OpCall, err: OpError) Allocator.Error!void {
                         if (@hasDecl(T, "applyError")) return self(p).applyError(call, err);
                     }
-                    fn onProgress(p: *anyopaque, call: *const OpCall, data: M.Progress) anyerror!void {
+                    fn onProgress(p: *anyopaque, call: *const OpCall, data: M.Progress) Allocator.Error!void {
                         if (@hasDecl(T, "onProgress")) return self(p).onProgress(call, data);
                     }
-                    fn viewModel(a: Allocator, p: *anyopaque, frame: Frame) anyerror!M.ViewModel {
+                    fn viewModel(a: Allocator, p: *anyopaque, frame: Frame) Allocator.Error!M.ViewModel {
                         if (@hasDecl(T, "viewModel")) return self(p).viewModel(a, frame);
                         return voidCase(M.ViewModel, frame.view);
                     }
@@ -281,20 +284,20 @@ pub fn Runtime(comptime M: type) type {
                         list: M.List,
                         offset: usize,
                         limit: usize,
-                    ) ![]const M.Item {
+                    ) SliceError![]const M.Item {
                         if (@hasDecl(T, "slice")) return self(p).slice(a, frame, list, offset, limit);
                         return error.NoSuchList;
                     }
-                    fn editHook(p: *anyopaque, fields: M.Fields) anyerror!void {
+                    fn editHook(p: *anyopaque, fields: M.Fields) Allocator.Error!void {
                         if (@hasDecl(T, "edit")) return self(p).edit(fields);
                     }
-                    fn onOpen(p: *anyopaque, frame: Frame) anyerror!void {
+                    fn onOpen(p: *anyopaque, frame: Frame) Allocator.Error!void {
                         if (@hasDecl(T, "onOpen")) return self(p).onOpen(frame);
                     }
-                    fn onClose(p: *anyopaque, frame: Frame) anyerror!void {
+                    fn onClose(p: *anyopaque, frame: Frame) Allocator.Error!void {
                         if (@hasDecl(T, "onClose")) return self(p).onClose(frame);
                     }
-                    fn onExternal(p: *anyopaque, notification: M.Notification) anyerror!void {
+                    fn onExternal(p: *anyopaque, notification: M.Notification) Allocator.Error!void {
                         if (@hasDecl(T, "onExternal")) return self(p).onExternal(notification);
                     }
                     const vtable: VTable = .{
@@ -337,9 +340,6 @@ pub fn Runtime(comptime M: type) type {
             /// The context of the action behind it. The params of the call
             /// point into it; its `then` and its error routes read it.
             context: M.Context = .{},
-            /// Who holds it: the runtime while it is in flight, and whoever
-            /// called `retain`. Core thread only.
-            refs: u32 = 1,
         };
 
         const FrameBox = struct {
@@ -426,8 +426,8 @@ pub fn Runtime(comptime M: type) type {
             rt.stack.deinit(rt.gpa);
             for (rt.closed.items) |f| rt.freeFrame(f);
             rt.closed.deinit(rt.gpa);
-            if (rt.pending) |b| rt.unref(b);
-            for (rt.background.values()) |b| rt.unref(b);
+            if (rt.pending) |b| rt.freeBox(b);
+            for (rt.background.values()) |b| rt.freeBox(b);
             rt.background.deinit(rt.gpa);
             rt.cancelling.deinit(rt.gpa);
             rt.started.deinit(rt.gpa);
@@ -524,7 +524,7 @@ pub fn Runtime(comptime M: type) type {
             };
             return rt.guard(blk: {
                 if (request) |r|
-                    rt.hook("onProgress", rt.app.vtable.onProgress(rt.app.ptr, &r.call, data)) catch |e| break :blk e;
+                    rt.app.vtable.onProgress(rt.app.ptr, &r.call, data) catch |e| break :blk e;
                 break :blk rt.snapshot();
             });
         }
@@ -545,7 +545,7 @@ pub fn Runtime(comptime M: type) type {
             if (try rt.gate()) |ev| return ev;
             rt.begin();
             return rt.guard(blk: {
-                rt.hook("onExternal", rt.app.vtable.onExternal(rt.app.ptr, notification)) catch |e| break :blk e;
+                rt.app.vtable.onExternal(rt.app.ptr, notification) catch |e| break :blk e;
                 break :blk rt.snapshot();
             });
         }
@@ -572,7 +572,7 @@ pub fn Runtime(comptime M: type) type {
             } else false;
             if (!open) return reject(name, try a.print("no open view has the form {s}", .{form}));
             return rt.guard(blk: {
-                rt.hook("edit", rt.app.vtable.edit(rt.app.ptr, fields)) catch |e| break :blk e;
+                rt.app.vtable.edit(rt.app.ptr, fields) catch |e| break :blk e;
                 break :blk rt.snapshot();
             });
         }
@@ -580,8 +580,8 @@ pub fn Runtime(comptime M: type) type {
         /// The items of a window into a long list of the top view's view
         /// model, allocated in `arena`, where the `slice` hook builds them.
         /// Null if the request is stale. `error.NoSuchList` if the top view
-        /// declares no such list, or the app core has none; any other error
-        /// of the hook fails the machine, and so does an item of another list.
+        /// declares no such list, or the app core has none. An item of
+        /// another list fails the machine.
         pub fn slice(
             rt: *Self,
             arena: Allocator,
@@ -596,12 +596,7 @@ pub fn Runtime(comptime M: type) type {
             for (rt.machine.views[@backingInt(frame.view)].lists) |l| {
                 if (std.mem.eql(u8, l.name, @tagName(list))) break;
             } else return error.NoSuchList;
-            const items = rt.app.vtable.slice(arena, rt.app.ptr, frame, list, offset, limit) catch |e| {
-                if (e == error.OutOfMemory) return error.OutOfMemory;
-                if (e == error.NoSuchList) return error.NoSuchList;
-                _ = try rt.fail("Internal", try rt.scratch.allocator().print("slice: {t}", .{e}));
-                return null;
-            };
+            const items = try rt.app.vtable.slice(arena, rt.app.ptr, frame, list, offset, limit);
             for (items) |item| if (std.meta.activeTag(item) != list) {
                 _ = try rt.fail("Internal", try rt.scratch.allocator().print(
                     "slice: an item of {t} in {t} is an item of {t}",
@@ -628,29 +623,10 @@ pub fn Runtime(comptime M: type) type {
             return out.items;
         }
 
-        /// Holds `request` beyond the time it is in flight: what it points to
-        /// stays until `release`. The count changes on the core thread only;
-        /// another thread may read the request while it is held.
-        pub fn retain(rt: *Self, request: *const Request) void {
-            _ = rt;
-            boxOf(request).refs += 1;
-        }
-
-        /// Lets go of a request held with `retain`.
-        pub fn release(rt: *Self, request: *const Request) void {
-            rt.unref(boxOf(request));
-        }
-
         /// The actions available in the top view.
         pub fn availableActions(rt: *Self) Error![]const M.Action {
             _ = rt.query.reset(.retain_capacity);
-            return rt.available(rt.query.allocator()) catch |e| switch (e) {
-                error.OutOfMemory => error.OutOfMemory,
-                error.Broken => {
-                    _ = try rt.fail("Internal", rt.broken_cause);
-                    return &.{};
-                },
-            };
+            return rt.available(rt.query.allocator());
         }
 
         pub fn isAvailable(rt: *Self, action: M.Action) Error!bool {
@@ -664,13 +640,7 @@ pub fn Runtime(comptime M: type) type {
             const frame = rt.top() orelse return &.{};
             if (rt.machine.invariants.len == 0) return &.{};
             const a = rt.query.allocator();
-            const live = rt.liveState(a) catch |e| switch (e) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.Broken => {
-                    _ = try rt.fail("Internal", rt.broken_cause);
-                    return &.{};
-                },
-            };
+            const live = try rt.liveState(a);
             const cx: StateCx = .{ .state = &live, .view = frame.view };
             var out: std.ArrayList(M.Invariant) = .empty;
             for (0..rt.machine.invariants.len) |i| {
@@ -753,7 +723,7 @@ pub fn Runtime(comptime M: type) type {
                 return rt.broken(try a.print("the task {s} supplies no params for {t}", .{ def.name, op }));
             const box = try rt.newBox();
             var keep = false;
-            defer if (!keep) rt.unref(box);
+            defer if (!keep) rt.freeBox(box);
             const ba = box.arena.allocator();
             box.request.call = .{
                 .op = op,
@@ -767,10 +737,7 @@ pub fn Runtime(comptime M: type) type {
                 .id = rt.next_id,
             };
             const call = &box.request.call;
-            const prepared = rt.app.vtable.prepare(ba, rt.app.ptr, call) catch |e| {
-                if (e == error.OutOfMemory) return error.OutOfMemory;
-                return rt.settle(call, null, try internal(a, e));
-            };
+            const prepared = try rt.app.vtable.prepare(ba, rt.app.ptr, call);
             switch (prepared) {
                 .fail => |err| return rt.settle(call, null, try rt.checkError(op, err)),
                 .none => return rt.settle(call, null, null),
@@ -788,10 +755,9 @@ pub fn Runtime(comptime M: type) type {
 
         fn resolveInner(rt: *Self, request_id: u64, outcome: Outcome) Err!Event {
             _ = rt.cancelling.remove(request_id);
-            const a = rt.scratch.allocator();
             if (rt.background.fetchOrderedRemove(request_id)) |entry| {
                 const box = entry.value;
-                defer rt.unref(box);
+                defer rt.freeBox(box);
                 const call = &box.request.call;
                 return switch (outcome) {
                     .failure => |err| rt.settle(call, null, try rt.checkError(call.op, err)),
@@ -801,19 +767,14 @@ pub fn Runtime(comptime M: type) type {
             const box = rt.pending orelse return rt.snapshot(); // late: a newer request replaced it
             if (box.request.call.id != request_id) return rt.snapshot();
             rt.pending = null;
-            defer rt.unref(box);
+            defer rt.freeBox(box);
             const call = &box.request.call;
-            var err: ?OpError = switch (outcome) {
+            const err: ?OpError = switch (outcome) {
                 .failure => |e| try rt.checkError(call.op, e),
                 .result => |result| try rt.resultError(call.op, result),
             };
-            if (err == null) {
-                rt.app.vtable.apply(rt.app.ptr, call, outcome.result) catch |e| {
-                    if (e == error.OutOfMemory) return error.OutOfMemory;
-                    err = try internal(a, e);
-                };
-            }
             if (err) |e| return rt.onError(call.op, e, call, call.action, call.payload, box.context);
+            try rt.app.vtable.apply(rt.app.ptr, call, outcome.result);
             if (box.request.call.mode == .detached) return rt.snapshot();
             const target = box.then_override orelse rt.machine.operations[@backingInt(call.op)].then;
             return rt.resolveTarget(target, call.action, call.payload, box.context, null);
@@ -821,21 +782,11 @@ pub fn Runtime(comptime M: type) type {
 
         /// Hands the outcome of a task or a concurrent operation to the app
         /// core. It never navigates.
-        fn settle(rt: *Self, call: *const OpCall, result: ?M.Result, err_in: ?OpError) Err!Event {
-            var err = err_in;
-            if (err == null) {
-                rt.app.vtable.apply(rt.app.ptr, call, result) catch |e| {
-                    if (e == error.OutOfMemory) return error.OutOfMemory;
-                    err = try internal(rt.scratch.allocator(), e);
-                };
-            }
-            if (err) |e| {
-                rt.app.vtable.applyError(rt.app.ptr, call, e) catch |hook_err| {
-                    if (hook_err == error.OutOfMemory) return error.OutOfMemory;
-                    const cause = try rt.scratch.allocator().print("applyError for {t}: {t}", .{ call.op, hook_err });
-                    return rt.fail("Internal", cause);
-                };
-            }
+        fn settle(rt: *Self, call: *const OpCall, result: ?M.Result, err: ?OpError) Err!Event {
+            if (err) |e|
+                try rt.app.vtable.applyError(rt.app.ptr, call, e)
+            else
+                try rt.app.vtable.apply(rt.app.ptr, call, result);
             return rt.snapshot();
         }
 
@@ -858,12 +809,7 @@ pub fn Runtime(comptime M: type) type {
                 .name = try rt.err_arena.allocator().dupe(u8, err.name),
                 .cause = try rt.err_arena.allocator().dupe(u8, err.cause),
             };
-            if (call) |c| {
-                rt.app.vtable.applyError(rt.app.ptr, c, err) catch |e| {
-                    if (e == error.OutOfMemory) return error.OutOfMemory;
-                    return rt.fail("Internal", try a.print("applyError for {t}: {t}", .{ op, e }));
-                };
-            }
+            if (call) |c| try rt.app.vtable.applyError(rt.app.ptr, c, err);
             const next = errorRoute(rt.machine.operations[@backingInt(op)].errors, err.name) orelse
                 errorRoute(rt.machine.errors, err.name) orelse
                 return rt.fail(err.name, try a.print("{t}: {s} (no error route)", .{ op, err.cause }));
@@ -946,7 +892,7 @@ pub fn Runtime(comptime M: type) type {
             const mode = def.mode;
             const box = try rt.newBox();
             var keep = false;
-            defer if (!keep) rt.unref(box);
+            defer if (!keep) rt.freeBox(box);
             const ba = box.arena.allocator();
             // The one copy of the context and the payload: the call and the
             // request `prepare` builds may point into it.
@@ -965,18 +911,11 @@ pub fn Runtime(comptime M: type) type {
                 .id = rt.next_id,
             };
             const call = &box.request.call;
-            const prepared = rt.app.vtable.prepare(ba, rt.app.ptr, call) catch |e| {
-                if (e == error.OutOfMemory) return error.OutOfMemory;
-                const event = try rt.onError(op, try internal(a, e), null, action, payload, context);
-                return event;
-            };
+            const prepared = try rt.app.vtable.prepare(ba, rt.app.ptr, call);
             switch (prepared) {
                 .fail => |raised| return try rt.onError(op, try rt.checkError(op, raised), null, action, payload, context),
                 .none => {
-                    rt.app.vtable.apply(rt.app.ptr, call, null) catch |e| {
-                        if (e == error.OutOfMemory) return error.OutOfMemory;
-                        return try rt.onError(op, try internal(a, e), null, action, payload, context);
-                    };
+                    try rt.app.vtable.apply(rt.app.ptr, call, null);
                     return null;
                 },
                 .request => |request_payload| {
@@ -1000,15 +939,12 @@ pub fn Runtime(comptime M: type) type {
                             }
                             rt.background.orderedRemoveAt(i);
                             _ = rt.cancelling.remove(old.request.call.id);
-                            defer rt.unref(old);
+                            defer rt.freeBox(old);
                             const superseded: OpError = .{
                                 .name = "Superseded",
                                 .cause = try a.print("request {d} replaced it", .{box.request.call.id}),
                             };
-                            rt.app.vtable.applyError(rt.app.ptr, &old.request.call, superseded) catch |e| {
-                                if (e == error.OutOfMemory) return error.OutOfMemory;
-                                return try rt.fail("Internal", try a.print("applyError for {t}: {t}", .{ op, e }));
-                            };
+                            try rt.app.vtable.applyError(rt.app.ptr, &old.request.call, superseded);
                         }
                         try rt.background.put(rt.gpa, box.request.call.id, box);
                     } else {
@@ -1058,7 +994,7 @@ pub fn Runtime(comptime M: type) type {
                 try rt.stack.append(rt.gpa, fb);
             }
             rt.revision += 1;
-            try rt.hook("onOpen", rt.app.vtable.onOpen(rt.app.ptr, fb.frame));
+            try rt.app.vtable.onOpen(rt.app.ptr, fb.frame);
         }
 
         /// Closes the top view. Its params stay until the next message
@@ -1068,7 +1004,7 @@ pub fn Runtime(comptime M: type) type {
             rt.revision += 1;
             const fb = rt.stack.pop().?;
             rt.closed.appendAssumeCapacity(fb);
-            try rt.hook("onClose", rt.app.vtable.onClose(rt.app.ptr, fb.frame));
+            try rt.app.vtable.onClose(rt.app.ptr, fb.frame);
         }
 
         /// A view with `requires` is only shown while it holds; otherwise the
@@ -1102,10 +1038,7 @@ pub fn Runtime(comptime M: type) type {
             _ = rt.shown_arena.reset(.retain_capacity);
             const a = rt.shown_arena.allocator();
             const frame = rt.top().?;
-            const view_model = rt.app.vtable.viewModel(a, rt.app.ptr, frame) catch |e| {
-                if (e == error.OutOfMemory) return error.OutOfMemory;
-                return rt.broken(try rt.scratch.allocator().print("viewModel: {t}", .{e}));
-            };
+            const view_model = try rt.app.vtable.viewModel(a, rt.app.ptr, frame);
             if (std.meta.activeTag(view_model) != frame.view) return rt.broken(try rt.scratch.allocator().print(
                 "the view model of {t} is that of {t}",
                 .{ frame.view, std.meta.activeTag(view_model) },
@@ -1141,7 +1074,7 @@ pub fn Runtime(comptime M: type) type {
 
         // ---- availability ----
 
-        fn available(rt: *Self, a: Allocator) Err![]const M.Action {
+        fn available(rt: *Self, a: Allocator) Allocator.Error![]const M.Action {
             if (rt.status != .running) return &.{};
             const frame = rt.top() orelse return &.{};
             const live = try rt.liveState(a);
@@ -1158,7 +1091,7 @@ pub fn Runtime(comptime M: type) type {
         }
 
         /// Why an action can't run beside the request that holds the slot. The reason is allocated in `a`.
-        fn busyReason(rt: *Self, a: Allocator, info: ?*const ActionInfo) Err!?[]const u8 {
+        fn busyReason(rt: *Self, a: Allocator, info: ?*const ActionInfo) Allocator.Error!?[]const u8 {
             const p = rt.pending orelse return null;
             const blocked = if (rt.waiting() != null)
                 info == null or info.?.def.do != .quit
@@ -1170,7 +1103,12 @@ pub fn Runtime(comptime M: type) type {
         }
 
         /// Why an action of the top view can't run now, or null if it can. The reason is allocated in `a`.
-        fn unavailableReason(rt: *Self, a: Allocator, info: *const ActionInfo, live_in: ?*const State) Err!?[]const u8 {
+        fn unavailableReason(
+            rt: *Self,
+            a: Allocator,
+            info: *const ActionInfo,
+            live_in: ?*const State,
+        ) Allocator.Error!?[]const u8 {
             if (try rt.busyReason(a, info)) |reason| return reason;
             const frame = rt.top().?;
             var fresh: State = undefined;
@@ -1225,19 +1163,8 @@ pub fn Runtime(comptime M: type) type {
             return error.Broken;
         }
 
-        /// Calls an app-core hook that has no operation to route an error to.
-        fn hook(rt: *Self, comptime name: []const u8, result: anyerror!void) Err!void {
-            result catch |e| {
-                if (e == error.OutOfMemory) return error.OutOfMemory;
-                return rt.broken(try rt.scratch.allocator().print(name ++ ": {t}", .{e}));
-            };
-        }
-
-        fn liveState(rt: *Self, a: Allocator) Err!State {
-            return rt.app.vtable.state(a, rt.app.ptr) catch |e| {
-                if (e == error.OutOfMemory) return error.OutOfMemory;
-                return rt.broken(try a.print("state: {t}", .{e}));
-            };
+        fn liveState(rt: *Self, a: Allocator) Allocator.Error!State {
+            return rt.app.vtable.state(a, rt.app.ptr);
         }
 
         /// The error `Internal` if `prepare` built the request of another operation.
@@ -1313,10 +1240,7 @@ pub fn Runtime(comptime M: type) type {
         /// Completes the request of `box`, whose `call` is set.
         fn fillRequest(rt: *Self, box: *Box, payload: M.Request) Err!void {
             const call = &box.request.call;
-            const subject = rt.app.vtable.subject(box.arena.allocator(), rt.app.ptr, call) catch |e| {
-                if (e == error.OutOfMemory) return error.OutOfMemory;
-                return rt.broken(try rt.scratch.allocator().print("subject: {t}", .{e}));
-            };
+            const subject = try rt.app.vtable.subject(box.arena.allocator(), rt.app.ptr, call);
             if (std.meta.activeTag(subject) != call.op) return rt.broken(try rt.scratch.allocator().print(
                 "the subject of {t} is that of {t}",
                 .{ call.op, std.meta.activeTag(subject) },
@@ -1327,17 +1251,8 @@ pub fn Runtime(comptime M: type) type {
             rt.next_id = call.id + 1;
         }
 
-        fn boxOf(request: *const Request) *Box {
+        fn freeBox(rt: *Self, box: *Box) void {
             if (comptime !has_operations) unreachable;
-            const box: *const Box = @fieldParentPtr("request", request);
-            return @constCast(box);
-        }
-
-        /// One holder of `box` lets go; the last one frees it.
-        fn unref(rt: *Self, box: *Box) void {
-            if (comptime !has_operations) unreachable;
-            box.refs -= 1;
-            if (box.refs != 0) return;
             box.arena.deinit();
             rt.gpa.destroy(box);
         }
@@ -1345,10 +1260,6 @@ pub fn Runtime(comptime M: type) type {
         fn freeFrame(rt: *Self, fb: *FrameBox) void {
             fb.arena.deinit();
             rt.gpa.destroy(fb);
-        }
-
-        fn internal(a: Allocator, e: anyerror) Allocator.Error!OpError {
-            return .{ .name = "Internal", .cause = try a.print("{t}", .{e}) };
         }
 
         // ---- compiling ----

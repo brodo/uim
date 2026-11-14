@@ -125,7 +125,7 @@ const Core = struct {
         // The fields of the payload's case, by name.
         var fields: g.Context = .{};
         uim.typed.merge(&fields, call.payload, uim.typed.keep_none);
-        return .{ .request = uim.typed.pickCase(g.Request, call.op, fields) orelse return error.MissingField };
+        return .{ .request = uim.typed.pickCase(g.Request, call.op, fields).? };
     }
 
     pub fn apply(c: *Core, _: *const Rt.OpCall, result: ?g.Result) !void {
@@ -240,7 +240,7 @@ const Fixture = struct {
             .onEvent = Recorder.onEvent,
         });
         errdefer f.host.destroy();
-        try f.host.start();
+        f.host.start();
         _ = try f.recorder.next();
         return f;
     }
@@ -255,7 +255,7 @@ const Fixture = struct {
 
     /// Sends `action` with `payload` and returns the view shown once the operation is done.
     fn run(f: *Fixture, action: g.Action, payload: g.Payload) ![]const u8 {
-        try f.host.send(action, payload, null);
+        f.host.send(action, payload, null);
         return f.recorder.next();
     }
 };

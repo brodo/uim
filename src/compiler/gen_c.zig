@@ -325,6 +325,13 @@ const Planner = struct {
     }
 };
 
+/// The `name` of each of `items`.
+fn namesOf(arena: Allocator, items: anytype) Allocator.Error![]const []const u8 {
+    const out = try arena.alloc([]const u8, items.len);
+    for (out, items) |*name, item| name.* = item.name;
+    return out;
+}
+
 fn join(arena: Allocator, parts: []const []const u8) Allocator.Error![]const u8 {
     return std.mem.concat(arena, u8, parts);
 }
@@ -541,8 +548,9 @@ const fixed_types =
     \\/* A request in flight. `id` is what $p_cancel takes. */
     \\typedef struct $p_running {
     \\    uint64_t id;
-    \\    const char *op;
-    \\    const char *task; /* the background task it belongs to, or NULL */
+    \\    uint32_t op; /* a $P_OP_ constant */
+    \\    uint8_t has_task; /* whether it belongs to a background task */
+    \\    uint32_t task; /* a $P_TASK_ constant, if `has_task` */
     \\    $p_mode mode;
     \\    uint8_t cancellable;
     \\    uint8_t cancelling;
@@ -553,22 +561,23 @@ const fixed_types =
     \\ * back with $p_send. */
     \\typedef struct $p_shown {
     \\    uint64_t revision;
-    \\    const char *view;
     \\    uint32_t view_id; /* a $P_VIEW_ constant; it says what `params` and `view_model` point to */
     \\    $p_kind kind;
     \\    const void *params;
-    \\    const char *const *stack; /* the open views, the top one last */
+    \\    const uint32_t *stack; /* the $P_VIEW_ constants of the open views, the top one last */
     \\    size_t stack_len;
     \\    const $p_error_info *error; /* the error that led to this view, or NULL */
     \\    const void *view_model;
     \\    const uint32_t *actions; /* the $P_ACTION_ constants of the available actions */
     \\    size_t actions_len;
-    \\    const char *busy; /* the blocking operation the machine waits for, or NULL */
+    \\    uint8_t has_busy; /* whether the machine waits for a blocking operation */
+    \\    uint32_t busy; /* its $P_OP_ constant, if `has_busy` */
     \\    const $p_running *running;
     \\    size_t running_len;
     \\} $p_shown;
     \\
-    \\/* An action, edit or task was refused and nothing ran. */
+    \\/* A message was refused and nothing ran. `action` says which: the name of
+    \\ * the action, or what the message was, such as `edit:<form>`. */
     \\typedef struct $p_rejected {
     \\    const char *action;
     \\    const char *reason;
@@ -617,7 +626,7 @@ const fixed_types =
     \\/* Receives a shell effect to run, on the core thread. `op_id` is a $P_OP_
     \\ * constant; it says what `payload` and `subject` point to. The shell
     \\ * reports the outcome with $p_resolve. */
-    \\typedef void (*$p_effect_fn)(void *ctx, uint64_t request_id, uint32_t op_id, const char *op,
+    \\typedef void (*$p_effect_fn)(void *ctx, uint64_t request_id, uint32_t op_id,
     \\                             const void *payload, const void *subject);
     \\
 ;
@@ -719,15 +728,16 @@ pub fn emitHeader(
         \\ * absent. A `{{:}}T` is an array of entries, each a key and a value.
         \\ *
         \\ * A function names a view, an operation, an action, a form, a
-        \\ * notification kind and a list by its id, a constant declared below. An
-        \\ * event carries the names beside the ids.
+        \\ * notification kind, a list and a task by its id, a constant declared
+        \\ * below, and so does an event. After the constants of each kind is a
+        \\ * table of their names, for logging: `{s}_view_names[view_id]`.
         \\ *
         \\ * What the core is passed is checked: an id out of range, a string that
         \\ * is NULL or not UTF-8, an array that is NULL though its count is not 0
         \\ * and an enum out of range refuse the message with a {s}_rejected event,
         \\ * or fail the effect as `Internal`.
         \\
-    , .{ source_name, prefix, prefix, prefix });
+    , .{ source_name, prefix, prefix, prefix, prefix });
     try w.print(
         \\ */
         \\#ifndef {0s}_UIM_H
@@ -757,9 +767,9 @@ pub fn emitHeader(
         try h.pointee(view_model);
         try w.writeAll(" */\n");
     }
+    try w.writeAll("};\n");
+    try h.tableOf("view", machine.views);
     try w.writeAll(
-        \\};
-        \\
         \\/* The operations: `op_id` of an effect, and what its `payload`, its `subject`
         \\ * and its `result` point to. */
         \\enum {
@@ -776,9 +786,9 @@ pub fn emitHeader(
         try h.pointee(result);
         try w.writeAll(" */\n");
     }
+    try w.writeAll("};\n");
+    try h.tableOf("op", machine.operations);
     try w.print(
-        \\}};
-        \\
         \\/* The errors: `error_id` of {0s}_op_error, and what its `data` points to.
         \\ * {1s}_ERROR_UNDECLARED is for a name the machine declares no data for. */
         \\enum {{
@@ -819,6 +829,11 @@ pub fn emitHeader(
     try h.ids("The lists: `list` of {s}_slice.", "the views have no lists", .{
         .infix = "_LIST_",
         .names = list_names,
+        .slots = no_slots,
+    });
+    try h.ids("The tasks: `task` of {s}_running.", "the machine has no tasks", .{
+        .infix = "_TASK_",
+        .names = try namesOf(arena, machine.tasks),
         .slots = no_slots,
     });
     try h.byName(
@@ -919,6 +934,25 @@ const Header = struct {
             }
             try h.w.writeAll("\n");
         }
+        try h.w.writeAll("};\n");
+        // `_ACTION_` names the table `<prefix>_action_names`.
+        const kind = try std.ascii.allocLowerString(h.arena, of.infix[1 .. of.infix.len - 1]);
+        try h.nameTable(kind, of.names);
+    }
+
+    /// The table of the names of `items`, which have a `name`, by their id.
+    fn tableOf(h: *Header, kind: []const u8, items: anytype) (Allocator.Error || Writer.Error)!void {
+        try h.nameTable(kind, try namesOf(h.arena, items));
+    }
+
+    /// `<prefix>_<kind>_names`: the name of each id of a kind, for logging.
+    /// Nothing if there are none, since C has no array without items.
+    fn nameTable(h: *Header, kind: []const u8, items: []const []const u8) (Allocator.Error || Writer.Error)!void {
+        if (items.len == 0) return h.w.writeAll("\n");
+        const table = try join(h.arena, &.{ h.prefix, "_", kind, "_names" });
+        try h.declare(table, "the ABI");
+        try h.w.print("static const char *const {s}[] = {{\n", .{table});
+        for (items) |item| try h.w.print("    {f},\n", .{quoted(item)});
         try h.w.writeAll("};\n\n");
     }
 

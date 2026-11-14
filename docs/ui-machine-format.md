@@ -379,8 +379,7 @@ The executor's result goes to the app core's reducer, which updates the model th
   4. the top-level `"*"` entry
 
   If none exists, the session fails with `Failed`, because that's a bug in the machine. An
-  unexpected crash in an executor, or in the app core while it builds a request or applies an
-  outcome, is routed as the error `Internal`.
+  unexpected crash in an executor is routed as the error `Internal`.
 - **The error itself**, `{name, cause}`, is attached to every `Shown` event until the user's next
   accepted action clears it. A dialog that a failure leads to, such as `ErrorDialog`, therefore
   receives the error, and a handled error never leaks into later views.
@@ -423,9 +422,7 @@ models. `progress`, `cancel` and `resolve` for a request that is no longer in fl
 - **Never navigates.** The result or error goes to the app core's reducers only. The
   operation's `then` and `errors` aren't used, and the top view is shown again.
 - **Errors** are the app core's business. It can show them as a notice in the view model, for
-  example, rather than as a dialog. A crash in the app core while it builds the request or applies the result is the
-  error `Internal`, handed to `apply_error` like any other. The same holds for the outcome of a
-  concurrent operation.
+  example, rather than as a dialog. The same holds for the outcome of a concurrent operation.
 
 ### 5.2 Modes
 
@@ -710,14 +707,11 @@ acted on. If the view stack has changed since, the message may be meant for a vi
 longer on top, so it is refused: `Rejected` with a reason that starts with `stale`. New data in
 the same views doesn't change the revision.
 
-The project supplies an `App` with these hooks; none of them may do IO. No exception leaves
-the runtime:
-- In `prepare`, `apply` and `apply_error` an exception is the error `Internal` of that operation.
-  If `apply_error` raises while handling an error, the machine fails.
-- In every other hook an exception fails the machine: `Failed` with the error `Internal`. So does
-  a live state, a view model, a subject or the items of a list that don't match their type,
-  where the runtime checks them (section 7). The one exception is `NoSuchList` from `slice`,
-  which the runtime passes to the caller of `slice`.
+The project supplies an `App` with these hooks; none of them may do IO. A hook fails only when
+memory runs out, and the runtime passes that on to its caller. `prepare` fails its operation by
+returning an error, and `slice` may refuse a list with `NoSuchList`, which the runtime passes to
+the caller of `slice`. A view model, a subject or the items of a list that are those of another
+view, operation or list fail the machine: `Failed` with the error `Internal`.
 
 Calls and requests:
 - A call carries the id of the request it makes (`call.id`), so the app core can keep what it

@@ -14,7 +14,6 @@ const rt_unrouted = @import("rt_unrouted");
 const rt_loop = @import("rt_loop");
 const rt_error_loop = @import("rt_error_loop");
 const rt_no_ground = @import("rt_no_ground");
-const rt_hooks = @import("rt_hooks");
 const rt_lists = @import("rt_lists");
 const rt_view_models = @import("rt_view_models");
 const rt_subjects = @import("rt_subjects");
@@ -55,8 +54,6 @@ fn World(comptime M: type) type {
         calls: std.ArrayList(struct { op: M.Operation, params: M.OpParams }) = .empty,
         /// The next request for an operation fails like this.
         fail: std.AutoHashMapUnmanaged(M.Operation, Failure) = .empty,
-        /// The hook with this name fails with error.Boom.
-        boom: []const u8 = "",
         prepare_fails: ?R.OpError = null,
         /// The data of the last error `applyError` got, as JSON text.
         error_data: []const u8 = "",
@@ -70,18 +67,12 @@ fn World(comptime M: type) type {
         n: ?i64 = null,
         wrong: Wrong = .nothing,
 
-        fn check(w: *Self, comptime hook: []const u8) !void {
-            if (std.mem.eql(u8, w.boom, hook)) return error.Boom;
-        }
-
         pub fn state(w: *Self, _: Allocator) !M.types.State {
-            try w.check("state");
             return w.live;
         }
 
         pub fn prepare(w: *Self, _: Allocator, call: *const R.OpCall) !R.Prepared {
             if (comptime M.machine.operations.len == 0) unreachable;
-            try w.check("prepare");
             if (w.prepare_fails) |e| return .{ .fail = e };
             for (w.pure) |p| if (p == call.op) return .none;
             if (w.wrong == .request) return .{ .request = other(M.Request, call.op) };
@@ -95,19 +86,16 @@ fn World(comptime M: type) type {
         }
 
         pub fn apply(w: *Self, call: *const R.OpCall, result: ?M.Result) !void {
-            try w.check("apply");
             const text = if (result) |r| try caseJson(w.a, r) else "null";
             try w.applied.append(w.a, try w.a.print("{t} {s}", .{ call.op, text }));
         }
 
         pub fn applyError(w: *Self, call: *const R.OpCall, err: R.OpError) !void {
-            try w.check("applyError");
             try w.applied.append(w.a, try w.a.print("{t} {s}", .{ call.op, err.name }));
             w.error_data = if (err.data) |d| try caseJson(w.a, d) else "";
         }
 
         pub fn onProgress(w: *Self, _: *const R.OpCall, data: M.Progress) !void {
-            try w.check("onProgress");
             try w.progress.append(w.a, try caseJson(w.a, data));
         }
 
@@ -123,7 +111,6 @@ fn World(comptime M: type) type {
         }
 
         pub fn viewModel(w: *Self, _: Allocator, frame: R.Frame) !M.ViewModel {
-            try w.check("viewModel");
             if (w.wrong == .view_model) return other(M.ViewModel, frame.view);
             const named = std.mem.indexOfScalar(M.View, w.named_views, frame.view) != null;
             switch (frame.view) {
@@ -136,7 +123,6 @@ fn World(comptime M: type) type {
         }
 
         pub fn slice(w: *Self, a: Allocator, _: R.Frame, list: M.List, _: usize, _: usize) ![]const M.Item {
-            try w.check("slice");
             if (comptime !@hasField(M.Item, "rows")) return error.NoSuchList;
             if (list != .rows) return error.NoSuchList;
             const items = try a.alloc(M.Item, w.rows.len);
@@ -150,23 +136,19 @@ fn World(comptime M: type) type {
         }
 
         pub fn edit(w: *Self, fields: M.Fields) !void {
-            try w.check("edit");
             const text = try caseJson(w.a, fields);
             try w.edits.append(w.a, try w.a.print("{t} {s}", .{ std.meta.activeTag(fields), text }));
         }
 
         pub fn onOpen(w: *Self, frame: R.Frame) !void {
-            try w.check("onOpen");
             try w.opened.append(w.a, frame.view);
         }
 
         pub fn onClose(w: *Self, frame: R.Frame) !void {
-            try w.check("onClose");
             try w.closed.append(w.a, frame.view);
         }
 
         pub fn onExternal(w: *Self, notification: M.Notification) !void {
-            try w.check("onExternal");
             if (notification.watcher.ok) |ok| w.live.ok = ok;
             if (notification.watcher.x) |x| w.live.x = x;
         }
@@ -690,55 +672,6 @@ test "a view that loses its ground with nothing below it fails the machine" {
     try expectContains(f.cause, "no view is below it");
 }
 
-test "an error in a hook fails the machine" {
-    const Hooks = Session(rt_hooks);
-    const hooks = [_][]const u8{
-        "onExternal", "onProgress", "edit", "onOpen", "onClose", "viewModel", "state", "slice",
-    };
-    for (hooks) |hook| {
-        const s = try Hooks.create();
-        defer s.destroy();
-        _ = try s.rt.start();
-        var ev: Hooks.R.Event = undefined;
-        if (std.mem.eql(u8, hook, "onProgress")) {
-            const id = (try s.requested(try s.rt.startTask(.Tick))).call.id;
-            s.world.boom = hook;
-            ev = try s.rt.progress(id, .{ .@"Op.Bg" = {} });
-        } else if (std.mem.eql(u8, hook, "edit")) {
-            _ = try s.send(.open, .none);
-            s.world.boom = hook;
-            ev = try s.rt.edit(.{ .F = .{} }, null);
-        } else if (std.mem.eql(u8, hook, "onClose")) {
-            _ = try s.send(.open, .none);
-            s.world.boom = hook;
-            ev = try s.send(.close, .none);
-        } else if (std.mem.eql(u8, hook, "slice")) {
-            s.world.boom = hook;
-            try expect(try s.rt.slice(s.arena.allocator(), .rows, 0, 1, null) == null);
-            ev = try s.rt.refresh();
-        } else {
-            s.world.boom = hook;
-            ev = if (std.mem.eql(u8, hook, "onExternal"))
-                try s.notify(.{})
-            else if (std.mem.eql(u8, hook, "onOpen"))
-                try s.send(.open, .none)
-            else
-                try s.rt.refresh();
-        }
-        const f = Hooks.failed(ev) catch |e| {
-            std.debug.print("hook {s}\n", .{hook});
-            return e;
-        };
-        try expectEqualStrings("Internal", f.name);
-        try expectContains(f.cause, hook);
-        try expectEqualStrings(f.cause, (try Hooks.failed(try s.notify(.{}))).cause); // a failed machine stays failed
-        try expectEqual(0, (try s.rt.availableActions()).len);
-        try expect(try s.rt.slice(s.arena.allocator(), .rows, 0, 1, null) == null);
-    }
-}
-
-// ---- what the types can't hold: the case of another view, operation or list ----
-
 const Lists = Session(rt_lists);
 
 test "a slice for a list the view doesn't have is refused for that call only" {
@@ -969,33 +902,6 @@ test "a task never navigates and runs beside a blocking request" {
     try expectEqual(.Elsewhere, (try Tasks.shown(try s.resolveOk(fg_id, .@"Op.Slow"))).view);
 }
 
-test "app core bugs in a task become Internal errors" {
-    const s = try Tasks.create();
-    defer s.destroy();
-    _ = try s.rt.start();
-    // a reducer bug
-    const id = (try s.requested(try s.rt.startTask(.Tick))).call.id;
-    s.world.boom = "apply";
-    const ev = try Tasks.shown(try s.resolveOk(id, .@"Op.Bg"));
-    try expectEqual(.Home, ev.view);
-    try expect(ev.@"error" == null);
-    try expectStrings(&.{"Op.Bg Internal"}, s.world.applied.items);
-    // a bug while building the request
-    s.world.boom = "prepare";
-    try expectEqual(.Home, (try Tasks.shown(try s.rt.startTask(.Tick))).view);
-    try expectEqualStrings("Op.Bg Internal", s.world.applied.items[1]);
-    // a task without a request
-    s.world.pure = &.{.@"Op.Bg"};
-    s.world.boom = "apply";
-    try expectEqual(.Home, (try Tasks.shown(try s.rt.startTask(.Tick))).view);
-    try expectEqual(3, s.world.applied.items.len);
-    // only a bug in applyError fails the machine
-    s.world.pure = &.{};
-    s.world.boom = "applyError";
-    const id2 = (try s.requested(try s.rt.startTask(.Tick))).call.id;
-    try expectEqualStrings("Internal", (try Tasks.failed(try s.resolveErr(id2, "Offline"))).name);
-}
-
 test "a task's when, and one at a time" {
     const s = try Tasks.create();
     defer s.destroy();
@@ -1169,20 +1075,6 @@ test "the latest concurrent request wins, and its outcome never navigates" {
     try expectEqual(.Home, failed_ev.view);
     try expect(failed_ev.@"error" == null);
     try expectEqualStrings("Op.Load Boom", s.world.applied.items[2]);
-}
-
-test "a held request outlives its place in the runtime" {
-    const s = try Modes.create();
-    defer s.destroy();
-    _ = try s.rt.start();
-    _ = try s.send(.load, .{ .MaybeN = .{ .n = 1 } });
-    const first = (try s.rt.takeStarted())[0];
-    s.rt.retain(first);
-    _ = try s.send(.load, .{ .MaybeN = .{ .n = 2 } }); // replaces it
-    try expect(!s.rt.isInFlight(first.call.id));
-    try expectEqual(.@"Op.Load", first.call.op);
-    try expectEqual(1, first.call.payload.MaybeN.n.?);
-    s.rt.release(first);
 }
 
 test "a concurrent operation runs beside a blocking one, but not the other way round" {

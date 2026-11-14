@@ -298,8 +298,8 @@ timers and two callbacks, and it has one function per message of §6.2.
   cancelling an operation that isn't cancellable), or one the C ABI can't read, ends in
   `rejected`. A result, a progress report or a cancel for a request
   that is no longer in flight is dropped.
-- **Out of memory.** If the host can't queue or handle a message, it reports `failed` with the
-  error `OutOfMemory` once and handles nothing after that.
+- **Out of memory.** The host aborts. The runtime, which an app can drive without the host,
+  returns `OutOfMemory`.
 - **Shutting down.** Destroying the host handles the messages queued so far, tells every executor
   to stop, and waits for them.
 
@@ -324,18 +324,18 @@ typedef struct app_event {
 
 typedef struct app_shown {
     uint64_t revision;
-    const char *view;
     uint32_t view_id;              // an APP_VIEW_ constant; it says what `params` and `view_model` point to
     app_kind kind;                 // APP_KIND_MAIN, _DIALOG, _FOLDOUT, _POPOVER, _MENU
     const void *params;
-    const char *const *stack;      // the open views, the top one last
+    const uint32_t *stack;         // the APP_VIEW_ constants of the open views, the top one last
     size_t stack_len;
     const app_error_info *error;   // {name, cause} of the error that led to this view, or NULL
     const void *view_model;
     const uint32_t *actions;       // the APP_ACTION_ constants of the available actions
     size_t actions_len;
-    const char *busy;              // the blocking operation the machine waits for, or NULL
-    const app_running *running;    // {id, op, task, mode, cancellable, cancelling} each
+    uint8_t has_busy;              // whether the machine waits for a blocking operation
+    uint32_t busy;                 // its APP_OP_ constant, if `has_busy`
+    const app_running *running;    // {id, op, has_task, task, mode, cancellable, cancelling} each
     size_t running_len;
 } app_shown;
 
@@ -359,8 +359,8 @@ typedef struct app_window { const void *items; size_t items_len; } app_window;
 
 typedef void (*app_event_fn)(void *ctx, const app_event *event);
 typedef void (*app_effect_fn)(void *ctx, uint64_t request_id,       // a shell effect to run, e.g.
-                              uint32_t op_id, const char *op,       // APP_OP_Op_CopyToClipboard;
-                              const void *payload,                  // `op_id` says what this and
+                              uint32_t op_id,                       // APP_OP_Op_CopyToClipboard;
+                              const void *payload,                  // it says what this and
                               const void *subject);                 // what it acts on (§7.1) point to
 
 app_core *app_create(app_event_fn on_event, app_effect_fn on_effect, void *ctx);  // NULL if it fails
@@ -403,6 +403,8 @@ enum {
     APP_VIEW_NoteContextMenu = 1,    /* params: app_NoteId; view model: app_Menu */
     …
 };
+/* The names of the views by their id, for logging. Every kind of id has such a table. */
+static const char *const app_view_names[] = { "NotesView", "NoteContextMenu", … };
 enum {
     APP_OP_Op_CopyToClipboard = 0,   /* payload: app_ClipboardText; subject: app_NoteId; result: NULL */
     …
@@ -461,8 +463,11 @@ struct app_ClipboardText { const char *text; };
   - `NULL` without a type, or for a struct without fields, since there is nothing to pass
 - **Ids.** A function names a view, an operation, an action, a form, a notification kind and a
   list by its id, a `uint32_t` constant of the header: its index in the machine (ADR 0034). An
-  id out of range refuses the message. Events keep the names beside the ids, so a shell can log
-  without a table; `actions` of a shown event is a list of action ids. A
+  id out of range refuses the message. Events carry ids too: the view, the stack and the
+  actions of a shown event, the operation it is `busy` with, and the operation and the task of
+  a request in flight. For logging, the header has a table of the names of each kind of id:
+  `app_view_names`, `app_op_names`, `app_action_names`, `app_form_names`,
+  `app_notification_names`, `app_list_names` and `app_task_names`. A
   shell reads `params` and `view_model` by the `view_id` of the event, and an effect's `payload`
   and `subject` by its `op_id`. The id of the notification kind says what `app_notify`'s data
   is, the id of the form what `app_edit`'s fields are, and the list and the view shown at the
@@ -516,8 +521,8 @@ struct app_ClipboardText { const char *text; };
   the core nothing is a C struct: the runtime, the `App` hooks and the executors work on the Zig
   types of the generated machine file (ADR 0026).
 - **Inside the core** a value has one owner (ADR 0030). A request in flight owns one copy of the
-  context and the payload of its action. It is counted: the runtime and the job of its executor
-  each hold it, and it is freed when both let go. An open view owns its params; an event points
+  context and the payload of its action, and the job of its executor a copy of its payload and
+  its subject. An open view owns its params; an event points
   at them, and a view that closes is freed when the next message begins. The items of a window
   are built once, in the memory of the caller of `slice`, and converted once.
 

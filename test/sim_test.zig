@@ -17,7 +17,7 @@ const expectEqualStrings = std.testing.expectEqualStrings;
 
 const Bug = enum {
     none,
-    /// `prepare` fails for Op.Run.
+    /// `prepare` builds the request of another operation for Op.Run.
     crashes,
     /// Op.Flip turns `$.ok` off.
     flips,
@@ -58,7 +58,7 @@ fn Core(comptime M: type) type {
         }
 
         pub fn prepare(c: *Self, _: Allocator, call: *const Rt.OpCall) !Rt.Prepared {
-            if (c.bug == .crashes and call.op == .@"Op.Run") return error.MissingPath;
+            if (c.bug == .crashes and call.op == .@"Op.Run") return .{ .request = .{ .@"Op.Flip" = {} } };
             if (c.bug == .dice and dice.random().boolean()) return .{ .fail = .{ .name = "Sometimes" } };
             if (call.op == .@"Op.Flip") return .none;
             switch (call.op) {
