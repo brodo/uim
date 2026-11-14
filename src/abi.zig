@@ -25,7 +25,7 @@
 //!     comptime { uim.abi.exportAll(App, "app"); }
 //!
 //! The project type declares:
-//! - `machine`: the file `uim-gen` wrote, as `@import` returns it
+//! - `machine`: the compiled machine, `uim.Compiled(...)`
 //! - `create(gpa, io) !*Project` and `destroy(p) void`
 //! - `app(p) uim.Runtime(machine).App`
 //! - optionally `routes(p) []const uim.Host(machine).Route` and
@@ -171,7 +171,7 @@ pub const OpError = extern struct {
     name: [*:0]const u8,
     /// Null is the empty string.
     cause: ?[*:0]const u8 = null,
-    /// The id of `name`: one more than its index in `Machine.error_data`, or
+    /// The id of `name`: one more than its index in `Tables.error_names`, or
     /// `error_undeclared`. It says what `data` points to.
     error_id: u32 = error_undeclared,
     /// The data of the error. Not read for `error_undeclared`.
@@ -280,7 +280,7 @@ pub fn Abi(comptime Project: type) type {
         const M = Project.machine;
         const Rt = rt_mod.Runtime(M);
         const H = host_mod.Host(M);
-        const tables: m.Machine = M.machine;
+        const tables: m.Tables = M.machine;
         const has_operations = tables.operations.len != 0;
 
         pub const Core = struct {
@@ -415,17 +415,17 @@ pub fn Abi(comptime Project: type) type {
                 const def = for (list) |def| {
                     if (def.action == @backingInt(action)) break def;
                 } else continue;
-                break (def.payload orelse return .none).type;
+                break def.payload;
             } else return .none;
-            inline for (@typeInfo(M.Payload).@"union".field_names, Rt.payload_types) |name, of| {
+            inline for (@typeInfo(M.Payload).@"union".field_names, 0..) |name, case| {
                 const T = @FieldType(M.Payload, name);
-                if (T != void and of == index) {
+                if (T != void and case == index) {
                     const p = ptr orelse return invalid(why, "the payload is NULL");
-                    const from: *const T.C = @ptrCast(@alignCast(p));
+                    const from: *const cabi.Held(T) = @ptrCast(@alignCast(p));
                     return @unionInit(M.Payload, name, try cabi.read(T, a, from, why));
                 }
             }
-            unreachable; // every payload type of an action is a case of `M.Payload`
+            return .none;
         }
 
         /// `prefix` and each of `names`: the labels of the messages that name one by its id.
@@ -501,7 +501,7 @@ pub fn Abi(comptime Project: type) type {
 
         /// One more than the index of `name` in the machine's `errorData`, or `error_undeclared`.
         fn errorId(name: []const u8) u32 {
-            for (tables.error_data, 1..) |d, id| if (std.mem.eql(u8, d.name, name)) return @intCast(id);
+            for (tables.error_names, 1..) |declared, id| if (std.mem.eql(u8, declared, name)) return @intCast(id);
             return error_undeclared;
         }
 
@@ -516,7 +516,8 @@ pub fn Abi(comptime Project: type) type {
         }
 
         fn notifyBody(a: Allocator, why: *[]const u8, kind_id: u32, data: Shaped) cabi.ReadError!H.Message.Body {
-            if (kind_id >= tables.notifications.len) return invalid(why, "the machine declares no such notification");
+            if (kind_id >= tables.notification_names.len)
+                return invalid(why, "the machine declares no such notification");
             const kind: M.NotificationKind = @fromBackingInt(@intCast(kind_id));
             return .{ .notify = try cabi.readCase(M.Notification, a, kind, data, why) };
         }

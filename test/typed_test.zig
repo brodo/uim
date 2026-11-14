@@ -9,8 +9,10 @@ const Io = std.Io;
 const uim = @import("uim");
 const abi = uim.abi;
 const cabi = uim.cabi;
-const g = @import("typed_machine");
-const t = g.types;
+const types = @import("typed_machine.zig");
+const g = types.M;
+const t = types;
+const Held = cabi.Held;
 const Rt = uim.Runtime(g);
 const Host = uim.Host(g);
 /// typed.h, as a C compiler reads it.
@@ -21,15 +23,21 @@ const expectEqualStrings = std.testing.expectEqualStrings;
 
 // ---- a value as a struct, and back ----
 
-test "every struct of the types file has a C struct of its name" {
-    try expectEqual(g.c.Path, t.Path.C);
-    try expectEqual(g.c.Tree, t.Tree.C); // holds itself in a list
-    try expectEqual(g.c.Chain, t.Chain.C); // holds itself
-    try expectEqual(g.c.Loose, t.Loose.C); // holds a map
-    try expectEqual(g.c.State, t.State.C); // never crosses, so the header leaves it out
+test "a struct has a C struct, also one that holds itself and one that never crosses" {
+    try expectEqual(?[*:0]const u8, @FieldType(Held(t.Path), "path"));
+    try expectEqual(?*const anyopaque, @FieldType(Held(t.Tree), "children")); // holds itself in a list
+    try expectEqual(?*const anyopaque, @FieldType(Held(t.Chain), "next")); // holds itself
+    try expectEqual(usize, @FieldType(Held(t.Loose), "labels_len"));
+    // The state never crosses, so the header leaves it out.
     try expect(!@hasDecl(h, "t_State"));
-    try expectEqual(?*const g.c.Chain, @FieldType(g.c.Chain, "next"));
-    try expectEqual(?[*]const cabi.Entry(?[*:0]const u8), @FieldType(g.c.Loose, "labels"));
+    // An int keeps its width.
+    try expectEqual(i32, @FieldType(Held(t.Where), "x"));
+    try expectEqual(u32, @FieldType(Held(t.Item), "size"));
+    try expectEqual(u64, @FieldType(Held(t.Found), "total"));
+    try expectEqual(i32, @FieldType(h.t_Where, "x"));
+    try expectEqual(u32, @FieldType(h.t_Item, "size"));
+    try expectEqual(u64, @FieldType(h.t_Found, "total"));
+    try expectEqual([*c]const i16, @FieldType(h.t_Pick, "sizes"));
 }
 
 const sample: t.Pick = .{
@@ -46,7 +54,7 @@ test "a written struct is the extern struct of the type" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const pick = try cabi.write(arena_state.allocator(), sample);
-    try expectEqual(g.c.Pick, @TypeOf(pick));
+    try expectEqual(Held(t.Pick), @TypeOf(pick));
     try expectEqual(3, pick.count);
     try expectEqual(.{ 1, 0.5 }, .{ pick.has_ratio, pick.ratio });
     try expectEqual(0, pick.has_flag);
@@ -54,18 +62,20 @@ test "a written struct is the extern struct of the type" {
     try expectEqual(1, pick.has_note);
     try expectEqualStrings(sample.note.?, std.mem.span(pick.note.?));
     try expectEqual(.{ 1, 2 }, .{ pick.has_items, pick.items_len });
-    const items = pick.items.?[0..2];
+    const items = cabi.itemsOf(t.Pick, "items", &pick);
     try expectEqualStrings("a", std.mem.span(items[0].name.?));
     try expectEqual(2, items[0].tags_len);
-    try expectEqualStrings("x", std.mem.span(items[0].tags.?[0].?));
-    try expectEqualStrings("y", std.mem.span(items[0].tags.?[1].?));
+    const tags = cabi.itemsOf(t.Item, "tags", &items[0]);
+    try expectEqualStrings("x", std.mem.span(tags[0].?));
+    try expectEqualStrings("y", std.mem.span(tags[1].?));
     try expectEqual(.{ 1, 7 }, .{ items[0].has_size, items[0].size });
     try expectEqualStrings("b", std.mem.span(items[1].name.?));
     try expectEqual(.{ 0, null, 0 }, .{ items[1].tags_len, items[1].tags, items[1].has_size });
     try expectEqual(.{ 1, 4, 0 }, .{ pick.has_where, pick.where.x, pick.where.has_label });
     try expectEqual(.{ 0, 0 }, .{ pick.has_sizes, pick.sizes_len });
     try expectEqual(.{ 1, 2 }, .{ pick.has_modes, pick.modes_len });
-    try expectEqual(.{ @as(u32, h.T_Letter_b), @as(u32, h.T_Letter_a) }, .{ pick.modes.?[0], pick.modes.?[1] });
+    const modes = cabi.itemsOf(t.Pick, "modes", &pick);
+    try expectEqual(.{ @as(u32, h.T_Letter_b), @as(u32, h.T_Letter_a) }, .{ modes[0], modes[1] });
 }
 
 /// `x` as JSON text, without what is absent.
@@ -84,23 +94,23 @@ test "values survive the way through a struct" {
         .{ .count = 1 },
         // What is present but empty stays present.
         .{ .count = 1, .flag = false, .note = "", .items = &.{}, .where = .{ .x = 0 }, .sizes = &.{}, .modes = &.{} },
-        .{ .count = 1, .sizes = &.{ 1, -2, 9007199254740993 } },
+        .{ .count = 9007199254740993, .sizes = &.{ 1, -2, 32767 } },
     };
     for (picks) |pick| {
         const back = try cabi.read(t.Pick, a, &try cabi.write(a, pick), &why);
         try expectEqualStrings(try text(a, pick), try text(a, back));
     }
-    const labels: []const uim.machine.Entry([]const u8) = &.{
+    const loose: t.Loose = .{ .value = "v", .labels = &.{
         .{ .key = "a", .value = "1" },
         .{ .key = "b", .value = "" },
-    };
-    const loose: t.Loose = .{ .value = "v", .labels = labels };
+    } };
     try expectEqualStrings(try text(a, loose), try text(a, try cabi.read(t.Loose, a, &try cabi.write(a, loose), &why)));
     const tree: t.Tree = .{ .children = &.{ .{}, .{ .children = &.{.{}} } } };
     try expectEqualStrings(try text(a, tree), try text(a, try cabi.read(t.Tree, a, &try cabi.write(a, tree), &why)));
     const chain: t.Chain = .{ .name = "a", .next = &.{ .name = "b", .next = &.{ .name = "c" } } };
     const held = try cabi.write(a, chain);
-    try expectEqualStrings("c", std.mem.span(held.next.?.next.?.name.?));
+    const last = cabi.boxOf(t.Chain, "next", cabi.boxOf(t.Chain, "next", &held).?).?;
+    try expectEqualStrings("c", std.mem.span(last.name.?));
     try expectEqualStrings(
         "{\"name\":\"a\",\"next\":{\"name\":\"b\",\"next\":{\"name\":\"c\"}}}",
         try text(a, try cabi.read(t.Chain, a, &held, &why)),
@@ -166,7 +176,7 @@ test "an event with params as a struct allocates nothing once the buffer has gro
     for (0..3) |_| {
         const event = try buffer.fill(.{ .shown = &shown });
         try expectEqual(1, event.shown.?.view_id);
-        const params: *const g.c.Path = @ptrCast(@alignCast(event.shown.?.params.?));
+        const params: *const Held(t.Path) = @ptrCast(@alignCast(event.shown.?.params.?));
         try expectEqualStrings("some/long/path/to/a/file", std.mem.span(params.path.?));
     }
     try expectEqual(grown, .{ counting.alloc_index, counting.resize_index, counting.deallocations });
@@ -184,15 +194,16 @@ fn expectSameLayout(comptime Zig: type, comptime C: type) !void {
 
 test "the header lays out every struct as Zig does" {
     comptime var declared = 0;
-    inline for (comptime std.meta.declarations(g.c)) |name| {
+    inline for (comptime std.meta.declarations(types)) |name| {
+        const T = @field(types, name);
+        if (@TypeOf(T) != type or @typeInfo(T) != .@"struct") continue;
         // The header leaves out what no value of the ABI uses.
         if (@hasDecl(h, "t_" ++ name)) {
-            try expectSameLayout(@field(g.c, name), @field(h, "t_" ++ name));
+            try expectSameLayout(Held(T), @field(h, "t_" ++ name));
             declared += 1;
         }
     }
-    try expectEqual(11, declared);
-    try expectSameLayout(cabi.Entry(?[*:0]const u8), h.t_bytes_entry);
+    try expectEqual(12, declared);
     try expectSameLayout(abi.Event, h.t_event);
     try expectSameLayout(abi.Shown, h.t_shown);
     try expectSameLayout(abi.ErrorInfo, h.t_error_info);
@@ -228,8 +239,15 @@ test "the header numbers views, operations and enums as the machine does" {
     try expectEqual(@backingInt(abi.Kind.menu), h.T_KIND_MENU);
     try expectEqual(@backingInt(abi.Mode.concurrent), h.T_MODE_CONCURRENT);
     try expectEqual(abi.error_undeclared, h.T_ERROR_UNDECLARED);
-    try expectEqualStrings("Pick.Conflict", g.machine.error_data[h.T_ERROR_Pick_Conflict - 1].name);
-    try expectEqualStrings("Pick.Odd", g.machine.error_data[h.T_ERROR_Pick_Odd - 1].name);
+    try expectEqualStrings("Pick.Conflict", g.machine.error_names[h.T_ERROR_Pick_Conflict - 1]);
+    try expectEqualStrings("Pick.Odd", g.machine.error_names[h.T_ERROR_Pick_Odd - 1]);
+    // The names of the ids, for logging.
+    try expectEqualStrings("Detail", std.mem.span(h.t_view_names[h.T_VIEW_Detail]));
+    try expectEqualStrings("Op.Loose", std.mem.span(h.t_op_names[h.T_OP_Op_Loose]));
+    try expectEqualStrings("pick", std.mem.span(h.t_action_names[h.T_ACTION_pick]));
+    try expectEqualStrings("Rename", std.mem.span(h.t_form_names[h.T_FORM_Rename]));
+    try expectEqualStrings("linked", std.mem.span(h.t_notification_names[h.T_NOTIFICATION_linked]));
+    try expectEqualStrings("items", std.mem.span(h.t_list_names[h.T_LIST_items]));
     inline for (abi.function_names) |name| try expect(@hasDecl(h, "t_" ++ name));
 }
 
@@ -515,7 +533,7 @@ test "a session through the C header: structs in, structs out" {
         .{ .name = "a", .tags = &tags, .tags_len = 2, .has_size = 1, .size = 7 },
         .{ .name = "b", .tags = null, .tags_len = 0, .has_size = 0, .size = 0 },
     };
-    const sizes = [_]i64{ 1, -2 };
+    const sizes = [_]i16{ 1, -2 };
     const modes = [_]h.t_Letter{ h.T_Letter_b, h.T_Letter_a };
     var pick: h.t_Pick = std.mem.zeroes(h.t_Pick);
     pick.count = 3;
@@ -610,7 +628,7 @@ test "a session through the C header: structs in, structs out" {
     _ = try log.next();
 
     // A map, and a result that holds itself.
-    const labels = [_]h.t_bytes_entry{ .{ .key = "a", .value = "1" }, .{ .key = "b", .value = "2" } };
+    const labels = [_]h.t_Label{ .{ .key = "a", .value = "1" }, .{ .key = "b", .value = "2" } };
     const loose: h.t_Loose = .{ .value = "thing", .has_labels = 1, .labels = &labels, .labels_len = labels.len };
     h.t_send(core, 7, h.T_VIEW_Home, h.T_ACTION_loose, &loose);
     try expectEqualStrings("effect Op.Loose subject=NULL value=thing a:1 b:2", try log.next());

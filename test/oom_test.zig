@@ -5,7 +5,8 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const uim = @import("uim");
-const g = @import("oom_machine");
+const types = @import("oom_machine.zig");
+const g = types.M;
 const Rt = uim.Runtime(g);
 const Event = Rt.Event;
 const expect = std.testing.expect;
@@ -15,7 +16,7 @@ const expectEqual = std.testing.expectEqual;
 const App = struct {
     ok: bool = true,
 
-    pub fn state(app: *App, _: Allocator) !g.types.State {
+    pub fn state(app: *App, _: Allocator) !types.State {
         return .{ .ok = app.ok, .forms = .{ .F = .{ .valid = true } } };
     }
 
@@ -24,7 +25,7 @@ const App = struct {
             .@"Op.Pure" => return .none,
             .@"Op.Bad" => return .{ .fail = .{ .name = "E.Bad", .cause = try a.dupe(u8, "prepare said no") } },
             inline else => |op| {
-                const request: g.types.Subject = .{ .op = try a.dupe(u8, @tagName(op)) };
+                const request: types.Subject = .{ .op = try a.dupe(u8, @tagName(op)) };
                 return .{ .request = @unionInit(g.Request, @tagName(op), request) };
             },
         }
@@ -38,9 +39,9 @@ const App = struct {
     }
 
     pub fn viewModel(_: *App, a: Allocator, frame: Rt.Frame) !g.ViewModel {
-        var title: g.types.Title = .{ .title = try a.dupe(u8, @tagName(frame.view)) };
+        var title: types.Title = .{ .title = try a.dupe(u8, @tagName(frame.view)) };
         if (frame.params == .Dlg) {
-            const entries = try a.alloc(uim.machine.Entry([]const u8), 1);
+            const entries = try a.alloc(types.Label, 1);
             entries[0] = .{ .key = "id", .value = try a.dupe(u8, frame.params.Dlg.id) };
             title.params = entries;
         }

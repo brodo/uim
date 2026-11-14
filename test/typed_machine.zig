@@ -1,0 +1,148 @@
+//! A machine whose types cross the C ABI, for typed_test.zig: every kind of
+//! field, ints of several widths, a list of structs, types that hold
+//! themselves and an enum.
+
+const std = @import("std");
+const uim = @import("uim");
+
+pub const State = struct {
+    forms: ?Forms = null,
+};
+
+pub const Forms = struct {
+    Rename: ?Form = null,
+};
+
+pub const Path = struct {
+    path: []const u8,
+};
+
+pub const Item = struct {
+    name: []const u8,
+    tags: []const []const u8,
+    size: ?u32 = null,
+};
+
+pub const Pick = struct {
+    count: i64,
+    ratio: ?f64 = null,
+    flag: ?bool = null,
+    mode: ?Speed = null,
+    note: ?[]const u8 = null,
+    items: ?[]const Item = null,
+    where: ?Where = null,
+    sizes: ?[]const i16 = null,
+    modes: ?[]const Letter = null,
+};
+
+pub const Speed = enum { fast, slow, very_slow };
+
+pub const Where = struct {
+    x: i32,
+    label: ?[]const u8 = null,
+};
+
+pub const Letter = enum { a, b };
+
+pub const Found = struct {
+    items: []const Item,
+    total: u64,
+    mode: ?Pace = null,
+};
+
+pub const Pace = enum { fast, slow };
+
+pub const Model = struct {
+    last: ?[]const u8 = null,
+};
+
+pub const Form = struct {
+    valid: bool,
+};
+
+pub const Sure = struct {
+    sure: bool,
+};
+
+pub const Loose = struct {
+    value: []const u8,
+    labels: ?[]const Label = null,
+};
+
+pub const Tree = struct {
+    children: ?[]const Tree = null,
+};
+
+pub const RenameFields = struct {
+    name: ?[]const u8 = null,
+    keep: ?bool = null,
+};
+
+pub const Chain = struct {
+    name: []const u8,
+    next: ?*const Chain = null,
+};
+
+pub const Oddity = enum { odd, odder };
+
+/// A label: a key and its value.
+pub const Label = struct { key: []const u8, value: []const u8 };
+
+pub const machine: uim.Machine = .{
+    .start = .to("Home"),
+    .state = State,
+    .conditions = conditions,
+    .errors = &.{.{ .name = "*", .do = .to("Err") }},
+    .error_data = &.{ .{ .name = "Pick.Conflict", .type = Path }, .{ .name = "Pick.Odd", .type = Oddity } },
+    .notifications = &.{ .{ .name = "moved", .type = Path }, .{ .name = "linked", .type = Chain } },
+    .forms = &.{.{ .name = "Rename", .type = RenameFields }},
+    .views = &.{
+        .{
+            .name = "Home",
+            .kind = .main,
+            .view_model = Model,
+            .lists = &.{.{ .name = "items", .type = Item }},
+            .actions = &.{
+                .{ .name = "open", .do = .to("Detail"), .payload = Path },
+                .{ .name = "pick", .do = .to("Op.Pick"), .payload = Pick },
+                .{ .name = "loose", .do = .to("Op.Loose"), .payload = Loose },
+                .{ .name = "plain", .do = .to("Op.Plain") },
+                .{ .name = "run", .do = .to("Op.Run"), .payload = Pick },
+                .{ .name = "quit", .do = .quit },
+            },
+        },
+        .{
+            .name = "Detail",
+            .kind = .dialog,
+            .form = "Rename",
+            .params = Path,
+            .view_model = Model,
+            .actions = &.{
+                .{ .name = "close", .do = .back },
+                .{ .name = "pick", .do = .back, .payload = Sure },
+            },
+        },
+        .{
+            .name = "Err",
+            .kind = .dialog,
+            .view_model = Model,
+            .actions = &.{
+                .{ .name = "close", .do = .back },
+            },
+        },
+    },
+    .operations = &.{
+        .{ .name = "Op.Pick", .then = .stay, .request = Pick, .result = Found, .subject = Path },
+        .{ .name = "Op.Loose", .then = .stay, .request = Loose, .result = Tree },
+        .{ .name = "Op.Plain", .then = .stay },
+        .{ .name = "Op.Run", .then = .stay, .request = Pick, .result = Pick },
+    },
+};
+
+pub const M = uim.Compiled(machine);
+const View = M.View;
+const ViewParams = M.ViewParams;
+const Context = M.Context;
+const Payload = M.Payload;
+
+pub const conditions = struct {};

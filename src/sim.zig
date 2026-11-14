@@ -88,7 +88,7 @@ fn Maybe(comptime T: type, comptime present: bool) type {
     return if (present) T else void;
 }
 
-/// The simulator of the machine in `M`, a file `uim-gen` wrote, with the
+/// The simulator of the compiled machine `M`, with the
 /// types and the functions around it.
 pub fn Simulation(comptime M: type) type {
     return struct {
@@ -98,7 +98,7 @@ pub fn Simulation(comptime M: type) type {
         const OpError = Rt.OpError;
         const Shown = Rt.Shown;
         const Event = Rt.Event;
-        const tables: m.Machine = M.machine;
+        const tables: m.Tables = M.machine;
 
         // A machine without operations, tasks, forms or notifications has no
         // value of their types, so no step holds one.
@@ -662,7 +662,7 @@ pub fn Simulation(comptime M: type) type {
                     .payload => {
                         // No payload for an action that takes one, and another action's for one that takes none.
                         const action = sim.choose(M.Action, shown.actions);
-                        if (findAction(view, action).?.payload != null) return sim.misuse(.payload, action, .none);
+                        if (findAction(view, action).?.payload != 0) return sim.misuse(.payload, action, .none);
                         inline for (@typeInfo(M.Payload).@"union".field_names) |name| {
                             const T = @FieldType(M.Payload, name);
                             if (T != void) return sim.misuse(.payload, action, @unionInit(M.Payload, name, typed.blank(T)));
@@ -877,7 +877,7 @@ pub fn Simulation(comptime M: type) type {
             /// the type `T`: null if the name means nothing special,
             /// `error.NoValue` if there is nothing to pick right now.
             fn picked(sim: *Simulator, comptime T: type, name: []const u8, shown: *const Shown) GenError!?T {
-                const case = if (T == []const u8) "bytes" else if (T == i64) "int" else return null;
+                const case = if (T == []const u8) "bytes" else if (@typeInfo(T) == .int) "int" else return null;
                 const found = sim.world.vtable.candidates(sim.scratch.allocator(), sim.world.ptr, name, shown) catch |e|
                     return sim.hookFailed("candidates", e);
                 const candidates = found orelse return null;
@@ -885,20 +885,20 @@ pub fn Simulation(comptime M: type) type {
                     return sim.violate("the candidates for {s} are not of its type, {s}", .{ name, case });
                 const picks = @field(candidates, case);
                 if (picks.len == 0) return error.NoValue;
-                return sim.choose(T, picks);
+                if (T == []const u8) return sim.choose(T, picks);
+                return @intCast(sim.choose(i64, picks));
             }
 
             /// The payload of an action: a value of its type, with the fields
             /// that may be left out only now and then.
             fn payloadOf(sim: *Simulator, action: *const m.Action, shown: *const Shown) GenError!M.Payload {
-                const schema = action.payload orelse return .none;
-                inline for (@typeInfo(M.Payload).@"union".field_names, Rt.payload_types) |name, of| {
-                    if (of == schema.type) {
+                inline for (@typeInfo(M.Payload).@"union".field_names, 0..) |name, case| {
+                    if (case == action.payload) {
                         const made = try sim.value(@FieldType(M.Payload, name), "", shown, 0);
                         return @unionInit(M.Payload, name, made);
                     }
                 }
-                unreachable; // every payload type of an action is a case of `M.Payload`
+                unreachable; // an action's payload is a case of `M.Payload`
             }
 
             /// A value of the type `T` for the field `name`. `error.NoValue`
@@ -927,14 +927,7 @@ pub fn Simulation(comptime M: type) type {
                     },
                     .pointer => |p| {
                         const items = try a.alloc(p.child, r.intRangeAtMost(usize, 1, 3));
-                        for (items, 0..) |*item, i| {
-                            if (@typeInfo(p.child) == .@"struct" and @hasDecl(p.child, "map_entry")) {
-                                item.* = .{
-                                    .key = try a.print("key{d}", .{i}),
-                                    .value = try sim.value(@FieldType(p.child, "value"), name, shown, depth),
-                                };
-                            } else item.* = try sim.value(p.child, name, shown, depth);
-                        }
+                        for (items) |*item| item.* = try sim.value(p.child, name, shown, depth);
                         return items;
                     },
                     .@"struct" => |s| {

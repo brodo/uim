@@ -1,18 +1,24 @@
-//! Copies a value between a Zig type `uim-gen` wrote and its C struct, the
-//! one the C ABI passes (abi.zig, ADR 0026). A value crosses with one copy in
-//! each direction.
+//! Copies a value between a Zig type of a machine and its C struct, the one
+//! the C ABI passes (abi.zig). A value crosses with one copy in each
+//! direction. The C struct of a type is built at compile time (`Held`); the
+//! header `uim-gen` writes declares the same layout.
 //!
-//! How a type is held in C, as gen_c.zig writes the structs:
-//! - `bytes` is a `const char *`: UTF-8 that ends with a zero byte
-//! - `int` is an `int64_t`, `float` a `double`, `bool` a `uint8_t`
-//! - a union without data is a `uint32_t`, the number of its case
-//! - a struct is the C struct `T.C`, field by field
-//! - `[]T` is a pointer `x` and a count `x_len`
-//! - `{:}T` is a pointer `x` to `Entry`s of a key and a value, and a count `x_len`
+//! How a type is held in C:
+//! - `[]const u8` is a `const char *`: UTF-8 that ends with a zero byte
+//! - an int of 8, 16, 32 or 64 bits is the C int of that width, `f32` a
+//!   `float`, `f64` a `double`, `bool` a `uint8_t`
+//! - an enum is a `uint32_t`, the number of its case
+//! - a struct is its C struct, field by field
+//! - `[]const T` is a pointer `x` and a count `x_len`
 //! - `?T` has a `has_x` in front of it; with `has_x` 0 the value is absent
-//! - `?T` where `T` holds the struct itself is a pointer that is null when absent
+//! - `?*const T`, for a struct that holds itself, is a pointer that is null
+//!   when absent
 //! - a struct without fields is one `uint8_t` nobody reads, since C has no
 //!   empty struct; where the ABI passes a pointer to a value, it passes null
+//!
+//! Any other type has no C layout and is a compile error. A built struct
+//! can't name itself, so every pointer of a C struct to a struct is a
+//! `?*const anyopaque` here; the layout is the same.
 //!
 //! Reading checks what C can get wrong: a string that is NULL or not UTF-8,
 //! an array that is NULL though its count is not 0, and an enum out of range.
@@ -26,30 +32,106 @@ pub const ReadError = error{
     Invalid,
 };
 
-/// An entry of a `{:}T` in C. `V` is how the value is held.
-pub fn Entry(comptime V: type) type {
-    return extern struct {
-        key: ?[*:0]const u8,
-        value: V,
-    };
-}
-
 /// How a value of `T` is held in C: as a field, as an item of an array and
 /// as what a pointer of the ABI points to.
 pub fn Held(comptime T: type) type {
     if (T == []const u8) return ?[*:0]const u8;
     return switch (@typeInfo(T)) {
-        .int => i64,
-        .float => f64,
+        .int => |i| switch (i.bits) {
+            8, 16, 32, 64 => T,
+            else => @compileError("C has no type for a " ++ @typeName(T)),
+        },
+        .float => |f| switch (f.bits) {
+            32, 64 => T,
+            else => @compileError("C has no type for a " ++ @typeName(T)),
+        },
         .bool => u8,
         .@"enum" => u32,
-        .@"struct" => if (isEntry(T)) Entry(Held(@FieldType(T, "value"))) else T.C,
+        .@"struct" => C(T),
         else => @compileError("no C type holds a " ++ @typeName(T)),
     };
 }
 
-fn isEntry(comptime T: type) bool {
-    return @typeInfo(T) == .@"struct" and @hasDecl(T, "map_entry");
+/// How the field of type `F` of a struct is held in C.
+pub const Shape = enum {
+    /// One field of `Held`.
+    plain,
+    /// A `has_x` and one field.
+    optional,
+    /// A pointer and a count.
+    list,
+    /// A `has_x`, a pointer and a count.
+    optional_list,
+    /// A pointer, null when absent: `?*const T`.
+    box,
+};
+
+pub fn shapeOf(comptime Owner: type, comptime name: []const u8) Shape {
+    const F = @FieldType(Owner, name);
+    const optional = @typeInfo(F) == .optional;
+    const B = if (optional) @typeInfo(F).optional.child else F;
+    if (B == []const u8 or @typeInfo(B) != .pointer) return if (optional) .optional else .plain;
+    const p = @typeInfo(B).pointer;
+    const at = @typeName(Owner) ++ "." ++ name;
+    switch (p.size) {
+        .one => {
+            if (!optional or !p.attrs.@"const" or @typeInfo(p.child) != .@"struct")
+                @compileError(at ++ ": a pointer must be a ?*const to a struct");
+            return .box;
+        },
+        .slice => {
+            if (!p.attrs.@"const") @compileError(at ++ ": a list must be a []const");
+            if (p.child != []const u8) switch (@typeInfo(p.child)) {
+                .int, .float, .bool, .@"enum", .@"struct" => {},
+                else => @compileError(at ++ ": no C type holds a list of " ++ @typeName(p.child)),
+            };
+            return if (optional) .optional_list else .list;
+        },
+        else => @compileError(at ++ ": no C type holds a " ++ @typeName(B)),
+    }
+}
+
+/// The type of the items of the list, or of what the box points to, in the
+/// field `name` of `Owner`.
+pub fn Pointee(comptime Owner: type, comptime name: []const u8) type {
+    const F = @FieldType(Owner, name);
+    const B = if (@typeInfo(F) == .optional) @typeInfo(F).optional.child else F;
+    return @typeInfo(B).pointer.child;
+}
+
+/// The C struct of the struct `T`. Every field is zero by default.
+pub fn C(comptime T: type) type {
+    @setEvalBranchQuota(1_000_000);
+    const s = @typeInfo(T).@"struct";
+    var names: []const []const u8 = &.{};
+    var types: []const type = &.{};
+    for (s.field_names, s.field_types) |name, F| {
+        const shape = shapeOf(T, name);
+        if (shape == .optional or shape == .optional_list) {
+            names = names ++ .{"has_" ++ name};
+            types = types ++ .{u8};
+        }
+        names = names ++ .{name};
+        switch (shape) {
+            .plain => types = types ++ .{Held(F)},
+            .optional => types = types ++ .{Held(@typeInfo(F).optional.child)},
+            .box => types = types ++ .{?*const anyopaque},
+            .list, .optional_list => {
+                names = names ++ .{name ++ "_len"};
+                types = types ++ .{ ?*const anyopaque, usize };
+            },
+        }
+    }
+    if (names.len == 0) {
+        names = &.{"unused"};
+        types = &.{u8};
+    }
+    var attrs: [names.len]std.lang.Type.Struct.FieldAttributes = undefined;
+    for (&attrs, types) |*a, F| {
+        const zero: F = std.mem.zeroes(F);
+        a.* = .{ .default_value_ptr = @ptrCast(&zero) };
+    }
+    return @Struct(.@"extern", null, names, types[0..names.len], &attrs);
 }
 
 /// The name of `T` without its namespace.
@@ -100,57 +182,48 @@ fn readHeld(
             return @fromBackingInt(@intCast(from.*));
         },
         .@"struct" => |s| {
-            if (comptime isEntry(T)) return .{
-                .key = try readText(arena, "a key of " ++ at, from.key, why),
-                .value = try readHeld(@FieldType(T, "value"), arena, at ++ "{}", &from.value, why),
-            };
             var out: T = undefined;
-            inline for (s.field_names, s.field_types) |name, F| {
+            inline for (s.field_names) |name| {
                 const field_at = comptime short(T) ++ "." ++ name;
-                @field(out, name) = switch (@typeInfo(F)) {
-                    .optional => |o| if (comptime isBox(o.child)) blk: {
-                        const Child = @typeInfo(o.child).pointer.child;
-                        const ptr = @field(from, name) orelse break :blk null;
+                const absent = switch (comptime shapeOf(T, name)) {
+                    .optional, .optional_list => @field(from, "has_" ++ name) == 0,
+                    .box => @field(from, name) == null,
+                    .plain, .list => false,
+                };
+                @field(out, name) = if (absent) null else switch (comptime shapeOf(T, name)) {
+                    .plain => try readHeld(@FieldType(T, name), arena, field_at, &@field(from, name), why),
+                    .optional => try readHeld(
+                        @typeInfo(@FieldType(T, name)).optional.child,
+                        arena,
+                        field_at,
+                        &@field(from, name),
+                        why,
+                    ),
+                    .box => blk: {
+                        const Child = Pointee(T, name);
+                        const ptr: *const Held(Child) = @ptrCast(@alignCast(@field(from, name).?));
                         const box = try arena.create(Child);
                         box.* = try readHeld(Child, arena, field_at, ptr, why);
                         break :blk box;
-                    } else if (@field(from, "has_" ++ name) == 0)
-                        null
-                    else
-                        try readField(o.child, arena, name, field_at, from, why),
-                    else => try readField(F, arena, name, field_at, from, why),
+                    },
+                    .list, .optional_list => blk: {
+                        const Item = Pointee(T, name);
+                        const len = @field(from, name ++ "_len");
+                        if (len == 0) break :blk &.{};
+                        const ptr = @field(from, name) orelse
+                            return invalid(field_at ++ " is NULL, but " ++ name ++ "_len is not 0", why);
+                        const items: [*]const Held(Item) = @ptrCast(@alignCast(ptr));
+                        const list = try arena.alloc(Item, len);
+                        for (list, items[0..len]) |*item, *held|
+                            item.* = try readHeld(Item, arena, field_at ++ "[]", held, why);
+                        break :blk list;
+                    },
                 };
             }
             return out;
         },
         else => comptime unreachable, // `Held` refused it
     }
-}
-
-/// Is `T` the pointer of a `?*const S`, a struct that holds itself?
-fn isBox(comptime T: type) bool {
-    const info = @typeInfo(T);
-    return info == .pointer and info.pointer.size == .one;
-}
-
-/// The field `name` of the C struct `from`, without its `?`: a list or a map
-/// is two fields, anything else one.
-fn readField(
-    comptime F: type,
-    arena: Allocator,
-    comptime name: []const u8,
-    comptime at: []const u8,
-    from: anytype,
-    why: *[]const u8,
-) ReadError!F {
-    if (F == []const u8 or @typeInfo(F) != .pointer) return readHeld(F, arena, at, &@field(from, name), why);
-    const Item = @typeInfo(F).pointer.child;
-    const len = @field(from, name ++ "_len");
-    if (len == 0) return &.{};
-    const items = @field(from, name) orelse return invalid(at ++ " is NULL, but " ++ name ++ "_len is not 0", why);
-    const out = try arena.alloc(Item, len);
-    for (out, items[0..len]) |*item, *held| item.* = try readHeld(Item, arena, at ++ "[]", held, why);
-    return out;
 }
 
 /// `x` as it is held in C. Strings, arrays and what a struct that holds
@@ -163,22 +236,25 @@ pub fn write(arena: Allocator, x: anytype) Allocator.Error!Held(@TypeOf(x)) {
         .bool => return @intFromBool(x),
         .@"enum" => return @backingInt(x),
         .@"struct" => |s| {
-            if (comptime isEntry(T)) return .{ .key = try write(arena, x.key), .value = try write(arena, x.value) };
-            var out: T.C = std.mem.zeroes(T.C);
-            inline for (s.field_names, s.field_types) |name, F| {
+            var out: Held(T) = .{};
+            inline for (s.field_names) |name| {
                 const v = @field(x, name);
-                switch (@typeInfo(F)) {
-                    .optional => |o| if (comptime isBox(o.child)) {
-                        if (v) |inner| {
-                            const box = try arena.create(Held(@typeInfo(o.child).pointer.child));
-                            box.* = try write(arena, inner.*);
-                            @field(out, name) = box;
-                        }
-                    } else if (v) |inner| {
+                switch (comptime shapeOf(T, name)) {
+                    .plain => @field(out, name) = try write(arena, v),
+                    .optional => if (v) |inner| {
                         @field(out, "has_" ++ name) = 1;
-                        try writeField(arena, name, &out, inner);
+                        @field(out, name) = try write(arena, inner);
                     },
-                    else => try writeField(arena, name, &out, v),
+                    .box => if (v) |inner| {
+                        const box = try arena.create(Held(Pointee(T, name)));
+                        box.* = try write(arena, inner.*);
+                        @field(out, name) = box;
+                    },
+                    .list => try writeList(arena, name, &out, v),
+                    .optional_list => if (v) |inner| {
+                        @field(out, "has_" ++ name) = 1;
+                        try writeList(arena, name, &out, inner);
+                    },
                 }
             }
             return out;
@@ -187,17 +263,26 @@ pub fn write(arena: Allocator, x: anytype) Allocator.Error!Held(@TypeOf(x)) {
     }
 }
 
-fn writeField(arena: Allocator, comptime name: []const u8, out: anytype, v: anytype) Allocator.Error!void {
-    const F = @TypeOf(v);
-    if (F == []const u8 or @typeInfo(F) != .pointer) {
-        @field(out, name) = try write(arena, v);
-        return;
-    }
+fn writeList(arena: Allocator, comptime name: []const u8, out: anytype, v: anytype) Allocator.Error!void {
     @field(out, name ++ "_len") = v.len;
     if (v.len == 0) return;
-    const items = try arena.alloc(Held(@typeInfo(F).pointer.child), v.len);
+    const items = try arena.alloc(Held(@typeInfo(@TypeOf(v)).pointer.child), v.len);
     for (items, v) |*held, item| held.* = try write(arena, item);
-    @field(out, name) = items.ptr;
+    @field(out, name) = @ptrCast(items.ptr);
+}
+
+/// The items of the list `name` of the C struct `from` of `Owner`, for
+/// reading what `write` made.
+pub fn itemsOf(comptime Owner: type, comptime name: []const u8, from: *const Held(Owner)) []const Held(Pointee(Owner, name)) {
+    const len = @field(from, name ++ "_len");
+    if (len == 0) return &.{};
+    const ptr: [*]const Held(Pointee(Owner, name)) = @ptrCast(@alignCast(@field(from, name).?));
+    return ptr[0..len];
+}
+
+/// What the box `name` of the C struct `from` of `Owner` points to, or null.
+pub fn boxOf(comptime Owner: type, comptime name: []const u8, from: *const Held(Owner)) ?*const Held(Pointee(Owner, name)) {
+    return @ptrCast(@alignCast(@field(from, name) orelse return null));
 }
 
 /// Is `T` a struct without fields? Nothing is passed for one.
@@ -265,21 +350,12 @@ pub fn writeItems(
     }
 }
 
-const machine = @import("machine.zig");
-
 const Speed = enum { fast, slow };
 
 const Where = struct {
     x: i64,
     label: ?[]const u8 = null,
     next: ?*const Where = null,
-
-    pub const C = extern struct {
-        x: i64,
-        has_label: u8 = 0,
-        label: ?[*:0]const u8 = null,
-        next: ?*const C = null,
-    };
 };
 
 const Pick = struct {
@@ -289,27 +365,27 @@ const Pick = struct {
     mode: ?Speed = null,
     tags: []const []const u8,
     places: ?[]const Where = null,
-    labels: []const machine.Entry(i64),
+    small: u8 = 0,
+    wide: ?i32 = null,
     where: ?Where = null,
-
-    pub const C = extern struct {
-        name: ?[*:0]const u8,
-        has_ratio: u8 = 0,
-        ratio: f64 = 0,
-        flag: u8,
-        has_mode: u8 = 0,
-        mode: u32 = 0,
-        tags: ?[*]const ?[*:0]const u8,
-        tags_len: usize,
-        has_places: u8 = 0,
-        places: ?[*]const Where.C = null,
-        places_len: usize = 0,
-        labels: ?[*]const Entry(i64),
-        labels_len: usize,
-        has_where: u8 = 0,
-        where: Where.C = undefined,
-    };
 };
+
+test "the C struct of a struct: a field per field, in the widths of its ints" {
+    const s = @typeInfo(Held(Pick)).@"struct";
+    const expected = [_][]const u8{
+        "name",       "has_ratio", "ratio",      "flag",  "has_mode", "mode", "tags",      "tags_len",
+        "has_places", "places",    "places_len", "small", "has_wide", "wide", "has_where", "where",
+    };
+    try std.testing.expectEqual(expected.len, s.field_names.len);
+    inline for (expected, s.field_names) |want, have| try std.testing.expectEqualStrings(want, have);
+    try std.testing.expectEqual(.@"extern", s.layout);
+    try std.testing.expectEqual(u8, @FieldType(Held(Pick), "small"));
+    try std.testing.expectEqual(i32, @FieldType(Held(Pick), "wide"));
+    try std.testing.expectEqual(Held(Where), @FieldType(Held(Pick), "where"));
+    try std.testing.expectEqual(?*const anyopaque, @FieldType(Held(Where), "next"));
+    try std.testing.expectEqual(u8, @FieldType(Held(struct {}), "unused"));
+    try std.testing.expectEqual(f32, Held(f32));
+}
 
 test "a struct goes to C and comes back" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -323,17 +399,18 @@ test "a struct goes to C and comes back" {
         .mode = .slow,
         .tags = &.{ "a", "b" },
         .places = &.{.{ .x = 1, .label = "one", .next = &tail }},
-        .labels = &.{.{ .key = "k", .value = 7 }},
+        .small = 200,
+        .wide = -7,
     };
     const held = try write(a, pick);
     try std.testing.expectEqualStrings("n", std.mem.span(held.name.?));
     try std.testing.expectEqual(1, held.has_ratio);
     try std.testing.expectEqual(1, held.mode);
     try std.testing.expectEqual(2, held.tags_len);
-    try std.testing.expectEqualStrings("b", std.mem.span(held.tags.?[1].?));
+    try std.testing.expectEqualStrings("b", std.mem.span(itemsOf(Pick, "tags", &held)[1].?));
     try std.testing.expectEqual(0, held.has_where);
-    try std.testing.expectEqual(2, held.places.?[0].next.?.x);
-    try std.testing.expectEqualStrings("k", std.mem.span(held.labels.?[0].key.?));
+    try std.testing.expectEqual(2, boxOf(Where, "next", &itemsOf(Pick, "places", &held)[0]).?.x);
+    try std.testing.expectEqual(-7, held.wide);
 
     var why: []const u8 = "";
     const back = try read(Pick, a, &held, &why);
@@ -345,7 +422,8 @@ test "a struct goes to C and comes back" {
     try std.testing.expectEqualStrings("one", back.places.?[0].label.?);
     try std.testing.expectEqual(2, back.places.?[0].next.?.x);
     try std.testing.expectEqual(null, back.places.?[0].next.?.next);
-    try std.testing.expectEqual(7, back.labels[0].value);
+    try std.testing.expectEqual(200, back.small);
+    try std.testing.expectEqual(-7, back.wide.?);
     try std.testing.expectEqual(null, back.where);
 }
 
@@ -353,12 +431,12 @@ test "what C can get wrong is refused, with the place" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    const good: Pick.C = .{ .name = "n", .flag = 2, .tags = null, .tags_len = 0, .labels = null, .labels_len = 0 };
+    const good: Held(Pick) = .{ .name = "n", .flag = 2 };
     var why: []const u8 = "";
     try std.testing.expect((try read(Pick, a, &good, &why)).flag);
 
-    const Case = struct { Pick.C, []const u8 };
-    var cases: [6]Case = @splat(.{ good, "" });
+    const Case = struct { Held(Pick), []const u8 };
+    var cases: [5]Case = @splat(.{ good, "" });
     cases[0][0].name = null;
     cases[0][1] = "Pick.name is NULL";
     cases[1][0].name = "\xff";
@@ -372,10 +450,6 @@ test "what C can get wrong is refused, with the place" {
     cases[4][0].tags = &tags;
     cases[4][0].tags_len = 1;
     cases[4][1] = "Pick.tags[] is NULL";
-    const labels = [_]Entry(i64){.{ .key = null, .value = 1 }};
-    cases[5][0].labels = &labels;
-    cases[5][0].labels_len = 1;
-    cases[5][1] = "a key of Pick.labels[] is NULL";
     for (cases) |case| {
         try std.testing.expectError(error.Invalid, read(Pick, a, &case[0], &why));
         try std.testing.expectEqualStrings(case[1], why);
@@ -402,8 +476,8 @@ test "the cases of a union: a struct, an enum and nothing" {
     try std.testing.expectError(error.Invalid, readCase(U, a, .where, null, &why));
     try std.testing.expectEqualStrings("the Where is NULL", why);
 
-    const items = [_]U{ .{ .where = .{ .x = 1 } }, .{ .where = .{ .x = 2 } } };
-    const many: [*]const Where.C = @ptrCast(@alignCast((try writeItems(U, a, .where, &items)).?));
+    const list = [_]U{ .{ .where = .{ .x = 1 } }, .{ .where = .{ .x = 2 } } };
+    const many: [*]const Held(Where) = @ptrCast(@alignCast((try writeItems(U, a, .where, &list)).?));
     try std.testing.expectEqual(2, many[1].x);
     try std.testing.expectEqual(null, try writeItems(U, a, .where, &.{}));
 }

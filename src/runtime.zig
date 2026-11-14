@@ -1,5 +1,5 @@
-//! The runtime: `Runtime(M)` runs the machine of a file `uim-gen` wrote
-//! against a project's `App`, on the Zig types of that file
+//! The runtime: `Runtime(M)` runs the compiled machine `M` (compile.zig)
+//! against a project's `App`, on the Zig types of that machine
 //! (ui-machine-format.md, section 10). It is pure: it never does IO, and is
 //! driven with `start`, `send`, `edit`, `resolve`, `progress`, `cancel`,
 //! `notify`, `refresh` and `startTask`. Each returns the event a shell sees;
@@ -23,7 +23,6 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ArenaAllocator = std.heap.ArenaAllocator;
 const m = @import("machine.zig");
-const condition = @import("condition.zig");
 const typed = @import("typed.zig");
 
 /// A message that takes more steps than this through routes, operations and
@@ -58,32 +57,19 @@ pub const Error = error{
 const Broken = error{Broken};
 const Err = Allocator.Error || Broken;
 
-/// The runtime of the machine in `M`, a file `uim-gen` wrote.
+/// The runtime of the compiled machine `M`: `uim.Compiled(machine)`.
 pub fn Runtime(comptime M: type) type {
     return struct {
         const Self = @This();
         /// The tables, known at compile time.
-        const tables: *const m.Machine = &M.machine;
+        const tables: *const m.Tables = &M.machine;
 
         /// A machine without operations has no value of `M.Operation`, and so
         /// none of a call, a request or the box of one.
         const has_operations = M.machine.operations.len != 0;
 
-        /// For each case of `M.Payload`, the type it holds, by its index in
-        /// the tables; null for `none`.
-        pub const payload_types: [@typeInfo(M.Payload).@"union".field_names.len]?m.Index = blk: {
-            @setEvalBranchQuota(1_000_000);
-            var out: [@typeInfo(M.Payload).@"union".field_names.len]?m.Index = @splat(null);
-            for (&out, @typeInfo(M.Payload).@"union".field_names) |*index, name| {
-                for (M.machine.types, 0..) |t, i| if (std.mem.eql(u8, t.name, name)) {
-                    index.* = i;
-                };
-            }
-            break :blk out;
-        };
-
         /// The live state the conditions read.
-        pub const State = @field(M.types, M.machine.types[M.machine.state.type].name);
+        pub const State = M.State;
 
         /// A failed operation. `name` selects the error route, e.g.
         /// "Git.MergeConflict". `data` reaches `App.applyError`. An error whose
@@ -372,7 +358,7 @@ pub fn Runtime(comptime M: type) type {
         gpa: Allocator,
         /// The tables, as a value the compiler doesn't know: a machine without
         /// routes, operations or tasks has empty ones that are never indexed.
-        machine: *const m.Machine,
+        machine: *const m.Tables,
         app: App,
         /// Compiled tables and the failure, for the runtime's lifetime.
         arena: ArenaAllocator,
@@ -594,7 +580,7 @@ pub fn Runtime(comptime M: type) type {
             if (rt.status != .running) return null;
             const frame = rt.top() orelse return null;
             for (rt.machine.views[@backingInt(frame.view)].lists) |l| {
-                if (std.mem.eql(u8, l.name, @tagName(list))) break;
+                if (l == @backingInt(list)) break;
             } else return error.NoSuchList;
             const items = try rt.app.vtable.slice(arena, rt.app.ptr, frame, list, offset, limit);
             for (items) |item| if (std.meta.activeTag(item) != list) {
@@ -672,10 +658,9 @@ pub fn Runtime(comptime M: type) type {
             const info = found orelse
                 return reject(name, try a.print("{t} has no action '{s}'", .{ frame.view, name }));
             if (try rt.unavailableReason(a, info, null)) |reason| return reject(name, reason);
-            const takes: ?m.Index = if (info.def.payload) |schema| schema.type else null;
-            if (payload_types[@backingInt(std.meta.activeTag(payload))] != takes) return reject(name, try a.print(
+            if (@backingInt(std.meta.activeTag(payload)) != info.def.payload) return reject(name, try a.print(
                 "invalid payload: {s} takes {s}, not {t}",
-                .{ name, if (takes) |t| rt.machine.types[t].name else "none", std.meta.activeTag(payload) },
+                .{ name, rt.machine.payload_names[info.def.payload], std.meta.activeTag(payload) },
             ));
 
             rt.err = null;
@@ -998,20 +983,20 @@ pub fn Runtime(comptime M: type) type {
             const a = rt.scratch.allocator();
             for (0..max_steps) |_| {
                 const frame = rt.top() orelse return;
-                const requires = rt.machine.views[@backingInt(frame.view)].requires orelse return;
+                const otherwise = rt.machine.views[@backingInt(frame.view)].requires orelse return;
                 if (rt.waiting() != null) return;
                 const live = try rt.liveState(a);
                 const cx: ViewCx = .{ .state = &live, .view = frame.view, .params = frame.params };
                 if (M.conditions.requires(frame.view, cx)) return;
-                if (requires.otherwise != .view and rt.stack.items.len == 1) return rt.broken(try a.print(
+                if (otherwise != .view and rt.stack.items.len == 1) return rt.broken(try a.print(
                     "the `requires` of {t} does not hold and no view is below it",
                     .{frame.view},
                 ));
-                switch (requires.otherwise) {
+                switch (otherwise) {
                     .back => try rt.pop(),
                     .home => while (rt.stack.items.len > 1) try rt.pop(),
                     .view => |v| try rt.show(toEnum(M.View, v), .{}),
-                    else => unreachable, // the loader allows only back, home or a view
+                    else => unreachable, // the checks allow only back, home or a view
                 }
             }
             return rt.broken(try a.print("more than {d} views in a row whose `requires` does not hold", .{max_steps}));
@@ -1114,10 +1099,13 @@ pub fn Runtime(comptime M: type) type {
 
         /// Whether the live state publishes the form as valid. A form it doesn't publish is not.
         fn formValid(live: *const State, form: m.Index) bool {
-            inline for (comptime M.machine.form_names, 0..) |name, i| {
-                const path = &.{ "forms", name, "valid" };
-                if (i == form) return condition.compare(path, .{ .boolean_equals = true }, live);
-            }
+            if (comptime M.machine.form_names.len == 0) return false;
+            const forms = present(live.forms) orelse return false;
+            inline for (comptime M.machine.form_names, 0..) |name, i| if (i == form) {
+                const published = present(@field(forms, name)) orelse return false;
+                if (comptime !@hasField(@TypeOf(published), "valid")) return false;
+                return present(published.valid) orelse false;
+            };
             return false;
         }
 
@@ -1177,8 +1165,8 @@ pub fn Runtime(comptime M: type) type {
                 const cause = try a.print("{t} {s}: its data is that of {s}", .{ op, err.name, of });
                 return .{ .name = "Internal", .cause = cause };
             }
-            for (rt.machine.error_data) |d| {
-                if (std.mem.eql(u8, d.name, err.name)) break;
+            for (rt.machine.error_names) |declared| {
+                if (std.mem.eql(u8, declared, err.name)) break;
             } else return err;
             return .{ .name = "Internal", .cause = try a.print("{t} {s}: it has no data", .{ op, err.name }) };
         }
@@ -1287,6 +1275,11 @@ fn toEnum(comptime E: type, i: usize) E {
     return @fromBackingInt(@intCast(i));
 }
 
+/// `x`, or null if it is a `?T` that is null.
+fn present(x: anytype) ?(if (@typeInfo(@TypeOf(x)) == .optional) @typeInfo(@TypeOf(x)).optional.child else @TypeOf(x)) {
+    return x;
+}
+
 /// Whether every case of the tagged union `U` is `void`.
 fn allVoid(comptime U: type) bool {
     for (@typeInfo(U).@"union".field_types) |Case| if (Case != void) return false;
@@ -1310,7 +1303,7 @@ fn errorRoute(routes: []const m.ErrorRoute, name: []const u8) ?m.Target {
 /// shows a view? Routes may take any case, and a concurrent operation
 /// continues with its `then` at once.
 fn reachesExclusive(
-    machine: *const m.Machine,
+    machine: *const m.Tables,
     target: m.Target,
     then_override: ?m.Target,
     seen: *std.DynamicBitSetUnmanaged,

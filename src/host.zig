@@ -63,7 +63,7 @@ fn Mailbox(comptime Message: type) type {
     };
 }
 
-/// The host of the machine in `M`, a file `uim-gen` wrote.
+/// The host of the compiled machine `M`.
 pub fn Host(comptime M: type) type {
     return struct {
         const Self = @This();
@@ -648,7 +648,7 @@ fn must(result: anytype) @typeInfo(@TypeOf(result)).error_union.payload {
     return result catch @panic("the host ran out of memory");
 }
 
-/// The name of a value of an enum of a generated file.
+/// The name of a value of an enum of a compiled machine.
 pub fn nameOf(tag: anytype) [:0]const u8 {
     if (comptime @typeInfo(@TypeOf(tag)).@"enum".field_names.len == 0) unreachable;
     return @tagName(tag);

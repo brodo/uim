@@ -1,28 +1,35 @@
-//! UI machine library: the tables a machine file compiles into, and what
-//! runs them: the runtime, the host, the C ABI and the simulator
-//! (uim/docs/ui-machine-format.md). `uim-gen`, the compiler that writes the
-//! tables, is in `compiler/`.
+//! UI machine library: a machine as its author writes it, what it is compiled
+//! into, and what runs that: the runtime, the host, the C ABI and the
+//! simulator (uim/docs/ui-machine-format.md). `header` writes the C header of
+//! a machine's ABI, which `uim-gen` is built around.
 
+pub const def = @import("def.zig");
 pub const machine = @import("machine.zig");
+pub const compile = @import("compile.zig");
+pub const check = @import("check.zig");
 pub const cabi = @import("cabi.zig");
 pub const typed = @import("typed.zig");
-pub const derive = @import("derive.zig");
-pub const condition = @import("condition.zig");
 pub const runtime = @import("runtime.zig");
 pub const sim = @import("sim.zig");
 pub const host = @import("host.zig");
 pub const abi = @import("abi.zig");
+pub const header = @import("header.zig");
+/// A machine as its author writes it.
+pub const Machine = def.Machine;
+pub const Compiled = compile.Compiled;
 pub const Runtime = runtime.Runtime;
 pub const Host = host.Host;
 
 test {
+    _ = def;
     _ = machine;
+    _ = compile;
+    _ = check;
     _ = cabi;
     _ = typed;
-    _ = derive;
-    _ = condition;
     _ = runtime;
     _ = sim;
     _ = host;
     _ = abi;
+    _ = header;
 }

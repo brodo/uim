@@ -1,0 +1,627 @@
+//! `Compiled(machine)`: what the runtime, the host, the C ABI and the
+//! simulator run a machine on, built at compile time from the machine as its
+//! author writes it (def.zig):
+//!
+//! - `State`, and the enums `View`, `Route`, `Operation`, `Task`, `Action`,
+//!   `Form`, `NotificationKind` and `List`, whose values are the indices of
+//!   the tables
+//! - `Context`, with a `?T` field for every param and payload field name
+//! - `Payload`, a union with a case for every type an action names as its
+//!   payload, and `none`
+//! - the unions the app core's hooks and the executors take and return, one
+//!   case per view, operation, form, notification kind, list or error name
+//!   with data; `void` for a case without a type
+//! - `machine`, the tables (machine.zig)
+//! - `conditions`, which calls the condition a place names, and
+//!   `actionConstants`, the constant params of an action as a `Context`
+//!
+//! A machine with a mistake doesn't compile: check.zig says what is wrong.
+//!
+//! What Zig asks of types built at compile time: an enum without names is
+//! written out, since `@Enum` can't build one, and a function the machine
+//! names can only name a built type because the machine holds its name, not
+//! the function.
+
+const std = @import("std");
+const def = @import("def.zig");
+const m = @import("machine.zig");
+const check = @import("check.zig");
+const cabi = @import("cabi.zig");
+
+/// The compiled form of `d`.
+pub fn Compiled(comptime d: def.Machine) type {
+    return struct {
+        /// The machine as its author wrote it.
+        pub const definition = d;
+
+        /// The live state the conditions read.
+        pub const State = d.state;
+
+        pub const View = EnumOf(namesOf(d.views));
+        pub const Route = EnumOf(namesOf(d.routes));
+        pub const Operation = EnumOf(namesOf(d.operations));
+        /// Background tasks the host can start.
+        pub const Task = EnumOf(namesOf(d.tasks));
+        /// Every action name used in the machine: the global ones first.
+        pub const Action = EnumOf(action_names);
+        /// The forms: the fields of the struct of the state's `forms`.
+        pub const Form = EnumOf(form_names);
+        /// The kinds of `notify`.
+        pub const NotificationKind = EnumOf(namesOf(d.notifications));
+        /// The lists `slice` reads.
+        pub const List = EnumOf(list_names);
+
+        /// The errors the machine declares data for, each with its data: what
+        /// `Job.fail` of a host takes. An error without declared data is
+        /// failed by name.
+        pub const Failure = UnionOf(EnumOf(namesOf(d.error_data)), namesOf(d.error_data), typesOf(d.error_data));
+
+        /// An action's context: every param and payload field name of the
+        /// machine, each with its one type. A view or an operation takes the
+        /// fields it declares from it.
+        pub const Context = ContextOf(context_sources);
+
+        /// An action's payload: the case of the type the action names as its
+        /// payload in the view it is sent in, or `none` for an action
+        /// without one.
+        pub const Payload = UnionOf(EnumOf(payload_names), payload_names, payload_cases);
+
+        /// The params an open view holds.
+        pub const ViewParams = UnionOf(View, namesOf(d.views), fieldTypes(d.views, "params"));
+        /// What the shell renders for a view.
+        pub const ViewModel = UnionOf(View, namesOf(d.views), fieldTypes(d.views, "view_model"));
+        /// The params of an operation's call.
+        pub const OpParams = UnionOf(Operation, namesOf(d.operations), fieldTypes(d.operations, "params"));
+        /// The payload of an operation's request.
+        pub const Request = UnionOf(Operation, namesOf(d.operations), fieldTypes(d.operations, "request"));
+        /// The result of an operation's request.
+        pub const Result = UnionOf(Operation, namesOf(d.operations), fieldTypes(d.operations, "result"));
+        /// What an operation's request acts on.
+        pub const Subject = UnionOf(Operation, namesOf(d.operations), fieldTypes(d.operations, "subject"));
+        /// What an operation's request reports progress with.
+        pub const Progress = UnionOf(Operation, namesOf(d.operations), fieldTypes(d.operations, "progress"));
+        /// The fields an edit of a form sends.
+        pub const Fields = UnionOf(Form, form_names, form_fields);
+        /// A change from outside, with its data.
+        pub const Notification = UnionOf(NotificationKind, namesOf(d.notifications), typesOf(d.notifications));
+        /// An item of a list.
+        pub const Item = UnionOf(List, list_names, list_items);
+
+        /// The tables. A machine with a problem has none: it doesn't compile.
+        pub const machine: m.Tables = if (problem) |p| @compileError(p) else tables;
+
+        /// What is wrong with the machine (check.zig), or null.
+        pub const problem: ?[]const u8 = blk: {
+            @setEvalBranchQuota(quota);
+            break :blk check.problem(d, &tables, Context, form_names);
+        };
+
+        const tables: m.Tables = blk: {
+            @setEvalBranchQuota(quota);
+            break :blk tablesOf();
+        };
+
+        /// The types of the values that cross the C ABI, each once: the
+        /// params and the view model of a view, the items of its lists, the
+        /// payload of an action, the request, the subject and the result of
+        /// an operation, the data of an error and of a notification, and the
+        /// fields of a form. Every one has a C layout, or the machine
+        /// doesn't compile.
+        pub const crossing: []const type = blk: {
+            @setEvalBranchQuota(quota);
+            var out: []const type = &.{};
+            for (d.views) |v| {
+                out = with(out, v.params);
+                out = with(out, v.view_model);
+                for (v.lists) |l| out = with(out, l.type);
+            }
+            for (payload_types) |P| out = with(out, P);
+            for (d.operations) |o| {
+                out = with(out, o.request);
+                out = with(out, o.subject);
+                out = with(out, o.result);
+            }
+            for (d.error_data) |e| out = with(out, e.type);
+            for (d.notifications) |n| out = with(out, n.type);
+            for (d.forms) |f| out = with(out, f.type);
+            for (out) |T| _ = cabi.Held(T);
+            break :blk out;
+        };
+
+        /// The constant `params` of the action at `action` in `view`'s
+        /// actions, or in the global actions if `view` is null.
+        pub fn actionConstants(view: ?View, action: usize) Context {
+            if (view) |v| {
+                inline for (d.views, 0..) |dv, vi| if (@backingInt(v) == vi) {
+                    inline for (dv.actions, 0..) |a, ai| if (a.params) |c| {
+                        if (ai == action) return comptime constantsOf(c);
+                    };
+                };
+            } else {
+                inline for (d.global, 0..) |a, ai| if (a.params) |c| {
+                    if (ai == action) return comptime constantsOf(c);
+                };
+            }
+            return .{};
+        }
+
+        /// The machine's conditions, by where they stand. Each function
+        /// takes the place and `cx`, with the fields a condition there may
+        /// read: `state` (a `*const State`) and `view` always; `params` in a
+        /// `when`, a `requires` and a route; `payload` and `error` in a
+        /// route. A place without a condition holds.
+        pub const conditions = struct {
+            /// The `when` of the action at `action` in `view`'s actions, or
+            /// in the global actions if `view` is null. `cx.params` is the
+            /// `ViewParams` of the top view, which is `view` for one of its
+            /// own actions.
+            pub fn when(view: ?View, action: usize, cx: anytype) bool {
+                if (view) |v| {
+                    inline for (d.views, 0..) |dv, vi| if (@backingInt(v) == vi) {
+                        inline for (dv.actions, 0..) |a, ai| if (a.when) |name| {
+                            if (ai == action) return holds(name, .{ cx.state, v, paramsOf(dv.name, cx.params) });
+                        };
+                    };
+                } else {
+                    inline for (d.global, 0..) |a, ai| if (a.when) |name| {
+                        if (ai == action) return holds(name, .{ cx.state, cx.view.?, cx.params });
+                    };
+                }
+                return true;
+            }
+
+            /// The `requires` of `view`, which is on top.
+            pub fn requires(view: View, cx: anytype) bool {
+                inline for (d.views, 0..) |dv, vi| if (dv.requires) |r| {
+                    if (@backingInt(view) == vi) return holds(r.holds, .{ cx.state, view, paramsOf(dv.name, cx.params) });
+                };
+                return true;
+            }
+
+            /// The `when` of the case at `case` in `route`.
+            pub fn routeCase(route: Route, case: usize, cx: anytype) bool {
+                if (d.routes.len == 0) {
+                    return true;
+                } else {
+                    inline for (d.routes, 0..) |r, ri| if (@backingInt(route) == ri) {
+                        inline for (r.cases, 0..) |c, ci| {
+                            if (ci == case)
+                                return holds(c.when, .{ cx.state, cx.view, cx.params, cx.payload, cx.@"error" });
+                        }
+                    };
+                    return true;
+                }
+            }
+
+            /// The `when` of `task`.
+            pub fn taskWhen(task: Task, cx: anytype) bool {
+                if (d.tasks.len == 0) {
+                    return true;
+                } else {
+                    inline for (d.tasks, 0..) |t, ti| if (t.when) |name| {
+                        if (@backingInt(task) == ti) return holds(name, .{ cx.state, cx.view.? });
+                    };
+                    return true;
+                }
+            }
+
+            /// The params of the view `name`, which is on top.
+            fn paramsOf(comptime name: []const u8, params: ViewParams) @FieldType(ViewParams, name) {
+                return @field(params, name);
+            }
+
+            /// Calls the condition `name` with as many of `args` as it takes.
+            fn holds(comptime name: []const u8, args: anytype) bool {
+                const f = @field(d.conditions, name);
+                const info = @typeInfo(@TypeOf(f)).@"fn";
+                const n = info.param_types.len;
+                if (n > args.len) @compileError(std.fmt.comptimePrint(
+                    "the condition \"{s}\" takes {d} arguments, but may read only {d} things where it stands",
+                    .{ name, n, args.len },
+                ));
+                if (n == 0) return f();
+                const state = if (info.param_types[0] == State) args[0].* else args[0];
+                return switch (n) {
+                    1 => f(state),
+                    2 => f(state, args[1]),
+                    3 => f(state, args[1], args[2]),
+                    4 => f(state, args[1], args[2], args[3]),
+                    5 => f(state, args[1], args[2], args[3], args[4]),
+                    else => comptime unreachable,
+                };
+            }
+        };
+
+        // ---- what the declarations above are built from ----
+
+        const quota = 100_000_000;
+
+        const action_names: []const []const u8 = blk: {
+            @setEvalBranchQuota(quota);
+            var out: []const []const u8 = &.{};
+            var lists: []const []const def.Action = &.{d.global};
+            for (d.views) |v| lists = lists ++ .{v.actions};
+            for (lists) |list| for (list) |a| {
+                if (indexOf(out, a.name) == null) out = out ++ .{a.name};
+            };
+            break :blk out;
+        };
+
+        /// The struct of the state's `forms`, or null if the state has none.
+        const Forms: ?type = blk: {
+            if (@typeInfo(State) != .@"struct" or !@hasField(State, "forms")) break :blk null;
+            break :blk Bare(@FieldType(State, "forms"));
+        };
+
+        const form_names: []const []const u8 = blk: {
+            const F = Forms orelse break :blk &.{};
+            var out: []const []const u8 = &.{};
+            for (@typeInfo(F).@"struct".field_names) |name| out = out ++ .{name};
+            break :blk out;
+        };
+
+        /// The type of the fields of each form, `void` for one `forms` doesn't list.
+        const form_fields: []const type = blk: {
+            var out: []const type = &.{};
+            for (form_names) |name| {
+                const T = for (d.forms) |f| {
+                    if (std.mem.eql(u8, f.name, name)) break f.type;
+                } else void;
+                out = out ++ .{T};
+            }
+            break :blk out;
+        };
+
+        /// The payload types, each once, in the order the actions name them.
+        const payload_types: []const type = blk: {
+            @setEvalBranchQuota(quota);
+            var out: []const type = &.{};
+            for (d.views) |v| for (v.actions) |a| {
+                out = with(out, a.payload);
+            };
+            for (d.global) |a| out = with(out, a.payload);
+            break :blk out;
+        };
+
+        const payload_cases: []const type = &[_]type{void} ++ payload_types;
+
+        const payload_names: []const []const u8 = blk: {
+            var out: []const []const u8 = &.{"none"};
+            for (payload_types) |P| {
+                const name = shortName(P);
+                if (indexOf(out, name) != null) @compileError(
+                    "two payload types are called " ++ name ++ ": a case of Payload is named as its type",
+                );
+                out = out ++ .{name};
+            }
+            break :blk out;
+        };
+
+        /// The structs whose fields a `Context` holds: the params of the
+        /// views and the operations, then the payload types.
+        const context_sources: []const type = blk: {
+            var out: []const type = &.{};
+            for (d.views) |v| if (v.params) |P| {
+                out = out ++ .{P};
+            };
+            for (d.operations) |o| if (o.params) |P| {
+                out = out ++ .{P};
+            };
+            break :blk out ++ payload_types;
+        };
+
+        const list_names: []const []const u8 = blk: {
+            var out: []const []const u8 = &.{};
+            for (d.views) |v| for (v.lists) |l| {
+                if (indexOf(out, l.name) == null) out = out ++ .{l.name};
+            };
+            break :blk out;
+        };
+
+        /// The item type of each list. A list has one in the whole machine.
+        const list_items: []const type = blk: {
+            var out: [list_names.len]type = @splat(void);
+            for (d.views) |v| for (v.lists) |l| {
+                const i = indexOf(list_names, l.name).?;
+                if (out[i] != void and out[i] != l.type) @compileError(std.fmt.comptimePrint(
+                    "views.{s}.lists.{s}: the list holds {s}, but {s} in another view; " ++
+                        "a list has one item type in the whole machine",
+                    .{ v.name, l.name, @typeName(l.type), @typeName(out[i]) },
+                ));
+                out[i] = l.type;
+            };
+            const done = out;
+            break :blk &done;
+        };
+
+        fn constantsOf(comptime c: def.Constants) Context {
+            var out: Context = .{};
+            const literal = c.value();
+            for (c.names()) |name| {
+                if (c.clears(name)) continue;
+                @field(out, name) = convert(@FieldType(Context, name), @field(literal, name));
+            }
+            return out;
+        }
+
+        fn tablesOf() m.Tables {
+            var views: [d.views.len]m.View = undefined;
+            for (&views, d.views) |*out, v| {
+                var lists: [v.lists.len]m.Index = undefined;
+                for (&lists, v.lists) |*index, l| index.* = indexOf(list_names, l.name).?;
+                const view_lists = lists;
+                out.* = .{
+                    .name = v.name,
+                    .kind = v.kind,
+                    .global = v.global,
+                    .form = if (v.form) |form| indexOf(form_names, form) orelse @compileError(
+                        "views." ++ v.name ++ ": the form \"" ++ form ++ "\" is not a field of the state's forms",
+                    ) else null,
+                    .lists = &view_lists,
+                    .requires = if (v.requires) |r| target(r.otherwise, "views." ++ v.name ++ ".requires") else null,
+                    .actions = actionsOf(v.actions, "views." ++ v.name),
+                };
+            }
+            var routes: [d.routes.len]m.Route = undefined;
+            for (&routes, d.routes) |*out, r| {
+                var cases: [r.cases.len]m.Target = undefined;
+                for (&cases, r.cases) |*case, c| case.* = target(c.do, "routes." ++ r.name);
+                const route_cases = cases;
+                out.* = .{
+                    .name = r.name,
+                    .cases = &route_cases,
+                    .otherwise = target(r.otherwise, "routes." ++ r.name),
+                };
+            }
+            var operations: [d.operations.len]m.Operation = undefined;
+            for (&operations, d.operations) |*out, o| out.* = .{
+                .name = o.name,
+                .then = target(o.then, "operations." ++ o.name),
+                .errors = errorRoutes(o.errors, "operations." ++ o.name),
+                .mode = o.mode,
+                .cancellable = o.cancellable,
+            };
+            var tasks: [d.tasks.len]m.Task = undefined;
+            for (&tasks, d.tasks) |*out, t| out.* = .{
+                .name = t.name,
+                .operation = indexOf(namesOf(d.operations), t.op) orelse
+                    @compileError("tasks." ++ t.name ++ ": \"" ++ t.op ++ "\" is not an operation"),
+            };
+            const done_views = views;
+            const done_routes = routes;
+            const done_operations = operations;
+            const done_tasks = tasks;
+            return .{
+                .start = target(d.start, "start"),
+                .errors = errorRoutes(d.errors, "errors"),
+                .error_names = namesOf(d.error_data),
+                .notification_names = namesOf(d.notifications),
+                .views = &done_views,
+                .routes = &done_routes,
+                .operations = &done_operations,
+                .tasks = &done_tasks,
+                .global = actionsOf(d.global, "global"),
+                .action_names = action_names,
+                .form_names = form_names,
+                .payload_names = payload_names,
+                .list_names = list_names,
+            };
+        }
+
+        fn actionsOf(comptime list: []const def.Action, comptime at: []const u8) []const m.Action {
+            var out: [list.len]m.Action = undefined;
+            for (&out, list) |*action, a| {
+                const here = at ++ ".actions." ++ a.name;
+                var clears: []const []const u8 = &.{};
+                if (a.params) |c| for (c.names()) |name| {
+                    if (!@hasField(Context, name)) @compileError(
+                        here ++ ": no view and no operation declares the param \"" ++ name ++ "\"",
+                    );
+                    if (c.clears(name)) clears = clears ++ .{name};
+                };
+                action.* = .{
+                    .action = indexOf(action_names, a.name).?,
+                    .do = target(a.do, here),
+                    .then = if (a.then) |t| target(t, here) else null,
+                    .valid_form = a.valid_form,
+                    .payload = if (a.payload) |P| std.mem.indexOfScalar(type, payload_cases, P).? else 0,
+                    .clears = clears,
+                };
+            }
+            const done = out;
+            return &done;
+        }
+
+        fn errorRoutes(comptime list: []const def.ErrorRoute, comptime at: []const u8) []const m.ErrorRoute {
+            var out: [list.len]m.ErrorRoute = undefined;
+            for (&out, list) |*route, e| route.* = .{
+                .error_name = if (std.mem.eql(u8, e.name, "*")) null else e.name,
+                .target = target(e.do, at ++ ".errors." ++ e.name),
+            };
+            const done = out;
+            return &done;
+        }
+
+        fn target(comptime t: def.Target, comptime at: []const u8) m.Target {
+            const named: m.Target = switch (t.where) {
+                .back => return .back,
+                .home => return .home,
+                .stay => return .stay,
+                .quit => return .quit,
+                .name => if (indexOf(namesOf(d.views), t.name)) |i|
+                    .{ .view = i }
+                else if (indexOf(namesOf(d.routes), t.name)) |i|
+                    .{ .route = i }
+                else if (indexOf(namesOf(d.operations), t.name)) |i|
+                    .{ .operation = i }
+                else
+                    @compileError(at ++ ": \"" ++ t.name ++ "\" is not a view, a route or an operation"),
+            };
+            return if (t.replaces) .{ .replace = &named } else named;
+        }
+    };
+}
+
+// ---- types built from names and types ----
+
+/// An enum with a case per name, in their order: the value of a case is its
+/// index.
+pub fn EnumOf(comptime names: []const []const u8) type {
+    if (names.len == 0) return enum(noreturn) {};
+    var values: [names.len]m.Index = undefined;
+    for (&values, 0..) |*v, i| v.* = i;
+    return @Enum(m.Index, .exhaustive, names, &values);
+}
+
+/// A union tagged by `Tag`, an enum of `names`, with the case of each name of
+/// its type in `types`.
+pub fn UnionOf(comptime Tag: type, comptime names: []const []const u8, comptime types: []const type) type {
+    return @Union(.auto, Tag, names, types[0..names.len], &@splat(.{}));
+}
+
+/// A struct with a `?T = null` field for every field name of the structs
+/// `sources`, where `T` is the field's type without `?`. Two fields of one
+/// name have one type.
+pub fn ContextOf(comptime sources: []const type) type {
+    @setEvalBranchQuota(100_000_000);
+    var names: []const []const u8 = &.{};
+    var types: []const type = &.{};
+    for (sources) |S| {
+        if (@typeInfo(S) != .@"struct") @compileError(@typeName(S) ++ " holds params or a payload, so it must be a struct");
+        const s = @typeInfo(S).@"struct";
+        for (s.field_names, s.field_types) |name, F| {
+            const T = ?Bare(F);
+            if (indexOf(names, name)) |i| {
+                if (types[i] != T) @compileError(std.fmt.comptimePrint(
+                    "\"{s}\" is a {s} in {s}, but a {s} elsewhere; " ++
+                        "a param or payload field has one type in the whole machine",
+                    .{ name, @typeName(Bare(F)), @typeName(S), @typeName(Bare(types[i])) },
+                ));
+                continue;
+            }
+            names = names ++ .{name};
+            types = types ++ .{T};
+        }
+    }
+    var attrs: [names.len]std.lang.Type.Struct.FieldAttributes = undefined;
+    for (&attrs, types) |*a, T| {
+        const none: T = null;
+        a.* = .{ .default_value_ptr = @ptrCast(&none) };
+    }
+    return @Struct(.auto, null, names, types[0..names.len], &attrs);
+}
+
+/// `F` without its `?`.
+pub fn Bare(comptime F: type) type {
+    return if (@typeInfo(F) == .optional) @typeInfo(F).optional.child else F;
+}
+
+/// The name of `T` without its namespace.
+pub fn shortName(comptime T: type) []const u8 {
+    const name = @typeName(T);
+    const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse return name;
+    return name[dot + 1 ..];
+}
+
+pub fn indexOf(comptime names: []const []const u8, comptime name: []const u8) ?m.Index {
+    for (names, 0..) |n, i| if (std.mem.eql(u8, n, name)) return i;
+    return null;
+}
+
+/// The `name` of each of `items`.
+pub fn namesOf(comptime items: anytype) []const []const u8 {
+    var out: [items.len][]const u8 = undefined;
+    for (&out, items) |*name, item| name.* = item.name;
+    const done = out;
+    return &done;
+}
+
+/// The `type` of each of `items`.
+fn typesOf(comptime items: []const def.Typed) []const type {
+    var out: [items.len]type = undefined;
+    for (&out, items) |*T, item| T.* = item.type;
+    const done = out;
+    return &done;
+}
+
+/// The type each of `items` names in `field`, or `void`.
+fn fieldTypes(comptime items: anytype, comptime field: []const u8) []const type {
+    var out: [items.len]type = undefined;
+    for (&out, items) |*T, item| T.* = @field(item, field) orelse void;
+    const done = out;
+    return &done;
+}
+
+/// `list` with `T`, unless it is null or already there.
+fn with(comptime list: []const type, comptime T: ?type) []const type {
+    const t = T orelse return list;
+    if (std.mem.indexOfScalar(type, list, t) != null) return list;
+    return list ++ .{t};
+}
+
+/// The constant `v` as a value of `T`: a struct literal becomes the struct
+/// field by field, and a tuple the items of a slice.
+fn convert(comptime T: type, comptime v: anytype) T {
+    const V = @TypeOf(v);
+    if (V == T) return v;
+    switch (@typeInfo(T)) {
+        .optional => |o| return if (V == @TypeOf(null)) null else convert(o.child, v),
+        .@"struct" => |s| if (@typeInfo(V) == .@"struct") {
+            var out: T = undefined;
+            for (@typeInfo(V).@"struct".field_names) |name| if (!@hasField(T, name))
+                @compileError("a constant has the field \"" ++ name ++ "\", which " ++ @typeName(T) ++ " lacks");
+            for (s.field_names, s.field_types, s.field_attrs) |name, F, attrs| {
+                @field(out, name) = if (@hasField(V, name))
+                    convert(F, @field(v, name))
+                else
+                    attrs.defaultValue(F) orelse
+                        @compileError("a constant of type " ++ @typeName(T) ++ " lacks the field \"" ++ name ++ "\"");
+            }
+            return out;
+        },
+        .pointer => |p| if (p.size == .one and @typeInfo(p.child) == .@"struct") {
+            const inner: p.child = convert(p.child, v.*);
+            return &inner;
+        } else if (p.size == .slice and p.child != u8) {
+            const from = if (@typeInfo(V) == .pointer) v.* else v;
+            var out: [from.len]p.child = undefined;
+            for (&out, 0..) |*item, i| item.* = convert(p.child, from[i]);
+            const done = out;
+            return &done;
+        },
+        else => {},
+    }
+    return v;
+}
+
+test "an enum, a union and a context from names and types" {
+    const Path = struct { path: []const u8, label: ?[]const u8 = null };
+    const Pick = struct { count: u32, label: []const u8 };
+    const names: []const []const u8 = &.{ "Home", "Op.Sync" };
+    const E = EnumOf(names);
+    try std.testing.expectEqual(1, @backingInt(E.@"Op.Sync"));
+    try std.testing.expectEqual(0, @typeInfo(EnumOf(&.{})).@"enum".field_names.len);
+    const U = UnionOf(E, names, &.{ void, Path });
+    const u: U = .{ .@"Op.Sync" = .{ .path = "/a" } };
+    try std.testing.expectEqualStrings("/a", u.@"Op.Sync".path);
+    const none = UnionOf(EnumOf(&.{}), &.{}, &.{});
+    try std.testing.expectEqual(0, @typeInfo(none).@"union".field_names.len);
+    const Context = ContextOf(&.{ Path, Pick });
+    const cx: Context = .{ .count = 3 };
+    try std.testing.expectEqual(?u32, @TypeOf(cx.count));
+    try std.testing.expectEqual(?[]const u8, @TypeOf(cx.label));
+    try std.testing.expectEqual(null, cx.path);
+}
+
+test "a constant becomes a value of its type" {
+    const Where = struct { x: i64, next: ?*const @This() = null, label: ?[]const u8 = null };
+    const Speed = enum { fast, slow };
+    try std.testing.expectEqual(Speed.slow, comptime convert(?Speed, .slow).?);
+    try std.testing.expectEqualStrings("a", comptime convert(?[]const u8, "a").?);
+    const where = comptime convert(?Where, .{ .x = 2, .next = &Where{ .x = 3 } }).?;
+    try std.testing.expectEqual(3, where.next.?.x);
+    try std.testing.expectEqual(null, where.label);
+    const speeds = comptime convert([]const Speed, .{ .fast, .slow });
+    try std.testing.expectEqual(2, speeds.len);
+    try std.testing.expectEqual(Speed.slow, speeds[1]);
+}

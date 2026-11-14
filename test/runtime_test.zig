@@ -1,29 +1,30 @@
-//! The typed runtime's behaviour on small machines (ui-machine-format.md).
-//! The machines are in runtime_machines.zig; build.zig generates each one.
+//! The runtime's behaviour on small machines (ui-machine-format.md), which
+//! are in runtime_machines.zig.
 //! The test acts as the host: it runs requests through a scripted executor
 //! and resolves them.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const uim = @import("uim");
-const rt_bare = @import("rt_bare");
-const rt_navigation = @import("rt_navigation");
-const rt_actions = @import("rt_actions");
-const rt_requires = @import("rt_requires");
-const rt_unrouted = @import("rt_unrouted");
-const rt_loop = @import("rt_loop");
-const rt_error_loop = @import("rt_error_loop");
-const rt_no_ground = @import("rt_no_ground");
-const rt_lists = @import("rt_lists");
-const rt_view_models = @import("rt_view_models");
-const rt_subjects = @import("rt_subjects");
-const rt_quit = @import("rt_quit");
-const rt_form = @import("rt_form");
-const rt_requests = @import("rt_requests");
-const rt_tasks = @import("rt_tasks");
-const rt_revisions = @import("rt_revisions");
-const rt_modes = @import("rt_modes");
-const rt_error_data = @import("rt_error_data");
+const machines = @import("runtime_machines.zig");
+const rt_bare = machines.bare.M;
+const rt_navigation = machines.navigation.M;
+const rt_actions = machines.actions.M;
+const rt_requires = machines.requires.M;
+const rt_unrouted = machines.unrouted.M;
+const rt_loop = machines.loop.M;
+const rt_error_loop = machines.error_loop.M;
+const rt_no_ground = machines.no_ground.M;
+const rt_lists = machines.lists.M;
+const rt_view_models = machines.view_models.M;
+const rt_subjects = machines.subjects.M;
+const rt_quit = machines.quit.M;
+const rt_form = machines.form.M;
+const rt_requests = machines.requests.M;
+const rt_tasks = machines.tasks.M;
+const rt_revisions = machines.revisions.M;
+const rt_modes = machines.modes.M;
+const rt_error_data = machines.error_data.M;
 const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
 const expectEqualStrings = std.testing.expectEqualStrings;
@@ -40,7 +41,7 @@ fn World(comptime M: type) type {
         const Failure = union(enum) { op_error: R.OpError, crash };
 
         a: Allocator,
-        live: M.types.State = .{ .ok = true, .forms = .{} },
+        live: M.State = .{ .ok = true, .forms = .{} },
         pure: []const M.Operation = &.{},
         /// "Op.A {json}" for a result, "Op.A null" for none, "Op.A Name" for an error.
         applied: std.ArrayList([]const u8) = .empty,
@@ -67,7 +68,7 @@ fn World(comptime M: type) type {
         n: ?i64 = null,
         wrong: Wrong = .nothing,
 
-        pub fn state(w: *Self, _: Allocator) !M.types.State {
+        pub fn state(w: *Self, _: Allocator) !M.State {
             return w.live;
         }
 
@@ -242,7 +243,7 @@ fn Session(comptime M: type) type {
             return s.rt.resolve(id, .{ .failure = .{ .name = name } });
         }
 
-        fn notify(s: *Self, data: M.types.Watcher) !R.Event {
+        fn notify(s: *Self, data: machines.Watcher) !R.Event {
             return s.rt.notify(.{ .watcher = data });
         }
 
@@ -256,7 +257,7 @@ fn Session(comptime M: type) type {
             return s.drive(try s.send(action, payload));
         }
 
-        fn hnotify(s: *Self, data: M.types.Watcher) !R.Event {
+        fn hnotify(s: *Self, data: machines.Watcher) !R.Event {
             return s.drive(try s.notify(data));
         }
 
@@ -1190,7 +1191,7 @@ const BareProject = struct {
     pub const machine = rt_bare;
     const R = uim.Runtime(rt_bare);
 
-    pub fn state(_: *BareProject, _: Allocator) !rt_bare.types.Bare {
+    pub fn state(_: *BareProject, _: Allocator) !machines.Bare {
         return .{};
     }
 

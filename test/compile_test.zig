@@ -1,0 +1,173 @@
+//! What `uim.Compiled` builds for the machine in places_machine.zig: the
+//! enums of its names, its tables, `Context`, `Payload`, the unions of the
+//! app core's hooks, the constants of its actions, and its conditions in
+//! every place one stands.
+
+const std = @import("std");
+const uim = @import("uim");
+const t = @import("places_machine.zig");
+const g = t.M;
+const c = g.conditions;
+const expect = std.testing.expect;
+const expectEqual = std.testing.expectEqual;
+const expectEqualStrings = std.testing.expectEqualStrings;
+
+fn state(status: t.Status, repo: ?t.Repo) t.State {
+    return .{ .sync = .{ .status = status, .labels = &.{.{ .key = "auto", .value = "on" }} }, .repo = repo };
+}
+
+/// What a `when` and a `requires` read.
+const ViewCx = struct { state: *const t.State, view: ?g.View, params: g.ViewParams };
+
+fn at(s: *const t.State, params: g.ViewParams) ViewCx {
+    return .{ .state = s, .view = std.meta.activeTag(params), .params = params };
+}
+
+test "the enums name the views, routes, operations, tasks and actions in their order" {
+    try expectEqual(.{ 0, 1 }, .{ @backingInt(g.View.Home), @backingInt(g.View.Detail) });
+    try expectEqual(0, @backingInt(g.Route.Pick));
+    try expectEqual(1, @backingInt(g.Operation.@"Op.Tag"));
+    try expectEqual(0, @backingInt(g.Task.AutoSync));
+    // The global actions come first, then each view's.
+    const actions = [_][]const u8{ "count", "plain", "free", "sync", "open", "pick", "fixed", "tagged", "close", "reveal" };
+    try expectEqual(actions.len, @typeInfo(g.Action).@"enum".field_names.len);
+    for (actions, g.machine.action_names) |want, have| try expectEqualStrings(want, have);
+    try expectEqual(8, @backingInt(g.Action.close));
+    // A machine without forms, notifications, lists or error data has enums without names.
+    inline for (.{ g.Form, g.NotificationKind, g.List }) |E| try expectEqual(0, @typeInfo(E).@"enum".field_names.len);
+    try expectEqual(0, @typeInfo(g.Failure).@"union".field_names.len);
+    try expectEqual(t.State, g.State);
+}
+
+test "the tables hold targets, modes and the case of each payload" {
+    const tables = g.machine;
+    try expectEqual(uim.machine.Target{ .view = 0 }, tables.start);
+    const home = tables.views[0];
+    try expectEqualStrings("Home", home.name);
+    try expect(home.global and home.kind == .main and home.requires == null);
+    try expectEqual(uim.machine.Target{ .operation = 0 }, home.actions[2].do);
+    try expectEqual(uim.machine.Target{ .route = 0 }, home.actions[4].do);
+    try expectEqualStrings("none", tables.payload_names[home.actions[0].payload]);
+    try expectEqualStrings("Path", tables.payload_names[home.actions[3].payload]);
+    try expectEqualStrings("Pick", tables.payload_names[home.actions[4].payload]);
+    try expectEqual(uim.machine.Target.back, tables.views[1].requires.?);
+    try expectEqual(2, tables.routes[0].cases.len);
+    try expectEqual(uim.machine.Target.stay, tables.routes[0].otherwise);
+    try expectEqual(.concurrent, tables.operations[0].mode);
+    try expectEqual(0, tables.tasks[0].operation);
+    try expectEqual(null, g.problem);
+}
+
+test "Context has a ?T field for every name, and Payload a case for every payload type" {
+    const ctx: g.Context = .{};
+    try expectEqual(null, ctx.path);
+    try expectEqual(?[]const u8, @FieldType(g.Context, "path"));
+    try expectEqual(?i64, @FieldType(g.Context, "count"));
+    try expectEqual(?t.Where, @FieldType(g.Context, "where"));
+    try expectEqual(?[]const t.StatusLabel, @FieldType(g.Context, "tags"));
+    try expectEqual(3, @typeInfo(g.Payload).@"union".field_names.len);
+    try expectEqual(void, @FieldType(g.Payload, "none"));
+    try expectEqual(t.Path, @FieldType(g.Payload, "Path"));
+    try expectEqual(t.Pick, @FieldType(g.Payload, "Pick"));
+    try expect(!@hasField(g.Payload, "Tagged")); // only the params of an operation
+}
+
+test "the unions of the hooks have a case for each view and operation" {
+    try expectEqual(void, @FieldType(g.ViewParams, "Home"));
+    try expectEqual(t.Path, @FieldType(g.ViewParams, "Detail"));
+    try expectEqual(t.Tagged, @FieldType(g.OpParams, "Op.Tag"));
+    try expectEqual(void, @FieldType(g.OpParams, "Op.Sync"));
+    try expectEqual(t.Tagged, @FieldType(g.Request, "Op.Tag"));
+    try expectEqual(t.Repo, @FieldType(g.Result, "Op.Tag"));
+    try expectEqual(void, @FieldType(g.Subject, "Op.Tag"));
+    try expectEqual(void, @FieldType(g.ViewModel, "Detail"));
+    try expectEqual(0, @typeInfo(g.Fields).@"union".field_names.len);
+    try expectEqual(0, @typeInfo(g.Notification).@"union".field_names.len);
+    try expectEqual(0, @typeInfo(g.Item).@"union".field_names.len);
+    // What crosses the C ABI, each once: the params, the payloads, a request and a result.
+    try expectEqual(4, g.crossing.len);
+}
+
+test "the constant params of an action" {
+    const fixed = g.actionConstants(.Home, 5);
+    try expectEqualStrings("/fixed", fixed.path.?);
+    try expectEqualStrings("f", fixed.label.?);
+    const tagged = g.actionConstants(.Home, 6);
+    try expectEqualStrings("a", tagged.tags.?[0].key);
+    try expectEqual(t.Status.idle, tagged.tags.?[0].value);
+    try expectEqual(3, tagged.where.?.next.?.x);
+    try expectEqual(null, g.actionConstants(.Home, 0).path);
+    try expectEqual(null, g.actionConstants(null, 0).path);
+}
+
+test "a view takes its params from a context, and a context takes a view's params" {
+    var ctx = g.actionConstants(.Home, 5);
+    const params = uim.typed.pickCase(g.ViewParams, .Detail, ctx).?;
+    try expectEqualStrings("/fixed", params.Detail.path);
+    try expect(uim.typed.pickCase(g.ViewParams, .Home, ctx) != null);
+    try expect(uim.typed.pickCase(g.ViewParams, .Detail, g.Context{}) == null); // `path` is required
+    // Optional fields may be missing.
+    try expectEqual(null, uim.typed.pick(t.Tagged, g.Context{}).?.label);
+    // A payload overrides.
+    const picked: g.Payload = .{ .Pick = .{ .count = 1, .label = "p" } };
+    const opened: g.Payload = .{ .Path = .{ .path = "/new" } };
+    uim.typed.merge(&ctx, opened);
+    uim.typed.merge(&ctx, picked);
+    try expectEqualStrings("/new", ctx.path.?);
+    try expectEqualStrings("p", ctx.label.?);
+}
+
+test "the when of an action reads the state, and the params of its view" {
+    const idle = state(.idle, null);
+    const busy = state(.busy, null);
+    try expect(c.when(.Home, 2, at(&idle, .{ .Home = {} })));
+    try expect(!c.when(.Home, 2, at(&busy, .{ .Home = {} })));
+    try expect(c.when(.Home, 0, at(&busy, .{ .Home = {} }))); // no condition
+    try expect(c.when(.Home, 1, at(&busy, .{ .Home = {} }))); // one that reads nothing
+    try expect(c.when(.Detail, 1, at(&idle, .{ .Detail = .{ .path = "/a" } })));
+    try expect(!c.when(.Detail, 1, at(&idle, .{ .Detail = .{ .path = "a" } })));
+}
+
+test "a global action's when reads the top view and the params of whichever view it is" {
+    const idle = state(.idle, null);
+    try expect(c.when(null, 0, at(&idle, .{ .Detail = .{ .path = "/a" } })));
+    try expect(!c.when(null, 0, at(&idle, .{ .Detail = .{ .path = "" } })));
+    try expect(!c.when(null, 0, at(&idle, .{ .Home = {} })));
+}
+
+test "requires, routes and tasks" {
+    const open = state(.idle, .{ .open = true });
+    const closed = state(.idle, .{ .open = false });
+    const none = state(.idle, null);
+    const detail: g.ViewParams = .{ .Detail = .{ .path = "/a" } };
+    try expect(c.requires(.Detail, at(&open, detail)));
+    try expect(!c.requires(.Detail, at(&closed, detail)));
+    try expect(!c.requires(.Detail, at(&none, detail)));
+    try expect(c.requires(.Home, at(&none, .{ .Home = {} }))); // no condition
+
+    const RouteCx = struct {
+        state: *const t.State,
+        view: ?g.View = .Home,
+        params: g.Context = .{},
+        payload: g.Payload,
+        @"error": ?uim.runtime.ErrorInfo = null,
+    };
+    const failed: ?uim.runtime.ErrorInfo = .{ .name = "Sync.Failed", .cause = "" };
+    try expect(c.routeCase(.Pick, 0, RouteCx{ .state = &none, .payload = .{ .Pick = .{ .count = 2 } } }));
+    try expect(!c.routeCase(.Pick, 0, RouteCx{ .state = &none, .payload = .{ .Pick = .{ .count = 1 } } }));
+    // A payload of another type, or none, has no count.
+    try expect(!c.routeCase(.Pick, 0, RouteCx{ .state = &none, .payload = .{ .Path = .{ .path = "/a" } } }));
+    try expect(!c.routeCase(.Pick, 0, RouteCx{ .state = &none, .payload = .none }));
+    try expect(c.routeCase(.Pick, 1, RouteCx{ .state = &none, .payload = .none, .@"error" = failed }));
+    try expect(!c.routeCase(.Pick, 1, RouteCx{ .state = &none, .payload = .none }));
+    const labelled: g.Context = .{ .label = "x" };
+    try expect(!c.routeCase(.Pick, 1, RouteCx{ .state = &none, .params = labelled, .payload = .none, .@"error" = failed }));
+    // With no view open yet.
+    try expect(c.routeCase(.Pick, 1, RouteCx{ .state = &none, .view = null, .payload = .none, .@"error" = failed }));
+
+    const TaskCx = struct { state: *const t.State, view: ?g.View };
+    try expect(c.taskWhen(.AutoSync, TaskCx{ .state = &none, .view = .Home }));
+    try expect(!c.taskWhen(.AutoSync, TaskCx{ .state = &none, .view = .Detail }));
+    const off: t.State = .{ .sync = .{ .status = .idle, .labels = &.{} } };
+    try expect(!c.taskWhen(.AutoSync, TaskCx{ .state = &off, .view = .Home }));
+}

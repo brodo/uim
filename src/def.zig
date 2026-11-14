@@ -1,0 +1,192 @@
+//! A UI machine as its author writes it: Zig data of these types
+//! (uim/docs/ui-machine-format.md). The types of the values it describes are
+//! plain Zig types, and its conditions are functions of a namespace it names.
+//! `Compiled` (compile.zig) checks one and builds what the runtime runs.
+//!
+//!     pub const machine: uim.Machine = .{
+//!         .start = .to("Op.LoadAppState"),
+//!         .state = State,
+//!         .conditions = conditions,
+//!         .views = &.{
+//!             .{ .name = "NotesView", .kind = .main, .actions = &.{
+//!                 .{ .name = "trash.open", .do = .to("TrashView"), .when = "hasTrash" },
+//!             } },
+//!         },
+//!     };
+
+const std = @import("std");
+const tables = @import("machine.zig");
+
+pub const Kind = tables.Kind;
+pub const Mode = tables.Mode;
+
+pub const Machine = struct {
+    /// Where the machine starts.
+    start: Target,
+    /// The type of the live state, a struct.
+    state: type,
+    /// The namespace of the conditions the machine names. A condition is a
+    /// function that returns `bool` and takes what it reads, in this order:
+    /// the state (`*const State` or `State`), the top view (`View`; `?View`
+    /// in a route), the params, and in a route the payload (`Payload`) and
+    /// the error (`?uim.runtime.ErrorInfo`). The params are those of the
+    /// view for one of its actions and its `requires`, `ViewParams` for a
+    /// global action and the `Context` in a route; a task has none.
+    conditions: type = struct {},
+    views: []const View,
+    /// Actions offered by every view with `global = true`.
+    global: []const Action = &.{},
+    routes: []const Route = &.{},
+    operations: []const Operation = &.{},
+    tasks: []const Task = &.{},
+    /// Error routes that apply to every operation, after its own.
+    errors: []const ErrorRoute = &.{},
+    /// The type of the data of each error name that carries data.
+    error_data: []const Typed = &.{},
+    /// The type of the data of each kind of `notify`.
+    notifications: []const Typed = &.{},
+    /// The type of the fields an edit of each form sends, a struct.
+    forms: []const Typed = &.{},
+};
+
+/// A name the machine chooses, with the type of its values.
+pub const Typed = struct {
+    name: []const u8,
+    type: type,
+};
+
+/// Where to go next: `.to("Name")` for a view, a route or an operation,
+/// `.back`, `.home`, `.stay`, `.quit`, or `.replace("Name")`.
+pub const Target = struct {
+    where: enum { name, back, home, stay, quit },
+    name: []const u8 = "",
+    /// Close the top view unless it is a main view, then continue with `name`.
+    replaces: bool = false,
+
+    /// Close the top view. The bottom main view is never closed.
+    pub const back: Target = .{ .where = .back };
+    /// Close everything above the main view.
+    pub const home: Target = .{ .where = .home };
+    /// Show the top view again.
+    pub const stay: Target = .{ .where = .stay };
+    /// End the session.
+    pub const quit: Target = .{ .where = .quit };
+
+    /// The view, route or operation called `name`.
+    pub fn to(name: []const u8) Target {
+        return .{ .where = .name, .name = name };
+    }
+
+    /// Close the top view unless it is a main view, then go to `name`.
+    pub fn replace(name: []const u8) Target {
+        return .{ .where = .name, .name = name, .replaces = true };
+    }
+};
+
+pub const View = struct {
+    name: []const u8,
+    kind: Kind,
+    /// Also accepts the machine's `global` actions.
+    global: bool = false,
+    /// A form id: a field of the struct of the state's `forms`.
+    form: ?[]const u8 = null,
+    /// The type of the params the view holds, a struct.
+    params: ?type = null,
+    /// The type of the view model, a struct.
+    view_model: ?type = null,
+    /// The long lists `slice` reads, each with the type of its items.
+    lists: []const Typed = &.{},
+    requires: ?Requires = null,
+    actions: []const Action = &.{},
+};
+
+/// The view is shown only while the condition `holds`.
+pub const Requires = struct {
+    holds: []const u8,
+    otherwise: Target,
+};
+
+pub const Action = struct {
+    name: []const u8,
+    do: Target,
+    /// Replaces the `then` of the operation `do` names.
+    then: ?Target = null,
+    /// The name of a condition: the action is available while it holds.
+    when: ?[]const u8 = null,
+    /// The action also needs the view's form to be valid.
+    valid_form: bool = false,
+    /// The type of the payload, a struct.
+    payload: ?type = null,
+    /// Constants added to the action's context: `.of(.{ .format = .pdf })`.
+    /// One that is null clears that param of the view.
+    params: ?Constants = null,
+};
+
+/// The constant params of an action: a struct literal with a field per param.
+pub const Constants = struct {
+    Literal: type,
+    ptr: *const anyopaque,
+
+    pub fn of(comptime literal: anytype) Constants {
+        return .{ .Literal = @TypeOf(literal), .ptr = &literal };
+    }
+
+    pub fn names(comptime c: Constants) []const [:0]const u8 {
+        return @typeInfo(c.Literal).@"struct".field_names;
+    }
+
+    /// Is the constant `name` null? It clears the param then.
+    pub fn clears(comptime c: Constants, comptime name: []const u8) bool {
+        return @FieldType(c.Literal, name) == @TypeOf(null);
+    }
+
+    pub fn value(comptime c: Constants) c.Literal {
+        const literal: *const c.Literal = @ptrCast(@alignCast(c.ptr));
+        return literal.*;
+    }
+};
+
+pub const Route = struct {
+    name: []const u8,
+    /// Checked in order; the first whose condition holds wins.
+    cases: []const Case,
+    otherwise: Target,
+};
+
+pub const Case = struct {
+    /// The name of a condition.
+    when: []const u8,
+    do: Target,
+};
+
+pub const Operation = struct {
+    name: []const u8,
+    then: Target,
+    errors: []const ErrorRoute = &.{},
+    mode: Mode = .blocking,
+    /// The type of the params it reads from the action's context, a struct.
+    params: ?type = null,
+    cancellable: bool = false,
+    /// The type of the request's payload.
+    request: ?type = null,
+    /// The type of a successful result.
+    result: ?type = null,
+    /// The type of what the request acts on.
+    subject: ?type = null,
+    /// The type of the data a progress report carries.
+    progress: ?type = null,
+};
+
+pub const ErrorRoute = struct {
+    /// An error name, or `"*"` for every other error.
+    name: []const u8,
+    do: Target,
+};
+
+pub const Task = struct {
+    name: []const u8,
+    /// The operation it runs, as a concurrent request.
+    op: []const u8,
+    /// The name of a condition: the task starts only while it holds.
+    when: ?[]const u8 = null,
+};

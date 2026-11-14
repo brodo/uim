@@ -1,76 +1,213 @@
-//! The machines of sim_test.zig, as text. The build writes each as a machine
-//! file beside one copy of `types` and runs `uim-gen` on it; the test imports
-//! the generated file as `sim_<name>`.
+//! The machines of sim_test.zig, each a namespace with its `machine` and `M`, the
+//! compiled one. They share the types below.
 
-pub const Machine = struct {
-    name: []const u8,
-    text: []const u8,
+const std = @import("std");
+const uim = @import("uim");
+
+pub const State = struct {
+    ok: bool,
+    forms: Forms,
 };
 
-const head =
-    \\.format = "ui-machine/1", .start = "Home", .state = "State",
-    \\.forms = {"F": "FFields"},
-    \\.notifications = {"watcher": "Watched"},
-;
+pub const Forms = struct {
+    F: ?Form = null,
+};
 
-/// The types of every machine of the tests.
-pub const types =
-    \\$ = any
-    \\struct State { ok: bool, forms: Forms }
-    \\struct Forms { F: ?Form }
-    \\struct Form { valid: bool }
-    \\struct FFields { title: ?bytes, amend: ?bool }
-    \\struct Watched {}
-    \\struct Pick { path: bytes, deep: ?bool, depth: ?int, tags: ?[]Tag }
-    \\union Tag { a, b }
-    \\struct Percent { percent: int }
-    \\struct Why { why: bytes, again: ?Why }
-;
+pub const Form = struct {
+    valid: bool,
+};
 
-/// A main view, a dialog that runs a blocking operation, and a concurrent
-/// operation without a request. `close_when` guards the dialog's way out.
-fn planted(comptime close_when: []const u8, comptime more: []const u8) []const u8 {
-    return head ++
-        \\.views = {
-        \\  "Home": .{ .kind = "main", .actions = {"open": .{ .do = "Dlg" }, "flip": .{ .do = "Op.Flip" }} },
-        \\  "Dlg": .{ .kind = "dialog", .actions = {"run": .{ .do = "Op.Run" }, "close": .{ .do = "back"
-    ++ close_when ++
-        \\ }} },
-        \\  "Err": .{ .kind = "dialog", .actions = {"close": .{ .do = "back" }} }},
-        \\.operations = {"Op.Run": .{ .then = "back" }, "Op.Flip": .{ .mode = "concurrent", .then = "stay" }},
-        \\.errors = {"*": "Err"}
-    ++ more;
-}
+pub const FFields = struct {
+    title: ?[]const u8 = null,
+    amend: ?bool = null,
+};
 
-const plain = planted("", "");
-const no_way_out = planted(", .when = {\"Variable\": \"$.ok\", \"BooleanEquals\": false}", "");
+pub const Watched = struct {};
 
-/// Every kind of message has something to do here: a form, payloads with
-/// values to pick, all three operation modes, cancelling and a task.
-const busy = head ++
-    \\.views = {
-    \\  "Home": .{ .kind = "main", .actions = {
-    \\    "open": .{ .do = "Dlg" }, "ask": .{ .do = "Ask" }, "flip": .{ .do = "Op.Flip" },
-    \\    "pick": .{ .do = "Op.Pick", .payload = "Pick" },
-    \\    "slow": .{ .do = "Op.Slow" }, "push": .{ .do = "Op.Push" }, "q": .{ .do = "quit" }} },
-    \\  "Dlg": .{ .kind = "dialog", .actions = {"run": .{ .do = "Op.Run" }, "close": .{ .do = "back" }} },
-    \\  "Ask": .{ .kind = "dialog", .form = "F", .actions = {
-    \\    "submit": .{ .do = "Op.Run", .validForm = true }, "cancel": .{ .do = "back" }} },
-    \\  "Err": .{ .kind = "dialog", .actions = {"close": .{ .do = "back" }} }},
-    \\.operations = {
-    \\  "Op.Run": .{ .then = "back" },
-    \\  "Op.Flip": .{ .mode = "concurrent", .then = "stay" },
-    \\  "Op.Pick": .{ .mode = "concurrent", .then = "stay" },
-    \\  "Op.Slow": .{ .then = "stay", .cancellable = true, .errors = {"E.Slow": "stay"} },
-    \\  "Op.Push": .{ .mode = "detached", .then = "stay", .cancellable = true, .progress = "Percent" },
-    \\  "Op.Bg": .{ .mode = "concurrent", .then = "stay" }},
-    \\.tasks = {"Tick": .{ .op = "Op.Bg" }},
-    \\.errors = {"*": "Err"},
-    \\.errorData = {"E.Slow": "Why"}
-;
+pub const Pick = struct {
+    path: []const u8,
+    deep: ?bool = null,
+    depth: ?i64 = null,
+    tags: ?[]const Tag = null,
+};
 
-pub const machines = [_]Machine{
-    .{ .name = "plain", .text = plain },
-    .{ .name = "no_way_out", .text = no_way_out },
-    .{ .name = "busy", .text = busy },
+pub const Tag = enum { a, b };
+
+pub const Percent = struct {
+    percent: i64,
+};
+
+pub const Why = struct {
+    why: []const u8,
+    again: ?*const Why = null,
+};
+
+pub const busy = struct {
+    pub const machine: uim.Machine = .{
+        .start = .to("Home"),
+        .state = State,
+        .conditions = conditions,
+        .errors = &.{.{ .name = "*", .do = .to("Err") }},
+        .error_data = &.{.{ .name = "E.Slow", .type = Why }},
+        .notifications = &.{.{ .name = "watcher", .type = Watched }},
+        .forms = &.{.{ .name = "F", .type = FFields }},
+        .views = &.{
+            .{
+                .name = "Home",
+                .kind = .main,
+                .actions = &.{
+                    .{ .name = "open", .do = .to("Dlg") },
+                    .{ .name = "ask", .do = .to("Ask") },
+                    .{ .name = "flip", .do = .to("Op.Flip") },
+                    .{ .name = "pick", .do = .to("Op.Pick"), .payload = Pick },
+                    .{ .name = "slow", .do = .to("Op.Slow") },
+                    .{ .name = "push", .do = .to("Op.Push") },
+                    .{ .name = "q", .do = .quit },
+                },
+            },
+            .{
+                .name = "Dlg",
+                .kind = .dialog,
+                .actions = &.{
+                    .{ .name = "run", .do = .to("Op.Run") },
+                    .{ .name = "close", .do = .back },
+                },
+            },
+            .{
+                .name = "Ask",
+                .kind = .dialog,
+                .form = "F",
+                .actions = &.{
+                    .{ .name = "submit", .do = .to("Op.Run"), .valid_form = true },
+                    .{ .name = "cancel", .do = .back },
+                },
+            },
+            .{
+                .name = "Err",
+                .kind = .dialog,
+                .actions = &.{
+                    .{ .name = "close", .do = .back },
+                },
+            },
+        },
+        .operations = &.{
+            .{ .name = "Op.Run", .then = .back },
+            .{ .name = "Op.Flip", .then = .stay, .mode = .concurrent },
+            .{ .name = "Op.Pick", .then = .stay, .mode = .concurrent },
+            .{ .name = "Op.Slow", .then = .stay, .errors = &.{.{ .name = "E.Slow", .do = .stay }}, .cancellable = true },
+            .{ .name = "Op.Push", .then = .stay, .mode = .detached, .cancellable = true, .progress = Percent },
+            .{ .name = "Op.Bg", .then = .stay, .mode = .concurrent },
+        },
+        .tasks = &.{
+            .{ .name = "Tick", .op = "Op.Bg" },
+        },
+    };
+
+    pub const M = uim.Compiled(machine);
+    const View = M.View;
+    const ViewParams = M.ViewParams;
+    const Context = M.Context;
+    const Payload = M.Payload;
+
+    pub const conditions = struct {};
+};
+
+pub const no_way_out = struct {
+    pub const machine: uim.Machine = .{
+        .start = .to("Home"),
+        .state = State,
+        .conditions = conditions,
+        .errors = &.{.{ .name = "*", .do = .to("Err") }},
+        .notifications = &.{.{ .name = "watcher", .type = Watched }},
+        .forms = &.{.{ .name = "F", .type = FFields }},
+        .views = &.{
+            .{
+                .name = "Home",
+                .kind = .main,
+                .actions = &.{
+                    .{ .name = "open", .do = .to("Dlg") },
+                    .{ .name = "flip", .do = .to("Op.Flip") },
+                },
+            },
+            .{
+                .name = "Dlg",
+                .kind = .dialog,
+                .actions = &.{
+                    .{ .name = "run", .do = .to("Op.Run") },
+                    .{ .name = "close", .do = .back, .when = "notOk" },
+                },
+            },
+            .{
+                .name = "Err",
+                .kind = .dialog,
+                .actions = &.{
+                    .{ .name = "close", .do = .back },
+                },
+            },
+        },
+        .operations = &.{
+            .{ .name = "Op.Run", .then = .back },
+            .{ .name = "Op.Flip", .then = .stay, .mode = .concurrent },
+        },
+    };
+
+    pub const M = uim.Compiled(machine);
+    const View = M.View;
+    const ViewParams = M.ViewParams;
+    const Context = M.Context;
+    const Payload = M.Payload;
+
+    pub const conditions = struct {
+        pub fn notOk(s: *const State) bool {
+            return !s.ok;
+        }
+    };
+};
+
+pub const plain = struct {
+    pub const machine: uim.Machine = .{
+        .start = .to("Home"),
+        .state = State,
+        .conditions = conditions,
+        .errors = &.{.{ .name = "*", .do = .to("Err") }},
+        .notifications = &.{.{ .name = "watcher", .type = Watched }},
+        .forms = &.{.{ .name = "F", .type = FFields }},
+        .views = &.{
+            .{
+                .name = "Home",
+                .kind = .main,
+                .actions = &.{
+                    .{ .name = "open", .do = .to("Dlg") },
+                    .{ .name = "flip", .do = .to("Op.Flip") },
+                },
+            },
+            .{
+                .name = "Dlg",
+                .kind = .dialog,
+                .actions = &.{
+                    .{ .name = "run", .do = .to("Op.Run") },
+                    .{ .name = "close", .do = .back },
+                },
+            },
+            .{
+                .name = "Err",
+                .kind = .dialog,
+                .actions = &.{
+                    .{ .name = "close", .do = .back },
+                },
+            },
+        },
+        .operations = &.{
+            .{ .name = "Op.Run", .then = .back },
+            .{ .name = "Op.Flip", .then = .stay, .mode = .concurrent },
+        },
+    };
+
+    pub const M = uim.Compiled(machine);
+    const View = M.View;
+    const ViewParams = M.ViewParams;
+    const Context = M.Context;
+    const Payload = M.Payload;
+
+    pub const conditions = struct {};
 };

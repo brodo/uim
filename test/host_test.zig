@@ -6,11 +6,13 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const uim = @import("uim");
-const g = @import("host_machine");
+const types = @import("host_machine.zig");
+const g = types.M;
 const Rt = uim.Runtime(g);
 const Host = uim.Host(g);
 const Job = Host.Job;
 const abi = uim.abi;
+const Held = uim.cabi.Held;
 const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
 const expectEqualStrings = std.testing.expectEqualStrings;
@@ -23,7 +25,7 @@ const Core = struct {
     progress: i64 = 0,
     external: i64 = 0,
 
-    pub fn state(_: *Core, _: Allocator) !g.types.State {
+    pub fn state(_: *Core, _: Allocator) !types.State {
         return .{};
     }
 
@@ -70,7 +72,7 @@ const Core = struct {
     /// The last three outcomes, and how many there were.
     pub fn viewModel(c: *Core, a: Allocator, frame: Rt.Frame) !g.ViewModel {
         const items = c.applied.items;
-        const model: g.types.Model = .{
+        const model: types.Model = .{
             .last = try a.dupe([]const u8, items[items.len -| 3..]),
             .settled = @intCast(items.len),
             .progress = c.progress,
@@ -157,11 +159,11 @@ fn describe(w: *Io.Writer, event: *const abi.Event) Io.Writer.Error!void {
                 try s.endObject();
             } else try s.write(null);
             try s.objectField("viewModel");
-            const model: *const g.c.Model = @ptrCast(@alignCast(shown.view_model.?));
+            const model: *const Held(types.Model) = @ptrCast(@alignCast(shown.view_model.?));
             try s.beginObject();
             try s.objectField("last");
             try s.beginArray();
-            if (model.last_len != 0) for (model.last.?[0..model.last_len]) |line| try s.write(std.mem.span(line.?));
+            for (uim.cabi.itemsOf(types.Model, "last", model)) |line| try s.write(std.mem.span(line.?));
             try s.endArray();
             try s.objectField("settled");
             try s.write(model.settled);
@@ -717,9 +719,9 @@ fn cEvent(ctx: ?*anyopaque, event: *const abi.Event) callconv(.c) void {
 
 fn cEffect(ctx: ?*anyopaque, id: u64, op_id: u32, payload: abi.Shaped, subject: abi.Shaped) callconv(.c) void {
     const r: *Recorder = @ptrCast(@alignCast(ctx.?));
-    const about: *const g.c.Subject = @ptrCast(@alignCast(subject.?));
+    const about: *const Held(types.Subject) = @ptrCast(@alignCast(subject.?));
     expectEqualStrings("/repo", std.mem.span(about.repo.?)) catch @panic("wrong subject");
-    const request: *const g.c.N = @ptrCast(@alignCast(payload.?));
+    const request: *const Held(types.N) = @ptrCast(@alignCast(payload.?));
     r.addEffect(id, g.machine.operations[op_id].name, nText(r.gpa, if (request.has_n != 0) request.n else null));
 }
 
@@ -728,7 +730,7 @@ fn opId(name: []const u8) u32 {
     return @backingInt(std.meta.stringToEnum(g.Operation, name).?);
 }
 
-fn numbered(value: i64) g.c.N {
+fn numbered(value: i64) Held(types.N) {
     return .{ .has_n = 1, .n = value };
 }
 
@@ -766,7 +768,7 @@ test "the C ABI: a session through the exported functions" {
 
     const rows = C.slice(core, 3, @backingInt(g.List.rows), 1, 3).?;
     try expectEqual(3, rows.items_len);
-    const items: [*]const g.c.Row = @ptrCast(@alignCast(rows.items.?));
+    const items: [*]const Held(types.Row) = @ptrCast(@alignCast(rows.items.?));
     try expectEqual(.{ 1, 2, 3 }, .{ items[0].n, items[1].n, items[2].n });
     C.free(core, rows);
     try expectEqual(null, C.slice(core, 1, @backingInt(g.List.rows), 1, 3));
@@ -825,7 +827,7 @@ test "the C ABI: a session through the exported functions" {
 
     // An outcome the core can't read fails the effect.
     var revision: u64 = 7;
-    const busy: abi.OpError = .{ .name = "Clipboard.Busy", .error_id = 1, .data = &g.c.Subject{ .repo = "\xff" } };
+    const busy: abi.OpError = .{ .name = "Clipboard.Busy", .error_id = 1, .data = &Held(types.Subject){ .repo = "\xff" } };
     const unreadable = [_]struct { u32, ?*const abi.Outcome, []const u8 }{
         .{ opId("Op.Copy"), null, "resolved without an outcome" },
         .{ 99, &.{}, "resolved with an unknown operation id" },
@@ -922,7 +924,7 @@ fn inFlight(
     return .{ .id = id, .op = op, .mode = mode, .task = task, .cancellable = cancellable, .cancelling = cancelling };
 }
 
-fn modelOf(shown: *const abi.Shown) *const g.c.Model {
+fn modelOf(shown: *const abi.Shown) *const Held(types.Model) {
     return @ptrCast(@alignCast(shown.view_model.?));
 }
 
@@ -956,7 +958,7 @@ test "a shown event as a struct: strings, arrays, and what can be absent" {
     try expectEqual(abi.Kind.dialog, shown.kind);
     try expectEqual(@backingInt(g.View.Err), shown.view_id);
     try expectEqual(null, shown.params); // a view without a params type
-    try expectEqualStrings("a\"b", std.mem.span(modelOf(shown).last.?[0].?));
+    try expectEqualStrings("a\"b", std.mem.span(uim.cabi.itemsOf(types.Model, "last", modelOf(shown))[0].?));
     try expectEqual(3, modelOf(shown).settled);
     try expectEqual(2, shown.stack_len);
     try expectEqual(home, shown.stack[0]);

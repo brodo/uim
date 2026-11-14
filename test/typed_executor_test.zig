@@ -9,8 +9,9 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const uim = @import("uim");
 const m = uim.machine;
-const g = @import("typed_machine");
-const t = g.types;
+const types = @import("typed_machine.zig");
+const g = types.M;
+const t = types;
 const Rt = uim.Runtime(g);
 const Host = uim.Host(g);
 const Job = Host.Job;
@@ -20,58 +21,21 @@ const expectEqualStrings = std.testing.expectEqualStrings;
 
 // ---- the types ----
 
-fn hasDefault(comptime T: type, comptime field: []const u8) bool {
-    const s = @typeInfo(T).@"struct";
-    inline for (s.field_names, s.field_attrs) |name, attrs| {
-        if (comptime std.mem.eql(u8, name, field)) return attrs.default_value_ptr != null;
-    }
-    @compileError("no field " ++ field);
-}
-
-test "a request, a result and error data are Zig structs, named as the C structs are" {
+test "a request, a result and error data are the types the machine names, or void" {
     try expectEqual(t.Pick, @FieldType(g.Request, "Op.Pick"));
     try expectEqual(t.Found, @FieldType(g.Result, "Op.Pick"));
     try expectEqual(t.Pick, @FieldType(g.Result, "Op.Run"));
-    try expectEqual(t.Path, @FieldType(g.Failure, "Pick.Conflict"));
-    inline for (.{ "Pick", "Item", "Path", "Found" }) |name| {
-        const c_struct = @field(g.c, name);
-        const zig_struct = @field(t, name);
-        try expectEqual(c_struct, zig_struct.C);
-        inline for (@typeInfo(zig_struct).@"struct".field_names) |field| try expect(@hasField(c_struct, field));
-    }
-
-    // `T`, and `?T`, which may be left out.
-    try expectEqual(i64, @FieldType(t.Pick, "count"));
-    try expect(!hasDefault(t.Pick, "count"));
-    try expectEqual(?f64, @FieldType(t.Pick, "ratio"));
-    try expect(hasDefault(t.Pick, "ratio"));
-    try expectEqual(?[]const u8, @FieldType(t.Pick, "note"));
-    try expectEqual(?t.Speed, @FieldType(t.Pick, "mode"));
-    try expect(@hasField(t.Speed, "very_slow"));
-    try expectEqual(?[]const t.Item, @FieldType(t.Pick, "items"));
-    try expectEqual([]const []const u8, @FieldType(t.Item, "tags"));
-    try expectEqual(?t.Where, @FieldType(t.Pick, "where"));
-    try expectEqual([]const t.Item, @FieldType(t.Found, "items"));
-
-    // Every type, also those only views and actions use.
-    try expect(@hasDecl(t, "Sure"));
-    try expect(@hasDecl(t, "Model"));
-}
-
-test "maps, types that hold themselves, unions and no type" {
     try expectEqual(t.Loose, @FieldType(g.Request, "Op.Loose"));
-    try expectEqual(?[]const m.Entry([]const u8), @FieldType(t.Loose, "labels"));
     try expectEqual(t.Tree, @FieldType(g.Result, "Op.Loose"));
-    try expectEqual(?[]const t.Tree, @FieldType(t.Tree, "children"));
-    try expectEqual(?*const t.Chain, @FieldType(t.Chain, "next"));
     try expectEqual(void, @FieldType(g.Request, "Op.Plain"));
     try expectEqual(void, @FieldType(g.Result, "Op.Plain"));
+    try expectEqual(t.Path, @FieldType(g.Failure, "Pick.Conflict"));
     try expectEqual(t.Oddity, @FieldType(g.Failure, "Pick.Odd"));
 }
 
 // ---- executors through a host ----
 
-/// Runs `Op.Pick` on the generated types.
+/// Runs `Op.Pick` on the machine's types.
 const Picker = struct {
     pub fn run(_: *Picker, job: *Job, request: t.Pick) !t.Found {
         if (request.where) |where| if (where.x < 0)
@@ -80,7 +44,7 @@ const Picker = struct {
         const items = request.items orelse &.{};
         return .{
             .items = items,
-            .total = request.count * @as(i64, @intCast(items.len)),
+            .total = @as(u64, @intCast(request.count)) * items.len,
             .mode = if (request.mode) |mode| switch (mode) {
                 .fast => .fast,
                 .slow, .very_slow => .slow,
@@ -315,7 +279,7 @@ test "a typed error carries its data struct; an error without declared data has 
 test "a typed executor takes a map and returns a type that holds itself" {
     const f = try Fixture.create();
     defer f.destroy();
-    const labels: []const m.Entry([]const u8) = &.{
+    const labels: []const t.Label = &.{
         .{ .key = "a", .value = "flat" },
         .{ .key = "b", .value = "deep" },
     };

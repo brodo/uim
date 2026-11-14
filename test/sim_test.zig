@@ -1,14 +1,15 @@
 //! Simulation: random sessions on small machines, and planted bugs that the
 //! simulator must find. The
-//! machines are in sim_machines.zig; the build generates them.
+//! machines are in sim_machines.zig.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const uim = @import("uim");
+const machines = @import("sim_machines.zig");
 const sim = uim.sim;
-const plain = @import("sim_plain");
-const no_way_out = @import("sim_no_way_out");
-const busy = @import("sim_busy");
+const plain = machines.plain.M;
+const no_way_out = machines.no_way_out.M;
+const busy = machines.busy.M;
 const gpa = std.testing.allocator;
 const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
@@ -53,7 +54,7 @@ fn Core(comptime M: type) type {
 
         // ---- the app core ----
 
-        pub fn state(c: *Self, _: Allocator) !M.types.State {
+        pub fn state(c: *Self, _: Allocator) !M.State {
             return .{ .ok = c.ok, .forms = .{ .F = .{ .valid = c.title.len != 0 } } };
         }
 

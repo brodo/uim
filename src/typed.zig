@@ -1,4 +1,4 @@
-//! Helpers for the Zig values of the types `uim-gen` writes (gen_zig.zig):
+//! Helpers for the Zig values of the types of a machine:
 //! a deep copy, and taking the fields of one struct from another by name,
 //! which is how a view's params and an operation's request come out of a
 //! `Context`.
@@ -6,7 +6,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
-/// A deep copy of `x`, a value of the types `uim-gen` writes, in `arena`.
+/// A deep copy of `x`, a value of the types of a machine, in `arena`.
 pub fn clone(arena: Allocator, x: anytype) Allocator.Error!@TypeOf(x) {
     const T = @TypeOf(x);
     switch (@typeInfo(T)) {
@@ -53,7 +53,7 @@ fn impossible(comptime T: type) bool {
     };
 }
 
-/// Are `a` and `b`, values of the types `uim-gen` writes, the same all the way down?
+/// Are `a` and `b`, values of the types of a machine, the same all the way down?
 pub fn eql(a: anytype, b: @TypeOf(a)) bool {
     const T = @TypeOf(a);
     switch (@typeInfo(T)) {
@@ -88,7 +88,7 @@ pub fn eql(a: anytype, b: @TypeOf(a)) bool {
     }
 }
 
-/// A value of `T`, a type `uim-gen` writes, with nothing in it: the empty
+/// A value of `T`, a type of a machine, with nothing in it: the empty
 /// string, 0, false, the first case of a union, an empty list or map, and
 /// null where a value may be absent.
 pub fn blank(comptime T: type) T {
