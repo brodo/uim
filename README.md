@@ -1,24 +1,27 @@
 # uim – UI machine library in Zig
 
-The Zig side of the UI machine library ([architecture](docs/architecture.md),
-[format](docs/ui-machine-format.md)). It needs Zig 0.17.1.
+The UI machine library ([architecture](docs/architecture.md),
+[format](docs/ui-machine-format.md)). It needs Zig 0.17.1 and has no dependencies.
 
-The module `uim`, which an app links. It doesn't read Ziggy:
+The module `uim`, which an app links:
 
-- `src/machine.zig`: The tables a machine compiles into: `Machine`, `View`, `List`, `Action`,
-  `Route`, `Operation`, `Task`, `Invariant`, `Notification`, `Target`, `Schema` and `TypeDef`.
-  They hold what the runtime, the C ABI and the simulator index: names, kinds, targets, modes,
-  error routes, and for each value the index of its type
-- `src/runtime.zig`: `Runtime(M)`, which runs the machine of a generated file `M` against an
-  `App` on the Zig types of that file (format section 10); `App.of(&impl)` wraps the project's
-  hooks
-- `src/condition.zig`: `compare`, which the generated conditions call on values of the machine's
-  Zig types, and `Test`, what a comparison compares with
-- `src/typed.zig`: `pick` and `merge`, which copy fields by name between values of those types
-  and a `Context`; `clone`, a deep copy of one; `eql`, which compares two; `blank`, one with
-  nothing in it
-- `src/cabi.zig`: Copies a value between its Zig type and its C struct: `read` checks what C can
-  get wrong, `write` allocates in an arena
+- `src/def.zig`: A machine as its author writes it: `Machine` (also `uim.Machine`), `View`,
+  `Action`, `Route`, `Operation`, `Task`, `Target` and the rest of the format, as Zig data
+- `src/compile.zig`: `Compiled(machine)`, which builds at compile time what the rest runs a
+  machine on: the enums of its names, `Context`, `Payload`, the unions of the hooks, the
+  tables, and the dispatch of its conditions
+- `src/check.zig`: The checks Zig's compiler doesn't make, run at compile time: the parts fit,
+  reachability, detached operations and required params
+- `src/machine.zig`: The tables a machine compiles into: `Tables`, `View`, `Action`, `Route`,
+  `Operation`, `Task` and `Target`. They hold what the runtime, the C ABI and the simulator
+  index: names, kinds, targets, modes and error routes
+- `src/runtime.zig`: `Runtime(M)`, which runs the compiled machine `M` against an `App` on the
+  Zig types of that machine (format section 10); `App.of(&impl)` wraps the project's hooks
+- `src/typed.zig`: `pick`, `merge` and `clear`, which copy fields by name between values of a
+  machine's types and a `Context`; `clone`, a deep copy of one; `eql`, which compares two;
+  `blank`, one with nothing in it
+- `src/cabi.zig`: `Held(T)`, the C struct of a type, built at compile time; `read` and `write`
+  copy a value between its Zig type and its C struct, and `read` checks what C can get wrong
 - `src/host.zig`: `Host(M)`, the core thread of a `Runtime(M)`: a mailbox for messages from any
   thread, callbacks for events and shell effects, `Executor`s on the threads of an `Io`, and
   timers for tasks
@@ -27,120 +30,136 @@ The module `uim`, which an app links. It doesn't read Ziggy:
 - `src/sim.zig`: `Simulation(M)`, the simulator of a `Runtime(M)`: its `Simulator` sends random
   messages from one seed and checks invariants after each; `World.of(&impl)` wraps what the
   project tells it; `simulate`, `replay` and `shrink`
+- `src/header.zig`: `write`, which writes the C header of a compiled machine's ABI from its Zig
+  types
+- `src/gen_main.zig`: `uim-gen`, a program the build compiles for one machine to write that
+  header
 
-The compiler, which `uim-gen` runs. Only it reads Ziggy:
+The tests, each on machines written in Zig beside it:
 
-- `src/compiler/machine.zig`: The compiler's form of a machine, which the loader fills and the
-  checker and the generators read: what the tables hold, and the fields and doc comments of the
-  types, the trees of the conditions and the constants of each action (ADR 0033); and `Value`,
-  the tree a machine file is parsed into and the data of a constant
-- `src/compiler/load.zig`: Parses a machine file, which is [Ziggy](https://ziggy-lang.io), and its
-  types file into that form and checks it
-- `src/compiler/types.zig`: Reads a types file, which is a Ziggy schema
-- `src/compiler/check.zig`: The checks that need the whole machine: variables and their scope,
-  dropped params, reachability, detached operations, and required params and their types
-- `src/compiler/gen.zig`: Writes a loaded machine as Zig source with one `machine` value (the
-  tables), the enums `View`, `Route`, `Operation`, `Task`, `Invariant`, `Action` and `Form`, the machine's Zig
-  types and its conditions as Zig code; writes the C header of a machine's ABI
-- `src/compiler/gen_c.zig`: Plans the C struct of every type of a machine, and writes them as Zig
-  `extern struct`s (the namespace `c`) and as the C header
-- `src/compiler/gen_zig.zig`: Writes the types of a machine as Zig types (`types`), its errors
-  with data (`Failure`), `Context`, `Payload` and the unions of the hooks
-- `src/compiler/main.zig`: `uim-gen`, the command-line front end
+- `test/compile_test.zig`: What `Compiled` builds for `test/places_machine.zig`: the enums, the
+  tables, `Context`, `Payload`, the unions of the hooks, the constants of actions, and its
+  conditions in every place one stands
+- `test/check_test.zig`: Machines with one mistake each, and the problem the compilation would
+  fail with; machines close to a mistake that are accepted
+- `test/runtime_test.zig`: The runtime's behaviour on the machines of
+  `test/runtime_machines.zig`
+- `test/sim_test.zig`: Random sessions on the machines of `test/sim_machines.zig`, and planted
+  bugs the simulator must find
+- `test/host_test.zig`: The host and the C ABI on `test/host_machine.zig`: messages from many
+  threads, executors, shell effects, cancelling, timers, queries and the event structs
+- `test/typed_test.zig`: `test/typed_machine.zig` through its C header, as a C compiler reads
+  it: the layout of every struct, the constants, the tables of names, and a session
+- `test/typed_executor_test.zig`: Typed executors of that machine through a host
+- `test/oom_test.zig`: A session of the runtime on `test/oom_machine.zig` in which each
+  allocation fails once
+- `build.zig`: Builds the module `uim` and the tests; `addMachineHeader` writes the C header of
+  a machine in the build of a project that uses the package
 
-The tests:
+## A machine
 
-- `test/load_test.zig`: What the loader checks: machines with one mistake each, and the problem
-  reported for it
-- `test/check_test.zig`: The same for the checks that need the whole machine, with machines
-  close to a mistake that are accepted
-- `test/gen_c_test.zig`: The C struct of every kind of field, what the header says about each
-  value, and the names it refuses
-- `test/compiler_oom_test.zig`: The loader, the generator and the header with each allocation
-  failing once
-- `test/runtime_test.zig`: Runtime behaviour on the machines in `test/runtime_machines.zig`,
-  which the build generates; the test acts as the host and resolves requests. Also what the types
-  can't hold, such as the result of another operation, and a machine with nothing but views
-- `test/oom_test.zig`: A session of the runtime on the machine in `test/oom.ziggy`, with each
-  allocation failing once
-- `test/sim_test.zig`: Random sessions on the machines in `test/sim_machines.zig`, which the
-  build generates, and planted bugs the simulator must find
-- `test/host_test.zig`: The host and the C ABI on real threads, on the machine in
-  `test/host.ziggy`: executors, shell effects, cancelling, timers, queries, and messages from many
-  threads at once; the event structs
-- `test/typed_test.zig`: Values as structs and back on the machine in `test/typed.ziggy`, the
-  header of that machine compared with the Zig structs, and sessions through the header: with
-  the shell and an executor running operations; view models, windows of a list, notifications
-  and form edits as structs; what the core refuses to read; and running out of memory
-- `test/typed_executor_test.zig`: The Zig types of the same machine, and typed executors on them
-  through a host: requests, results, typed errors, maps, a type that holds itself, and operations
-  without a type
-- `test/generated_test.zig`: The generated code of the machine in `test/generated.ziggy`: its
-  conditions in every place one stands, `Context`, `Payload`, the constants of actions, the
-  unions of the hooks, and params taken from a context
-- `build.zig`: Builds the module `uim` and `uim-gen`; `addMachine` compiles a machine file in the
-  build of a project that uses the package, `addMachineHeader` writes the C header of its ABI
-  there, and
-  `addMachineFmt` lays it and its types file out with `ziggy fmt`
+A machine is a Zig file. It declares its types, the machine and its conditions, and compiles
+it:
 
-`uim-gen <machine.ziggy> <out.zig>` writes a machine as one Zig file, which imports `uim`. It
-reads the types file beside the machine file, `<machine.ziggy>-schema` (format section 1.2).
-Indices in the tables follow the enums, so `@backingInt(View.ChangesView)` is that view's index in
-`machine.views`. `machine.types` names the types, and a `Schema` is the index of a type there.
-The tables hold no condition and no field of a type: the conditions are the functions of
-`conditions`, and the types the Zig types of `types`. The C struct of each struct is in the
-file's namespace `c`, and the Zig type names it as `C`. The tables hold no JSON.
+```zig
+const uim = @import("uim");
 
-The loader runs every check of the format (section 9), so `uim-gen` refuses a machine that has
-one of those problems and prints all it found as `file: location: message`. The checks come in
-steps, and each step only runs on a machine without problems so far:
+pub const State = struct { account: Account, notebook: Notebook, forms: Forms };
+pub const NoteId = struct { id: []const u8 };
 
-1. What a well-formed table needs: the structure of the file, name patterns, unique names,
-   targets, conditions, forms, `then` only after an operation, `validForm` only with a form,
-   `requires.otherwise`, task operations, the types file and the types the machine names, the
-   names the runtime reserves in the live state (`view`, `params`, `payload`, `error`), and
-   error data for the errors the runtime and the host raise themselves.
-   Together with these: every variable of a condition is in the state's type or available where
-   the condition stands, and an action only clears params its view declares.
+pub const machine: uim.Machine = .{
+    .start = .to("Op.LoadAppState"),
+    .state = State,
+    .conditions = conditions,
+    .views = &.{
+        .{ .name = "NotesView", .kind = .main, .actions = &.{
+            .{ .name = "notes.item.select", .do = .to("Op.LoadNote"), .when = "isOpen", .payload = NoteId },
+        } },
+    },
+    .operations = &.{
+        .{ .name = "Op.LoadAppState", .then = .to("NotesView") },
+        .{ .name = "Op.LoadNote", .then = .stay, .mode = .concurrent, .params = NoteId },
+    },
+};
+
+pub const M = uim.Compiled(machine);
+
+pub const conditions = struct {
+    pub fn isOpen(s: *const State) bool {
+        return s.notebook.isOpen;
+    }
+};
+```
+
+`uim.Compiled(machine)` is what `Runtime`, `Host`, `abi.Abi` and `sim.Simulation` take. It
+declares:
+
+- `State`, and the enums `View`, `Route`, `Operation`, `Task`, `Action`, `Form`,
+  `NotificationKind` and `List`. Their values are the indices of the tables, so
+  `@backingInt(View.NotesView)` is that view's index in `machine.views`.
+- `machine`, the tables, and `definition`, the machine as written.
+- `Failure`, a union of the errors with declared data.
+- `Context`: a `?T` field for every param and payload field name (ADR 0025). `Payload`: a union
+  with a case for every type an action names as its payload, called as the type, and `none`
+  (ADR 0031). `actionConstants(view, action)` is an action's constant `params` as a `Context`.
+- The unions the hooks of the app core and the executors take: `ViewParams` and `ViewModel`
+  (`union(View)`), `OpParams`, `Request`, `Result`, `Subject` and `Progress`
+  (`union(Operation)`), `Fields` (`union(Form)`), `Notification` (over `NotificationKind`) and
+  `Item` (over `List`). A case without a type is `void`.
+- `conditions`: `when(view, action, cx)`, `requires(view, cx)`, `routeCase(route, case, cx)`
+  and `taskWhen(task, cx)` call the condition a place names with what it reads from `cx`. A
+  place without a condition holds. The runtime calls them.
+- `crossing`: the types of the values that cross the C ABI.
+- `problem`: what is wrong with the machine, or null.
+
+A machine with a problem doesn't compile: the first one is a compile error such as
+`views.Home.actions.open: reaches Item without its required params: id`. The checks (format
+section 9):
+
+1. The parts fit: names are defined once, the conditions the machine names exist, forms are
+   those of the state, `then` follows an operation, a view that is not a main view can be left,
+   and a `requires` leads to a view.
 2. Every view, route and operation can be reached from `start` or a task.
 3. A detached operation doesn't continue with a blocking or detached one, and its error routes
    don't close a view.
-4. Every param and payload field of the same name has the same type, and so do the items of every
-   list of the same name; every required param is supplied on every way to a view or operation,
-   and every constant fits the param it reaches.
+4. Every required param is supplied on every way to a view or operation, and an action only
+   clears params its view declares.
+
+Zig's compiler makes the others: a target, a type and a field that don't exist, a constant that
+doesn't fit its param, two params of one name with two types, and a condition that reads what
+isn't there.
 
 ## Runtime
 
-`Runtime(M)` is the runtime for the file `uim-gen` wrote for a machine, `M`. It has the API of
-format section 10 in Zig names: `start`, `send`, `edit`, `resolve`, `progress`, `cancel`,
-`notify`, `refresh`, `startTask`, `takeStarted`, `slice`, `availableActions`, `isAvailable`,
-`isInFlight` and `violatedInvariants`. It is pure and single-threaded; the host runs the
+`Runtime(M)` is the runtime of a compiled machine `M`. It has the API of format section 10 in
+Zig names: `start`, `send`, `edit`, `resolve`, `progress`, `cancel`, `notify`, `refresh`,
+`startTask`, `takeStarted`, `slice`, `availableActions`, `isAvailable` and `isInFlight`. It is pure and single-threaded; the host runs the
 requests it hands out and reports back with `resolve`.
 
 ```zig
-const g = @import("app_machine");
-const R = uim.Runtime(g);
+const M = @import("machine.zig").M;
+const R = uim.Runtime(M);
 const rt = try R.create(gpa, R.App.of(&app));
-const ev = try rt.send(.@"note.open", .{ .id = "n1" }, revision);
+const ev = try rt.send(.@"notes.item.select", .{ .NoteId = .{ .id = "n1" } }, revision);
 ```
 
-- **Names** are the enums of the file: a view is a `M.View`, an action a `M.Action`, an operation
+- **Names** are the enums of the machine: a view is a `M.View`, an action a `M.Action`, an operation
   a `M.Operation`, a task a `M.Task`, a list a `M.List`. `Rejected.action` stays text, since it
   also names an edit (`edit:<form>`), a progress report (`progress:<operation>`) and a task
   (`task:<task>`). Error names stay text too.
-- **Values** are the unions of the file. A `Frame` holds a `M.ViewParams`, an `OpCall` a
+- **Values** are the unions of the machine. A `Frame` holds a `M.ViewParams`, an `OpCall` a
   `M.OpParams` and the action's `M.Payload`, a `Request` a `M.Request` and a `M.Subject`, an
   `Outcome` a `M.Result`, and a `Shown` the view's `M.ViewParams` and `M.ViewModel`. `edit` takes a
   `M.Fields`, `notify` a `M.Notification`, `progress` a `M.Progress`, and `slice` returns
-  `[]const M.Item`. `State` is the struct `state` names.
+  `[]const M.Item`. `State` is the type `state` names.
 - **Payloads.** `send` takes a `M.Payload`: a union with a case for every type an action names
   as its payload, and `none` for an action without one, e.g. `.{ .NoteId = .{ .id = "n1" } }`.
   A payload whose case isn't the type the action declares in the top view is `rejected`; nothing
   is checked per field. An app core that reads `call.payload` switches on its case.
-- **The context** of an action is a `M.Context`: the top view's params without the dropped ones,
-  then the action's constants, then the payload. A view and an operation take the fields they
-  declare from it. A route reads `$.payload` from the payload alone: `$.payload.x` is `x` of
-  whichever case the payload is, and nothing in a case without it.
+- **The context** of an action is a `M.Context`: the top view's params without those a null
+  constant clears, then the action's constants, then the payload. A view and an operation take
+  the fields they declare from it. A route's condition gets the payload apart from it, as the
+  `M.Payload` it was sent as.
 - **The app core.** `App.of(&impl)` takes any type and uses the hooks it declares: `state`,
   `prepare`, `subject`, `apply`, `applyError`, `onProgress`, `viewModel`, `slice`, `edit`,
   `onOpen`, `onClose`, `onExternal`. It needs `state`. It needs `prepare`, `subject` or
@@ -152,10 +171,10 @@ const ev = try rt.send(.@"note.open", .{ .id = "n1" }, revision);
   can return the case of another one. The request `prepare` built or the result a request was
   resolved with is then the error `Internal` of the operation. A view model, a subject or an item
   of a list fails the machine. Progress data is `rejected`. Nothing else is checked at run time.
-- **Error data.** An `OpError` holds a `?M.Failure`. An error whose name `errorData` declares must
+- **Error data.** An `OpError` holds a `?M.Failure`. An error whose name `error_data` declares must
   carry the data of that name; otherwise it becomes `Internal`. An error with another name carries
   none.
-- **Conditions** are the functions of `M.conditions`.
+- **Conditions** are the functions the machine names, called through `M.conditions`.
 - **A machine without operations** has no value of `M.Operation`, so it has no call and no request.
 - **Memory.** An `Event` and what it points to stay valid until the next call that changes the
   runtime. Values passed to a hook are valid during the hook; values a hook returns are allocated
@@ -197,9 +216,9 @@ fail or cancel them later.
   failures of held requests in any order, progress, cancelling, tasks and changes from outside. It
   also sends what a correct shell wouldn't (an unavailable action, a stale revision, a payload
   of another type than the action's) and checks that those are rejected and change nothing.
-- **Values.** A value is made from its Zig type: a string is `"sample"`, a number 0 to 5, a
-  union any case, a list or a map one to three items, a `?T` there or not, and a struct that
-  holds itself ends after a few levels.
+- **Values.** A value is made from its Zig type: a string is `"sample"`, a number 0 to 5, an
+  enum any case, a list one to three items, a `?T` there or not, and a struct that holds itself
+  ends after a few levels.
 - **Invariants.** The generic ones are built in: an available action is never rejected, the
   machine never fails, no operation ends in `Internal`, the stack is one main view with others on
   top, every other view can be left, an open view's form is published, a request in flight is
@@ -271,8 +290,8 @@ thread, also from inside a callback.
 ## C ABI
 
 `abi.Abi(Project)` has the same messages as C functions, and `abi.exportAll(Project, "app")`
-exports them as `app_create`, `app_send` and so on. `Project` declares `machine`, the generated
-file, `create(gpa, io)`, `destroy`, `app`, and optionally `routes`, `timers` and `allocator`.
+exports them as `app_create`, `app_send` and so on. `Project` declares `machine`, the compiled
+machine, `create(gpa, io)`, `destroy`, `app`, and optionally `routes`, `timers` and `allocator`.
 [Architecture section 6.5](docs/architecture.md#65-c-abi) describes the ABI from the shell's side.
 
 - **Events** are `extern struct`s: an `Event` with a `type` and a pointer to a `Shown`, a
@@ -280,13 +299,13 @@ file, `create(gpa, io)`, `destroy`, `app`, and optionally `routes`, `timers` and
   enum is a `u32` and a flag a `u8`.
 - **Values with a type** (the params and the view model of a view, the items of its lists, the
   payload of an action, the payload, the subject and the result of an effect, the data of an
-  error that `errorData` declares, the data of a notification and the fields of a form) are a
-  `Shaped`, a `?*const anyopaque`: a pointer to the C struct of the type, to a `u32` for a union
-  without data, or null where the machine names no type or the type is a struct without fields.
+  error that `error_data` declares, the data of a notification and the fields of a form) are a
+  `Shaped`, a `?*const anyopaque`: a pointer to the C struct of the type, to a `u32` for an
+  enum, or null where the machine names no type or the type is a struct without fields.
   `Shown.view_id` and the `op_id` of the effect callback are the indices of the view and the
   operation, which say what the pointers point to; the ids of the notification kind, the form
   and the list say it for the others. `resolve` takes the `op_id` and an `Outcome`. The
-  `error_id` of an `OpError` is one more than the index of its name in `errorData`, or
+  `error_id` of an `OpError` is one more than the index of its name in `error_data`, or
   `abi.error_undeclared`, and says what its data points to.
 - **Ids.** Every function names a thing of the machine by its id, a `u32`: `send` takes the id
   of the action, `edit` that of the form, `notify` that of the kind and `slice` that of the
@@ -297,12 +316,15 @@ file, `create(gpa, io)`, `destroy`, `app`, and optionally `routes`, `timers` and
   `view_id`, which only says what the payload points to, since an action's payload type can
   differ by view: the host doesn't compare it with the top view. The revision refuses a message
   sent for another view stack, and the runtime a payload of another type than the action's.
-- **Structs.** Every struct of the types file has a C struct of its name (`src/gen_c.zig`,
-  `src/cabi.zig`). `bytes` is a `const char *`, `int` an `int64_t`, `float` a `double`, `bool` a
-  `uint8_t`, a union a `uint32_t`, and a struct the struct. `[]T` is a pointer `x` and a count
-  `x_len`. `{:}T` is a pointer to entries of a `key` and a `value`, and a count. A field of type
-  `?T` has a `has_x` flag in front of it; where `T` holds the struct itself, it is a pointer
-  that is null when absent. A struct without fields has one `uint8_t` nobody reads.
+- **Structs.** Every struct that crosses has a C struct, `cabi.Held(T)`, built at compile time
+  (`src/cabi.zig`). `[]const u8` is a `const char *`, an int of 8, 16, 32 or 64 bits the C int
+  of that width, an `f32` a `float`, an `f64` a `double`, a `bool` a `uint8_t`, an enum a
+  `uint32_t`, and a struct the struct. `[]const T` is a pointer `x` and a count `x_len`. A field
+  of type `?T` has a `has_x` flag in front of it; a `?*const T`, for a struct that holds itself,
+  is a pointer that is null when absent. A struct without fields has one `uint8_t` nobody
+  reads. Any other type, such as a `u7`, a hash map or a list of lists, is a compile error. A
+  pointer of a C struct to a struct is a `?*const anyopaque` in Zig, since a built struct can't
+  name itself; `cabi.itemsOf` and `cabi.boxOf` read one.
 - **Copies.** A value crosses with one copy in each direction. What a function is passed is
   copied into the message before it returns, and checked on the way: a string that is null or
   not UTF-8, an array that is null though its count is not 0, an enum out of range, the id of
@@ -315,18 +337,20 @@ file, `create(gpa, io)`, `destroy`, `app`, and optionally `routes`, `timers` and
   it has grown. The window `slice` returns belongs to the caller, who frees it with `free`.
 - **Inside the core** the runtime, the `App` hooks and the executors work on the Zig types.
 
-`uim-gen --header --prefix=<prefix> <machine.ziggy> <out.h>` writes the C header of that ABI:
-the functions, the event structs, `<PREFIX>_VIEW_*`, `<PREFIX>_OP_*` and `<PREFIX>_ERROR_*`
-constants for `view_id`, `op_id` and `error_id`, `<PREFIX>_ACTION_*`, `<PREFIX>_FORM_*`,
-`<PREFIX>_NOTIFICATION_*` and `<PREFIX>_LIST_*` constants for the ids `send`, `edit`, `notify`
-and `slice` take, and the structs of the machine's types, named as the types. The prefix is the one passed to `exportAll`. Next to each constant the header says
-what the view's params and view model, the operation's payload, subject and result, the
-error's data, the notification kind's data and the form's fields point to, and it lists what
-the items of each list and the payload of each action are, by view. It declares the structs of the
-types a value of the ABI uses, so not those only the state has. A field whose name C reserves,
-and two fields that need the same C name, such as `a_len` beside a list `a`, fail the
-generation. The tests read the header with `translate-c` and compare the size and the field offsets of every struct,
-and the constants, with the Zig side.
+`uim-gen --prefix=<prefix> <out.h>` writes the C header of that ABI for the machine it was
+built with: the functions, the event structs, `<PREFIX>_VIEW_*`, `<PREFIX>_OP_*` and
+`<PREFIX>_ERROR_*` constants for `view_id`, `op_id` and `error_id`, `<PREFIX>_ACTION_*`,
+`<PREFIX>_FORM_*`, `<PREFIX>_NOTIFICATION_*`, `<PREFIX>_LIST_*` and `<PREFIX>_TASK_*` constants
+for the other ids, a table of the names of each kind of id (`<prefix>_view_names` and so on),
+and the structs of the machine's types, named as the Zig types without their namespace. The
+prefix is the one passed to `exportAll`. Next to each constant the header says what the view's
+params and view model, the operation's payload, subject and result, the error's data, the
+notification kind's data and the form's fields point to, and it lists what the items of each
+list and the payload of each action are, by view. It declares the structs of the types a value
+of the ABI uses, so not those only the state has. A field whose name C reserves, and two
+things that need the same C name, are compile errors. The tests read the header with
+`translate-c` and compare the size and the field offsets of every struct, and the constants,
+with the Zig side.
 
 ## Build
 
@@ -334,66 +358,24 @@ and the constants, with the Zig side.
 cd uim; zig build test
 ```
 
-`zig build` installs `uim-gen` to `zig-out/bin`. `zig build fmt` lays out the test machine file
-with `ziggy fmt`; `zig build test` fails when it isn't laid out that way.
-
 ## Use in a project
 
-The project lists the package in its `build.zig.zon` and compiles its machine file in its
-`build.zig`:
+The project lists the package in its `build.zig.zon` and imports the module:
 
 ```zig
 const uim_dep = b.dependency("uim", .{ .target = target, .optimize = optimize });
-const machine = @import("uim").addMachine(b, uim_dep, "app_machine", b.path("ui.ziggy"));
 exe.root_module.addImport("uim", uim_dep.module("uim"));
-exe.root_module.addImport("app_machine", machine.module);
 ```
 
-`machine.module` is the generated file as a module, and `machine.source` is the file itself.
+Its machine is a file of its own source that imports `uim`, as above.
 
 `addMachineHeader` returns the C header of the ABI that `uim.abi.exportAll` exports under the
-prefix given last:
+prefix given last. The machine file declares `M`, the compiled machine; it may import `uim` and
+files beside it:
 
 ```zig
-const header = @import("uim").addMachineHeader(b, uim_dep, "app.h", b.path("ui.ziggy"), "app");
+const header = @import("uim").addMachineHeader(b, uim_dep, "app.h", b.path("src/machine.zig"), "app");
 b.getInstallStep().dependOn(&b.addInstallHeaderFile(header, "app.h").step);
 ```
 
-The generated file also holds the machine's Zig types (`src/gen_zig.zig`):
-- `types`: every struct and union of the types file, named as there. `bytes` is `[]const u8`,
-  `int` `i64`, `float` `f64`, `[]T` `[]const T`, `{:}T` `[]const uim.machine.Entry(T)`, `?T`
-  `?T = null` (`?*const T` where `T` holds the struct itself), and a union an `enum`.
-- `Failure`, a union of the errors with declared data.
-- `c`: the C struct of every struct of the types file, an `extern struct` of the same name
-  (`src/gen_c.zig`). `types.X.C` is `c.X`.
-- `Context`: a `?T` field for every param and payload field name (ADR 0025). `Payload`: a union
-  with a case for every type an action names as its payload, called as the type, and `none`
-  (ADR 0031). `actionConstants(view, action)` is an action's constant `params`
-  as a `Context`; a name no view or operation declares is left out.
-- The unions the hooks of the app core and the executors take: `ViewParams` and `ViewModel`
-  (`union(View)`), `OpParams`, `Request`, `Result`, `Subject` and `Progress`
-  (`union(Operation)`), `Fields` (`union(Form)`), `Notification` (over `NotificationKind`) and
-  `Item` (over `List`). A case without a type is `void`.
-- `conditions`: the machine's conditions as Zig code. `when(view, action, cx)`, `requires(view,
-  cx)`, `routeCase(route, case, cx)` and `taskWhen(task, cx)`
-  take where a condition stands and a `cx` with `state` and `view`, `params` where a condition may
-  read them, and `payload` and `error` in a route. A place without a condition holds. The
-  runtime calls them.
-
-Each of these reads the types file beside the machine file, and runs again when either changes.
-The machine file must be a file of the project's source tree.
-
-`addMachineFmt` lays out machine files and their types files with `ziggy fmt`, in place. With `true` as its last
-argument it changes nothing and fails when a file isn't laid out:
-
-```zig
-const files: []const std.Build.LazyPath = &.{b.path("ui.ziggy")};
-b.step("fmt", "Lay out the machine file").dependOn(@import("uim").addMachineFmt(b, uim_dep, files, false));
-test_step.dependOn(@import("uim").addMachineFmt(b, uim_dep, files, true));
-```
-
-`ziggy fmt` breaks a list or an object over lines when its last element is followed by a comma,
-like `zig fmt`.
-
-The package depends on [ziggy](https://github.com/kristoff-it/ziggy) 0.3.0, which the loader
-parses machine files and types files with.
+The header is written again whenever the machine changes.
