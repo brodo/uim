@@ -45,7 +45,8 @@ const machine_text =
 
 const types =
     \\$ = any
-    \\struct State { forms: ?{:}any }
+    \\struct State { forms: ?{:}Form }
+    \\struct Form { valid: bool }
     \\struct Model { last: ?[]bytes, settled: ?int, progress: ?int, external: ?int }
     \\struct Watched { a: ?[]int }
     \\struct Nothing {}

@@ -18,14 +18,14 @@ fn doc(comptime body: []const u8) []const u8 {
 /// The types of every machine of the tests.
 const types =
     \\$ = any
-    \\struct State { ok: ?bool, repo: ?{:}any, user: ?User }
+    \\struct State { ok: ?bool, repo: ?{:}Repo, user: ?User }
+    \\struct Repo { hasChanges: ?bool }
     \\struct User { name: ?bytes }
     \\struct Id { id: bytes }
     \\struct IntId { id: int }
     \\struct Number { id: ?int }
     \\struct Text { id: ?bytes }
     \\struct Float { id: ?float }
-    \\struct AnyId { id: any }
 ;
 
 /// A machine whose view Home has the action `go` with `when` as its condition.
@@ -103,7 +103,7 @@ test "a variable must be in the state's type" {
     try expectAccepted(&.{
         when(present("$.ok")),
         when(present("$.user.name")), // through a `?User`
-        when(present("$.repo.any.thing")), // a dictionary has every key, and `any` every path
+        when(present("$.repo.main.hasChanges")), // a dictionary has every key
         when(present("$.view")),
     });
 }
@@ -306,47 +306,52 @@ test "required params are supplied on every way in" {
     });
 }
 
-test "params fit the type the receiver declares" {
+test "a param or payload field has one type in the whole machine" {
     const home = "\"Home\": .{ .kind = \"main\", .actions = {\"open\": .{ .do = \"Item\", ";
     const dialog = "\"Item\": .{ .kind = \"dialog\", .params = " ++ number ++ ", .actions = {" ++ close;
+    const rule = "; a param or payload field has one type in the whole machine";
     try expectProblems(&.{
         .{
             .machine = doc(".views = {" ++ home ++ ".payload = " ++ text ++ " }} }, " ++ dialog ++
                 "} }}, .operations = {}"),
-            .problem = "$.views.Home.actions.open: the payload field \"id\" doesn't fit the param \"id\" of Item " ++
-                "(expected null or integer, may be string)",
-        },
-        .{
-            .machine = doc(".views = {" ++ home ++ ".params = {\"id\": \"7\"} }} }, " ++ dialog ++
-                "} }}, .operations = {}"),
-            .problem = "the constant \"7\" doesn't fit the param \"id\" of Item " ++
-                "(expected [\"integer\",\"null\"], got string)",
+            .problem = "$.views.Item.params: \"id\" is int, but bytes in $.views.Home.actions.open.payload" ++ rule,
         },
         .{
             .machine = doc(".views = {" ++ home ++ ".payload = " ++ number ++ " }} }, " ++ dialog ++
                 ", \"run\": .{ .do = \"Op.X\" }} }}, .operations = {\"Op.X\": .{ .then = \"back\", .params = " ++
                 text ++ " }}"),
-            .problem = "$.views.Item.actions.run: the param \"id\" of Item doesn't fit the param \"id\" of Op.X " ++
-                "(expected null or string, may be integer)",
+            .problem = "$.operations.Op.X.params: \"id\" is bytes, but int in $.views.Home.actions.open.payload" ++
+                rule,
         },
         .{
-            .machine = doc(".views = {" ++ home ++ ".payload = \"Float\" }} }, " ++
-                dialog ++ "} }}, .operations = {}"),
-            .problem = "(expected null or integer, may be number)",
+            // Also where neither leads to the other.
+            .machine = doc(".views = {\"Home\": .{ .kind = \"main\", .actions = {" ++ close ++ "} }}, " ++
+                ".operations = {}, .global = {\"a\": .{ .do = \"stay\", .payload = \"IntId\" }, " ++
+                "\"b\": .{ .do = \"stay\", .payload = \"Float\" }}"),
+            .problem = "$.global.b.payload: \"id\" is float, but int in $.global.a.payload" ++ rule,
         },
     });
     try expectAccepted(&.{
-        // `3.0` is an integer; an integer is a number.
-        doc(".views = {" ++ home ++ ".params = {\"id\": 3.0} }} }, " ++ dialog ++ "} }}, .operations = {}"),
-        doc(".views = {" ++ home ++ ".payload = " ++ number ++ " }} }, \"Item\": .{ .kind = \"dialog\", " ++
-            ".params = \"Float\", .actions = {" ++ close ++ "} }}, .operations = {}"),
-        // `any` is left to the runtime.
-        doc(".views = {" ++ home ++ ".payload = \"AnyId\" }} }, " ++ dialog ++ "} }}, .operations = {}"),
-        // A payload field overrides a constant, which overrides a param of the view.
-        doc(".views = {" ++ home ++ ".payload = \"IntId\", " ++
-            ".params = {\"id\": \"7\"} }}, .params = " ++ text ++ " }, " ++ dialog ++ "} }}, .operations = {}"),
-        doc(".views = {" ++ home ++ ".params = {\"id\": 7} }}, .params = " ++ text ++ " }, " ++ dialog ++
+        // `?T` and `T` are the same field.
+        doc(".views = {" ++ home ++ ".payload = \"IntId\" }} }, " ++ dialog ++ "} }}, .operations = {}"),
+    });
+}
+
+test "a constant fits the type of the param it gives" {
+    const home = "\"Home\": .{ .kind = \"main\", .actions = {\"open\": .{ .do = \"Item\", ";
+    const dialog = "\"Item\": .{ .kind = \"dialog\", .params = " ++ number ++ ", .actions = {" ++ close;
+    try expectProblems(&.{.{
+        .machine = doc(".views = {" ++ home ++ ".params = {\"id\": \"7\"} }} }, " ++ dialog ++
             "} }}, .operations = {}"),
+        .problem = "$.views.Home.actions.open: the constant \"7\" doesn't fit the param \"id\" of Item " ++
+            "(expected int, got \"7\")",
+    }});
+    try expectAccepted(&.{
+        // `3.0` is an integer.
+        doc(".views = {" ++ home ++ ".params = {\"id\": 3.0} }} }, " ++ dialog ++ "} }}, .operations = {}"),
+        // A payload field that is always there overrides a constant.
+        doc(".views = {" ++ home ++ ".payload = \"IntId\", " ++
+            ".params = {\"id\": \"7\"} }} }, " ++ dialog ++ "} }}, .operations = {}"),
     });
 }
 

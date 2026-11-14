@@ -72,7 +72,7 @@ const types =
     \\
     \\struct Title {
     \\    title: ?bytes,
-    \\    params: ?{:}any,
+    \\    params: ?{:}bytes,
     \\}
     \\
     \\struct Subject {
@@ -94,7 +94,7 @@ const types =
     \\struct Done {}
     \\
     \\struct Broken {
-    \\    error: any,
+    \\    error: bool,
     \\}
 ;
 

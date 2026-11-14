@@ -22,7 +22,8 @@ fn doc(comptime body: []const u8) []const u8 {
 const types =
     \\$ = any
     \\struct State { ok: ?bool, forms: Forms }
-    \\struct Forms { F: ?{:}any }
+    \\struct Forms { F: ?Form }
+    \\struct Form { valid: bool, errors: ?{:}bytes, hints: ?{:}bytes }
     \\struct Item { id: bytes }
     \\struct MaybeId { id: ?bytes }
     \\struct Done { done: ?bool }

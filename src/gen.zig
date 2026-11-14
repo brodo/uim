@@ -583,7 +583,7 @@ const Emitter = struct {
 
     fn typeExpr(e: Emitter, t: m.Type) Writer.Error!void {
         switch (t) {
-            .bytes, .int, .float, .bool, .any => try e.w.print(".{t}", .{t}),
+            .bytes, .int, .float, .bool => try e.w.print(".{t}", .{t}),
             .named => |i| try e.w.print(".{{ .named = {d} }}", .{i}),
             .optional, .array, .dict => |inner| {
                 try e.w.print(".{{ .{t} = &@as(m.Type, ", .{t});
@@ -641,7 +641,8 @@ test "generates a parseable table for a minimal machine" {
         \\$ = any
         \\struct State { app: App, forms: Forms }
         \\struct App { ask: ?bool }
-        \\struct Forms { F: any }
+        \\struct Forms { F: ?Form }
+        \\struct Form { valid: bool }
     ;
     var diags: Diagnostics = .init(std.testing.allocator);
     defer diags.deinit();

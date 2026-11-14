@@ -63,7 +63,7 @@ test "a request, a result and error data are the C structs, in Zig types" {
 }
 
 test "a type outside the struct subset stays std.json.Value" {
-    try expectEqual(Value, t.Op.@"Op.Loose".Request); // holds any
+    try expectEqual(Value, t.Op.@"Op.Loose".Request); // holds a map
     try expectEqual(Value, t.Op.@"Op.Loose".Result); // Tree holds itself
     try expectEqual(Value, t.Op.@"Op.Plain".Request); // no type
     try expectEqual(Value, t.Op.@"Op.Plain".Result);

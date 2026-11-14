@@ -5,7 +5,7 @@
 //! A struct of the types file becomes a C struct of the same name if it holds
 //! nothing but `bytes`, `int`, `float`, `bool`, unions without data (a C
 //! enum), structs that do the same, arrays of those, and `?` of any of these.
-//! Anything else, `any`, `{:}T`, an array of arrays or of `?T`, or a struct
+//! Anything else, `{:}T`, an array of arrays or of `?T`, or a struct
 //! that holds itself, and the whole value crosses as JSON text.
 
 const std = @import("std");
@@ -334,7 +334,6 @@ const Planner = struct {
             .bool => .boolean,
             .int => .integer,
             .float => .number,
-            .any => p.fail("{s}: any has no C type", .{at}),
             .dict => p.fail("{s}: {{:}} has no C type", .{at}),
             .optional => p.fail("{s}: ?? has no C type", .{at}),
             .named => |i| {

@@ -5,7 +5,7 @@ struct State {
 }
 
 struct Forms {
-    Rename: ?{:}any,
+    Rename: ?Form,
 }
 
 struct Path {
@@ -64,12 +64,16 @@ struct Model {
     last: ?bytes,
 }
 
+struct Form {
+    valid: bool,
+}
+
 struct Sure {
     sure: bool,
 }
 
 struct Loose {
-    value: any,
+    value: bytes,
     labels: ?{:}bytes,
 }
 

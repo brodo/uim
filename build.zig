@@ -48,7 +48,7 @@ pub fn build(b: *std.Build) void {
     const typed = machineOf(b, gen_exe, uim, "typed_machine", typed_file);
     const typed_header = b.addTranslateC(.{
         .root_source_file = headerOf(b, gen_exe, "typed.h", typed_file, "t", &.{
-            "uim-gen: note: JSON text: Home \"loose\" payload: Loose.value: any has no C type",
+            "uim-gen: note: JSON text: Home \"loose\" payload: Loose.labels: {:} has no C type",
             "uim-gen: note: JSON text: Op.Loose result: Tree holds itself, which has no C type",
             "uim-gen: note: JSON text: Pick.Odd data: Oddity is a union, not a struct",
         }),

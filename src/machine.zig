@@ -58,7 +58,6 @@ pub const Type = union(enum) {
     int,
     float,
     bool,
-    any,
     /// A struct or union, by its index in `Machine.types`.
     named: Index,
     /// `?T`: may be null or left out.

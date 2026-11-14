@@ -81,8 +81,8 @@ steps, and each step only runs on a machine without problems so far:
 2. Every view, route and operation can be reached from `start` or a task.
 3. A detached operation doesn't continue with a blocking or detached one, and its error routes
    don't close a view.
-4. Every required param is supplied on every way to a view or operation, with a type the receiver
-   declares.
+4. Every param and payload field of the same name has the same type, every required param is
+   supplied on every way to a view or operation, and every constant fits the param it reaches.
 
 ## Runtime
 

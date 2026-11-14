@@ -36,7 +36,8 @@ fn doc(comptime body: []const u8) []const u8 {
 const types =
     \\$ = any
     \\struct State { ok: bool, x: ?int, forms: Forms }
-    \\struct Forms { F: ?{:}any }
+    \\struct Forms { F: ?Form }
+    \\struct Form { valid: bool, errors: ?{:}bytes, hints: ?{:}bytes }
     \\struct Watcher { ok: ?bool, x: ?int }
     \\struct FFields { name: ?bytes }
     \\struct N { n: int }
@@ -44,7 +45,6 @@ const types =
     \\struct X { x: ?bytes }
     \\struct Mode { mode: ?bytes }
     \\struct ModeX { mode: ?bytes, x: ?bytes }
-    \\struct AnyId { id: any }
     \\struct IntId { id: ?int }
     \\struct Row { n: ?int }
     \\struct NRow { n: int }
@@ -665,30 +665,6 @@ test "nothing moves while a blocking request is awaited" {
 }
 
 // ---- failures ----
-
-test "a param of the wrong type is a machine bug" {
-    // The payload says nothing about the type of `id`, so only the runtime can tell.
-    const s = try Session.create(doc(
-        \\.views = {
-        \\  "Home": .{ .kind = "main", .actions = {
-        \\    "open": .{ .do = "Item", .payload = "AnyId" },
-        \\    "run": .{ .do = "Op.X", .payload = "AnyId" }} },
-        \\  "Item": .{ .kind = "dialog", .params = "IntId",
-        \\      .actions = {"close": .{ .do = "back" }} },
-        \\  "Err": .{ .kind = "dialog", .actions = {"close": .{ .do = "back" }} }
-        \\},
-        \\.operations = {"Op.X": .{ .then = "back", .params = "IntId" }},
-        \\.errors = {"*": "Err"}
-    ));
-    defer s.destroy();
-    _ = try s.hstart();
-    const ev = try shown(try s.hsend("run", "{\"id\": \"7\"}"));
-    try expectEqualStrings("Err", ev.view);
-    try expectEqualStrings("Internal", ev.@"error".?.name);
-    try expectEqual(0, s.world.calls.items.len); // the operation never ran
-    _ = try s.hsend("close", null);
-    try expectEqualStrings("Machine.Params", (try failed(try s.hsend("open", "{\"id\": \"7\"}"))).name);
-}
 
 test "an unrouted error and a loop fail the machine" {
     const s = try Session.create(doc(

@@ -144,7 +144,7 @@ union SyncStatus {
 - **Types.** Every type is a struct or a union, declared at the top level with a name of its
   own. A union's cases carry no data. The root expression `$ = …` that Ziggy schema needs is not
   read; write `$ = any`.
-- **Fields** have a type expression: `bytes`, `int`, `float`, `bool`, `any`, the name of a type,
+- **Fields** have a type expression: `bytes`, `int`, `float`, `bool`, the name of a type,
   `[]T` (a list), `{:}T` (a map from strings) or `?T`. A field of type `?T` may be null or left
   out, the two mean the same; every other field must be there. A struct has exactly its fields.
 - **Naming types.** Where the machine has a value, it names the type of it: the live state, a
@@ -160,7 +160,7 @@ union SyncStatus {
 - **As JSON Schema** (the JSON form, and what the runtime checks with): a struct is an object
   with `properties`, `required` for each field that isn't `?T`, and `additionalProperties`
   `false`; a union is an `enum` of its cases' names; `?T` also admits null; `[]T` is an array
-  with `items`, `{:}T` an object with `additionalProperties`, and `any` is `{}`. A doc comment is
+  with `items`, `{:}T` an object with `additionalProperties`. A doc comment is
   a `description`, without its constraint lines.
 
 ## 2. Names and targets
@@ -287,9 +287,9 @@ Params carry context from one view to the next, such as the note a context menu 
 - **Required params.** The checker makes sure every param that isn't `?T` is supplied on every way
   that leads to the view or operation (section 9). An action that only makes sense with an optional
   param says so in its `when`, e.g. `{ "Variable": "$.params.folder", "IsPresent": true }`.
-- **A wrong type** is a bug in the machine that the checker can't see. An operation then fails
-  with the error `Internal` before the app core sees it; a view fails the session with
-  `Machine.Params`.
+- **One type per name.** A param or payload field has the same type wherever its name appears in
+  the machine, up to `?`: `id: bytes` in one view and `id: ?bytes` in another is fine, `id: int`
+  is not. They are fields of one context.
 
 For example, `notes.item.contextMenu {id}` opens `NoteContextMenu`, which holds `{id}`. Its
 `note.delete` opens `ConfirmDeleteNoteDialog`, which also declares `id`, and the submit hands
@@ -549,7 +549,7 @@ could hide.
 `state` names the struct of the data the core publishes, such as `$.account`, `$.notebook`,
 `$.editor`, `$.settings` and `$.forms`.
 - **Loading:** the checker makes sure every variable used in a condition exists in this type: a
-  field of a struct, through `?T`, or any key of a `{:}T`, or anything below `any`.
+  field of a struct, through `?T`, or any key of a `{:}T`.
 - **Running:** the runtime can check what the app core builds against the machine's types: the
   live state each time it evaluates something, every view model, the items of a list and the
   subject of every request (`check_app`, on by default in the prototype, in debug builds of the Zig
@@ -611,8 +611,8 @@ Form rules live in the core's view models, which every shell shares, not in the 
    edit of each form sends, a struct like a payload. An edit sends the fields that changed, so a
    field is usually `?T`. The runtime always checks the fields and refuses an edit that doesn't
    match; a form `forms` doesn't list takes no fields.
-2. **Publishing:** after each edit the core publishes `$.forms.<FormId> = {valid, errors, hints,
-   values}`.
+2. **Publishing:** after each edit the core publishes `$.forms.<FormId> = {valid, errors, hints}`.
+   The values stay in the app core, which shows them through the view model.
 3. **Gating:** the machine only reads `valid`, through `validForm` on the actions that submit.
 4. **Re-checking:** the operation behind a submit validates again, because the world can change
    while a dialog is open. If that check fails it raises `Form.Invalid`, which is routed to
@@ -638,11 +638,12 @@ fields of the struct of the state's `forms`, and each key of `forms` must be one
 - A view or operation can be reached without one of its required params. A param counts as
   supplied if the view the action is sent in requires it and the action doesn't drop it, if the
   action sets it in `params`, or if the action's payload requires it. `start` and tasks supply none.
-- A param reaches a view or operation with a type it doesn't declare: a constant in the action's
-  `params` that doesn't match the receiver's type, or a payload field or param of the view whose
-  type admits a value the receiver's type refuses. A payload field overrides a constant, which
-  overrides a param of the view. Where a field is `any`, only the runtime can tell (the error
-  `Internal`).
+- A constant in an action's `params` doesn't match the type of the param it reaches. A payload
+  field that the payload requires overrides a constant.
+- Two params or payload fields of the same name have different types, other than `?` (section
+  3.2). `uim.py check` doesn't check this; it rejects a payload field or param of the view whose
+  type admits a value the receiver's type refuses. Where a field is `{}`, only its runtime can
+  tell (the error `Internal`).
 - An action drops a param that its view doesn't declare.
 - A view's `requires.otherwise` isn't `back`, `home` or another view; it is `back` or `home` on a
   main view; or it names a view with required params.

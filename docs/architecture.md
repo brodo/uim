@@ -465,7 +465,7 @@ typedef struct app_ClipboardText { const char *text; } app_ClipboardText;
   - a struct or union is declared once, after the types it holds; a struct that holds itself has
     no C struct
 
-  Anything else, `any` or `{:}T`, makes the whole value JSON text, as does a union where a value
+  Anything else, such as `{:}T`, makes the whole value JSON text, as does a union where a value
   is a whole union. Constraints, which only doc comments keep, don't change the struct, and a doc
   comment is a comment of the C struct or field.
 - **Names.** A struct is called as its type, a field as its field. Only the types a value of the

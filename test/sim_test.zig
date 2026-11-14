@@ -25,7 +25,7 @@ const types =
     \\$ = any
     \\struct State { ok: bool, forms: Forms }
     \\struct Forms { F: ?Form }
-    \\struct Form { values: {:}any, valid: bool }
+    \\struct Form { valid: bool }
     \\struct FFields { title: ?bytes, amend: ?bool }
     \\struct Watched {}
     \\struct Pick { path: bytes, deep: ?bool, depth: ?int, tags: ?[]Tag }
@@ -113,11 +113,7 @@ const Core = struct {
     // ---- the app core ----
 
     pub fn state(c: *Core, a: Allocator) !Value {
-        var values: ObjectMap = .empty;
-        try values.put(a, "title", .{ .string = c.title });
-        try values.put(a, "amend", .{ .bool = c.amend });
         var form: ObjectMap = .empty;
-        try form.put(a, "values", .{ .object = values });
         try form.put(a, "valid", .{ .bool = c.title.len != 0 });
         var forms: ObjectMap = .empty;
         try forms.put(a, "F", .{ .object = form });

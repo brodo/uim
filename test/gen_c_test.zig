@@ -117,7 +117,7 @@ fn generateFor(machine: Machine, prefix: []const u8) !Output {
         machine.forms,
     }));
     const types = try a.print(
-        "$ = any\nstruct State {{ forms: Forms }}\nstruct Forms {{ F: ?{{:}}any }}\n{s}",
+        "$ = any\nstruct State {{ forms: Forms }}\nstruct Forms {{ F: ?Form }}\nstruct Form {{ valid: bool }}\n{s}",
         .{machine.types},
     );
 
@@ -249,7 +249,7 @@ test "a struct is named as its type, and declared once, after the types it holds
         \\    kind: Kind,
         \\    other: ?Kind,
         \\}
-        \\struct Unused { x: any }
+        \\struct Unused { x: {:}bytes }
         ,
         .params = "Path",
         .payload = "Path",
@@ -294,7 +294,6 @@ const Case = struct {
 
 test "a type without a C type crosses as JSON text, as a whole" {
     const cases = [_]Case{
-        .{ .types = "struct Bad { a: any }", .why = "Bad.a: any has no C type" },
         .{ .types = "struct Bad { a: {:}bytes }", .why = "Bad.a: {:} has no C type" },
         .{ .types = "struct Bad { a: [][]bytes }", .why = "Bad.a: an array of arrays has no C type" },
         .{ .types = "struct Bad { a: []?bytes }", .why = "Bad.a: an array of items that may be null has no C type" },
@@ -308,7 +307,7 @@ test "a type without a C type crosses as JSON text, as a whole" {
             .why = "Bad: the fields has_a and a both need the C name has_a",
         },
         .{ .types = "struct Bad { next: ?Bad }", .why = "Bad holds itself, which has no C type" },
-        .{ .types = "struct Bad { deep: Deeper }\nstruct Deeper { x: any }", .why = "Deeper.x: any has no C type" },
+        .{ .types = "struct Bad { deep: Deeper }\nstruct Deeper { x: {:}int }", .why = "Deeper.x: {:} has no C type" },
         .{ .types = "union Bad { a, b }", .why = "Bad is a union, not a struct", .only_as_a_whole = true },
     };
     var scratch: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -343,10 +342,10 @@ test "a type without a C type crosses as JSON text, as a whole" {
 }
 
 test "a payload without a C type is listed with its reason" {
-    var out = try generate(.{ .types = "struct Loose { value: any }", .payload = "Loose" });
+    var out = try generate(.{ .types = "struct Loose { value: {:}bytes }", .payload = "Loose" });
     defer out.deinit();
     try out.has("/* The payloads of t_send, by view and action, and what they point to:\n" ++
-        " *   Home 'go': JSON text (Home 'go' payload: Loose.value: any has no C type) */");
+        " *   Home 'go': JSON text (Home 'go' payload: Loose.value: {:} has no C type) */");
     try out.has(" * payloads of actions: 0 as structs, 1 as JSON text because of their type, 0 without a type\n");
 }
 
@@ -430,7 +429,7 @@ test "view models, list items, subjects, notifications and form fields are struc
         \\struct Path { path: bytes }
         \\struct Model { title: ?bytes }
         \\struct Fields { name: ?bytes }
-        \\struct Loose { value: any }
+        \\struct Loose { value: {:}bytes }
         \\union Kind { a, b }
         ,
         .view_model = "Model",
@@ -442,7 +441,7 @@ test "view models, list items, subjects, notifications and form fields are struc
     defer out.deinit();
     try expectEqualStrings("", out.problems);
     try expectEqualStrings(
-        "Home \"odd\" item: Kind is a union, not a struct\nnotification \"any\" data: Loose.value: any has no C type",
+        "Home \"odd\" item: Kind is a union, not a struct\nnotification \"any\" data: Loose.value: {:} has no C type",
         out.notes,
     );
     try out.has(" * view models: 1 as structs, 0 as JSON text because of their type, 0 without a type\n");
@@ -457,7 +456,7 @@ test "view models, list items, subjects, notifications and form fields are struc
         " *   Home 'odd': JSON text (Home 'odd' item: Kind is a union, not a struct) */");
     try out.has("/* The kinds of t_notify, and what its `data` points to:\n" ++
         " *   'moved': t_Path\n" ++
-        " *   'any': JSON text (notification 'any' data: Loose.value: any has no C type) */");
+        " *   'any': JSON text (notification 'any' data: Loose.value: {:} has no C type) */");
     try out.has("/* The forms of t_edit, and what its `fields` point to:\n *   F: t_Fields */");
     try out.has("typedef struct t_window {");
     try out.has("t_window *t_slice(t_core *core, uint64_t revision, const char *list, uint32_t offset, " ++

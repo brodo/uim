@@ -54,7 +54,7 @@ test "a schema becomes a struct, JSON text or nothing" {
 test "a struct is named as its type" {
     try expectEqual(g.c.Path, @TypeOf(@as(g.c.Path, undefined)));
     try expect(!@hasDecl(g.c, "Tree")); // holds itself
-    try expect(!@hasDecl(g.c, "Loose")); // holds any
+    try expect(!@hasDecl(g.c, "Loose")); // holds a map
     try expect(!@hasDecl(g.c, "State")); // the state never crosses
 }
 

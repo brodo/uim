@@ -117,12 +117,15 @@ const Parser = struct {
             .int_kw, .opt_int_kw => .int,
             .float_kw, .opt_float_kw => .float,
             .bool_kw, .opt_bool_kw => .bool,
-            .any_kw => .any,
+            .any_kw => {
+                try p.fail("any is not a type a value can have; give the field a type", .{}, tok.loc);
+                return .bytes;
+            },
             .identifier, .opt_identifier => blk: {
                 const name = if (tok.tag == .opt_identifier) text[1..] else text;
                 const index = p.names.get(name) orelse {
                     try p.fail("no type is called {s}", .{name}, tok.loc);
-                    break :blk .any;
+                    break :blk .bytes;
                 };
                 break :blk .{ .named = index };
             },
@@ -130,7 +133,7 @@ const Parser = struct {
             .dict_sigil, .opt_dict_sigil => .{ .dict = try p.box(try p.typeExpr(it, loc)) },
             else => {
                 try p.fail("expected a type", .{}, tok.loc);
-                return .any;
+                return .bytes;
             },
         };
         return switch (tok.tag) {
@@ -167,6 +170,29 @@ const Parser = struct {
 pub fn find(types: []const m.TypeDef, name: []const u8) ?m.Index {
     for (types, 0..) |t, i| if (std.mem.eql(u8, t.name, name)) return @intCast(i);
     return null;
+}
+
+/// Are two type expressions the same type?
+pub fn eql(a: m.Type, b: m.Type) bool {
+    if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+    return switch (a) {
+        .bytes, .int, .float, .bool => true,
+        .named => |i| i == b.named,
+        .optional => |inner| eql(inner.*, b.optional.*),
+        .array => |item| eql(item.*, b.array.*),
+        .dict => |value| eql(value.*, b.dict.*),
+    };
+}
+
+/// A type expression as the types file writes it, such as `?[]Hunk`.
+pub fn print(arena: Allocator, types: []const m.TypeDef, t: m.Type) Allocator.Error![]const u8 {
+    return switch (t) {
+        .bytes, .int, .float, .bool => @tagName(t),
+        .named => |i| types[i].name,
+        .optional => |inner| arena.print("?{s}", .{try print(arena, types, inner.*)}),
+        .array => |item| arena.print("[]{s}", .{try print(arena, types, item.*)}),
+        .dict => |value| arena.print("{{:}}{s}", .{try print(arena, types, value.*)}),
+    };
 }
 
 /// `{"$ref": "#/$defs/<name>"}`
@@ -221,7 +247,6 @@ fn typeSchema(arena: Allocator, types: []const m.TypeDef, t: m.Type) Allocator.E
     var out: ObjectMap = .empty;
     switch (t) {
         .bytes, .int, .float, .bool => try out.put(arena, "type", .{ .string = jsonType(t) }),
-        .any => {},
         .named => |i| return ref(arena, types[i].name),
         .array => |item| {
             try out.put(arena, "type", .{ .string = "array" });
@@ -232,7 +257,6 @@ fn typeSchema(arena: Allocator, types: []const m.TypeDef, t: m.Type) Allocator.E
             try out.put(arena, "additionalProperties", try typeSchema(arena, types, value.*));
         },
         .optional => |inner| switch (inner.*) {
-            .any => {},
             .named => |i| {
                 var any: std.json.Array = .init(arena);
                 try any.append(try ref(arena, types[i].name));
@@ -289,7 +313,7 @@ test "reads structs, unions, docs and every kind of type expression" {
         \\    size: ?int,
         \\    tags: []bytes,
         \\    mode: ?Mode,
-        \\    extra: {:}any,
+        \\    extra: {:}bytes,
         \\    ratio: ?float,
         \\}
         \\
@@ -319,7 +343,7 @@ test "reads structs, unions, docs and every kind of type expression" {
     ++
         \\"mode":{"anyOf":[{"$ref":"#/$defs/Mode"},{"type":"null"}]},
     ++
-        \\"extra":{"type":"object","additionalProperties":{}},
+        \\"extra":{"type":"object","additionalProperties":{"type":"string"}},
     ++
         \\"ratio":{"type":["number","null"]}},"required":["name","tags","extra"],"additionalProperties":false},
     ++
@@ -361,4 +385,19 @@ test "reports what Ziggy schema refuses, with its place" {
     try std.testing.expectError(error.InvalidMachine, parse(arena, undeclared, "t.ziggy-schema", &diags));
     try std.testing.expectEqualStrings("t.ziggy-schema:1:1: missing root type expression", diags.messages.items[0]);
     try std.testing.expectEqualStrings("t.ziggy-schema:2:15: undeclared identifier", diags.messages.items[1]);
+}
+
+test "refuses any" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    var diags: load.Diagnostics = .init(std.testing.allocator);
+    defer diags.deinit();
+    const text = "$ = any\nstruct A { x: any, y: ?{:}any }";
+    try std.testing.expectError(error.InvalidMachine, parse(arena_state.allocator(), text, "t.ziggy-schema", &diags));
+    const expected = [_][]const u8{
+        "t.ziggy-schema:2:15: any is not a type a value can have; give the field a type",
+        "t.ziggy-schema:2:27: any is not a type a value can have; give the field a type",
+    };
+    try std.testing.expectEqual(expected.len, diags.messages.items.len);
+    for (expected, diags.messages.items) |e, got| try std.testing.expectEqualStrings(e, got);
 }

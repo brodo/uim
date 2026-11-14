@@ -1269,7 +1269,7 @@ test "refuses reserved state names and a view that requires itself" {
     defer arena.deinit();
     var diags: Diagnostics = .init(std.testing.allocator);
     defer diags.deinit();
-    const state = "$ = any\nstruct State { ok: bool, error: any }";
+    const state = "$ = any\nstruct State { ok: bool, error: bool }";
     try std.testing.expectError(error.InvalidMachine, load(arena.allocator(), bad, state, "test.ziggy", &diags));
     try std.testing.expectEqual(2, diags.messages.items.len);
     try std.testing.expect(std.mem.indexOf(u8, diags.messages.items[0], "\"error\" is reserved") != null);

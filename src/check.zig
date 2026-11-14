@@ -7,17 +7,17 @@
 //! 3. A detached operation doesn't continue with a blocking or detached one,
 //!    and its error routes don't close a view.
 //! 4. Every required param is supplied on every way to a view or operation,
-//!    with a type the receiver declares.
+//!    and every param and payload field of the same name has the same type.
 //!
 //! Each step after the first only runs on a machine without problems so far.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
-const ObjectMap = std.json.ObjectMap;
 const m = @import("machine.zig");
 const json = @import("json.zig");
 const load = @import("load.zig");
+const types_file = @import("types.zig");
 
 /// Checks `machine`, the tables `load` built from the machine's JSON form `doc`.
 /// `first` is the number of diagnostics there were before loading began.
@@ -51,30 +51,11 @@ const Node = union(enum) { view: m.View, route: m.Route, operation: m.Operation 
 /// An action as one view accepts it.
 const Sent = struct { action: m.Action, global: bool };
 
-/// An object schema's properties and required names.
-const Object = struct {
-    properties: ObjectMap = .empty,
-    required: []const []const u8 = &.{},
-};
-
-/// Something that may supply a param: a schema (of a payload field or of a
-/// param of the sending view) or a constant.
-const Source = struct {
-    what: []const u8,
-    kind: enum { schema, constant },
-    value: Value,
-};
-
 const Names = std.array_hash_map.String(void);
-const Sources = std.array_hash_map.String(std.ArrayList(Source));
+/// The constants an action gives its context, by param.
+const Constants = std.array_hash_map.String(Value);
 
-/// JSON types as bits, in the order of `type_names`.
-const Types = u8;
-const type_names = [_][]const u8{ "null", "boolean", "integer", "number", "string", "array", "object" };
 const exclusive = "a detached operation can't continue with a blocking or detached one";
-
-const integer_bit: Types = 1 << 2;
-const number_bit: Types = 1 << 3;
 
 const Checker = struct {
     arena: Allocator,
@@ -312,13 +293,14 @@ const Checker = struct {
     // ---- 4. params ----
 
     fn params(c: *Checker) Allocator.Error!void {
+        try c.oneTypePerName();
         const mc = c.machine;
         const views = child(c.doc, "views");
         const none: Names = .empty;
 
         for (mc.views) |v| {
             const view_value: Value = views.object.get(v.name) orelse .null;
-            const view_params = c.object(field(view_value, "params"));
+            const view_required: []const []const u8 = if (v.params) |p| p.required else &.{};
             for (try c.actionsOf(v)) |sent| {
                 const a = sent.action;
                 const name = c.actionName(a);
@@ -326,39 +308,19 @@ const Checker = struct {
                     child(c.doc, "global").object.get(name) orelse .null
                 else
                     child(view_value, "actions").object.get(name) orelse .null;
-                const payload = c.object(field(spec, "payload"));
+                const always: []const []const u8 = if (a.payload) |p| p.required else &.{};
                 const constants = child(spec, "params").object;
 
-                var always: Names = .empty;
-                for (payload.required) |r| try always.put(c.arena, r, {});
-                var supplied: Names = try always.clone(c.arena);
-                for (view_params.required) |r| if (!contains(a.drop, r)) try supplied.put(c.arena, r, {});
+                var supplied: Names = .empty;
+                for (always) |r| try supplied.put(c.arena, r, {});
+                for (view_required) |r| if (!contains(a.drop, r)) try supplied.put(c.arena, r, {});
                 for (constants.keys()) |k| try supplied.put(c.arena, k, {});
 
-                // A payload field overrides a constant, which overrides a param of the view.
-                var sources: Sources = .empty;
-                for (view_params.properties.keys(), view_params.properties.values()) |param, schema| {
-                    if (contains(a.drop, param) or constants.contains(param) or always.contains(param)) continue;
-                    try c.addSource(&sources, param, .{
-                        .what = try c.print("the param \"{s}\" of {s}", .{ param, v.name }),
-                        .kind = .schema,
-                        .value = schema,
-                    });
-                }
+                // A payload field that is always there overrides a constant.
+                var given: Constants = .empty;
                 for (constants.keys(), constants.values()) |param, value| {
-                    if (always.contains(param)) continue;
-                    try c.addSource(&sources, param, .{
-                        .what = try c.print("the constant {f}", .{std.json.fmt(value, .{})}),
-                        .kind = .constant,
-                        .value = value,
-                    });
-                }
-                for (payload.properties.keys(), payload.properties.values()) |param, schema| {
-                    try c.addSource(&sources, param, .{
-                        .what = try c.print("the payload field \"{s}\"", .{param}),
-                        .kind = .schema,
-                        .value = schema,
-                    });
+                    if (contains(always, param)) continue;
+                    try given.put(c.arena, param, value);
                 }
 
                 const where = if (sent.global)
@@ -366,7 +328,7 @@ const Checker = struct {
                 else
                     try c.print("$.views.{s}.actions.{s}", .{ v.name, name });
                 const start: []const m.Target = if (a.then) |t| &.{ a.do, t } else &.{a.do};
-                try c.walk(where, start, &supplied, &sources);
+                try c.walk(where, start, &supplied, &given);
             }
         }
         try c.walk("$.start", &.{mc.start}, &none, null);
@@ -376,20 +338,63 @@ const Checker = struct {
             try c.walk(try c.print("$.tasks.{s}", .{t.name}), &.{.{ .operation = t.operation }}, &none, null);
     }
 
-    fn addSource(c: *Checker, sources: *Sources, param: []const u8, source: Source) Allocator.Error!void {
-        const entry = try sources.getOrPut(c.arena, param);
-        if (!entry.found_existing) entry.value_ptr.* = .empty;
-        try entry.value_ptr.append(c.arena, source);
+    /// Every param and payload field of the same name has the same type, up to
+    /// `?`, in the whole machine: they are one field of an action's context.
+    fn oneTypePerName(c: *Checker) Allocator.Error!void {
+        const mc = c.machine;
+        var seen: std.array_hash_map.String(Declared) = .empty;
+        for (mc.views) |v| {
+            try c.declare(&seen, v.params, try c.print("$.views.{s}.params", .{v.name}));
+            for (v.actions) |a| try c.declare(
+                &seen,
+                a.payload,
+                try c.print("$.views.{s}.actions.{s}.payload", .{ v.name, c.actionName(a) }),
+            );
+        }
+        for (mc.global) |a|
+            try c.declare(&seen, a.payload, try c.print("$.global.{s}.payload", .{c.actionName(a)}));
+        for (mc.operations) |op|
+            try c.declare(&seen, op.params, try c.print("$.operations.{s}.params", .{op.name}));
+    }
+
+    fn declare(
+        c: *Checker,
+        seen: *std.array_hash_map.String(Declared),
+        schema: ?m.Schema,
+        at: []const u8,
+    ) Allocator.Error!void {
+        const s = schema orelse return;
+        const fields = switch (c.machine.types[s.type].body) {
+            .@"struct" => |fields| fields,
+            .@"enum" => return,
+        };
+        for (fields) |f| {
+            const t = withoutOptional(f.type);
+            const entry = try seen.getOrPut(c.arena, f.name);
+            if (!entry.found_existing) {
+                entry.value_ptr.* = .{ .type = t, .at = at };
+                continue;
+            }
+            const first = entry.value_ptr.*;
+            if (types_file.eql(first.type, t)) continue;
+            try c.fail("\"{s}\" is {s}, but {s} in {s}; a param or payload field has one type in the whole machine", .{
+                f.name,
+                try types_file.print(c.arena, c.machine.types, t),
+                try types_file.print(c.arena, c.machine.types, first.type),
+                first.at,
+            }, at);
+        }
     }
 
     /// Follows every way from `start` and checks each view and operation on it
-    /// against what the sender supplies.
+    /// against what the sender supplies: its required params, and the
+    /// constants the action gives.
     fn walk(
         c: *Checker,
         where: []const u8,
         start: []const m.Target,
         supplied: *const Names,
-        sources: ?*const Sources,
+        constants: ?*const Constants,
     ) Allocator.Error!void {
         const seen = try c.arena.alloc(bool, c.nodeCount());
         @memset(seen, false);
@@ -399,131 +404,93 @@ const Checker = struct {
             const n = c.id(t) orelse continue;
             if (seen[n]) continue;
             seen[n] = true;
-            const name, const section = switch (c.node(n)) {
+            const name, const receiver = switch (c.node(n)) {
                 .route => {
                     try c.successors(n, &todo);
                     continue;
                 },
-                .view => |v| .{ v.name, "views" },
-                .operation => |op| .{ op.name, "operations" },
+                .view => |v| .{ v.name, v.params },
+                .operation => |op| .{ op.name, op.params },
             };
-            const receiver = c.object(field(child(c.doc, section).object.get(name) orelse .null, "params"));
 
-            var missing: std.ArrayList([]const u8) = .empty;
-            for (receiver.required) |r| if (!supplied.contains(r)) try missing.append(c.arena, r);
-            if (missing.items.len != 0) try c.fail("reaches {s} without its required params: {s}", .{
-                name, try std.mem.join(c.arena, ", ", missing.items),
-            }, where);
+            if (receiver) |schema| {
+                var missing: std.ArrayList([]const u8) = .empty;
+                for (schema.required) |r| if (!supplied.contains(r)) try missing.append(c.arena, r);
+                if (missing.items.len != 0) try c.fail("reaches {s} without its required params: {s}", .{
+                    name, try std.mem.join(c.arena, ", ", missing.items),
+                }, where);
 
-            if (sources) |all| for (receiver.properties.keys(), receiver.properties.values()) |param, schema| {
-                const list = all.get(param) orelse continue;
-                for (list.items) |source| if (try c.mismatch(source, schema)) |problem|
-                    try c.fail(
-                        "{s} doesn't fit the param \"{s}\" of {s} ({s})",
-                        .{ source.what, param, name, problem },
-                        where,
-                    );
-            };
+                if (constants) |given| switch (c.machine.types[schema.type].body) {
+                    .@"struct" => |fields| for (fields) |f| {
+                        const value = given.get(f.name) orelse continue;
+                        if (try c.misfit(f.type, value)) |problem| try c.fail(
+                            "the constant {f} doesn't fit the param \"{s}\" of {s} ({s})",
+                            .{ std.json.fmt(value, .{}), f.name, name, problem },
+                            where,
+                        );
+                    },
+                    .@"enum" => {},
+                };
+            }
             if (c.node(n) == .operation) try c.successors(n, &todo);
         }
     }
 
-    /// Why a source doesn't fit the receiver's schema, or null. A constant
-    /// must match the schema; a schema must not admit a type the receiver
-    /// refuses. Where either schema doesn't name its types, only the runtime
-    /// can tell.
-    fn mismatch(c: *Checker, source: Source, schema: Value) Allocator.Error!?[]const u8 {
-        switch (source.kind) {
-            .constant => {
-                var problems: json.Problems = .{ .arena = c.arena };
-                try json.validate(&problems, schema, source.value, c.doc, "param");
-                if (problems.ok()) return null;
-                const first = problems.list.items[0];
-                const colon = std.mem.indexOf(u8, first, ": ") orelse return first;
-                return first[colon + 2 ..];
-            },
-            .schema => {
-                const accepts = c.types(schema) orelse return null;
-                const offers = c.types(source.value) orelse return null;
-                if (offers & ~accepts == 0) return null;
-                return try c.print("expected {s}, may be {s}", .{
-                    try c.typeList(accepts), try c.typeList(offers & ~accepts),
-                });
-            },
-        }
-    }
-
-    /// The JSON types a schema accepts, or null if it doesn't say (no `type`,
-    /// `const` or `enum`, or an `anyOf` with a schema that doesn't).
-    fn types(c: *Checker, schema: Value) ?Types {
-        if (schema != .object) return null;
-        if (c.keyword(schema, "anyOf")) |list| if (list == .array) {
-            var set: Types = 0;
-            for (list.array.items) |s| set |= c.types(s) orelse return null;
-            return set;
-        };
-        if (c.keyword(schema, "const")) |v| return typeOf(v);
-        if (c.keyword(schema, "enum")) |e| if (e == .array) {
-            var set: Types = 0;
-            for (e.array.items) |item| set |= typeOf(item);
-            return set;
-        };
-        const t = c.keyword(schema, "type") orelse return null;
-        var set: Types = 0;
+    /// Why the constant `v` isn't a value of type `t`, or null.
+    fn misfit(c: *Checker, t: m.Type, v: Value) Allocator.Error!?[]const u8 {
         switch (t) {
-            .string => |s| set |= typeNamed(s),
-            .array => |list| for (list.items) |item| {
-                if (item == .string) set |= typeNamed(item.string);
+            .optional => |inner| return if (v == .null) null else c.misfit(inner.*, v),
+            .bytes => if (v == .string) return null,
+            .bool => if (v == .bool) return null,
+            .int => if (isInteger(v)) return null,
+            .float => if (v == .integer or v == .float or v == .number_string) return null,
+            .array => |item| if (v == .array) {
+                for (v.array.items) |x| if (try c.misfit(item.*, x)) |problem| return problem;
+                return null;
             },
-            else => return null,
+            .dict => |value| if (v == .object) {
+                for (v.object.values()) |x| if (try c.misfit(value.*, x)) |problem| return problem;
+                return null;
+            },
+            .named => |i| switch (c.machine.types[i].body) {
+                .@"enum" => |cases| if (v == .string and contains(cases, v.string)) return null,
+                .@"struct" => |fields| if (v == .object) {
+                    for (fields) |f| if (try c.misfit(f.type, v.object.get(f.name) orelse .null)) |problem|
+                        return try c.print("\"{s}\": {s}", .{ f.name, problem });
+                    for (v.object.keys()) |k| if (!hasField(fields, k))
+                        return try c.print("{s} has no field \"{s}\"", .{ c.machine.types[i].name, k });
+                    return null;
+                },
+            },
         }
-        if (set & number_bit != 0) set |= integer_bit;
-        return set;
-    }
-
-    /// "integer" isn't named next to "number", which includes it.
-    fn typeList(c: *Checker, set: Types) Allocator.Error![]const u8 {
-        var names: std.ArrayList([]const u8) = .empty;
-        for (type_names, 0..) |name, i| {
-            const bit = @as(Types, 1) << @intCast(i);
-            if (set & bit == 0) continue;
-            if (bit == integer_bit and set & number_bit != 0) continue;
-            try names.append(c.arena, name);
-        }
-        return std.mem.join(c.arena, " or ", names.items);
-    }
-
-    /// A keyword of `schema`, or of the schema its `$ref` points at.
-    fn keyword(c: *Checker, schema: Value, key: []const u8) ?Value {
-        var cur = schema;
-        for (0..32) |_| {
-            if (cur != .object) return null;
-            if (cur.object.get(key)) |v| return v;
-            const ref = cur.object.get("$ref") orelse return null;
-            if (ref != .string) return null;
-            cur = load.lookupRef(c.doc, ref.string) orelse return null;
-        }
-        return null;
-    }
-
-    /// The properties and required names of a `params` or `payload` schema; none if there is no schema.
-    fn object(c: *Checker, schema: ?Value) Object {
-        const s = schema orelse return .{};
-        var result: Object = .{};
-        if (c.keyword(s, "properties")) |p| if (p == .object) {
-            result.properties = p.object;
-        };
-        if (c.keyword(s, "required")) |r| if (r == .array) {
-            // Loading already made the list in the tables; this one keeps the checker independent of them.
-            var names: std.ArrayList([]const u8) = .empty;
-            for (r.array.items) |item| if (item == .string) {
-                names.append(c.arena, item.string) catch return result;
-            };
-            result.required = names.items;
-        };
-        return result;
+        return try c.print("expected {s}, got {f}", .{
+            try types_file.print(c.arena, c.machine.types, t), std.json.fmt(v, .{}),
+        });
     }
 };
+
+/// Where a param or payload field was first declared, and its type without `?`.
+const Declared = struct { type: m.Type, at: []const u8 };
+
+fn withoutOptional(t: m.Type) m.Type {
+    var cur = t;
+    while (cur == .optional) cur = cur.optional.*;
+    return cur;
+}
+
+fn hasField(fields: []const m.Field, name: []const u8) bool {
+    for (fields) |f| if (std.mem.eql(u8, f.name, name)) return true;
+    return false;
+}
+
+/// A number without a fractional part is an integer, however it is written.
+fn isInteger(v: Value) bool {
+    return switch (v) {
+        .integer => true,
+        .float, .number_string => if (json.number(v)) |x| std.math.isFinite(x) and @floor(x) == x else false,
+        else => false,
+    };
+}
 
 fn contains(names: []const []const u8, name: []const u8) bool {
     for (names) |n| if (std.mem.eql(u8, n, name)) return true;
@@ -545,35 +512,13 @@ fn child(v: Value, key: []const u8) Value {
     return if (found == .object) found else .{ .object = .empty };
 }
 
-fn typeNamed(name: []const u8) Types {
-    for (type_names, 0..) |n, i| if (std.mem.eql(u8, n, name)) return @as(Types, 1) << @intCast(i);
-    return 0;
-}
-
-fn typeOf(v: Value) Types {
-    return switch (v) {
-        .null => 1 << 0,
-        .bool => 1 << 1,
-        .integer => integer_bit,
-        // A number without a fractional part is an integer, however it is written.
-        .float, .number_string => if (json.number(v)) |x|
-            (if (std.math.isFinite(x) and @floor(x) == x) integer_bit else number_bit)
-        else
-            number_bit,
-        .string => 1 << 4,
-        .array => 1 << 5,
-        .object => 1 << 6,
-    };
-}
-
 /// Is the variable at `path` declared in the type `state`, the live state's?
-/// A dictionary has every key, and `any` every path.
+/// A dictionary has every key.
 fn statePathExists(types: []const m.TypeDef, state: m.Index, path: []const []const u8) bool {
     var cur: m.Type = .{ .named = state };
     for (path) |key| {
         while (cur == .optional) cur = cur.optional.*;
         switch (cur) {
-            .any => return true,
             .dict => |value| cur = value.*,
             .named => |i| switch (types[i].body) {
                 .@"struct" => |fields| cur = for (fields) |f| {
@@ -589,13 +534,11 @@ fn statePathExists(types: []const m.TypeDef, state: m.Index, path: []const []con
 
 test statePathExists {
     const bytes: m.Type = .bytes;
-    const any: m.Type = .any;
     const repo: m.Type = .{ .named = 1 };
     const types = [_]m.TypeDef{
         .{ .name = "State", .body = .{ .@"struct" = &.{
             .{ .name = "repo", .type = .{ .optional = &repo } },
-            .{ .name = "any", .type = .any },
-            .{ .name = "dict", .type = .{ .dict = &any } },
+            .{ .name = "dict", .type = .{ .dict = &repo } },
             .{ .name = "n", .type = .int },
         } } },
         .{ .name = "Repo", .body = .{ .@"struct" = &.{.{ .name = "path", .type = bytes }} } },
@@ -603,8 +546,8 @@ test statePathExists {
     const expect = std.testing.expect;
     try expect(statePathExists(&types, 0, &.{ "repo", "path" }));
     try expect(!statePathExists(&types, 0, &.{ "repo", "name" }));
-    try expect(statePathExists(&types, 0, &.{ "any", "thing", "deeper" }));
-    try expect(statePathExists(&types, 0, &.{ "dict", "thing", "deeper" }));
+    try expect(statePathExists(&types, 0, &.{ "dict", "thing", "path" }));
+    try expect(!statePathExists(&types, 0, &.{ "dict", "thing", "deeper" }));
     try expect(!statePathExists(&types, 0, &.{ "n", "x" }));
     try expect(!statePathExists(&types, 0, &.{"missing"}));
 }
