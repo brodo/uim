@@ -256,8 +256,6 @@ thread, also from inside a callback.
 - **Shell effects.** An operation without a route goes to `Options.onEffect`. The shell reports
   with `resolve`, which takes an `Outcome`: a `result`, the case of the request's operation, or a
   `failure` with a name, a cause and data.
-- **Actions for a view.** `sendFrom` is `send` with the view the action was sent for. It is
-  rejected unless that view is the top one.
 - **Timers.** `Options.timers` starts an `M.Task` at an interval.
 - **Queries.** `slice` waits for the core thread and returns a `Window`: the view and its items,
   which the `slice` hook builds in the caller's arena. Inside a callback it returns
@@ -286,10 +284,17 @@ file, `create(gpa, io)`, `destroy`, `app`, and optionally `routes`, `timers` and
   `Shaped`, a `?*const anyopaque`: a pointer to the C struct of the type, to a `u32` for a union
   without data, or null where the machine names no type or the type is a struct without fields.
   `Shown.view_id` and the `op_id` of the effect callback are the indices of the view and the
-  operation, which say what the pointers point to; the notification kind, the form and the list
-  name say it for the others. `send` takes the `view_id` and `resolve` the `op_id` and an
-  `Outcome`. The `error_id` of an `OpError` is one more than the index of its name in
-  `errorData`, or `abi.error_undeclared`, and says what its data points to.
+  operation, which say what the pointers point to; the ids of the notification kind, the form
+  and the list say it for the others. `resolve` takes the `op_id` and an `Outcome`. The
+  `error_id` of an `OpError` is one more than the index of its name in `errorData`, or
+  `abi.error_undeclared`, and says what its data points to.
+- **Ids.** Every function names a thing of the machine by its id, a `u32`: `send` takes the id
+  of the action, `edit` that of the form, `notify` that of the kind and `slice` that of the
+  list, each its index in the machine. An id out of range refuses the message. Events keep the
+  names beside the ids, and `Shown.actions` is a list of action ids. `send` also takes the
+  `view_id`, which only says what the payload points to, since an action's payload type can
+  differ by view: the host doesn't compare it with the top view. The revision refuses a message
+  sent for another view stack, and the runtime a payload of another type than the action's.
 - **Structs.** Every struct of the types file has a C struct of its name (`src/gen_c.zig`,
   `src/cabi.zig`). `bytes` is a `const char *`, `int` an `int64_t`, `float` a `double`, `bool` a
   `uint8_t`, a union a `uint32_t`, and a struct the struct. `[]T` is a pointer `x` and a count
@@ -298,8 +303,8 @@ file, `create(gpa, io)`, `destroy`, `app`, and optionally `routes`, `timers` and
   that is null when absent. A struct without fields has one `uint8_t` nobody reads.
 - **Copies.** A value crosses with one copy in each direction. What a function is passed is
   copied into the message before it returns, and checked on the way: a string that is null or
-  not UTF-8, an array that is null though its count is not 0, an enum out of range, an action,
-  form or notification kind the machine doesn't have. Such a message ends in a `rejected` event
+  not UTF-8, an array that is null though its count is not 0, an enum out of range, the id of
+  an action, form or notification kind the machine doesn't have. Such a message ends in a `rejected` event
   that says what is wrong; a result or error data fails its effect as `Internal`.
 - **Windows.** `slice` returns an `abi.Window`: its items, one after another, each the C value
   of the list's item type.
@@ -310,11 +315,12 @@ file, `create(gpa, io)`, `destroy`, `app`, and optionally `routes`, `timers` and
 
 `uim-gen --header --prefix=<prefix> <machine.ziggy> <out.h>` writes the C header of that ABI:
 the functions, the event structs, `<PREFIX>_VIEW_*`, `<PREFIX>_OP_*` and `<PREFIX>_ERROR_*`
-constants for `view_id`, `op_id` and `error_id`, and the structs of the machine's types, named as
-the types. The prefix is the one passed to `exportAll`. Next to each constant the header says
-what the view's params and view model, the operation's payload, subject and result, and the
-error's data point to, and it lists what the items of each list, the data of each notification
-kind, the fields of each form and the payload of each action are. It declares the structs of the
+constants for `view_id`, `op_id` and `error_id`, `<PREFIX>_ACTION_*`, `<PREFIX>_FORM_*`,
+`<PREFIX>_NOTIFICATION_*` and `<PREFIX>_LIST_*` constants for the ids `send`, `edit`, `notify`
+and `slice` take, and the structs of the machine's types, named as the types. The prefix is the one passed to `exportAll`. Next to each constant the header says
+what the view's params and view model, the operation's payload, subject and result, the
+error's data, the notification kind's data and the form's fields point to, and it lists what
+the items of each list and the payload of each action are, by view. It declares the structs of the
 types a value of the ABI uses, so not those only the state has. A field whose name C reserves,
 and two fields that need the same C name, such as `a_len` beside a list `a`, fail the
 generation. The tests read the header with `translate-c` and compare the size and the field offsets of every struct,

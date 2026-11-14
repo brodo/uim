@@ -10,7 +10,10 @@
 //! pointer to the C struct of its type, to a `uint32_t` for a union without
 //! data, or null where the machine names no type. Which one is fixed per
 //! view, list, action, operation, error name, notification kind and form; the
-//! header `uim-gen` writes says it. cabi.zig copies a value between its Zig
+//! header `uim-gen` writes says it. A function names each of those by its id,
+//! a `uint32_t` constant of that header: the index of a view, an operation,
+//! an action, a form, a notification kind or a list in the machine. An id
+//! out of range refuses the message. Events carry the names beside the ids. cabi.zig copies a value between its Zig
 //! type and its C struct, once in each direction, and checks what comes in.
 //! A value that fails the check refuses its message with a `rejected` event,
 //! or fails its effect as `Internal`.
@@ -88,7 +91,7 @@ pub const Event = extern struct {
 
 /// The top view changed, was shown again, or its data changed. The shell
 /// renders `view_model` and enables exactly `actions`, and passes `revision`
-/// back with `send`, `edit` and `slice`.
+/// back with `send`, `edit` and `slice`, and `view_id` with `send`.
 pub const Shown = extern struct {
     revision: u64,
     view: [*:0]const u8,
@@ -103,7 +106,8 @@ pub const Shown = extern struct {
     /// The error that led to this view, or null.
     @"error": ?*const ErrorInfo,
     view_model: Shaped,
-    actions: [*]const [*:0]const u8,
+    /// The ids of the actions that are available.
+    actions: [*]const u32,
     actions_len: usize,
     /// The blocking operation the machine waits for, or null.
     busy: ?[*:0]const u8,
@@ -175,12 +179,6 @@ const out_of_memory_failed: Failed = .{ .@"error" = "OutOfMemory", .cause = "the
 /// What the shell gets when even the event can't be built.
 pub const out_of_memory_event: Event = .{ .type = .failed, .failed = &out_of_memory_failed };
 
-/// The value of the enum `E` called `name`.
-fn enumOf(comptime E: type, name: []const u8) ?E {
-    if (comptime @typeInfo(E).@"enum".field_names.len == 0) return null;
-    return std.meta.stringToEnum(E, name);
-}
-
 /// Builds the `Event` of an event of `Runtime(M)` in memory it keeps and
 /// reuses, so building one allocates nothing once that memory has grown.
 /// Used by one thread.
@@ -213,9 +211,10 @@ pub fn EventBuffer(comptime M: type) type {
             const a = b.arena.allocator();
             switch (event) {
                 .shown => |shown| {
-                    const names = try a.alloc([*:0]const u8, shown.stack.len + shown.actions.len);
-                    for (names[0..shown.stack.len], shown.stack) |*name, view| name.* = nameOf(view).ptr;
-                    for (names[shown.stack.len..], shown.actions) |*name, action| name.* = nameOf(action).ptr;
+                    const names = try a.alloc([*:0]const u8, shown.stack.len);
+                    for (names, shown.stack) |*name, view| name.* = nameOf(view).ptr;
+                    const actions = try a.alloc(u32, shown.actions.len);
+                    for (actions, shown.actions) |*id, action| id.* = @backingInt(action);
                     const running = try a.alloc(Running, shown.running.len);
                     for (running, shown.running) |*out, r| out.* = .{
                         .id = r.id,
@@ -247,7 +246,7 @@ pub fn EventBuffer(comptime M: type) type {
                         .stack_len = shown.stack.len,
                         .@"error" = if (shown.@"error" != null) &b.error_info else null,
                         .view_model = try cabi.writeCase(a, shown.view_model),
-                        .actions = names.ptr + shown.stack.len,
+                        .actions = actions.ptr,
                         .actions_len = shown.actions.len,
                         .busy = if (shown.busy) |op| nameOf(op).ptr else null,
                         .running = running.ptr,
@@ -382,17 +381,12 @@ pub fn Abi(comptime Project: type) type {
         }
 
         /// `revision` and `view_id` are those of the `shown` event the user
-        /// acted on. `view_id` and `action` say what `payload` points to. An
-        /// action sent for another view than the top one is rejected.
-        pub fn send(
-            core: *Core,
-            revision: u64,
-            view_id: u32,
-            action: [*:0]const u8,
-            payload: Shaped,
-        ) callconv(.c) void {
-            const name = std.mem.span(action);
-            post(core, name, sendBody, .{ revision, view_id, name, payload });
+        /// acted on, and `action` is the id of the action. `view_id` and
+        /// `action` say what `payload` points to; `view_id` is used for
+        /// nothing else.
+        pub fn send(core: *Core, revision: u64, view_id: u32, action: u32, payload: Shaped) callconv(.c) void {
+            const label = if (action < tables.action_names.len) tables.action_names[action] else "send";
+            post(core, label, sendBody, .{ revision, view_id, action, payload });
         }
 
         fn sendBody(
@@ -400,17 +394,17 @@ pub fn Abi(comptime Project: type) type {
             why: *[]const u8,
             revision: u64,
             view_id: u32,
-            name: []const u8,
+            action_id: u32,
             payload: Shaped,
         ) cabi.ReadError!H.Message.Body {
-            if (view_id >= tables.views.len) return invalid(why, "sent for another view than the one shown");
+            if (view_id >= tables.views.len) return invalid(why, "the machine has no such view");
+            if (action_id >= tables.action_names.len) return invalid(why, "the machine has no such action");
             const view: M.View = @fromBackingInt(@intCast(view_id));
-            const action = enumOf(M.Action, name) orelse return invalid(why, "the machine has no such action");
+            const action: M.Action = @fromBackingInt(@intCast(action_id));
             return .{ .send = .{
                 .action = action,
                 .payload = try readPayload(a, why, view, action, payload),
                 .revision = revision,
-                .view = view,
             } };
         }
 
@@ -443,22 +437,31 @@ pub fn Abi(comptime Project: type) type {
             unreachable; // every payload type of an action is a case of `M.Payload`
         }
 
-        /// `form` says what `fields` points to.
-        pub fn edit(core: *Core, revision: u64, form: [*:0]const u8, fields: Shaped) callconv(.c) void {
-            const name = std.mem.span(form);
-            var buffer: [256]u8 = undefined;
-            const label = std.fmt.bufPrint(&buffer, "edit:{s}", .{name}) catch "edit";
-            post(core, label, editBody, .{ revision, name, fields });
+        /// `prefix` and each of `names`: the labels of the messages that name one by its id.
+        fn labels(comptime prefix: []const u8, comptime names: []const []const u8) [names.len][]const u8 {
+            var out: [names.len][]const u8 = undefined;
+            for (&out, names) |*label, name| label.* = prefix ++ name;
+            return out;
+        }
+
+        const edit_labels = labels("edit:", tables.form_names);
+        const notify_labels = labels("notify:", @typeInfo(M.NotificationKind).@"enum".field_names);
+
+        /// `form` is the id of the form. It says what `fields` points to.
+        pub fn edit(core: *Core, revision: u64, form: u32, fields: Shaped) callconv(.c) void {
+            const label = if (form < edit_labels.len) edit_labels[form] else "edit";
+            post(core, label, editBody, .{ revision, form, fields });
         }
 
         fn editBody(
             a: Allocator,
             why: *[]const u8,
             revision: u64,
-            name: []const u8,
+            form_id: u32,
             fields: Shaped,
         ) cabi.ReadError!H.Message.Body {
-            const form = enumOf(M.Form, name) orelse return invalid(why, "the machine has no such form");
+            if (form_id >= tables.form_names.len) return invalid(why, "the machine has no such form");
+            const form: M.Form = @fromBackingInt(@intCast(form_id));
             return .{ .edit = .{ .fields = try cabi.readCase(M.Fields, a, form, fields, why), .revision = revision } };
         }
 
@@ -518,28 +521,27 @@ pub fn Abi(comptime Project: type) type {
             core.host.cancel(request_id) catch core.host.reportOutOfMemory();
         }
 
-        /// `kind` says what `data` points to.
-        pub fn notify(core: *Core, kind: [*:0]const u8, data: Shaped) callconv(.c) void {
-            const name = std.mem.span(kind);
-            var buffer: [256]u8 = undefined;
-            const label = std.fmt.bufPrint(&buffer, "notify:{s}", .{name}) catch "notify";
-            post(core, label, notifyBody, .{ name, data });
+        /// `kind` is the id of the notification kind. It says what `data` points to.
+        pub fn notify(core: *Core, kind: u32, data: Shaped) callconv(.c) void {
+            const label = if (kind < notify_labels.len) notify_labels[kind] else "notify";
+            post(core, label, notifyBody, .{ kind, data });
         }
 
-        fn notifyBody(a: Allocator, why: *[]const u8, name: []const u8, data: Shaped) cabi.ReadError!H.Message.Body {
-            const kind = enumOf(M.NotificationKind, name) orelse
-                return invalid(why, "the machine declares no such notification");
+        fn notifyBody(a: Allocator, why: *[]const u8, kind_id: u32, data: Shaped) cabi.ReadError!H.Message.Body {
+            if (kind_id >= tables.notifications.len) return invalid(why, "the machine declares no such notification");
+            const kind: M.NotificationKind = @fromBackingInt(@intCast(kind_id));
             return .{ .notify = try cabi.readCase(M.Notification, a, kind, data, why) };
         }
 
         // ---- queries: answered by the core thread; not from inside a callback ----
 
-        /// A window of a long list, to be freed with `free`. The list says
-        /// what its items are. Null if the revision is stale, the view has
-        /// no such list, or it is called from inside a callback.
-        pub fn slice(core: *Core, revision: u64, list: [*:0]const u8, offset: u32, limit: u32) callconv(.c) ?*Window {
-            if (comptime @typeInfo(M.List).@"enum".field_names.len == 0) return null;
-            const which = enumOf(M.List, std.mem.span(list)) orelse return null;
+        /// A window of a long list, to be freed with `free`. `list` is the
+        /// id of the list. It says what the items are. Null if the revision
+        /// is stale, the view has no such list, or it is called from inside
+        /// a callback.
+        pub fn slice(core: *Core, revision: u64, list: u32, offset: u32, limit: u32) callconv(.c) ?*Window {
+            if (list >= @typeInfo(M.List).@"enum".field_names.len) return null;
+            const which: M.List = @fromBackingInt(@intCast(list));
             return trySlice(core, revision, which, offset, limit) catch |e| switch (e) {
                 error.OutOfMemory => {
                     core.host.reportOutOfMemory();

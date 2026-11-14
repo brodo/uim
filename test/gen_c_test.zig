@@ -278,9 +278,13 @@ test "without a type there is nothing to pass" {
     try out.has("    T_ERROR_UNDECLARED = 0, /* data: NULL */\n");
     try out.has("/* The payloads of t_send, by view and action, and what they point to: no action takes a payload */");
     try out.has("/* The lists of t_slice, by view, and what their items are: the views have no lists */");
-    try out.has("/* The kinds of t_notify, and what its `data` points to: the machine declares no " ++
-        "notifications, so every kind is refused */");
-    try out.has("/* The forms of t_edit, and what its `fields` point to:\n *   F: NULL */");
+    try out.has("/* The actions: `action` of t_send, and the `actions` of t_shown. */\nenum {\n    T_ACTION_go = 0,\n};");
+    try out.has("/* The forms: `form` of t_edit, and what its `fields` point to. */\n" ++
+        "enum {\n    T_FORM_F = 0, /* fields: NULL */\n};");
+    // C has no enum without constants.
+    try out.has("/* The notification kinds: `kind` of t_notify, and what its `data` points to. " ++
+        "None: the machine declares no notifications. */");
+    try out.has("/* The lists: `list` of t_slice. None: the views have no lists. */");
     try out.lacks("JSON");
 }
 
@@ -378,6 +382,7 @@ test "names that are not C identifiers get one" {
     defer out.deinit();
     try expectEqualStrings("", out.problems);
     try out.has("T_VIEW_File_Menu = 1, /* params: t_P; view model: NULL */");
+    try out.has("    T_ACTION_go = 0,\n    T_ACTION_menu = 1,\n    T_ACTION_file_open = 2,\n");
     try out.has(" *   File.Menu 'file.open': t_P");
     try out.zigHas("        has_type: u8 = 0,\n        type: u32 = 0,\n");
 }
@@ -424,7 +429,9 @@ test "the prefix is a C identifier" {
     try out.has("#ifndef MY_APP_UIM_H\n");
     try out.has("struct my_App_P {");
     try out.has("MY_APP_VIEW_Home = 0, /* params: my_App_P; view model: NULL */");
-    try out.has("void my_App_send(my_App_core *core, uint64_t revision, uint32_t view_id, const char *action,");
+    try out.has("void my_App_send(my_App_core *core, uint64_t revision, uint32_t view_id, uint32_t action,");
+    try out.has("    const uint32_t *actions; /* the MY_APP_ACTION_ constants of the available actions */");
+    try out.has("    MY_APP_ACTION_go = 0,\n");
     try out.lacks("$p");
     try out.lacks("$P");
 }
@@ -461,13 +468,14 @@ test "view models, list items, subjects, notifications and form fields are struc
     try out.has("T_VIEW_Home = 0, /* params: NULL; view model: t_Model */");
     try out.has("T_OP_Op_Run = 0, /* payload: NULL; subject: t_Path; result: NULL */");
     try out.has("/* The lists of t_slice, by view, and what their items are:\n *   Home 'rows': t_Path */");
-    try out.has("/* The kinds of t_notify, and what its `data` points to:\n" ++
-        " *   'moved': t_Path\n" ++
-        " *   'any': t_Loose */");
-    try out.has("/* The forms of t_edit, and what its `fields` point to:\n *   F: t_Fields */");
+    try out.has("    T_NOTIFICATION_moved = 0, /* data: t_Path */\n    T_NOTIFICATION_any = 1, /* data: t_Loose */\n");
+    try out.has("    T_FORM_F = 0, /* fields: t_Fields */\n");
+    try out.has("/* The lists: `list` of t_slice. */\nenum {\n    T_LIST_rows = 0,\n};");
     try out.has("typedef struct t_window {");
-    try out.has("t_window *t_slice(t_core *core, uint64_t revision, const char *list, uint32_t offset, " ++
+    try out.has("t_window *t_slice(t_core *core, uint64_t revision, uint32_t list, uint32_t offset, " ++
         "uint32_t limit);");
+    try out.has("void t_edit(t_core *core, uint64_t revision, uint32_t form, const void *fields);");
+    try out.has("void t_notify(t_core *core, uint32_t kind, const void *data);");
     try out.zigHas(".view_model = .{ .type = ");
     try out.zigHas(".lists = &.{");
     try out.zigHas(".subject = .{ .type = ");

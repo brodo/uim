@@ -366,10 +366,17 @@ fn listNames(arena: Allocator, machine: m.Machine) Allocator.Error![]const []con
     return names.items;
 }
 
-fn notificationNames(arena: Allocator, machine: m.Machine) Allocator.Error![]const []const u8 {
-    const names = try arena.alloc([]const u8, machine.notifications.len);
-    for (names, machine.notifications) |*name, n| name.* = try arena.print("\"{s}\"", .{n.kind});
-    return names;
+/// The lists of the machine by name, each once, in the order the views name
+/// them: the order of the generated `List` enum, and so the ids of the lists.
+/// A list name has one item type (check.zig).
+pub fn listsOf(arena: Allocator, machine: m.Machine) Allocator.Error![]const m.List {
+    var lists: std.ArrayList(m.List) = .empty;
+    for (machine.views) |v| for (v.lists) |l| {
+        for (lists.items) |seen| {
+            if (std.mem.eql(u8, seen.name, l.name)) break;
+        } else try lists.append(arena, l);
+    };
+    return lists.items;
 }
 
 /// `<view> "<action>"` for each action of each view, then `global "<action>"`
@@ -554,7 +561,7 @@ const fixed_types =
     \\    size_t stack_len;
     \\    const $p_error_info *error; /* the error that led to this view, or NULL */
     \\    const void *view_model;
-    \\    const char *const *actions;
+    \\    const uint32_t *actions; /* the $P_ACTION_ constants of the available actions */
     \\    size_t actions_len;
     \\    const char *busy; /* the blocking operation the machine waits for, or NULL */
     \\    const $p_running *running;
@@ -626,24 +633,24 @@ const fixed_functions =
     \\
     \\/* Messages: queued for the core thread; they return at once. */
     \\void $p_start($p_core *core);
-    \\/* `revision` and `view_id` are those of the $p_shown the user acted on.
-    \\ * `view_id` and `action` say what `payload` points to. An action sent for
-    \\ * another view than the top one is rejected. */
-    \\void $p_send($p_core *core, uint64_t revision, uint32_t view_id, const char *action,
+    \\/* `revision` and `view_id` are those of the $p_shown the user acted on, and
+    \\ * `action` is a $P_ACTION_ constant. `view_id` and `action` say what
+    \\ * `payload` points to; `view_id` is used for nothing else. */
+    \\void $p_send($p_core *core, uint64_t revision, uint32_t view_id, uint32_t action,
     \\             const void *payload);
-    \\/* `form` says what `fields` points to. */
-    \\void $p_edit($p_core *core, uint64_t revision, const char *form, const void *fields);
+    \\/* `form` is a $P_FORM_ constant; it says what `fields` points to. */
+    \\void $p_edit($p_core *core, uint64_t revision, uint32_t form, const void *fields);
     \\/* `op_id` is the one the effect callback was passed. */
     \\void $p_resolve($p_core *core, uint64_t request_id, uint32_t op_id, const $p_outcome *outcome);
     \\void $p_cancel($p_core *core, uint64_t request_id);
-    \\/* `kind` says what `data` points to. A kind the machine doesn't declare is refused. */
-    \\void $p_notify($p_core *core, const char *kind, const void *data);
+    \\/* `kind` is a $P_NOTIFICATION_ constant; it says what `data` points to. */
+    \\void $p_notify($p_core *core, uint32_t kind, const void *data);
     \\
     \\/* Queries: answered by the core thread; not from inside a callback. */
     \\/* A window of a long list of the view shown at `revision`, to be freed with
-    \\ * $p_free. NULL if the revision is stale, the view has no such list, or it
-    \\ * is called from inside a callback. */
-    \\$p_window *$p_slice($p_core *core, uint64_t revision, const char *list, uint32_t offset, uint32_t limit);
+    \\ * $p_free. `list` is a $P_LIST_ constant. NULL if the revision is stale, the
+    \\ * view has no such list, or it is called from inside a callback. */
+    \\$p_window *$p_slice($p_core *core, uint64_t revision, uint32_t list, uint32_t offset, uint32_t limit);
     \\void $p_free($p_core *core, $p_window *window);
     \\
 ;
@@ -711,10 +718,14 @@ pub fn emitHeader(
         \\ * whose `T` holds the struct itself is a pointer instead, NULL when
         \\ * absent. A `{{:}}T` is an array of entries, each a key and a value.
         \\ *
-        \\ * What the core is passed is checked: a string that is NULL or not
-        \\ * UTF-8, an array that is NULL though its count is not 0 and an enum out
-        \\ * of range refuse the message with a {s}_rejected event, or fail the
-        \\ * effect as `Internal`.
+        \\ * A function names a view, an operation, an action, a form, a
+        \\ * notification kind and a list by its id, a constant declared below. An
+        \\ * event carries the names beside the ids.
+        \\ *
+        \\ * What the core is passed is checked: an id out of range, a string that
+        \\ * is NULL or not UTF-8, an array that is NULL though its count is not 0
+        \\ * and an enum out of range refuse the message with a {s}_rejected event,
+        \\ * or fail the effect as `Internal`.
         \\
     , .{ source_name, prefix, prefix, prefix });
     try w.print(
@@ -782,23 +793,39 @@ pub fn emitHeader(
         try w.writeAll(" */\n");
     }
     try w.writeAll("};\n\n");
+
+    const no_slots: []const Slot = &.{};
+    try h.ids("The actions: `action` of {s}_send, and the `actions` of {s}_shown.", "the machine has no actions", .{
+        .infix = "_ACTION_",
+        .names = machine.action_names,
+        .slots = no_slots,
+    });
+    try h.ids("The forms: `form` of {s}_edit, and what its `fields` point to.", "the machine has no forms", .{
+        .infix = "_FORM_",
+        .names = machine.form_names,
+        .slots = p.form_fields,
+        .what = "fields",
+    });
+    const kinds = try arena.alloc([]const u8, machine.notifications.len);
+    for (kinds, machine.notifications) |*kind, n| kind.* = n.kind;
+    try h.ids(
+        "The notification kinds: `kind` of {s}_notify, and what its `data` points to.",
+        "the machine declares no notifications",
+        .{ .infix = "_NOTIFICATION_", .names = kinds, .slots = p.notifications, .what = "data" },
+    );
+    const lists = try listsOf(arena, machine);
+    const list_names = try arena.alloc([]const u8, lists.len);
+    for (list_names, lists) |*name, l| name.* = l.name;
+    try h.ids("The lists: `list` of {s}_slice.", "the views have no lists", .{
+        .infix = "_LIST_",
+        .names = list_names,
+        .slots = no_slots,
+    });
     try h.byName(
         "The lists of {s}_slice, by view, and what their items are:",
         "the views have no lists",
         try listNames(arena, machine),
         try flatten(arena, p.lists),
-    );
-    try h.byName(
-        "The kinds of {s}_notify, and what its `data` points to:",
-        "the machine declares no notifications, so every kind is refused",
-        try notificationNames(arena, machine),
-        p.notifications,
-    );
-    try h.byName(
-        "The forms of {s}_edit, and what its `fields` point to:",
-        "the machine has no forms",
-        machine.form_names,
-        p.form_fields,
     );
     try h.byName(
         "The payloads of {s}_send, by view and action, and what they point to:",
@@ -865,6 +892,34 @@ const Header = struct {
     fn fixed(h: *Header, text: []const u8) (Allocator.Error || Writer.Error)!void {
         const lower = try std.mem.replaceOwned(u8, h.arena, text, "$p", h.prefix);
         try h.w.writeAll(try std.mem.replaceOwned(u8, h.arena, lower, "$P", h.upper));
+    }
+
+    /// The ids of `names`, each its index: an enum of constants called
+    /// `<PREFIX><infix><name>`, each with what a `const void *` of its slot
+    /// points to if `slots` has one. A comment that says `empty` if there
+    /// are none, since C has no enum without constants.
+    fn ids(
+        h: *Header,
+        comptime title: []const u8,
+        empty: []const u8,
+        of: struct { infix: []const u8, names: []const []const u8, slots: []const Slot, what: []const u8 = "" },
+    ) (Allocator.Error || Writer.Error)!void {
+        const args = if (comptime std.mem.count(u8, title, "{s}") == 2) .{ h.prefix, h.prefix } else .{h.prefix};
+        try h.w.print("/* " ++ title, args);
+        if (of.names.len == 0) return h.w.print(" None: {s}. */\n\n", .{empty});
+        try h.w.writeAll(" */\nenum {\n");
+        for (of.names, 0..) |item, i| {
+            const name = try join(h.arena, &.{ h.upper, of.infix, try ident(h.arena, item) });
+            try h.declare(name, item);
+            try h.w.print("    {s} = {d},", .{ name, i });
+            if (of.slots.len != 0) {
+                try h.w.print(" /* {s}: ", .{of.what});
+                try h.pointee(of.slots[i]);
+                try h.w.writeAll(" */");
+            }
+            try h.w.writeAll("\n");
+        }
+        try h.w.writeAll("};\n\n");
     }
 
     /// A comment that lists `names`, each with what a `const void *` of its

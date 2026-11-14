@@ -295,8 +295,8 @@ timers and two callbacks, and it has one function per message of §6.2.
   them when the message is queued. The C ABI builds them from C structs in the message's own
   memory (§6.5), so the runtime and the app core only see Zig values.
 - **Wrong calls.** A message that breaks the runtime's contract (an action before `start`,
-  cancelling an operation that isn't cancellable, an action sent for a view that isn't on top),
-  or one the C ABI can't read, ends in `rejected`. A result, a progress report or a cancel for a request
+  cancelling an operation that isn't cancellable), or one the C ABI can't read, ends in
+  `rejected`. A result, a progress report or a cancel for a request
   that is no longer in flight is dropped.
 - **Out of memory.** If the host can't queue or handle a message, it reports `failed` with the
   error `OutOfMemory` once and handles nothing after that.
@@ -332,7 +332,7 @@ typedef struct app_shown {
     size_t stack_len;
     const app_error_info *error;   // {name, cause} of the error that led to this view, or NULL
     const void *view_model;
-    const char *const *actions;
+    const uint32_t *actions;       // the APP_ACTION_ constants of the available actions
     size_t actions_len;
     const char *busy;              // the blocking operation the machine waits for, or NULL
     const app_running *running;    // {id, op, task, mode, cancellable, cancelling} each
@@ -369,20 +369,22 @@ void      app_destroy(app_core *);  // stops every thread; not from inside a cal
 // Messages: queued for the core thread; they return immediately. Outcomes arrive via on_event.
 void app_start (app_core *);
 // `revision` and `view_id` are those of the shown event the user acted on; a stale message is
-// refused (§6.3). `view_id` and `action` say what `payload` points to.
-void app_send  (app_core *, uint64_t revision, uint32_t view_id, const char *action,
+// refused (§6.3). `action` is an APP_ACTION_ constant. `view_id` and `action` say what
+// `payload` points to.
+void app_send  (app_core *, uint64_t revision, uint32_t view_id, uint32_t action,
                 const void *payload);
-void app_edit  (app_core *, uint64_t revision, const char *form,      // `form` says what `fields`
-                const void *fields);                                   // points to
+void app_edit  (app_core *, uint64_t revision, uint32_t form,         // an APP_FORM_ constant; it
+                const void *fields);                                   // says what `fields` points to
 // `op_id` is the one the effect callback was passed; it says what `outcome->result` points to.
 void app_resolve(app_core *, uint64_t request_id, uint32_t op_id, const app_outcome *outcome);
 void app_cancel(app_core *, uint64_t request_id);
-void app_notify(app_core *, const char *kind, const void *data);     // e.g. "appActivated"; `kind`
-                                                                       // says what `data` points to
+void app_notify(app_core *, uint32_t kind, const void *data);        // an APP_NOTIFICATION_ constant;
+                                                                       // it says what `data` points to
 
 // Queries: answered by the core thread from memory (never IO). Call from the UI thread, not from a callback.
-app_window *app_slice(app_core *, uint64_t revision, const char *list,  // a window of a long list of
-                      uint32_t offset, uint32_t limit);                 // the view shown at `revision`;
+app_window *app_slice(app_core *, uint64_t revision, uint32_t list,     // a window of a long list of
+                      uint32_t offset, uint32_t limit);                 // the view shown at `revision`,
+                                                                        // by its APP_LIST_ constant;
                                                                         // NULL if the revision is stale
                                                                         // or the view has no such list
 void app_free(app_core *, app_window *);                                // frees what app_slice returned
@@ -410,12 +412,25 @@ enum {
     APP_ERROR_Sync_Conflict = 1,     /* data: app_NoteId */
     …
 };
+/* The actions: `action` of app_send, and the `actions` of app_shown. */
+enum {
+    APP_ACTION_notes_item_select = 0,
+    …
+};
+/* The forms: `form` of app_edit, and what its `fields` point to. */
+enum {
+    APP_FORM_RenameNote = 0,         /* fields: app_RenameFields */
+};
+/* The notification kinds: `kind` of app_notify, and what its `data` points to. */
+enum {
+    APP_NOTIFICATION_watcher = 0,    /* data: app_NotebookStatus */
+};
+/* The lists: `list` of app_slice. */
+enum {
+    APP_LIST_notes = 0,
+};
 /* The lists of app_slice, by view, and what their items are:
  *   NotesView "notes": app_NoteInfo */
-/* The kinds of app_notify, and what its `data` points to:
- *   "watcher": app_NotebookStatus */
-/* The forms of app_edit, and what its `fields` point to:
- *   RenameNote: app_RenameFields */
 /* The payloads of app_send, by view and action, and what they point to:
  *   NotesView "notes.item.select": app_NoteId */
 
@@ -439,22 +454,25 @@ struct app_ClipboardText { const char *text; };
   error whose name the machine's `errorData` declares, the data of a notification and the fields
   of a form. Each crosses as a `const void *`. What it points to is fixed per view, list, action,
   operation, error name, notification kind and form, and the header says it next to each
-  `APP_VIEW_`, `APP_OP_` and `APP_ERROR_` constant and in its lists of the lists, notification
-  kinds, forms and payloads:
+  `APP_VIEW_`, `APP_OP_`, `APP_ERROR_`, `APP_NOTIFICATION_` and `APP_FORM_` constant and in its
+  lists of the lists and the payloads by view:
   - a struct, if the type is a struct with fields
   - a `uint32_t`, the index of the case, if the type is a union
-  - `NULL` without a type, or for a struct without fields, since there is nothing to pass. A
-    notification kind the machine doesn't declare is refused
-- **Ids.** `view_id` and `op_id` are the indices of the view and the operation in the machine. A
+  - `NULL` without a type, or for a struct without fields, since there is nothing to pass
+- **Ids.** A function names a view, an operation, an action, a form, a notification kind and a
+  list by its id, a `uint32_t` constant of the header: its index in the machine (ADR 0034). An
+  id out of range refuses the message. Events keep the names beside the ids, so a shell can log
+  without a table; `actions` of a shown event is a list of action ids. A
   shell reads `params` and `view_model` by the `view_id` of the event, and an effect's `payload`
-  and `subject` by its `op_id`. The name of the notification kind says what `app_notify`'s data
-  is, the name of the form what `app_edit`'s fields are, and the list and the view shown at the
+  and `subject` by its `op_id`. The id of the notification kind says what `app_notify`'s data
+  is, the id of the form what `app_edit`'s fields are, and the list and the view shown at the
   revision what the items of `app_slice` are. It
-  passes the `view_id` back with `app_send`, where it and the action name select the payload's
+  passes the `view_id` back with `app_send`, where it and the action select the payload's
   type, and the `op_id` back with `app_resolve`, where it selects the result's type. An error's
   `error_id` is one more than the index of its name in `errorData`, or `APP_ERROR_UNDECLARED` (0)
-  for a name without declared data; it selects the type of the error's `data`. An action sent for
-  another view than the top one is rejected. A request resolved with an unknown `op_id`, without
+  for a name without declared data; it selects the type of the error's `data`. The `view_id` of
+  `app_send` is not compared with the top view: the revision already refuses a message sent for
+  another view stack, and the runtime a payload of another type than the action's. A request resolved with an unknown `op_id`, without
   an outcome, with an `error_id` that isn't the one of the error's name, or with a result or data
   the core can't read fails as `Internal`.
 - **Structs from types.** Every struct of the types file has a C struct:

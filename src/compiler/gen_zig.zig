@@ -364,8 +364,6 @@ fn unionOf(
     try w.writeAll("};\n\n");
 }
 
-const Named = struct { name: []const u8, schema: ?m.Schema };
-
 fn emitUnions(arena: Allocator, machine: m.Machine, w: *Writer) (Allocator.Error || Writer.Error)!void {
     const S = struct {
         fn params(v: anytype) ?m.Schema {
@@ -386,8 +384,8 @@ fn emitUnions(arena: Allocator, machine: m.Machine, w: *Writer) (Allocator.Error
         fn progress(o: m.Operation) ?m.Schema {
             return o.progress;
         }
-        fn schema(n: Named) ?m.Schema {
-            return n.schema;
+        fn item(l: m.List) ?m.Schema {
+            return l.item;
         }
     };
     const views = machine.views;
@@ -423,17 +421,11 @@ fn emitUnions(arena: Allocator, machine: m.Machine, w: *Writer) (Allocator.Error
     }
     try w.writeAll("};\n\n");
 
-    // The lists by name, each once: a list has one item type (check.zig).
-    var lists: std.ArrayList(Named) = .empty;
-    for (machine.views) |v| for (v.lists) |l| {
-        for (lists.items) |seen| {
-            if (std.mem.eql(u8, seen.name, l.name)) break;
-        } else try lists.append(arena, .{ .name = l.name, .schema = l.item });
-    };
+    const lists = try gen_c.listsOf(arena, machine);
     try w.writeAll("/// The lists `slice` reads.\npub const List = enum {\n");
-    for (lists.items) |l| try w.print("{f},\n", .{std.zig.fmtId(l.name)});
+    for (lists) |l| try w.print("{f},\n", .{std.zig.fmtId(l.name)});
     try w.writeAll("};\n\n");
-    try unionOf("/// An item of a list.\n", "Item", "List", machine, lists.items, S.schema, w);
+    try unionOf("/// An item of a list.\n", "Item", "List", machine, lists, S.item, w);
 }
 
 fn schemaType(machine: m.Machine, schema: ?m.Schema, w: *Writer) Writer.Error!void {

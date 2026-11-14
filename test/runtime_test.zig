@@ -1338,13 +1338,13 @@ test "the host, the C ABI and the simulator run a machine with nothing but views
     var seen: Seen = .{ .io = std.testing.io };
     const core = C.create(Seen.onEvent, null, &seen).?;
     C.start(core);
-    C.send(core, 1, @backingInt(rt_bare.View.Home), "open", null);
-    C.send(core, 2, @backingInt(rt_bare.View.Dlg), "close", null);
-    C.edit(core, 3, "F", null);
-    C.notify(core, "watcher", null);
+    C.send(core, 1, @backingInt(rt_bare.View.Home), @backingInt(rt_bare.Action.open), null);
+    C.send(core, 2, @backingInt(rt_bare.View.Dlg), @backingInt(rt_bare.Action.close), null);
+    C.edit(core, 3, 0, null); // it has no form, no notification and no list: each id is out of range
+    C.notify(core, 0, null);
     C.resolve(core, 1, 0, null);
-    try std.testing.expectEqual(null, C.slice(core, 3, "rows", 0, 1));
-    C.send(core, 3, @backingInt(rt_bare.View.Home), "quit", null);
+    try std.testing.expectEqual(null, C.slice(core, 3, 0, 0, 1));
+    C.send(core, 3, @backingInt(rt_bare.View.Home), @backingInt(rt_bare.Action.quit), null);
     try seen.finished.waitTimeout(seen.io, .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } });
     C.destroy(core);
     try std.testing.expectEqual(3, seen.shown.load(.monotonic));

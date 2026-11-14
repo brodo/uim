@@ -269,7 +269,7 @@ pub fn Host(comptime M: type) type {
             /// What a message says. What it points to is in the message's arena.
             pub const Body = union(enum) {
                 start,
-                send: struct { action: M.Action, payload: M.Payload, revision: ?u64, view: ?M.View = null },
+                send: struct { action: M.Action, payload: M.Payload, revision: ?u64 },
                 edit: struct { fields: M.Fields, revision: ?u64 },
                 resolve: if (has_operations) struct { id: u64, outcome: Outcome } else void,
                 progress: if (has_operations) struct { id: u64, data: M.Progress } else void,
@@ -374,25 +374,12 @@ pub fn Host(comptime M: type) type {
 
         /// Delivers a user action. `revision` is that of the `shown` event the user acted on.
         pub fn send(host: *Self, action: M.Action, payload: M.Payload, revision: ?u64) Allocator.Error!void {
-            return host.sendFrom(null, action, payload, revision);
-        }
-
-        /// Delivers a user action that was sent for `view`. It is rejected
-        /// unless that view is the top one.
-        pub fn sendFrom(
-            host: *Self,
-            view: ?M.View,
-            action: M.Action,
-            payload: M.Payload,
-            revision: ?u64,
-        ) Allocator.Error!void {
             const d = try host.draft();
             errdefer d.discard();
             d.post(.{ .send = .{
                 .action = action,
                 .payload = try typed.clone(d.arena, payload),
                 .revision = revision,
-                .view = view,
             } });
         }
 
@@ -520,13 +507,7 @@ pub fn Host(comptime M: type) type {
                 .out_of_memory => return host.die(),
                 .start => try host.deliver("start", rt.start()),
                 .refuse => |r| return host.reject(r.label, r.reason),
-                .send => |s| {
-                    const label = nameOf(s.action);
-                    if (s.view) |view| if (rt.top()) |frame| {
-                        if (frame.view != view) return host.reject(label, "sent for another view than the one shown");
-                    };
-                    try host.deliver(label, rt.send(s.action, s.payload, s.revision));
-                },
+                .send => |s| try host.deliver(nameOf(s.action), rt.send(s.action, s.payload, s.revision)),
                 .edit => |e| try host.deliver(labelOf("edit:", e.fields), rt.edit(e.fields, e.revision)),
                 .notify => |n| try host.deliver(labelOf("notify:", n), rt.notify(n)),
                 .progress => |p| {

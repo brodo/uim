@@ -171,7 +171,7 @@ fn describe(w: *Io.Writer, event: *const abi.Event) Io.Writer.Error!void {
             try s.endObject();
             try s.objectField("actions");
             try s.beginArray();
-            for (shown.actions[0..shown.actions_len]) |name| try s.write(std.mem.span(name));
+            for (shown.actions[0..shown.actions_len]) |id| try s.write(g.machine.action_names[id]);
             try s.endArray();
             try s.objectField("busy");
             try s.write(if (shown.busy) |op| std.mem.span(op) else null);
@@ -397,6 +397,11 @@ const Fixture = struct {
         return error.Timeout;
     }
 };
+
+/// The id of an action on the C ABI.
+fn act(action: g.Action) u32 {
+    return @backingInt(action);
+}
 
 fn expectContains(haystack: []const u8, needle: []const u8) !void {
     if (std.mem.indexOf(u8, haystack, needle) == null) {
@@ -768,44 +773,44 @@ test "the C ABI: a session through the exported functions" {
         try recorder.next("shown"),
     );
 
-    C.send(core, 0, home, "save", null);
+    C.send(core, 0, home, act(.save), null);
     try expectEqualStrings(
         "{\"type\":\"rejected\",\"action\":\"save\",\"reason\":\"stale: sent for revision 0, now at 1\"}",
         try recorder.next("rejected"),
     );
-    C.send(core, 1, home, "save", null);
+    C.send(core, 1, home, act(.save), null);
     try expectContains(
         try recorder.next("\"busy\":\"Op.Save\""),
         "{\"id\":1,\"op\":\"Op.Save\",\"mode\":\"blocking\",\"task\":null,\"cancellable\":false,\"cancelling\":false}",
     );
     try expectContains(try recorder.next("\"view\":\"Saved\""), "\"revision\":3"); // one main view closed, one opened
 
-    const rows = C.slice(core, 3, "rows", 1, 3).?;
+    const rows = C.slice(core, 3, @backingInt(g.List.rows), 1, 3).?;
     try expectEqual(3, rows.items_len);
     const items: [*]const g.c.Row = @ptrCast(@alignCast(rows.items.?));
     try expectEqual(.{ 1, 2, 3 }, .{ items[0].n, items[1].n, items[2].n });
     C.free(core, rows);
-    try expectEqual(null, C.slice(core, 1, "rows", 1, 3));
-    try expectEqual(null, C.slice(core, 3, "nope", 1, 3));
-    const none = C.slice(core, 3, "rows", 1, 0).?;
+    try expectEqual(null, C.slice(core, 1, @backingInt(g.List.rows), 1, 3));
+    try expectEqual(null, C.slice(core, 3, 99, 1, 3));
+    const none = C.slice(core, 3, @backingInt(g.List.rows), 1, 0).?;
     try expectEqual(.{ null, 0 }, .{ none.items, none.items_len });
     C.free(core, none);
     C.free(core, null);
 
-    C.send(core, 3, saved, "home", null);
-    C.notify(core, "appActivated", null);
+    C.send(core, 3, saved, act(.home), null);
+    C.notify(core, @backingInt(g.NotificationKind.appActivated), null);
     try expectContains(try recorder.next("\"external\":1"), "\"revision\":5");
-    C.notify(core, "nope", null);
+    C.notify(core, 99, null);
     try expectContains(
         try recorder.next("rejected"),
-        "\"action\":\"notify:nope\",\"reason\":\"the machine declares no such notification\"",
+        "\"action\":\"notify\",\"reason\":\"the machine declares no such notification\"",
     );
-    C.edit(core, 5, "Rename", null);
+    C.edit(core, 5, @backingInt(g.Form.Rename), null);
     try expectContains(try recorder.next("rejected"), "\"action\":\"edit:Rename\"");
-    C.edit(core, 5, "F", null);
-    try expectContains(try recorder.next("rejected"), "\"edit:F\",\"reason\":\"the machine has no such form\"");
+    C.edit(core, 5, 99, null);
+    try expectContains(try recorder.next("rejected"), "\"edit\",\"reason\":\"the machine has no such form\"");
 
-    C.send(core, 5, home, "copy", null);
+    C.send(core, 5, home, act(.copy), null);
     const effect = try recorder.effect(0);
     try expectEqualStrings("Op.Copy", effect.op);
     try expectEqualStrings("{}", effect.payload);
@@ -815,27 +820,28 @@ test "the C ABI: a session through the exported functions" {
     _ = try recorder.next("\"last\":[\"Op.Save ok\",\"Op.Copy ok 9\"]");
 
     // The view and the action say what the payload points to.
-    C.send(core, 5, home, "load", &numbered(2));
+    C.send(core, 5, home, act(.load), &numbered(2));
     const load = try recorder.effect(1);
     try expectEqualStrings("{\"n\":2}", load.payload);
     C.resolve(core, load.id, opId("Op.Load"), &.{ .result = &numbered(2) });
     _ = try recorder.next("\"last\":[\"Op.Save ok\",\"Op.Copy ok 9\",\"Op.Load ok 2\"]");
-    C.send(core, 5, saved, "load", &numbered(2)); // Saved is not the view shown
-    try expectContains(try recorder.next("rejected"), "sent for another view than the one shown");
-    C.send(core, 5, 99, "load", &numbered(2));
-    try expectContains(try recorder.next("rejected"), "sent for another view than the one shown");
-    C.send(core, 5, home, "nope", null);
-    try expectContains(try recorder.next("rejected"), "\"nope\",\"reason\":\"the machine has no such action\"");
-    C.send(core, 5, home, "load", null);
+    // The view is not compared with the one shown: Saved has no `load`, so nothing is read.
+    C.send(core, 5, saved, act(.load), &numbered(2));
+    try expectContains(try recorder.next("rejected"), "\"load\",\"reason\":\"invalid payload: load takes N, not none\"");
+    C.send(core, 5, 99, act(.load), &numbered(2));
+    try expectContains(try recorder.next("rejected"), "\"load\",\"reason\":\"the machine has no such view\"");
+    C.send(core, 5, home, 99, null);
+    try expectContains(try recorder.next("rejected"), "\"send\",\"reason\":\"the machine has no such action\"");
+    C.send(core, 5, home, act(.load), null);
     try expectContains(try recorder.next("rejected"), "\"action\":\"load\",\"reason\":\"the payload is NULL\"");
 
-    C.send(core, 5, home, "copy", null);
+    C.send(core, 5, home, act(.copy), null);
     const failing = try recorder.effect(2);
     const denied: abi.OpError = .{ .name = "Clipboard.Denied", .cause = "no" };
     C.resolve(core, failing.id, opId("Op.Copy"), &.{ .@"error" = &denied });
     const refused = try recorder.next("\"view\":\"Err\"");
     try expectContains(refused, "\"error\":{\"name\":\"Clipboard.Denied\",\"cause\":\"no\"}");
-    C.send(core, 6, err_view, "close", null);
+    C.send(core, 6, err_view, act(.close), null);
     try expectContains(try recorder.next("\"view\":\"Home\""), "\"revision\":7");
 
     // An outcome the core can't read fails the effect.
@@ -849,14 +855,14 @@ test "the C ABI: a session through the exported functions" {
         .{ opId("Op.Copy"), &.{ .@"error" = &busy }, "Subject.repo is not UTF-8" },
     };
     for (unreadable, 3..) |case, index| {
-        C.send(core, revision, home, "copy", null);
+        C.send(core, revision, home, act(.copy), null);
         C.resolve(core, (try recorder.effect(index)).id, case[0], case[1]);
         try expectContains(try recorder.next("\"view\":\"Err\""), case[2]);
-        C.send(core, revision + 1, err_view, "close", null);
+        C.send(core, revision + 1, err_view, act(.close), null);
         revision += 2;
     }
 
-    C.send(core, revision, home, "quit", null);
+    C.send(core, revision, home, act(.quit), null);
     try expectEqualStrings("{\"type\":\"finished\"}", try recorder.next("finished"));
 }
 
@@ -979,9 +985,9 @@ test "a shown event as a struct: strings, arrays, and what can be absent" {
     try expectEqualStrings("Git.Failed", std.mem.span(shown.@"error".?.name));
     try expectEqualStrings("exit 1", std.mem.span(shown.@"error".?.cause));
     try expectEqual(3, shown.actions_len);
-    try expectEqualStrings("close", std.mem.span(shown.actions[0]));
-    try expectEqualStrings("save", std.mem.span(shown.actions[1]));
-    try expectEqualStrings("quit", std.mem.span(shown.actions[2]));
+    try expectEqual(act(.close), shown.actions[0]);
+    try expectEqual(act(.save), shown.actions[1]);
+    try expectEqual(act(.quit), shown.actions[2]);
     try expectEqualStrings("Op.Save", std.mem.span(shown.busy.?));
     try expectEqual(3, shown.running_len);
     const first = shown.running[0];
