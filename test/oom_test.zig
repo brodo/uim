@@ -71,6 +71,13 @@ fn expectView(view: g.View, ev: Event) !void {
     try expectEqual(view, ev.shown.view);
 }
 
+/// The id of the one request started since the last call that is still in flight.
+fn started(rt: *Rt) !u64 {
+    const requests = try rt.takeStarted();
+    try expectEqual(1, requests.len);
+    return requests[0].call.id;
+}
+
 /// A session that goes through every kind of message. `gpa` is the runtime's allocator.
 fn session(gpa: Allocator) !void {
     var app: App = .{};
@@ -84,18 +91,16 @@ fn session(gpa: Allocator) !void {
     }
 
     // A blocking start, then a dialog with params and a form.
-    var ev = try rt.start();
-    try expectEvent(.requested, ev);
-    try expectView(.Home, try rt.resolve(ev.requested.call.id, .{ .result = .{ .@"Op.Init" = {} } }));
+    try expectEvent(.waiting, try rt.start());
+    try expectView(.Home, try rt.resolve(try started(rt), .{ .result = .{ .@"Op.Init" = {} } }));
     try expectView(.Dlg, try rt.send(.open, .{ .id = "x1" }, null));
     try expectView(.Dlg, try rt.edit(.{ .F = .{ .name = "a" } }, null));
     try expect(try rt.isAvailable(.submit));
     try expectEqual(0, (try rt.violatedInvariants()).len);
 
     // A route to a blocking, cancellable operation with params, progress and a result.
-    ev = try rt.send(.submit, .{}, null);
-    try expectEvent(.requested, ev);
-    const save = ev.requested.call.id;
+    try expectView(.Dlg, try rt.send(.submit, .{}, null));
+    const save = try started(rt);
     try expectView(.Dlg, try rt.progress(save, .{ .@"Op.Save" = .{ .percent = 50 } }));
     try expect(try rt.cancel(save) != null);
     try expectEvent(.rejected, try rt.send(.close, .{}, null)); // busy
@@ -104,26 +109,22 @@ fn session(gpa: Allocator) !void {
     // A concurrent operation, replaced by a newer request for it.
     try expectView(.Home, try rt.send(.load, .{}, null));
     try expectView(.Home, try rt.send(.load, .{}, null));
-    var started = try rt.takeStarted();
-    try expectEqual(1, started.len);
-    try expectView(.Home, try rt.resolve(started[0].call.id, .{ .result = .{ .@"Op.Load" = {} } }));
+    try expectView(.Home, try rt.resolve(try started(rt), .{ .result = .{ .@"Op.Load" = {} } }));
 
     // A detached operation that fails with data and follows the error route.
     try expectView(.Home, try rt.send(.sync, .{}, null));
-    started = try rt.takeStarted();
-    try expectEqual(1, started.len);
+    const sync = try started(rt);
     const failure: Rt.Outcome = .{ .failure = .{
         .name = "E.Net",
         .cause = "offline",
         .data = .{ .@"E.Net" = .{ .op = "sync" } },
     } };
-    try expectView(.Err, try rt.resolve(started[0].call.id, failure));
+    try expectView(.Err, try rt.resolve(sync, failure));
     try expectView(.Home, try rt.send(.close, .{}, null));
 
     // A task, an operation without a request, and one that fails in `prepare`.
-    ev = try rt.startTask(.Tick);
-    try expectEvent(.requested, ev);
-    try expectView(.Home, try rt.resolve(ev.requested.call.id, .{ .result = .{ .@"Op.Tick" = {} } }));
+    try expectView(.Home, try rt.startTask(.Tick));
+    try expectView(.Home, try rt.resolve(try started(rt), .{ .result = .{ .@"Op.Tick" = {} } }));
     try expectView(.Home, try rt.send(.pure, .{}, null));
     try expectView(.Err, try rt.send(.bad, .{}, null));
     try expectView(.Err, try rt.refresh());

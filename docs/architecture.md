@@ -62,16 +62,18 @@ replays exactly. That makes it useful for bug reports.
    `Shown(view, view_model, actions, …)`.
 3. If the machine reaches an **operation**, the app core turns it into **exactly one effect
    request** (`App.prepare`). The operation's *mode* says what the machine does meanwhile (§7.1):
-   - For a **blocking** operation the runtime returns `Requested(request)` and waits. While it
-     waits, `send()` is rejected as *busy*. `Shown` events still arrive (for progress or other
-     results) with `busy` set and no actions enabled except quitting.
+   - For a **blocking** operation the machine waits. The runtime returns `Shown` with `busy`
+     set and no actions enabled except quitting, or `Waiting` if no view is open yet. While it
+     waits, `send()` is rejected as *busy*; `Shown` events still arrive (for progress or other
+     results).
    - For a **detached** or **concurrent** operation the machine continues at once, so the user
      can go on while the request runs.
    - Some operations need no IO, such as changing a sort order. For those, `prepare` returns
      `None`. The app core applies them immediately and no request is made.
    - `prepare` can also fail early by raising `OpError`. For example, it re-checks a form and
      raises `Form.Invalid`.
-4. The host passes the request to an executor, chosen by the operation's name.
+4. The host takes the requests the message started from the runtime (`take_started`) and passes
+   each to an executor, chosen by the operation's name.
 5. The host reports the outcome with `resolve(id, result=…)` or `resolve(id, error=OpError(…))`.
 6. The app core's reducer folds the result into the model (`App.apply` / `App.apply_error`).
    Errors can carry data; a sync conflict, for example, comes with the notes that conflict. After
@@ -576,7 +578,7 @@ It says what the machine does while the request runs:
 - **Late messages.** `progress`, `cancel` and `resolve` for a request that is no longer in flight
   are ignored. They are ordinary races: the user presses Cancel as the result arrives, or a newer
   request replaced the one that just finished.
-- **What the shell sees.** `Requested.request.cancellable` and `Shown.running`, which lists every
+- **What the shell sees.** `request.cancellable` and `Shown.running`, which lists every
   request in flight with `cancellable` and `cancelling`. The shell uses them to show Cancel
   buttons.
 

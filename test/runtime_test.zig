@@ -286,6 +286,7 @@ fn Session(comptime M: type) type {
             const a = s.arena.allocator();
             var ev = first;
             while (true) {
+                // Resolving a request invalidates the list, so it is copied first.
                 const Started = struct { id: u64, op: M.Operation, params: M.OpParams };
                 var started: std.ArrayList(Started) = .empty;
                 for (try s.rt.takeStarted()) |r|
@@ -294,14 +295,8 @@ fn Session(comptime M: type) type {
                         .op = r.call.op,
                         .params = try uim.typed.clone(a, r.call.params),
                     });
-                for (started.items) |r| {
-                    const out = try s.run(r.id, r.op, r.params);
-                    if (ev != .requested) ev = out;
-                }
-                if (ev == .requested) {
-                    const r = ev.requested;
-                    ev = try s.run(r.call.id, r.call.op, try uim.typed.clone(a, r.call.params));
-                } else if (started.items.len == 0) return ev;
+                if (started.items.len == 0) return ev;
+                for (started.items) |r| ev = try s.run(r.id, r.op, r.params);
             }
         }
 
@@ -331,12 +326,15 @@ fn Session(comptime M: type) type {
             return ev.rejected;
         }
 
-        fn requested(ev: R.Event) !*const R.Request {
-            if (ev != .requested) {
-                std.debug.print("expected requested, got {t}\n", .{ev});
+        /// The one request the message behind `ev` started.
+        fn requested(s: *Self, ev: R.Event) !*const R.Request {
+            if (ev != .shown and ev != .waiting) {
+                std.debug.print("expected a request, got {t}\n", .{ev});
                 return error.TestUnexpectedEvent;
             }
-            return ev.requested;
+            const started = try s.rt.takeStarted();
+            try expectEqual(1, started.len);
+            return started[0];
         }
 
         fn failed(ev: R.Event) !uim.runtime.Failed {
@@ -648,7 +646,7 @@ test "nothing moves while a blocking request is awaited" {
     defer s.destroy();
     _ = try s.hstart();
     _ = try s.hsend(.extra, .{});
-    const id = (try Req.requested(try s.send(.run, .{}))).call.id;
+    const id = (try s.requested(try s.send(.run, .{}))).call.id;
     try expectEqualSlices((try Req.shown(try s.notify(.{ .ok = false }))).stack, &.{.Extra});
     try expectEqualSlices((try Req.shown(try s.resolveOk(id, .@"Op.Slow"))).stack, &.{.Home});
 }
@@ -700,7 +698,7 @@ test "an error in a hook fails the machine" {
         _ = try s.rt.start();
         var ev: Hooks.R.Event = undefined;
         if (std.mem.eql(u8, hook, "onProgress")) {
-            const id = (try Hooks.requested(try s.rt.startTask(.Tick))).call.id;
+            const id = (try s.requested(try s.rt.startTask(.Tick))).call.id;
             s.world.boom = hook;
             ev = try s.rt.progress(id, .{ .@"Op.Bg" = {} });
         } else if (std.mem.eql(u8, hook, "edit")) {
@@ -784,9 +782,9 @@ test "a request carries its subject, and the subject of another operation fails 
     defer s.destroy();
     _ = try s.rt.start();
     s.world.subject_repo = "a";
-    try expectEqualStrings("a", (try Subjects.requested(try s.send(.named, .{}))).subject.@"Op.Named".repo);
+    try expectEqualStrings("a", (try s.requested(try s.send(.named, .{}))).subject.@"Op.Named".repo);
     _ = try s.resolveOk(1, .@"Op.Named");
-    try expectEqual({}, (try Subjects.requested(try s.send(.bare, .{}))).subject.@"Op.Bare");
+    try expectEqual({}, (try s.requested(try s.send(.bare, .{}))).subject.@"Op.Bare");
     _ = try s.resolveOk(2, .@"Op.Bare");
     s.world.wrong = .subject;
     const cause = (try Subjects.failed(try s.send(.named, .{}))).cause;
@@ -839,7 +837,7 @@ test "an operation becomes one request, and resolve continues" {
     const s = try Requests.create();
     defer s.destroy();
     _ = try s.rt.start();
-    const r = try Requests.requested(try s.send(.run, .{}));
+    const r = try s.requested(try s.send(.run, .{}));
     try expectEqual(1, r.call.id);
     try expectEqual(.@"Op.A", r.call.op);
     try expectEqual({}, r.payload.@"Op.A");
@@ -847,6 +845,21 @@ test "an operation becomes one request, and resolve continues" {
     try expectEqual(0, s.world.applied.items.len); // nothing applied before the result arrives
     try expectEqual(.Done, (try Requests.shown(try s.resolveOk(1, .@"Op.A"))).view);
     try expectStrings(&.{"Op.A {}"}, s.world.applied.items);
+}
+
+test "a blocking request is shown as busy, and comes out of takeStarted once" {
+    const s = try Requests.create();
+    defer s.destroy();
+    _ = try s.rt.start();
+    const ev = try Requests.shown(try s.send(.run, .{}));
+    try expectEqual(.@"Op.A", ev.busy.?);
+    try expectEqual(.blocking, ev.running[0].mode);
+    const started = try s.rt.takeStarted();
+    try expectEqual(1, started.len);
+    try expectEqual(ev.running[0].id, started[0].call.id);
+    try expectEqual(0, (try s.rt.takeStarted()).len);
+    _ = try s.rt.refresh();
+    try expectEqual(0, (try s.rt.takeStarted()).len);
 }
 
 test "busy while a request is pending" {
@@ -902,7 +915,7 @@ test "the request and the result of another operation are the error Internal" {
     try expectContains(ev.@"error".?.cause, "Op.A request is that of Op.P");
     s.world.wrong = .nothing;
     _ = try s.send(.close, .{});
-    const id = (try Requests.requested(try s.send(.run, .{}))).call.id;
+    const id = (try s.requested(try s.send(.run, .{}))).call.id;
     ev = try Requests.shown(try s.resolveOk(id, .@"Op.P"));
     try expectEqual(.Err, ev.view);
     try expectContains(ev.@"error".?.cause, "Op.A result is that of Op.P");
@@ -940,9 +953,9 @@ test "a task never navigates and runs beside a blocking request" {
     const s = try Tasks.create();
     defer s.destroy();
     _ = try s.rt.start();
-    const fg = try Tasks.requested(try s.send(.slow, .{}));
+    const fg = try s.requested(try s.send(.slow, .{}));
     const fg_id = fg.call.id;
-    const bg = try Tasks.requested(try s.rt.startTask(.Tick));
+    const bg = try s.requested(try s.rt.startTask(.Tick));
     try expect(bg.background() and !fg.background());
     try expectEqual(.Tick, bg.call.task.?);
     const ev = try Tasks.shown(try s.resolveOk(bg.call.id, .@"Op.Bg"));
@@ -958,7 +971,7 @@ test "app core bugs in a task become Internal errors" {
     defer s.destroy();
     _ = try s.rt.start();
     // a reducer bug
-    const id = (try Tasks.requested(try s.rt.startTask(.Tick))).call.id;
+    const id = (try s.requested(try s.rt.startTask(.Tick))).call.id;
     s.world.boom = "apply";
     const ev = try Tasks.shown(try s.resolveOk(id, .@"Op.Bg"));
     try expectEqual(.Home, ev.view);
@@ -976,7 +989,7 @@ test "app core bugs in a task become Internal errors" {
     // only a bug in applyError fails the machine
     s.world.pure = &.{};
     s.world.boom = "applyError";
-    const id2 = (try Tasks.requested(try s.rt.startTask(.Tick))).call.id;
+    const id2 = (try s.requested(try s.rt.startTask(.Tick))).call.id;
     try expectEqualStrings("Internal", (try Tasks.failed(try s.resolveErr(id2, "Offline"))).name);
 }
 
@@ -984,7 +997,7 @@ test "a task's when, and one at a time" {
     const s = try Tasks.create();
     defer s.destroy();
     _ = try s.rt.start();
-    _ = try Tasks.requested(try s.rt.startTask(.Tick));
+    _ = try s.requested(try s.rt.startTask(.Tick));
     try expectEqualStrings("already running", (try Tasks.rejected(try s.rt.startTask(.Tick))).reason);
     const s2 = try Tasks.create();
     defer s2.destroy();
@@ -999,7 +1012,7 @@ test "progress and cancel" {
     const s = try Tasks.create();
     defer s.destroy();
     _ = try s.rt.start();
-    const req = try Tasks.requested(try s.send(.slow, .{}));
+    const req = try s.requested(try s.send(.slow, .{}));
     const id = req.call.id;
     try expect((try Tasks.shown(try s.rt.progress(id, .{ .@"Op.Slow" = .{ .percent = 5 } }))).running[0].cancellable);
     try expectStrings(&.{"{\"percent\":5}"}, s.world.progress.items);
@@ -1012,7 +1025,7 @@ test "progress and cancel" {
     const ev = try Tasks.shown(try s.resolveErr(id, "Cancelled"));
     try expectEqual(.Home, ev.view);
     try expectEqualStrings("Cancelled", ev.@"error".?.name);
-    const run = (try Tasks.requested(try s.send(.run, .{}))).call.id;
+    const run = (try s.requested(try s.send(.run, .{}))).call.id;
     try std.testing.expectError(error.NotCancellable, s.rt.cancel(run));
 }
 
@@ -1020,7 +1033,7 @@ test "late messages about a finished request are ignored" {
     const s = try Tasks.create();
     defer s.destroy();
     _ = try s.rt.start();
-    const id = (try Tasks.requested(try s.send(.slow, .{}))).call.id;
+    const id = (try s.requested(try s.send(.slow, .{}))).call.id;
     _ = try s.resolveOk(id, .@"Op.Slow");
     try expectEqual(.Elsewhere, (try Tasks.shown(try s.rt.progress(id, .{ .@"Op.Slow" = .{ .percent = 1 } }))).view);
     try expect(try s.rt.cancel(id) == null);
@@ -1034,7 +1047,7 @@ test "typed request and result" {
     const s = try Tasks.create();
     defer s.destroy();
     _ = try s.rt.start();
-    const r = try Tasks.requested(try s.send(.run, .{}));
+    const r = try s.requested(try s.send(.run, .{}));
     try expectEqualStrings("Op.A", r.payload.@"Op.A".op);
     try expectEqual(.Elsewhere, (try Tasks.shown(try s.resolveOk(r.call.id, .@"Op.A"))).view);
     try expectStrings(&.{"Op.A {\"done\":\"Op.A\"}"}, s.world.applied.items);
@@ -1060,7 +1073,7 @@ test "a second click does not confirm the next dialog" {
     defer s.destroy();
     const home = (try Revisions.shown(try s.rt.start())).revision;
     const ask = (try Revisions.shown(try s.sendAt(.open, home))).revision;
-    const first = (try Revisions.requested(try s.sendAt(.submit, ask))).call.id;
+    const first = (try s.requested(try s.sendAt(.submit, ask))).call.id;
     const sure = try Revisions.shown(try s.resolveOk(first, .@"Op.A"));
     try expectEqual(.Sure, sure.view);
     const sure_revision = sure.revision;
@@ -1068,7 +1081,7 @@ test "a second click does not confirm the next dialog" {
     try expectContains(late.reason, "stale");
     try expect(s.rt.pending == null); // Op.B did not start
     try expectEqual(.Sure, s.rt.top().?.view);
-    try expectEqual(.@"Op.B", (try Revisions.requested(try s.sendAt(.submit, sure_revision))).call.op);
+    try expectEqual(.@"Op.B", (try s.requested(try s.sendAt(.submit, sure_revision))).call.op);
 }
 
 test "edits reach the app core unless stale or the form is gone" {
@@ -1175,7 +1188,7 @@ test "a concurrent operation runs beside a blocking one, but not the other way r
     _ = try s.rt.start();
     _ = try s.send(.load, .{});
     const load = (try s.rt.takeStarted())[0].call.id;
-    const save = (try Modes.requested(try s.send(.save, .{}))).call.id;
+    const save = (try s.requested(try s.send(.save, .{}))).call.id;
     // blocking stops every action
     try expectEqualStrings("busy: waiting for Op.Save", (try Modes.rejected(try s.send(.load, .{}))).reason);
     try expectEqual(.@"Op.Save", (try Modes.shown(try s.resolveOk(load, .@"Op.Load"))).busy.?);
@@ -1186,17 +1199,18 @@ test "a concurrent operation can continue with a blocking one" {
     const s = try Modes.create();
     defer s.destroy();
     _ = try s.rt.start();
-    try expectEqual(.@"Op.Save", (try Modes.requested(try s.send(.loadThenSave, .{}))).call.op);
-    const started = try s.rt.takeStarted();
-    try expectEqual(1, started.len);
+    try expectEqual(.@"Op.Save", (try Modes.shown(try s.send(.loadThenSave, .{}))).busy.?);
+    const started = try s.rt.takeStarted(); // both, in the order they started
+    try expectEqual(2, started.len);
     try expectEqual(.@"Op.Load", started[0].call.op);
+    try expectEqual(.@"Op.Save", started[1].call.op);
 }
 
 test "quit gets through a blocking request" {
     const s = try Modes.create();
     defer s.destroy();
     _ = try s.rt.start();
-    const save = (try Modes.requested(try s.send(.save, .{}))).call.id;
+    const save = (try s.requested(try s.send(.save, .{}))).call.id;
     try expectEqualSlices(try s.rt.availableActions(), &.{.quit});
     try expect(try s.send(.quit, .{}) == .finished);
     try expect(try s.resolveOk(save, .@"Op.Save") == .finished); // its outcome no longer matters
@@ -1224,7 +1238,7 @@ test "an error with declared data carries the data of its name" {
     const s = try ErrorData.create();
     defer s.destroy();
     _ = try s.rt.start();
-    var id = (try ErrorData.requested(try s.send(.go, .{}))).call.id;
+    var id = (try s.requested(try s.send(.go, .{}))).call.id;
     const conflict: ErrorData.R.OpError = .{
         .name = "E.Conflict",
         .data = .{ .@"E.Conflict" = .{ .files = &.{"a.txt"} } },
@@ -1235,7 +1249,7 @@ test "an error with declared data carries the data of its name" {
     _ = try s.send(.close, .{});
 
     // The data of another error is an executor bug.
-    id = (try ErrorData.requested(try s.send(.go, .{}))).call.id;
+    id = (try s.requested(try s.send(.go, .{}))).call.id;
     const wrong: ErrorData.R.OpError = .{ .name = "E.Conflict", .data = .{ .@"E.Lost" = .{ .done = "x" } } };
     ev = try ErrorData.shown(try s.rt.resolve(id, .{ .failure = wrong }));
     try expectEqual(.Err, ev.view);
@@ -1245,14 +1259,14 @@ test "an error with declared data carries the data of its name" {
     _ = try s.send(.close, .{});
 
     // So is no data.
-    id = (try ErrorData.requested(try s.send(.go, .{}))).call.id;
+    id = (try s.requested(try s.send(.go, .{}))).call.id;
     ev = try ErrorData.shown(try s.resolveErr(id, "E.Conflict"));
     try expectEqualStrings("Internal", ev.@"error".?.name);
     try expectContains(ev.@"error".?.cause, "Op.Go E.Conflict: it has no data");
     _ = try s.send(.close, .{});
 
     // An error without declared data carries none.
-    id = (try ErrorData.requested(try s.send(.go, .{}))).call.id;
+    id = (try s.requested(try s.send(.go, .{}))).call.id;
     ev = try ErrorData.shown(try s.resolveErr(id, "E.Other"));
     try expectEqualStrings("E.Other", ev.@"error".?.name);
     try expectEqualStrings("", s.world.error_data);
@@ -1269,7 +1283,7 @@ test "the data of an error from prepare or from a task is checked too" {
     _ = try s.send(.close, .{});
 
     s.world.prepare_fails = null;
-    const id = (try ErrorData.requested(try s.rt.startTask(.Tick))).call.id;
+    const id = (try s.requested(try s.rt.startTask(.Tick))).call.id;
     _ = try ErrorData.shown(try s.resolveErr(id, "E.Conflict"));
     try expectEqualStrings("Op.Bg Internal", s.world.applied.items[s.world.applied.items.len - 1]);
 }

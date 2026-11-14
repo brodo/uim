@@ -706,8 +706,8 @@ These are the events the runtime produces, in the reference runtime's names:
   exactly `actions`. `revision` changes whenever the view stack changes. `busy` names the blocking operation
   the machine waits for; then `actions` holds at most actions that quit. `running` lists every
   request in flight with its `mode`, `cancellable` and `cancelling`
-- `Requested(request)`: Run `request` (id, op, payload, subject, mode, cancellable) and report back
-  with `resolve`. Returned for blocking operations and tasks
+- `Waiting`: The machine waits for a blocking request and no view is open yet, as it can at
+  `start`. There is nothing to show
 - `Rejected(action, reason)`: The action, edit, notification or progress report was refused
   and nothing ran: not available, an invalid payload, fields or data, an unknown notification kind,
   busy, or stale
@@ -724,9 +724,11 @@ The runtime has this API:
 - `edit(form, fields, revision)` reports edited form fields and shows the top view again. Fields
   that don't match the form's type are refused (section 8).
 - `resolve(request_id, result=… | error=…)` reports an effect's outcome.
-- `take_started()` returns the detached and concurrent requests started since the last call that
-  are still in flight; one that a newer request already replaced isn't included. The driver runs
-  them like a `Requested` one. Over the C ABI they are pushed like every other event.
+- `take_started()` returns the requests started since the last call that are still in flight, in
+  any mode; one that a newer request already replaced isn't included. Every request leaves the
+  runtime this way. The driver calls it after every message, runs each `request` (id, op,
+  payload, subject, mode, cancellable) and reports back with `resolve`. Over the C ABI a request
+  without an executor in the core is passed to the effect callback.
 - `notify(kind, data)` reports a change from outside, such as a file watcher. A kind the machine
   doesn't declare, or data that doesn't match its type, is refused (section 7.2).
 - `refresh()` shows the top view again.

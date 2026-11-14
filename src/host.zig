@@ -251,7 +251,7 @@ pub fn Host(comptime M: type) type {
             /// Passed to the callbacks.
             ctx: ?*anyopaque = null,
             /// Called on the core thread with `shown`, `rejected`, `finished`
-            /// and `failed` events, never with `requested`.
+            /// and `failed` events, never with `waiting`.
             onEvent: *const fn (ctx: ?*anyopaque, event: Event) void,
             /// Called on the core thread with a shell effect to run. The
             /// shell reports back with `resolve`. Without it, a shell effect
@@ -582,25 +582,15 @@ pub fn Host(comptime M: type) type {
             try host.emit(event);
         }
 
-        /// Runs the requests the message made and pushes its event. A
-        /// request the machine waits for becomes a `shown` event with `busy` set.
-        fn emit(host: *Self, first: Event) Allocator.Error!void {
-            const rt = host.runtime;
-            var event = first;
-            if (event == .requested) {
-                try host.dispatch(event.requested);
-                event = rt.refresh() catch |e| switch (e) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => unreachable, // a session that made a request has started
-                };
-            }
-            const started = rt.takeStarted() catch |e| switch (e) {
+        /// Runs the requests the message started and pushes its event.
+        fn emit(host: *Self, event: Event) Allocator.Error!void {
+            const started = host.runtime.takeStarted() catch |e| switch (e) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => unreachable, // it only allocates
             };
             for (started) |request| try host.dispatch(request);
-            // With no view open yet, there is nothing to show while it waits.
-            if (event != .requested) host.options.onEvent(host.options.ctx, event);
+            // With no view open yet, there is nothing to show while the machine waits.
+            if (event != .waiting) host.options.onEvent(host.options.ctx, event);
         }
 
         fn reject(host: *Self, label: []const u8, reason: []const u8) void {

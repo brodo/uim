@@ -2,7 +2,9 @@
 //! against a project's `App`, on the Zig types of that file
 //! (ui-machine-format.md, section 10). It is pure: it never does IO, and is
 //! driven with `start`, `send`, `edit`, `resolve`, `progress`, `cancel`,
-//! `notify`, `refresh` and `startTask`.
+//! `notify`, `refresh` and `startTask`. Each returns the event a shell sees;
+//! the requests it started come out of `takeStarted`, which the driver calls
+//! after every message.
 //!
 //! Memory: an `Event` and everything it points to stay valid until the next
 //! call that changes the runtime (every call except `takeStarted`, `cancel`,
@@ -174,8 +176,9 @@ pub fn Runtime(comptime M: type) type {
 
         pub const Event = union(enum) {
             shown: *const Shown,
-            /// Run the request and report back with `resolve`. Returned for blocking operations and tasks.
-            requested: *const Request,
+            /// The machine waits for a blocking request and no view is open
+            /// yet, as it can at `start`. There is nothing to show.
+            waiting,
             rejected: Rejected,
             finished,
             failed: Failed,
@@ -600,8 +603,9 @@ pub fn Runtime(comptime M: type) type {
             return items;
         }
 
-        /// The detached and concurrent requests started since the last call
-        /// that are still in flight. The driver runs them like a `Requested` one.
+        /// The requests started since the last call that are still in
+        /// flight, in any mode. The driver runs each and reports back with
+        /// `resolve`. One a newer request already replaced isn't included.
         pub fn takeStarted(rt: *Self) Error![]const *const Request {
             var out: std.ArrayList(*const Request) = .empty;
             for (rt.started.items) |id| {
@@ -761,9 +765,11 @@ pub fn Runtime(comptime M: type) type {
                 .request => |payload| {
                     if (try rt.requestError(op, payload)) |err| return rt.settle(call, null, err);
                     try rt.fillRequest(box, payload);
+                    try rt.started.ensureUnusedCapacity(rt.gpa, 1);
                     try rt.background.put(rt.gpa, box.request.call.id, box);
                     keep = true;
-                    return .{ .requested = &box.request };
+                    rt.started.appendAssumeCapacity(box.request.call.id);
+                    return rt.snapshot();
                 },
             }
         }
@@ -913,7 +919,8 @@ pub fn Runtime(comptime M: type) type {
             return rt.fail("Machine.Loop", try a.print("more than {d} steps without showing a view", .{max_steps}));
         }
 
-        /// Runs an operation. Returns the event to stop at, or null to continue with its `then`.
+        /// Runs an operation. Returns the event to stop at, or null to
+        /// continue with its `then`. A request it makes is noted in `started`.
         fn runOperation(
             rt: *Self,
             op: M.Operation,
@@ -969,6 +976,7 @@ pub fn Runtime(comptime M: type) type {
                         return try rt.onError(op, busy, call, action, payload, context);
                     };
                     try rt.fillRequest(box, request_payload);
+                    try rt.started.ensureUnusedCapacity(rt.gpa, 1);
                     if (mode == .concurrent) {
                         // The latest request for an operation wins; tasks' requests aren't replaced.
                         var i: usize = 0;
@@ -996,9 +1004,9 @@ pub fn Runtime(comptime M: type) type {
                         rt.pending = box;
                     }
                     keep = true;
-                    if (mode == .blocking) return .{ .requested = &box.request };
-                    try rt.started.append(rt.gpa, box.request.call.id);
-                    return null;
+                    rt.started.appendAssumeCapacity(box.request.call.id);
+                    // The machine waits for a blocking request; any other continues at once.
+                    return if (mode == .blocking) try rt.snapshot() else null;
                 },
             }
         }
@@ -1113,7 +1121,7 @@ pub fn Runtime(comptime M: type) type {
                 .new, .running => {},
             }
             if (rt.stack.items.len == 0) {
-                if (rt.pending) |p| return .{ .requested = &p.request };
+                if (rt.pending != null) return .waiting;
                 return rt.fail("Machine.NoView", "no view is open");
             }
             return .{ .shown = try rt.makeShown() };

@@ -207,7 +207,7 @@ pub fn EventBuffer(comptime M: type) type {
         }
 
         /// The event as the ABI passes it, valid until the next `fill` or
-        /// `deinit`. `event` is not `requested`.
+        /// `deinit`. `event` is not `waiting`, which the host doesn't pass on.
         pub fn fill(b: *Self, event: Rt.Event) Allocator.Error!*const Event {
             _ = b.arena.reset(.retain_capacity);
             const a = b.arena.allocator();
@@ -264,7 +264,7 @@ pub fn EventBuffer(comptime M: type) type {
                     b.failed = .{ .@"error" = try text(a, failed.name), .cause = try text(a, failed.cause) };
                     b.event = .{ .type = .failed, .failed = &b.failed };
                 },
-                .requested => unreachable, // the host runs requests; it doesn't push them
+                .waiting => unreachable,
             }
             return &b.event;
         }

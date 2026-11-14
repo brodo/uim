@@ -165,8 +165,13 @@ const ev = try rt.send(.@"note.open", .{ .id = "n1" }, revision);
 - **Out of memory.** A call that returns `error.OutOfMemory` may have handled part of its
   message. The runtime can still be queried and destroyed, and it leaks nothing, but the session
   can't be relied on to continue.
-- **Started requests.** `takeStarted` returns the detached and concurrent requests started since
-  the last call that are still in flight; one a newer request already replaced isn't included.
+- **Events.** A message returns the event a shell sees: `shown`, `rejected`, `finished` or
+  `failed`. While the machine waits for a blocking request, `shown` has `busy` set; while it
+  waits and no view is open yet, as it can at `start`, the event is `waiting`.
+- **Started requests.** Every request leaves the runtime through `takeStarted`, in any mode. It
+  returns the requests started since the last call that are still in flight; one a newer request
+  already replaced isn't included. A driver calls it after every message and runs what it
+  returns.
 - **Contract errors.** Calling `start` twice, sending a message before `start` or an action after
   the session finished, or naming a request that was never made returns an error (`AlreadyStarted`,
   `NotRunning`, `UnknownRequest`, `NotCancellable`). After the session finished, `notify`,
@@ -232,7 +237,7 @@ thread, also from inside a callback.
   discards.
 - **Events.** `Options.onEvent` gets every `shown`, `rejected`, `finished` and `failed` event on
   the core thread. What it is handed is valid only during the call. While the machine waits for a
-  blocking request, it gets a `shown` with `busy` set instead of `requested`.
+  blocking request, it gets a `shown` with `busy` set; a `waiting` event is not passed on.
 - **Executors.** `Options.routes` names the executor of an `M.Operation`. `Executor.of(&impl)`
   takes any type with `run(job) !Outcome`, which runs on a thread of the `Io` and may block, and
   optionally `cancel(job)`. A `Job` has the request's `id`, `op`, `payload` (an `M.Request`) and

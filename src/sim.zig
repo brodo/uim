@@ -511,13 +511,14 @@ pub fn Simulation(comptime M: type) type {
 
             // ---- the host ----
 
-            /// Runs the requests the runtime hands out until it waits for
-            /// none that the simulator doesn't hold.
+            /// Runs the requests the runtime started until it starts no
+            /// more: each stays in flight or is answered at once. Returns
+            /// the runtime's last event.
             fn drive(sim: *Simulator, first: Event) Err!Event {
                 if (comptime !has_operations) return first;
                 var ev = first;
                 while (true) {
-                    // Resolving a request invalidates the list, so the requests are copied first.
+                    // Resolving a request invalidates the list, so the requests are held first.
                     var started: std.ArrayList(*Held) = .empty;
                     errdefer for (started.items) |h| sim.freeHeld(h);
                     for (try sim.rt.takeStarted()) |r| {
@@ -527,19 +528,10 @@ pub fn Simulation(comptime M: type) type {
                             return e;
                         };
                     }
-                    const any = started.items.len != 0;
+                    if (started.items.len == 0) return ev;
                     while (started.items.len != 0) {
-                        const out = try sim.runRequest(started.orderedRemove(0));
-                        if (ev != .requested) ev = out orelse try sim.rt.refresh();
+                        if (try sim.runRequest(started.orderedRemove(0))) |out| ev = out;
                     }
-                    if (ev == .requested and !sim.isHeld(ev.requested.call.id)) {
-                        const background = ev.requested.background();
-                        if (try sim.runRequest(try sim.hold(ev.requested))) |out| {
-                            ev = out;
-                        } else if (background) {
-                            ev = try sim.rt.refresh();
-                        }
-                    } else if (!any) return ev;
                 }
             }
 
