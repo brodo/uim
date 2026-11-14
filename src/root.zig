@@ -6,6 +6,7 @@
 pub const machine = @import("machine.zig");
 pub const cabi = @import("cabi.zig");
 pub const typed = @import("typed.zig");
+pub const derive = @import("derive.zig");
 pub const condition = @import("condition.zig");
 pub const runtime = @import("runtime.zig");
 pub const sim = @import("sim.zig");
@@ -18,6 +19,7 @@ test {
     _ = machine;
     _ = cabi;
     _ = typed;
+    _ = derive;
     _ = condition;
     _ = runtime;
     _ = sim;

@@ -121,6 +121,22 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(generated_tests).step);
 
+    // What ADR 0036 builds at compile time, compared with what uim-gen
+    // writes for the same machines.
+    const derive_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/derive_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "uim", .module = uim },
+                .{ .name = "generated_machine", .module = generated.module },
+                .{ .name = "typed_machine", .module = typed.module },
+            },
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(derive_tests).step);
+
     // The typed runtime on small machines, each generated from the text in
     // test/runtime_machines.zig.
     const runtime_tests = b.addTest(.{
