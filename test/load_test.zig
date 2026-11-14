@@ -4,8 +4,7 @@
 
 const std = @import("std");
 const compiler = @import("compiler");
-const uim = @import("uim");
-const m = uim.machine;
+const m = compiler.machine;
 const load = compiler.load;
 const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
@@ -587,7 +586,7 @@ test "an empty object may be written {}" {
     try expectEqual(0, diags.messages.items.len);
 }
 
-test "a well-formed machine becomes tables" {
+test "a well-formed machine becomes the compiler's form" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -641,10 +640,15 @@ test "a well-formed machine becomes tables" {
     try expectTarget(.{ .view = 1 }, open.do);
     // A payload is the index of its type.
     try expectEqualStrings("Item", machine.types[open.payload.?.type].name);
+    // An action holds its constants, as the machine file has them.
+    try expectEqual(1, open.constants.len);
+    try expectEqualStrings("mode", open.constants[0].name);
+    try expectEqualStrings("new", open.constants[0].value.string);
     const run = home_view.actions[1];
     try expectTarget(.{ .operation = 0 }, run.do);
     try expectTarget(.{ .view = 0 }, run.then.?.replace.*);
     try expectEqualStrings("id", run.drop[0]);
+    try expectEqual(0, run.constants.len);
     const not = run.when.?.all[1].not.compare;
     try expectEqual(2, not.path.len);
     try expectEqualStrings("params", not.path[0]);

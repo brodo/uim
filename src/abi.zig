@@ -323,7 +323,7 @@ pub fn Abi(comptime Project: type) type {
             const io = core.threaded.io();
             core.project = try Project.create(gpa, io);
             errdefer core.project.destroy();
-            core.runtime = try Rt.create(gpa, core.project.app(), .{});
+            core.runtime = try Rt.create(gpa, core.project.app());
             errdefer core.runtime.destroy();
             core.host = try H.create(gpa, io, core.runtime, .{
                 .routes = if (@hasDecl(Project, "routes")) core.project.routes() else &.{},

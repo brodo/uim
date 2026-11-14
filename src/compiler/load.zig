@@ -1,8 +1,9 @@
 //! Reads a machine file (uim/docs/ui-machine-format.md) and its types file
-//! into a `machine.Machine`.
+//! into the compiler's form of a machine, a `Machine` of machine.zig, with
+//! the conditions, the constants of the actions and the types' doc comments.
 //!
 //! Loading checks everything the format asks of a machine (section 9). This
-//! file checks what a well-formed table needs: the structure of the file,
+//! file checks what a well-formed machine needs: the structure of the file,
 //! name patterns, unique names, targets, conditions, forms, `then` only after
 //! an operation, `validForm` only with a form, `requires.otherwise`, task
 //! operations, the types the machine names and the names the runtime reserves
@@ -14,7 +15,7 @@ const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 const ObjectMap = std.json.ObjectMap;
 const ziggy = @import("ziggy");
-const m = @import("uim").machine;
+const m = @import("machine.zig");
 const check = @import("check.zig");
 const types = @import("types.zig");
 
@@ -84,7 +85,7 @@ pub fn loadForm(
     const form = try jsonForm(arena, root, type_defs, source_name, diags);
     var l: Loader = .{ .arena = arena, .diags = diags, .source_name = source_name, .types = type_defs };
     const result = try l.run(form);
-    if (form == .object) try check.run(arena, form, result, source_name, diags, before);
+    if (form == .object) try check.run(arena, result, source_name, diags, before);
     if (diags.messages.items.len != before) return error.InvalidMachine;
     return .{ .machine = result, .form = form };
 }
@@ -790,7 +791,14 @@ const Loader = struct {
             }
             if (obj.get("payload")) |p| a.payload = try l.schema(p);
             if (obj.get("params")) |p| {
-                if (p != .object) try l.fail("\"params\" must be an object", .{}, a_at);
+                if (p != .object) {
+                    try l.fail("\"params\" must be an object", .{}, a_at);
+                } else {
+                    const constants = try l.arena.alloc(m.Constant, p.object.count());
+                    for (constants, p.object.keys(), p.object.values()) |*c, param, value|
+                        c.* = .{ .name = param, .value = value };
+                    a.constants = constants;
+                }
             }
             if (obj.get("drop")) |d| {
                 if (d != .array or d.array.items.len == 0) {

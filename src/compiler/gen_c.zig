@@ -9,7 +9,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
-const m = @import("uim").machine;
+const m = @import("machine.zig");
 const load = @import("load.zig");
 const abi = @import("uim").abi;
 

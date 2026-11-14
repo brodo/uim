@@ -23,7 +23,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 const Value = std.json.Value;
-const m = @import("uim").machine;
+const m = @import("machine.zig");
 const gen_c = @import("gen_c.zig");
 
 pub const Diagnostics = gen_c.Diagnostics;
@@ -36,7 +36,6 @@ pub const Error = gen_c.Error;
 pub fn emit(
     arena: Allocator,
     machine: m.Machine,
-    form: Value,
     w: *Writer,
     diags: *Diagnostics,
 ) (Error || Writer.Error)!void {
@@ -88,7 +87,7 @@ pub fn emit(
         }
     }
     try w.writeAll("};\n\n");
-    try emitContext(arena, machine, form, w, diags);
+    try emitContext(arena, machine, w, diags);
     try emitUnions(arena, machine, w);
 }
 
@@ -114,7 +113,6 @@ fn collect(arena: Allocator, machine: m.Machine, names: *Names, schema: ?m.Schem
 fn emitContext(
     arena: Allocator,
     machine: m.Machine,
-    form: Value,
     w: *Writer,
     diags: *Diagnostics,
 ) (Error || Writer.Error)!void {
@@ -170,22 +168,13 @@ fn emitContext(
         \\pub fn actionConstants(view: ?View, action: usize) Context {
         \\
     );
-    // The constants are in the machine's JSON form, not in its tables.
-    const views = try arena.alloc(?Value, machine.views.len);
     var any = false;
-    for (views, machine.views) |*actions, v| {
-        actions.* = actionsOf(child(form, "views"), v.name);
-        any = any or hasConstants(machine, v.actions, actions.*);
-    }
-    const global = child(form, "global");
-    any = any or hasConstants(machine, machine.global, global);
+    for (action_lists) |list| any = any or hasConstants(list);
     if (!any) return w.writeAll("_ = .{ view, action };\nreturn .{};\n}\n\n");
     try w.writeAll("const v: usize = if (view) |x| @backingInt(x) else machine.views.len;\nreturn switch (v) {\n");
-    for (machine.views, views, 0..) |v, actions, i| {
-        const arm: Arm = .{ .index = i, .where = v.name, .list = v.actions, .actions = actions };
-        try constantsArm(machine, context, arm, w, diags);
-    }
-    const arm: Arm = .{ .index = machine.views.len, .where = "global", .list = machine.global, .actions = global };
+    for (machine.views, 0..) |v, i|
+        try constantsArm(machine, context, .{ .index = i, .where = v.name, .list = v.actions }, w, diags);
+    const arm: Arm = .{ .index = machine.views.len, .where = "global", .list = machine.global };
     try constantsArm(machine, context, arm, w, diags);
     try w.writeAll("else => .{},\n};\n}\n\n");
 }
@@ -198,25 +187,8 @@ fn fieldsOf(machine: m.Machine, names: Names, w: *Writer) Writer.Error!void {
     }
 }
 
-/// The value of `key` in the object `v`, if there is one.
-fn child(v: ?Value, key: []const u8) ?Value {
-    const obj = v orelse return null;
-    return if (obj == .object) obj.object.get(key) else null;
-}
-
-/// The actions of the view `name`, as the JSON form has them.
-fn actionsOf(views: ?Value, name: []const u8) ?Value {
-    return child(child(views, name), "actions");
-}
-
-/// The constant `params` of `action`, among `actions` of the JSON form.
-fn constantsOf(machine: m.Machine, action: m.Action, actions: ?Value) ?Value {
-    const params = child(child(actions, machine.action_names[action.action]), "params") orelse return null;
-    return if (params == .object) params else null;
-}
-
-fn hasConstants(machine: m.Machine, list: []const m.Action, actions: ?Value) bool {
-    for (list) |a| if (constantsOf(machine, a, actions) != null) return true;
+fn hasConstants(list: []const m.Action) bool {
+    for (list) |a| if (a.constants.len != 0) return true;
     return false;
 }
 
@@ -225,8 +197,6 @@ const Arm = struct {
     index: usize,
     where: []const u8,
     list: []const m.Action,
-    /// The same actions in the JSON form.
-    actions: ?Value,
 };
 
 fn constantsArm(
@@ -236,16 +206,18 @@ fn constantsArm(
     w: *Writer,
     diags: *Diagnostics,
 ) (Error || Writer.Error)!void {
-    if (!hasConstants(machine, arm.list, arm.actions)) return;
+    if (!hasConstants(arm.list)) return;
     try w.print("{d} => switch (action) {{\n", .{arm.index});
-    for (arm.list, 0..) |a, j| if (constantsOf(machine, a, arm.actions)) |parsed| {
+    for (arm.list, 0..) |a, j| if (a.constants.len != 0) {
         try w.print("{d} => .{{", .{j});
-        for (parsed.object.keys(), parsed.object.values()) |k, v| {
-            const t = context.get(k) orelse continue; // no view or operation declares it, so it is dropped
-            try w.print(" .{f} = ", .{std.zig.fmtId(k)});
-            if (!try literal(machine, t, v, no_owner, w)) {
+        for (a.constants) |constant| {
+            // A name no view or operation declares is dropped.
+            const t = context.get(constant.name) orelse continue;
+            try w.print(" .{f} = ", .{std.zig.fmtId(constant.name)});
+            if (!try literal(machine, t, constant.value, no_owner, w)) {
                 try diags.add("{s} {s}: the constant {f} for \"{s}\" doesn't fit its type", .{
-                    arm.where, machine.action_names[a.action], std.json.fmt(v, .{}), k,
+                    arm.where,                         machine.action_names[a.action],
+                    std.json.fmt(constant.value, .{}), constant.name,
                 });
                 return error.InvalidMachine;
             }

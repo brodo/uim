@@ -115,7 +115,7 @@ fn Maker(comptime M: type) type {
                 .bug = mk.bug,
                 .never_in_dialog = mk.never_in_dialog,
             };
-            c.runtime = try S.Rt.create(gpa, .of(c), .{});
+            c.runtime = try S.Rt.create(gpa, .of(c));
             return c;
         }
 

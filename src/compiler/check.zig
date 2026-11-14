@@ -1,5 +1,5 @@
 //! The checks that need the whole machine (uim/docs/ui-machine-format.md, section 9).
-//! `load` runs them on the tables it built:
+//! `load` runs them on the compiler's form of the machine (machine.zig):
 //!
 //! 1. Every variable of a condition is in the state's type or available where
 //!    the condition stands, and an action only drops params its view declares.
@@ -14,21 +14,20 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
-const m = @import("uim").machine;
+const m = @import("machine.zig");
 const load = @import("load.zig");
 const types_file = @import("types.zig");
 
-/// Checks `machine`, the tables `load` built from the machine's JSON form `doc`.
-/// `first` is the number of diagnostics there were before loading began.
+/// Checks `machine`, as `load` built it. `first` is the number of
+/// diagnostics there were before loading began.
 pub fn run(
     arena: Allocator,
-    doc: Value,
     machine: m.Machine,
     source_name: []const u8,
     diags: *load.Diagnostics,
     first: usize,
 ) Allocator.Error!void {
-    var c: Checker = .{ .arena = arena, .doc = doc, .machine = machine, .source_name = source_name, .diags = diags };
+    var c: Checker = .{ .arena = arena, .machine = machine, .source_name = source_name, .diags = diags };
     try c.scopes();
     if (diags.messages.items.len != first) return;
     try c.reachability();
@@ -58,7 +57,6 @@ const exclusive = "a detached operation can't continue with a blocking or detach
 
 const Checker = struct {
     arena: Allocator,
-    doc: Value,
     machine: m.Machine,
     source_name: []const u8,
     diags: *load.Diagnostics,
@@ -312,32 +310,25 @@ const Checker = struct {
     fn params(c: *Checker) Allocator.Error!void {
         try c.oneTypePerName();
         const mc = c.machine;
-        const views = child(c.doc, "views");
         const none: Names = .empty;
 
         for (mc.views) |v| {
-            const view_value: Value = views.object.get(v.name) orelse .null;
             const view_required = try c.fieldNames(v.params, .required);
             for (try c.actionsOf(v)) |sent| {
                 const a = sent.action;
                 const name = c.actionName(a);
-                const spec: Value = if (sent.global)
-                    child(c.doc, "global").object.get(name) orelse .null
-                else
-                    child(view_value, "actions").object.get(name) orelse .null;
                 const always = try c.fieldNames(a.payload, .required);
-                const constants = child(spec, "params").object;
 
                 var supplied: Names = .empty;
                 for (always) |r| try supplied.put(c.arena, r, {});
                 for (view_required) |r| if (!contains(a.drop, r)) try supplied.put(c.arena, r, {});
-                for (constants.keys()) |k| try supplied.put(c.arena, k, {});
+                for (a.constants) |constant| try supplied.put(c.arena, constant.name, {});
 
                 // A payload field that is always there overrides a constant.
                 var given: Constants = .empty;
-                for (constants.keys(), constants.values()) |param, value| {
-                    if (contains(always, param)) continue;
-                    try given.put(c.arena, param, value);
+                for (a.constants) |constant| {
+                    if (contains(always, constant.name)) continue;
+                    try given.put(c.arena, constant.name, constant.value);
                 }
 
                 const where = if (sent.global)
@@ -543,16 +534,6 @@ fn contains(names: []const []const u8, name: []const u8) bool {
 /// Does a target close the view an operation started in?
 fn closes(t: m.Target) bool {
     return t == .replace or t == .back or t == .home;
-}
-
-fn field(v: Value, key: []const u8) ?Value {
-    return if (v == .object) v.object.get(key) else null;
-}
-
-/// The object at `key`, or an empty one.
-fn child(v: Value, key: []const u8) Value {
-    const found = field(v, key) orelse return .{ .object = .empty };
-    return if (found == .object) found else .{ .object = .empty };
 }
 
 /// Is the variable at `path` declared in the type `state`, the live state's?

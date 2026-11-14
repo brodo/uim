@@ -6,13 +6,14 @@ The Zig side of the UI machine library ([architecture](docs/architecture.md),
 The module `uim`, which an app links. It doesn't read Ziggy:
 
 - `src/machine.zig`: The tables a machine compiles into: `Machine`, `View`, `List`, `Action`,
-  `Route`, `Operation`, `Task`, `Invariant`, `Notification`, `Target`, `Condition`, `Schema`, and
-  the types of the types file: `TypeDef`, `Field`, `Type`
+  `Route`, `Operation`, `Task`, `Invariant`, `Notification`, `Target`, `Schema` and `TypeDef`.
+  They hold what the runtime, the C ABI and the simulator index: names, kinds, targets, modes,
+  error routes, and for each value the index of its type
 - `src/runtime.zig`: `Runtime(M)`, which runs the machine of a generated file `M` against an
   `App` on the Zig types of that file (format section 10); `App.of(&impl)` wraps the project's
   hooks
 - `src/condition.zig`: `compare`, which the generated conditions call on values of the machine's
-  Zig types
+  Zig types, and `Test`, what a comparison compares with
 - `src/typed.zig`: `pick` and `merge`, which copy fields by name between values of those types
   and a `Context`; `clone`, a deep copy of one; `eql`, which compares two; `blank`, one with
   nothing in it
@@ -29,14 +30,17 @@ The module `uim`, which an app links. It doesn't read Ziggy:
 
 The compiler, which `uim-gen` runs. Only it reads Ziggy:
 
+- `src/compiler/machine.zig`: The compiler's form of a machine, which the loader fills and the
+  checker and the generators read: what the tables hold, and the fields and doc comments of the
+  types, the trees of the conditions and the constants of each action (ADR 0033)
 - `src/compiler/load.zig`: Parses a machine file, which is [Ziggy](https://ziggy-lang.io), and its
-  types file into a `Machine`, checks it, and makes its JSON form
+  types file into that form, checks it, and makes its JSON form
 - `src/compiler/types.zig`: Reads a types file, which is a Ziggy schema, and makes JSON Schema of
   its types
 - `src/compiler/check.zig`: The checks that need the whole machine: variables and their scope,
   dropped params, reachability, detached operations, and required params and their types
-- `src/compiler/gen.zig`: Writes a loaded `Machine` as Zig source with one `machine` value, the
-  enums `View`, `Route`, `Operation`, `Task`, `Invariant`, `Action` and `Form`, the machine's Zig
+- `src/compiler/gen.zig`: Writes a loaded machine as Zig source with one `machine` value (the
+  tables), the enums `View`, `Route`, `Operation`, `Task`, `Invariant`, `Action` and `Form`, the machine's Zig
   types and its conditions as Zig code; writes a machine file as JSON; writes the C header of a
   machine's ABI
 - `src/compiler/gen_c.zig`: Plans the C struct of every type of a machine, and writes them as Zig
@@ -83,9 +87,10 @@ The tests:
 `uim-gen <machine.ziggy> <out.zig>` writes a machine as one Zig file, which imports `uim`. It
 reads the types file beside the machine file, `<machine.ziggy>-schema` (format section 1.3).
 Indices in the tables follow the enums, so `@backingInt(View.ChangesView)` is that view's index in
-`machine.views`. The types are in `machine.types`. A `Schema` is the index of a type there. The
-C struct of each struct is in the file's namespace `c`, and the Zig type names it as `C`. The
-tables hold no JSON.
+`machine.views`. `machine.types` names the types, and a `Schema` is the index of a type there.
+The tables hold no condition and no field of a type: the conditions are the functions of
+`conditions`, and the types the Zig types of `types`. The C struct of each struct is in the
+file's namespace `c`, and the Zig type names it as `C`. The tables hold no JSON.
 
 The loader runs every check of the format (section 9), so `uim-gen` refuses a machine that has
 one of those problems and prints all it found as `file: location: message`. The checks come in
@@ -116,7 +121,7 @@ requests it hands out and reports back with `resolve`.
 ```zig
 const g = @import("app_machine");
 const R = uim.Runtime(g);
-const rt = try R.create(gpa, R.App.of(&app), .{});
+const rt = try R.create(gpa, R.App.of(&app));
 const ev = try rt.send(.@"note.open", .{ .id = "n1" }, revision);
 ```
 

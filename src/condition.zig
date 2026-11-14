@@ -5,6 +5,23 @@
 const std = @import("std");
 const m = @import("machine.zig");
 
+/// The test of a comparison: what the variable is compared with.
+pub const Test = union(enum) {
+    string_equals: []const u8,
+    string_matches: []const u8,
+    numeric_equals: f64,
+    numeric_less_than: f64,
+    numeric_less_than_equals: f64,
+    numeric_greater_than: f64,
+    numeric_greater_than_equals: f64,
+    boolean_equals: bool,
+    is_present: bool,
+    is_null: bool,
+    is_string: bool,
+    is_numeric: bool,
+    is_boolean: bool,
+};
+
 /// What a path finds in a typed value: nothing, a null `?T` at its end, or a value.
 pub fn Found(comptime T: type) type {
     return union(enum) { missing, null, value: T };
@@ -61,7 +78,7 @@ pub fn lookup(comptime path: []const []const u8, x: anytype) Found(Leaf(@TypeOf(
 /// missing variable is false, and one on a value of another type never
 /// matches. `IsNull` holds for a `?T` that is null where the path
 /// up to it exists. A union's case is a string.
-pub fn compare(comptime path: []const []const u8, comptime t: m.Test, x: anytype) bool {
+pub fn compare(comptime path: []const []const u8, comptime t: Test, x: anytype) bool {
     const found = lookup(path, x);
     const kind = comptime kindOf(@FieldType(@TypeOf(found), "value"));
     switch (t) {

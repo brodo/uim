@@ -6,9 +6,8 @@
 //!     uim-gen --json [--schema=<ref>] <machine.ziggy> <out.json>
 //!
 //! The types file is read from beside the machine file: `<machine.ziggy>-schema`.
-//! `--prefix` is the one the project passes to `uim.abi.exportAll`. Writing
-//! the header prints a note for each value that crosses the ABI as JSON text
-//! rather than as a struct. `--schema` gives the JSON a root `$schema`.
+//! `--prefix` is the one the project passes to `uim.abi.exportAll`.
+//! `--schema` gives the JSON a root `$schema`.
 
 const std = @import("std");
 const gen = @import("compiler").gen;

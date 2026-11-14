@@ -226,7 +226,7 @@ const Fixture = struct {
         };
         f.core = .{ .arena = f.arena.allocator() };
         errdefer f.arena.deinit();
-        f.rt = try Rt.create(gpa, .of(&f.core), .{});
+        f.rt = try Rt.create(gpa, .of(&f.core));
         errdefer f.rt.destroy();
         f.host = try Host.create(gpa, io, f.rt, .{
             .routes = &.{

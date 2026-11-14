@@ -81,7 +81,7 @@ fn started(rt: *Rt) !u64 {
 /// A session that goes through every kind of message. `gpa` is the runtime's allocator.
 fn session(gpa: Allocator) !void {
     var app: App = .{};
-    const rt = try Rt.create(gpa, .of(&app), .{});
+    const rt = try Rt.create(gpa, .of(&app));
     defer rt.destroy();
     // Whatever ran out of memory, the runtime can still be asked and destroyed.
     errdefer {

@@ -354,7 +354,7 @@ const Fixture = struct {
         f.core = .{ .a = f.arena.allocator() };
         f.gate = .{ .io = io };
         f.recorder = .{ .gpa = gpa, .io = io };
-        f.rt = try Rt.create(gpa, .of(&f.core), .{});
+        f.rt = try Rt.create(gpa, .of(&f.core));
         errdefer f.rt.destroy();
         const executor: Host.Executor = .of(&f.gate);
         f.host = try Host.create(gpa, io, f.rt, .{

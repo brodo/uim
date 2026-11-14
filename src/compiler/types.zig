@@ -13,7 +13,7 @@ const ObjectMap = std.json.ObjectMap;
 const ziggy = @import("ziggy");
 const Ast = ziggy.schema.Ast;
 const Tokenizer = ziggy.schema.Tokenizer;
-const m = @import("uim").machine;
+const m = @import("machine.zig");
 const load = @import("load.zig");
 
 pub const Error = error{ InvalidMachine, OutOfMemory };

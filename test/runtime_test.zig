@@ -231,7 +231,7 @@ fn Session(comptime M: type) type {
             s.arena = .init(gpa);
             errdefer s.arena.deinit();
             s.world = .{ .a = s.arena.allocator() };
-            s.rt = try R.create(gpa, R.App.of(&s.world), .{});
+            s.rt = try R.create(gpa, R.App.of(&s.world));
             return s;
         }
 
@@ -1353,7 +1353,7 @@ test "the host, the C ABI and the simulator run a machine with nothing but views
     var project: BareProject = undefined;
     var nothing: struct {} = .{};
     for (0..5) |seed| {
-        const rt = try BareProject.R.create(std.testing.allocator, project.app(), .{});
+        const rt = try BareProject.R.create(std.testing.allocator, project.app());
         defer rt.destroy();
         var s: S.Simulator = .init(std.testing.allocator, rt, .of(&nothing), seed, .{});
         defer s.deinit();

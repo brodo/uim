@@ -3,12 +3,14 @@
 //! `Machine` value built from these types, plus enums that name its views,
 //! routes, operations, actions, forms, tasks and invariants.
 //!
+//! The tables hold what the runtime, the C ABI and the simulator index:
+//! names, kinds, targets, modes, error routes, and for each value the index
+//! of its type. The conditions are functions of the generated file, and the
+//! types are its Zig types; the compiler has a form of its own for the rest
+//! (compiler/machine.zig, ADR 0033).
+//!
 //! Indices (`u16`) point into the slices of the same `Machine`; the generated
 //! enums have the same order, so `@backingInt(View.X)` is the index of view X.
-//!
-//! The values a machine describes have types from the Ziggy schema file beside
-//! the machine file (`Machine.types`). Each `Schema` names one of them. The
-//! generated file has the same types as Zig types, which the runtime works on.
 
 pub const Index = u16;
 
@@ -33,7 +35,7 @@ pub const Machine = struct {
     global: []const Action,
     /// Every action name used anywhere, in the order of the generated `Action` enum.
     action_names: []const []const u8,
-    /// Form ids from `state.properties.forms.properties`, in the order of the generated `Form` enum.
+    /// Form ids from the `forms` of the live state's type, in the order of the generated `Form` enum.
     form_names: []const []const u8,
     /// The schema of the fields an edit of each form sends, in the order of
     /// `form_names`, from the top-level `forms`. Null for a form it doesn't
@@ -41,8 +43,9 @@ pub const Machine = struct {
     form_fields: []const ?Schema,
     /// The type of the live state.
     state: Schema,
-    /// The structs and unions of the types file, in its order. `Schema.type`
-    /// and `Type.named` are indices into it.
+    /// The structs and unions of the types file, in its order, by name: the
+    /// generated file has each as a Zig type in `types`. `Schema.type` is an
+    /// index into it.
     types: []const TypeDef = &.{},
 };
 
@@ -56,40 +59,9 @@ pub fn Entry(comptime V: type) type {
     };
 }
 
-/// A type expression of the types file.
-pub const Type = union(enum) {
-    bytes,
-    int,
-    float,
-    bool,
-    /// A struct or union, by its index in `Machine.types`.
-    named: Index,
-    /// `?T`: may be null or left out.
-    optional: *const Type,
-    /// `[]T`
-    array: *const Type,
-    /// `{:}T`: a map from strings to values of the type.
-    dict: *const Type,
-};
-
 /// A struct or union of the types file.
 pub const TypeDef = struct {
     name: []const u8,
-    /// Its doc comment, line by line, without the slashes. The compiler
-    /// keeps it; the tables of a generated file have none.
-    doc: []const []const u8 = &.{},
-    body: union(enum) {
-        @"struct": []const Field,
-        /// A union whose cases carry no data, by case name.
-        @"enum": []const []const u8,
-    },
-};
-
-pub const Field = struct {
-    name: []const u8,
-    type: Type,
-    /// Its doc comment, as `TypeDef.doc`.
-    doc: []const []const u8 = &.{},
 };
 
 pub const Kind = enum {
@@ -134,8 +106,9 @@ pub const Notification = struct {
     schema: Schema,
 };
 
+/// Where the machine goes when the view's `requires` doesn't hold. The
+/// condition is `conditions.requires` of the generated file.
 pub const Requires = struct {
-    holds: Condition,
     otherwise: Target,
 };
 
@@ -144,7 +117,6 @@ pub const Action = struct {
     action: Index,
     do: Target,
     then: ?Target = null,
-    when: ?Condition = null,
     valid_form: bool = false,
     payload: ?Schema = null,
     drop: []const []const u8 = &.{},
@@ -152,13 +124,10 @@ pub const Action = struct {
 
 pub const Route = struct {
     name: []const u8,
-    cases: []const Case,
+    /// The target of each case. Whether a case applies is
+    /// `conditions.routeCase` of the generated file.
+    cases: []const Target,
     otherwise: Target,
-};
-
-pub const Case = struct {
-    when: Condition,
-    do: Target,
 };
 
 pub const Mode = enum { blocking, detached, concurrent };
@@ -182,12 +151,10 @@ pub const Operation = struct {
 pub const Task = struct {
     name: []const u8,
     operation: Index,
-    when: ?Condition = null,
 };
 
 pub const Invariant = struct {
     name: []const u8,
-    holds: Condition,
 };
 
 pub const ErrorData = struct {
@@ -216,33 +183,4 @@ pub const Target = union(enum) {
 /// A type the machine names: the struct or union, by its index in `Machine.types`.
 pub const Schema = struct {
     type: Index,
-};
-
-pub const Condition = union(enum) {
-    compare: Comparison,
-    all: []const Condition,
-    any: []const Condition,
-    not: *const Condition,
-};
-
-pub const Comparison = struct {
-    /// The variable's path without the leading `$`: `$.repo.hasChanges` is `{"repo", "hasChanges"}`.
-    path: []const []const u8,
-    test_: Test,
-};
-
-pub const Test = union(enum) {
-    string_equals: []const u8,
-    string_matches: []const u8,
-    numeric_equals: f64,
-    numeric_less_than: f64,
-    numeric_less_than_equals: f64,
-    numeric_greater_than: f64,
-    numeric_greater_than_equals: f64,
-    boolean_equals: bool,
-    is_present: bool,
-    is_null: bool,
-    is_string: bool,
-    is_numeric: bool,
-    is_boolean: bool,
 };

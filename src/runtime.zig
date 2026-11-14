@@ -316,8 +316,6 @@ pub fn Runtime(comptime M: type) type {
             }
         };
 
-        pub const Options = struct {};
-
         /// An action as the runtime looks it up: compiled once per view.
         const ActionInfo = struct {
             action: M.Action,
@@ -404,8 +402,7 @@ pub fn Runtime(comptime M: type) type {
         /// Steps the current message has taken in `resolveTarget`.
         steps: usize = 0,
 
-        pub fn create(gpa: Allocator, app: App, options: Options) !*Self {
-            _ = options;
+        pub fn create(gpa: Allocator, app: App) !*Self {
             const rt = try gpa.create(Self);
             errdefer gpa.destroy(rt);
             rt.* = .{
@@ -918,8 +915,8 @@ pub fn Runtime(comptime M: type) type {
                             .payload = payload,
                             .@"error" = rt.err,
                         };
-                        target = for (route.cases, 0..) |c, i| {
-                            if (M.conditions.routeCase(toEnum(M.Route, r), i, cx)) break c.do;
+                        target = for (route.cases, 0..) |do, i| {
+                            if (M.conditions.routeCase(toEnum(M.Route, r), i, cx)) break do;
                         } else route.otherwise;
                         continue;
                     },
@@ -1430,7 +1427,7 @@ fn reachesExclusive(
             if (seen.isSet(r)) return false;
             seen.set(r);
             const route = machine.routes[r];
-            for (route.cases) |c| if (reachesExclusive(machine, c.do, then_override, seen)) return true;
+            for (route.cases) |do| if (reachesExclusive(machine, do, then_override, seen)) return true;
             return reachesExclusive(machine, route.otherwise, then_override, seen);
         },
         .operation => |o| {

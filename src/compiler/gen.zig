@@ -1,9 +1,10 @@
 //! Compiles a UI machine file (uim/docs/ui-machine-format.md) and its types
 //! file into a Zig source file. The output declares enums that name the
 //! machine's views, routes, operations, actions, forms, tasks and invariants,
-//! and one `machine` value of type `uim.machine.Machine` that the runtime
-//! runs, the Zig types of its types file (gen_zig.zig) and their C structs
-//! (gen_c.zig). `generateHeader` writes the C header of the ABI for the
+//! and one `machine` value of type `uim.machine.Machine`, the tables the
+//! runtime indexes, the conditions as functions, the Zig types of its types
+//! file (gen_zig.zig) and their C structs (gen_c.zig). All of it is written
+//! from the compiler's form of the machine (machine.zig). `generateHeader` writes the C header of the ABI for the
 //! machine, and `generateJson` the machine's JSON form, for tools that don't
 //! read Ziggy.
 
@@ -11,7 +12,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 const Value = std.json.Value;
-const m = @import("uim").machine;
+const m = @import("machine.zig");
 const load = @import("load.zig");
 const gen_c = @import("gen_c.zig");
 const gen_zig = @import("gen_zig.zig");
@@ -38,13 +39,12 @@ pub fn generate(gpa: Allocator, source: Source, out: *Writer, diags: *Diagnostic
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const loaded = try load.loadForm(arena, source.machine, source.types, source.name, diags);
-    const machine = loaded.machine;
+    const machine = try load.load(arena, source.machine, source.types, source.name, diags);
     const plan = try gen_c.plan(arena, machine, diags);
 
     // A writer into memory fails only when memory runs out.
     var raw: Writer.Allocating = .init(arena);
-    emit(arena, machine, loaded.form, plan, source.name, &raw.writer, diags) catch |e| switch (e) {
+    emit(arena, machine, plan, source.name, &raw.writer, diags) catch |e| switch (e) {
         error.InvalidMachine => return error.InvalidMachine,
         error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
     };
@@ -232,12 +232,12 @@ fn writeJsonString(bytes: []const u8, w: *Writer) Writer.Error!void {
     try w.writeByte('"');
 }
 
-/// Writes `machine` as Zig source, unformatted. `form` is its JSON form, as
-/// `load.loadForm` returns it, and `plan` is `gen_c.plan` of it.
+/// Writes `machine` as Zig source, unformatted: its enums, its Zig types,
+/// its conditions, its C structs and its tables (`uim.machine`), which hold
+/// what the runtime indexes. `plan` is `gen_c.plan` of it.
 pub fn emit(
     arena: Allocator,
     machine: m.Machine,
-    form: Value,
     plan: gen_c.Plan,
     source_name: []const u8,
     w: *Writer,
@@ -259,7 +259,7 @@ pub fn emit(
     try e.enumOf("Invariant", "Conditions that must hold after every message.", machine.invariants);
     try e.enumOfNames("Action", "Every action name used in the machine.", machine.action_names);
     try e.enumOfNames("Form", "Form ids declared under `state.properties.forms`.", machine.form_names);
-    try gen_zig.emit(arena, machine, form, w, diags);
+    try gen_zig.emit(arena, machine, w, diags);
     try e.conditions();
     try gen_c.emitZig(plan, w);
 
@@ -290,18 +290,10 @@ pub fn emit(
     for (machine.tasks) |t| {
         try w.print(".{{ .name = {f}, .operation = ", .{quoted(t.name)});
         try e.index("Operation", machine.operations[t.operation].name);
-        if (t.when) |when| {
-            try w.writeAll(", .when = ");
-            try e.condition(when);
-        }
         try w.writeAll(" },\n");
     }
     try w.writeAll("},\n.invariants = &.{\n");
-    for (machine.invariants) |i| {
-        try w.print(".{{ .name = {f}, .holds = ", .{quoted(i.name)});
-        try e.condition(i.holds);
-        try w.writeAll(" },\n");
-    }
+    for (machine.invariants) |i| try w.print(".{{ .name = {f} }},\n", .{quoted(i.name)});
     try w.writeAll("},\n.global = ");
     try e.actions(machine.global);
     try w.writeAll(",\n.action_names = ");
@@ -316,7 +308,7 @@ pub fn emit(
     try w.writeAll("},\n.state = ");
     try e.schema(machine.state);
     try w.writeAll(",\n.types = &.{\n");
-    for (machine.types) |t| try e.typeDef(t);
+    for (machine.types) |t| try w.print(".{{ .name = {f} }},\n", .{quoted(t.name)});
     try w.writeAll("},\n};\n");
 }
 
@@ -378,9 +370,7 @@ const Emitter = struct {
             try w.writeAll("},\n");
         }
         if (v.requires) |r| {
-            try w.writeAll(".requires = .{ .holds = ");
-            try e.condition(r.holds);
-            try w.writeAll(", .otherwise = ");
+            try w.writeAll(".requires = .{ .otherwise = ");
             try e.target(r.otherwise);
             try w.writeAll(" },\n");
         }
@@ -403,11 +393,6 @@ const Emitter = struct {
                 try e.target(t);
                 try w.writeAll(",\n");
             }
-            if (a.when) |c| {
-                try w.writeAll(".when = ");
-                try e.condition(c);
-                try w.writeAll(",\n");
-            }
             if (a.valid_form) try w.writeAll(".valid_form = true,\n");
             if (a.payload) |p| {
                 try w.writeAll(".payload = ");
@@ -428,11 +413,8 @@ const Emitter = struct {
         const w = e.w;
         try w.print(".{{\n.name = {f},\n.cases = &.{{\n", .{quoted(r.name)});
         for (r.cases) |c| {
-            try w.writeAll(".{ .when = ");
-            try e.condition(c.when);
-            try w.writeAll(", .do = ");
             try e.target(c.do);
-            try w.writeAll(" },\n");
+            try w.writeAll(",\n");
         }
         try w.writeAll("},\n.otherwise = ");
         try e.target(r.otherwise);
@@ -500,33 +482,7 @@ const Emitter = struct {
         }
     }
 
-    fn condition(e: Emitter, c: m.Condition) Writer.Error!void {
-        const w = e.w;
-        switch (c) {
-            .all, .any => |items| {
-                try w.print(".{{ .{t} = &.{{", .{c});
-                for (items) |item| {
-                    try e.condition(item);
-                    try w.writeAll(", ");
-                }
-                try w.writeAll("} }");
-            },
-            .not => |inner| {
-                try w.writeAll(".{ .not = &");
-                try e.condition(inner.*);
-                try w.writeAll(" }");
-            },
-            .compare => |cmp| {
-                try w.writeAll(".{ .compare = .{ .path = ");
-                try e.strings(cmp.path);
-                try w.writeAll(", .test_ = ");
-                try e.testLiteral(cmp.test_);
-                try w.writeAll(" } }");
-            },
-        }
-    }
-
-    /// `t` as a Zig literal of `m.Test`.
+    /// `t` as a Zig literal of `uim.condition.Test`.
     fn testLiteral(e: Emitter, t: m.Test) Writer.Error!void {
         const w = e.w;
         try w.print(".{{ .{t} = ", .{t});
@@ -700,39 +656,6 @@ const Emitter = struct {
         try w.writeAll("else => true,\n};\n}\n\n");
     }
 
-    fn typeDef(e: Emitter, t: m.TypeDef) Writer.Error!void {
-        const w = e.w;
-        try w.print(".{{\n.name = {f},\n", .{quoted(t.name)});
-        switch (t.body) {
-            .@"enum" => |cases| {
-                try w.writeAll(".body = .{ .@\"enum\" = ");
-                try e.strings(cases);
-            },
-            .@"struct" => |fields| {
-                try w.writeAll(".body = .{ .@\"struct\" = &.{\n");
-                for (fields) |f| {
-                    try w.print(".{{ .name = {f}, .type = ", .{quoted(f.name)});
-                    try e.typeExpr(f.type);
-                    try w.writeAll(" },\n");
-                }
-                try w.writeAll("}");
-            },
-        }
-        try w.writeAll(" },\n},\n");
-    }
-
-    fn typeExpr(e: Emitter, t: m.Type) Writer.Error!void {
-        switch (t) {
-            .bytes, .int, .float, .bool => try e.w.print(".{t}", .{t}),
-            .named => |i| try e.w.print(".{{ .named = {d} }}", .{i}),
-            .optional, .array, .dict => |inner| {
-                try e.w.print(".{{ .{t} = &@as(m.Type, ", .{t});
-                try e.typeExpr(inner.*);
-                try e.w.writeAll(") }");
-            },
-        }
-    }
-
     fn schema(e: Emitter, s: m.Schema) Writer.Error!void {
         try e.w.print(".{{ .type = {d} }}", .{s.type});
     }
@@ -786,8 +709,12 @@ test "generates a parseable table for a minimal machine" {
     try std.testing.expect(std.mem.indexOf(u8, src, "@\"Prompt.Ask\"") != null);
     const replace = ".otherwise = .{ .replace = &.{ .view = @backingInt(View.Main) } }";
     try std.testing.expect(std.mem.indexOf(u8, src, replace) != null);
-    const ask = ".{ .name = \"ask\", .type = .{ .optional = &@as(m.Type, .bool) } },";
-    try std.testing.expect(std.mem.indexOf(u8, src, ask) != null);
+    // The tables hold a type's name, and neither its fields nor a condition.
+    const type_names = ".types = &.{\n        .{ .name = \"State\" },\n        .{ .name = \"App\" },";
+    try std.testing.expect(std.mem.indexOf(u8, src, type_names) != null);
+    const tables = src[std.mem.indexOf(u8, src, "pub const machine: m.Machine").?..];
+    for ([_][]const u8{ ".when", ".holds", ".compare", "m.Type", ".doc" }) |gone|
+        try std.testing.expect(std.mem.indexOf(u8, tables, gone) == null);
 }
 
 test "writes the JSON form of a machine, short containers on one line" {
