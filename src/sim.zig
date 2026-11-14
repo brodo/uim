@@ -979,7 +979,7 @@ pub fn Simulation(comptime M: type) type {
                 if (ev == .rejected) try line.print(a, ": {s}", .{ev.rejected.reason});
                 try sim.trace.append(a, line.items);
                 if (ev == .failed)
-                    return sim.violate("the machine failed: {s} — {s}", .{ ev.failed.name, ev.failed.cause });
+                    return sim.violate("the machine failed: {t} — {s}", .{ ev.failed.reason, ev.failed.cause });
                 if (check_after and ev != .finished) try sim.check(try sim.shownNow());
             }
 
@@ -994,7 +994,7 @@ pub fn Simulation(comptime M: type) type {
                         copy.* = try typed.clone(sim.scratch.allocator(), s.*);
                         return copy;
                     },
-                    .failed => |f| return sim.violate("the machine failed: {s} — {s}", .{ f.name, f.cause }),
+                    .failed => |f| return sim.violate("the machine failed: {t} — {s}", .{ f.reason, f.cause }),
                     else => return null,
                 }
             }

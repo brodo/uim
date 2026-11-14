@@ -144,7 +144,7 @@ pub const Rejected = extern struct {
 
 /// The machine is broken: a bug, not a user error.
 pub const Failed = extern struct {
-    @"error": [*:0]const u8,
+    reason: rt_mod.Failed.Reason,
     cause: [*:0]const u8,
 };
 
@@ -257,7 +257,7 @@ pub fn EventBuffer(comptime M: type) type {
                 },
                 .finished => b.event = .{ .type = .finished },
                 .failed => |failed| {
-                    b.failed = .{ .@"error" = try text(a, failed.name), .cause = try text(a, failed.cause) };
+                    b.failed = .{ .reason = failed.reason, .cause = try text(a, failed.cause) };
                     b.event = .{ .type = .failed, .failed = &b.failed };
                 },
                 .waiting => unreachable,

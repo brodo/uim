@@ -130,7 +130,7 @@ const Gate = struct {
 ///   `mode`, `task`, `cancellable`, `cancelling`) and `revision`
 /// - `rejected`: `action` and `reason`
 /// - `finished`
-/// - `failed`: `error` and `cause`
+/// - `failed`: `reason` and `cause`
 fn describe(w: *Io.Writer, event: *const abi.Event) Io.Writer.Error!void {
     var s: std.json.Stringify = .{ .writer = w };
     try s.beginObject();
@@ -209,7 +209,7 @@ fn describe(w: *Io.Writer, event: *const abi.Event) Io.Writer.Error!void {
         .finished => {},
         .failed => {
             try s.objectField("error");
-            try s.write(std.mem.span(event.failed.?.@"error"));
+            try s.write(@tagName(event.failed.?.reason));
             try s.objectField("cause");
             try s.write(std.mem.span(event.failed.?.cause));
         },
@@ -1027,9 +1027,9 @@ test "rejected, finished and failed events as structs" {
     try expectEqual(abi.EventType.finished, finished.type);
     try expectEqual(.{ null, null, null }, .{ finished.shown, finished.rejected, finished.failed });
 
-    const failed = try buffer.fill(.{ .failed = .{ .name = "Internal", .cause = "no view is open" } });
+    const failed = try buffer.fill(.{ .failed = .{ .reason = .no_view, .cause = "no view is open" } });
     try expectEqual(abi.EventType.failed, failed.type);
-    try expectEqualStrings("Internal", std.mem.span(failed.failed.?.@"error"));
+    try expectEqual(.no_view, failed.failed.?.reason);
     try expectEqualStrings("no view is open", std.mem.span(failed.failed.?.cause));
     try expectEqual(.{ null, null }, .{ failed.shown, failed.rejected });
 }
@@ -1062,7 +1062,7 @@ test "building an event allocates nothing once the buffer has grown" {
         .{ .shown = &sample_shown },
         .{ .rejected = .{ .action = "save", .reason = "stale" } },
         .finished,
-        .{ .failed = .{ .name = "Internal", .cause = "no view is open" } },
+        .{ .failed = .{ .reason = .no_view, .cause = "no view is open" } },
     };
     // The buffer's memory becomes one piece on the fill after it grew.
     for (0..2) |_| for (events) |event| {

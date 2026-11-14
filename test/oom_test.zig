@@ -62,7 +62,7 @@ const App = struct {
 };
 
 fn expectEvent(tag: std.meta.Tag(Event), ev: Event) !void {
-    if (ev == .failed) std.debug.print("failed: {s}: {s}\n", .{ ev.failed.name, ev.failed.cause });
+    if (ev == .failed) std.debug.print("failed: {t}: {s}\n", .{ ev.failed.reason, ev.failed.cause });
     if (ev == .rejected and tag != .rejected) std.debug.print("rejected: {s}\n", .{ev.rejected.reason});
     try expectEqual(tag, std.meta.activeTag(ev));
 }

@@ -237,6 +237,7 @@ test "the header numbers views, operations and enums as the machine does" {
     try expectEqual(@backingInt(t.Oddity.odder), h.T_Oddity_odder);
     try expectEqual(@backingInt(abi.EventType.failed), h.T_EVENT_FAILED);
     try expectEqual(@backingInt(abi.Kind.menu), h.T_KIND_MENU);
+    try expectEqual(@backingInt(uim.runtime.Failed.Reason.no_error_route), h.T_FAILED_NO_ERROR_ROUTE);
     try expectEqual(@backingInt(abi.Mode.concurrent), h.T_MODE_CONCURRENT);
     try expectEqual(@backingInt(g.Error.@"Pick.Conflict"), h.T_ERROR_Pick_Conflict);
     try expectEqual(@backingInt(g.Error.Internal), h.T_ERROR_Internal);
@@ -468,7 +469,7 @@ fn describeEvent(w: *Io.Writer, event: *const h.t_event) Io.Writer.Error!void {
         },
         h.T_EVENT_REJECTED => try w.print("rejected {s}: {s}", .{ event.rejected.*.action, event.rejected.*.reason }),
         h.T_EVENT_FINISHED => try w.writeAll("finished"),
-        h.T_EVENT_FAILED => try w.print("failed {s}: {s}", .{ event.failed.*.@"error", event.failed.*.cause }),
+        h.T_EVENT_FAILED => try w.print("failed {d}: {s}", .{ event.failed.*.reason, event.failed.*.cause }),
         else => @panic("an event the ABI doesn't have"),
     }
 }

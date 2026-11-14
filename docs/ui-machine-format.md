@@ -297,7 +297,7 @@ and gives the type of their items.
 
 - **Checking.** The view model and the items are typed, so Zig's compiler checks what the app
   core builds. What a type can't say is which view or list a value is for: a view model of
-  another view, or items of another list, fail the machine: `Failed` with the error `Internal`.
+  another view, or items of another list, fail the machine: `Failed` with the reason `internal`.
 - **Lists.** `slice` for a list that the top view doesn't name in `lists` is refused for that
   call (`NoSuchList`), as is one the app core has no items for.
 - **One item type per name.** A list has the same item type in every view that names it
@@ -362,7 +362,9 @@ The executor's result goes to the app core's reducer, which updates the model th
 
   An `.any` entry is for every error without an entry of its own, so no error is called `any`.
 
-  If none exists, the session fails with `Failed`, because that's a bug in the machine. An
+  If none exists, the session fails with `Failed` and the reason `no_error_route`, because that's
+  a bug in the machine. `Failed` has a reason and a cause; the other reasons are `internal`
+  (the app core broke its contract), `no_view` and `loop`. An
   unexpected crash in an executor is routed as the error `Internal`.
 - **The error itself**, `{name, cause}`, is attached to every `Shown` event until the user's
   next accepted action clears it. A dialog that a failure leads to, such as `ErrorDialog`,
@@ -681,7 +683,7 @@ The project supplies an `App` with these hooks; none of them may do IO. A hook f
 memory runs out, and the runtime passes that on to its caller. `prepare` fails its operation by
 returning an error, and `slice` may refuse a list with `NoSuchList`, which the runtime passes to
 the caller of `slice`. A view model, a subject or the items of a list that are those of another
-view, operation or list fail the machine: `Failed` with the error `Internal`.
+view, operation or list fail the machine: `Failed` with the reason `internal`.
 
 Calls and requests:
 - A call carries the id of the request it makes (`call.id`), so the app core can keep what it

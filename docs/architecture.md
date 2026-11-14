@@ -341,7 +341,7 @@ typedef struct app_shown {
 } app_shown;
 
 typedef struct app_rejected { const char *action; const char *reason; } app_rejected;
-typedef struct app_failed { const char *error; const char *cause; } app_failed;
+typedef struct app_failed { app_failed_reason reason; const char *cause; } app_failed; // an APP_FAILED_ constant
 
 // The outcome of a shell effect.
 typedef struct app_op_error {

@@ -293,7 +293,7 @@ fn Session(comptime M: type) type {
                 std.debug.print("expected shown, got {t}", .{ev});
                 switch (ev) {
                     .rejected => |r| std.debug.print(": {s}\n", .{r.reason}),
-                    .failed => |f| std.debug.print(": {s}: {s}\n", .{ f.name, f.cause }),
+                    .failed => |f| std.debug.print(": {t}: {s}\n", .{ f.reason, f.cause }),
                     else => std.debug.print("\n", .{}),
                 }
                 return error.TestUnexpectedEvent;
@@ -645,13 +645,15 @@ test "an unrouted error and a loop fail the machine" {
     defer s.destroy();
     _ = try s.hstart();
     try s.world.fail.put(s.world.a, .@"Op.X", .{ .op_error = .{ .name = .Unrouted } });
-    try expectEqualStrings("Unrouted", (try Unrouted.failed(try s.hsend(.a, .none))).name);
+    const unrouted = try Unrouted.failed(try s.hsend(.a, .none));
+    try expectEqual(.no_error_route, unrouted.reason);
+    try expectContains(unrouted.cause, "Unrouted has no error route");
 
     const Loop = Session(rt_loop);
     const s2 = try Loop.create();
     defer s2.destroy();
     _ = try s2.hstart();
-    try expectEqualStrings("Machine.Loop", (try Loop.failed(try s2.hsend(.loop, .none))).name);
+    try expectEqual(.loop, (try Loop.failed(try s2.hsend(.loop, .none))).reason);
 }
 
 test "an error route that leads back to the failing operation fails the machine" {
@@ -660,7 +662,7 @@ test "an error route that leads back to the failing operation fails the machine"
     defer s.destroy();
     _ = try s.hstart();
     s.world.prepare_fails = .{ .name = .@"E.X" };
-    try expectEqualStrings("Machine.Loop", (try ErrorLoop.failed(try s.send(.go, .none))).name);
+    try expectEqual(.loop, (try ErrorLoop.failed(try s.send(.go, .none))).reason);
 }
 
 test "a view that loses its ground with nothing below it fails the machine" {
@@ -669,7 +671,7 @@ test "a view that loses its ground with nothing below it fails the machine" {
     defer s.destroy();
     s.world.live.ok = false;
     const f = try NoGround.failed(try s.rt.start());
-    try expectEqualStrings("Internal", f.name);
+    try expectEqual(.internal, f.reason);
     try expectContains(f.cause, "no view is below it");
 }
 

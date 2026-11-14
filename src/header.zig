@@ -520,9 +520,15 @@ const fixed_types =
     \\    const char *reason;
     \\} $p_rejected;
     \\
+    \\/* Why the machine is broken: the app core broke its contract, a target
+    \\ * needed an open view and none was open, too many steps showed no view,
+    \\ * or an operation failed with an error that has no error route. */
+    \\typedef uint32_t $p_failed_reason;
+    \\enum { $P_FAILED_INTERNAL = 0, $P_FAILED_NO_VIEW = 1, $P_FAILED_LOOP = 2, $P_FAILED_NO_ERROR_ROUTE = 3 };
+    \\
     \\/* The machine is broken: a bug, not a user error. */
     \\typedef struct $p_failed {
-    \\    const char *error;
+    \\    $p_failed_reason reason;
     \\    const char *cause;
     \\} $p_failed;
     \\
@@ -602,12 +608,13 @@ const fixed_functions =
 
 /// The names `fixed_types` and `fixed_functions` declare, without the prefix.
 const fixed_names = [_][]const u8{
-    "core",     "event_type", "kind",  "mode",     "error_info", "running",  "shown",
-    "rejected", "failed",     "event", "op_error", "outcome",    "event_fn", "effect_fn",
-    "window",
+    "core",      "event_type", "kind",          "mode",  "error_info", "running", "shown",
+    "rejected",  "failed",     "failed_reason", "event", "op_error",   "outcome", "event_fn",
+    "effect_fn", "window",
 } ++ abi.function_names;
 
 const fixed_constants = [_][]const u8{
-    "EVENT_SHOWN",  "EVENT_REJECTED", "EVENT_FINISHED", "EVENT_FAILED",  "KIND_MAIN",     "KIND_DIALOG",
-    "KIND_FOLDOUT", "KIND_POPOVER",   "KIND_MENU",      "MODE_BLOCKING", "MODE_DETACHED", "MODE_CONCURRENT",
+    "EVENT_SHOWN",     "EVENT_REJECTED", "EVENT_FINISHED", "EVENT_FAILED",          "KIND_MAIN",     "KIND_DIALOG",
+    "KIND_FOLDOUT",    "KIND_POPOVER",   "KIND_MENU",      "MODE_BLOCKING",         "MODE_DETACHED", "MODE_CONCURRENT",
+    "FAILED_INTERNAL", "FAILED_NO_VIEW", "FAILED_LOOP",    "FAILED_NO_ERROR_ROUTE",
 };

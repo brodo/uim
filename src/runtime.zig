@@ -31,8 +31,19 @@ pub const max_steps = 1000;
 
 /// The machine is broken: a bug, not a user error. Every later message returns it again.
 pub const Failed = struct {
-    name: []const u8,
+    reason: Reason,
     cause: []const u8,
+
+    pub const Reason = enum(u32) {
+        /// The app core broke its contract.
+        internal = 0,
+        /// A target that needs an open view was reached with none open.
+        no_view = 1,
+        /// More than `max_steps` steps without showing a view.
+        loop = 2,
+        /// An operation failed with an error that has no error route.
+        no_error_route = 3,
+    };
 };
 
 /// Errors that mean the caller broke the runtime's contract.
@@ -369,7 +380,7 @@ pub fn Runtime(comptime M: type) type {
         /// The views the current message closed. Freed when the next one begins.
         closed: std.ArrayList(*FrameBox) = .empty,
         status: enum { new, running, finished, failed } = .new,
-        failed: Failed = .{ .name = "", .cause = "" },
+        failed: Failed = .{ .reason = .internal, .cause = "" },
         err: ?ErrorInfo = null,
         err_arena: ArenaAllocator,
         pending: ?*Box = null,
@@ -585,7 +596,7 @@ pub fn Runtime(comptime M: type) type {
             } else return error.NoSuchList;
             const items = try rt.app.vtable.slice(arena, rt.app.ptr, frame, list, offset, limit);
             for (items) |item| if (std.meta.activeTag(item) != list) {
-                _ = try rt.fail("Internal", try rt.scratch.allocator().print(
+                _ = try rt.fail(.internal, try rt.scratch.allocator().print(
                     "slice: an item of {t} in {t} is an item of {t}",
                     .{ list, frame.view, std.meta.activeTag(item) },
                 ));
@@ -645,7 +656,7 @@ pub fn Runtime(comptime M: type) type {
         fn guard(rt: *Self, result: Err!Event) Allocator.Error!Event {
             return result catch |e| switch (e) {
                 error.OutOfMemory => error.OutOfMemory,
-                error.Broken => rt.fail("Internal", rt.broken_cause),
+                error.Broken => rt.fail(.internal, rt.broken_cause),
             };
         }
 
@@ -780,7 +791,7 @@ pub fn Runtime(comptime M: type) type {
             const id = @backingInt(err.name);
             const next = errorRoute(rt.machine.operations[@backingInt(op)].errors, id) orelse
                 errorRoute(rt.machine.errors, id) orelse
-                return rt.fail(@tagName(err.name), try a.print("{t}: {s} (no error route)", .{ op, err.cause }));
+                return rt.fail(.no_error_route, try a.print("{t}: {t} has no error route ({s})", .{ op, err.name, err.cause }));
             return rt.resolveTarget(next, action, payload, context, null);
         }
 
@@ -810,7 +821,7 @@ pub fn Runtime(comptime M: type) type {
                     },
                     .stay, .back, .home => {
                         if (rt.stack.items.len == 0)
-                            return rt.fail("Machine.NoView", try a.print("'{t}' with no view open", .{target}));
+                            return rt.fail(.no_view, try a.print("'{t}' with no view open", .{target}));
                         if (target == .back and rt.stack.items.len > 1) try rt.pop();
                         while (target == .home and rt.stack.items.len > 1) try rt.pop();
                         return .{ .shown = try rt.makeShown() };
@@ -842,7 +853,7 @@ pub fn Runtime(comptime M: type) type {
                     },
                 }
             }
-            return rt.fail("Machine.Loop", try a.print("more than {d} steps without showing a view", .{max_steps}));
+            return rt.fail(.loop, try a.print("more than {d} steps without showing a view", .{max_steps}));
         }
 
         /// Runs an operation. Returns the event to stop at, or null to
@@ -1035,7 +1046,7 @@ pub fn Runtime(comptime M: type) type {
             }
             if (rt.stack.items.len == 0) {
                 if (rt.pending != null) return .waiting;
-                return rt.fail("Machine.NoView", "no view is open");
+                return rt.fail(.no_view, "no view is open");
             }
             return .{ .shown = try rt.makeShown() };
         }
@@ -1122,9 +1133,8 @@ pub fn Runtime(comptime M: type) type {
 
         // ---- helpers ----
 
-        fn fail(rt: *Self, name: []const u8, cause: []const u8) Allocator.Error!Event {
-            const a = rt.arena.allocator();
-            rt.failed = .{ .name = try a.dupe(u8, name), .cause = try a.dupe(u8, cause) };
+        fn fail(rt: *Self, reason: Failed.Reason, cause: []const u8) Allocator.Error!Event {
+            rt.failed = .{ .reason = reason, .cause = try rt.arena.allocator().dupe(u8, cause) };
             rt.status = .failed;
             return .{ .failed = rt.failed };
         }
