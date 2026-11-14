@@ -47,7 +47,6 @@ uim-gen machine.ziggy machine.zig
 - `tasks` (optional): Background tasks the host starts, e.g. on a timer (section 5.1)
 - `global` (optional): Actions offered by every view marked `.global = true`: the menu bar, toolbar
   and shortcuts
-- `invariants` (optional): Conditions that must hold after every message (section 7.1)
 - `errors` (optional): Default error routing for all operations
 - `errorData` (optional): The type of the data an error carries, by error name (section 5.3)
 - `notifications` (optional): The type of the data of each kind of `notify` (section 7.2)
@@ -60,10 +59,10 @@ A machine file is a Ziggy document. It uses two of Ziggy's containers, and which
 who chose the keys:
 
 - **A struct, `.{ .key = value }`,** is an object whose keys the format defines: a view, an
-  action, `requires`, a route, a case, an operation, a task, an invariant and the
+  action, `requires`, a route, a case, an operation, a task and the
   `.{ .replace = "X" }` target. The root is a struct too, written without its braces.
 - **A dictionary, `{ "key": value }`,** is a map whose keys the machine chooses: `views`,
-  `actions`, `global`, `routes`, `operations`, `tasks`, `invariants`, `errors`, `errorData`,
+  `actions`, `global`, `routes`, `operations`, `tasks`, `errors`, `errorData`,
   `notifications`, `forms`, a view's `lists` and an action's constant `params`. Conditions and
   constants are dictionaries all the way down, so they read as JSON does.
 
@@ -97,7 +96,6 @@ as the machine file with `-schema` after it: `ui.ziggy-schema` for `ui.ziggy`.
 $ = any
 
 struct NoteId {
-    /// constraint: minLength 1
     id: bytes,
 }
 
@@ -134,9 +132,7 @@ union SyncStatus {
   layout, so the inner one gets a struct of its own.
 - **Doc comments** (`///`) are the documentation of a type or a field. Ziggy 0.3.0 accepts them
   on fields and on the first type of the file only. Ziggy schema has no other comments.
-- **Constraints** that a type can't say, such as a string that must not be empty, are kept as a
-  doc comment of the field, `/// constraint: minLength 1`, or `/// constraint: items minLength 1`
-  for the items of a list. Nothing checks them.
+- **What a type can't say,** such as a string that must not be empty, the app core checks.
 
 ## 2. Names and targets
 
@@ -216,8 +212,7 @@ uses these to set up and discard per-view state, such as a dialog's form.
 - `payload`: The type of the action's payload, a struct. Without `payload`, the action takes no
   payload. The type can't be called `none`
 - `params`: Constant fields added to the action's context (section 3.2), e.g. `{ "format": "pdf" }`.
-  Lets two actions share a dialog
-- `drop`: Names of the view's params that this action leaves out of its context (section 3.2)
+  Lets two actions share a dialog. A constant that is null clears that param of the view
 - `then`: Only allowed when `do` is an operation. Replaces that operation's `then` for this action,
   e.g. a link in Settings that opens a browser but keeps Settings open
 
@@ -246,19 +241,20 @@ Params carry context from one view to the next, such as the note a context menu 
 "ConfirmDeleteNoteDialog": .{ .kind = "dialog", .params = "NoteTitle", .actions = { … } },
 ```
 
-- **Context.** Each action has a context: the top view's params without the ones the action lists
-  in `drop`, plus the action's `params`, plus its payload. Later ones win. The context stays the same while the action is resolved, through
-  routes, operations and their error routes.
+- **Context.** Each action has a context: the top view's params, plus the action's `params`, plus
+  its payload. Later ones win, and a constant that is null clears a param of the view. The
+  context stays the same while the action is resolved, through routes, operations and their error
+  routes.
 - **Declaring.** A view or an operation declares the params it holds with `params`, a struct like
   `payload`, here `struct NoteTitle { id: bytes, title: ?bytes }`.
 - **Scoping.** A view that opens takes only its declared fields from the context, and an
   operation's `OpCall.params` holds only its declared fields. Everything else is dropped. A
   view or operation without `params` holds none, so a main view doesn't carry the context of the
   menu or dialog the user came from.
-- **Dropping.** An action lists params in `drop` when the view it leads to declares the same name
-  but means something else. `MoveNoteDialog` holds the `folder` to move into. Its `folder.new.open`
-  drops it, so `CreateFolderDialog`, whose `folder` is the parent, creates the folder at the top
-  level, not inside that one.
+- **Clearing.** Two params that mean different things get different names. Where a view must not
+  hand a param on, the action clears it with a null constant. `MoveNoteDialog` holds the `folder`
+  to move into. Its `folder.new.open` has `.params = { "folder": null }`, so `CreateFolderDialog`,
+  whose `folder` is the parent, creates the folder at the top level, not inside that one.
 - **Required params.** The checker makes sure every param that isn't `?T` is supplied on every way
   that leads to the view or operation (section 9). An action that only makes sense with an optional
   param says so in its `when`, e.g. `{ "Variable": "$.params.folder", "IsPresent": true }`.
@@ -545,28 +541,9 @@ generated file), so a path is resolved when the core is compiled.
 
 ### 7.1 Invariants
 
-```ziggy
-.invariants = {
-    "ConflictsNeedAccount": .{
-        .comment = "Conflicted notes exist only while signed in.",
-        .holds = {
-            "Or": [
-                { "Not": { "Variable": "$.notebook.conflictedNotes", "NumericGreaterThan": 0 } },
-                { "Variable": "$.account.signedIn", "BooleanEquals": true },
-            ],
-        },
-    },
-},
-```
-
-An invariant is a named condition (section 6) that must hold after every message the core
-handles. It may read the live state and `$.view`. The runtime doesn't enforce invariants; it
-reports the ones that don't hold with `violated_invariants()`, and the project's simulation tests
-check that after every message.
-
-An invariant can only say what a condition can say about the live state. "If A then B" is written
-as `Or: [Not A, B]`. A rule that compares two values, looks into a list, or needs the outside
-world itself belongs in the project's simulation code.
+The machine has none. What must hold after every message the core handles is checked by the
+project's simulation, in the `check` hook of its `World` ([architecture.md](architecture.md),
+section 5.1).
 
 ### 7.2 Notifications
 
@@ -621,14 +598,14 @@ fields of the struct of the state's `forms`, and each key of `forms` must be one
 - A `when` reads a `$.params` name that the view doesn't declare. For a global action, at least
   one global view must declare it.
 - A view or operation can be reached without one of its required params. A param counts as
-  supplied if the view the action is sent in requires it and the action doesn't drop it, if the
+  supplied if the view the action is sent in requires it and the action doesn't clear it, if the
   action sets it in `params`, or if the action's payload requires it. `start` and tasks supply none.
 - A constant in an action's `params` doesn't match the type of the param it reaches. A payload
   field that the payload requires overrides a constant.
 - Two params or payload fields of the same name have different types, other than `?` (section
   3.2).
 - Two lists of the same name have different item types (section 3.4).
-- An action drops a param that its view doesn't declare.
+- An action clears a param that its view doesn't declare.
 - A view's `requires.otherwise` isn't `back`, `home` or another view; it is `back` or `home` on a
   main view; or it names a view with required params.
 - `validForm` is used on a view without a form or on a global action, or a view's `form` or a key
@@ -637,7 +614,6 @@ fields of the struct of the state's `forms`, and each key of `forms` must be one
 - `then` is used on an action whose `do` isn't an operation.
 - A view other than a main view has no actions.
 - A task's `op` isn't an operation, or its `when` reads something it may not.
-- An invariant reads a variable that isn't in the state's type, or one that isn't available to it.
 - A detached operation's `then` leads to a blocking or detached operation, or one of its error
   routes closes a view (section 5.2).
 - The machine names a type that the types file doesn't declare, or a union where it needs a struct
@@ -687,7 +663,6 @@ The runtime has this API:
   doesn't declare, or data that doesn't match its type, is refused (section 7.2).
 - `refresh()` shows the top view again.
 - `available_actions()` and `is_available(action)` report what can be done in the top view.
-- `violated_invariants()` names the machine's invariants that don't hold right now.
 - `start_task(name)` starts a background task.
 - `progress(request_id, data)` reports progress for a request in flight. Data that doesn't match
   the operation's `progress` type is refused (section 5).

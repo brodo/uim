@@ -88,7 +88,8 @@ pub const machines = [_]Machine{
         \\        .params = "ModeX", .actions = {
         \\    "submit": .{ .do = "Op.A", .validForm = true }, "close": .{ .do = "back" },
         \\    "onX": .{ .do = "Home", .when = {"Variable": "$.params.x", "IsPresent": true} },
-        \\    "again": .{ .do = .{ .replace = "D" } }, "fresh": .{ .do = .{ .replace = "D" }, .drop = ["x"] }} },
+        \\    "again": .{ .do = .{ .replace = "D" } },
+        \\    "fresh": .{ .do = .{ .replace = "D" }, .params = {"x": null} }} },
         \\  "Big": .{ .kind = "main", .actions = {} },
         \\  "Small": .{ .kind = "main", .actions = {} }
         \\},

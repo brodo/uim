@@ -9,7 +9,6 @@ struct Forms {
 }
 
 struct Path {
-    /// constraint: minLength 1
     path: bytes,
 }
 
@@ -20,7 +19,6 @@ struct Item {
 }
 
 struct Pick {
-    /// constraint: minimum 1
     count: int,
     ratio: ?float,
     flag: ?bool,
@@ -50,7 +48,6 @@ union Letter {
 
 struct Found {
     items: []Item,
-    /// constraint: minimum 0
     total: int,
     mode: ?Pace,
 }

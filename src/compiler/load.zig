@@ -129,7 +129,6 @@ const Shape = enum {
     case,
     operation,
     task,
-    invariant,
     /// A name, or the struct `.{ .replace = target }`.
     target,
     views,
@@ -138,7 +137,6 @@ const Shape = enum {
     cases,
     operations,
     tasks,
-    invariants,
     /// `errors`: error names to targets.
     error_routes,
     /// Names the machine chooses to types: `errorData`, `notifications`,
@@ -148,8 +146,8 @@ const Shape = enum {
     fn isStruct(s: Shape) ?bool {
         return switch (s) {
             .unknown, .cases => null,
-            .root, .view, .requires, .action, .route, .case, .operation, .task, .invariant, .target => true,
-            .data, .views, .actions, .routes, .operations, .tasks, .invariants, .error_routes, .schemas => false,
+            .root, .view, .requires, .action, .route, .case, .operation, .task, .target => true,
+            .data, .views, .actions, .routes, .operations, .tasks, .error_routes, .schemas => false,
         };
     }
 
@@ -163,17 +161,16 @@ const Shape = enum {
             .routes => return .route,
             .operations => return .operation,
             .tasks => return .task,
-            .invariants => return .invariant,
             .error_routes => return .target,
             .schemas => return .data,
             .cases => return .unknown,
             .root => &.{
-                .{ "state", .data },            .{ "start", .target },
-                .{ "errors", .error_routes },   .{ "global", .actions },
-                .{ "views", .views },           .{ "routes", .routes },
-                .{ "tasks", .tasks },           .{ "operations", .operations },
-                .{ "invariants", .invariants }, .{ "errorData", .schemas },
-                .{ "notifications", .schemas }, .{ "forms", .schemas },
+                .{ "state", .data },          .{ "start", .target },
+                .{ "errors", .error_routes }, .{ "global", .actions },
+                .{ "views", .views },         .{ "routes", .routes },
+                .{ "tasks", .tasks },         .{ "operations", .operations },
+                .{ "errorData", .schemas },   .{ "notifications", .schemas },
+                .{ "forms", .schemas },
             },
             .view => &.{
                 .{ "params", .data },       .{ "viewModel", .data },  .{ "lists", .schemas },
@@ -182,7 +179,7 @@ const Shape = enum {
             .requires => &.{ .{ "holds", .data }, .{ "otherwise", .target } },
             .action => &.{
                 .{ "do", .target },    .{ "then", .target }, .{ "when", .data },
-                .{ "payload", .data }, .{ "params", .data }, .{ "drop", .data },
+                .{ "payload", .data }, .{ "params", .data },
             },
             .route => &.{ .{ "cases", .cases }, .{ "otherwise", .target } },
             .case => &.{ .{ "when", .data }, .{ "do", .target } },
@@ -192,7 +189,6 @@ const Shape = enum {
                 .{ "progress", .data },
             },
             .task => &.{.{ "when", .data }},
-            .invariant => &.{.{ "holds", .data }},
             .target => &.{.{ "replace", .target }},
         };
         for (fields) |f| if (std.mem.eql(u8, f[0], key)) return f[1];
@@ -323,9 +319,9 @@ const Namespace = enum {
 const NameRef = struct { ns: Namespace, index: usize };
 
 const top_level_keys = [_][]const u8{
-    "format",        "comment", "start", "state",  "errors", "errorData",
-    "invariants",    "global",  "views", "routes", "tasks",  "operations",
-    "notifications", "forms",
+    "format", "comment", "start",  "state", "errors",     "errorData",
+    "global", "views",   "routes", "tasks", "operations", "notifications",
+    "forms",
 };
 
 /// The errors the runtime and the host raise themselves. They carry no data.
@@ -333,14 +329,13 @@ pub const own_errors = [_][]const u8{ "Internal", "Busy", "Superseded", "Cancell
 const view_keys = [_][]const u8{
     "kind", "comment", "form", "global", "params", "viewModel", "lists", "requires", "actions",
 };
-const action_keys = [_][]const u8{ "do", "then", "when", "validForm", "payload", "params", "drop", "comment" };
+const action_keys = [_][]const u8{ "do", "then", "when", "validForm", "payload", "params", "comment" };
 const route_keys = [_][]const u8{ "comment", "cases", "otherwise" };
 const operation_keys = [_][]const u8{
     "comment",  "then", "errors", "mode", "params", "cancellable", "request", "result", "subject",
     "progress",
 };
 const task_keys = [_][]const u8{ "comment", "op", "when" };
-const invariant_keys = [_][]const u8{ "comment", "holds" };
 
 const Operand = enum { string, number, boolean };
 
@@ -369,7 +364,6 @@ const Loader = struct {
     routes: ObjectMap = .empty,
     operations: ObjectMap = .empty,
     tasks: ObjectMap = .empty,
-    invariants: ObjectMap = .empty,
     types: []const m.TypeDef,
     names: std.StringArrayHashMapUnmanaged(NameRef) = .empty,
     actions: std.StringArrayHashMapUnmanaged(void) = .empty,
@@ -393,7 +387,6 @@ const Loader = struct {
             .routes = &.{},
             .operations = &.{},
             .tasks = &.{},
-            .invariants = &.{},
             .global = &.{},
             .action_names = &.{},
             .form_names = &.{},
@@ -416,7 +409,6 @@ const Loader = struct {
         l.routes = try l.objectAt(top, "routes", "$", false);
         l.operations = try l.objectAt(top, "operations", "$", true);
         l.tasks = try l.objectAt(top, "tasks", "$", false);
-        l.invariants = try l.objectAt(top, "invariants", "$", false);
         const global = try l.objectAt(top, "global", "$", false);
         const errors = try l.objectAt(top, "errors", "$", false);
         const error_data = try l.objectAt(top, "errorData", "$", false);
@@ -463,11 +455,6 @@ const Loader = struct {
         const tasks = try l.arena.alloc(m.Task, l.tasks.count());
         for (tasks, l.tasks.keys(), l.tasks.values()) |*t, name, value| t.* = try l.task(name, value);
         result.tasks = tasks;
-
-        const invariants = try l.arena.alloc(m.Invariant, l.invariants.count());
-        for (invariants, l.invariants.keys(), l.invariants.values()) |*i, name, value|
-            i.* = try l.invariant(name, value);
-        result.invariants = invariants;
 
         result.global = try l.actionList(global, "$.global", false);
         result.action_names = l.actions.keys();
@@ -516,8 +503,6 @@ const Loader = struct {
             if (l.names.get(name)) |ref|
                 try l.fail("\"{s}\" is already defined as {s}", .{ name, ref.ns.phrase() }, "$.tasks");
         }
-        for (l.invariants.keys()) |name| if (!isName(name))
-            try l.fail("\"{s}\" is not a PascalCase dotted name", .{name}, "$.invariants");
     }
 
     /// The forms are the fields of the struct of the state's `forms`.
@@ -669,20 +654,6 @@ const Loader = struct {
                     a.constants = constants;
                 }
             }
-            if (obj.get("drop")) |d| {
-                if (d != .array or d.array.len == 0) {
-                    try l.fail("\"drop\" must be a non-empty list of param names", .{}, a_at);
-                } else {
-                    const drop = try l.arena.alloc([]const u8, d.array.len);
-                    for (drop, d.array) |*out, item| {
-                        out.* = if (item == .string and item.string.len != 0) item.string else blk: {
-                            try l.fail("\"drop\" must list param names", .{}, a_at);
-                            break :blk "";
-                        };
-                    }
-                    a.drop = drop;
-                }
-            }
         }
         return result;
     }
@@ -776,20 +747,6 @@ const Loader = struct {
         } else try l.fail("\"op\" must name an operation", .{}, at);
         if (obj.get("when")) |when| result.when = try l.condition(when, try l.sub(at, "when"));
         return result;
-    }
-
-    fn invariant(l: *Loader, name: []const u8, v: Value) Error!m.Invariant {
-        const at = try l.arena.print("$.invariants.{s}", .{name});
-        if (v != .object) {
-            try l.fail("must be an object", .{}, at);
-            return .{ .name = name, .holds = .{ .all = &.{} } };
-        }
-        try l.checkKeys(v.object, at, &invariant_keys);
-        const holds = v.object.get("holds") orelse {
-            try l.fail("missing \"holds\"", .{}, at);
-            return .{ .name = name, .holds = .{ .all = &.{} } };
-        };
-        return .{ .name = name, .holds = try l.condition(holds, try l.sub(at, "holds")) };
     }
 
     fn errorMap(l: *Loader, map: ObjectMap, at: []const u8) Error![]const m.ErrorRoute {

@@ -94,11 +94,6 @@ test "a variable must be in the state's type" {
             .machine = when("{\"And\": [" ++ present("$.ok") ++ ", {\"Not\": " ++ present("$.nope") ++ "}]}"),
             .problem = "$.nope is not in the state's type",
         },
-        .{
-            .machine = doc(".views = {\"Home\": .{ .kind = \"main\" }}, .operations = {}, " ++
-                ".invariants = {\"Safe\": .{ .holds = " ++ present("$.nope") ++ " }}"),
-            .problem = "$.invariants.Safe.holds: $.nope is not in the state's type",
-        },
     });
     try expectAccepted(&.{
         when(present("$.ok")),
@@ -131,29 +126,23 @@ test "$.params, $.payload and $.error are only available in some places" {
                 ".tasks = {\"Tick\": .{ .op = \"Op.A\", .when = " ++ present("$.params.id") ++ " }}"),
             .problem = "$.tasks.Tick.when: $.params.id is not available here",
         },
-        .{
-            .machine = doc(".views = {\"Home\": .{ .kind = \"main\" }}, .operations = {}, " ++
-                ".invariants = {\"Safe\": .{ .holds = " ++ present("$.error.name") ++ " }}"),
-            .problem = "$.invariants.Safe.holds: $.error.name is not available here",
-        },
     });
     try expectAccepted(&.{
         // A route may read all of them, and any param.
         doc(home ++ ".routes = {\"R\": .{ .cases = [.{ .when = {\"Or\": [" ++ present("$.payload.x") ++ ", " ++
             present("$.error.name") ++ ", " ++ present("$.params.id") ++ "]}, .do = \"stay\" }], " ++
             ".otherwise = \"stay\" }}, .operations = {}"),
-        doc(".global = {\"all\": .{ .do = \"stay\", .when = " ++ present("$.params.id") ++
-            ", .drop = [\"id\"] }}, " ++
+        doc(".global = {\"all\": .{ .do = \"stay\", .when = " ++ present("$.params.id") ++ " }}, " ++
             ".views = {\"Home\": .{ .kind = \"main\", .global = true, .params = " ++ text ++
             " }}, .operations = {}"),
     });
 }
 
-test "an action only drops params its view declares" {
+test "an action only clears params its view declares" {
     try expectProblems(&.{.{
         .machine = doc(".views = {\"Home\": .{ .kind = \"main\", .actions = {\"a\": .{ .do = \"stay\", " ++
-            ".drop = [\"id\"] }} }}, .operations = {}"),
-        .problem = "$.views.Home.actions.a: drops \"id\", which is not a declared param of the view",
+            ".params = {\"id\": null} }} }}, .operations = {}"),
+        .problem = "$.views.Home.actions.a: clears \"id\", which is not a declared param of the view",
     }});
 }
 
@@ -264,12 +253,6 @@ test "required params are supplied on every way in" {
             .problem = "$.views.Home.actions.open: reaches Op.X without its required params: id",
         },
         .{
-            .machine = doc(".views = {" ++ home ++ "\"Item\", .payload = " ++ needs_id ++ " }} }, " ++
-                "\"Item\": .{ .kind = \"dialog\", .params = " ++ needs_id ++ ", .actions = {" ++ close ++
-                ", \"more\": .{ .do = .{ .replace = \"Item\" }, .drop = [\"id\"] }} }}, .operations = {}"),
-            .problem = "$.views.Item.actions.more: reaches Item without its required params: id",
-        },
-        .{
             .machine = ".format = \"ui-machine/1\", .start = \"Item\", .state = \"State\", .views = {" ++
                 "\"Item\": .{ .kind = \"main\", .params = " ++ needs_id ++ " }}, .operations = {}",
             .problem = "$.start: reaches Item without its required params: id",
@@ -284,6 +267,13 @@ test "required params are supplied on every way in" {
                 " }}, .requires = .{ .holds = " ++
                 present("$.ok") ++ ", .otherwise = \"Item\" } }, " ++ item ++ "}, .operations = {}"),
             .problem = "$.views.Home.requires.otherwise: reaches Item without its required params: id",
+        },
+        .{
+            // A cleared param is not supplied.
+            .machine = doc(".views = {" ++ home ++ "\"Item\", .payload = " ++ needs_id ++ " }} }, " ++
+                "\"Item\": .{ .kind = \"dialog\", .params = " ++ needs_id ++ ", .actions = {" ++ close ++
+                ", \"more\": .{ .do = .{ .replace = \"Item\" }, .params = {\"id\": null} }} }}, .operations = {}"),
+            .problem = "$.views.Item.actions.more: reaches Item without its required params: id",
         },
         .{
             // A global action is checked in every global view it is sent in.
@@ -372,10 +362,10 @@ test "the later checks wait until the earlier ones find nothing" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var diags: load.Diagnostics = .init(arena);
-    // An unknown variable, a dropped param that isn't declared and an unreachable view.
+    // An unknown variable and an unreachable view.
     const machine = doc(".views = {\"Home\": .{ .kind = \"main\", .actions = {" ++
-        "\"a\": .{ .do = \"stay\", .drop = [\"id\"], " ++
-        ".when = " ++ present("$.nope") ++ " }} }, \"Lost\": .{ .kind = \"main\" }}, .operations = {}");
+        "\"a\": .{ .do = \"stay\", .when = " ++ present("$.nope") ++ " }} }, " ++
+        "\"Lost\": .{ .kind = \"main\" }}, .operations = {}");
     try std.testing.expectError(error.InvalidMachine, load.load(arena, machine, types, "test.ziggy", &diags));
-    try std.testing.expectEqual(2, diags.messages.items.len);
+    try std.testing.expectEqual(1, diags.messages.items.len);
 }

@@ -1,6 +1,6 @@
 //! Compiles a UI machine file (uim/docs/ui-machine-format.md) and its types
 //! file into a Zig source file. The output declares enums that name the
-//! machine's views, routes, operations, actions, forms, tasks and invariants,
+//! machine's views, routes, operations, actions, forms and tasks,
 //! and one `machine` value of type `uim.machine.Machine`, the tables the
 //! runtime indexes, the conditions as functions, the Zig types of its types
 //! file (gen_zig.zig) and their C structs (gen_c.zig). All of it is written
@@ -127,7 +127,6 @@ pub fn emit(
     try e.enumOf("Route", "Routes of the machine.", machine.routes);
     try e.enumOf("Operation", "Operations of the machine.", machine.operations);
     try e.enumOf("Task", "Background tasks the host can start.", machine.tasks);
-    try e.enumOf("Invariant", "Conditions that must hold after every message.", machine.invariants);
     try e.enumOfNames("Action", "Every action name used in the machine.", machine.action_names);
     try e.enumOfNames("Form", "Form ids declared under `state.properties.forms`.", machine.form_names);
     try gen_zig.emit(arena, machine, w, diags);
@@ -163,8 +162,6 @@ pub fn emit(
         try e.index("Operation", machine.operations[t.operation].name);
         try w.writeAll(" },\n");
     }
-    try w.writeAll("},\n.invariants = &.{\n");
-    for (machine.invariants) |i| try w.print(".{{ .name = {f} }},\n", .{quoted(i.name)});
     try w.writeAll("},\n.global = ");
     try e.actions(machine.global);
     try w.writeAll(",\n.action_names = ");
@@ -270,11 +267,12 @@ const Emitter = struct {
                 try e.schema(p);
                 try w.writeAll(",\n");
             }
-            if (a.drop.len != 0) {
-                try w.writeAll(".drop = ");
-                try e.strings(a.drop);
-                try w.writeAll(",\n");
-            }
+            var cleared = false;
+            for (a.constants) |constant| if (constant.value == .null) {
+                try w.print("{s}{f},", .{ if (cleared) "" else ".clears = &.{", quoted(constant.name) });
+                cleared = true;
+            };
+            if (cleared) try w.writeAll("},\n");
             try w.writeAll("},\n");
         }
         try w.writeAll("}");
@@ -480,8 +478,6 @@ const Emitter = struct {
         }
 
         try byIndex("taskWhen", "task", "Task", "The `when` of `task`.", "when", e, machine.tasks);
-        const invariants = machine.invariants;
-        try byIndex("invariantHolds", "invariant", "Invariant", "Whether `invariant` holds.", "holds", e, invariants);
         try w.writeAll("};\n\n");
     }
 

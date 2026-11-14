@@ -7,7 +7,6 @@ const Allocator = std.mem.Allocator;
 const uim = @import("uim");
 const sim = uim.sim;
 const plain = @import("sim_plain");
-const with_invariant = @import("sim_with_invariant");
 const no_way_out = @import("sim_no_way_out");
 const busy = @import("sim_busy");
 const gpa = std.testing.allocator;
@@ -39,6 +38,7 @@ fn Core(comptime M: type) type {
         world: S.World,
         bug: Bug,
         never_in_dialog: bool,
+        always_ok: bool,
         ok: bool = true,
         title: []const u8 = "",
         amend: bool = false,
@@ -94,6 +94,7 @@ fn Core(comptime M: type) type {
 
         pub fn check(c: *Self, _: *const S.Simulator, shown: *const Rt.Shown, problems: *sim.Problems) !void {
             if (c.never_in_dialog and shown.view == .Dlg) try problems.add("a dialog is open", .{});
+            if (c.always_ok and !c.ok) try problems.add("ok is off", .{});
         }
     };
 }
@@ -105,6 +106,7 @@ fn Maker(comptime M: type) type {
 
         bug: Bug = .none,
         never_in_dialog: bool = false,
+        always_ok: bool = false,
 
         pub fn make(mk: *const Self) !*Core(M) {
             const c = try gpa.create(Core(M));
@@ -114,6 +116,7 @@ fn Maker(comptime M: type) type {
                 .world = .of(c),
                 .bug = mk.bug,
                 .never_in_dialog = mk.never_in_dialog,
+                .always_ok = mk.always_ok,
             };
             c.runtime = try S.Rt.create(gpa, .of(c));
             return c;
@@ -181,11 +184,11 @@ test "an operation that crashes in the app core" {
     try expectContains(last(v), "send run");
 }
 
-test "a broken invariant of the machine file" {
-    const mk: Maker(with_invariant) = .{ .bug = .flips };
+test "a project invariant about the live state" {
+    const mk: Maker(plain) = .{ .bug = .flips, .always_ok = true };
     const v = try mk.find(30, 60);
     defer v.deinit();
-    try expectEqualStrings("invariant AlwaysOk does not hold", v.problem);
+    try expectEqualStrings("ok is off", v.problem);
 }
 
 test "a dialog that cannot be left" {
@@ -202,7 +205,7 @@ test "a core that is not deterministic" {
     try expectContains(v.problem, "two runs of the same seed differ");
 }
 
-test "a project invariant" {
+test "a project invariant about the view" {
     const mk: Maker(plain) = .{ .never_in_dialog = true };
     const v = try mk.find(30, 60);
     defer v.deinit();
@@ -211,11 +214,11 @@ test "a project invariant" {
 }
 
 test "a violation shrinks to the messages that matter" {
-    const S = sim.Simulation(with_invariant);
-    const mk: Maker(with_invariant) = .{ .bug = .flips };
+    const S = sim.Simulation(plain);
+    const mk: Maker(plain) = .{ .bug = .flips, .always_ok = true };
     const short = try S.shrink(gpa, &mk, try mk.find(30, 200), 400);
     defer short.deinit();
-    try expectEqualStrings("invariant AlwaysOk does not hold", short.problem);
+    try expectEqualStrings("ok is off", short.problem);
     try expectEqual(2, short.log.len);
     try expectEqualStrings("start", short.log[0]);
     try expectEqualStrings("send flip {}", short.log[1]);

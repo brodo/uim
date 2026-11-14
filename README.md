@@ -101,7 +101,7 @@ steps, and each step only runs on a machine without problems so far:
    names the runtime reserves in the live state (`view`, `params`, `payload`, `error`), and
    error data for the errors the runtime and the host raise themselves.
    Together with these: every variable of a condition is in the state's type or available where
-   the condition stands, and an action only drops params its view declares.
+   the condition stands, and an action only clears params its view declares.
 2. Every view, route and operation can be reached from `start` or a task.
 3. A detached operation doesn't continue with a blocking or detached one, and its error routes
    don't close a view.
@@ -199,13 +199,12 @@ fail or cancel them later.
   of another type than the action's) and checks that those are rejected and change nothing.
 - **Values.** A value is made from its Zig type: a string is `"sample"`, a number 0 to 5, a
   union any case, a list or a map one to three items, a `?T` there or not, and a struct that
-  holds itself ends after a few levels. Nothing reads the constraints in doc comments.
+  holds itself ends after a few levels.
 - **Invariants.** The generic ones are built in: an available action is never rejected, the
   machine never fails, no operation ends in `Internal`, the stack is one main view with others on
   top, every other view can be left, an open view's form is published, a request in flight is
   held, nothing runs once every request finished, and a notification from the world is accepted.
-  The machine's `invariants` are checked with `violatedInvariants`, which calls the generated
-  `conditions.invariantHolds`, and the project's with its `check` hook.
+  A project's own invariants are checked by the `check` hook of its `World`.
 - **The world.** `World.of(&impl)` takes any type and uses the hooks it declares: `execute` (the
   executor; it runs when the request finishes), `candidates` (the values a user could pick for a
   payload or form field, as `sim.Candidates`: strings or integers), `disturb` (a change from
@@ -376,7 +375,7 @@ The generated file also holds the machine's Zig types (`src/gen_zig.zig`):
   (`union(Operation)`), `Fields` (`union(Form)`), `Notification` (over `NotificationKind`) and
   `Item` (over `List`). A case without a type is `void`.
 - `conditions`: the machine's conditions as Zig code. `when(view, action, cx)`, `requires(view,
-  cx)`, `routeCase(route, case, cx)`, `taskWhen(task, cx)` and `invariantHolds(invariant, cx)`
+  cx)`, `routeCase(route, case, cx)` and `taskWhen(task, cx)`
   take where a condition stands and a `cx` with `state` and `view`, `params` where a condition may
   read them, and `payload` and `error` in a route. A place without a condition holds. The
   runtime calls them.

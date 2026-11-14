@@ -87,7 +87,6 @@ fn session(gpa: Allocator) !void {
     errdefer {
         _ = rt.refresh() catch {};
         _ = rt.availableActions() catch {};
-        _ = rt.violatedInvariants() catch {};
     }
 
     // A blocking start, then a dialog with params and a form.
@@ -96,7 +95,6 @@ fn session(gpa: Allocator) !void {
     try expectView(.Dlg, try rt.send(.open, .{ .Id = .{ .id = "x1" } }, null));
     try expectView(.Dlg, try rt.edit(.{ .F = .{ .name = "a" } }, null));
     try expect(try rt.isAvailable(.submit));
-    try expectEqual(0, (try rt.violatedInvariants()).len);
 
     // A route to a blocking, cancellable operation with params, progress and a result.
     try expectView(.Dlg, try rt.send(.submit, .none, null));

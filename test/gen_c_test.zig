@@ -134,7 +134,7 @@ test "every kind of field" {
         .types =
         \\struct Request {
         \\    /// a name
-        \\    /// constraint: minLength 1
+        \\    /// never empty
         \\    name: bytes,
         \\    count: int,
         \\    ratio: float,
@@ -190,7 +190,7 @@ test "every kind of field" {
         \\
         \\struct t_Request {
         \\    /* a name
-        \\     * constraint: minLength 1 */
+        \\     * never empty */
         \\    const char *name;
         \\    int64_t count;
         \\    double ratio;
@@ -252,7 +252,7 @@ test "every kind of field" {
     try out.has("T_OP_Op_Run = 0, /* payload: t_Request; subject: NULL; result: NULL */");
 
     // The Zig side: the same structs, and the type that names its struct.
-    try out.zigHas("pub const Request = extern struct {\n        /// a name\n        /// constraint: minLength 1\n" ++
+    try out.zigHas("pub const Request = extern struct {\n        /// a name\n        /// never empty\n" ++
         "        name: ?[*:0]const u8,\n");
     try out.zigHas("        has_maybe: u8 = 0,\n        maybe: ?[*:0]const u8 = null,\n");
     try out.zigHas("        has_optList: u8 = 0,\n        optList: ?[*]const ?[*:0]const u8 = null,\n");

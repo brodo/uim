@@ -1,7 +1,7 @@
 //! The tables a UI machine is compiled into. `uim-gen` turns a machine file
 //! (uim/docs/ui-machine-format.md) into a Zig source file that declares one
 //! `Machine` value built from these types, plus enums that name its views,
-//! routes, operations, actions, forms, tasks and invariants.
+//! routes, operations, actions, forms and tasks.
 //!
 //! The tables hold what the runtime, the C ABI and the simulator index:
 //! names, kinds, targets, modes, error routes, and for each value the index
@@ -30,7 +30,6 @@ pub const Machine = struct {
     routes: []const Route,
     operations: []const Operation,
     tasks: []const Task,
-    invariants: []const Invariant,
     /// Actions offered by every view with `global = true`.
     global: []const Action,
     /// Every action name used anywhere, in the order of the generated `Action` enum.
@@ -119,7 +118,9 @@ pub const Action = struct {
     then: ?Target = null,
     valid_form: bool = false,
     payload: ?Schema = null,
-    drop: []const []const u8 = &.{},
+    /// The params of the view that the action's constants clear: those whose
+    /// constant is null.
+    clears: []const []const u8 = &.{},
 };
 
 pub const Route = struct {
@@ -151,10 +152,6 @@ pub const Operation = struct {
 pub const Task = struct {
     name: []const u8,
     operation: Index,
-};
-
-pub const Invariant = struct {
-    name: []const u8,
 };
 
 pub const ErrorData = struct {

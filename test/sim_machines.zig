@@ -43,9 +43,6 @@ fn planted(comptime close_when: []const u8, comptime more: []const u8) []const u
 }
 
 const plain = planted("", "");
-const with_invariant = planted("",
-    \\, .invariants = {"AlwaysOk": .{ .holds = {"Variable": "$.ok", "BooleanEquals": true} }}
-);
 const no_way_out = planted(", .when = {\"Variable\": \"$.ok\", \"BooleanEquals\": false}", "");
 
 /// Every kind of message has something to do here: a form, payloads with
@@ -69,13 +66,11 @@ const busy = head ++
     \\  "Op.Bg": .{ .mode = "concurrent", .then = "stay" }},
     \\.tasks = {"Tick": .{ .op = "Op.Bg" }},
     \\.errors = {"*": "Err"},
-    \\.errorData = {"E.Slow": "Why"},
-    \\.invariants = {"Sane": .{ .holds = {"Variable": "$.ok", "IsBoolean": true} }}
+    \\.errorData = {"E.Slow": "Why"}
 ;
 
 pub const machines = [_]Machine{
     .{ .name = "plain", .text = plain },
-    .{ .name = "with_invariant", .text = with_invariant },
     .{ .name = "no_way_out", .text = no_way_out },
     .{ .name = "busy", .text = busy },
 };

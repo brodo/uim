@@ -34,7 +34,6 @@ pub const Machine = struct {
     routes: []const Route,
     operations: []const Operation,
     tasks: []const Task,
-    invariants: []const Invariant,
     /// Actions offered by every view with `global = true`.
     global: []const Action,
     /// Every action name used anywhere, in the order of the generated `Action` enum.
@@ -117,7 +116,6 @@ pub const Action = struct {
     when: ?Condition = null,
     valid_form: bool = false,
     payload: ?Schema = null,
-    drop: []const []const u8 = &.{},
     /// Its constant `params`, in the order of the machine file.
     constants: []const Constant = &.{},
 };
@@ -239,11 +237,6 @@ pub const Task = struct {
     name: []const u8,
     operation: Index,
     when: ?Condition = null,
-};
-
-pub const Invariant = struct {
-    name: []const u8,
-    holds: Condition,
 };
 
 pub const Condition = union(enum) {

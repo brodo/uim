@@ -44,10 +44,4 @@
     "Op.Tag": .{ .then = "stay", .params = "Tagged", .request = "Tagged", .result = "Repo" },
 },
 .tasks = { "AutoSync": .{ .op = "Op.Sync", .when = { "Variable": "$.sync.labels.auto", "StringEquals": "on" } } },
-.invariants = {
-    "DetailNeedsRepo": .{ .holds = { "Or": [
-        { "Not": { "Variable": "$.view", "StringEquals": "Detail" } },
-        { "Variable": "$.repo.open", "BooleanEquals": true },
-    ] } },
-},
 

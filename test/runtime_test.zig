@@ -532,7 +532,7 @@ test "a view holds only the params it declares" {
     try expect(!try s.rt.isAvailable(.onX));
 }
 
-test "an action can drop params of its view" {
+test "an action hands its view's params on, without those a null constant clears" {
     const s = try Act.create();
     defer s.destroy();
     _ = try s.hstart();

@@ -363,7 +363,7 @@ pub fn Runtime(comptime M: type) type {
             @"error": ?ErrorInfo,
         };
 
-        /// What a task's `when` and an invariant read.
+        /// What a task's `when` reads.
         const StateCx = struct {
             state: *const State,
             view: ?M.View,
@@ -634,22 +634,6 @@ pub fn Runtime(comptime M: type) type {
             return false;
         }
 
-        /// The machine's invariants that don't hold right now.
-        pub fn violatedInvariants(rt: *Self) Error![]const M.Invariant {
-            _ = rt.query.reset(.retain_capacity);
-            const frame = rt.top() orelse return &.{};
-            if (rt.machine.invariants.len == 0) return &.{};
-            const a = rt.query.allocator();
-            const live = try rt.liveState(a);
-            const cx: StateCx = .{ .state = &live, .view = frame.view };
-            var out: std.ArrayList(M.Invariant) = .empty;
-            for (0..rt.machine.invariants.len) |i| {
-                const invariant = toEnum(M.Invariant, i);
-                if (!M.conditions.invariantHolds(invariant, cx)) try out.append(a, invariant);
-            }
-            return out.items;
-        }
-
         // ---- message handling ----
 
         /// What `progress`, `notify`, `refresh` and `edit` return without
@@ -695,14 +679,14 @@ pub fn Runtime(comptime M: type) type {
             ));
 
             rt.err = null;
-            // The top view's params without the dropped ones, then the action's
-            // constants, then the payload. It points into the view's params,
+            // The top view's params without those a null constant clears, then
+            // the action's constants, then the payload. It points into the view's params,
             // which outlive this message even if the view closes.
             var context: M.Context = .{};
-            const keep: typed.Keep = .{ .names = info.def.drop };
-            typed.merge(&context, frame.params, keep);
-            typed.merge(&context, M.actionConstants(info.source, info.index), typed.keep_none);
-            typed.merge(&context, payload, typed.keep_none);
+            typed.merge(&context, frame.params);
+            typed.clear(&context, info.def.clears);
+            typed.merge(&context, M.actionConstants(info.source, info.index));
+            typed.merge(&context, payload);
             return rt.resolveTarget(info.def.do, action, payload, context, info.def.then);
         }
 

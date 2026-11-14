@@ -6,7 +6,6 @@
 .errors = { "*": "Err" },
 .notifications = { "watcher": "Watched" },
 .forms = { "F": "FFields" },
-.invariants = { "Sane": .{ .holds = { "Variable": "$.ok", "IsBoolean": true } } },
 .global = { "quit": .{ .do = "quit" } },
 .views = {
     "Home": .{ .kind = "main", .global = true, .lists = { "rows": "Row" }, .viewModel = "Title", .actions = {

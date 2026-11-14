@@ -219,7 +219,7 @@ test "reads structs, unions, docs and every kind of type expression" {
         \\/// A thing.
         \\struct Thing {
         \\    /// Its name.
-        \\    /// constraint: minLength 1
+        \\    /// never empty
         \\    name: bytes,
         \\    size: ?int,
         \\    tags: []bytes,
@@ -239,7 +239,7 @@ test "reads structs, unions, docs and every kind of type expression" {
     try std.testing.expectEqualStrings("A thing.", types[0].doc[0]);
     const fields = types[0].body.@"struct";
     try std.testing.expectEqual(6, fields.len);
-    try std.testing.expectEqualStrings("constraint: minLength 1", fields[0].doc[1]);
+    try std.testing.expectEqualStrings("never empty", fields[0].doc[1]);
     try std.testing.expectEqual(m.Type.int, fields[1].type.optional.*);
     try std.testing.expectEqual(1, fields[3].type.optional.named);
     try std.testing.expectEqualStrings("slow", types[1].body.@"enum"[1]);

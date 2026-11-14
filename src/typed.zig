@@ -136,43 +136,31 @@ pub fn pickCase(comptime U: type, tag: std.meta.Tag(U), from: anytype) ?U {
 
 /// Sets each field of `into`, such as a `Context`, that `from` has and holds
 /// a value: `from` is a struct, `void`, or a tagged union of them.
-/// `skip(name)` keeps a field as it is.
-pub fn merge(into: anytype, from: anytype, skip: anytype) void {
+pub fn merge(into: anytype, from: anytype) void {
     const T = @TypeOf(from);
     switch (@typeInfo(T)) {
         .void => {},
         .@"union" => switch (from) {
-            inline else => |case| merge(into, case, skip),
+            inline else => |case| merge(into, case),
         },
         .@"struct" => |s| inline for (s.field_names, s.field_types) |name, F| {
-            if (!skip.skip(name)) {
-                const v = @field(from, name);
-                if (@typeInfo(F) == .optional) {
-                    if (v) |x| @field(into, name) = x;
-                } else @field(into, name) = v;
-            }
+            const v = @field(from, name);
+            if (@typeInfo(F) == .optional) {
+                if (v) |x| @field(into, name) = x;
+            } else @field(into, name) = v;
         },
         else => @compileError("no fields in " ++ @typeName(T)),
     }
 }
 
-/// A `skip` for `merge` that keeps no field.
-pub const KeepNone = struct {
-    pub fn skip(_: KeepNone, _: []const u8) bool {
-        return false;
+/// Sets each field of `into`, such as a `Context`, that `names` names to null.
+pub fn clear(into: anytype, names: []const []const u8) void {
+    inline for (@typeInfo(@typeInfo(@TypeOf(into)).pointer.child).@"struct".field_names) |field| {
+        for (names) |name| {
+            if (std.mem.eql(u8, name, field)) @field(into, field) = null;
+        }
     }
-};
-pub const keep_none: KeepNone = .{};
-
-/// A `skip` for `merge` that keeps the fields named in `names`.
-pub const Keep = struct {
-    names: []const []const u8,
-
-    pub fn skip(k: Keep, name: []const u8) bool {
-        for (k.names) |n| if (std.mem.eql(u8, n, name)) return true;
-        return false;
-    }
-};
+}
 
 const Item = struct {
     name: []const u8,
@@ -241,12 +229,14 @@ test "a struct picked from a context, and merged back" {
 
     var into: Context = .{ .name = "old", .size = 1, .other = true };
     const renamed: U = .{ .named = .{ .name = "new", .size = null } };
-    merge(&into, renamed, keep_none);
+    merge(&into, renamed);
     try std.testing.expectEqualStrings("new", into.name.?);
     try std.testing.expectEqual(1, into.size.?); // an absent field sets nothing
-    const resized: Named = .{ .name = "kept", .size = 9 };
-    const keep_name: Keep = .{ .names = &.{"name"} };
-    merge(&into, resized, keep_name);
-    try std.testing.expectEqualStrings("new", into.name.?);
+    const resized: Named = .{ .name = "newer", .size = 9 };
+    merge(&into, resized);
+    try std.testing.expectEqualStrings("newer", into.name.?);
     try std.testing.expectEqual(9, into.size.?);
+    clear(&into, &.{ "size", "unknown" });
+    try std.testing.expectEqualStrings("newer", into.name.?);
+    try std.testing.expectEqual(null, into.size);
 }

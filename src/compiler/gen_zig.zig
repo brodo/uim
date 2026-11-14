@@ -211,7 +211,9 @@ fn constantsArm(
     for (arm.list, 0..) |a, j| if (a.constants.len != 0) {
         try w.print("{d} => .{{", .{j});
         for (a.constants) |constant| {
-            // A name no view or operation declares is dropped.
+            // A null constant clears a param: the tables name it. A name no
+            // view or operation declares is left out.
+            if (constant.value == .null) continue;
             const t = context.get(constant.name) orelse continue;
             try w.print(" .{f} = ", .{std.zig.fmtId(constant.name)});
             if (!try literal(machine, t, constant.value, no_owner, w)) {

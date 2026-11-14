@@ -255,7 +255,7 @@ const Core = struct {
     pub fn prepare(_: *Core, _: Allocator, call: *const Rt.OpCall) !Rt.Prepared {
         // The fields of the payload's case, by name.
         var fields: g.Context = .{};
-        uim.typed.merge(&fields, call.payload, uim.typed.keep_none);
+        uim.typed.merge(&fields, call.payload);
         return .{ .request = uim.typed.pickCase(g.Request, call.op, fields).? };
     }
 

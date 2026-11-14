@@ -159,11 +159,6 @@ test "names" {
             .problem = "$.tasks: \"tick\" is not a PascalCase",
         },
         .{
-            .machine = with(".invariants = {\"no-loss\": .{ .holds = {\"Variable\": \"$.ok\", " ++
-                "\"IsPresent\": true} }}"),
-            .problem = "$.invariants: \"no-loss\" is not a PascalCase",
-        },
-        .{
             .machine = home(", .actions = {\"Go\": .{ .do = \"stay\" }}"),
             .problem = "$.views.Home.actions: \"Go\" is not a lowerCamel dotted action name",
         },
@@ -276,12 +271,8 @@ test "forms, actions and types" {
             .problem = "\"params\" must be an object",
         },
         .{
-            .machine = home(", .actions = {\"go\": .{ .do = \"stay\", .drop = [] }}"),
-            .problem = "\"drop\" must be a non-empty list of param names",
-        },
-        .{
-            .machine = home(", .actions = {\"go\": .{ .do = \"stay\", .drop = [1] }}"),
-            .problem = "\"drop\" must list param names",
+            .machine = home(", .actions = {\"go\": .{ .do = \"stay\", .drop = [\"id\"] }}"),
+            .problem = "unknown key \"drop\"",
         },
         .{
             .machine = home(", .params = true"),
@@ -345,7 +336,7 @@ test "requires" {
     });
 }
 
-test "routes, operations, tasks and invariants" {
+test "routes, operations and tasks" {
     const case = ".{ .when = {\"Variable\": \"$.ok\", \"IsPresent\": true}, .do = \"Home\" }";
     try expectProblems(&.{
         .{ .machine = with(".routes = {\"R\": 1}"), .problem = "$.routes.R: must be an object" },
@@ -405,8 +396,7 @@ test "routes, operations, tasks and invariants" {
             .machine = with(".tasks = {\"Tick\": .{ .op = \"Op.A\", .every = 5 }}"),
             .problem = "unknown key \"every\"",
         },
-        .{ .machine = with(".invariants = {\"Safe\": {}}"), .problem = "$.invariants.Safe: missing \"holds\"" },
-        .{ .machine = with(".invariants = {\"Safe\": []}"), .problem = "$.invariants.Safe: must be an object" },
+        .{ .machine = with(".invariants = {}"), .problem = "unknown key \"invariants\"" },
     });
 }
 
@@ -567,10 +557,6 @@ test "an object is written as a struct or a dictionary, as the format says" {
             .machine = with(".errorData = {\"E.A\": .{ .type = \"object\" }}"),
             .problem = "$.errorData.E.A: " ++ dict,
         },
-        .{
-            .machine = with(".invariants = .{ .Safe = .{ .holds = {\"Variable\": \"$.ok\", \"IsPresent\": true} } }"),
-            .problem = "$.invariants: " ++ dict,
-        },
     });
 }
 
@@ -599,7 +585,7 @@ test "a well-formed machine becomes the compiler's form" {
         \\  "Home": .{ .kind = "main", .global = true, .params = "MaybeId",
         \\    .actions = {
         \\    "open": .{ .do = "Dlg", .payload = "Item", .params = {"mode": "new"} },
-        \\    "run": .{ .do = "Op.A", .then = .{ .replace = "Home" }, .drop = ["id"],
+        \\    "run": .{ .do = "Op.A", .then = .{ .replace = "Home" },
         \\            .when = {"And": [{"Variable": "$.ok", "BooleanEquals": true},
         \\                             {"Not": {"Variable": "$.params.id", "StringMatches": "tmp-*"}}]} }} },
         \\  "Dlg": .{ .kind = "dialog", .form = "F", .params = "Item",
@@ -612,9 +598,7 @@ test "a well-formed machine becomes the compiler's form" {
         \\  .otherwise = "Op.A" }},
         \\.operations = {"Op.A": .{ .then = "back", .mode = "detached", .cancellable = true,
         \\                        .errors = {"E.Busy": "stay"}, .result = "Done" }},
-        \\.tasks = {"Tick": .{ .op = "Op.A", .when = {"Variable": "$.ok", "IsPresent": true} }},
-        \\.invariants = {"Safe": .{ .holds = {"Or": [{"Variable": "$.view", "StringEquals": "Home"},
-        \\                                         {"Variable": "$.ok", "IsBoolean": true}]} }}
+        \\.tasks = {"Tick": .{ .op = "Op.A", .when = {"Variable": "$.ok", "IsPresent": true} }}
     ), types, "test.ziggy", &diags);
     for (diags.messages.items) |msg| std.debug.print("{s}\n", .{msg});
     try expectEqual(0, diags.messages.items.len);
@@ -647,7 +631,6 @@ test "a well-formed machine becomes the compiler's form" {
     const run = home_view.actions[1];
     try expectTarget(.{ .operation = 0 }, run.do);
     try expectTarget(.{ .view = 0 }, run.then.?.replace.*);
-    try expectEqualStrings("id", run.drop[0]);
     try expectEqual(0, run.constants.len);
     const not = run.when.?.all[1].not.compare;
     try expectEqual(2, not.path.len);
@@ -671,5 +654,4 @@ test "a well-formed machine becomes the compiler's form" {
     try expectEqualStrings("E.Busy", op.errors[0].error_name.?);
     try expectEqual(0, machine.tasks[0].operation);
     try expect(machine.tasks[0].when.?.compare.test_.is_present);
-    try expectEqual(2, machine.invariants[0].holds.any.len);
 }

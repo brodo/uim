@@ -2,7 +2,7 @@
 //! `load` runs them on the compiler's form of the machine (machine.zig):
 //!
 //! 1. Every variable of a condition is in the state's type or available where
-//!    the condition stands, and an action only drops params its view declares.
+//!    the condition stands, and an action only clears params its view declares.
 //! 2. Every view, route and operation can be reached from `start` or a task.
 //! 3. A detached operation doesn't continue with a blocking or detached one,
 //!    and its error routes don't close a view.
@@ -92,11 +92,11 @@ const Checker = struct {
         return names.items;
     }
 
-    // ---- 1. variables and dropped params ----
+    // ---- 1. variables and cleared params ----
 
     fn scopes(c: *Checker) Allocator.Error!void {
         const mc = c.machine;
-        // A global action may read and drop what at least one global view declares.
+        // A global action may read and clear what at least one global view declares.
         var global_params: std.ArrayList([]const u8) = .empty;
         for (mc.views) |v| if (v.global) try global_params.appendSlice(c.arena, try c.fieldNames(v.params, .all));
         for (mc.global) |a| try c.actionScope(try c.print("$.global.{s}", .{c.actionName(a)}), a, global_params.items);
@@ -120,13 +120,12 @@ const Checker = struct {
             null,
         );
         for (mc.tasks) |t| if (t.when) |w| try c.condition(try c.print("$.tasks.{s}.when", .{t.name}), w, .{}, null);
-        for (mc.invariants) |i| try c.condition(try c.print("$.invariants.{s}.holds", .{i.name}), i.holds, .{}, null);
     }
 
     fn actionScope(c: *Checker, at: []const u8, a: m.Action, declared: []const []const u8) Allocator.Error!void {
         if (a.when) |w| try c.condition(try c.print("{s}.when", .{at}), w, .{ .params = true }, declared);
-        for (a.drop) |name| if (name.len != 0 and !contains(declared, name))
-            try c.fail("drops \"{s}\", which is not a declared param of the view", .{name}, at);
+        for (a.constants) |constant| if (constant.value == .null and !contains(declared, constant.name))
+            try c.fail("clears \"{s}\", which is not a declared param of the view", .{constant.name}, at);
     }
 
     /// `declared` are the params of the view the condition belongs to, or null where any may be read.
@@ -321,13 +320,13 @@ const Checker = struct {
 
                 var supplied: Names = .empty;
                 for (always) |r| try supplied.put(c.arena, r, {});
-                for (view_required) |r| if (!contains(a.drop, r)) try supplied.put(c.arena, r, {});
-                for (a.constants) |constant| try supplied.put(c.arena, constant.name, {});
+                for (view_required) |r| if (!clears(a, r)) try supplied.put(c.arena, r, {});
+                for (a.constants) |constant| if (constant.value != .null) try supplied.put(c.arena, constant.name, {});
 
                 // A payload field that is always there overrides a constant.
                 var given: Constants = .empty;
                 for (a.constants) |constant| {
-                    if (contains(always, constant.name)) continue;
+                    if (constant.value == .null or contains(always, constant.name)) continue;
                     try given.put(c.arena, constant.name, constant.value);
                 }
 
@@ -520,6 +519,14 @@ fn isInteger(v: Value) bool {
         .float => |x| std.math.isFinite(x) and @floor(x) == x,
         else => false,
     };
+}
+
+/// Does a constant of `a` clear the param `name`? A null constant does.
+fn clears(a: m.Action, name: []const u8) bool {
+    for (a.constants) |constant| {
+        if (constant.value == .null and std.mem.eql(u8, constant.name, name)) return true;
+    }
+    return false;
 }
 
 fn contains(names: []const []const u8, name: []const u8) bool {

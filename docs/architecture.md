@@ -194,20 +194,17 @@ while a context menu is open.
 The simulator is part of the library (`src/sim.zig`): `sim.Simulation(M)` for the machine in the
 generated file `M`. What it needs to know about a project comes from the project's `World`.
 
-The invariants live in three places:
+The invariants live in two places:
 
 - Generic, for every machine
   - Where: The simulator (`Simulator.generic`)
   - Examples: An available action is never rejected. The machine never fails and no operation ends
     in `Internal`. Every view other than a main view can be left. A request in flight is held by an
     executor. Once every executor has answered, nothing is running
-- About the live state
-  - Where: The machine file's `invariants` ([format](ui-machine-format.md), section 7.1)
-  - Examples: Conflicted notes exist only while signed in
-- Needing the world
+- The project's own
   - Where: The project's simulation code (the `check` hook of its `World`)
-  - Examples: With nothing in flight, the core's notes equal the server's. The app core and the
-    runtime agree on what is in flight
+  - Examples: Conflicted notes exist only while signed in. With nothing in flight, the core's
+    notes equal the server's. The app core and the runtime agree on what is in flight
 
 ## 6. Threads, the core actor and the C ABI
 
@@ -440,7 +437,6 @@ typedef struct app_NoteId app_NoteId;
 typedef struct app_ClipboardText app_ClipboardText;
 
 struct app_NoteId {
-    /* constraint: minLength 1 */
     const char *id;
 };
 struct app_ClipboardText { const char *text; };
@@ -497,8 +493,7 @@ struct app_ClipboardText { const char *text; };
   - every struct is declared before any is defined, so one can point to another; a struct is
     defined after the structs it holds by value
 
-  Constraints, which only doc comments keep, don't change the struct, and a doc comment is a
-  comment of the C struct or field.
+  A doc comment is a comment of the C struct or field.
 - **Names.** A struct is called as its type, a field as its field. Only the types a value of the
   ABI has are declared. A character of a view, operation, error or case name that can't be part of
   a C identifier becomes `_`. Two things that need the same C name fail the generation, and so

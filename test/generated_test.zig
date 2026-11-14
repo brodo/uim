@@ -47,7 +47,7 @@ fn routeCx(s: t.State, payload: t.Pick, err: ?uim.runtime.ErrorInfo) RouteCx {
     return .{ .state = s, .payload = payload, .@"error" = err };
 }
 
-test "requires, routes, tasks and invariants" {
+test "requires, routes and tasks" {
     const open = state(.idle, .{ .open = true });
     const closed = state(.idle, .{ .open = false });
     const none = state(.idle, null);
@@ -71,10 +71,6 @@ test "requires, routes, tasks and invariants" {
     try expect(c.taskWhen(.AutoSync, .{ .state = none, .view = home }));
     const off: t.State = .{ .sync = .{ .status = .idle, .labels = &.{} } };
     try expect(!c.taskWhen(.AutoSync, .{ .state = off, .view = home }));
-
-    try expect(c.invariantHolds(.DetailNeedsRepo, .{ .state = none, .view = home }));
-    try expect(c.invariantHolds(.DetailNeedsRepo, .{ .state = open, .view = detail }));
-    try expect(!c.invariantHolds(.DetailNeedsRepo, .{ .state = closed, .view = detail }));
 }
 
 test "a route reads a payload field from whichever case the payload is" {
@@ -151,17 +147,16 @@ test "a view takes its params from a context, and a context takes a view's param
     const op = uim.typed.pick(t.Tagged, g.Context{}).?;
     try std.testing.expectEqual(null, op.label);
 
-    // A payload overrides; a dropped name keeps what the context had.
+    // A payload overrides.
     const payload: g.Payload = .{ .Pick = .{ .count = 1, .label = "p" } };
     const opened: g.Payload = .{ .Path = .{ .path = "/new" } };
-    uim.typed.merge(&ctx, opened, uim.typed.keep_none);
-    const keep_label: uim.typed.Keep = .{ .names = &.{"label"} };
-    uim.typed.merge(&ctx, payload, keep_label);
+    uim.typed.merge(&ctx, opened);
+    uim.typed.merge(&ctx, payload);
     try std.testing.expectEqualStrings("/new", ctx.path.?);
-    try std.testing.expectEqualStrings("f", ctx.label.?);
+    try std.testing.expectEqualStrings("p", ctx.label.?);
     var from_view: g.Context = .{};
-    uim.typed.merge(&from_view, params, uim.typed.keep_none);
+    uim.typed.merge(&from_view, params);
     const home_params: g.ViewParams = .{ .Home = {} };
-    uim.typed.merge(&from_view, home_params, uim.typed.keep_none);
+    uim.typed.merge(&from_view, home_params);
     try std.testing.expectEqualStrings("/fixed", from_view.path.?);
 }

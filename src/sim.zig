@@ -8,10 +8,8 @@
 //! checks invariants:
 //!
 //! - generic ones that hold for every machine (`Simulator.generic`),
-//! - the machine file's own `invariants`, which the generated
-//!   `conditions.invariantHolds` evaluates,
-//! - and those of the project's `World.check`, which may compare the core with
-//!   the fake world.
+//! - and the project's own, in `World.check`, which may read the live state
+//!   and compare the core with the fake world.
 //!
 //! The values it sends are made from the machine's types: a payload is a
 //! value of the type of its action, the fields of an edit one of the type of
@@ -1056,8 +1054,6 @@ pub fn Simulation(comptime M: type) type {
                     if (!sim.isHeld(running.id))
                         try problems.add("a request is in flight that no executor holds: {t}", .{running.op});
                 }
-                for (try sim.rt.violatedInvariants()) |invariant|
-                    try problems.add("invariant {t} does not hold", .{invariant});
             }
 
             fn violate(sim: *Simulator, comptime fmt: []const u8, args: anytype) Err {
