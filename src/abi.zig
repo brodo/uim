@@ -135,10 +135,28 @@ pub const Running = extern struct {
     cancelling: u8,
 };
 
-/// A message was refused and nothing ran. `action` says which: the name of
-/// the action, or what the message was, such as `edit:<form>`.
+/// The functions whose message can be refused.
+pub const MessageKind = enum(u32) {
+    start = 0,
+    send = 1,
+    edit = 2,
+    notify = 3,
+    progress = 4,
+    resolve = 5,
+    cancel = 6,
+    start_task = 7,
+};
+
+/// A message was refused and nothing ran. `message` says which function
+/// sent it, and `id` what it was about: the id of the action of a `send`,
+/// of the form of an `edit`, of the kind of a `notify` and of the task of
+/// a `start_task`, and the request id of a `progress`, a `resolve` and a
+/// `cancel`. `has_id` is 0 for a `start`, and for an id the machine
+/// doesn't have.
 pub const Rejected = extern struct {
-    action: [*:0]const u8,
+    message: MessageKind,
+    has_id: u8,
+    id: u64,
     reason: [*:0]const u8,
 };
 
@@ -252,7 +270,22 @@ pub fn EventBuffer(comptime M: type) type {
                     b.event = .{ .type = .shown, .shown = &b.shown };
                 },
                 .rejected => |rejected| {
-                    b.rejected = .{ .action = try text(a, rejected.action), .reason = try text(a, rejected.reason) };
+                    const id: ?u64 = switch (rejected.message) {
+                        .start => null,
+                        .send => |action| if (action) |x| idOf(x) else null,
+                        .edit => |form| if (form) |x| idOf(x) else null,
+                        .notify => |kind| if (kind) |x| idOf(x) else null,
+                        .progress, .resolve, .cancel => |request_id| request_id,
+                        .start_task => |task| idOf(task),
+                    };
+                    b.rejected = .{
+                        .message = switch (rejected.message) {
+                            inline else => |_, tag| @field(MessageKind, @tagName(tag)),
+                        },
+                        .has_id = @intFromBool(id != null),
+                        .id = id orelse 0,
+                        .reason = try text(a, rejected.reason),
+                    };
                     b.event = .{ .type = .rejected, .rejected = &b.rejected };
                 },
                 .finished => b.event = .{ .type = .finished },
@@ -352,13 +385,13 @@ pub fn Abi(comptime Project: type) type {
         }
 
         /// Queues the message `build` makes in the draft's arena. One it
-        /// can't read is queued as refused, with `label`.
-        fn post(core: *Core, label: []const u8, build: anytype, args: anytype) void {
+        /// can't read is queued as refused, as the message `label`.
+        fn post(core: *Core, label: Rt.Message, build: anytype, args: anytype) void {
             const d = core.host.draft();
             var why: []const u8 = "";
             const body = @call(.auto, build, .{ d.arena, &why } ++ args) catch |e| switch (e) {
                 error.OutOfMemory => oom(),
-                error.Invalid => return d.post(.{ .refuse = .{ .label = label, .reason = why } }),
+                error.Invalid => return d.post(.{ .refuse = .{ .message = label, .reason = why } }),
             };
             d.post(body);
         }
@@ -373,8 +406,8 @@ pub fn Abi(comptime Project: type) type {
         /// `action` say what `payload` points to; `view_id` is used for
         /// nothing else.
         pub fn send(core: *Core, revision: u64, view_id: u32, action: u32, payload: Shaped) callconv(.c) void {
-            const label = if (action < tables.action_names.len) tables.action_names[action] else "send";
-            post(core, label, sendBody, .{ revision, view_id, action, payload });
+            const known: ?M.Action = if (action < tables.action_names.len) @fromBackingInt(@intCast(action)) else null;
+            post(core, .{ .send = known }, sendBody, .{ revision, view_id, action, payload });
         }
 
         fn sendBody(
@@ -425,20 +458,10 @@ pub fn Abi(comptime Project: type) type {
             return .none;
         }
 
-        /// `prefix` and each of `names`: the labels of the messages that name one by its id.
-        fn labels(comptime prefix: []const u8, comptime names: []const []const u8) [names.len][]const u8 {
-            var out: [names.len][]const u8 = undefined;
-            for (&out, names) |*label, name| label.* = prefix ++ name;
-            return out;
-        }
-
-        const edit_labels = labels("edit:", tables.form_names);
-        const notify_labels = labels("notify:", @typeInfo(M.NotificationKind).@"enum".field_names);
-
         /// `form` is the id of the form. It says what `fields` points to.
         pub fn edit(core: *Core, revision: u64, form: u32, fields: Shaped) callconv(.c) void {
-            const label = if (form < edit_labels.len) edit_labels[form] else "edit";
-            post(core, label, editBody, .{ revision, form, fields });
+            const known: ?M.Form = if (form < tables.form_names.len) @fromBackingInt(@intCast(form)) else null;
+            post(core, .{ .edit = known }, editBody, .{ revision, form, fields });
         }
 
         fn editBody(
@@ -506,8 +529,9 @@ pub fn Abi(comptime Project: type) type {
 
         /// `kind` is the id of the notification kind. It says what `data` points to.
         pub fn notify(core: *Core, kind: u32, data: Shaped) callconv(.c) void {
-            const label = if (kind < notify_labels.len) notify_labels[kind] else "notify";
-            post(core, label, notifyBody, .{ kind, data });
+            const known: ?M.NotificationKind =
+                if (kind < tables.notification_names.len) @fromBackingInt(@intCast(kind)) else null;
+            post(core, .{ .notify = known }, notifyBody, .{ kind, data });
         }
 
         fn notifyBody(a: Allocator, why: *[]const u8, kind_id: u32, data: Shaped) cabi.ReadError!H.Message.Body {
@@ -606,4 +630,10 @@ pub fn exportAll(comptime Project: type, comptime prefix: []const u8) void {
     inline for (function_names) |name| {
         @export(&@field(F, name), .{ .name = prefix ++ "_" ++ name });
     }
+}
+
+/// The id of a value of an enum of a compiled machine.
+fn idOf(tag: anytype) u64 {
+    if (comptime @typeInfo(@TypeOf(tag)).@"enum".field_names.len == 0) unreachable;
+    return @backingInt(tag);
 }

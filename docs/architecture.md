@@ -340,7 +340,9 @@ typedef struct app_shown {
     size_t running_len;
 } app_shown;
 
-typedef struct app_rejected { const char *action; const char *reason; } app_rejected;
+// `message` is an APP_MESSAGE_ constant: which function was refused. `id` is what it was about:
+// an action, a form, a notification kind, a task or a request.
+typedef struct app_rejected { app_message message; uint8_t has_id; uint64_t id; const char *reason; } app_rejected;
 typedef struct app_failed { app_failed_reason reason; const char *cause; } app_failed; // an APP_FAILED_ constant
 
 // The outcome of a shell effect.

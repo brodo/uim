@@ -272,7 +272,7 @@ pub fn Host(comptime M: type) type {
                 notify: M.Notification,
                 start_task: M.Task,
                 /// A message that could not be read: it is rejected with `reason`.
-                refuse: struct { label: []const u8, reason: []const u8 },
+                refuse: Rt.Rejected,
                 done: *Job,
                 slice: *Query,
                 stop,
@@ -468,28 +468,27 @@ pub fn Host(comptime M: type) type {
 
         fn handle(host: *Self, msg: *Message) Allocator.Error!void {
             const rt = host.runtime;
-            const a = host.scratch.allocator();
             switch (msg.body) {
                 .stop => return,
-                .start => try host.deliver("start", rt.start()),
-                .refuse => |r| return host.reject(r.label, r.reason),
-                .send => |s| try host.deliver(nameOf(s.action), rt.send(s.action, s.payload, s.revision)),
-                .edit => |e| try host.deliver(labelOf("edit:", e.fields), rt.edit(e.fields, e.revision)),
-                .notify => |n| try host.deliver(labelOf("notify:", n), rt.notify(n)),
+                .start => try host.deliver(.start, rt.start()),
+                .refuse => |r| return host.reject(r.message, r.reason),
+                .send => |s| try host.deliver(.{ .send = s.action }, rt.send(s.action, s.payload, s.revision)),
+                .edit => |e| try host.deliver(.{ .edit = std.meta.activeTag(e.fields) }, rt.edit(e.fields, e.revision)),
+                .notify => |n| try host.deliver(.{ .notify = std.meta.activeTag(n) }, rt.notify(n)),
                 .progress => |p| {
                     if (comptime !has_operations) unreachable;
                     if (!rt.isInFlight(p.id)) return;
-                    try host.deliver("progress", rt.progress(p.id, p.data));
+                    try host.deliver(.{ .progress = p.id }, rt.progress(p.id, p.data));
                 },
                 .resolve => |r| {
                     if (comptime !has_operations) unreachable;
                     if (!rt.isInFlight(r.id)) return;
-                    const label = try std.fmt.allocPrint(a, "resolve:{d}", .{r.id});
+                    const label: Rt.Message = .{ .resolve = r.id };
                     if (host.jobs.contains(r.id)) return host.reject(label, "an executor runs this request");
                     try host.deliver(label, rt.resolve(r.id, r.outcome));
                 },
                 .cancel => |id| {
-                    const label = try std.fmt.allocPrint(a, "cancel:{d}", .{id});
+                    const label: Rt.Message = .{ .cancel = id };
                     const request = rt.cancel(id) catch |e| switch (e) {
                         error.OutOfMemory => return error.OutOfMemory,
                         else => return host.reject(label, reasonOf(e)),
@@ -508,7 +507,7 @@ pub fn Host(comptime M: type) type {
                 },
                 .done => |job| {
                     defer host.forget(job);
-                    if (rt.isInFlight(job.id)) try host.deliver("resolve", rt.resolve(job.id, job.outcome));
+                    if (rt.isInFlight(job.id)) try host.deliver(.{ .resolve = job.id }, rt.resolve(job.id, job.outcome));
                 },
                 .slice => |q| {
                     defer q.done.set(host.io);
@@ -521,7 +520,7 @@ pub fn Host(comptime M: type) type {
 
         /// Hands on what the runtime made of a message. A call that broke
         /// the runtime's contract is rejected.
-        fn deliver(host: *Self, label: []const u8, result: rt_mod.Error!Event) Allocator.Error!void {
+        fn deliver(host: *Self, label: Rt.Message, result: rt_mod.Error!Event) Allocator.Error!void {
             const event = result catch |e| switch (e) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return host.reject(label, reasonOf(e)),
@@ -540,8 +539,8 @@ pub fn Host(comptime M: type) type {
             if (event != .waiting) host.options.onEvent(host.options.ctx, event);
         }
 
-        fn reject(host: *Self, label: []const u8, reason: []const u8) void {
-            host.options.onEvent(host.options.ctx, .{ .rejected = .{ .action = label, .reason = reason } });
+        fn reject(host: *Self, message: Rt.Message, reason: []const u8) void {
+            host.options.onEvent(host.options.ctx, .{ .rejected = .{ .message = message, .reason = reason } });
         }
 
         fn answer(host: *Self, q: *const Query) Allocator.Error!?Window {
@@ -652,14 +651,6 @@ fn must(result: anytype) @typeInfo(@TypeOf(result)).error_union.payload {
 pub fn nameOf(tag: anytype) [:0]const u8 {
     if (comptime @typeInfo(@TypeOf(tag)).@"enum".field_names.len == 0) unreachable;
     return @tagName(tag);
-}
-
-/// `prefix` and the name of the case of the tagged union `u`.
-fn labelOf(comptime prefix: []const u8, u: anytype) []const u8 {
-    if (comptime @typeInfo(@TypeOf(u)).@"union".field_names.len == 0) unreachable;
-    switch (u) {
-        inline else => |_, tag| return prefix ++ @tagName(tag),
-    }
 }
 
 fn reasonOf(e: rt_mod.Error) []const u8 {

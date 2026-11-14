@@ -916,7 +916,7 @@ test "a task's when, and one at a time" {
     _ = try s2.rt.start();
     s2.world.live.ok = false;
     const r = try Tasks.rejected(try s2.rt.startTask(.Tick));
-    try expectEqualStrings("task:Tick", r.action);
+    try expectEqual(.Tick, r.message.start_task);
     try expectEqualStrings("not available in the current state", r.reason);
 }
 
@@ -930,7 +930,7 @@ test "progress and cancel" {
     try expectStrings(&.{"{\"percent\":5}"}, s.world.progress.items);
     // The data of another operation never reaches the app core.
     const r = try Tasks.rejected(try s.rt.progress(id, .{ .@"Op.Bg" = {} }));
-    try expectEqualStrings("progress:Op.Slow", r.action);
+    try expectEqual(id, r.message.progress);
     try expectEqual(1, s.world.progress.items.len);
     try expectEqual(req, (try s.rt.cancel(id)).?);
     try expect((try Tasks.shown(try s.rt.refresh())).running[0].cancelling);
@@ -1005,7 +1005,7 @@ test "edits reach the app core unless stale or the form is gone" {
     try expectContains((try Revisions.rejected(try s.rt.edit(.{ .F = .{ .name = "y" } }, home))).reason, "stale");
     _ = try s.send(.cancel, .none);
     const gone = try Revisions.rejected(try s.rt.edit(.{ .F = .{ .name = "z" } }, null));
-    try expectEqualStrings("edit:F", gone.action);
+    try expectEqual(.F, gone.message.edit.?);
     try expectContains(gone.reason, "no open view has the form F");
     try expectStrings(&.{"F {\"name\":\"x\"}"}, s.world.edits.items);
 }

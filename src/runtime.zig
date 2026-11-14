@@ -176,12 +176,27 @@ pub fn Runtime(comptime M: type) type {
             revision: u64,
         };
 
-        /// An action, edit, progress report or task was refused and nothing
-        /// ran. `action` names it: the action, `edit:<form>`,
-        /// `progress:<operation>` or `task:<task>`.
+        /// A message was refused and nothing ran.
         pub const Rejected = struct {
-            action: []const u8,
+            message: Message,
             reason: []const u8,
+        };
+
+        /// The message a `Rejected` is about. The runtime refuses a `send`,
+        /// an `edit`, a `progress` and a `start_task`; a host refuses the
+        /// others. `progress`, `resolve` and `cancel` hold the id of the
+        /// request. A `send`, an `edit` or a `notify` is null if the
+        /// message named an id the machine doesn't have, as it can across
+        /// the C ABI.
+        pub const Message = union(enum) {
+            start,
+            send: ?M.Action,
+            edit: ?M.Form,
+            notify: ?M.NotificationKind,
+            progress: u64,
+            resolve: u64,
+            cancel: u64,
+            start_task: M.Task,
         };
 
         pub const Event = union(enum) {
@@ -516,8 +531,8 @@ pub fn Runtime(comptime M: type) type {
             if (request) |r| if (std.meta.activeTag(data) != r.call.op) {
                 const a = rt.scratch.allocator();
                 return reject(
-                    try a.print("progress:{t}", .{r.call.op}),
-                    try a.print("the data is that of {t}", .{std.meta.activeTag(data)}),
+                    .{ .progress = request_id },
+                    try a.print("the data is that of {t}, not of {t}", .{ std.meta.activeTag(data), r.call.op }),
                 );
             };
             return rt.guard(blk: {
@@ -562,7 +577,7 @@ pub fn Runtime(comptime M: type) type {
             rt.begin();
             const a = rt.scratch.allocator();
             const form = @tagName(std.meta.activeTag(fields));
-            const name = try a.print("edit:{s}", .{form});
+            const name: Message = .{ .edit = std.meta.activeTag(fields) };
             if (try rt.stale(revision)) |reason| return reject(name, reason);
             const open = for (rt.stack.items) |f| {
                 const form_index = rt.machine.views[@backingInt(f.frame.view)].form orelse continue;
@@ -661,18 +676,18 @@ pub fn Runtime(comptime M: type) type {
         }
 
         fn sendInner(rt: *Self, action: M.Action, payload: M.Payload, revision: ?u64) Err!Event {
-            const name = @tagName(action);
+            const name: Message = .{ .send = action };
             if (try rt.stale(revision)) |reason| return reject(name, reason);
             const frame = rt.top() orelse return reject(name, "no view is open yet");
             const found = rt.findAction(frame.view, action);
             const a = rt.scratch.allocator();
             if (try rt.busyReason(a, found)) |reason| return reject(name, reason);
             const info = found orelse
-                return reject(name, try a.print("{t} has no action '{s}'", .{ frame.view, name }));
+                return reject(name, try a.print("{t} has no action '{t}'", .{ frame.view, action }));
             if (try rt.unavailableReason(a, info, null)) |reason| return reject(name, reason);
             if (@backingInt(std.meta.activeTag(payload)) != info.def.payload) return reject(name, try a.print(
-                "invalid payload: {s} takes {s}, not {t}",
-                .{ name, rt.machine.payload_names[info.def.payload], std.meta.activeTag(payload) },
+                "invalid payload: {t} takes {s}, not {t}",
+                .{ action, rt.machine.payload_names[info.def.payload], std.meta.activeTag(payload) },
             ));
 
             rt.err = null;
@@ -690,7 +705,7 @@ pub fn Runtime(comptime M: type) type {
         fn startTaskInner(rt: *Self, task: M.Task) Err!Event {
             const def = &rt.machine.tasks[@backingInt(task)];
             const a = rt.scratch.allocator();
-            const name = try a.print("task:{s}", .{def.name});
+            const name: Message = .{ .start_task = task };
             const frame = rt.top() orelse return reject(name, "no view is open yet");
             for (rt.background.values()) |b| {
                 if (b.request.call.task) |t| if (t == task) return reject(name, "already running");
@@ -1127,8 +1142,8 @@ pub fn Runtime(comptime M: type) type {
             return reason;
         }
 
-        fn reject(action: []const u8, reason: []const u8) Event {
-            return .{ .rejected = .{ .action = action, .reason = reason } };
+        fn reject(message: Message, reason: []const u8) Event {
+            return .{ .rejected = .{ .message = message, .reason = reason } };
         }
 
         // ---- helpers ----

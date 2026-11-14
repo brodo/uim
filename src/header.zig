@@ -513,10 +513,27 @@ const fixed_types =
     \\    size_t running_len;
     \\} $p_shown;
     \\
-    \\/* A message was refused and nothing ran. `action` says which: the name of
-    \\ * the action, or what the message was, such as `edit:<form>`. */
+    \\/* The functions whose message can be refused. */
+    \\typedef uint32_t $p_message;
+    \\enum {
+    \\    $P_MESSAGE_START = 0,
+    \\    $P_MESSAGE_SEND = 1,
+    \\    $P_MESSAGE_EDIT = 2,
+    \\    $P_MESSAGE_NOTIFY = 3,
+    \\    $P_MESSAGE_PROGRESS = 4,
+    \\    $P_MESSAGE_RESOLVE = 5,
+    \\    $P_MESSAGE_CANCEL = 6,
+    \\    $P_MESSAGE_START_TASK = 7,
+    \\};
+    \\
+    \\/* A message was refused and nothing ran. `message` says which function
+    \\ * sent it, and `id` what it was about: the id of the action of a send, of
+    \\ * the form of an edit, of the kind of a notify and of the task of a
+    \\ * start_task, and the request id of a progress, a resolve and a cancel. */
     \\typedef struct $p_rejected {
-    \\    const char *action;
+    \\    $p_message message;
+    \\    uint8_t has_id; /* 0 for a start, and for an id the machine doesn't have */
+    \\    uint64_t id;
     \\    const char *reason;
     \\} $p_rejected;
     \\
@@ -608,13 +625,14 @@ const fixed_functions =
 
 /// The names `fixed_types` and `fixed_functions` declare, without the prefix.
 const fixed_names = [_][]const u8{
-    "core",      "event_type", "kind",          "mode",  "error_info", "running", "shown",
-    "rejected",  "failed",     "failed_reason", "event", "op_error",   "outcome", "event_fn",
-    "effect_fn", "window",
+    "core",     "event_type", "kind",   "mode",          "error_info", "running",  "shown",
+    "message",  "rejected",   "failed", "failed_reason", "event",      "op_error", "outcome",
+    "event_fn", "effect_fn",  "window",
 } ++ abi.function_names;
 
 const fixed_constants = [_][]const u8{
-    "EVENT_SHOWN",     "EVENT_REJECTED", "EVENT_FINISHED", "EVENT_FAILED",          "KIND_MAIN",     "KIND_DIALOG",
-    "KIND_FOLDOUT",    "KIND_POPOVER",   "KIND_MENU",      "MODE_BLOCKING",         "MODE_DETACHED", "MODE_CONCURRENT",
-    "FAILED_INTERNAL", "FAILED_NO_VIEW", "FAILED_LOOP",    "FAILED_NO_ERROR_ROUTE",
+    "EVENT_SHOWN",     "EVENT_REJECTED", "EVENT_FINISHED",   "EVENT_FAILED",          "KIND_MAIN",      "KIND_DIALOG",
+    "KIND_FOLDOUT",    "KIND_POPOVER",   "KIND_MENU",        "MODE_BLOCKING",         "MODE_DETACHED",  "MODE_CONCURRENT",
+    "FAILED_INTERNAL", "FAILED_NO_VIEW", "FAILED_LOOP",      "FAILED_NO_ERROR_ROUTE", "MESSAGE_START",  "MESSAGE_SEND",
+    "MESSAGE_EDIT",    "MESSAGE_NOTIFY", "MESSAGE_PROGRESS", "MESSAGE_RESOLVE",       "MESSAGE_CANCEL", "MESSAGE_START_TASK",
 };

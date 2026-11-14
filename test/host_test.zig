@@ -128,7 +128,7 @@ const Gate = struct {
 /// - `shown`: `view`, `kind`, `params`, `stack`, `error` (null or `name` and `cause`),
 ///   `viewModel`, `actions`, `busy` (null or an operation), `running` (each with `id`, `op`,
 ///   `mode`, `task`, `cancellable`, `cancelling`) and `revision`
-/// - `rejected`: `action` and `reason`
+/// - `rejected`: `action`, a label of the message, and `reason`
 /// - `finished`
 /// - `failed`: `reason` and `cause`
 fn describe(w: *Io.Writer, event: *const abi.Event) Io.Writer.Error!void {
@@ -202,7 +202,19 @@ fn describe(w: *Io.Writer, event: *const abi.Event) Io.Writer.Error!void {
         },
         .rejected => {
             try s.objectField("action");
-            try s.write(std.mem.span(event.rejected.?.action));
+            const r = event.rejected.?;
+            var buf: [64]u8 = undefined;
+            const known = r.has_id != 0;
+            try s.write(switch (r.message) {
+                .send => if (known) g.machine.action_names[r.id] else "send",
+                .edit => if (known) std.fmt.bufPrint(&buf, "edit:{s}", .{g.machine.form_names[r.id]}) catch unreachable else "edit",
+                .notify => if (known)
+                    std.fmt.bufPrint(&buf, "notify:{s}", .{g.machine.notification_names[r.id]}) catch unreachable
+                else
+                    "notify",
+                .progress, .resolve, .cancel => std.fmt.bufPrint(&buf, "{t}:{d}", .{ r.message, r.id }) catch unreachable,
+                .start, .start_task => @tagName(r.message),
+            });
             try s.objectField("reason");
             try s.write(std.mem.span(event.rejected.?.reason));
         },
@@ -904,7 +916,13 @@ test "the event structs are laid out as C lays them out" {
     try expectEqual(32, @sizeOf(abi.Running));
 
     try expectEqual(.{ word, 2 * word }, .{ @offsetOf(abi.ErrorInfo, "cause"), @sizeOf(abi.ErrorInfo) });
-    try expectEqual(.{ word, 2 * word }, .{ @offsetOf(abi.Rejected, "reason"), @sizeOf(abi.Rejected) });
+    try expectEqual(
+        .{ 4, 8, 16, 16 + word },
+        .{
+            @offsetOf(abi.Rejected, "has_id"), @offsetOf(abi.Rejected, "id"),
+            @offsetOf(abi.Rejected, "reason"), @sizeOf(abi.Rejected),
+        },
+    );
     try expectEqual(.{ word, 2 * word }, .{ @offsetOf(abi.Failed, "cause"), @sizeOf(abi.Failed) });
     try expectEqual(.{ word, 2 * word }, .{ @offsetOf(abi.Outcome, "result"), @sizeOf(abi.Outcome) });
     try expectEqual(
@@ -1017,9 +1035,10 @@ test "rejected, finished and failed events as structs" {
     var buffer: abi.EventBuffer(g) = .init(std.testing.allocator);
     defer buffer.deinit();
 
-    const rejected = try buffer.fill(.{ .rejected = .{ .action = "save", .reason = "stale" } });
+    const rejected = try buffer.fill(.{ .rejected = .{ .message = .{ .send = .save }, .reason = "stale" } });
     try expectEqual(abi.EventType.rejected, rejected.type);
-    try expectEqualStrings("save", std.mem.span(rejected.rejected.?.action));
+    try expectEqual(abi.MessageKind.send, rejected.rejected.?.message);
+    try expectEqual(.{ 1, @backingInt(g.Action.save) }, .{ rejected.rejected.?.has_id, rejected.rejected.?.id });
     try expectEqualStrings("stale", std.mem.span(rejected.rejected.?.reason));
     try expectEqual(.{ null, null }, .{ rejected.shown, rejected.failed });
 
@@ -1060,7 +1079,7 @@ test "building an event allocates nothing once the buffer has grown" {
     defer buffer.deinit();
     const events = [_]Rt.Event{
         .{ .shown = &sample_shown },
-        .{ .rejected = .{ .action = "save", .reason = "stale" } },
+        .{ .rejected = .{ .message = .{ .send = .save }, .reason = "stale" } },
         .finished,
         .{ .failed = .{ .reason = .no_view, .cause = "no view is open" } },
     };

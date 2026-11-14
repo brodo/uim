@@ -467,7 +467,18 @@ fn describeEvent(w: *Io.Writer, event: *const h.t_event) Io.Writer.Error!void {
             const model: *const h.t_Model = @ptrCast(@alignCast(shown.view_model.?));
             try w.print(" model={s}", .{if (model.has_last != 0) std.mem.span(model.last) else "null"});
         },
-        h.T_EVENT_REJECTED => try w.print("rejected {s}: {s}", .{ event.rejected.*.action, event.rejected.*.reason }),
+        h.T_EVENT_REJECTED => {
+            const r = event.rejected.*;
+            const known = r.has_id != 0;
+            try w.writeAll("rejected ");
+            switch (r.message) {
+                h.T_MESSAGE_SEND => try w.print("{s}", .{if (known) std.mem.span(h.t_action_names[r.id]) else "send"}),
+                h.T_MESSAGE_EDIT => if (known) try w.print("edit:{s}", .{h.t_form_names[r.id]}) else try w.writeAll("edit"),
+                h.T_MESSAGE_NOTIFY => if (known) try w.print("notify:{s}", .{h.t_notification_names[r.id]}) else try w.writeAll("notify"),
+                else => try w.print("message {d}", .{r.message}),
+            }
+            try w.print(": {s}", .{r.reason});
+        },
         h.T_EVENT_FINISHED => try w.writeAll("finished"),
         h.T_EVENT_FAILED => try w.print("failed {d}: {s}", .{ event.failed.*.reason, event.failed.*.cause }),
         else => @panic("an event the ABI doesn't have"),

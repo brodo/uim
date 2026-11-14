@@ -136,7 +136,7 @@ const Recorder = struct {
         const shown = switch (event) {
             .shown => |s| s,
             .rejected => |rejected| {
-                std.debug.print("rejected {s}: {s}\n", .{ rejected.action, rejected.reason });
+                std.debug.print("rejected {t}: {s}\n", .{ std.meta.activeTag(rejected.message), rejected.reason });
                 return;
             },
             else => return,

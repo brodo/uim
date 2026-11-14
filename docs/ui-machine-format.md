@@ -636,7 +636,7 @@ These are the events the runtime produces, in the reference runtime's names:
   request in flight with its `mode`, `cancellable` and `cancelling`
 - `Waiting`: The machine waits for a blocking request and no view is open yet, as it can at
   `start`. There is nothing to show
-- `Rejected(action, reason)`: The action, edit, notification or progress report was refused
+- `Rejected(message, reason)`: The action, edit, notification or progress report was refused
   and nothing ran: not available, an invalid payload, fields or data, an unknown notification kind,
   busy, or stale
 - `Finished`: `quit` was reached

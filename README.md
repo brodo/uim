@@ -144,9 +144,9 @@ const ev = try rt.send(.@"notes.item.select", .{ .NoteId = .{ .id = "n1" } }, re
 ```
 
 - **Names** are the enums of the machine: a view is a `M.View`, an action a `M.Action`, an operation
-  a `M.Operation`, a task a `M.Task`, a list a `M.List`. `Rejected.action` stays text, since it
-  also names an edit (`edit:<form>`), a progress report (`progress:<operation>`) and a task
-  (`task:<task>`). Error names stay text too.
+  a `M.Operation`, a task a `M.Task`, a list a `M.List`, an error a `M.Error`. `Rejected.message` is a union that says
+  which message was refused: the action of a `send`, the form of an `edit`, the kind of a `notify`,
+  the task of a `start_task`, or the request id of a `progress`, a `resolve` or a `cancel`.
 - **Values** are the unions of the machine. A `Frame` holds a `M.ViewParams`, an `OpCall` a
   `M.OpParams` and the action's `M.Payload`, a `Request` a `M.Request` and a `M.Subject`, an
   `Outcome` a `M.Result`, and a `Shown` the view's `M.ViewParams` and `M.ViewModel`. `edit` takes a
