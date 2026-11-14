@@ -11,9 +11,6 @@ format gives no name a special meaning beyond the reserved words in section 2.
 
 - [architecture.md](architecture.md): How an app is built around a machine: the layers, the
   message cycle, threads, the host and the C ABI
-- [prototype/uim/uim.py](../../prototype/uim/uim.py): The frozen Python checker and runtime. It
-  reads a JSON copy of a machine, which nothing writes, against
-  [ui-machine.schema.json](ui-machine.schema.json), and doesn't follow changes to the format
 - [uim/](../README.md): The Zig library: `uim-gen` compiles a machine into Zig tables and Zig
   types at build time, and `Runtime(M)` runs them
 
@@ -404,8 +401,7 @@ The executor's result goes to the app core's reducer, which updates the model th
   a mismatch fails the machine
 - `progress`: The type of the data a progress report of its request carries. Without it a report
   carries none. The data comes into the core, so it is checked like a payload: a report that
-  doesn't match is `Rejected`. The prototype passes the data of an operation without `progress`
-  on as it is
+  doesn't match is `Rejected`.
 
 Any request in flight can report `progress(id, data)`, which the app core folds into its view
 models. `progress`, `cancel` and `resolve` for a request that is no longer in flight are ignored.
@@ -544,10 +540,9 @@ generated file), so a path is resolved when the core is compiled.
 `$.editor`, `$.settings` and `$.forms`.
 - **Loading:** the checker makes sure every variable used in a condition exists in this type: a
   field of a struct, through `?T`, or any key of a `{:}T`.
-- **Running:** the prototype's runtime can check what the app core builds against the machine's
-  types: the live state each time it evaluates something, every view model, the items of a list
-  and the subject of every request (`check_app`, on by default). The Zig runtime works on the
-  machine's types as Zig types, so the compiler has checked them.
+- **Running:** the runtime works on the machine's types as Zig types, so the compiler has checked
+  what the app core builds: the live state, every view model, the items of a list and the subject
+  of every request.
 - **Reserved names:** `view`, `params`, `payload` and `error` can't be fields of the state's
   struct; the runtime adds them.
 
@@ -617,11 +612,10 @@ fields of the struct of the state's `forms`, and each key of `forms` must be one
 
 ## 9. Checks
 
-`uim.py check`, `Machine(...)` and `uim-gen` reject a machine that has any of these problems:
-- It doesn't have the structure this document describes. `uim-gen` also rejects a file that
-  isn't valid Ziggy or that uses what section 1.1 doesn't allow, and a types file that isn't
-  valid Ziggy schema or has what section 1.2 doesn't allow: a type declared inside another, or a
-  union whose cases carry data.
+`uim-gen` rejects a machine that has any of these problems:
+- It doesn't have the structure this document describes. The file isn't valid Ziggy or uses
+  what section 1.1 doesn't allow, or its types file isn't valid Ziggy schema or has what section
+  1.2 doesn't allow: a type declared inside another, or a union whose cases carry data.
 - A name is defined twice, or uses a reserved target word. A task can't have the name of a view,
   route or operation either.
 - A target is unknown, or `.{ .replace = … }` is given a reserved word.
@@ -635,11 +629,8 @@ fields of the struct of the state's `forms`, and each key of `forms` must be one
 - A constant in an action's `params` doesn't match the type of the param it reaches. A payload
   field that the payload requires overrides a constant.
 - Two params or payload fields of the same name have different types, other than `?` (section
-  3.2). `uim.py check` doesn't check this; it rejects a payload field or param of the view whose
-  type admits a value the receiver's type refuses. Where a field is `{}`, only its runtime can
-  tell (the error `Internal`).
-- Two lists of the same name have different item types (section 3.4). `uim.py check` doesn't
-  check this.
+  3.2).
+- Two lists of the same name have different item types (section 3.4).
 - An action drops a param that its view doesn't declare.
 - A view's `requires.otherwise` isn't `back`, `home` or another view; it is `back` or `home` on a
   main view; or it names a view with required params.
@@ -659,10 +650,8 @@ fields of the struct of the state's `forms`, and each key of `forms` must be one
   raises itself (section 5.3).
 - A view, route or operation can't be reached from `start` or from a task.
 
-Both checkers report a problem as `location: message`, where the location is a path into the
-machine file such as `$.views.Home.actions.open`, and they use the same text for it. The
-exceptions are a file that doesn't have the structure of the format, and the reason a constant
-doesn't match a type: there each checker words its own message. Reachability is only checked on
+The checker reports a problem as `location: message`, where the location is a path into the
+machine file such as `$.views.Home.actions.open`. Reachability is only checked on
 a machine without other problems, detached operations after that, and params last.
 
 ## 10. Runtime contract

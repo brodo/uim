@@ -1,5 +1,5 @@
 //! Simulation: random sessions on small machines, and planted bugs that the
-//! simulator must find. Ported from prototype/uim/test_simulation.py. The
+//! simulator must find. The
 //! machines are in sim_machines.zig; the build generates them.
 
 const std = @import("std");
