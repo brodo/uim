@@ -1,7 +1,6 @@
 //! The machines of sim_test.zig, each a namespace with its `machine` and `M`, the
 //! compiled one. They share the types below.
 
-const std = @import("std");
 const uim = @import("uim");
 
 pub const State = struct {
@@ -87,7 +86,12 @@ pub const busy = struct {
             .{ .name = .@"Op.Run", .then = .back },
             .{ .name = .@"Op.Flip", .then = .stay, .mode = .concurrent },
             .{ .name = .@"Op.Pick", .then = .stay, .mode = .concurrent },
-            .{ .name = .@"Op.Slow", .then = .stay, .errors = &.{.{ .name = .@"E.Slow", .do = .stay }}, .cancellable = true },
+            .{
+                .name = .@"Op.Slow",
+                .then = .stay,
+                .errors = &.{.{ .name = .@"E.Slow", .do = .stay }},
+                .cancellable = true,
+            },
             .{ .name = .@"Op.Push", .then = .stay, .mode = .detached, .cancellable = true, .progress = Percent },
             .{ .name = .@"Op.Bg", .then = .stay, .mode = .concurrent },
         },

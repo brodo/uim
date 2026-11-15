@@ -97,22 +97,22 @@ pub fn Compiled(comptime d: def.Machine) type {
         pub const Payload = UnionOf(EnumOf(payload_names), payload_names, payload_cases);
 
         /// The params an open view holds.
-        pub const ViewParams = UnionOf(View, namesOf(d.views), fieldTypes(d.views, "params"));
+        pub const ViewParams = UnionOf(View, namesOf(d.views), fieldTypes("params", d.views));
         /// What the shell renders for a view.
-        pub const ViewModel = UnionOf(View, namesOf(d.views), fieldTypes(d.views, "view_model"));
+        pub const ViewModel = UnionOf(View, namesOf(d.views), fieldTypes("view_model", d.views));
         /// The params of an operation's call.
-        pub const OpParams = UnionOf(Operation, namesOf(d.operations), fieldTypes(d.operations, "params"));
+        pub const OpParams = UnionOf(Operation, namesOf(d.operations), fieldTypes("params", d.operations));
         /// The payload of an operation's request.
-        pub const Request = UnionOf(Operation, namesOf(d.operations), fieldTypes(d.operations, "request"));
+        pub const Request = UnionOf(Operation, namesOf(d.operations), fieldTypes("request", d.operations));
         /// The result of an operation's request.
-        pub const Result = UnionOf(Operation, namesOf(d.operations), fieldTypes(d.operations, "result"));
+        pub const Result = UnionOf(Operation, namesOf(d.operations), fieldTypes("result", d.operations));
         /// What a request acts on, for an operation with a subject: one type
         /// for the whole machine, `void` for a machine that names none.
         pub const Subject = d.subject orelse void;
         /// What a shell creates a core with, `void` for a machine that names none.
         pub const Settings = d.settings orelse void;
         /// What an operation's request reports progress with.
-        pub const Progress = UnionOf(Operation, namesOf(d.operations), fieldTypes(d.operations, "progress"));
+        pub const Progress = UnionOf(Operation, namesOf(d.operations), fieldTypes("progress", d.operations));
         /// The fields of a form: what an edit sends, and what the app core holds.
         pub const Fields = UnionOf(Form, form_names, typesOf(d.forms));
         /// A change from outside, with its data.
@@ -249,7 +249,7 @@ pub fn Compiled(comptime d: def.Machine) type {
         /// What is wrong with the machine (check.zig), or null.
         pub const problem: ?[]const u8 = blk: {
             @setEvalBranchQuota(quota);
-            break :blk check.problem(d, &tables, Context) orelse check.texts(d, crossing);
+            break :blk check.problem(Context, d, &tables) orelse check.texts(d, crossing);
         };
 
         const tables: m.Tables = blk: {
@@ -316,7 +316,11 @@ pub fn Compiled(comptime d: def.Machine) type {
                 if (view) |v| {
                     inline for (d.views, 0..) |dv, vi| if (@backingInt(v) == vi) {
                         inline for (dv.actions, 0..) |a, ai| if (a.when) |name| {
-                            if (ai == action) return holds(name, .{ cx.state, v, paramsOf(@tagName(dv.name), cx.params) });
+                            if (ai == action) return holds(name, .{
+                                cx.state,
+                                v,
+                                paramsOf(@tagName(dv.name), cx.params),
+                            });
                         };
                     };
                 } else {
@@ -330,7 +334,11 @@ pub fn Compiled(comptime d: def.Machine) type {
             /// The `requires` of `view`, which is on top.
             pub fn requires(view: View, cx: anytype) bool {
                 inline for (d.views, 0..) |dv, vi| if (dv.requires) |r| {
-                    if (@backingInt(view) == vi) return holds(r.holds, .{ cx.state, view, paramsOf(@tagName(dv.name), cx.params) });
+                    if (@backingInt(view) == vi) return holds(r.holds, .{
+                        cx.state,
+                        view,
+                        paramsOf(@tagName(dv.name), cx.params),
+                    });
                 };
                 return true;
             }
@@ -506,10 +514,14 @@ pub fn Compiled(comptime d: def.Machine) type {
                     .kind = v.kind,
                     .global = v.global,
                     .form = if (v.form) |form| indexOf(form_names, @tagName(form)) orelse @compileError(
-                        "views." ++ @tagName(v.name) ++ ": the form \"" ++ @tagName(form) ++ "\" is not one of the machine's forms",
+                        "views." ++ @tagName(v.name) ++ ": the form \"" ++ @tagName(form) ++
+                            "\" is not one of the machine's forms",
                     ) else null,
                     .lists = &view_lists,
-                    .requires = if (v.requires) |r| target(r.otherwise, "views." ++ @tagName(v.name) ++ ".requires") else null,
+                    .requires = if (v.requires) |r|
+                        target(r.otherwise, "views." ++ @tagName(v.name) ++ ".requires")
+                    else
+                        null,
                     .actions = actionsOf(v.actions, "views." ++ @tagName(v.name)),
                 };
             }
@@ -667,7 +679,8 @@ pub fn ContextOf(comptime sources: []const type) type {
     var names: []const []const u8 = &.{};
     var types: []const type = &.{};
     for (sources) |S| {
-        if (@typeInfo(S) != .@"struct") @compileError(@typeName(S) ++ " holds params or a payload, so it must be a struct");
+        if (@typeInfo(S) != .@"struct")
+            @compileError(@typeName(S) ++ " holds params or a payload, so it must be a struct");
         const s = @typeInfo(S).@"struct";
         for (s.field_names, s.field_types) |name, F| {
             const T = ?Bare(F);
@@ -743,7 +756,7 @@ fn typesOf(comptime items: []const def.Typed) []const type {
 }
 
 /// The type each of `items` names in `field`, or `void`.
-fn fieldTypes(comptime items: anytype, comptime field: []const u8) []const type {
+fn fieldTypes(comptime field: []const u8, comptime items: anytype) []const type {
     var out: [items.len]type = undefined;
     for (&out, items) |*T, item| T.* = @field(item, field) orelse void;
     const done = out;
@@ -812,7 +825,13 @@ test "an enum, a union and a context from names and types" {
 }
 
 test "a constant becomes a value of its type" {
-    const Where = struct { x: i64, next: ?*const @This() = null, label: ?[]const u8 = null };
+    const Where = struct {
+        const Self = @This();
+
+        x: i64,
+        next: ?*const Self = null,
+        label: ?[]const u8 = null,
+    };
     const Speed = enum { fast, slow };
     try std.testing.expectEqual(Speed.slow, comptime convert(?Speed, .slow).?);
     try std.testing.expectEqualStrings("a", comptime convert(?[]const u8, "a").?);

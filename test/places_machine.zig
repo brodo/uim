@@ -66,7 +66,10 @@ pub const machine: uim.Machine = .{
                 .{ .name = .open, .do = .to(.Detail), .payload = Path },
                 .{ .name = .pick, .do = .to(.Pick), .payload = Pick },
                 .{ .name = .fixed, .do = .to(.Detail), .params = .of(.{ .path = "/fixed", .label = "f" }) },
-                .{ .name = .tagged, .do = .to(.@"Op.Tag"), .params = .of(.{ .tags = .{.{ .key = "a", .value = .idle }}, .where = .{ .x = 2, .next = &.{ .x = 3 } } }) },
+                .{ .name = .tagged, .do = .to(.@"Op.Tag"), .params = .of(.{
+                    .tags = .{.{ .key = "a", .value = .idle }},
+                    .where = .{ .x = 2, .next = &.{ .x = 3 } },
+                }) },
             },
         },
         .{
@@ -97,10 +100,10 @@ pub const machine: uim.Machine = .{
 };
 
 pub const M = uim.Compiled(machine);
-const View = M.View;
-const ViewParams = M.ViewParams;
-const Context = M.Context;
-const Payload = M.Payload;
+pub const View = M.View;
+pub const ViewParams = M.ViewParams;
+pub const Context = M.Context;
+pub const Payload = M.Payload;
 
 pub const conditions = struct {
     /// Reads the state, by pointer.

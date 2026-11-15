@@ -281,7 +281,11 @@ fn writeList(arena: Allocator, comptime name: []const u8, out: anytype, v: anyty
 
 /// The items of the list `name` of the C struct `from` of `Owner`, for
 /// reading what `write` made.
-pub fn itemsOf(comptime Owner: type, comptime name: []const u8, from: *const Held(Owner)) []const Held(Pointee(Owner, name)) {
+pub fn itemsOf(
+    comptime Owner: type,
+    comptime name: []const u8,
+    from: *const Held(Owner),
+) []const Held(Pointee(Owner, name)) {
     const len = @field(from, name ++ "_len");
     if (len == 0) return &.{};
     const ptr: [*]const Held(Pointee(Owner, name)) = @ptrCast(@alignCast(@field(from, name).?));
@@ -289,7 +293,11 @@ pub fn itemsOf(comptime Owner: type, comptime name: []const u8, from: *const Hel
 }
 
 /// What the box `name` of the C struct `from` of `Owner` points to, or null.
-pub fn boxOf(comptime Owner: type, comptime name: []const u8, from: *const Held(Owner)) ?*const Held(Pointee(Owner, name)) {
+pub fn boxOf(
+    comptime Owner: type,
+    comptime name: []const u8,
+    from: *const Held(Owner),
+) ?*const Held(Pointee(Owner, name)) {
     return @ptrCast(@alignCast(@field(from, name) orelse return null));
 }
 

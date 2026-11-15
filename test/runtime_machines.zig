@@ -1,7 +1,6 @@
 //! The machines of runtime_test.zig, each a namespace with its `machine` and `M`, the
 //! compiled one. They share the types below.
 
-const std = @import("std");
 const uim = @import("uim");
 
 pub const State = struct {
@@ -535,7 +534,10 @@ pub const navigation = struct {
         },
         .operations = &.{
             .{ .name = .@"Op.Done", .then = .back },
-            .{ .name = .@"Op.Fails", .then = .stay, .errors = &.{ .{ .name = .@"E.Swap", .do = .replace(.Swap) }, .{ .name = .@"E.Stay", .do = .stay } } },
+            .{ .name = .@"Op.Fails", .then = .stay, .errors = &.{
+                .{ .name = .@"E.Swap", .do = .replace(.Swap) },
+                .{ .name = .@"E.Stay", .do = .stay },
+            } },
         },
     };
 

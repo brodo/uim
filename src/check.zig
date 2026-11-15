@@ -29,7 +29,7 @@ pub const own_errors = [_][]const u8{ "Internal", "Busy", "Superseded", "Cancell
 
 /// The first problem of the machine `d`, whose tables are `tables` and whose
 /// context is the struct `Context`; null if it has none.
-pub fn problem(comptime d: def.Machine, comptime tables: *const m.Tables, comptime Context: type) ?[]const u8 {
+pub fn problem(comptime Context: type, comptime d: def.Machine, comptime tables: *const m.Tables) ?[]const u8 {
     const c: Checker(Context) = .{ .d = d, .t = tables };
     if (c.parts()) |p| return p;
     if (c.reachability()) |p| return p;
@@ -62,7 +62,8 @@ fn Checker(comptime Context: type) type {
 
             var names: []const []const u8 = &.{};
             for (.{ "views", "routes", "operations" }) |kind| for (@field(d, kind)) |item| {
-                if (contains(names, @tagName(item.name))) return say(kind ++ "." ++ @tagName(item.name), "the name is already defined", .{});
+                if (contains(names, @tagName(item.name)))
+                    return say(kind ++ "." ++ @tagName(item.name), "the name is already defined", .{});
                 names = names ++ .{@tagName(item.name)};
             };
             var tasks: []const []const u8 = &.{};
@@ -76,7 +77,11 @@ fn Checker(comptime Context: type) type {
             if (unique("notifications", d.notifications)) |p| return p;
             if (unique("forms", d.forms)) |p| return p;
             for (d.error_data) |e| if (contains(&own_errors, @tagName(e.name)))
-                return say("error_data." ++ @tagName(e.name), "the runtime raises this error itself, without data", .{});
+                return say(
+                    "error_data." ++ @tagName(e.name),
+                    "the runtime raises this error itself, without data",
+                    .{},
+                );
             var core: []const []const u8 = &.{};
             for (d.core_errors) |name| {
                 const at = "core_errors." ++ @tagName(name);
@@ -118,7 +123,8 @@ fn Checker(comptime Context: type) type {
                 }
             }
             for (d.routes) |r| for (r.cases, 0..) |case, i| {
-                if (c.condition(std.fmt.comptimePrint("routes.{s}.cases[{d}]", .{ @tagName(r.name), i }), case.when)) |p| return p;
+                const at = std.fmt.comptimePrint("routes.{s}.cases[{d}]", .{ @tagName(r.name), i });
+                if (c.condition(at, case.when)) |p| return p;
             };
             for (d.operations) |o| {
                 if (o.params) |P| if (@typeInfo(P) != .@"struct")
@@ -152,7 +158,8 @@ fn Checker(comptime Context: type) type {
                         return say(here, "the constant \"{s}\" is null; a constant sets a value", .{name});
                 };
                 if (a.valid_form and global) return say(here, "\"valid_form\" is used on a global action", .{});
-                if (a.valid_form and !has_form) return say(here, "\"valid_form\" is used on a view without a form", .{});
+                if (a.valid_form and !has_form)
+                    return say(here, "\"valid_form\" is used on a view without a form", .{});
                 const runs_operation = a.do.where == .name and contains(namesOf(c.d.operations), @tagName(a.do.name.?));
                 if (a.then != null and !runs_operation)
                     return say(here, "\"then\" needs a \"do\" that is an operation", .{});
@@ -204,7 +211,8 @@ fn Checker(comptime Context: type) type {
         fn unique(comptime at: []const u8, comptime items: []const def.Typed) ?[]const u8 {
             var names: []const []const u8 = &.{};
             for (items) |item| {
-                if (contains(names, @tagName(item.name))) return say(at ++ "." ++ @tagName(item.name), "the name is already defined", .{});
+                if (contains(names, @tagName(item.name)))
+                    return say(at ++ "." ++ @tagName(item.name), "the name is already defined", .{});
                 names = names ++ .{@tagName(item.name)};
             }
             return null;
@@ -362,7 +370,8 @@ fn Checker(comptime Context: type) type {
                     if (c.walk(at, ta, supplied(a, view_required[vi]), &required)) |p| return p;
                 }
                 if (tv.requires) |otherwise| {
-                    if (c.follow("views." ++ @tagName(v.name) ++ ".requires", &.{otherwise}, 0, &required)) |p| return p;
+                    const at = "views." ++ @tagName(v.name) ++ ".requires";
+                    if (c.follow(at, &.{otherwise}, 0, &required)) |p| return p;
                 }
             }
             if (c.follow("start", &.{c.t.start}, 0, &required)) |p| return p;

@@ -29,7 +29,9 @@ test "the enums name the views, routes, operations, tasks and actions in their o
     try expectEqual(1, @backingInt(g.Operation.@"Op.Tag"));
     try expectEqual(0, @backingInt(g.Task.AutoSync));
     // The global actions come first, then each view's.
-    const actions = [_][]const u8{ "count", "plain", "free", "sync", "open", "pick", "fixed", "tagged", "close", "reveal" };
+    const actions = [_][]const u8{
+        "count", "plain", "free", "sync", "open", "pick", "fixed", "tagged", "close", "reveal",
+    };
     try expectEqual(actions.len, @typeInfo(g.Action).@"enum".field_names.len);
     for (actions, comptime uim.compile.tagNames(g.Action)) |want, have| try expectEqualStrings(want, have);
     try expectEqual(8, @backingInt(g.Action.close));
@@ -164,7 +166,12 @@ test "requires, routes and tasks" {
     try expect(c.routeCase(.Pick, 1, RouteCx{ .state = &none, .payload = .none, .@"error" = failed }));
     try expect(!c.routeCase(.Pick, 1, RouteCx{ .state = &none, .payload = .none }));
     const labelled: g.Context = .{ .label = "x" };
-    try expect(!c.routeCase(.Pick, 1, RouteCx{ .state = &none, .params = labelled, .payload = .none, .@"error" = failed }));
+    try expect(!c.routeCase(.Pick, 1, RouteCx{
+        .state = &none,
+        .params = labelled,
+        .payload = .none,
+        .@"error" = failed,
+    }));
     // With no view open yet.
     try expect(c.routeCase(.Pick, 1, RouteCx{ .state = &none, .view = null, .payload = .none, .@"error" = failed }));
 

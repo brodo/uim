@@ -1,7 +1,6 @@
 //! A small machine for host_test.zig: operations in every mode, a task, a
 //! list, notifications and a form no view has.
 
-const std = @import("std");
 const uim = @import("uim");
 
 pub const State = struct {};
@@ -82,7 +81,16 @@ pub const machine: uim.Machine = .{
     .operations = &.{
         .{ .name = .@"Op.Save", .then = .to(.Saved), .request = N, .result = N, .subject = true },
         .{ .name = .@"Op.Load", .then = .stay, .mode = .concurrent, .request = N, .result = N, .subject = true },
-        .{ .name = .@"Op.Push", .then = .stay, .mode = .detached, .cancellable = true, .request = N, .result = N, .subject = true, .progress = Step },
+        .{
+            .name = .@"Op.Push",
+            .then = .stay,
+            .mode = .detached,
+            .cancellable = true,
+            .request = N,
+            .result = N,
+            .subject = true,
+            .progress = Step,
+        },
         .{ .name = .@"Op.Copy", .then = .stay, .request = N, .result = N, .subject = true },
         .{ .name = .@"Op.Bg", .then = .stay, .mode = .concurrent, .request = N, .result = N, .subject = true },
     },

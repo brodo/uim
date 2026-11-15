@@ -723,7 +723,8 @@ pub fn Simulation(comptime M: type) type {
                         if (findAction(view, action).?.payload != 0) return sim.misuse(.payload, action, .none);
                         inline for (@typeInfo(M.Payload).@"union".field_names) |name| {
                             const T = @FieldType(M.Payload, name);
-                            if (T != void) return sim.misuse(.payload, action, @unionInit(M.Payload, name, typed.blank(T)));
+                            if (T != void)
+                                return sim.misuse(.payload, action, @unionInit(M.Payload, name, typed.blank(T)));
                         }
                         return false;
                     },

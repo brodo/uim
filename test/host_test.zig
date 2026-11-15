@@ -215,12 +215,16 @@ fn describe(w: *Io.Writer, event: *const abi.Event) Io.Writer.Error!void {
             const known = r.has_id != 0;
             try s.write(switch (r.message) {
                 .send => if (known) nameOf(g.Action, r.id) else "send",
-                .edit => if (known) std.fmt.bufPrint(&buf, "edit:{s}", .{nameOf(g.Form, r.id)}) catch unreachable else "edit",
+                .edit => if (known)
+                    std.fmt.bufPrint(&buf, "edit:{s}", .{nameOf(g.Form, r.id)}) catch unreachable
+                else
+                    "edit",
                 .notify => if (known)
                     std.fmt.bufPrint(&buf, "notify:{s}", .{nameOf(g.NotificationKind, r.id)}) catch unreachable
                 else
                     "notify",
-                .progress, .resolve, .cancel => std.fmt.bufPrint(&buf, "{t}:{d}", .{ r.message, r.id }) catch unreachable,
+                .progress, .resolve, .cancel => std.fmt.bufPrint(&buf, "{t}:{d}", .{ r.message, r.id }) catch
+                    unreachable,
                 .start, .start_task => @tagName(r.message),
             });
             try s.objectField("reason");

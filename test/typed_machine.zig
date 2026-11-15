@@ -2,7 +2,6 @@
 //! field, ints of several widths, a list of structs, types that hold
 //! themselves, an enum with a text and the machine's texts.
 
-const std = @import("std");
 const uim = @import("uim");
 
 pub const State = struct {};

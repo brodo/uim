@@ -172,7 +172,11 @@ test "every required param is supplied on every way to a view or operation" {
     comptime var routed = machineOf(&.{ home(&.{.{ .name = .open, .do = .to(.Pick) }}), item }, &.{
         .{ .name = .@"Op.X", .then = .to(.Item) },
     });
-    routed.routes = comptime &.{.{ .name = .Pick, .cases = &.{.{ .when = .ok, .do = .stay }}, .otherwise = .to(.@"Op.X") }};
+    routed.routes = comptime &.{.{
+        .name = .Pick,
+        .cases = &.{.{ .when = .ok, .do = .stay }},
+        .otherwise = .to(.@"Op.X"),
+    }};
     try expectProblem(routed, "views.Home.actions.open: reaches Item without its required params: id");
     // `start`, a task and a `requires` supply nothing.
     comptime var started = machineOf(&.{ home(&.{}), item }, &.{});
@@ -217,7 +221,10 @@ test "a global action is checked in every global view it is sent in" {
     with_params.global = true;
     comptime var global_item = item;
     global_item.global = true;
-    comptime var machine = machineOf(&.{ with_params, global_item }, &.{.{ .name = .@"Op.X", .then = .stay, .params = Id }});
+    comptime var machine = machineOf(
+        &.{ with_params, global_item },
+        &.{.{ .name = .@"Op.X", .then = .stay, .params = Id }},
+    );
     machine.global = comptime &.{.{ .name = .run, .do = .to(.@"Op.X") }};
     try expectProblem(machine, "global.actions.run (sent in Home): reaches Op.X without its required params: id");
     // A view's own action of that name wins.

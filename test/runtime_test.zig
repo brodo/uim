@@ -1164,7 +1164,8 @@ test "late messages about a finished request are ignored" {
     try expectEqual(.Elsewhere, (try Tasks.shown(s.resolveOk(id, .@"Op.Slow"))).view);
     try expectStrings(&.{"Op.Slow {}"}, s.world.applied.items); // applied once
     try expectEqual(0, s.world.progress.items.len);
-    try expectEqual(.unknown_request, (try Tasks.rejected(s.rt.progress(99, .{ .@"Op.Bg" = {} }))).reason); // never made
+    // never made
+    try expectEqual(.unknown_request, (try Tasks.rejected(s.rt.progress(99, .{ .@"Op.Bg" = {} }))).reason);
 }
 
 test "typed request and result" {

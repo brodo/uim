@@ -14,7 +14,6 @@
 //!         },
 //!     };
 
-const std = @import("std");
 const tables = @import("machine.zig");
 
 /// A name in a machine, written as an enum literal: `.NotesView`, or

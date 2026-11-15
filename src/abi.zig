@@ -67,7 +67,6 @@ const ArenaAllocator = std.heap.ArenaAllocator;
 const Io = std.Io;
 const m = @import("machine.zig");
 const cabi = @import("cabi.zig");
-const typed = @import("typed.zig");
 const host_mod = @import("host.zig");
 const rt_mod = @import("runtime.zig");
 const nameOf = host_mod.nameOf;
