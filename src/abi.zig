@@ -30,7 +30,7 @@
 //! The project type declares:
 //! - `machine`: the compiled machine, `uim.Compiled(...)`
 //! - `create(gpa, io, env, settings) !*Project` and `destroy(p) void`: `env`
-//!   is the core's copy of the environment of the process, a
+//!   is the core's copy of the environment the shell passed, a
 //!   `*const std.process.Environ.Map` that lives as long as the project, and
 //!   `settings` the `machine.Settings` the shell created the core with,
 //!   valid during the call
@@ -40,9 +40,17 @@
 //! - optionally `allocator() Allocator`; the default is `std.heap.smp_allocator`
 //!
 //! The callbacks come with `start`, after `create`, so their context can be
-//! the object that owns the core. The core's `Io` has a copy of the
-//! environment of the process, taken by `create`: libc's `environ` on a POSIX
-//! system, empty without libc, and the process's on Windows.
+//! the object that owns the core. A message function called before `start`
+//! returns at once and the message is dropped.
+//!
+//! The environment is the shell's to give: `create` takes it as an array of
+//! `NAME=value` strings (`readEnviron`) and copies it. The core reads
+//! nothing of the process, and links no libc for it. On a POSIX system the
+//! core's `Io` has the copy, so a child started through it inherits it and
+//! its program is looked up on its `PATH`. On Windows the `Io` of the
+//! standard library holds either the process's environment or none, so it
+//! holds none: a child gets the copy only through `environ_map`, and the
+//! standard library looks its program up on the process's `PATH`.
 //!
 //! Memory: an event and an effect a callback is passed, and the window
 //! `slice` returns, are each an allocation of its own, with everything they
@@ -64,7 +72,6 @@ const Allocator = std.mem.Allocator;
 const ArenaAllocator = std.heap.ArenaAllocator;
 const Io = std.Io;
 const Environ = std.process.Environ;
-const builtin = @import("builtin");
 const m = @import("machine.zig");
 const cabi = @import("cabi.zig");
 const typed = @import("typed.zig");
@@ -431,7 +438,7 @@ pub fn Abi(comptime Project: type) type {
 
         pub const Core = struct {
             gpa: Allocator,
-            /// A copy of the environment of the process, taken by `create`.
+            /// The copy of the environment the shell passed to `create`.
             env: Environ.Map,
             /// The same environment, as the `Io` has it.
             env_block: Environ.Block,
@@ -451,14 +458,15 @@ pub fn Abi(comptime Project: type) type {
         };
 
         /// Creates a core and its threads with `settings`, a pointer to the
-        /// C struct of the machine's `Settings`; NULL for a machine without
-        /// settings. Null if that fails, or the settings can't be read.
-        /// Nothing happens until `start`.
-        pub fn create(settings: Shaped) callconv(.c) ?*Core {
-            return tryCreate(settings) catch null;
+        /// C struct of the machine's `Settings`, NULL for a machine without
+        /// settings, and `environ`, the environment as `readEnviron` reads it.
+        /// Null if that fails, or the settings can't be read. Nothing happens
+        /// until `start`.
+        pub fn create(settings: Shaped, environ: ?[*:null]const ?[*:0]const u8) callconv(.c) ?*Core {
+            return tryCreate(settings, environ) catch null;
         }
 
-        fn tryCreate(settings: Shaped) !*Core {
+        fn tryCreate(settings: Shaped, environ: ?[*:null]const ?[*:0]const u8) !*Core {
             const gpa = if (@hasDecl(Project, "allocator")) Project.allocator() else std.heap.smp_allocator;
             var arena: ArenaAllocator = .init(gpa);
             defer arena.deinit();
@@ -469,7 +477,7 @@ pub fn Abi(comptime Project: type) type {
             errdefer gpa.destroy(core);
             core.* = .{
                 .gpa = gpa,
-                .env = try processEnviron().createMap(gpa),
+                .env = try readEnviron(gpa, environ),
                 .env_block = undefined,
                 .threaded = undefined,
                 .project = undefined,
@@ -477,10 +485,12 @@ pub fn Abi(comptime Project: type) type {
                 .host = undefined,
             };
             errdefer core.env.deinit();
+            // On Windows the `Io` holds the process's environment or none, so
+            // it holds none: a child gets the environment through `environ_map`.
             core.env_block = if (Environ.Block == Environ.PosixBlock)
                 try core.env.createPosixBlock(gpa, .{})
             else
-                processEnviron().block;
+                .empty;
             errdefer core.env_block.deinit(gpa);
             core.threaded = .init(gpa, .{ .environ = .{ .block = core.env_block } });
             errdefer core.threaded.deinit();
@@ -516,8 +526,10 @@ pub fn Abi(comptime Project: type) type {
 
         /// Passes the callbacks and their context, and begins the session.
         /// `on_effect` may be null: a shell effect then fails as `Internal`.
-        /// No function but `destroy` may be called before it returns. A
-        /// second `start` keeps the callbacks of the first.
+        /// It sets the flag the message functions read before it queues
+        /// anything; a message sent before it is dropped. A second `start`
+        /// keeps the callbacks of the first. It is not called concurrently
+        /// with itself.
         pub fn start(core: *Core, on_event: EventFn, on_effect: ?EffectFn, ctx: ?*anyopaque) callconv(.c) void {
             if (!core.started.load(.acquire)) {
                 core.callbacks = .{ .on_event = on_event, .on_effect = on_effect, .ctx = ctx };
@@ -527,6 +539,9 @@ pub fn Abi(comptime Project: type) type {
         }
 
         // ---- messages: queued for the core thread; they return at once ----
+        //
+        // Before `start` each of them returns at once and queues nothing: such
+        // a message is dropped where it is sent.
 
         /// Queues the message `build` makes in the draft's arena. One it
         /// can't read is queued as refused, as the message `label`.
@@ -550,10 +565,11 @@ pub fn Abi(comptime Project: type) type {
         }
 
         /// `revision` and `view_id` are those of the `shown` event the user
-        /// acted on, and `action` is the id of the action. `view_id` and
-        /// `action` say what `payload` points to; `view_id` is used for
-        /// nothing else.
+        /// acted on, and `action` is the id of the action, which says what
+        /// `payload` points to: the one payload type of the action.
+        /// `view_id` is checked to be a view and read for nothing else.
         pub fn send(core: *Core, revision: u64, view_id: u32, action: u32, payload: Shaped) callconv(.c) void {
+            if (!core.started.load(.acquire)) return;
             const known: ?M.Action = if (action < count(M.Action)) @fromBackingInt(@intCast(action)) else null;
             post(core, .{ .send = known }, sendBody, .{ revision, view_id, action, payload });
         }
@@ -568,46 +584,31 @@ pub fn Abi(comptime Project: type) type {
         ) cabi.ReadError!H.Message.Body {
             if (view_id >= tables.views.len) return invalid(why, "the machine has no such view");
             if (action_id >= count(M.Action)) return invalid(why, "the machine has no such action");
-            const view: M.View = @fromBackingInt(@intCast(view_id));
             const action: M.Action = @fromBackingInt(@intCast(action_id));
             return .{ .send = .{
                 .action = action,
-                .payload = try readPayload(a, why, view, action, payload),
+                .payload = try readPayload(a, why, action, payload),
                 .revision = revision,
             } };
         }
 
-        /// The payload of `action` in `view`: the case of the type the
-        /// action declares there, read from its C struct. An action the view
-        /// doesn't have, or one without a payload type, takes none.
-        fn readPayload(
-            a: Allocator,
-            why: *[]const u8,
-            view: M.View,
-            action: M.Action,
-            ptr: Shaped,
-        ) cabi.ReadError!M.Payload {
-            const v = tables.views[@backingInt(view)];
-            const lists: [2][]const m.Action = .{ v.actions, if (v.global) tables.global else &.{} };
-            const index = for (lists) |list| {
-                const def = for (list) |def| {
-                    if (def.action == @backingInt(action)) break def;
-                } else continue;
-                break def.payload;
-            } else return .none;
-            inline for (@typeInfo(M.Payload).@"union".field_names, 0..) |name, case| {
-                const T = @FieldType(M.Payload, name);
-                if (T != void and case == index) {
+        /// The payload of `action`, read from the C struct of its type; none
+        /// for an action without a payload type.
+        fn readPayload(a: Allocator, why: *[]const u8, action: M.Action, ptr: Shaped) cabi.ReadError!M.Payload {
+            switch (action) {
+                inline else => |known| {
+                    const T = M.PayloadOf(known);
+                    if (T == void) return .none;
                     const p = ptr orelse return invalid(why, "the payload is NULL");
                     const from: *const cabi.Held(T) = @ptrCast(@alignCast(p));
-                    return @unionInit(M.Payload, name, try cabi.read(T, a, from, why));
-                }
+                    return M.payloadOf(known, try cabi.read(T, a, from, why));
+                },
             }
-            return .none;
         }
 
         /// `form` is the id of the form. It says what `fields` points to.
         pub fn edit(core: *Core, revision: u64, form: u32, fields: Shaped) callconv(.c) void {
+            if (!core.started.load(.acquire)) return;
             const known: ?M.Form = if (form < count(M.Form)) @fromBackingInt(@intCast(form)) else null;
             post(core, .{ .edit = known }, editBody, .{ revision, form, fields });
         }
@@ -631,6 +632,7 @@ pub fn Abi(comptime Project: type) type {
         /// can't be read fails the request as `Internal`.
         pub fn resolve(core: *Core, request_id: u64, op_id: u32, outcome: ?*const Outcome) callconv(.c) void {
             if (comptime !has_operations) return;
+            if (!core.started.load(.acquire)) return;
             const d = core.host.draft();
             const reported = outcomeOf(d.arena, op_id, outcome) catch oom();
             d.post(.{ .resolve = .{ .id = request_id, .outcome = reported } });
@@ -672,11 +674,13 @@ pub fn Abi(comptime Project: type) type {
         }
 
         pub fn cancel(core: *Core, request_id: u64) callconv(.c) void {
+            if (!core.started.load(.acquire)) return;
             core.host.cancel(request_id);
         }
 
         /// `kind` is the id of the notification kind. It says what `data` points to.
         pub fn notify(core: *Core, kind: u32, data: Shaped) callconv(.c) void {
+            if (!core.started.load(.acquire)) return;
             const known: ?M.NotificationKind =
                 if (kind < count(M.NotificationKind)) @fromBackingInt(@intCast(kind)) else null;
             post(core, .{ .notify = known }, notifyBody, .{ kind, data });
@@ -694,8 +698,9 @@ pub fn Abi(comptime Project: type) type {
         /// A window of a long list, the caller's until it calls
         /// `release_window`. `list` is the id of the list. It says what the
         /// items are. Null if the revision is stale, the view has no such
-        /// list, or it is called from inside a callback.
+        /// list, it is called from inside a callback or before `start`.
         pub fn slice(core: *Core, revision: u64, list: u32, offset: u32, limit: u32) callconv(.c) ?*Window {
+            if (!core.started.load(.acquire)) return null;
             if (list >= count(M.List)) return null;
             const which: M.List = @fromBackingInt(@intCast(list));
             return trySlice(core, revision, which, offset, limit) catch |e| switch (e) {
@@ -766,15 +771,41 @@ pub fn Abi(comptime Project: type) type {
     };
 }
 
-/// The environment of the process: a library has no `main` that is handed
-/// it. On a POSIX system it is libc's `environ`, and empty without libc.
-fn processEnviron() Environ {
-    if (Environ.Block == Environ.GlobalBlock) return .{ .block = if (builtin.os.tag == .windows) .global else .empty };
-    if (comptime !builtin.link_libc) return .empty;
-    const all = std.c.environ;
-    var len: usize = 0;
-    while (all[len] != null) len += 1;
-    return .{ .block = .{ .slice = all[0..len :null] } };
+/// The environment a shell passes to `create`, as a map: `environ` is an
+/// array of `NAME=value` strings that ends with a null pointer, the shape
+/// of C's `environ`; null is an empty environment. Each string is UTF-8 and
+/// ends with a zero byte. An entry that is not UTF-8, has no `=` or has an
+/// empty name is left out; of two entries with one name the later one
+/// counts. Everything is copied.
+pub fn readEnviron(gpa: Allocator, environ: ?[*:null]const ?[*:0]const u8) Allocator.Error!Environ.Map {
+    var map: Environ.Map = .init(gpa);
+    errdefer map.deinit();
+    const all = environ orelse return map;
+    var i: usize = 0;
+    while (all[i]) |entry| : (i += 1) {
+        const line = std.mem.span(entry);
+        if (!std.unicode.utf8ValidateSlice(line)) continue;
+        const eq = std.mem.findScalar(u8, line, '=') orelse continue;
+        if (!Environ.Map.validateKeyForPut(line[0..eq])) continue;
+        try map.put(line[0..eq], line[eq + 1 ..]);
+    }
+    return map;
+}
+
+test "an environment is read from NAME=value strings" {
+    const gpa = std.testing.allocator;
+    const entries = [_:null]?[*:0]const u8{
+        "PATH=/bin:/usr/bin", "EMPTY=", "A=b=c", "NOEQUALS", "=hidden", "PATH=/opt/bin", "BAD=\xff",
+    };
+    var map = try readEnviron(gpa, &entries);
+    defer map.deinit();
+    try std.testing.expectEqual(3, map.count());
+    try std.testing.expectEqualStrings("/opt/bin", map.get("PATH").?);
+    try std.testing.expectEqualStrings("", map.get("EMPTY").?);
+    try std.testing.expectEqualStrings("b=c", map.get("A").?);
+    var none = try readEnviron(gpa, null);
+    defer none.deinit();
+    try std.testing.expectEqual(0, none.count());
 }
 
 fn oom() noreturn {

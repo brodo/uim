@@ -48,8 +48,8 @@ The examples are taken from a notes app that syncs with a server, as in the form
 - Executors
   - Generic or per project: per project (some generic: clock, files)
   - Does IO?: **yes**
-  - Zig: `Executor.typed(op, &impl)` or `Host.routesOf(ops, &impl)`, on the types of each
-    operation
+  - Zig: `Executor.typed(op, &impl)` for one operation or `Host.routesOf(ops, &impl)` for many,
+    on the types of each operation
 - Shells
   - Generic or per project: per project and platform
   - Does IO?: UI only
@@ -300,8 +300,9 @@ timers and two callbacks, and it has one function per message of §6.2.
   of the request's payload and subject, and runs the executor on a thread of the `Io`. The
   executor returns the outcome, and reports progress through the job's `Reporter`, which the host
   implements. A request that is cancelled, or that a newer one replaced, has its job marked as
-  cancelled, and the executor is told. A job holds no host: `Host(M).TestJob` is a job for a
-  test that runs an executor itself, and records the progress it reports (ADR 0048).
+  cancelled, and the executor is told. A job holds no host: `Host(M).TestJob(op)` is a job of
+  the operation `op` for a test that runs an executor of it itself, and records the progress it
+  reports (ADR 0048, ADR 0051).
 - **Shell effects.** An operation without a route goes to the effect callback. The shell reports
   its outcome with `resolve`.
 - **Timers.** A timer names a task and an interval. The host starts the task at each interval; a
@@ -313,7 +314,8 @@ timers and two callbacks, and it has one function per message of §6.2.
   them when the message is queued. The C ABI builds them from C structs in the message's own
   memory (§6.5), so the runtime and the app core only see Zig values.
 - **Wrong calls.** The runtime refuses a message with a `rejected` event, and the host passes
-  that on as it is: an action before `start`, a second `start`, cancelling an operation that
+  that on as it is: a message before `start` (the C ABI drops it before it is queued), a second
+  `start`, cancelling an operation that
   isn't cancellable, a request id the runtime never handed out. A message the C ABI can't read
   is `rejected` as `unreadable`, and a shell's `resolve` for a request an executor runs as
   `not_available`. A result, a progress report or a cancel for a request that is no longer in
@@ -329,11 +331,19 @@ timers and two callbacks, and it has one function per message of §6.2.
 The functions are `abi.Abi(Project)` (`src/abi.zig`), generic over the project's app core, routes
 and timers. `abi.exportAll(Project, "app")` exports them under a prefix, here `app`. The machine
 is compiled into the core, so the shell doesn't pass it. The shell passes the settings the
-machine names (`Machine.settings`) to `app_create`, and the callbacks to `app_start`, so their
-context can be the object that owns the core. The project's `create` gets the settings and a
-copy of the environment of the process, which the core's `Io` has too: a child process started
-through it inherits it and is found on its `PATH`. On a POSIX system the environment is libc's
-`environ`, so a core that needs it links libc; on macOS libc is always linked (ADR 0048).
+machine names (`Machine.settings`) and the environment to `app_create`, and the callbacks to
+`app_start`, so their context can be the object that owns the core. The environment is an
+array of `NAME=value` strings in UTF-8 that ends with `NULL`, the shape of C's `environ`, which
+a shell passes as it has it or builds from what its platform gives; `NULL` is an empty
+environment. An entry that is not UTF-8, has no `=` or has an empty name is left out, and of
+two entries of one name the later one counts. The core copies it during the call and reads
+nothing of the process itself, so it links no libc for it. The project's `create` gets the
+settings and the copy, which the core's `Io` has too on a POSIX system: a child process started
+through it inherits it and is found on its `PATH`. On Windows the `Io` of Zig's standard
+library holds the process's environment or none, so it holds none: a child gets the copy
+through `environ_map`, and the standard library looks its program up on the process's `PATH`
+(ADR 0051). Until `app_start` every message function returns at once and queues nothing:
+a message sent before it is dropped, and no event answers it.
 
 The shells get the ABI as one C header, which `uim-gen --prefix=app` writes from the machine
 and its Zig types at build time. It declares the functions, the event structs, an id type for
@@ -412,17 +422,19 @@ typedef struct app_window { app_list_id list; const void *items; size_t items_le
 typedef void (*app_event_fn)(void *ctx, const app_event *event);
 typedef void (*app_effect_fn)(void *ctx, const app_effect *effect);
 
-// `settings` is the machine's settings type as its struct, or `const void *` and NULL for a
-// machine without one. NULL if it fails, or the settings are NULL or can't be read.
-app_core *app_create(const app_Settings *settings);
+// `settings` is the struct of the machine's settings type, app_settings whatever it is called
+// in Zig, or `const void *` and NULL for a machine without one. `environment` is an array of
+// "NAME=value" strings that ends with NULL, or NULL for none; the core copies it. NULL if it
+// fails, or the settings are NULL or can't be read.
+app_core *app_create(const app_settings *settings, const char *const *environment);
 void      app_destroy(app_core *);  // stops every thread; not from inside a callback
-// Begins the session with the callbacks; `on_effect` may be NULL. Before it returns, nothing
-// but app_destroy may be called.
+// Begins the session with the callbacks; `on_effect` may be NULL.
 void      app_start(app_core *, app_event_fn on_event, app_effect_fn on_effect, void *ctx);
 
 // Messages: queued for the core thread; they return immediately. Outcomes arrive via on_event.
+// Before app_start each returns at once and queues nothing: the message is dropped.
 // `revision` and `view_id` are those of the shown event the user acted on; a stale message is
-// refused (§6.3). `view_id` and `action` say what `payload` points to.
+// refused (§6.3). `action` says what `payload` points to: an action has one payload type.
 void app_send  (app_core *, uint64_t revision, app_view_id view_id, app_action_id action,
                 const void *payload);
 void app_edit  (app_core *, uint64_t revision, app_form_id form, const void *fields);
@@ -503,9 +515,8 @@ static inline const app_running *app_blocking(const app_event *event);  /* NULL 
   `NULL` for a value of another view, form, operation or list: `app_shown_<View>`,
   `app_params_<View>`, `app_form_<Form>`, `app_effect_<Op>`, `app_effect_subject` and
   `app_items_<list>`; `app_blocking` finds the entry of a shown event's `running` that the
-  machine waits for, or `NULL`. And they pass each as its struct: `app_send_<action>` with the action's
-  payload (an action that takes payloads of several types, or none in some views, has
-  `app_send_<action>_<Type>` per type and `app_send_<action>` without), `app_edit_<Form>_<field>`
+  machine waits for, or `NULL`. And they pass each as its struct: one `app_send_<action>` per
+  action, with the action's payload or without one (ADR 0050), `app_edit_<Form>_<field>`
   with one field's value, `app_resolve_<Op>` with a result and `app_notify_<kind>` with the
   data (ADR 0046). They are `static inline` over the exported functions, which stay public:
   every machine exports the same symbols.
@@ -517,9 +528,10 @@ static inline const app_running *app_blocking(const app_event *event);  /* NULL 
   compiler warns on a mix. An id out of range refuses the message. Events carry ids too: the
   view, the stack and the actions of a shown event, its form, and the operation and the task of
   a request in flight. `app_<kind>_name(id)` names an id, for
-  logging. The `view_id` of `app_send` is not compared with the top view: the revision already
-  refuses a message sent for another view stack, and the runtime a payload of another type than
-  the action's. A request resolved with an unknown `op_id`, without an outcome, with an
+  logging. The `view_id` of `app_send` is not compared with the top view and says nothing of
+  the payload: the revision already refuses a message sent for another view stack, the action
+  names the one type of its payload, and the runtime refuses a payload of another type than the
+  action's. A request resolved with an unknown `op_id`, without an outcome, with an
   `error_id` that isn't the one of the error's name, or with a result or data the core can't
   read fails as `Internal`.
 - **Structs from types.** Every struct a value of the ABI has gets a C struct, built from the
@@ -540,7 +552,8 @@ static inline const app_running *app_blocking(const app_event *event);  /* NULL 
 
   A type C has no layout for, such as an `i128`, a hash map or a list of lists, is a compile
   error of `abi.Abi` and of the header; the runtime and the simulator run on it.
-- **Names.** A struct is called as its Zig type without its namespace, a field as its field.
+- **Names.** A struct is called as its Zig type without its namespace, a field as its field;
+  the settings are `app_settings`, whatever their Zig type is called.
   Only the types a value of the ABI has are declared. A character of a view, operation, error
   or case name that can't be part of a C identifier becomes `_`. Two things that need the same
   C name don't compile, and neither does a field of a declared struct that is called as a word
@@ -665,6 +678,8 @@ It says what the machine does while the request runs:
   an action that can't reach the operation, in a hook's switch over `call.action`, or a payload
   of the wrong type in `send`
   ([ADR 0047](../../docs/adr/0047-a-reducer-gets-its-request-and-an-action-has-the-types-of-its-case.md)).
+  An action has one payload type in the whole machine, and its case of `call.action` holds it
+  ([ADR 0050](../../docs/adr/0050-an-action-has-one-payload-type-and-a-call-carries-it-with-its-action.md)).
 - **From outside the core** a value arrives as a case of a union: a shell's `resolve`, a
   driver's `progress`. A result that is another operation's becomes the error `Internal` and
   isn't applied; progress data of another operation is `rejected`.
@@ -674,10 +689,12 @@ It says what the machine does while the request runs:
   type of an error's data. An error that carries the data of another name, or none, becomes `Internal`.
 - **Across the C ABI.** The same types are the structs a shell gets for an effect's payload and
   subject and passes for its result (§6.5).
-- **Typed executors.** `Executor.typed(op, &impl)` takes the request and returns the result of
-  an operation as their types (ADR 0036). An implementation whose `run` takes the operation at
-  compile time serves many, and `Host.routesOf(ops, &impl)` routes each of `ops` to it; an
-  operation that isn't listed is a shell effect (ADR 0048).
+- **Typed executors.** `Executor.typed(op, &impl)` serves one operation: `impl.run(job,
+  request)` takes the request and returns the result as their types (ADR 0036). An
+  implementation whose `run(comptime op, job, request)` takes the operation serves many, and
+  `Host.routesOf(ops, &impl)` routes each of `ops` to it; an operation that isn't listed is a
+  shell effect (ADR 0048). The form of `run` is told by the type of its first parameter, and the
+  wrong form for either is a compile error that names the form wanted (ADR 0051).
 
 ### 7.4 Long lists: pages in the core, windows for the shell
 

@@ -13,8 +13,8 @@
 //!   `void` for a case without a type
 //! - the type of one case of each, such as `RequestOf(op)`: what a hook of
 //!   the app core and an executor take and return
-//! - `ActionOf(op)`, the actions that can reach an operation, and
-//!   `PayloadOf(action)`, what `send` takes for an action
+//! - `ActionOf(op)`, the actions that can reach an operation, each with its
+//!   payload, and `PayloadOf(action)`, the one payload type of an action
 //! - `Subject`, the machine's one type of what a request acts on
 //! - `machine`, the tables (machine.zig), with the actions each view accepts
 //! - `conditions`, which calls the condition a place names, and
@@ -72,9 +72,9 @@ pub fn Compiled(comptime d: def.Machine) type {
         /// fields it declares from it.
         pub const Context = ContextOf(context_sources);
 
-        /// An action's payload: the case of the type the action names as its
-        /// payload in the view it is sent in, or `none` for an action
-        /// without one.
+        /// An action's payload, as the runtime holds it: the case of the type
+        /// the action names as its payload, or `none` for an action without
+        /// one.
         pub const Payload = UnionOf(EnumOf(payload_names), payload_names, payload_cases);
 
         /// The params an open view holds.
@@ -139,12 +139,20 @@ pub fn Compiled(comptime d: def.Machine) type {
         }
 
         /// The actions that can lead to `op`, as the checks follow targets
-        /// (check.zig, `reaching`), in the order of `Action`.
+        /// (check.zig, `reaching`), in the order of `Action`: a union with a
+        /// case per action, which holds the action's payload
+        /// (`PayloadOf(action)`, `void` for none).
         pub fn ActionOf(comptime op: Operation) type {
             @setEvalBranchQuota(quota);
-            var names: []const []const u8 = &.{};
-            for (reach[@backingInt(op)].actions) |a| names = names ++ .{action_names[a]};
-            return EnumOf(names);
+            const actions = reach[@backingInt(op)].actions;
+            var names: [actions.len][]const u8 = undefined;
+            var types: [actions.len]type = undefined;
+            for (actions, &names, &types) |a, *name, *T| {
+                name.* = action_names[a];
+                T.* = payload_cases[payload_case[a]];
+            }
+            const done_names = names;
+            return UnionOf(EnumOf(&done_names), &done_names, &types);
         }
 
         /// What a call of `op` holds of the action behind it: `ActionOf(op)`,
@@ -154,69 +162,54 @@ pub fn Compiled(comptime d: def.Machine) type {
             return if (reach[@backingInt(op)].without_action) ?ActionOf(op) else ActionOf(op);
         }
 
-        /// The action behind a call of `op` as `CallAction(op)`. The runtime
-        /// reaches `op` only from the actions `ActionOf(op)` names.
-        pub fn callAction(comptime op: Operation, action: ?Action) CallAction(op) {
+        /// The action behind a call of `op` with its payload, as
+        /// `CallAction(op)`. The runtime reaches `op` only from the actions
+        /// `ActionOf(op)` names, with the payload of the action's type.
+        pub fn callAction(comptime op: Operation, action: ?Action, payload: Payload) CallAction(op) {
             const Of = ActionOf(op);
             const of_op = reach[@backingInt(op)];
             const a = action orelse {
                 if (comptime of_op.without_action) return null;
                 std.debug.panic("{t} ran without an action, which the checks rule out", .{op});
             };
-            if (comptime of_op.actions.len != 0) {
-                const table = comptime blk: {
-                    var out: [action_names.len]?Of = @splat(null);
-                    for (of_op.actions, 0..) |index, i| out[index] = @fromBackingInt(i);
-                    break :blk out;
-                };
-                if (table[@backingInt(a)]) |known| return known;
+            inline for (of_op.actions) |index| {
+                if (@backingInt(a) == index) {
+                    const name = payload_names[payload_case[index]];
+                    if (!std.mem.eql(u8, @tagName(std.meta.activeTag(payload)), name))
+                        std.debug.panic("{t} ran with a payload of the case {t}", .{ a, std.meta.activeTag(payload) });
+                    return @unionInit(Of, action_names[index], @field(payload, name));
+                }
             }
             std.debug.panic("{t} ran for the action {t}, which the checks say can't reach it", .{ op, a });
         }
 
         /// The payload `send` takes for `action`: the type it names, `void`
-        /// for none. An action that takes payloads of several types in
-        /// several views, or one in some and none in others, takes a union of
-        /// just those cases, named as `Payload` names them.
+        /// for none. An action has one payload type in the whole machine.
         pub fn PayloadOf(comptime action: Action) type {
-            const cases = payloadCasesOf(action);
-            if (cases.len == 1) return payload_cases[cases[0]];
-            var names: [cases.len][]const u8 = undefined;
-            var types: [cases.len]type = undefined;
-            for (cases, &names, &types) |c, *name, *T| {
-                name.* = payload_names[c];
-                T.* = payload_cases[c];
-            }
-            const done_names = names;
-            return UnionOf(EnumOf(&done_names), &done_names, &types);
+            return payload_cases[payload_case[@backingInt(action)]];
         }
 
         /// `payload` as the case of `Payload` it is.
         pub fn payloadOf(comptime action: Action, payload: PayloadOf(action)) Payload {
-            const cases = comptime payloadCasesOf(action);
-            if (comptime cases.len == 1) return @unionInit(Payload, payload_names[cases[0]], payload);
-            switch (payload) {
-                inline else => |value, case| return @unionInit(Payload, @tagName(case), value),
-            }
+            return @unionInit(Payload, payload_names[payload_case[@backingInt(action)]], payload);
         }
 
-        /// The cases of `Payload` the views that have `action` give it, each
-        /// once, in their order.
-        fn payloadCasesOf(comptime action: Action) []const usize {
+        /// The case of `Payload` of each action, by its index: that of the
+        /// type the action names wherever it is declared, `none` for none.
+        /// The checks refuse an action declared with two payload types.
+        pub const payload_case: []const usize = blk: {
             @setEvalBranchQuota(quota);
-            var seen: [payload_cases.len]bool = @splat(false);
+            if (problem) |p| @compileError(p);
+            var out: [action_names.len]usize = @splat(0);
             var lists: []const []const def.Action = &.{d.global};
             for (d.views) |v| lists = lists ++ .{v.actions};
             for (lists) |list| for (list) |a| {
-                if (!std.mem.eql(u8, @tagName(a.name), @tagName(action))) continue;
-                seen[if (a.payload) |P| std.mem.indexOfScalar(type, payload_cases, P).? else 0] = true;
+                const i = indexOf(action_names, @tagName(a.name)).?;
+                out[i] = if (a.payload) |P| std.mem.indexOfScalar(type, payload_cases, P).? else 0;
             };
-            var out: []const usize = &.{};
-            for (seen, 0..) |yes, c| if (yes) {
-                out = out ++ .{c};
-            };
-            return out;
-        }
+            const done = out;
+            break :blk &done;
+        };
 
         /// What can lead to each operation (check.zig).
         const reach: []const check.Reach = blk: {

@@ -153,15 +153,14 @@ pub fn Runtime(comptime M: type) type {
 
         /// The call of the operation `op` as a hook of the app core gets it:
         /// what an `OpCall` holds, with the params of `op`. `action` is one of
-        /// the actions that can reach `op`, null for a call without one if
-        /// `op` can run without one (`M.CallAction(op)`). `request` is the
+        /// the actions that can reach `op` with its payload, null for a call
+        /// without one if `op` can run without one (`M.CallAction(op)`). `request` is the
         /// request `prepare` made, and `subject` what it acts on: both null
         /// before the request is made and for a call that makes none, and
         /// `subject` for an operation without a subject.
         pub fn Call(comptime op: M.Operation) type {
             return struct {
                 action: M.CallAction(op),
-                payload: M.Payload,
                 params: M.OpParamsOf(op),
                 form: ?M.Form,
                 view: ?M.View,
@@ -413,8 +412,7 @@ pub fn Runtime(comptime M: type) type {
                     }
                     fn callOf(comptime op: M.Operation, call: *const OpCall, made: ?*const Request) Call(op) {
                         return .{
-                            .action = M.callAction(op, call.action),
-                            .payload = call.payload,
+                            .action = M.callAction(op, call.action, call.payload),
                             .params = @field(call.params, @tagName(op)),
                             .form = call.form,
                             .view = call.view,
@@ -748,15 +746,14 @@ pub fn Runtime(comptime M: type) type {
         /// Delivers a user action with the payload of its type, `{}` for an
         /// action without one (`M.PayloadOf(action)`). `revision` is that of
         /// the `Shown` event the user acted on; an action sent for an older
-        /// view stack is rejected as stale. For an action that takes payloads
-        /// of several types, a case the top view doesn't give it is rejected.
+        /// view stack is rejected as stale.
         pub fn send(rt: *Self, comptime action: M.Action, payload: M.PayloadOf(action), revision: ?u64) Event {
             return rt.sendAny(action, M.payloadOf(action, payload), revision);
         }
 
         /// Delivers a user action that arrives at run time, as from the C ABI.
-        /// `payload` is the case of the type the action names as its payload
-        /// in the top view, or `none`; any other case is rejected.
+        /// `payload` is the case of the type the action names as its payload,
+        /// or `none` for an action without one; any other case is rejected.
         pub fn sendAny(rt: *Self, action: M.Action, payload: M.Payload, revision: ?u64) Event {
             if (rt.gate(.{ .send = action }, false)) |ev| return ev;
             rt.begin();

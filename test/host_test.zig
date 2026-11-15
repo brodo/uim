@@ -31,10 +31,9 @@ const Core = struct {
     }
 
     pub fn prepare(_: *Core, _: Allocator, comptime op: g.Operation, call: Rt.Call(op)) Rt.Prepared(op) {
-        const n = switch (call.payload) {
-            .none => null,
-            .N => |payload| payload.n,
-        };
+        var fields: g.Context = .{};
+        uim.typed.merge(&fields, call.action);
+        const n = fields.n;
         return .{ .request = .{ .n = n } };
     }
 
@@ -707,22 +706,21 @@ test "an executor runs on a test job, which records its progress" {
     var gate: Gate = .{ .io = std.testing.io };
     const routes = Host.routesOf(&.{ .@"Op.Save", .@"Op.Push" }, &gate);
 
-    const push = Host.TestJob.create(arena, std.testing.io, .@"Op.Push", .{ .n = 3 }, .{ .repo = "/repo" });
-    try expectEqual(3, (try push.run(.@"Op.Push", routes[1].executor)).n);
-    const reported = push.progressOf(.@"Op.Push");
-    try expectEqual(1, reported.len);
-    try expectEqual(5, reported[0].n);
+    const push = Host.TestJob(.@"Op.Push").create(arena, std.testing.io, .{ .n = 3 }, .{ .repo = "/repo" });
+    try expectEqual(3, (try push.run(routes[1].executor)).n);
+    try expectEqual(1, push.reported.items.len);
+    try expectEqual(5, push.reported.items[0].n);
 
     // Routed to another operation, the executor fails the job.
-    const save = Host.TestJob.create(arena, std.testing.io, .@"Op.Push", .{ .n = 1 }, .{ .repo = "/repo" });
-    try std.testing.expectError(error.OpFailed, save.run(.@"Op.Push", routes[0].executor));
+    const save = Host.TestJob(.@"Op.Push").create(arena, std.testing.io, .{ .n = 1 }, .{ .repo = "/repo" });
+    try std.testing.expectError(error.OpFailed, save.run(routes[0].executor));
     try expectEqual(.Internal, save.job.failure.?.name);
 
     // A job that is cancelled: the executor is told, and stops.
     gate.held.store(true, .release);
-    const held = Host.TestJob.create(arena, std.testing.io, .@"Op.Save", .{ .n = 2 }, .{ .repo = "/repo" });
+    const held = Host.TestJob(.@"Op.Save").create(arena, std.testing.io, .{ .n = 2 }, .{ .repo = "/repo" });
     held.cancel(routes[0].executor);
-    try std.testing.expectError(error.OpFailed, held.run(.@"Op.Save", routes[0].executor));
+    try std.testing.expectError(error.OpFailed, held.run(routes[0].executor));
     try expectEqual(.Cancelled, held.job.failure.?.name);
     try expectEqual(1, gate.told.load(.monotonic));
     try expectEqual(1, gate.stopped.load(.monotonic));
@@ -748,7 +746,7 @@ const Project = struct {
         p.arena = .init(gpa);
         p.core = .{ .a = p.arena.allocator() };
         p.gate = .{ .io = io };
-        p.table = .{.{ .op = .@"Op.Save", .executor = .typed(.@"Op.Save", &p.gate) }};
+        p.table = Host.routesOf(&.{.@"Op.Save"}, &p.gate);
         return p;
     }
 
@@ -803,7 +801,7 @@ test "the C ABI: a session through the exported functions" {
     const gpa = std.testing.allocator;
     var recorder: Recorder = .{ .gpa = gpa, .io = std.testing.io };
     defer recorder.deinit();
-    const core = C.create(null).?;
+    const core = C.create(null, null).?;
     defer C.destroy(core);
 
     C.start(core, cEvent, cEffect, &recorder);
@@ -866,18 +864,18 @@ test "the C ABI: a session through the exported functions" {
     C.resolve(core, effect.id, opId("Op.Copy"), &.{ .result = &numbered(9) });
     _ = try recorder.next("\"last\":[\"Op.Save ok\",\"Op.Copy ok 9\"]");
 
-    // The view and the action say what the payload points to.
+    // The action says what the payload points to.
     C.send(core, 5, home, act(.load), &numbered(2));
     const load = try recorder.effect(1);
     try expectEqualStrings("{\"n\":2}", load.payload);
     C.resolve(core, load.id, opId("Op.Load"), &.{ .result = &numbered(2) });
     _ = try recorder.next("\"last\":[\"Op.Save ok\",\"Op.Copy ok 9\",\"Op.Load ok 2\"]");
-    // The view is not compared with the one shown: Saved has no `load`, so nothing is read.
-    C.send(core, 5, saved, act(.load), &numbered(2));
-    try expectContains(
-        try recorder.next("rejected"),
-        "\"load\",\"reason\":\"wrong_payload\",\"detail\":\"load takes N, not none\"",
-    );
+    // The view is not read: the payload is the one type of the action, whatever view is named.
+    C.send(core, 5, saved, act(.load), &numbered(3));
+    const again = try recorder.effect(2);
+    try expectEqualStrings("{\"n\":3}", again.payload);
+    C.resolve(core, again.id, opId("Op.Load"), &.{ .result = &numbered(3) });
+    _ = try recorder.next("\"Op.Load ok 3\"]");
     C.send(core, 5, 99, act(.load), &numbered(2));
     try expectContains(
         try recorder.next("rejected"),
@@ -895,7 +893,7 @@ test "the C ABI: a session through the exported functions" {
     );
 
     C.send(core, 5, home, act(.copy), null);
-    const failing = try recorder.effect(2);
+    const failing = try recorder.effect(3);
     const denied: abi.OpError = .{ .error_id = @backingInt(g.Error.@"Clipboard.Denied"), .cause = "no" };
     C.resolve(core, failing.id, opId("Op.Copy"), &.{ .@"error" = &denied });
     const refused = try recorder.next("\"view\":\"Err\"");
@@ -916,7 +914,7 @@ test "the C ABI: a session through the exported functions" {
         .{ opId("Op.Copy"), &.{ .@"error" = &.{ .error_id = 99 } }, "resolved with an unknown error id" },
         .{ opId("Op.Copy"), &.{ .@"error" = &busy }, "Subject.repo is not UTF-8" },
     };
-    for (unreadable, 3..) |case, index| {
+    for (unreadable, 4..) |case, index| {
         C.send(core, revision, home, act(.copy), null);
         C.resolve(core, (try recorder.effect(index)).id, case[0], case[1]);
         try expectContains(try recorder.next("\"view\":\"Err\""), case[2]);

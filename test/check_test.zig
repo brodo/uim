@@ -71,6 +71,29 @@ test "everything can be reached from start or a task" {
     try expectFine(machine);
 }
 
+test "an action has one payload type in the whole machine" {
+    const pick: Action = .{ .name = .pick, .do = .back, .payload = Id };
+    const pick_name: Action = .{ .name = .pick, .do = .back, .payload = Name };
+    const pick_none: Action = .{ .name = .pick, .do = .back };
+    const open: Action = .{ .name = .open, .do = .to(.Item), .payload = Id };
+    const dialog = struct {
+        fn of(comptime actions: []const Action) View {
+            return .{ .name = .Item, .kind = .dialog, .params = Id, .actions = actions };
+        }
+    }.of;
+    try expectProblem(
+        machineOf(&.{ home(&.{ open, pick }), dialog(&.{ close, pick_name }) }, &.{}),
+        "views.Item.actions.pick: the action takes check_test.Name, but check_test.Id in " ++
+            "views.Home.actions.pick; an action has one payload type in the whole machine",
+    );
+    try expectProblem(
+        machineOf(&.{ home(&.{ open, pick }), dialog(&.{ close, pick_none }) }, &.{}),
+        "views.Item.actions.pick: the action takes no payload, but check_test.Id in " ++
+            "views.Home.actions.pick; an action has one payload type in the whole machine",
+    );
+    try expectFine(machineOf(&.{ home(&.{ open, pick }), dialog(&.{ close, pick }) }, &.{}));
+}
+
 test "the parts of a machine fit" {
     try expectProblem(
         machineOf(&.{ home(&.{}), home(&.{}) }, &.{}),

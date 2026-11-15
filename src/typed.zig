@@ -137,11 +137,13 @@ pub fn pickCase(comptime U: type, tag: std.meta.Tag(U), from: anytype) ?U {
 }
 
 /// Sets each field of `into`, such as a `Context`, that `from` has and holds
-/// a value: `from` is a struct, `void`, or a tagged union of them.
+/// a value: `from` is a struct, `void`, an optional or a tagged union of
+/// them, such as the action of a call with its payload.
 pub fn merge(into: anytype, from: anytype) void {
     const T = @TypeOf(from);
     switch (@typeInfo(T)) {
         .void => {},
+        .optional => if (from) |x| merge(into, x),
         .@"union" => switch (from) {
             inline else => |case| merge(into, case),
         },

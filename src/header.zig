@@ -22,7 +22,6 @@
 const std = @import("std");
 const Writer = std.Io.Writer;
 const abi = @import("abi.zig");
-const def = @import("def.zig");
 const cabi = @import("cabi.zig");
 const compile = @import("compile.zig");
 const rt_mod = @import("runtime.zig");
@@ -37,6 +36,7 @@ pub fn isPrefix(prefix: []const u8) bool {
 /// Writes the header of the compiled machine `M` for the prefix `prefix`,
 /// which `isPrefix` accepts.
 pub fn write(comptime M: type, prefix: []const u8, w: *Writer) Writer.Error!void {
+    const S = SettingsOf(M.definition);
     @setEvalBranchQuota(100_000_000);
     comptime cabi.requireLayouts(M.crossing);
     const types = comptime typesOf(M);
@@ -64,9 +64,9 @@ pub fn write(comptime M: type, prefix: []const u8, w: *Writer) Writer.Error!void
     // ---- the ids ----
 
     const actions = comptime plain(compile.tagNames(M.Action));
-    const forms = comptime noted(compile.tagNames(M.Form), caseTypes(M.Fields), "fields");
-    const kinds = comptime noted(compile.tagNames(M.NotificationKind), caseTypes(M.Notification), "data");
-    const lists = comptime noted(compile.tagNames(M.List), caseTypes(M.Item), "items");
+    const forms = comptime noted(S, compile.tagNames(M.Form), caseTypes(M.Fields), "fields");
+    const kinds = comptime noted(S, compile.tagNames(M.NotificationKind), caseTypes(M.Notification), "data");
+    const lists = comptime noted(S, compile.tagNames(M.List), caseTypes(M.Item), "items");
     try h.ids("view", "The views: `view_id` of $p_shown.", comptime viewNotes(d));
     try h.ids("op", "The operations: `op_id` of $p_effect.", comptime opNotes(M));
     try h.ids("error", "The errors: `error_id` of $p_error_info and $p_op_error.", comptime errorNotes(M));
@@ -92,16 +92,16 @@ pub fn write(comptime M: type, prefix: []const u8, w: *Writer) Writer.Error!void
     // ---- the types ----
 
     try w.writeAll("/* The types, named as the Zig types of the machine. */\n\n");
-    inline for (types.structs) |T| try h.fixed("typedef struct $p_" ++ cName(T) ++ " $p_" ++ cName(T) ++ ";\n");
+    inline for (types.structs) |T| try h.fixed("typedef struct $p_" ++ cName(S, T) ++ " $p_" ++ cName(S, T) ++ ";\n");
     if (types.structs.len != 0) try w.writeAll("\n");
     inline for (types.enums) |T| {
-        try h.fixed("typedef enum $p_" ++ cName(T) ++ " {\n");
+        try h.fixed("typedef enum $p_" ++ cName(S, T) ++ " {\n");
         inline for (@typeInfo(T).@"enum".field_names, 0..) |case, i|
-            try h.fixed(std.fmt.comptimePrint("    $P_{s}_{s} = {d},\n", .{ cName(T), ident(case), i }));
-        try h.fixed("} $p_" ++ cName(T) ++ ";\n\n");
+            try h.fixed(std.fmt.comptimePrint("    $P_{s}_{s} = {d},\n", .{ cName(S, T), ident(case), i }));
+        try h.fixed("} $p_" ++ cName(S, T) ++ ";\n\n");
     }
     inline for (types.structs) |T| {
-        try h.fixed("struct $p_" ++ cName(T) ++ " {\n");
+        try h.fixed("struct $p_" ++ cName(S, T) ++ " {\n");
         const names = @typeInfo(T).@"struct".field_names;
         if (names.len == 0) try w.writeAll("    uint8_t unused; /* C has no struct without fields */\n");
         inline for (names) |name| {
@@ -110,16 +110,16 @@ pub fn write(comptime M: type, prefix: []const u8, w: *Writer) Writer.Error!void
             switch (shape) {
                 .plain, .optional => {
                     const F = comptime compile.Bare(@FieldType(T, name));
-                    try h.fixed("    " ++ declared(F) ++ name ++ ";\n");
+                    try h.fixed("    " ++ declared(S, F) ++ name ++ ";\n");
                 },
                 .list, .optional_list => {
                     const Item = cabi.Pointee(T, name);
-                    try h.fixed("    const " ++ cType(Item) ++ spaced(cType(Item)) ++
+                    try h.fixed("    const " ++ cType(S, Item) ++ spaced(cType(S, Item)) ++
                         (if (Item == []const u8) "const *" else "*") ++ name ++ ";\n");
                     try w.print("    size_t {s}_len;\n", .{name});
                 },
                 .box => {
-                    const P = comptime cType(cabi.Pointee(T, name));
+                    const P = comptime cType(S, cabi.Pointee(T, name));
                     try h.fixed("    const " ++ P ++ " *" ++ name ++ "; /* NULL if absent */\n");
                 },
             }
@@ -127,14 +127,22 @@ pub fn write(comptime M: type, prefix: []const u8, w: *Writer) Writer.Error!void
         try w.writeAll("};\n\n");
     }
 
-    if (comptime pointer(d.settings)) |P| try h.fixed(
+    const environ_note =
+        " * `environment` is what the core and its children see: an array\n" ++
+        " * of `NAME=value` strings in UTF-8 that ends with NULL, the shape of C's\n" ++
+        " * `environ`, which a shell may pass as it has it; NULL is an empty\n" ++
+        " * environment. An entry that is not UTF-8, has no `=` or has an empty\n" ++
+        " * name is left out; of two with one name the later one counts. The core\n" ++
+        " * copies it, and reads nothing of the process itself.\n";
+    if (comptime pointer(S, d.settings)) |P| try h.fixed(
         "/* Creates a core and its threads with `settings`. NULL if that fails, or\n" ++
             " * if the settings are NULL or can't be read. Nothing happens until\n" ++
-            " * $p_start. */\n$p_core *$p_create(const " ++ P ++ " *settings);\n\n",
+            " * $p_start.\n" ++ environ_note ++ " */\n" ++
+            "$p_core *$p_create(const " ++ P ++ " *settings, const char *const *environment);\n\n",
     ) else try h.fixed(
         "/* Creates a core and its threads; `settings` is NULL: the machine names\n" ++
-            " * none. NULL if that fails. Nothing happens until $p_start. */\n" ++
-            "$p_core *$p_create(const void *settings);\n\n",
+            " * none. NULL if that fails. Nothing happens until $p_start.\n" ++ environ_note ++ " */\n" ++
+            "$p_core *$p_create(const void *settings, const char *const *environment);\n\n",
     );
     try h.fixed(fixed_functions);
     try typedFunctions(M, h);
@@ -254,6 +262,7 @@ const Header = struct {
 
 /// The functions of the header that are written for the machine at hand.
 fn typedFunctions(comptime M: type, h: Header) Writer.Error!void {
+    const S = SettingsOf(M.definition);
     const d = M.definition;
     try h.fixed(
         \\
@@ -285,13 +294,13 @@ fn typedFunctions(comptime M: type, h: Header) Writer.Error!void {
     );
     inline for (d.views) |v| {
         const name = comptime ident(@tagName(v.name));
-        if (comptime pointer(v.view_model)) |P| try h.fixed(
+        if (comptime pointer(S, v.view_model)) |P| try h.fixed(
             "/* The view model of a shown event of " ++ @tagName(v.name) ++ ", or NULL for another event. */\n" ++
                 "static inline const " ++ P ++ " *$p_shown_" ++ name ++ "(const $p_event *event) {\n" ++
                 "    return event && event->shown && event->shown->view_id == $P_VIEW_" ++ name ++ "\n" ++
                 "        ? (const " ++ P ++ " *)event->shown->view_model : NULL;\n}\n\n",
         );
-        if (comptime pointer(v.params)) |P| try h.fixed(
+        if (comptime pointer(S, v.params)) |P| try h.fixed(
             "/* The params of a shown event of " ++ @tagName(v.name) ++ ", or NULL for another event. */\n" ++
                 "static inline const " ++ P ++ " *$p_params_" ++ name ++ "(const $p_event *event) {\n" ++
                 "    return event && event->shown && event->shown->view_id == $P_VIEW_" ++ name ++ "\n" ++
@@ -300,7 +309,7 @@ fn typedFunctions(comptime M: type, h: Header) Writer.Error!void {
     }
     inline for (d.forms) |f| {
         const name = comptime ident(@tagName(f.name));
-        if (comptime pointer(f.type)) |P| try h.fixed(
+        if (comptime pointer(S, f.type)) |P| try h.fixed(
             "/* The fields of the form of a shown event, if it is " ++ @tagName(f.name) ++ ", or NULL. */\n" ++
                 "static inline const " ++ P ++ " *$p_form_" ++ name ++ "(const $p_event *event) {\n" ++
                 "    return event && event->shown && event->shown->form && event->shown->form->form_id == $P_FORM_" ++
@@ -309,21 +318,21 @@ fn typedFunctions(comptime M: type, h: Header) Writer.Error!void {
     }
     inline for (d.operations) |o| {
         const name = comptime ident(@tagName(o.name));
-        if (comptime pointer(o.request)) |P| try h.fixed(
+        if (comptime pointer(S, o.request)) |P| try h.fixed(
             "/* The payload of an effect of " ++ @tagName(o.name) ++ ", or NULL for another effect. */\n" ++
                 "static inline const " ++ P ++ " *$p_effect_" ++ name ++ "(const $p_effect *effect) {\n" ++
                 "    return effect && effect->op_id == $P_OP_" ++ name ++
                 "\n        ? (const " ++ P ++ " *)effect->payload : NULL;\n}\n\n",
         );
     }
-    if (comptime pointer(d.subject)) |P| try h.fixed(
+    if (comptime pointer(S, d.subject)) |P| try h.fixed(
         "/* What an effect acts on, or NULL for an operation without a subject. */\n" ++
             "static inline const " ++ P ++ " *$p_effect_subject(const $p_effect *effect) {\n" ++
             "    return effect ? (const " ++ P ++ " *)effect->subject : NULL;\n}\n\n",
     );
     inline for (comptime compile.tagNames(M.List)) |list| {
         const name = comptime ident(list);
-        if (comptime pointer(@FieldType(M.Item, list))) |P| try h.fixed(
+        if (comptime pointer(S, @FieldType(M.Item, list))) |P| try h.fixed(
             "/* The items of a window of the list " ++ list ++ ", or NULL for a window of another list. */\n" ++
                 "static inline const " ++ P ++ " *$p_items_" ++ name ++ "(const $p_window *window) {\n" ++
                 "    return window && window->list == $P_LIST_" ++ name ++
@@ -334,43 +343,37 @@ fn typedFunctions(comptime M: type, h: Header) Writer.Error!void {
     // The messages, each with its struct.
     inline for (comptime compile.tagNames(M.Action)) |action| {
         const name = comptime ident(action);
-        const payloads = comptime payloadsOf(d, action);
         const begin = "static inline void $p_send_" ++ name;
         const call = "    $p_send(core, revision, view_id, $P_ACTION_" ++ name;
         const args = "($p_core *core, uint64_t revision, $p_view_id view_id";
-        if (payloads.none) {
-            try h.fixed("/* Sends " ++ action ++ ", where it takes no payload. */\n" ++ begin ++ args ++ ") {\n" ++
-                call ++ ", NULL);\n}\n\n");
-        }
-        inline for (payloads.types) |P| {
-            const suffix = comptime if (sendNamedByType(payloads)) "_" ++ cName(P) else "";
-            const payload = comptime "$p_" ++ cName(P);
-            try h.fixed("/* Sends " ++ action ++ " with its payload, where it is a " ++ payload ++ ". */\n" ++
-                begin ++ suffix ++ args ++ ", const " ++ payload ++ " *payload) {\n" ++
+        if (comptime pointer(S, M.PayloadOf(@field(M.Action, action)))) |payload| {
+            try h.fixed("/* Sends " ++ action ++ " with its payload. */\n" ++
+                begin ++ args ++ ", const " ++ payload ++ " *payload) {\n" ++
                 call ++ ", payload);\n}\n\n");
-        }
+        } else try h.fixed("/* Sends " ++ action ++ ", which takes no payload. */\n" ++ begin ++ args ++ ") {\n" ++
+            call ++ ", NULL);\n}\n\n");
     }
     inline for (d.forms) |f| {
         const form = comptime ident(@tagName(f.name));
-        const fields_type = comptime "$p_" ++ cName(f.type);
+        const fields_type = comptime "$p_" ++ cName(S, f.type);
         inline for (@typeInfo(f.type).@"struct".field_names) |field| {
             const shape = comptime cabi.shapeOf(f.type, field);
             const B = compile.Bare(@FieldType(f.type, field));
             const value: struct { []const u8, []const u8 } = comptime switch (shape) {
                 .optional => if (@typeInfo(B) == .@"struct")
-                    .{ "const " ++ cType(B) ++ " *value", "    fields." ++ field ++ " = *value;\n" }
+                    .{ "const " ++ cType(S, B) ++ " *value", "    fields." ++ field ++ " = *value;\n" }
                 else
-                    .{ declared(B) ++ "value", "    fields." ++ field ++ " = value;\n" },
+                    .{ declared(S, B) ++ "value", "    fields." ++ field ++ " = value;\n" },
                 .optional_list => blk: {
                     const Item = cabi.Pointee(f.type, field);
                     const pointer_to = if (Item == []const u8) "const *" else "*";
                     break :blk .{
-                        "const " ++ cType(Item) ++ spaced(cType(Item)) ++ pointer_to ++ "value, size_t value_len",
+                        "const " ++ cType(S, Item) ++ spaced(cType(S, Item)) ++ pointer_to ++ "value, size_t value_len",
                         "    fields." ++ field ++ " = value;\n    fields." ++ field ++ "_len = value_len;\n",
                     };
                 },
                 .box => .{
-                    "const " ++ cType(cabi.Pointee(f.type, field)) ++ " *value",
+                    "const " ++ cType(S, cabi.Pointee(f.type, field)) ++ " *value",
                     "    fields." ++ field ++ " = value;\n",
                 },
                 .plain, .list => unreachable, // the field of a form is `?T`
@@ -385,7 +388,7 @@ fn typedFunctions(comptime M: type, h: Header) Writer.Error!void {
     }
     inline for (d.operations) |o| {
         const name = comptime ident(@tagName(o.name));
-        if (comptime pointer(o.result)) |P| try h.fixed(
+        if (comptime pointer(S, o.result)) |P| try h.fixed(
             "/* Resolves an effect of " ++ @tagName(o.name) ++ " with its result. */\n" ++
                 "static inline void $p_resolve_" ++ name ++
                 "($p_core *core, uint64_t request_id, const " ++ P ++ " *result) {\n" ++
@@ -395,7 +398,7 @@ fn typedFunctions(comptime M: type, h: Header) Writer.Error!void {
     }
     inline for (d.notifications) |n| {
         const name = comptime ident(@tagName(n.name));
-        if (comptime pointer(n.type)) |P| {
+        if (comptime pointer(S, n.type)) |P| {
             try h.fixed("/* Sends the notification " ++ @tagName(n.name) ++ ". */\n" ++
                 "static inline void $p_notify_" ++ name ++ "($p_core *core, const " ++ P ++ " *data) {\n" ++
                 "    $p_notify(core, $P_NOTIFICATION_" ++ name ++ ", data);\n}\n\n");
@@ -425,46 +428,21 @@ fn namesOfKind(comptime M: type, comptime kind: []const u8) []const []const u8 {
     unreachable;
 }
 
-/// The payloads of an action: the types it names in the views and the
-/// global actions, each once, and whether it takes none somewhere. A payload
-/// without fields is passed as nothing, so it is none.
-const Payloads = struct { types: []const type = &.{}, none: bool = false };
-
-fn payloadsOf(comptime d: def.Machine, comptime action: []const u8) Payloads {
-    var out: Payloads = .{};
-    var lists: []const []const def.Action = &.{d.global};
-    for (d.views) |v| lists = lists ++ .{v.actions};
-    for (lists) |list| for (list) |a| {
-        if (!std.mem.eql(u8, @tagName(a.name), action)) continue;
-        const P: ?type = a.payload;
-        if (pointer(P) == null) {
-            out.none = true;
-        } else if (std.mem.indexOfScalar(type, out.types, P.?) == null) out.types = out.types ++ .{P.?};
-    };
-    return out;
-}
-
-/// Is a send of the action named by its payload's type too? So it is when
-/// the action has more than one send.
-fn sendNamedByType(comptime payloads: Payloads) bool {
-    return payloads.types.len + @intFromBool(payloads.none) > 1;
-}
-
 /// The C type a `const void *` of `T` points to, with `$p` for the prefix,
 /// or null where nothing is passed: no type, or a struct without fields.
-fn pointer(comptime T: ?type) ?[]const u8 {
+fn pointer(comptime S: type, comptime T: ?type) ?[]const u8 {
     const t = T orelse return null;
     return switch (@typeInfo(t)) {
         .void => null,
-        .@"struct" => |s| if (s.field_names.len == 0) null else "$p_" ++ cName(t),
-        .@"enum" => "$p_" ++ cName(t),
+        .@"struct" => |s| if (s.field_names.len == 0) null else "$p_" ++ cName(S, t),
+        .@"enum" => "$p_" ++ cName(S, t),
         else => @compileError("a value of the ABI is a struct or an enum, not a " ++ @typeName(t)),
     };
 }
 
 /// What a `const void *` of `T` points to, for a note.
-fn pointee(comptime T: ?type) []const u8 {
-    const p = pointer(T) orelse return "NULL";
+fn pointee(comptime S: type, comptime T: ?type) []const u8 {
+    const p = pointer(S, T) orelse return "NULL";
     return if (@typeInfo(T.?) == .@"enum") p ++ ", an enum" else p;
 }
 
@@ -474,58 +452,67 @@ fn plain(comptime names: []const []const u8) []const Id {
     return out;
 }
 
-fn noted(comptime names: []const []const u8, comptime types: []const type, comptime what: []const u8) []const Id {
+fn noted(
+    comptime S: type,
+    comptime names: []const []const u8,
+    comptime types: []const type,
+    comptime what: []const u8,
+) []const Id {
     var out: []const Id = &.{};
-    for (names, 0..) |name, i| out = out ++ .{Id{ .name = name, .note = what ++ ": " ++ pointee(types[i]) }};
+    for (names, 0..) |name, i| out = out ++ .{Id{ .name = name, .note = what ++ ": " ++ pointee(S, types[i]) }};
     return out;
 }
 
 fn viewNotes(comptime d: anytype) []const Id {
+    const S = SettingsOf(d);
     var out: []const Id = &.{};
     for (d.views) |v| out = out ++ .{Id{
         .name = @tagName(v.name),
-        .note = "params: " ++ pointee(v.params) ++ "; view model: " ++ pointee(v.view_model),
+        .note = "params: " ++ pointee(S, v.params) ++ "; view model: " ++ pointee(S, v.view_model),
     }};
     return out;
 }
 
 fn opNotes(comptime M: type) []const Id {
+    const S = SettingsOf(M.definition);
     const d = M.definition;
     var out: []const Id = &.{};
     for (d.operations) |o| out = out ++ .{Id{
         .name = @tagName(o.name),
-        .note = "payload: " ++ pointee(o.request) ++ "; subject: " ++ pointee(if (o.subject) d.subject else null) ++
-            "; result: " ++ pointee(o.result),
+        .note = "payload: " ++ pointee(S, o.request) ++
+            "; subject: " ++ pointee(S, if (o.subject) d.subject else null) ++
+            "; result: " ++ pointee(S, o.result),
     }};
     return out;
 }
 
 fn errorNotes(comptime M: type) []const Id {
+    const S = SettingsOf(M.definition);
     var out: []const Id = &.{};
     for (compile.tagNames(M.Error)) |name| out = out ++ .{Id{
         .name = name,
-        .note = "data: " ++ (if (@hasField(M.Failure, name)) pointee(@FieldType(M.Failure, name)) else "NULL"),
+        .note = "data: " ++ (if (@hasField(M.Failure, name)) pointee(S, @FieldType(M.Failure, name)) else "NULL"),
     }};
     return out;
 }
 
 /// The C type of `T` where a field or a parameter of it is declared, with
 /// `$p` for the prefix.
-fn cType(comptime T: type) []const u8 {
+fn cType(comptime S: type, comptime T: type) []const u8 {
     if (T == []const u8) return "char *";
     return switch (@typeInfo(T)) {
         .bool => "uint8_t",
         .int => |i| std.fmt.comptimePrint("{s}int{d}_t", .{ if (i.signedness == .unsigned) "u" else "", i.bits }),
         .float => |f| if (f.bits == 32) "float" else "double",
-        .@"enum", .@"struct" => "$p_" ++ cName(T),
+        .@"enum", .@"struct" => "$p_" ++ cName(S, T),
         else => unreachable, // `write` refused it (`cabi.requireLayouts`)
     };
 }
 
 /// A field or a parameter of the type `T`, up to its name.
-fn declared(comptime T: type) []const u8 {
+fn declared(comptime S: type, comptime T: type) []const u8 {
     if (T == []const u8) return "const char *";
-    return cType(T) ++ " ";
+    return cType(S, T) ++ " ";
 }
 
 /// What follows a C type before a name: nothing after a `*`, else a space.
@@ -571,8 +558,16 @@ fn visit(comptime T: type, comptime types: *Types, comptime seen: *[]const type)
     }
 }
 
-/// The C name of the type `T`, without the prefix.
-fn cName(comptime T: type) []const u8 {
+/// The type of the settings of the machine `d`, `void` for none.
+fn SettingsOf(comptime d: anytype) type {
+    return d.settings orelse void;
+}
+
+/// The C name of the type `T`, without the prefix, where `S` is the type of
+/// the settings, `void` for none: `settings` for that one, whatever it is
+/// called in Zig.
+fn cName(comptime S: type, comptime T: type) []const u8 {
+    if (S == T) return "settings";
     return ident(compile.shortName(T));
 }
 
@@ -594,6 +589,7 @@ fn upperOf(comptime text: []const u8) []const u8 {
 /// Fails the compilation if two things of the header need the same C name,
 /// or a field is called as a word C reserves.
 fn checkNames(comptime M: type, comptime types: Types) void {
+    const S = SettingsOf(M.definition);
     @setEvalBranchQuota(100_000_000);
     const d = M.definition;
     // Names that follow the prefix as it is, and those that follow it in capitals.
@@ -607,12 +603,12 @@ fn checkNames(comptime M: type, comptime types: Types) void {
         for (namesOfKind(M, kind)) |name| upper.add(upperOf(kind) ++ "_" ++ ident(name), "the " ++ kind ++ " " ++ name);
     }
     for (types.enums) |T| {
-        lower.add(cName(T), "the type " ++ @typeName(T));
+        lower.add(cName(S, T), "the type " ++ @typeName(T));
         for (@typeInfo(T).@"enum".field_names) |case|
-            upper.add(cName(T) ++ "_" ++ ident(case), "the type " ++ @typeName(T));
+            upper.add(cName(S, T) ++ "_" ++ ident(case), "the type " ++ @typeName(T));
     }
     for (types.structs) |T| {
-        lower.add(cName(T), "the type " ++ @typeName(T));
+        lower.add(cName(S, T), "the type " ++ @typeName(T));
         for (@typeInfo(T).@"struct".field_names) |name| {
             if (!isFieldName(name)) @compileError(@typeName(T) ++ "." ++ name ++ ": the field has no C name");
         }
@@ -620,12 +616,12 @@ fn checkNames(comptime M: type, comptime types: Types) void {
     // The typed functions.
     for (d.views) |v| {
         const of = "the view " ++ @tagName(v.name);
-        if (pointer(v.view_model) != null) lower.add("shown_" ++ ident(@tagName(v.name)), of);
-        if (pointer(v.params) != null) lower.add("params_" ++ ident(@tagName(v.name)), of);
+        if (pointer(S, v.view_model) != null) lower.add("shown_" ++ ident(@tagName(v.name)), of);
+        if (pointer(S, v.params) != null) lower.add("params_" ++ ident(@tagName(v.name)), of);
     }
     for (d.forms) |f| {
         const of = "the form " ++ @tagName(f.name);
-        if (pointer(f.type) != null) lower.add("form_" ++ ident(@tagName(f.name)), of);
+        if (pointer(S, f.type) != null) lower.add("form_" ++ ident(@tagName(f.name)), of);
         for (@typeInfo(f.type).@"struct".field_names) |field| {
             lower.add("edit_" ++ ident(@tagName(f.name)) ++ "_" ++ ident(field), of);
             upper.add("FIELD_" ++ ident(@tagName(f.name)) ++ "_" ++ ident(field), of);
@@ -633,19 +629,14 @@ fn checkNames(comptime M: type, comptime types: Types) void {
     }
     for (d.operations) |o| {
         const of = "the operation " ++ @tagName(o.name);
-        if (pointer(o.request) != null) lower.add("effect_" ++ ident(@tagName(o.name)), of);
-        if (pointer(o.result) != null) lower.add("resolve_" ++ ident(@tagName(o.name)), of);
+        if (pointer(S, o.request) != null) lower.add("effect_" ++ ident(@tagName(o.name)), of);
+        if (pointer(S, o.result) != null) lower.add("resolve_" ++ ident(@tagName(o.name)), of);
     }
-    if (pointer(d.subject) != null) lower.add("effect_subject", "the subject");
+    if (pointer(S, d.subject) != null) lower.add("effect_subject", "the subject");
     for (compile.tagNames(M.List)) |list| {
-        if (pointer(@FieldType(M.Item, list)) != null) lower.add("items_" ++ ident(list), "the list " ++ list);
+        if (pointer(S, @FieldType(M.Item, list)) != null) lower.add("items_" ++ ident(list), "the list " ++ list);
     }
-    for (compile.tagNames(M.Action)) |action| {
-        const payloads = payloadsOf(d, action);
-        if (payloads.none or !sendNamedByType(payloads)) lower.add("send_" ++ ident(action), "the action " ++ action);
-        if (sendNamedByType(payloads)) for (payloads.types) |P|
-            lower.add("send_" ++ ident(action) ++ "_" ++ cName(P), "the action " ++ action);
-    }
+    for (compile.tagNames(M.Action)) |action| lower.add("send_" ++ ident(action), "the action " ++ action);
     for (d.notifications) |n| lower.add("notify_" ++ ident(@tagName(n.name)), "the notification " ++ @tagName(n.name));
 }
 
@@ -864,15 +855,16 @@ const fixed_functions =
     \\void $p_destroy($p_core *core);
     \\
     \\/* Passes the callbacks and their context, and begins the session.
-    \\ * `on_effect` may be NULL: a shell effect then fails as Internal. No
-    \\ * function but $p_destroy may be called before it returns. A second
-    \\ * $p_start keeps the callbacks of the first. */
+    \\ * `on_effect` may be NULL: a shell effect then fails as Internal. A
+    \\ * second $p_start keeps the callbacks of the first. */
     \\void $p_start($p_core *core, $p_event_fn on_event, $p_effect_fn on_effect, void *ctx);
     \\
-    \\/* Messages: queued for the core thread; they return at once. */
+    \\/* Messages: queued for the core thread; they return at once. Before
+    \\ * $p_start each returns at once and queues nothing: the message is
+    \\ * dropped, and no event ever answers it. $p_slice then returns NULL. */
     \\/* `revision` and `view_id` are those of the $p_shown the user acted on.
-    \\ * `view_id` and `action` say what `payload` points to; `view_id` is used
-    \\ * for nothing else. */
+    \\ * `action` says what `payload` points to: the action has one payload
+    \\ * type. `view_id` is used for nothing else. */
     \\void $p_send($p_core *core, uint64_t revision, $p_view_id view_id, $p_action_id action, const void *payload);
     \\/* `form` says what `fields` points to. */
     \\void $p_edit($p_core *core, uint64_t revision, $p_form_id form, const void *fields);
@@ -885,7 +877,7 @@ const fixed_functions =
     \\/* Queries: answered by the core thread; not from inside a callback. */
     \\/* A window of a long list of the view shown at `revision`, the caller's
     \\ * until $p_release_window. NULL if the revision is stale, the view has no
-    \\ * such list, or it is called from inside a callback. */
+    \\ * such list, or it is called from inside a callback or before $p_start. */
     \\$p_window *$p_slice($p_core *core, uint64_t revision, $p_list_id list, uint32_t offset, uint32_t limit);
     \\
     \\/* Give back what a callback was passed and what $p_slice returned; from

@@ -193,65 +193,56 @@ pub fn Host(comptime M: type) type {
             }
         };
 
-        /// A job for a test that runs an executor itself, without a host. It
-        /// keeps the progress the executor reports, and everything is
-        /// allocated in the arena it is created in.
-        pub const TestJob = struct {
-            job: Job,
-            /// What the executor reported, in order.
-            reported: std.ArrayList(M.Progress) = .empty,
+        /// A job of the operation `op` for a test that runs an executor
+        /// itself, without a host. It keeps the progress the executor reports,
+        /// and everything is allocated in the arena it is created in.
+        pub fn TestJob(comptime op: M.Operation) type {
+            return struct {
+                const Test = @This();
 
-            /// A job of `op` with copies of `request` and `subject`.
-            pub fn create(
-                arena: Allocator,
-                io: Io,
-                comptime op: M.Operation,
-                request: M.RequestOf(op),
-                subject: ?M.Subject,
-            ) *TestJob {
-                const tj = must(arena.create(TestJob));
-                tj.* = .{ .job = .{
-                    .id = 1,
-                    .op = op,
-                    .payload = typed.clone(arena, @unionInit(M.Request, @tagName(op), request)),
-                    .subject = typed.clone(arena, subject),
-                    .arena = arena,
-                    .io = io,
-                    .reporter = .{ .ptr = tj, .progress = record },
-                } };
-                return tj;
-            }
+                job: Job,
+                /// What the executor reported, in order.
+                reported: std.ArrayList(M.ProgressOf(op)) = .empty,
 
-            /// Runs `executor` on the job: the result of its operation, or
-            /// `error.OpFailed` with the error in `job.failure`.
-            pub fn run(tj: *TestJob, comptime op: M.Operation, executor: Executor) error{OpFailed}!M.ResultOf(op) {
-                std.debug.assert(tj.job.op == op);
-                switch (executor.run(&tj.job)) {
-                    .result => |result| return @field(result, @tagName(op)),
-                    .failure => |failure| {
-                        tj.job.failure = failure;
-                        return error.OpFailed;
-                    },
+                /// A job with copies of `request` and `subject`.
+                pub fn create(arena: Allocator, io: Io, request: M.RequestOf(op), subject: ?M.Subject) *Test {
+                    const tj = must(arena.create(Test));
+                    tj.* = .{ .job = .{
+                        .id = 1,
+                        .op = op,
+                        .payload = typed.clone(arena, @unionInit(M.Request, @tagName(op), request)),
+                        .subject = typed.clone(arena, subject),
+                        .arena = arena,
+                        .io = io,
+                        .reporter = .{ .ptr = tj, .progress = record },
+                    } };
+                    return tj;
                 }
-            }
 
-            /// Marks the job as cancelled and tells `executor`, as a host does.
-            pub fn cancel(tj: *TestJob, executor: ?Executor) void {
-                tj.job.cancelWith(executor);
-            }
+                /// Runs `executor` on the job: the result of `op`, or
+                /// `error.OpFailed` with the error in `job.failure`.
+                pub fn run(tj: *Test, executor: Executor) error{OpFailed}!M.ResultOf(op) {
+                    switch (executor.run(&tj.job)) {
+                        .result => |result| return @field(result, @tagName(op)),
+                        .failure => |failure| {
+                            tj.job.failure = failure;
+                            return error.OpFailed;
+                        },
+                    }
+                }
 
-            /// The progress reported, each the case of `op`.
-            pub fn progressOf(tj: *const TestJob, comptime op: M.Operation) []const M.ProgressOf(op) {
-                const out = must(tj.job.arena.alloc(M.ProgressOf(op), tj.reported.items.len));
-                for (out, tj.reported.items) |*to, data| to.* = @field(data, @tagName(op));
-                return out;
-            }
+                /// Marks the job as cancelled and tells `executor`, as a host does.
+                pub fn cancel(tj: *Test, executor: ?Executor) void {
+                    tj.job.cancelWith(executor);
+                }
 
-            fn record(ptr: ?*anyopaque, job: *Job, data: M.Progress) void {
-                const tj: *TestJob = @ptrCast(@alignCast(ptr.?));
-                must(tj.reported.append(job.arena, typed.clone(job.arena, data)));
-            }
-        };
+                fn record(ptr: ?*anyopaque, job: *Job, data: M.Progress) void {
+                    const tj: *Test = @ptrCast(@alignCast(ptr.?));
+                    const of_op = @field(data, @tagName(op));
+                    must(tj.reported.append(job.arena, typed.clone(job.arena, of_op)));
+                }
+            };
+        }
 
         /// Runs requests. `run` is called on a worker thread and may block.
         /// `cancel` is called from another thread while `run` is running, at
@@ -270,30 +261,77 @@ pub fn Host(comptime M: type) type {
                 return e.vtable.run(e.ptr, job);
             }
 
-            /// Wraps a pointer to an implementation of the operation `op`. It
-            /// declares `run(comptime op: M.Operation, job: *Job, request:
-            /// M.RequestOf(op)) !M.ResultOf(op)`, which may serve many
-            /// operations, or `run(job: *Job, request: M.RequestOf(op))
-            /// !M.ResultOf(op)` for this one; a type is `void` where the
-            /// operation declares none. It may declare `cancel(job: *Job)
-            /// void`. An error from `run` is the error `Internal` of the
-            /// operation; `error.Canceled` is the error `Cancelled`, and the
-            /// error of `job.fail` the error it was given. Routed to another
-            /// operation, it fails the request as `Internal`.
+            /// Wraps a pointer to an implementation of the one operation `op`.
+            /// It declares `run(job: *Job, request: M.RequestOf(op))
+            /// !M.ResultOf(op)`; a type is `void` where the operation declares
+            /// none. An implementation of many operations is routed with
+            /// `routesOf`. It may declare `cancel(job: *Job) void`. An error
+            /// from `run` is the error `Internal` of the operation;
+            /// `error.Canceled` is the error `Cancelled`, and the error of
+            /// `job.fail` the error it was given. Routed to another operation,
+            /// it fails the request as `Internal`.
             pub fn typed(comptime op: M.Operation, impl: anytype) Executor {
                 const T = @typeInfo(@TypeOf(impl)).pointer.child;
+                comptime requireRun(T, .one, op);
+                return wrap(op, T, impl, struct {
+                    fn run(i: *T, job: *Job, request: M.RequestOf(op)) anyerror!M.ResultOf(op) {
+                        return i.run(job, request);
+                    }
+                }.run);
+            }
+
+            /// The executor of `op` for an implementation of many, whose
+            /// `run(comptime op: M.Operation, job: *Job, request: M.RequestOf(op))
+            /// !M.ResultOf(op)` takes the operation (`routesOf`).
+            fn ofMany(comptime op: M.Operation, impl: anytype) Executor {
+                const T = @typeInfo(@TypeOf(impl)).pointer.child;
+                comptime requireRun(T, .many, op);
+                return wrap(op, T, impl, struct {
+                    fn run(i: *T, job: *Job, request: M.RequestOf(op)) anyerror!M.ResultOf(op) {
+                        return i.run(op, job, request);
+                    }
+                }.run);
+            }
+
+            const Form = enum { one, many };
+
+            /// Fails the compilation unless `T.run` is of the form `form`. The
+            /// form is told by the type of its first parameter after the
+            /// implementation: the job, or the operation.
+            fn requireRun(comptime T: type, comptime form: Form, comptime op: M.Operation) void {
+                const one = "run(job: *Job, request: M.RequestOf(op)) !M.ResultOf(op)";
+                const many = "run(comptime op: M.Operation, job: *Job, request: M.RequestOf(op)) !M.ResultOf(op)";
+                const wanted = switch (form) {
+                    .one => "Executor.typed(." ++ @tagName(op) ++ ", impl) serves one operation: " ++
+                        @typeName(T) ++ " needs " ++ one ++ "; one that serves many is routed with routesOf",
+                    .many => "routesOf serves many operations: " ++ @typeName(T) ++ " needs " ++ many ++
+                        "; one that serves one is routed with Executor.typed",
+                };
+                if (!@hasDecl(T, "run")) @compileError(wanted);
+                const params = @typeInfo(@TypeOf(T.run)).@"fn".param_types;
+                const first: ?type = if (params.len > 1) params[1] else null;
+                const fits = switch (form) {
+                    .one => first == *Job,
+                    .many => first == M.Operation,
+                };
+                if (!fits) @compileError(wanted);
+            }
+
+            fn wrap(
+                comptime op: M.Operation,
+                comptime T: type,
+                impl: *T,
+                comptime call: fn (*T, *Job, M.RequestOf(op)) anyerror!M.ResultOf(op),
+            ) Executor {
                 const name = @tagName(op);
-                const many = @typeInfo(@TypeOf(T.run)).@"fn".param_types.len == 4;
                 const Wrap = struct {
                     fn runJob(p: *anyopaque, job: *Job) Outcome {
                         if (job.op != op) return .{ .failure = .{
                             .name = .Internal,
                             .cause = "the executor of " ++ name ++ " was routed to another operation",
                         } };
-                        const impl_ptr = implOf(T, p);
                         const request = @field(job.payload, name);
-                        const ran = if (many) impl_ptr.run(op, job, request) else impl_ptr.run(job, request);
-                        const result = ran catch |e| return job.failed(e);
+                        const result = call(implOf(T, p), job, request) catch |e| return job.failed(e);
                         return .{ .result = @unionInit(M.Result, name, result) };
                     }
                     const vtable: VTable = .{ .run = runJob, .cancel = cancelOf(T) };
@@ -314,14 +352,16 @@ pub fn Host(comptime M: type) type {
             }
         };
 
-        /// A route for each operation of `ops` to `impl`, whose `run` takes the
-        /// operation (`Executor.typed`). An operation listed twice doesn't compile.
+        /// A route for each operation of `ops` to `impl`, an implementation of
+        /// many operations, whose `run(comptime op, job, request)` takes the
+        /// operation; otherwise as `Executor.typed`. An operation listed twice,
+        /// and an implementation of the form of one operation, don't compile.
         pub fn routesOf(comptime ops: []const M.Operation, impl: anytype) [ops.len]Route {
             comptime for (ops, 0..) |op, i| for (ops[0..i]) |earlier| {
                 if (op == earlier) @compileError(@tagName(op) ++ " is listed twice");
             };
             var out: [ops.len]Route = undefined;
-            inline for (ops, &out) |op, *route| route.* = .{ .op = op, .executor = .typed(op, impl) };
+            inline for (ops, &out) |op, *route| route.* = .{ .op = op, .executor = Executor.ofMany(op, impl) };
             return out;
         }
 

@@ -196,7 +196,8 @@ For each view opened or closed the runtime calls the app core's `on_open(view, p
 - `valid_form`: `true` means the action also needs the form of this view to be valid: no field
   has an error (section 8)
 - `payload`: The type of the action's payload, a struct. Without `payload`, the action takes no
-  payload
+  payload. An action of one name takes one payload type, or none, in every view and among the
+  global actions (section 9)
 - `params`: Constants added to the action's context (section 3.2), e.g.
   `.of(.{ .format = .pdf })`. Lets two actions share a dialog. A constant sets its param to a
   value; it is never null
@@ -217,9 +218,9 @@ check, `Runtime.is_available(action)`, or read `actions` from the `Shown` event.
 1. The action is rejected, and nothing happens, if it isn't available or the payload isn't a
    value of its type. The result is a `Rejected` event that gives the reason (section 10). In
    the Zig library a payload of the wrong type doesn't compile: `send` takes the action at
-   compile time and the payload as `M.PayloadOf(action)`, the type the action names, or a
-   union of the types it takes in its views if they differ; only which case fits the view is
-   checked when it is sent. A driver that gets the action at run time uses `sendAny`.
+   compile time and the payload as `M.PayloadOf(action)`, the one type the action names, `void`
+   for none. A driver that gets the action at run time uses `sendAny`, which checks the payload
+   against the action, not against the view.
 2. Otherwise the current error is cleared, the action's context is made (section 3.2), and the
    runtime resolves `do` until a view is shown, the session ends, or the machine fails.
 
@@ -348,7 +349,7 @@ state, the top view, the action's context, the current action's payload and the 
 ```
 
 The runtime is pure, so it doesn't run operations itself. When it reaches one, it builds a
-call (the operation, the user's action, its payload, the operation's params, the form the
+call (the operation, the user's action with its payload, the operation's params, the form the
 action submitted, and the view stack) and hands it to the app core. The app core turns it into **one effect request**, or
 into none:
 - **One request.** Whoever drives the runtime runs it and reports back with `resolve(id, …)`.
@@ -539,8 +540,8 @@ the function.
 - A view without a params type has `void` params.
 - A global action's condition gets the params of whichever view is on top, as the union
   `ViewParams`; it switches on the view.
-- A route's condition gets the payload as the union `Payload`, since an action's payload type
-  can differ by view; it switches on the type.
+- A route's condition gets the payload as the union `Payload`, since a route is reached from
+  actions of different payload types; it switches on the type.
 - A name the namespace doesn't declare, a condition that takes more than it may read where it
   stands, and one that reads what isn't there are compile errors.
 
@@ -622,6 +623,8 @@ such as `views.Home.actions.open: reaches Item without its required params: id`:
 - A target, a task's `op`, a view's `form` or a condition is not defined.
 - A view, a route or an operation is defined twice, or a task has the name of one of them; an
   action is defined twice in one view.
+- An action of one name takes different payload types in two places, or a payload in one and
+  none in another (section 3.1).
 - Two params or payload fields of the same name have different types, other than `?` (section
   3.2). Two lists of the same name have different item types (section 3.4). Two payload types
   have the same name.
@@ -719,7 +722,8 @@ The runtime has this API:
 Every message returns an event; none returns an error.
 
 **Outside a session.** A message before `start` is a bug in the caller, and so is an action or
-a task after `quit`: both are `Rejected` as `not_running`. After `quit`, `notify`, `refresh`,
+a task after `quit`: both are `Rejected` as `not_running`. Over the C ABI a message before
+`start` never reaches the runtime: it is dropped where it is sent, and no event answers it. After `quit`, `notify`, `refresh`,
 `edit`, `progress`, `resolve` and `cancel` return `Finished` and call no hook. `slice` returns
 nothing outside a session.
 
@@ -748,10 +752,13 @@ Calls and requests:
   only the first operation the action runs has it), and, once the request is made, the request
   and its subject (`call.request`, `call.subject`). Ids grow, so of two requests the one with
   the greater id is newer.
-- `call.action` is the action that led to the call, one of those that can reach the
-  operation: the checks follow targets from each action as the runtime does (section 9), and
-  the type of `call.action` has just those, with none for a call on the way from `start` or of
-  a task if the operation can run so. An app core handles each of them without a default.
+- `call.action` is the action that led to the call with its payload, one of those that can
+  reach the operation: the checks follow targets from each action as the runtime does (section
+  9), and the type of `call.action` is a union of just those, each case holding the payload of
+  its action (`void` for none), with none for a call on the way from `start` or of a task if
+  the operation can run so. An app core handles each of them without a default, and reads a
+  payload where it switches on the action. The fields of the payload are also in the context,
+  and so in the params of the call where the operation declares them (section 3.2).
 - Every call that `prepare` built a request for ends in one `apply` or `apply_error`, or in an
   `apply` that refuses the result followed by `apply_error` with the error it refused it with.
   A concurrent request that a newer one replaced ends with the error `Superseded`.

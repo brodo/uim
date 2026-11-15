@@ -116,7 +116,7 @@ pub const machine: uim.Machine = .{
             .view_model = Model,
             .actions = &.{
                 .{ .name = .close, .do = .back },
-                .{ .name = .pick, .do = .back, .payload = Sure },
+                .{ .name = .confirm, .do = .back, .payload = Sure },
             },
         },
         .{

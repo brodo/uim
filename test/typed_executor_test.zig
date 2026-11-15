@@ -85,9 +85,9 @@ const Core = struct {
     }
 
     pub fn prepare(_: *Core, _: Allocator, comptime op: g.Operation, call: Rt.Call(op)) Rt.Prepared(op) {
-        // The fields of the payload's case, by name.
+        // The fields of the action's payload, by name.
         var fields: g.Context = .{};
-        uim.typed.merge(&fields, call.payload);
+        uim.typed.merge(&fields, call.action);
         return .{ .request = uim.typed.pick(g.RequestOf(op), fields).? };
     }
 
@@ -235,14 +235,14 @@ test "a typed executor gets its request as a struct and returns a struct" {
     const f = try Fixture.create();
     defer f.destroy();
     const items: []const t.Item = &.{ .{ .name = "a", .tags = &.{"x"} }, .{ .name = "b", .tags = &.{}, .size = 2 } };
-    try expectEqualStrings("Home", try f.run(.pick, .{ .Pick = .{ .count = 3, .mode = .very_slow, .items = items } }));
+    try expectEqualStrings("Home", try f.run(.pick, .{ .count = 3, .mode = .very_slow, .items = items }));
     const found = f.core.last.?.@"Op.Pick";
     try expectEqual(6, found.total);
     try expectEqual(.slow, found.mode.?);
     try expectEqualStrings("x", found.items[0].tags[0]);
     try expectEqual(2, found.items[1].size.?);
 
-    try expectEqualStrings("Home", try f.run(.pick, .{ .Pick = .{ .count = 1, .note = "n" } }));
+    try expectEqualStrings("Home", try f.run(.pick, .{ .count = 1, .note = "n" }));
     const empty = f.core.last.?.@"Op.Pick";
     try expectEqual(.{ 0, 0, null }, .{ empty.items.len, empty.total, empty.mode });
 }
@@ -275,11 +275,11 @@ test "a typed error carries its data struct; an error without declared data has 
     defer f.destroy();
     try expectEqualStrings(
         "Err: Pick.Conflict, it moved",
-        try f.run(.pick, .{ .Pick = .{ .count = 1, .where = .{ .x = -1, .label = "there" } } }),
+        try f.run(.pick, .{ .count = 1, .where = .{ .x = -1, .label = "there" } }),
     );
     try expectEqualStrings("there", f.core.data.?.@"Pick.Conflict".path);
     try expectEqualStrings("Home", try f.run(.close, {}));
-    try expectEqualStrings("Err: Pick.Gone, nothing to pick", try f.run(.pick, .{ .Pick = .{ .count = 1, .flag = true } }));
+    try expectEqualStrings("Err: Pick.Gone, nothing to pick", try f.run(.pick, .{ .count = 1, .flag = true }));
     try expectEqual(null, f.core.data);
 }
 

@@ -4,9 +4,10 @@
 //! the first one, with where it is and what is wrong; `Compiled` makes it a
 //! compile error:
 //!
-//! 1. The parts fit: names are defined once, the conditions the machine
-//!    names exist, the fields of a form may each be left out, `then` follows an
-//!    operation, a view can be left, and a `requires` leads to a view.
+//! 1. The parts fit: names are defined once, an action has one payload type,
+//!    the conditions the machine names exist, the fields of a form may each be
+//!    left out, `then` follows an operation, a view can be left, and a
+//!    `requires` leads to a view.
 //! 2. Every view, route and operation can be reached from `start` or a task.
 //! 3. A detached operation doesn't continue with a blocking or detached one,
 //!    and its error routes don't close a view.
@@ -81,6 +82,7 @@ fn Checker(comptime Context: type) type {
             }
 
             if (c.actions("global", d.global, false, true)) |p| return p;
+            if (payloads(d)) |p| return p;
             for (d.views) |v| {
                 const at = "views." ++ @tagName(v.name);
                 if (v.kind != .main and v.actions.len == 0 and !(v.global and d.global.len != 0))
@@ -143,6 +145,41 @@ fn Checker(comptime Context: type) type {
                     return say(here, "\"then\" needs a \"do\" that is an operation", .{});
             }
             return null;
+        }
+
+        /// An action of one name takes one payload type, or none, wherever
+        /// it is declared.
+        fn payloads(comptime d: def.Machine) ?[]const u8 {
+            var names: []const []const u8 = &.{};
+            var types: []const ?type = &.{};
+            var places: []const []const u8 = &.{};
+            var lists: []const []const def.Action = &.{d.global};
+            var ats: []const []const u8 = &.{"global"};
+            for (d.views) |v| {
+                lists = lists ++ .{v.actions};
+                ats = ats ++ .{"views." ++ @tagName(v.name)};
+            }
+            for (lists, ats) |list, at| for (list) |a| {
+                const here = at ++ ".actions." ++ @tagName(a.name);
+                for (names, types, places) |name, T, there| {
+                    if (!std.mem.eql(u8, name, @tagName(a.name))) continue;
+                    if (T != a.payload) return say(
+                        here,
+                        "the action takes {s}, but {s} in {s}; an action has one payload type in the whole machine",
+                        .{ payloadName(a.payload), payloadName(T), there },
+                    );
+                    break;
+                } else {
+                    names = names ++ .{@tagName(a.name)};
+                    types = types ++ .{a.payload};
+                    places = places ++ .{here};
+                }
+            };
+            return null;
+        }
+
+        fn payloadName(comptime T: ?type) []const u8 {
+            return if (T) |P| @typeName(P) else "no payload";
         }
 
         fn condition(comptime c: Self, comptime at: []const u8, comptime name: ?def.Name) ?[]const u8 {

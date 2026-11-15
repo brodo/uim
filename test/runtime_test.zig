@@ -80,6 +80,8 @@ fn World(comptime M: type) type {
         submitted: std.ArrayList([]const u8) = .empty,
         /// How often the live state was built.
         states: usize = 0,
+        /// "action {payload}" of the last call `prepare` got, "-" for one without an action.
+        action: []const u8 = "",
         /// The requests in flight as `state` and `viewModel` saw them last: "id Op.A {progress}".
         state_running: []const []const u8 = &.{},
         view_model_running: []const []const u8 = &.{},
@@ -102,6 +104,7 @@ fn World(comptime M: type) type {
         pub fn prepare(w: *Self, _: Allocator, comptime op: M.Operation, call: R.Call(op)) R.Prepared(op) {
             const form = if (call.form) |f| @tagName(f) else "-";
             must(w.submitted.append(w.a, must(w.a.print("{t} {s}", .{ op, form }))));
+            w.action = actionText(w.a, call.action);
             if (w.prepare_fails) |e| return .{ .fail = e };
             for (w.pure) |p| if (p == op) return .none;
             return .{ .request = if (M.RequestOf(op) == void) {} else .{ .op = @tagName(op) } };
@@ -129,6 +132,19 @@ fn World(comptime M: type) type {
         pub fn subject(w: *Self, _: Allocator, comptime op: M.Operation, call: R.Call(op)) M.Subject {
             w.saw("subject", op, call.request);
             return .{ .repo = w.subject_repo };
+        }
+
+        /// The action of a call and its payload, as text.
+        fn actionText(a: Allocator, action: anytype) []const u8 {
+            const A = @TypeOf(action);
+            if (@typeInfo(A) == .optional) return if (action) |known| actionText(a, known) else "-";
+            if (@typeInfo(A).@"union".field_names.len == 0) unreachable;
+            return switch (action) {
+                inline else => |payload, tag| if (@TypeOf(payload) == void)
+                    @tagName(tag)
+                else
+                    must(a.print("{t} {s}", .{ tag, json(a, payload) })),
+            };
         }
 
         fn saw(w: *Self, hook: []const u8, op: M.Operation, request: anytype) void {
@@ -1383,7 +1399,7 @@ test "the host, the C ABI and the simulator run a machine with nothing but views
     const C = uim.abi.Abi(BareProject);
     inline for (uim.abi.function_names) |name| _ = &@field(C, name);
     var seen: Seen = .{ .io = std.testing.io };
-    const core = C.create(null).?;
+    const core = C.create(null, null).?;
     C.start(core, Seen.onEvent, null, &seen);
     C.send(core, 1, @backingInt(rt_bare.View.Home), @backingInt(rt_bare.Action.open), null);
     C.send(core, 2, @backingInt(rt_bare.View.Dlg), @backingInt(rt_bare.Action.close), null);
@@ -1412,14 +1428,14 @@ test "the host, the C ABI and the simulator run a machine with nothing but views
 
 const Reducers = Session(rt_reducers);
 
-/// The names of the values of the enum `E`.
-fn expectNames(comptime E: type, expected: []const []const u8) !void {
-    try expectStrings(expected, @typeInfo(E).@"enum".field_names);
+/// The names of the cases of the union `U`.
+fn expectNames(comptime U: type, expected: []const []const u8) !void {
+    try expectStrings(expected, @typeInfo(U).@"union".field_names);
 }
 
 test "a call names only the actions that can reach its operation" {
     const R = uim.Runtime(rt_reducers);
-    // Through `then`, an error route and a route, and with the payload of another view.
+    // Through `then`, an error route and a route.
     try expectNames(rt_reducers.ActionOf(.@"Op.Save"), &.{ "save", "retry", "check", "pick" });
     try expectNames(rt_reducers.ActionOf(.@"Op.Load"), &.{ "load", "reload", "retry" });
     try expectNames(rt_reducers.ActionOf(.@"Op.Init"), &.{});
@@ -1430,21 +1446,28 @@ test "a call names only the actions that can reach its operation" {
     try expectEqual(rt_reducers.CallAction(.@"Op.Save"), @FieldType(R.Call(.@"Op.Save"), "action"));
 }
 
-test "an action takes the payload of its type, or a union of the cases its views give it" {
+test "an action has one payload type, and a call holds the payload in the case of its action" {
     try expectEqual(void, rt_reducers.PayloadOf(.save));
     try expectEqual(machines.MaybeN, rt_reducers.PayloadOf(.load));
-    try expectStrings(&.{ "none", "MaybeN" }, @typeInfo(rt_reducers.PayloadOf(.pick)).@"union".field_names);
+    try expectEqual(machines.MaybeN, rt_reducers.PayloadOf(.pick));
+    try expectEqual(machines.MaybeN, @FieldType(rt_reducers.ActionOf(.@"Op.Save"), "pick"));
+    try expectEqual(void, @FieldType(rt_reducers.ActionOf(.@"Op.Save"), "save"));
 
     const s = try Reducers.create();
     defer s.destroy();
     _ = s.rt.start();
     _ = s.rt.takeStarted();
-    try expectEqual(.Pick, (try Reducers.shown(s.send(.pick, .none))).view);
-    // Which case fits the view is checked when it is sent.
-    try expectEqual(.wrong_payload, (try Reducers.rejected(s.send(.pick, .none))).reason);
-    const save = try s.requested(s.send(.pick, .{ .MaybeN = .{ .n = 3 } }));
+    try expectEqual(.Pick, (try Reducers.shown(s.send(.choose, {}))).view);
+    // A payload that arrives at run time is checked against its action.
+    try expectEqual(.wrong_payload, (try Reducers.rejected(s.sendAny(.pick, .none))).reason);
+    const save = try s.requested(s.send(.pick, .{ .n = 3 }));
     try expectEqual(.@"Op.Save", save.call.op);
     try expectEqual(3, save.call.payload.MaybeN.n.?);
+    try expectEqualStrings("pick {\"n\":3}", s.world.action);
+    _ = s.resolveOk(save.call.id, .@"Op.Save");
+    _ = s.send(.home, {});
+    _ = try s.requested(s.send(.save, {}));
+    try expectEqualStrings("save", s.world.action);
 }
 
 test "the hooks after prepare get the request of their call, and a driver reads it by its id" {

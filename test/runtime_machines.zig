@@ -633,7 +633,7 @@ pub const reducers = struct {
                     .{ .name = .retry, .do = .to(.@"Op.Check") },
                     // Its `then` replaces that of Op.Check, so it never reaches Op.Load.
                     .{ .name = .check, .do = .to(.@"Op.Check"), .then = .stay },
-                    .{ .name = .pick, .do = .to(.Pick) },
+                    .{ .name = .choose, .do = .to(.Pick) },
                 },
             },
             .{

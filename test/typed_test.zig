@@ -213,7 +213,10 @@ test "the header lays out every struct as Zig does" {
             declared += 1;
         }
     }
-    try expectEqual(13, declared); // with the settings
+    // The settings are `t_settings`, whatever their Zig type is called.
+    try expect(!@hasDecl(h, "t_Setup"));
+    try expectSameLayout(Held(types.Setup), h.t_settings);
+    try expectEqual(12, declared);
     try expectSameLayout(abi.Event, h.t_event);
     try expectSameLayout(abi.Shown, h.t_shown);
     try expectSameLayout(abi.Form, h.t_form);
@@ -300,9 +303,9 @@ const Core = struct {
     }
 
     pub fn prepare(_: *Core, _: Allocator, comptime op: g.Operation, call: Rt.Call(op)) Rt.Prepared(op) {
-        // The fields of the payload's case, by name.
+        // The fields of the action's payload, by name.
         var fields: g.Context = .{};
-        uim.typed.merge(&fields, call.payload);
+        uim.typed.merge(&fields, call.action);
         return .{ .request = uim.typed.pick(g.RequestOf(op), fields).? };
     }
 
@@ -397,6 +400,7 @@ const Project = struct {
             .label = try p.arena.allocator().dupe(u8, settings.label),
             .limit = settings.limit,
             .variables = env.count(),
+            .home = if (env.get("HOME")) |home| try p.arena.allocator().dupe(u8, home) else null,
         };
         p.core = .{ .arena = p.arena.allocator() };
         p.echo = .{};
@@ -420,7 +424,7 @@ const Project = struct {
 };
 
 /// What the last project was created with.
-var created_with: ?struct { label: []const u8, limit: ?u32, variables: usize } = null;
+var created_with: ?struct { label: []const u8, limit: ?u32, variables: usize, home: ?[]const u8 } = null;
 
 comptime {
     abi.exportAll(Project, "t");
@@ -453,6 +457,13 @@ const Log = struct {
         if (request) |id| log.request = id;
         log.mutex.unlock(log.io);
         log.changed.broadcast(log.io);
+    }
+
+    /// How many lines `next` has not returned yet.
+    fn pending(log: *Log) usize {
+        log.mutex.lockUncancelable(log.io);
+        defer log.mutex.unlock(log.io);
+        return log.lines.items.len - log.cursor;
     }
 
     /// The next line, once the callbacks have written it.
@@ -593,15 +604,16 @@ test "a session through the C header: structs in, structs out" {
     const gpa = std.testing.allocator;
     var log: Log = .{ .gpa = gpa, .io = std.testing.io };
     defer log.deinit();
-    const setup: h.t_Setup = .{ .label = "first", .has_limit = 1, .limit = 7 };
-    const core = h.t_create(&setup).?;
+    const setup: h.t_settings = .{ .label = "first", .has_limit = 1, .limit = 7 };
+    // The environment as the shell has it; an entry without `=` or without a name is left out.
+    const environ = [_:null]?[*:0]const u8{ "HOME=/home/ada", "PATH=/bin", "LOOSE", "=x", "HOME=/home/grace" };
+    const core = h.t_create(&setup, &environ).?;
     defer h.t_destroy(core);
-    // The settings reach the project, with the environment of the process.
+    // The settings reach the project, with the environment the shell passed.
     try expectEqualStrings("first", created_with.?.label);
     try expectEqual(7, created_with.?.limit);
-    var env = try std.testing.environ.createMap(gpa);
-    defer env.deinit();
-    try expectEqual(env.count(), created_with.?.variables);
+    try expectEqual(2, created_with.?.variables);
+    try expectEqualStrings("/home/grace", created_with.?.home.?);
 
     h.t_start(core, Log.onEvent, Log.onEffect, &log);
     try expectEqualStrings("shown Home revision=1 blocking=- params=NULL model=null", try log.next());
@@ -620,8 +632,8 @@ test "a session through the C header: structs in, structs out" {
         try log.next(),
     );
 
-    // The same action has another payload in this view, and a send of its own for it.
-    h.t_send_pick_Sure(core, 2, h.T_VIEW_Detail, &h.t_Sure{ .sure = 1 });
+    // An action of this view with a payload of its own.
+    h.t_send_confirm(core, 2, h.T_VIEW_Detail, &h.t_Sure{ .sure = 1 });
     try expectEqualStrings("shown Home revision=3 blocking=- params=NULL model=null", try log.next());
 
     // Every kind of field, on its way to the shell as the payload of an effect.
@@ -653,7 +665,7 @@ test "a session through the C header: structs in, structs out" {
     pick.has_modes = 1;
     pick.modes = &modes;
     pick.modes_len = modes.len;
-    h.t_send_pick_Pick(core, 3, h.T_VIEW_Home, &pick);
+    h.t_send_pick(core, 3, h.T_VIEW_Home, &pick);
     try expectEqualStrings(
         "effect Op.Pick subject=(path=here) count=3 ratio=0.5 flag=1 mode=2 note=hi items=[a #x #y size=7][b] " ++
             "where=4,here sizes=1,-2, modes=1,0,",
@@ -691,9 +703,9 @@ test "a session through the C header: structs in, structs out" {
     try expectEqualStrings("rejected pick: unreadable: Pick.mode is not a case of Speed", try log.next());
     h.t_send(core, 3, h.T_VIEW_Home, h.T_ACTION_open, null);
     try expectEqualStrings("rejected open: unreadable: the payload is NULL", try log.next());
-    // The view only says what the payload points to: here a `Sure`, which `pick` doesn't take in Home.
-    h.t_send(core, 3, h.T_VIEW_Detail, h.T_ACTION_pick, &h.t_Sure{ .sure = 1 });
-    try expectEqualStrings("rejected pick: wrong_payload: pick takes Pick, not Sure", try log.next());
+    // The action alone says what the payload points to, whatever view is named.
+    h.t_send(core, 3, h.T_VIEW_Detail, h.T_ACTION_confirm, &h.t_Sure{ .sure = 1 });
+    try expectEqualStrings("rejected confirm: no_such_action: Home has no action confirm", try log.next());
     h.t_send(core, 3, 99, h.T_ACTION_pick, &pick);
     try expectEqualStrings("rejected pick: unreadable: the machine has no such view", try log.next());
     h.t_send(core, 3, h.T_VIEW_Home, 99, &pick);
@@ -834,8 +846,8 @@ test "a view model, the items of a list, a notification and the fields of a form
     const gpa = std.testing.allocator;
     var log: Log = .{ .gpa = gpa, .io = std.testing.io };
     defer log.deinit();
-    const setup: h.t_Setup = .{ .label = "second", .has_limit = 0, .limit = 0 };
-    const core = h.t_create(&setup).?;
+    const setup: h.t_settings = .{ .label = "second", .has_limit = 0, .limit = 0 };
+    const core = h.t_create(&setup, null).?;
     defer h.t_destroy(core);
     h.t_start(core, Log.onEvent, Log.onEffect, &log);
     try expectEqualStrings("shown Home revision=1 blocking=- params=NULL model=null", try log.next());
@@ -928,15 +940,15 @@ test "a shell effect fails as Internal when the shell passed no effect callback"
     const gpa = std.testing.allocator;
     var log: Log = .{ .gpa = gpa, .io = std.testing.io };
     defer log.deinit();
-    const setup: h.t_Setup = .{ .label = "no effects", .has_limit = 0, .limit = 0 };
-    const core = h.t_create(&setup).?;
+    const setup: h.t_settings = .{ .label = "no effects", .has_limit = 0, .limit = 0 };
+    const core = h.t_create(&setup, null).?;
     defer h.t_destroy(core);
     h.t_start(core, Log.onEvent, null, &log);
     try expectEqualStrings("shown Home revision=1 blocking=- params=NULL model=null", try log.next());
     var pick: h.t_Pick = std.mem.zeroes(h.t_Pick);
     pick.has_where = 1;
     pick.where = .{ .x = 1, .has_label = 1, .label = "here" };
-    h.t_send_pick_Pick(core, 1, h.T_VIEW_Home, &pick);
+    h.t_send_pick(core, 1, h.T_VIEW_Home, &pick);
     try expectEqualStrings("shown Home revision=1 blocking=Op.Pick params=NULL model=null", try log.next());
     try expectEqualStrings(
         "shown Err revision=2 blocking=- params=NULL " ++
@@ -946,15 +958,43 @@ test "a shell effect fails as Internal when the shell passed no effect callback"
 }
 
 test "a core is not created without its settings, or with settings it can't read" {
-    try expectEqual(null, h.t_create(null));
-    const unreadable: h.t_Setup = .{ .label = null, .has_limit = 0, .limit = 0 };
-    try expectEqual(null, h.t_create(&unreadable));
+    try expectEqual(null, h.t_create(null, null));
+    const unreadable: h.t_settings = .{ .label = null, .has_limit = 0, .limit = 0 };
+    try expectEqual(null, h.t_create(&unreadable, null));
+}
+
+test "a message before start is dropped where it is sent, and nothing arrives for it" {
+    const gpa = std.testing.allocator;
+    var log: Log = .{ .gpa = gpa, .io = std.testing.io };
+    defer log.deinit();
+    const setup: h.t_settings = .{ .label = "early", .has_limit = 0, .limit = 0 };
+    const core = h.t_create(&setup, null).?;
+    // Every message function but destroy returns at once before start, and queues nothing.
+    h.t_send_open(core, 1, h.T_VIEW_Home, &h.t_Path{ .path = "early" });
+    h.t_send(core, 1, h.T_VIEW_Home, 99, null);
+    h.t_edit_Rename_name(core, 1, "early");
+    h.t_notify_moved(core, &h.t_Path{ .path = "early.txt" });
+    h.t_resolve(core, 1, h.T_OP_Op_Pick, null);
+    h.t_cancel(core, 1);
+    try expect(h.t_slice(core, 1, h.T_LIST_items, 0, 1) == null);
+
+    h.t_start(core, Log.onEvent, Log.onEffect, &log);
+    try expectEqualStrings("shown Home revision=1 blocking=- params=NULL model=null", try log.next());
+    // Messages are handled in order: had one of those been queued, its event would come first.
+    h.t_notify_moved(core, &h.t_Path{ .path = "late.txt" });
+    try expectEqualStrings(
+        "shown Home revision=1 blocking=- params=NULL model={\"path\":\"late.txt\"}",
+        try log.next(),
+    );
+    // The core handles what is queued before it stops: nothing more.
+    h.t_destroy(core);
+    try expectEqual(0, log.pending());
 }
 
 test "an event the shell keeps outlives the core, until the shell releases it" {
     var keeper: Keeper = .{ .io = std.testing.io };
-    const setup: h.t_Setup = .{ .label = "kept", .has_limit = 0, .limit = 0 };
-    const core = h.t_create(&setup).?;
+    const setup: h.t_settings = .{ .label = "kept", .has_limit = 0, .limit = 0 };
+    const core = h.t_create(&setup, null).?;
     h.t_start(core, Keeper.onEvent, null, &keeper);
     try keeper.got.waitTimeout(keeper.io, .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } });
     h.t_destroy(core);
