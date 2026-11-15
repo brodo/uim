@@ -13,6 +13,8 @@ static void on_event(void *ctx, const t_event *event) {
     (void)t_Rename_hint(event->shown ? event->shown->form : NULL, T_Rename_keep);
     (void)t_view_name(event->shown ? event->shown->view_id : T_VIEW_Home);
     if (t_blocking(event)) (void)t_op_name(t_blocking(event)->op);
+    /* The effect the call waits for, if it has begun. */
+    if (t_blocking(event) && t_blocking(event)->has_effect) (void)t_effect_name(t_blocking(event)->effect);
     /* What the blocking request is doing, in the app's words: a text, never NULL. */
     if (t_blocking(event)) (void)t_blocking(event)->doing[0];
     /* The app's words: a constant, and the text of an enum's case. */
@@ -27,14 +29,15 @@ typedef char tricky_has_29_bytes[sizeof(T_TEXT_tricky) == 29 + 1 ? 1 : -1];
 
 static void on_effect(void *ctx, const t_effect *effect) {
     t_core *core = (t_core *)ctx;
-    const t_Pick *pick = t_effect_Op_Pick(effect);
+    const t_Pick *pick = t_effect_Fs_Pick(effect);
     const t_Path *subject = t_effect_subject(effect);
     if (pick && subject) {
         t_Found found = {0};
         found.total = (uint64_t)pick->count;
-        t_resolve_Op_Pick(core, effect->request_id, &found);
-    } else if (effect->op_id == T_OP_Op_Plain) {
-        t_resolve_Op_Plain(core, effect->request_id);
+        t_resolve_Fs_Pick(core, effect->request_id, &found);
+    } else if (effect->effect_id == T_EFFECT_Fs_Plain) {
+        /* A step of a call; the next comes as an effect of its own. */
+        t_resolve_Fs_Plain(core, effect->request_id);
     } else {
         t_fail(core, effect->request_id, T_ERROR_Pick_Gone, "the shell can't do it");
     }

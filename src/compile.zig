@@ -2,20 +2,25 @@
 //! simulator run a machine on, built at compile time from the machine as its
 //! author writes it (def.zig):
 //!
-//! - `State`, and the enums `View`, `Route`, `Operation`, `Task`, `Action`,
-//!   `Form`, `NotificationKind` and `List`, whose values are the indices of
-//!   the tables
+//! - `State`, and the enums `View`, `Route`, `Operation`, `Effect`, `Task`,
+//!   `Action`, `Form`, `NotificationKind` and `List`, whose values are the
+//!   indices of the tables
 //! - `Context`, with a `?T` field for every param and payload field name
 //! - `Payload`, a union with a case for every type an action names as its
 //!   payload, and `none`
 //! - the unions the runtime and the host hold values in, one case per view,
-//!   operation, form, notification kind, list or error name with data;
-//!   `void` for a case without a type
-//! - the type of one case of each, such as `RequestOf(op)`: what a hook of
-//!   the app core and an executor take and return
+//!   operation, effect, form, notification kind, list or error name with
+//!   data; `void` for a case without a type
+//! - the type of one case of each, such as `RequestOf(effect)`: what a hook
+//!   of the app core and an executor take and return
+//! - the types of a step of an operation: `EffectOf(op)`, the effects it
+//!   lists, `StepOf(op)`, one of them with its request, `Last(op)`, the one
+//!   that ended with its result or its error, and `Next(op)`, what the app
+//!   core's `step` answers
+//! - `OpError`, a failed operation or effect
 //! - `ActionOf(op)`, the actions that can reach an operation, each with its
 //!   payload, and `PayloadOf(action)`, the one payload type of an action
-//! - `Subject`, the machine's one type of what a request acts on
+//! - `Subject`, the machine's one type of what a call acts on
 //! - `machine`, the tables (machine.zig), with the actions each view accepts
 //! - `conditions`, which calls the condition a place names, and
 //!   `actionConstants`, the constant params of an action as a `Context`
@@ -48,6 +53,8 @@ pub fn Compiled(comptime d: def.Machine) type {
         pub const View = EnumOf(namesOf(d.views));
         pub const Route = EnumOf(namesOf(d.routes));
         pub const Operation = EnumOf(namesOf(d.operations));
+        /// The pieces of IO the operations ask for.
+        pub const Effect = EnumOf(effect_names);
         /// Background tasks the host can start.
         pub const Task = EnumOf(namesOf(d.tasks));
         /// Every action name used in the machine: the global ones first.
@@ -77,7 +84,30 @@ pub fn Compiled(comptime d: def.Machine) type {
             return @FieldType(Failure, @tagName(err));
         }
 
-        /// Can a request end with the error `err`? Not with `Busy` or
+        /// A failed operation or effect. `name` selects the error route,
+        /// e.g. `Sync.Conflict`. An error whose name the machine declares
+        /// in `error_data` carries the data of that name in `data`; one from
+        /// an executor or from the app core that doesn't becomes `Internal`.
+        pub const OpError = struct {
+            name: Error,
+            cause: []const u8 = "",
+            data: ?Failure = null,
+
+            /// The failure `err` and `cause` say: `err` is an `Error` (or
+            /// its enum literal), or a value of `Failure`, whose case is the
+            /// error and carries the data.
+            pub fn of(err: anytype, cause: []const u8) OpError {
+                const T = @TypeOf(err);
+                if (T == Error or T == @TypeOf(.enum_literal)) return .{ .name = err, .cause = cause };
+                const failure: Failure = err;
+                const name = switch (failure) {
+                    inline else => |_, tag| @field(Error, @tagName(tag)),
+                };
+                return .{ .name = name, .cause = cause, .data = failure };
+            }
+        };
+
+        /// Can an effect end with the error `err`? Not with `Busy` or
         /// `Superseded`, which only the runtime raises, nor with one of the
         /// `core_errors`, which only the app core raises.
         pub fn reportable(err: Error) bool {
@@ -102,17 +132,20 @@ pub fn Compiled(comptime d: def.Machine) type {
         pub const ViewModel = UnionOf(View, namesOf(d.views), fieldTypes("view_model", d.views));
         /// The params of an operation's call.
         pub const OpParams = UnionOf(Operation, namesOf(d.operations), fieldTypes("params", d.operations));
-        /// The payload of an operation's request.
-        pub const Request = UnionOf(Operation, namesOf(d.operations), fieldTypes("request", d.operations));
-        /// The result of an operation's request.
-        pub const Result = UnionOf(Operation, namesOf(d.operations), fieldTypes("result", d.operations));
-        /// What a request acts on, for an operation with a subject: one type
+        /// What a call of an operation is to do: its request, which
+        /// `prepare` makes and every step reads.
+        pub const OpRequest = UnionOf(Operation, namesOf(d.operations), fieldTypes("request", d.operations));
+        /// What a step asks of an effect: the case of the effect.
+        pub const Request = UnionOf(Effect, effect_names, fieldTypes("request", d.effects));
+        /// The result of an effect.
+        pub const Result = UnionOf(Effect, effect_names, fieldTypes("result", d.effects));
+        /// What an effect reports progress with.
+        pub const Progress = UnionOf(Effect, effect_names, fieldTypes("progress", d.effects));
+        /// What a call acts on, for an operation with a subject: one type
         /// for the whole machine, `void` for a machine that names none.
         pub const Subject = d.subject orelse void;
         /// What a shell creates a core with, `void` for a machine that names none.
         pub const Settings = d.settings orelse void;
-        /// What an operation's request reports progress with.
-        pub const Progress = UnionOf(Operation, namesOf(d.operations), fieldTypes("progress", d.operations));
         /// The fields of a form: what an edit sends, and what the app core holds.
         pub const Fields = UnionOf(Form, form_names, typesOf(d.forms));
         /// A change from outside, with its data.
@@ -133,14 +166,76 @@ pub fn Compiled(comptime d: def.Machine) type {
         pub fn OpParamsOf(comptime op: Operation) type {
             return @FieldType(OpParams, @tagName(op));
         }
-        pub fn RequestOf(comptime op: Operation) type {
-            return @FieldType(Request, @tagName(op));
+        pub fn OpRequestOf(comptime op: Operation) type {
+            return @FieldType(OpRequest, @tagName(op));
         }
-        pub fn ResultOf(comptime op: Operation) type {
-            return @FieldType(Result, @tagName(op));
+        pub fn RequestOf(comptime effect: Effect) type {
+            return @FieldType(Request, @tagName(effect));
         }
-        pub fn ProgressOf(comptime op: Operation) type {
-            return @FieldType(Progress, @tagName(op));
+        pub fn ResultOf(comptime effect: Effect) type {
+            return @FieldType(Result, @tagName(effect));
+        }
+        pub fn ProgressOf(comptime effect: Effect) type {
+            return @FieldType(Progress, @tagName(effect));
+        }
+
+        // The types of a step of an operation, built from the effects it lists.
+
+        /// The effects `op` lists, in its order.
+        pub fn EffectOf(comptime op: Operation) type {
+            return EnumOf(listed(op));
+        }
+
+        /// How the effect `effect` ended: its result, or its error.
+        pub fn Ended(comptime effect: Effect) type {
+            return union(enum) {
+                result: ResultOf(effect),
+                failure: OpError,
+            };
+        }
+
+        /// A step of `op`: one of the effects it lists, with its request.
+        pub fn StepOf(comptime op: Operation) type {
+            return UnionOf(EffectOf(op), listed(op), listedTypes(op, RequestOf));
+        }
+
+        /// The effect of `op` that ended, with its result or its error.
+        pub fn Last(comptime op: Operation) type {
+            return UnionOf(EffectOf(op), listed(op), listedTypes(op, Ended));
+        }
+
+        /// The progress of a step of `op`: the data of the effect it reports for.
+        pub fn StepProgress(comptime op: Operation) type {
+            return UnionOf(EffectOf(op), listed(op), listedTypes(op, ProgressOf));
+        }
+
+        /// What the app core's `step` answers for `op`: the request of one of
+        /// the effects it lists, `done`, or `fail` with the error that fails
+        /// the operation.
+        pub fn Next(comptime op: Operation) type {
+            const names = listed(op);
+            const all = names ++ .{ "done", "fail" };
+            const types = listedTypes(op, RequestOf) ++ .{ void, OpError };
+            return UnionOf(EnumOf(all), all, types);
+        }
+
+        /// The names of the effects `op` lists. The checks refuse one the
+        /// machine doesn't have.
+        fn listed(comptime op: Operation) []const []const u8 {
+            const o = d.operations[@backingInt(op)];
+            var names: [o.effects.len][]const u8 = undefined;
+            for (o.effects, &names) |e, *name| name.* = @tagName(e);
+            const done = names;
+            return &done;
+        }
+
+        /// `Of(effect)` of each effect `op` lists.
+        fn listedTypes(comptime op: Operation, comptime Of: fn (comptime Effect) type) []const type {
+            const names = listed(op);
+            var types: [names.len]type = undefined;
+            for (names, &types) |name, *T| T.* = Of(@field(Effect, name));
+            const done = types;
+            return &done;
         }
         /// The form of `view`, or null for a view without one; at compile
         /// time and at run time.
@@ -259,11 +354,11 @@ pub fn Compiled(comptime d: def.Machine) type {
 
         /// The types of the values that cross the C ABI, each once: the
         /// params and the view model of a view, the items of its lists, the
-        /// payload of an action, the request and the result of an operation,
+        /// payload of an action, the request and the result of an effect,
         /// the subject, the data of an error and of a notification, the
         /// fields of a form and the settings. The C ABI and the header ask each
         /// for a C layout (`cabi.requireLayouts`); the runtime and the
-        /// simulator don't.
+        /// simulator don't. The request of an operation stays in the core.
         pub const crossing: []const type = blk: {
             @setEvalBranchQuota(quota);
             var out: []const type = &.{};
@@ -273,9 +368,9 @@ pub fn Compiled(comptime d: def.Machine) type {
                 for (v.lists) |l| out = with(out, l.type);
             }
             for (payload_types) |P| out = with(out, P);
-            for (d.operations) |o| {
-                out = with(out, o.request);
-                out = with(out, o.result);
+            for (d.effects) |e| {
+                out = with(out, e.request);
+                out = with(out, e.result);
             }
             out = with(out, d.subject);
             for (d.error_data) |e| out = with(out, e.type);
@@ -431,6 +526,8 @@ pub fn Compiled(comptime d: def.Machine) type {
         };
 
         const form_names = namesOf(d.forms);
+
+        const effect_names = namesOf(d.effects);
 
         /// The payload types, each once, in the order the actions name them.
         const payload_types: []const type = blk: {

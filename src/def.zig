@@ -41,6 +41,9 @@ pub const Machine = struct {
     global: []const Action = &.{},
     routes: []const Route = &.{},
     operations: []const Operation = &.{},
+    /// The pieces of IO the operations ask for, each with its types. An
+    /// operation lists those it may ask for in its `effects`.
+    effects: []const Effect = &.{},
     tasks: []const Task = &.{},
     /// Error routes that apply to every operation, after its own.
     errors: []const ErrorRoute = &.{},
@@ -51,10 +54,10 @@ pub const Machine = struct {
     /// an error route names and `core_errors`, they are the errors of the
     /// machine: `Error`.
     other_errors: []const Name = &.{},
-    /// The errors only the app core raises, from `prepare` or `apply`, such
-    /// as `Form.Invalid`: no request ends with one. The runtime turns one a
-    /// driver resolves a request with into `Internal`, and the simulator
-    /// never fails a request with one.
+    /// The errors only the app core raises, from `prepare` or `step`, such
+    /// as `Form.Invalid`: no effect ends with one. The runtime turns one a
+    /// driver resolves an effect with into `Internal`, and the simulator
+    /// never fails an effect with one.
     core_errors: []const Name = &.{},
     /// The type of the data of each kind of `notify`.
     notifications: []const Typed = &.{},
@@ -63,8 +66,10 @@ pub const Machine = struct {
     /// all. The library holds the rest of a form: whether it is valid, an
     /// error and a hint per field, and how many edits it has had.
     forms: []const Typed = &.{},
-    /// The type of what a request acts on: one for the whole machine. An
-    /// operation with `subject = true` names one with each request.
+    /// The type of what a call acts on: one for the whole machine. An
+    /// operation with `subject = true` names one with each call. The calls
+    /// of one subject run one at a time, so the runtime compares subjects:
+    /// a subject is made of values that can be compared.
     subject: ?type = null,
     /// The app's text that never changes, the same on every platform: a
     /// namespace whose public declarations are each a text, such as
@@ -189,12 +194,24 @@ pub const Operation = struct {
     /// The type of the params it reads from the action's context, a struct.
     params: ?type = null,
     cancellable: bool = false,
-    /// The type of the request's payload.
+    /// The type of what the call is to do, with every value it needs: the
+    /// app core's `prepare` makes it from the model once, and every step of
+    /// the call reads it. No executor gets it.
+    request: ?type = null,
+    /// The call names what it acts on: a value of the machine's `subject`.
+    subject: bool = false,
+    /// The effects the app core's `step` may ask for in a call of it.
+    effects: []const Name = &.{},
+};
+
+/// One piece of IO, such as one command: what the app core's `step` asks
+/// for, and what an executor runs.
+pub const Effect = struct {
+    name: Name,
+    /// The type of what the step asks for.
     request: ?type = null,
     /// The type of a successful result.
     result: ?type = null,
-    /// The request names what it acts on: a value of the machine's `subject`.
-    subject: bool = false,
     /// The type of the data a progress report carries.
     progress: ?type = null,
 };

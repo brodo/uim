@@ -34,6 +34,7 @@ pub const machine: uim.Machine = .{
     .views = &.{ … },
     .routes = &.{ … },
     .operations = &.{ … },
+    .effects = &.{ … },
     .tasks = &.{ … },
 };
 
@@ -47,7 +48,9 @@ pub const M = uim.Compiled(machine);
 - `views` (required): The screens, dialogs, foldouts, popovers and menus (section 3)
 - `conditions` (optional): The namespace of the functions the machine names as conditions
   (section 6)
-- `operations` (optional): Work done by the core: IO, network (section 5)
+- `operations` (optional): Work done by the core, in steps (section 5)
+- `effects` (optional): The pieces of IO the steps of the operations ask for, each with its
+  types (section 5)
 - `routes` (optional): Decision points without side effects (section 4)
 - `tasks` (optional): Background tasks the host starts, e.g. on a timer (section 5.1)
 - `global` (optional): Actions offered by every view marked `.global = true`: the menu bar,
@@ -55,12 +58,12 @@ pub const M = uim.Compiled(machine);
 - `errors` (optional): Default error routing for all operations
 - `error_data` (optional): The type of the data an error carries, by error name (section 5.3)
 - `other_errors` (optional): The errors without data and without a route of their own (section 5.4)
-- `core_errors` (optional): The errors only the app core raises, which no request ends with
+- `core_errors` (optional): The errors only the app core raises, which no effect ends with
   (section 5.4)
 - `notifications` (optional): The type of the data of each kind of `notify` (section 7.2)
 - `forms` (optional): The forms, each with the type of its fields, a struct (section 8)
-- `subject` (optional): The type of what a request acts on, one for the whole machine
-  (section 5)
+- `subject` (optional): The type of what a call acts on, one for the whole machine; the calls of
+  one subject run one at a time (section 5)
 - `settings` (optional): The type of the settings a shell creates a core with, a struct. The C
   ABI hands them to the project; the runtime never reads them
 - `texts` (optional): The namespace of the app's words that never change (section 1.3)
@@ -72,8 +75,8 @@ have, a value of the wrong type and a missing required field are compile errors.
 
 - **Lists** are slices of structs with a `name`: `.views = &.{ .{ .name = .NotesView, … } }`.
   The order of a list is the order of its ids on the C ABI.
-- **Names** of views, routes, operations, actions, tasks, errors, forms, lists and conditions
-  are enum literals, where they are defined and where they are used: `.NotesView`. A name
+- **Names** of views, routes, operations, effects, actions, tasks, errors, forms, lists and
+  conditions are enum literals, where they are defined and where they are used: `.NotesView`. A name
   that isn't a Zig identifier is quoted: `.@"Op.Sync"`. A name that isn't defined is a compile
   error where it is used.
 - **Types** are named as Zig types: `.payload = NoteId` (section 1.2).
@@ -105,17 +108,19 @@ pub const SyncStatus = enum { idle, busy };
 ```
 
 - **Naming types.** Where the machine has a value, it names the type of it: the live state, a
-  view's `params`, `view_model` and `lists`, an action's `payload`, an operation's `params`,
-  `request`, `result` and `progress`, the machine's `subject` and `settings`, and the types of
-  `error_data`, `notifications` and `forms`. The live state, params, view models, payloads, the
-  fields of forms and the settings are structs; the others may also be enums.
+  view's `params`, `view_model` and `lists`, an action's `payload`, an operation's `params` and
+  `request`, an effect's `request`, `result` and `progress`, the machine's `subject` and
+  `settings`, and the types of `error_data`, `notifications` and `forms`. The live state, params,
+  view models, payloads, the fields of forms and the settings are structs; the others may also
+  be enums.
 - **What crosses the C ABI** is a type the ABI can lay out: `[]const u8` (a string), an int of
   8, 16, 32 or 64 bits, `f32` and `f64`, `bool`, an enum, a struct of these, `[]const T` and
   `?T`. A struct that holds itself does so through `?*const T` or a list. An item of a list is
   a string, a number, a bool, an enum or a struct: a list of lists or of `?T` gets a struct of
   its own. Any other type, such as an `i128`, a `u7` or a hash map, has no C layout: the C ABI
   and the header refuse it with a compile error (section 9), while the runtime and the
-  simulator run on it. The live state doesn't cross, so it may hold anything.
+  simulator run on it. The live state and an operation's request don't cross, so they may hold
+  anything.
 - **An int keeps its width.** A `u32` crosses as a `uint32_t`, so a type can say that a number
   is never negative or fits in 32 bits.
 - **A map** is a list like any other: a slice of a struct of a key and a value.
@@ -157,8 +162,8 @@ pub const SortOrder = enum {
   no case to show it.
 - **A text with values in it** is a function of the app core, and a view model carries its
   result: the header has no template, and a shell substitutes nothing.
-- **What a request in flight is doing** is the `doing` of its entry in the event's `running`,
-  which the app core's `doing` hook words (section 10).
+- **What a call in flight is doing** is the `doing` of its entry in the event's `running`,
+  which the app core's `doing` hook words, step by step (section 10).
 - **The words of a platform**, such as the items of its standard menus or what it calls its
   file manager, stay in its shell.
 
@@ -167,6 +172,9 @@ pub const SortOrder = enum {
 - **View, route and operation names** are `PascalCase` segments joined by dots, such as
   `NotesView`, `Prompt.DeleteNote` or `Op.SaveNote`. They share one namespace. By convention,
   operations start with `Op.` and routes end in `.Route` or start with `Prompt.`.
+- **Effect names** are `PascalCase` segments joined by dots too, in a namespace of their own,
+  such as `Note.Write`; by convention the first names what the effect acts on. No effect is
+  called `done` or `fail`, which `step` answers with.
 - **Action names** are lowerCamel segments joined by dots, such as `note.save` or `dismiss`.
 
 A **target** says where to go next. It can be any of these:
@@ -252,7 +260,7 @@ available if four things hold:
 1. The top view, or `global` for a global view, defines it.
 2. Its `when` holds, if it has one.
 3. Its form is valid, if it has `valid_form`.
-4. No request in flight keeps it out (section 5.2).
+4. No call in flight keeps it out (section 5.2).
 
 Availability never depends on the payload. Shells grey out unavailable actions using the same
 check, `Runtime.is_available(action)`, or read `actions` from the `Shown` event.
@@ -322,7 +330,7 @@ A view can name what it rests on. When that is gone, the machine leaves the view
   `notify`. If `holds` is false it goes to `otherwise` and checks again, so a view whose
   requirement doesn't hold is never shown; opening one leads straight to its `otherwise`.
 - Only the top view is checked. A view lower in the stack is checked when it is on top again.
-- Nothing moves while the machine waits for a blocking request; the check runs when it ends.
+- Nothing moves while the machine waits for a blocking call; the check runs when it ends.
 - The stack changes, so the revision changes: what the shell sent for the view that was left is
   stale (section 10).
 
@@ -384,30 +392,48 @@ state, the top view, the action's context, the current action's payload and the 
 .{
     .name = .@"Op.Sync",
     .then = .back,
+    .request = SyncRequest,
+    .subject = true,
+    .effects = &.{ .@"Notes.Upload", .@"Notes.Download", .@"Notebook.Read" },
     .errors = &.{
         .{ .name = .@"Sync.Conflict", .do = .to(.SyncConflictDialog) },
         .{ .name = .@"Auth.Required", .do = .to(.SignInDialog) },
     },
 },
+
+// The effects, each one piece of IO with its types.
+.effects = &.{
+    .{ .name = .@"Notes.Upload", .request = NoteIds },
+    .{ .name = .@"Notes.Download", .result = Notes, .progress = Percent },
+    .{ .name = .@"Notebook.Read", .result = Notebook },
+},
 ```
 
-The runtime is pure, so it doesn't run operations itself. When it reaches one, it builds a
-call (the operation, the user's action with its payload, the operation's params, the form the
-action submitted, and the view stack) and hands it to the app core. The app core turns it into **one effect request**, or
-into none:
-- **One request.** Whoever drives the runtime runs it and reports back with `resolve(id, …)`.
+The runtime is pure, so it doesn't run operations itself. When it reaches one, it makes a
+**call** (the operation, the user's action with its payload, the operation's params, the form
+the action submitted, and the view stack) and hands it to the app core:
+- **The request.** The app core's `prepare` makes the call's request from the model once: what
+  the call is to do, with every value it needs. It stays on the call, and every step reads it,
+  so a step never reads a model that changed while the call ran. No executor gets it.
+- **The steps.** The app core's `step` orders the steps of the call. It is asked for the first,
+  and answers with the request of one of the effects the operation lists, with `done`, or with
+  an error that fails the operation. Whoever drives the runtime runs the effect and reports back
+  with `resolve(id, …)`, under the id of the call; `step` is handed how the effect ended, folds
+  that into the model and answers with the next. One effect of a call is in flight at a time.
   What the machine does meanwhile depends on the operation's `mode` (section 5.2).
-- **No request.** If the app core needs no IO, it applies the operation immediately.
-- **An early failure.** The app core returns an error before any request, e.g. `Form.Invalid`.
+- **No IO.** If the app core needs none, the first step is `done`.
+- **An early failure.** `prepare` returns an error before any step, e.g. `Form.Invalid`.
 
-The executor's result goes to the app core's reducer, which updates the model the machine reads.
+A failed step is handed to `step` like a result: the app core may go on, to read the notebook a
+conflict left behind, and fail the operation after. An operation has one outcome, that of its
+last step.
 
 - **On success**, the runtime continues with the action's `then` if it has one, otherwise with
-  the operation's `then`. A blocking operation does that when the result arrives; the other
-  modes do it when the request starts.
-- **On failure**, the error has a name, such as `Sync.Conflict` or `Form.Invalid`. It may come
-  from the executor, or from the app core before any request. The runtime picks the first
-  target it finds, in this order:
+  the operation's `then`. A blocking operation does that when its last step is done; the other
+  modes do it when the call is made.
+- **On failure**, the error has a name, such as `Sync.Conflict` or `Form.Invalid`. It comes
+  from `step`, which may pass on the error of an effect, or from `prepare`. The runtime picks
+  the first target it finds, in this order:
   1. the operation's entry for that error name
   2. the operation's `.any` entry
   3. the top-level `errors` entry for that error name
@@ -430,24 +456,39 @@ The executor's result goes to the app core's reducer, which updates the model th
 - `mode`: `.blocking` (the default), `.detached` or `.concurrent` (section 5.2)
 - `params`: The type of the params the operation reads from the action's context, a struct
   (section 3.2). Without it the call has none
-- `cancellable`: `true` means the user may cancel the request while it runs. The executor then
-  fails it with the error `Cancelled`, which is routed like any other error
-- `request`: The type of the request's payload, which the app core builds
+- `cancellable`: `true` means the user may cancel the call while it runs. The executor of the
+  effect in flight then fails it with the error `Cancelled`, which `step` is handed
+- `request`: The type of the call's request, which the app core's `prepare` builds
+- `subject`: `true` means the call names what it acts on (section 10): a value of the
+  machine's `subject` type. Without it the call has none
+- `effects`: The names of the effects its `step` may ask for, each once
+
+**The fields of an effect:**
+
+- `name`: Required
+- `request`: The type of what a step asks of it. Without it the step passes nothing
 - `result`: The type of a successful result
-- `subject`: `true` means the request names what it acts on (section 10): a value of the
-  machine's `subject` type. Without it the request has none
-- `progress`: The type of the data a progress report of its request carries. Without it a
-  report carries none
+- `progress`: The type of the data a progress report of it carries. Without it a report
+  carries none
 
-The app core builds a request and reads a result in hooks that are called for one operation
-with its types (section 10), so the request or the result of another operation doesn't
-compile there. A driver hands a result and progress data in from outside: a result of another
-operation than the request's is the error `Internal` of the operation, and such a progress
-report is `Rejected`.
+The app core builds a request and reads the outcome of each effect in hooks that are called
+for one operation with its types (section 10): `step` is handed a union of the effects the
+operation lists, and answers with the request of one of them, so the request or the result of
+an effect the operation doesn't list doesn't compile there. A driver hands a result and
+progress data in from outside: a result of another effect than the one in flight is the error
+`Internal`, which `step` is handed, and such a progress report is `Rejected`.
 
-Any request in flight can report `progress(id, data)`. The runtime keeps the latest data with
-the request, where the app core's view models read it. `progress`, `cancel` and `resolve` for a request that is no longer in flight are
-ignored; for an id the runtime never handed out they are `Rejected`.
+The effect a call waits for can report `progress(id, data)`. The runtime keeps the latest data
+with the call, where the app core's view models read it. `progress`, `cancel` and `resolve` for
+a call that is no longer in flight are ignored; for an id the runtime never handed out they are
+`Rejected`.
+
+**The calls of one subject run one at a time.** A call whose subject equals that of a call that
+has begun waits for it to end before its first step is asked for, so no other call's effect
+comes between two steps of one call. The calls of a subject begin in the order they were made,
+and a call without a subject waits for none. A concurrent call that a newer one replaced takes
+no further step, but holds the turn of its subject until its effect in flight ends. The runtime
+compares subjects by their values, so a subject is made of values that can be compared.
 
 ### 5.1 Tasks
 
@@ -458,10 +499,10 @@ ignored; for an id the runtime never handed out they are `Rejected`.
 ```
 
 - **Starting.** The host starts a task with `start_task(name)`, typically from a timer. The task
-  runs its operation as a **concurrent** request (section 5.2), whatever the operation's
+  runs its operation as a **concurrent** call (section 5.2), whatever the operation's
   `mode`. It is rejected if its `when` doesn't hold (`when` may read the live state and the top
   view) or if it's already running.
-- **Never navigates.** The result or error goes to the app core's reducers only. The
+- **Never navigates.** The outcome of each step goes to the app core's `step` only. The
   operation's `then` and `errors` aren't used, and the top view is shown again.
 - **Errors** are the app core's business. It can show them as a notice in the view model, for
   example, rather than as a dialog. The same holds for the outcome of a concurrent operation.
@@ -473,41 +514,39 @@ ignored; for an id the runtime never handed out they are `Rejected`.
 .{ .name = .@"Op.LoadNote", .mode = .concurrent, .then = .back },
 ```
 
-An operation's `mode` says what the machine does while its request runs:
+An operation's `mode` says what the machine does while its call runs, whatever steps it takes:
 
 - `blocking`
   - Actions meanwhile: All rejected as busy, except an action whose `do` is `quit`
-  - `then`: Followed when the result arrives
-  - Success: Reducer, then `then`
-  - Failure: Reducer, then the error route
+  - `then`: Followed when the last step is done
+  - Success: `step`, then `then`
+  - Failure: `step`, then the error route
 - `detached`
   - Actions meanwhile: Allowed, except those that could start a blocking or detached operation
-  - `then`: Followed when the request starts
-  - Success: Reducer; the top view is shown again
-  - Failure: Reducer, then the error route, from whatever is shown by then
+  - `then`: Followed when the call is made
+  - Success: `step`; the top view is shown again
+  - Failure: `step`, then the error route, from whatever is shown by then
 - `concurrent`
-  - Actions meanwhile: Allowed, except while a blocking request is pending
-  - `then`: Followed when the request starts
-  - Success: Reducer; the top view is shown again
-  - Failure: Reducer only; the top view is shown again
+  - Actions meanwhile: Allowed, except while a blocking call is pending
+  - `then`: Followed when the call is made
+  - Success: `step`; the top view is shown again
+  - Failure: `step` only; the top view is shown again
 
 - **One slot.** Blocking and detached operations share one slot: while one is in flight, no
   other can start. An action *could start* one if its `do` leads to one before a view is shown.
   Routes count with every case, and a concurrent operation counts with its `then`. Such actions
   are unavailable while the slot is taken, so a rejected action never leaves anything half done.
-- **Latest wins.** Starting a concurrent operation again replaces its request in flight. The
-  result of the older request is ignored when it arrives. Requests started by tasks aren't
-  replaced.
-- **Errors before the request** (the app core returns one, or builds the request of another
-  operation)
-  follow the error route at once in every mode.
+- **Latest wins.** Starting a concurrent operation again replaces its call in flight, which
+  takes no further step: the outcome of its effect in flight is not handed to `step`. Calls
+  made by tasks aren't replaced.
+- **Errors at once.** An error `prepare` returns, and one `step` answers with at the first step
+  of a call that begins when it is made, follow the error route at once in every mode.
 - **`Busy`.** A blocking or detached operation that is reached while the slot is taken, as an
   error route can reach one, fails with `Busy` before the app core prepares it, so `prepare`
-  never builds a request that is then not made.
-- **A refused result.** The app core's `apply` may refuse a result with an error of the
-  machine. It is a failure of the request: `apply_error` hears of it, and the error route
-  follows in the modes above.
-- **An operation without a request** is applied at once in every mode. Mark it `.concurrent`,
+  never builds a request of a call that is then not made.
+- **A refused result.** `step` may refuse the result of an effect by answering with an error of
+  the machine. It fails the operation, and the error route follows in the modes above.
+- **An operation without IO** is done at its first step, in every mode. Mark it `.concurrent`,
   so it stays available beside a detached operation.
 
 A detached operation's origin view may be gone when it ends, so it is restricted (section 9):
@@ -522,13 +561,14 @@ including the top-level `errors`, can't be `.back`, `.home` or `.replace(…)`.
 },
 ```
 
-An error may carry data for the app core's `apply_error`, such as the note a sync conflict is
-about. `error_data` declares its type once per error name, because an error name such as
-`Auth.Required` is raised by many operations and means one shape of data in the whole machine.
+An error may carry data for the app core's `step`, such as the note a sync conflict is about.
+`error_data` declares its type once per error name, because an error name such as
+`Auth.Required` is raised by many effects and operations and means one shape of data in the
+whole machine.
 
 - **Checking.** An error whose name is declared carries the data of that name, from the
-  executor on `resolve` or from the app core's `prepare`. One that carries the data of another
-  name, or none, is a bug in whoever raised it: the failure becomes the error `Internal`.
+  executor on `resolve` or from the app core's `prepare` or `step`. One that carries the data of
+  another name, or none, is a bug in whoever raised it: the failure becomes the error `Internal`.
 - **Errors without data.** An error whose name `error_data` doesn't declare carries no data.
 - **The runtime's own errors** carry no data, so `error_data` can't declare `Internal`, `Busy`,
   `Superseded` or `Cancelled`.
@@ -542,15 +582,15 @@ about. `error_data` declares its type once per error name, because an error name
 
 The errors of a machine are a closed set, the enum `Error`: the runtime's own (`Internal`,
 `Busy`, `Superseded`, `Cancelled`), those `error_data` declares, those an error route names, the
-`other_errors` and the `core_errors`. An executor and the app core fail an operation with one of
-them, so a name the machine doesn't have is a compile error. `other_errors` lists the errors that
-have no data and no route of their own: an `.any` route takes them.
+`other_errors` and the `core_errors`. An executor fails an effect, and the app core an operation,
+with one of them, so a name the machine doesn't have is a compile error. `other_errors` lists the
+errors that have no data and no route of their own: an `.any` route takes them.
 
-`core_errors` lists the errors only the app core raises, from `prepare` or `apply`, such as
+`core_errors` lists the errors only the app core raises, from `prepare` or `step`, such as
 `Form.Invalid`; one may have a route of its own. With `Busy` and `Superseded`, which only the
-runtime raises, they are the errors no request ends with (`M.reportable` is false): a request a
+runtime raises, they are the errors no effect ends with (`M.reportable` is false): an effect a
 driver resolves with one of them, from an executor, a shell or the simulator, ends with
-`Internal`, and the simulator never fails a request with one. A core error is not one of the
+`Internal`, and the simulator never fails an effect with one. A core error is not one of the
 runtime's own and not one of `other_errors`.
 
 ## 6. Conditions
@@ -695,6 +735,8 @@ such as `views.Home.actions.open: reaches Item without its required params: id`:
 - `valid_form` is used on a view without a form or on a global action, or a field of a form is
   not `?T`.
 - An operation has `subject = true` and the machine names no `subject` type.
+- An effect is defined twice or called `done` or `fail`; an operation lists an effect the
+  machine doesn't have, or one twice; no operation lists an effect.
 - `then` is used on an action whose `do` isn't an operation.
 - A view other than a main view has no actions.
 - `error_data` declares an error the runtime raises itself (section 5.3).
@@ -719,6 +761,11 @@ crosses has a C layout (section 1.2). A type without one is a compile error that
 as `C has no type for a i128`. A machine that only runs on the runtime or in the simulator
 needs none.
 
+`App.of` checks the app core against the machine (`uim.check.appCore`): it has the hooks the
+machine needs, such as `step` for a machine with effects and `prepare` for one whose operations
+have a request type. One without is a compile error that names the hook, such as
+``App has no `step` hook for the machine's effects``.
+
 ## 10. Runtime contract
 
 These are the events the runtime produces, in the reference runtime's names:
@@ -726,12 +773,13 @@ These are the events the runtime produces, in the reference runtime's names:
 - `Shown(view, kind, params, stack, error, view_model, form, actions, running, revision)`:
   The top view changed, was shown again, or its data changed. Render `view_model` (section 3.4)
   and `form` (section 8), and enable exactly `actions`. `revision` changes whenever the view
-  stack changes. `running` lists every request in flight with its `mode`, `cancellable`,
-  `cancelling`, its subject, the data of its latest progress report and `doing`, what it is
-  doing in the app's words (empty for an app core without the `doing` hook). The entry whose mode is
-  `blocking`, if there is one, is the request the machine waits for; then `actions` holds at
+  stack changes. `running` lists every call in flight with its `mode`, `cancellable`,
+  `cancelling`, its subject, the effect it waits for (none while it waits for a call of its
+  subject), the data of that effect's latest progress report and `doing`, what it is doing in
+  the app's words (empty for an app core without the `doing` hook). The entry whose mode is
+  `blocking`, if there is one, is the call the machine waits for; then `actions` holds at
   most actions that quit
-- `Waiting`: The machine waits for a blocking request and no view is open yet, as it can at
+- `Waiting`: The machine waits for a blocking call and no view is open yet, as it can at
   `start`. There is nothing to show
 - `Rejected(message, reason, detail)`: The message was refused and nothing ran. It is the one
   way a message is refused. `message` says which message it was and what it was about.
@@ -740,16 +788,17 @@ These are the events the runtime produces, in the reference runtime's names:
   - `not_running`: a message before `start`, or an action or a task after `quit`
   - `already_started`: a second `start`
   - `stale`: sent for an older view stack (below)
-  - `busy`: the machine waits for a request that keeps the action out (section 5.1), or no view
+  - `busy`: the machine waits for a call that keeps the action out (section 5.1), or no view
     is open yet
   - `no_such_action`: the top view has no such action
-  - `not_available`: the `when` of the action or the task doesn't hold; from a host, also a
-    request that is not the shell's to resolve
+  - `not_available`: the `when` of the action or the task doesn't hold; a `resolve` for a call
+    that waits for one of its subject and has no effect in flight; from a host, also an effect
+    that is not the shell's to resolve
   - `form_not_valid`: the action needs a valid form
   - `wrong_payload`: the payload is not a value of the action's type, or the progress data is
-    that of another operation
+    not that of the effect in flight
   - `no_form`: no open view has the form of the edit
-  - `unknown_request`: a request id the runtime never handed out
+  - `unknown_request`: a call id the runtime never handed out
   - `not_cancellable`: `cancel` for an operation that isn't `cancellable`
   - `already_running`: the task runs already
   - `unreadable`: a value the C ABI can't read, or an id the machine doesn't have
@@ -763,24 +812,28 @@ These are the events the runtime produces, in the reference runtime's names:
 The runtime has this API:
 - `start()` begins.
 - `send(action, payload, revision)` delivers a user action.
-- `request(request_id)` returns a request while it is in flight, and nothing after.
+- `request(request_id)` returns a call while it is in flight, and nothing after.
 - `edit(form, fields, revision)` reports edited form fields, counts the edit, and shows the top
   view again.
-- `resolve(request_id, result=… | error=…)` reports an effect's outcome.
-- `take_started()` returns the requests started since the last call that are still in flight, in
-  any mode; one that a newer request already replaced isn't included. Every request leaves the
-  runtime this way. The driver calls it after every message, runs each `request` (id, op,
-  payload, subject, mode, cancellable) and reports back with `resolve`. Over the C ABI a request
+- `resolve(request_id, result=… | error=…)` reports how the effect a call waits for ended; the
+  call's `step` is handed it.
+- `take_started()` returns the calls that asked for an effect since the last call and still wait
+  for it, in any mode: the first effect of a call, and each one after a `resolve`. One that a
+  newer call already replaced isn't included. Every effect leaves the runtime this way. The
+  driver calls it after every message, runs the `effect` of each (id, op, the effect and its
+  request, subject, mode, cancellable) and reports back with `resolve`. Over the C ABI an effect
   without an executor in the core is passed to the effect callback.
+- `calls()` lists the calls the runtime holds, each with where it is in the turn of its subject:
+  waiting, begun, or replaced with an effect in flight.
 - `notify(kind, data)` reports a change from outside, such as a file watcher. A kind the machine
   doesn't declare is refused (section 7.2).
 - `refresh()` shows the top view again.
 - `available_actions()` and `is_available(action)` report what can be done in the top view.
 - `start_task(name)` starts a background task.
-- `progress(request_id, data)` reports progress for a request in flight. Data of another
-  operation is refused (section 5).
-- `cancel(request_id)` marks a cancellable request as cancelling and shows the top view again;
-  the host then tells its executor.
+- `progress(request_id, data)` reports progress for the effect a call waits for. Data of another
+  effect is refused (section 5).
+- `cancel(request_id)` marks a cancellable call as cancelling and shows the top view again;
+  the host then tells the executor of its effect in flight.
 - `slice(list, offset, limit, revision)` returns the items of a window of a long list in the top
   view's view model (section 3.4), or nothing if it is stale. A list the view doesn't declare, or
   the app core has no items for, returns nothing too: the shell may ask by a name that is out of
@@ -801,24 +854,26 @@ the same views doesn't change the revision.
 
 The project supplies an `App` with these hooks; none of them may do IO, and none can fail. When
 memory runs out, the runtime aborts, so a hook allocates with `uim.must` and returns its value.
-`prepare` fails its operation by returning an error of the machine, and `slice` returns nothing
-for a list the app core has no items for.
+`prepare` and `step` fail their operation by returning an error of the machine, and `slice`
+returns nothing for a list the app core has no items for.
 
 **Typed per case.** A hook that is about an operation, a view, a list, a form or a notification
 kind is called for one of them, known at compile time, with the types the machine names for
-it: the params, the request, the result and the progress data of that operation, the params
-and the view model of that view, the items of that list, the fields and the errors and hints of
-that form. The app core
-never names a case of a union, so a request, a result, a view model or an item of another
-operation, view or list doesn't compile. A hook with a `switch` on its operation or view only
-compiles the branch of each one.
+it: the params and the request of that operation and, in `step`, the effects it lists, each
+with its request, result and progress data; the params and the view model of that view, the
+items of that list, the fields and the errors and hints of that form. The app core never names
+a case of a union, so a request, a result, a view model or an item of another operation,
+effect, view or list doesn't compile. A hook with a `switch` on its operation or view only
+compiles the branch of each one, and `step` switches over the effect that ended without a
+default.
 
-Calls and requests:
-- A call carries the id of the request it makes (`call.id`), the form its action submitted
-  (`call.form`: the form of the view the action was sent in, for an action with `valid_form`;
-  only the first operation the action runs has it), and, once the request is made, the request
-  and its subject (`call.request`, `call.subject`). Ids grow, so of two requests the one with
-  the greater id is newer.
+Calls and steps:
+- A call carries its id (`call.id`), under which each of its effects is resolved, the form its
+  action submitted (`call.form`: the form of the view the action was sent in, for an action
+  with `valid_form`; only the first operation the action runs has it), and, once `prepare` made
+  it, the request and the subject (`call.request`, `call.subject`). `call.step` is the effect the
+  call waits for with its request, and in `step` the one that just ended. Ids grow, so of two
+  calls the one with the greater id is newer.
 - `call.action` is the action that led to the call with its payload, one of those that can
   reach the operation: the checks follow targets from each action as the runtime does (section
   9), and the type of `call.action` is a union of just those, each case holding the payload of
@@ -826,33 +881,38 @@ Calls and requests:
   the operation can run so. An app core handles each of them without a default, and reads a
   payload where it switches on the action. The fields of the payload are also in the context,
   and so in the params of the call where the operation declares them (section 3.2).
-- Every call that `prepare` built a request for ends in one `apply` or `apply_error`, or in an
-  `apply` that refuses the result followed by `apply_error` with the error it refused it with.
-  A concurrent request that a newer one replaced ends with the error `Superseded`.
-  `apply_error` hears of every error of a call but one its own `prepare` returned.
-- `subject(op, call)` says what the request acts on, for example which notebook, for an
-  operation with `subject = true`. The runtime passes it on as `request.subject` and doesn't
-  read it; its type is the machine's `subject` (section 1). An executor acts on the subject
-  and never on whatever is current when the request reaches it.
-- `running` is the list of the requests in flight, each with its id, operation, task, mode,
-  subject and latest progress data. The runtime keeps it; `state` and `view_model` are handed
-  it, so the app core keeps no table of its own.
-- `doing(op, call)` says what a request in flight is doing, in the app's words, such as
-  "Saving…". The runtime asks it for every request whenever it builds `running`, and the
-  entry carries the text as `doing`. The hook is optional: without it the text is empty. It
-  must not change the model.
+- `step(op, call, last)` orders the steps of a call. `last` is null for the first step; after
+  that it is the effect that ended, with its result or its error, `Cancelled` among them, as a
+  case of `Last(op)`. The hook folds that into the model and answers with `Next(op)`: the request
+  of the next effect, `done`, or an error that fails the operation. A call ends once, with the
+  outcome of its last step. A call that a newer one replaced, which `apply_error` hears of as
+  `Superseded`, takes no further step.
+- `apply_error(op, call, error)` hears of an error of a call that neither `prepare` nor `step`
+  saw: `Busy`, when the slot is taken and the call is not prepared, and `Superseded`.
+- `subject(op, call)` says what the call acts on, for example which notebook, for an
+  operation with `subject = true`. The runtime passes it on as `request.subject` and compares it
+  with the subjects of the other calls, so that those of one subject run one at a time; its type
+  is the machine's `subject` (section 1). An executor acts on the subject and never on whatever
+  is current when the effect reaches it.
+- `running` is the list of the calls in flight, each with its id, operation, task, mode,
+  subject, the effect it waits for and that effect's latest progress data. The runtime keeps it;
+  `state` and `view_model` are handed it, so the app core keeps no table of its own.
+- `doing(op, call)` says what a call in flight is doing, in the app's words, such as
+  "Uploading…": `call.step` is its step. The runtime asks it for every call whenever it builds
+  `running`, and the entry carries the text as `doing`. The hook is optional: without it the
+  text is empty. It must not change the model.
 - The live state is built once per message, and again after a hook that can change the model
-  (`prepare`, `apply`, `apply_error`, `on_progress`, `edit`, `on_open`, `on_close`,
-  `on_external`) or when the requests in flight change; so is the form of the top view.
+  (`prepare`, `step`, `apply_error`, `on_progress`, `edit`, `on_open`, `on_close`,
+  `on_external`) or when the calls in flight change; so is the form of the top view.
   `state`, `view_model`, `validate`, `doing` and `slice` must not change the model.
 
 The hooks:
 - `state(running)`
-- `prepare(op, call)`: a request of the operation's type, none, or an error
+- `prepare(op, call)`: the request of the call, of the operation's type, or an error
+- `step(op, call, last)`: the request of the next effect, `done`, or an error
 - `subject(op, call)`
 - `edit(form, fields)`
 - `validate(form)`: the fields of the form, with an error and a hint per field
-- `apply(op, call, result)`: nothing, or an error that refuses the result
 - `apply_error(op, call, error)`
 - `view_model(view, params, running)`
 - `on_open(view, params)`
@@ -865,7 +925,7 @@ The hooks:
 
 The [Zig library](../README.md) implements this contract in Zig names. Over its C ABI every
 value with a type is the C struct of its type: the params and the view model of a view, the
-items of its lists, the payload of an action, the `request`, `subject` and `result` of an
-operation, the data of an error that `error_data` declares, the data of a notification and the
-fields of a form, and the C header has a typed function for each. An enum crosses as the number
+items of its lists, the payload of an action, the `request` and `result` of an effect and the
+`subject` of its call, the data of an error that `error_data` declares, the data of a
+notification and the fields of a form, and the C header has a typed function for each. An enum crosses as the number
 of its case. [architecture.md](architecture.md), section 6.5, says how each type is laid out.

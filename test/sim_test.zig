@@ -65,17 +65,37 @@ fn Core(comptime M: type) type {
         pub fn prepare(c: *Self, _: Allocator, comptime op: M.Operation, _: Rt.Call(op)) Rt.Prepared(op) {
             if (c.bug == .crashes and op == .@"Op.Run") return .{ .fail = .{ .name = .Internal, .cause = "crashed" } };
             if (c.bug == .dice and dice.random().boolean()) return .{ .fail = .{ .name = .Sometimes } };
-            if (op == .@"Op.Flip") return .none;
             return .{ .request = {} };
         }
 
-        pub fn apply(c: *Self, comptime op: M.Operation, _: Rt.Call(op), _: ?M.ResultOf(op)) void {
+        /// An operation asks for the one effect it lists, if any, and is
+        /// done with its result, or fails with its error.
+        pub fn step(c: *Self, _: Allocator, comptime op: M.Operation, _: Rt.Call(op), last: ?M.Last(op)) M.Next(op) {
+            const effects = comptime uim.compile.tagNames(M.EffectOf(op));
+            const l = last orelse {
+                if (comptime effects.len != 0) return @unionInit(M.Next(op), effects[0], {});
+                c.applied(op);
+                return .done;
+            };
+            if (comptime effects.len == 0) unreachable;
+            switch (l) {
+                inline else => |ended| switch (ended) {
+                    .result => {
+                        c.applied(op);
+                        return .done;
+                    },
+                    .failure => |err| return .{ .fail = err },
+                },
+            }
+        }
+
+        fn applied(c: *Self, comptime op: M.Operation) void {
             if (c.bug == .flips and op == .@"Op.Flip") c.ok = false;
             if (comptime is(op, "Op.Pick")) c.picked += 1;
         }
 
-        pub fn onProgress(c: *Self, comptime op: M.Operation, _: Rt.Call(op), data: M.ProgressOf(op)) void {
-            if (comptime is(op, "Op.Push")) c.progress += 1 + data.percent;
+        pub fn onProgress(c: *Self, comptime op: M.Operation, _: Rt.Call(op), data: M.StepProgress(op)) void {
+            if (comptime is(op, "Op.Push")) c.progress += 1 + data.Push.percent;
         }
 
         pub fn edit(c: *Self, comptime form: M.Form, fields: M.FieldsOf(form)) void {
@@ -184,7 +204,7 @@ fn expectContains(haystack: []const u8, needle: []const u8) !void {
     }
 }
 
-fn last(v: anytype) []const u8 {
+fn lastLine(v: anytype) []const u8 {
     return v.log[v.log.len - 1];
 }
 
@@ -220,7 +240,7 @@ test "an operation that crashes in the app core" {
     const v = try mk.find(30, 60);
     defer v.deinit();
     try expectContains(v.problem, "ended in Internal");
-    try expectContains(last(v), "send run");
+    try expectContains(lastLine(v), "send run");
 }
 
 test "a project invariant about the live state" {
@@ -249,7 +269,7 @@ test "a project invariant about the view" {
     const v = try mk.find(30, 60);
     defer v.deinit();
     try expectEqualStrings("a dialog is open", v.problem);
-    try expectEqualStrings("send open {}", last(v));
+    try expectEqualStrings("send open {}", lastLine(v));
 }
 
 test "a violation shrinks to the messages that matter" {
@@ -386,8 +406,19 @@ const Tallies = struct {
         return .{ .count = t.count };
     }
 
-    pub fn apply(t: *Tallies, comptime _: U.M.Operation, _: Rt.Call(.@"Op.Bump"), result: ?U.Tally) void {
-        if (result) |r| t.count += r.count;
+    pub fn step(
+        t: *Tallies,
+        _: Allocator,
+        comptime op: U.M.Operation,
+        _: Rt.Call(op),
+        last: ?U.M.Last(op),
+    ) U.M.Next(op) {
+        const l = last orelse return .{ .Bump = {} };
+        switch (l.Bump) {
+            .result => |r| t.count += r.count,
+            .failure => |err| return .{ .fail = err },
+        }
+        return .done;
     }
 };
 
@@ -403,7 +434,7 @@ test "a type without a C layout runs on the runtime and in the simulator" {
     const started = rt.takeStarted();
     try expectEqual(1, started.len);
     const big: i128 = 1 << 100;
-    const shown = rt.resolve(started[0].call.id, .{ .result = .{ .@"Op.Bump" = .{ .count = big } } });
+    const shown = rt.resolve(started[0].call.id, .{ .result = .{ .Bump = .{ .count = big } } });
     try expectEqual(big, shown.shown.view_model.Home.count);
 
     var again: Tallies = .{};
@@ -412,7 +443,7 @@ test "a type without a C layout runs on the runtime and in the simulator" {
     const Counter = struct {
         const Self = @This();
         const Job = sim.Simulation(U.M).Job;
-        pub fn execute(_: *Self, _: Allocator, comptime op: U.M.Operation, _: *Job) !U.M.ResultOf(op) {
+        pub fn execute(_: *Self, _: Allocator, comptime effect: U.M.Effect, _: *Job) !U.M.ResultOf(effect) {
             return .{ .count = 1 << 100 };
         }
     };
@@ -420,4 +451,122 @@ test "a type without a C layout runs on the runtime and in the simulator" {
     var s: sim.Simulation(U.M).Simulator = .init(gpa, core, .of(&counter), 3, .{});
     defer s.deinit();
     try expect(try s.run(100) == null);
+}
+
+/// An app core and a world of the machine of steps of runtime_machines.zig:
+/// each operation asks for the effects it lists in their order, and one whose
+/// step failed counts the files before it fails.
+const Folders = struct {
+    const F = @import("runtime_machines.zig").steps.M;
+    const S = sim.Simulation(F);
+    const Rt = S.Rt;
+
+    runtime: *Rt,
+    world: S.World,
+    /// The effects the world ran, as "Op.Save Disk.Write".
+    ran: std.ArrayList([]const u8) = .empty,
+    waits: usize = 0,
+    arena: std.heap.ArenaAllocator = .init(gpa),
+
+    pub fn destroy(f: *Folders) void {
+        f.arena.deinit();
+        f.runtime.destroy();
+        gpa.destroy(f);
+    }
+
+    pub fn state(_: *Folders, _: Allocator, _: []const Rt.Running) F.State {
+        return .{ .ok = true };
+    }
+
+    pub fn prepare(_: *Folders, _: Allocator, comptime op: F.Operation, _: Rt.Call(op)) Rt.Prepared(op) {
+        return .{ .request = if (op == .@"Op.Save") .{ .note = "n", .paths = &.{"a.txt"} } else {} };
+    }
+
+    pub fn subject(_: *Folders, _: Allocator, comptime op: F.Operation, call: Rt.Call(op)) F.Subject {
+        const target = switch (call.action) {
+            inline else => |payload| payload,
+        };
+        return .{ .path = target.path orelse "home" };
+    }
+
+    pub fn step(_: *Folders, _: Allocator, comptime op: F.Operation, call: Rt.Call(op), last: ?F.Last(op)) F.Next(op) {
+        const effects = comptime uim.compile.tagNames(F.EffectOf(op));
+        const l = last orelse return ask(op, call, effects[0]);
+        switch (l) {
+            inline else => |ended, effect| {
+                const at = comptime uim.compile.indexOf(effects, @tagName(effect)).?;
+                switch (ended) {
+                    .result => if (at + 1 < effects.len) return ask(op, call, effects[at + 1]) else return .done,
+                    // A failed step before the last counts the files; the last fails the operation.
+                    .failure => |err| return if (at + 1 < effects.len) .{ .@"Disk.Scan" = {} } else .{ .fail = err },
+                }
+            },
+        }
+    }
+
+    fn ask(comptime op: F.Operation, call: Rt.Call(op), comptime effect: []const u8) F.Next(op) {
+        const request: F.RequestOf(@field(F.Effect, effect)) = switch (@field(F.Effect, effect)) {
+            .@"Disk.Write" => .{ .paths = call.request.?.paths },
+            .@"Disk.Seal" => .{ .note = call.request.?.note },
+            else => {},
+        };
+        return @unionInit(F.Next(op), effect, request);
+    }
+
+    pub fn execute(f: *Folders, a: Allocator, comptime effect: F.Effect, job: *S.Job) !F.ResultOf(effect) {
+        const text = try f.arena.allocator().print("{t} {t}", .{ job.request.call.op, effect });
+        try f.ran.append(f.arena.allocator(), text);
+        return switch (effect) {
+            .@"Disk.Seal" => .{ .id = try a.dupe(u8, "s") },
+            .@"Disk.Scan" => .{ .files = 1 },
+            else => {},
+        };
+    }
+
+    /// Counts the calls seen waiting for one of their folder.
+    pub fn check(f: *Folders, _: *const S.Simulator, shown: *const Rt.Shown, _: *sim.Problems) !void {
+        for (shown.running) |r| f.waits += @intFromBool(r.effect == null);
+    }
+
+    /// Two folders, so that calls of one subject meet.
+    pub fn candidates(
+        _: *Folders,
+        _: Allocator,
+        place: S.Place,
+        field: []const u8,
+        _: *const Rt.Shown,
+    ) !?sim.Candidates {
+        if (place == .payload and std.mem.eql(u8, field, "path")) return .{ .bytes = &.{ "a", "b" } };
+        return null;
+    }
+
+    const Make = struct {
+        pub fn make(_: *const Make) !*Folders {
+            const f = try gpa.create(Folders);
+            f.* = .{ .runtime = undefined, .world = .of(f) };
+            f.runtime = Rt.create(gpa, .of(f));
+            return f;
+        }
+    };
+};
+
+test "the simulator holds and fails any step, and the calls of one subject never overlap" {
+    const mk: Folders.Make = .{};
+    for (0..30) |seed| if (try Folders.S.simulate(gpa, &mk, seed, 120)) |v| {
+        defer v.deinit();
+        std.debug.print("{f}\n", .{v});
+        return error.TestUnexpectedViolation;
+    };
+    // The steps of a save ran in their order, and the world answered each.
+    const f = try mk.make();
+    defer f.destroy();
+    var s: Folders.S.Simulator = .init(gpa, f.runtime, f.world, 4, .{});
+    defer s.deinit();
+    try expect(try s.run(300) == null);
+    var saw_write = false;
+    var held = false;
+    for (f.ran.items) |line| saw_write = saw_write or std.mem.eql(u8, line, "Op.Save Disk.Write");
+    for (s.log.items) |line| held = held or std.mem.startsWith(u8, line, "finish Op.Save Disk.Seal");
+    try expect(saw_write and held);
+    try expect(f.waits != 0);
 }

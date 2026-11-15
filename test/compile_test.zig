@@ -75,21 +75,23 @@ test "Context has a ?T field for every name, and Payload a case for every payloa
     try expect(!@hasField(g.Payload, "Tagged")); // only the params of an operation
 }
 
-test "the unions of the hooks have a case for each view and operation" {
+test "the unions of the hooks have a case for each view, operation and effect" {
     try expectEqual(void, @FieldType(g.ViewParams, "Home"));
     try expectEqual(t.Path, @FieldType(g.ViewParams, "Detail"));
     try expectEqual(t.Tagged, @FieldType(g.OpParams, "Op.Tag"));
     try expectEqual(void, @FieldType(g.OpParams, "Op.Sync"));
-    try expectEqual(t.Tagged, @FieldType(g.Request, "Op.Tag"));
-    try expectEqual(t.Repo, @FieldType(g.Result, "Op.Tag"));
+    try expectEqual(t.Tagged, @FieldType(g.OpRequest, "Op.Tag"));
+    try expectEqual(t.Tagged, @FieldType(g.Request, "Tag"));
+    try expectEqual(t.Repo, @FieldType(g.Result, "Tag"));
     try expectEqual(void, g.Subject); // the machine names no subject type
-    try expectEqual(t.Tagged, g.RequestOf(.@"Op.Tag"));
+    try expectEqual(t.Tagged, g.OpRequestOf(.@"Op.Tag"));
+    try expectEqual(t.Repo, g.ResultOf(.Tag));
     try expectEqual(t.Path, g.ViewParamsOf(.Detail));
     try expectEqual(void, @FieldType(g.ViewModel, "Detail"));
     try expectEqual(0, @typeInfo(g.Fields).@"union".field_names.len);
     try expectEqual(0, @typeInfo(g.Notification).@"union".field_names.len);
     try expectEqual(0, @typeInfo(g.Item).@"union".field_names.len);
-    // What crosses the C ABI, each once: the params, the payloads, a request and a result.
+    // What crosses the C ABI, each once: the params, the payloads, and the request and the result of an effect.
     try expectEqual(4, g.crossing.len);
 }
 

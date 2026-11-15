@@ -37,24 +37,40 @@ const Core = struct {
         return .{ .request = .{ .n = n } };
     }
 
+    /// A repository of its own for each operation, so that the calls of one operation run one at a time
+    /// and those of two run beside each other.
     pub fn subject(_: *Core, _: Allocator, comptime op: g.Operation, _: Rt.Call(op)) g.Subject {
-        return .{ .repo = "/repo" };
+        return .{ .repo = "/repo/" ++ @tagName(op) };
     }
 
-    pub fn apply(c: *Core, comptime op: g.Operation, _: Rt.Call(op), result: ?g.ResultOf(op)) void {
-        const n: ?i64 = if (result) |r| r.n else null;
-        must(c.applied.append(c.a, must(if (n) |v|
-            c.a.print("{t} ok {d}", .{ op, v })
-        else
-            c.a.print("{t} ok", .{op}))));
+    /// The one effect of the operation, with the call's request, then done with its result, or
+    /// failed with its error.
+    pub fn step(c: *Core, _: Allocator, comptime op: g.Operation, call: Rt.Call(op), last: ?g.Last(op)) g.Next(op) {
+        const effect = comptime uim.compile.tagNames(g.EffectOf(op))[0];
+        const l = last orelse return @unionInit(g.Next(op), effect, call.request.?);
+        switch (@field(l, effect)) {
+            .result => |result| {
+                const text = if (result.n) |v| c.a.print("{t} ok {d}", .{ op, v }) else c.a.print("{t} ok", .{op});
+                must(c.applied.append(c.a, must(text)));
+                return .done;
+            },
+            .failure => |err| {
+                must(c.applied.append(c.a, must(c.a.print("{t} {t}", .{ op, err.name }))));
+                return .{ .fail = err };
+            },
+        }
     }
 
     pub fn applyError(c: *Core, comptime op: g.Operation, _: Rt.Call(op), err: Rt.OpError) void {
         must(c.applied.append(c.a, must(c.a.print("{t} {t}", .{ op, err.name }))));
     }
 
-    pub fn onProgress(c: *Core, comptime op: g.Operation, _: Rt.Call(op), data: g.ProgressOf(op)) void {
-        if (g.ProgressOf(op) != void) c.progress += data.n;
+    pub fn onProgress(c: *Core, comptime op: g.Operation, _: Rt.Call(op), data: g.StepProgress(op)) void {
+        switch (data) {
+            inline else => |of_effect| if (@TypeOf(of_effect) != void) {
+                c.progress += of_effect.n;
+            },
+        }
     }
 
     pub fn onExternal(c: *Core, comptime kind: g.NotificationKind, _: g.NotificationOf(kind)) void {
@@ -108,9 +124,9 @@ const Gate = struct {
     stopped: std.atomic.Value(usize) = .init(0),
     told: std.atomic.Value(usize) = .init(0),
 
-    pub fn run(gate: *Gate, comptime op: g.Operation, job: *Job, request: g.RequestOf(op)) !g.ResultOf(op) {
+    pub fn run(gate: *Gate, comptime effect: g.Effect, job: *Job, request: g.RequestOf(effect)) !g.ResultOf(effect) {
         _ = gate.runs.fetchAdd(1, .monotonic);
-        try expectEqualStrings("/repo", job.subject.?.repo);
+        try expect(std.mem.startsWith(u8, job.subject.?.repo, "/repo/"));
         while (gate.held.load(.acquire)) {
             if (job.isCancelled()) {
                 _ = gate.stopped.fetchAdd(1, .monotonic);
@@ -118,7 +134,7 @@ const Gate = struct {
             }
             try gate.io.sleep(.fromMilliseconds(1), .awake);
         }
-        if (op == .@"Op.Push") job.progress(.{ .@"Op.Push" = .{ .n = 5 } });
+        if (effect == .Push) job.progress(.{ .Push = .{ .n = 5 } });
         // An error only the app core raises, which no executor may report.
         if ((request.n orelse 0) == 13) return job.fail(.@"Input.Invalid", "thirteen");
         return .{ .n = request.n };
@@ -196,6 +212,9 @@ fn describe(w: *Io.Writer, event: *const abi.Event) Io.Writer.Error!void {
                 try s.write(@tagName(r.mode));
                 try s.objectField("task");
                 try s.write(if (r.has_task != 0) g.machine.tasks[r.task].name else null);
+                try s.objectField("effect");
+                const effect: ?g.Effect = if (r.has_effect != 0) @fromBackingInt(@intCast(r.effect)) else null;
+                try s.write(if (effect) |e| @tagName(e) else null);
                 try s.objectField("cancellable");
                 try s.write(r.cancellable == 1);
                 try s.objectField("cancelling");
@@ -269,13 +288,14 @@ const Recorder = struct {
     slice_from_callback: ?*Host = null,
     slice_error: ?Host.SliceError = null,
 
-    const Effect = struct { id: u64, op: []const u8, payload: []const u8 };
+    /// A shell effect: the id of its call, the effect's name and its payload.
+    const Effect = struct { id: u64, effect: []const u8, payload: []const u8 };
 
     fn deinit(r: *Recorder) void {
         for (r.events.items) |e| r.gpa.free(e);
         r.events.deinit(r.gpa);
         for (r.effects.items) |e| {
-            r.gpa.free(e.op);
+            r.gpa.free(e.effect);
             r.gpa.free(e.payload);
         }
         r.effects.deinit(r.gpa);
@@ -308,17 +328,17 @@ const Recorder = struct {
 
     fn onEffect(ctx: ?*anyopaque, request: *const Rt.Request) void {
         const r: *Recorder = @ptrCast(@alignCast(ctx.?));
-        const n = switch (request.payload) {
+        const n = switch (request.effect.?) {
             inline else => |payload| payload.n,
         };
-        r.addEffect(request.call.id, @tagName(request.call.op), nText(r.gpa, n));
+        r.addEffect(request.call.id, @tagName(request.waitsFor().?), nText(r.gpa, n));
     }
 
-    fn addEffect(r: *Recorder, id: u64, op: []const u8, payload: []const u8) void {
+    fn addEffect(r: *Recorder, id: u64, effect_name: []const u8, payload: []const u8) void {
         r.mutex.lockUncancelable(r.io);
         r.effects.append(r.gpa, .{
             .id = id,
-            .op = r.gpa.dupe(u8, op) catch @panic("out of memory"),
+            .effect = r.gpa.dupe(u8, effect_name) catch @panic("out of memory"),
             .payload = payload,
         }) catch @panic("out of memory");
         r.mutex.unlock(r.io);
@@ -388,8 +408,8 @@ const Fixture = struct {
         f.recorder = .{ .gpa = gpa, .io = io };
         f.rt = Rt.create(gpa, .of(&f.core));
         errdefer f.rt.destroy();
-        // One gate runs four operations.
-        const routes = Host.routesOf(&.{ .@"Op.Save", .@"Op.Load", .@"Op.Push", .@"Op.Bg" }, &f.gate);
+        // One gate runs four effects; Copy is the shell's.
+        const routes = Host.routesOf(&.{ .Save, .Load, .Push, .Bg }, &f.gate);
         f.host = try Host.create(gpa, io, f.rt, .{
             .routes = &routes,
             .timers = config.timers,
@@ -545,14 +565,14 @@ test "an operation without a route is a shell effect, resolved by the shell" {
     defer f.destroy();
     f.host.send(.copy, {}, null);
     const effect = try f.recorder.effect(0);
-    try expectEqualStrings("Op.Copy", effect.op);
+    try expectEqualStrings("Copy", effect.effect);
     try expectEqualStrings("{}", effect.payload);
     _ = try f.recorder.next("\"blocking\":\"Op.Copy\"");
-    f.host.resolve(effect.id, .{ .result = .{ .@"Op.Copy" = .{ .n = 4 } } });
+    f.host.resolve(effect.id, .{ .result = .{ .Copy = .{ .n = 4 } } });
     const done = try f.recorder.next("\"blocking\":null");
     try expectContains(done, "\"last\":[\"Op.Copy ok 4\"]");
     // Late: the effect was resolved already.
-    f.host.resolve(effect.id, .{ .result = .{ .@"Op.Copy" = .{} } });
+    f.host.resolve(effect.id, .{ .result = .{ .Copy = .{} } });
 
     f.host.send(.copy, {}, null);
     const second = try f.recorder.effect(1);
@@ -562,11 +582,11 @@ test "an operation without a route is a shell effect, resolved by the shell" {
     try expectContains(failed, "\"stack\":[\"Home\",\"Err\"]");
 }
 
-test "an outcome of another operation, or data of another error, fails the effect as Internal" {
+test "an outcome of another effect, or data of another error, fails the effect as Internal" {
     const f = try Fixture.started(.{});
     defer f.destroy();
     const outcomes = [_]Host.Outcome{
-        .{ .result = .{ .@"Op.Save" = .{} } },
+        .{ .result = .{ .Save = .{} } },
         .{ .failure = .{ .name = .@"Clipboard.Denied", .data = .{ .@"Clipboard.Busy" = .{ .repo = "/r" } } } },
     };
     for (outcomes, 0..) |outcome, i| {
@@ -579,23 +599,24 @@ test "an outcome of another operation, or data of another error, fails the effec
     }
 }
 
-test "without a shell, an operation without a route fails as Internal" {
+test "without a shell, an effect without a route fails as Internal" {
     const f = try Fixture.started(.{ .shell = false });
     defer f.destroy();
     f.host.send(.copy, {}, null);
     const failed = try f.recorder.next("\"view\":\"Err\"");
-    try expectContains(failed, "no executor and no shell runs this operation");
+    try expectContains(failed, "no executor and no shell runs this effect");
 }
 
-test "the shell can't resolve a request an executor runs" {
+test "the shell can't resolve an effect an executor runs" {
     const f = try Fixture.started(.{});
     defer f.destroy();
     f.gate.held.store(true, .release);
     f.host.send(.push, {}, null);
     const id = try runningId(try f.recorder.next("\"op\":\"Op.Push\""));
-    f.host.resolve(id, .{ .result = .{ .@"Op.Push" = .{} } });
+    f.host.resolve(id, .{ .result = .{ .Push = .{} } });
     const rejected = try f.recorder.next("\"type\":\"rejected\"");
-    try expectContains(rejected, "\"reason\":\"not_available\",\"detail\":\"an executor runs this request\"");
+    try expectContains(rejected, "\"reason\":\"not_available\"");
+    try expectContains(rejected, "\"detail\":\"an executor runs the effect of this call\"");
 }
 
 // ---- what a correct caller doesn't send ----
@@ -615,9 +636,9 @@ test "the host passes on what the runtime refuses" {
     // A request the runtime never made is a bug of the caller, unlike a late one.
     f.host.cancel(99);
     try expectContains(try f.recorder.next("rejected"), "\"action\":\"cancel:99\",\"reason\":\"unknown_request\"");
-    f.host.resolve(99, .{ .result = .{ .@"Op.Copy" = .{} } });
+    f.host.resolve(99, .{ .result = .{ .Copy = .{} } });
     try expectContains(try f.recorder.next("rejected"), "\"action\":\"resolve:99\",\"reason\":\"unknown_request\"");
-    f.host.progress(99, .{ .@"Op.Push" = .{ .n = 1 } });
+    f.host.progress(99, .{ .Push = .{ .n = 1 } });
     try expectContains(try f.recorder.next("rejected"), "\"action\":\"progress:99\",\"reason\":\"unknown_request\"");
 
     f.gate.held.store(true, .release);
@@ -709,7 +730,9 @@ test "messages from many threads are each handled once, one at a time" {
     const done = try f.recorder.next(std.fmt.comptimePrint("\"settled\":{d},", .{loads}));
     try expectContains(done, std.fmt.comptimePrint("\"external\":{d}", .{notifies}));
     try expectContains(done, "\"running\":[]");
-    try expectEqual(loads, f.gate.runs.load(.monotonic));
+    // The loads of one repository run one at a time: one replaced before its turn came never ran.
+    const runs = f.gate.runs.load(.monotonic);
+    try expect(runs >= 1 and runs <= loads);
 }
 
 // ---- an executor without a host ----
@@ -719,21 +742,21 @@ test "an executor runs on a test job, which records its progress" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var gate: Gate = .{ .io = std.testing.io };
-    const routes = Host.routesOf(&.{ .@"Op.Save", .@"Op.Push" }, &gate);
+    const routes = Host.routesOf(&.{ .Save, .Push }, &gate);
 
-    const push = Host.TestJob(.@"Op.Push").create(arena, std.testing.io, .{ .n = 3 }, .{ .repo = "/repo" });
+    const push = Host.TestJob(.Push).create(arena, std.testing.io, .{ .n = 3 }, .{ .repo = "/repo/a" });
     try expectEqual(3, (try push.run(routes[1].executor)).n);
     try expectEqual(1, push.reported.items.len);
     try expectEqual(5, push.reported.items[0].n);
 
-    // Routed to another operation, the executor fails the job.
-    const save = Host.TestJob(.@"Op.Push").create(arena, std.testing.io, .{ .n = 1 }, .{ .repo = "/repo" });
+    // Routed to another effect, the executor fails the job.
+    const save = Host.TestJob(.Push).create(arena, std.testing.io, .{ .n = 1 }, .{ .repo = "/repo/a" });
     try std.testing.expectError(error.OpFailed, save.run(routes[0].executor));
     try expectEqual(.Internal, save.job.failure.?.name);
 
     // A job that is cancelled: the executor is told, and stops.
     gate.held.store(true, .release);
-    const held = Host.TestJob(.@"Op.Save").create(arena, std.testing.io, .{ .n = 2 }, .{ .repo = "/repo" });
+    const held = Host.TestJob(.Save).create(arena, std.testing.io, .{ .n = 2 }, .{ .repo = "/repo/a" });
     held.cancel(routes[0].executor);
     try std.testing.expectError(error.OpFailed, held.run(routes[0].executor));
     try expectEqual(.Cancelled, held.job.failure.?.name);
@@ -761,7 +784,7 @@ const Project = struct {
         p.arena = .init(gpa);
         p.core = .{ .a = p.arena.allocator() };
         p.gate = .{ .io = io };
-        p.table = Host.routesOf(&.{.@"Op.Save"}, &p.gate);
+        p.table = Host.routesOf(&.{.Save}, &p.gate);
         return p;
     }
 
@@ -793,15 +816,21 @@ fn cEffect(ctx: ?*anyopaque, effect: *const abi.Effect) callconv(.c) void {
     const r: *Recorder = @ptrCast(@alignCast(ctx.?));
     defer C.release_effect(effect);
     const about: *const Held(types.Subject) = @ptrCast(@alignCast(effect.subject.?));
-    expectEqualStrings("/repo", std.mem.span(about.repo.?)) catch @panic("wrong subject");
+    if (!std.mem.startsWith(u8, std.mem.span(about.repo.?), "/repo/")) @panic("wrong subject");
     const request: *const Held(types.N) = @ptrCast(@alignCast(effect.payload.?));
     const n: ?i64 = if (request.has_n != 0) request.n else null;
-    r.addEffect(effect.request_id, g.machine.operations[effect.op_id].name, nText(r.gpa, n));
+    const named: g.Effect = @fromBackingInt(@intCast(effect.effect_id));
+    r.addEffect(effect.request_id, @tagName(named), nText(r.gpa, n));
 }
 
 /// The index of an operation of the machine.
 fn opId(name: []const u8) u32 {
     return @backingInt(std.meta.stringToEnum(g.Operation, name).?);
+}
+
+/// The index of an effect of the machine.
+fn effectId(name: []const u8) u32 {
+    return @backingInt(std.meta.stringToEnum(g.Effect, name).?);
 }
 
 fn numbered(value: i64) Held(types.N) {
@@ -837,7 +866,7 @@ test "the C ABI: a session through the exported functions" {
     try expectContains(
         try recorder.next("\"blocking\":\"Op.Save\""),
         // The app core has no `doing` hook: the text is empty.
-        "{\"id\":1,\"op\":\"Op.Save\",\"mode\":\"blocking\",\"task\":null," ++
+        "{\"id\":1,\"op\":\"Op.Save\",\"mode\":\"blocking\",\"task\":null,\"effect\":\"Save\"," ++
             "\"cancellable\":false,\"cancelling\":false,\"doing\":\"\"}",
     );
     try expectContains(try recorder.next("\"view\":\"Saved\""), "\"revision\":3"); // one main view closed, one opened
@@ -873,18 +902,18 @@ test "the C ABI: a session through the exported functions" {
 
     C.send(core, 5, act(.copy), null);
     const effect = try recorder.effect(0);
-    try expectEqualStrings("Op.Copy", effect.op);
+    try expectEqualStrings("Copy", effect.effect);
     try expectEqualStrings("{}", effect.payload);
     C.cancel(core, effect.id);
     try expectContains(try recorder.next("rejected"), "\"reason\":\"not_cancellable\"");
-    C.resolve(core, effect.id, opId("Op.Copy"), &.{ .result = &numbered(9) });
+    C.resolve(core, effect.id, effectId("Copy"), &.{ .result = &numbered(9) });
     _ = try recorder.next("\"last\":[\"Op.Save ok\",\"Op.Copy ok 9\"]");
 
     // The action says what the payload points to.
     C.send(core, 5, act(.load), &numbered(2));
     const load = try recorder.effect(1);
     try expectEqualStrings("{\"n\":2}", load.payload);
-    C.resolve(core, load.id, opId("Op.Load"), &.{ .result = &numbered(2) });
+    C.resolve(core, load.id, effectId("Load"), &.{ .result = &numbered(2) });
     _ = try recorder.next("\"last\":[\"Op.Save ok\",\"Op.Copy ok 9\",\"Op.Load ok 2\"]");
     C.send(core, 5, 99, null);
     try expectContains(
@@ -900,7 +929,7 @@ test "the C ABI: a session through the exported functions" {
     C.send(core, 5, act(.copy), null);
     const failing = try recorder.effect(2);
     const denied: abi.OpError = .{ .error_id = @backingInt(g.Error.@"Clipboard.Denied"), .cause = "no" };
-    C.resolve(core, failing.id, opId("Op.Copy"), &.{ .@"error" = &denied });
+    C.resolve(core, failing.id, effectId("Copy"), &.{ .@"error" = &denied });
     const refused = try recorder.next("\"view\":\"Err\"");
     try expectContains(refused, "\"error\":{\"name\":\"Clipboard.Denied\",\"cause\":\"no\"}");
     C.send(core, 6, act(.close), null);
@@ -913,11 +942,11 @@ test "the C ABI: a session through the exported functions" {
         .data = &Held(types.Subject){ .repo = "\xff" },
     };
     const unreadable = [_]struct { u32, ?*const abi.Outcome, []const u8 }{
-        .{ opId("Op.Copy"), null, "resolved without an outcome" },
-        .{ 99, &.{}, "resolved with an unknown operation id" },
-        .{ opId("Op.Copy"), &.{}, "the N is NULL" },
-        .{ opId("Op.Copy"), &.{ .@"error" = &.{ .error_id = 99 } }, "resolved with an unknown error id" },
-        .{ opId("Op.Copy"), &.{ .@"error" = &busy }, "Subject.repo is not UTF-8" },
+        .{ effectId("Copy"), null, "resolved without an outcome" },
+        .{ 99, &.{}, "resolved with an unknown effect id" },
+        .{ effectId("Copy"), &.{}, "the N is NULL" },
+        .{ effectId("Copy"), &.{ .@"error" = &.{ .error_id = 99 } }, "resolved with an unknown error id" },
+        .{ effectId("Copy"), &.{ .@"error" = &busy }, "Subject.repo is not UTF-8" },
     };
     for (unreadable, 3..) |case, index| {
         C.send(core, revision, act(.copy), null);
@@ -985,7 +1014,7 @@ test "the event structs are laid out as C lays them out" {
     try expectEqual(
         .{ 0, 8, 16, 16 + word, 16 + 2 * word },
         .{
-            @offsetOf(abi.Effect, "request_id"), @offsetOf(abi.Effect, "op_id"), @offsetOf(abi.Effect, "payload"),
+            @offsetOf(abi.Effect, "request_id"), @offsetOf(abi.Effect, "effect_id"), @offsetOf(abi.Effect, "payload"),
             @offsetOf(abi.Effect, "subject"),    @sizeOf(abi.Effect),
         },
     );
@@ -1001,11 +1030,14 @@ test "the event structs are laid out as C lays them out" {
     try expectEqual(8, @offsetOf(abi.Running, "op"));
     try expectEqual(12, @offsetOf(abi.Running, "has_task"));
     try expectEqual(16, @offsetOf(abi.Running, "task"));
-    try expectEqual(20, @offsetOf(abi.Running, "mode"));
-    try expectEqual(24, @offsetOf(abi.Running, "cancellable"));
-    try expectEqual(25, @offsetOf(abi.Running, "cancelling"));
-    try expectEqual(24 + word, @offsetOf(abi.Running, "doing"));
-    try expectEqual(std.mem.alignForward(usize, 24 + 2 * word, 8), @sizeOf(abi.Running));
+    try expectEqual(20, @offsetOf(abi.Running, "has_effect"));
+    try expectEqual(24, @offsetOf(abi.Running, "effect"));
+    try expectEqual(28, @offsetOf(abi.Running, "mode"));
+    try expectEqual(32, @offsetOf(abi.Running, "cancellable"));
+    try expectEqual(33, @offsetOf(abi.Running, "cancelling"));
+    const doing = std.mem.alignForward(usize, 34, word);
+    try expectEqual(doing, @offsetOf(abi.Running, "doing"));
+    try expectEqual(std.mem.alignForward(usize, doing + word, 8), @sizeOf(abi.Running));
 
     try expectEqual(.{ word, 2 * word }, .{ @offsetOf(abi.ErrorInfo, "cause"), @sizeOf(abi.ErrorInfo) });
     try expectEqual(
@@ -1033,6 +1065,8 @@ fn inFlight(
     cancelling: bool,
     doing: []const u8,
 ) Rt.Running {
+    // A call of a task waits for a call of its subject here; the others for their effect.
+    const effect: ?g.Effect = if (task != null) null else std.meta.stringToEnum(g.Effect, @tagName(op)[3..]).?;
     return .{
         .id = id,
         .op = op,
@@ -1041,6 +1075,7 @@ fn inFlight(
         .cancellable = cancellable,
         .cancelling = cancelling,
         .subject = null,
+        .effect = effect,
         .progress = null,
         .doing = doing,
     };
@@ -1095,6 +1130,8 @@ test "a shown event as a struct: strings, arrays, and what can be absent" {
     const first = shown.running[0];
     try expectEqual(7, first.id);
     try expectEqual(opId("Op.Save"), first.op);
+    try expectEqual(1, first.has_effect);
+    try expectEqual(effectId("Save"), first.effect);
     try expectEqual(0, first.has_task);
     try expectEqual(abi.Mode.blocking, first.mode);
     try expectEqual(.{ 0, 0 }, .{ first.cancellable, first.cancelling });
@@ -1104,6 +1141,7 @@ test "a shown event as a struct: strings, arrays, and what can be absent" {
     try expectEqual(opId("Op.Bg"), second.op);
     try expectEqual(1, second.has_task);
     try expectEqual(@backingInt(g.Task.Tick), second.task);
+    try expectEqual(0, second.has_effect); // it waits for a call of its subject
     try expectEqual(abi.Mode.concurrent, second.mode);
     try expectEqual(.{ 1, 1 }, .{ second.cancellable, second.cancelling });
     try expectEqualStrings("", std.mem.span(second.doing)); // empty, never null

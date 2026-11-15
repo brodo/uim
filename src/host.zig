@@ -1,7 +1,7 @@
 //! The host: drives a `Runtime(M)` from one core thread. Messages from any
 //! thread are queued in a mailbox and handled in arrival order. Events are
-//! pushed to a callback on the core thread, requests go to executors on the
-//! threads of an `Io`, or to the shell as effects.
+//! pushed to a callback on the core thread; each effect a call asks for goes
+//! to the executor of that effect on the threads of an `Io`, or to the shell.
 //!
 //! Threads: every function of a host except `create` and `destroy` may be
 //! called from any thread, also from inside a callback; `slice` waits for the
@@ -11,9 +11,9 @@
 //!
 //! Memory: what a callback is handed is valid only during the callback. What
 //! a message call is handed is copied before the call returns. A job holds a
-//! copy of its request's payload and subject, which its executor reads on
-//! another thread. A window is built in the arena of the caller of `slice`,
-//! who waits for it.
+//! copy of its effect's request and its call's subject, which its executor
+//! reads on another thread. A window is built in the arena of the caller of
+//! `slice`, who waits for it.
 //!
 //! When memory runs out, the host aborts: an app with a UI can't go on
 //! without its core.
@@ -76,17 +76,21 @@ pub fn Host(comptime M: type) type {
         pub const OpError = Rt.OpError;
 
         /// A machine without operations has no value of `M.Operation`, and
-        /// so no request, no outcome and no job.
+        /// so no call, no outcome and no message about one.
         const has_operations = M.machine.operations.len != 0;
+        /// A machine without effects has no value of `M.Effect`, and so no job.
+        const has_effects = effect_count != 0;
+        const effect_count = @typeInfo(M.Effect).@"enum".field_names.len;
 
         gpa: Allocator,
         io: Io,
         runtime: *Rt,
         options: Options,
-        /// The executor of each operation, by its index; null for a shell effect.
-        executors: [M.machine.operations.len]?Executor,
+        /// The executor of each effect, by its index; null for a shell effect.
+        executors: [effect_count]?Executor,
         mailbox: Mailbox(Message) = .{},
-        /// Requests an executor is running, by id. Core thread only.
+        /// The effects an executor is running, by the id of their call.
+        /// A call has one in flight at a time. Core thread only.
         jobs: std.AutoArrayHashMapUnmanaged(u64, *Work) = .empty,
         /// The executors' and the timers' threads.
         group: Io.Group = .init,
@@ -98,17 +102,18 @@ pub fn Host(comptime M: type) type {
         /// The host whose core thread this is.
         threadlocal var on_core_thread_of: ?*const Self = null;
 
-        /// One request on its way through an executor. `run` gets it on a
+        /// One effect on its way through an executor. `run` gets it on a
         /// worker thread. `payload` and `subject` are the job's copies of the
-        /// request's. It holds nothing of a host: what it tells the outside
-        /// goes to `reporter`, so a test runs an executor on a job of its own
-        /// (`TestJob`).
+        /// effect's request and of the call's subject. It holds nothing of a
+        /// host: what it tells the outside goes to `reporter`, so a test runs
+        /// an executor on a job of its own (`TestJob`).
         pub const Job = struct {
+            /// The id of the call the effect is a step of.
             id: u64,
-            op: M.Operation,
-            /// The case of `op`.
+            effect: M.Effect,
+            /// The request of the effect: the case of `effect`.
             payload: M.Request,
-            /// What the request acts on, as the app core named it, for an
+            /// What the call acts on, as the app core named it, for an
             /// operation with a subject.
             subject: ?M.Subject,
             /// Lives as long as the job. The outcome `run` returns is allocated here.
@@ -125,19 +130,20 @@ pub fn Host(comptime M: type) type {
                 progress: *const fn (ptr: ?*anyopaque, job: *Job, data: M.Progress) void,
             };
 
-            /// The request was cancelled or replaced, or the host is shutting
-            /// down. The executor should stop and return; what it returns is
-            /// then ignored, except after `cancel`, where it resolves the request.
+            /// The call was cancelled or replaced, or the host is shutting
+            /// down. The executor should stop and return; what it returns
+            /// ends the effect all the same, and after `cancel` the call's
+            /// `step` is handed it.
             pub fn isCancelled(job: *const Job) bool {
                 return job.cancelled.load(.acquire);
             }
 
-            /// Reports progress: the case of the job's operation.
+            /// Reports progress: the case of the job's effect.
             pub fn progress(job: *Job, data: M.Progress) void {
                 job.reporter.progress(job.reporter.ptr, job, data);
             }
 
-            /// Ends the request with an error: `return job.fail(err, cause)`
+            /// Ends the effect with an error: `return job.fail(err, cause)`
             /// from `run`, with the failure `OpError.of(err, cause)`. The
             /// cause and what the data points to must live as long as the
             /// job: the executor builds them in the job's arena.
@@ -183,24 +189,24 @@ pub fn Host(comptime M: type) type {
             }
         };
 
-        /// A job of the operation `op` for a test that runs an executor
+        /// A job of the effect `effect` for a test that runs an executor
         /// itself, without a host. It keeps the progress the executor reports,
         /// and everything is allocated in the arena it is created in.
-        pub fn TestJob(comptime op: M.Operation) type {
+        pub fn TestJob(comptime effect: M.Effect) type {
             return struct {
                 const Test = @This();
 
                 job: Job,
                 /// What the executor reported, in order.
-                reported: std.ArrayList(M.ProgressOf(op)) = .empty,
+                reported: std.ArrayList(M.ProgressOf(effect)) = .empty,
 
                 /// A job with copies of `request` and `subject`.
-                pub fn create(arena: Allocator, io: Io, request: M.RequestOf(op), subject: ?M.Subject) *Test {
+                pub fn create(arena: Allocator, io: Io, request: M.RequestOf(effect), subject: ?M.Subject) *Test {
                     const tj = must(arena.create(Test));
                     tj.* = .{ .job = .{
                         .id = 1,
-                        .op = op,
-                        .payload = typed.clone(arena, @unionInit(M.Request, @tagName(op), request)),
+                        .effect = effect,
+                        .payload = typed.clone(arena, @unionInit(M.Request, @tagName(effect), request)),
                         .subject = typed.clone(arena, subject),
                         .arena = arena,
                         .io = io,
@@ -209,11 +215,11 @@ pub fn Host(comptime M: type) type {
                     return tj;
                 }
 
-                /// Runs `executor` on the job: the result of `op`, or
+                /// Runs `executor` on the job: the result of `effect`, or
                 /// `error.OpFailed` with the error in `job.failure`.
-                pub fn run(tj: *Test, executor: Executor) error{OpFailed}!M.ResultOf(op) {
+                pub fn run(tj: *Test, executor: Executor) error{OpFailed}!M.ResultOf(effect) {
                     switch (executor.run(&tj.job)) {
-                        .result => |result| return @field(result, @tagName(op)),
+                        .result => |result| return @field(result, @tagName(effect)),
                         .failure => |failure| {
                             tj.job.failure = failure;
                             return error.OpFailed;
@@ -228,13 +234,13 @@ pub fn Host(comptime M: type) type {
 
                 fn record(ptr: ?*anyopaque, job: *Job, data: M.Progress) void {
                     const tj: *Test = @ptrCast(@alignCast(ptr.?));
-                    const of_op = @field(data, @tagName(op));
-                    must(tj.reported.append(job.arena, typed.clone(job.arena, of_op)));
+                    const of_effect = @field(data, @tagName(effect));
+                    must(tj.reported.append(job.arena, typed.clone(job.arena, of_effect)));
                 }
             };
         }
 
-        /// Runs requests. `run` is called on a worker thread and may block.
+        /// Runs effects. `run` is called on a worker thread and may block.
         /// `cancel` is called from another thread while `run` is running, at
         /// most once per job, and must not block.
         pub const Executor = struct {
@@ -251,34 +257,34 @@ pub fn Host(comptime M: type) type {
                 return e.vtable.run(e.ptr, job);
             }
 
-            /// Wraps a pointer to an implementation of the one operation `op`.
-            /// It declares `run(job: *Job, request: M.RequestOf(op))
-            /// !M.ResultOf(op)`; a type is `void` where the operation declares
-            /// none. An implementation of many operations is routed with
+            /// Wraps a pointer to an implementation of the one effect `effect`.
+            /// It declares `run(job: *Job, request: M.RequestOf(effect))
+            /// !M.ResultOf(effect)`; a type is `void` where the effect declares
+            /// none. An implementation of many effects is routed with
             /// `routesOf`. It may declare `cancel(job: *Job) void`. An error
-            /// from `run` is the error `Internal` of the operation;
+            /// from `run` is the error `Internal` of the effect;
             /// `error.Canceled` is the error `Cancelled`, and the error of
-            /// `job.fail` the error it was given. Routed to another operation,
-            /// it fails the request as `Internal`.
-            pub fn typed(comptime op: M.Operation, impl: anytype) Executor {
+            /// `job.fail` the error it was given. Routed to another effect,
+            /// it fails it as `Internal`.
+            pub fn typed(comptime effect: M.Effect, impl: anytype) Executor {
                 const T = @typeInfo(@TypeOf(impl)).pointer.child;
-                comptime requireRun(T, .one, op);
-                return wrap(op, T, impl, struct {
-                    fn run(i: *T, job: *Job, request: M.RequestOf(op)) anyerror!M.ResultOf(op) {
+                comptime requireRun(T, .one, effect);
+                return wrap(effect, T, impl, struct {
+                    fn run(i: *T, job: *Job, request: M.RequestOf(effect)) anyerror!M.ResultOf(effect) {
                         return i.run(job, request);
                     }
                 }.run);
             }
 
-            /// The executor of `op` for an implementation of many, whose
-            /// `run(comptime op: M.Operation, job: *Job, request: M.RequestOf(op))
-            /// !M.ResultOf(op)` takes the operation (`routesOf`).
-            fn ofMany(comptime op: M.Operation, impl: anytype) Executor {
+            /// The executor of `effect` for an implementation of many, whose
+            /// `run(comptime effect: M.Effect, job: *Job, request: M.RequestOf(effect))
+            /// !M.ResultOf(effect)` takes the effect (`routesOf`).
+            fn ofMany(comptime effect: M.Effect, impl: anytype) Executor {
                 const T = @typeInfo(@TypeOf(impl)).pointer.child;
-                comptime requireRun(T, .many, op);
-                return wrap(op, T, impl, struct {
-                    fn run(i: *T, job: *Job, request: M.RequestOf(op)) anyerror!M.ResultOf(op) {
-                        return i.run(op, job, request);
+                comptime requireRun(T, .many, effect);
+                return wrap(effect, T, impl, struct {
+                    fn run(i: *T, job: *Job, request: M.RequestOf(effect)) anyerror!M.ResultOf(effect) {
+                        return i.run(effect, job, request);
                     }
                 }.run);
             }
@@ -287,14 +293,15 @@ pub fn Host(comptime M: type) type {
 
             /// Fails the compilation unless `T.run` is of the form `form`. The
             /// form is told by the type of its first parameter after the
-            /// implementation: the job, or the operation.
-            fn requireRun(comptime T: type, comptime form: Form, comptime op: M.Operation) void {
-                const one = "run(job: *Job, request: M.RequestOf(op)) !M.ResultOf(op)";
-                const many = "run(comptime op: M.Operation, job: *Job, request: M.RequestOf(op)) !M.ResultOf(op)";
+            /// implementation: the job, or the effect.
+            fn requireRun(comptime T: type, comptime form: Form, comptime effect: M.Effect) void {
+                const one = "run(job: *Job, request: M.RequestOf(effect)) !M.ResultOf(effect)";
+                const many = "run(comptime effect: M.Effect, job: *Job, request: M.RequestOf(effect)) " ++
+                    "!M.ResultOf(effect)";
                 const wanted = switch (form) {
-                    .one => "Executor.typed(." ++ @tagName(op) ++ ", impl) serves one operation: " ++
+                    .one => "Executor.typed(." ++ @tagName(effect) ++ ", impl) serves one effect: " ++
                         @typeName(T) ++ " needs " ++ one ++ "; one that serves many is routed with routesOf",
-                    .many => "routesOf serves many operations: " ++ @typeName(T) ++ " needs " ++ many ++
+                    .many => "routesOf serves many effects: " ++ @typeName(T) ++ " needs " ++ many ++
                         "; one that serves one is routed with Executor.typed",
                 };
                 if (!@hasDecl(T, "run")) @compileError(wanted);
@@ -302,23 +309,23 @@ pub fn Host(comptime M: type) type {
                 const first: ?type = if (params.len > 1) params[1] else null;
                 const fits = switch (form) {
                     .one => first == *Job,
-                    .many => first == M.Operation,
+                    .many => first == M.Effect,
                 };
                 if (!fits) @compileError(wanted);
             }
 
             fn wrap(
-                comptime op: M.Operation,
+                comptime effect: M.Effect,
                 comptime T: type,
                 impl: *T,
-                comptime call: fn (*T, *Job, M.RequestOf(op)) anyerror!M.ResultOf(op),
+                comptime call: fn (*T, *Job, M.RequestOf(effect)) anyerror!M.ResultOf(effect),
             ) Executor {
-                const name = @tagName(op);
+                const name = @tagName(effect);
                 const Wrap = struct {
                     fn runJob(p: *anyopaque, job: *Job) Outcome {
-                        if (job.op != op) return .{ .failure = .{
+                        if (job.effect != effect) return .{ .failure = .{
                             .name = .Internal,
-                            .cause = "the executor of " ++ name ++ " was routed to another operation",
+                            .cause = "the executor of " ++ name ++ " was routed to another effect",
                         } };
                         const request = @field(job.payload, name);
                         const result = call(implOf(T, p), job, request) catch |e| return job.failed(e);
@@ -342,22 +349,23 @@ pub fn Host(comptime M: type) type {
             }
         };
 
-        /// A route for each operation of `ops` to `impl`, an implementation of
-        /// many operations, whose `run(comptime op, job, request)` takes the
-        /// operation; otherwise as `Executor.typed`. An operation listed twice,
-        /// and an implementation of the form of one operation, don't compile.
-        pub fn routesOf(comptime ops: []const M.Operation, impl: anytype) [ops.len]Route {
-            comptime for (ops, 0..) |op, i| for (ops[0..i]) |earlier| {
-                if (op == earlier) @compileError(@tagName(op) ++ " is listed twice");
+        /// A route for each effect of `effects` to `impl`, an implementation
+        /// of many effects, whose `run(comptime effect, job, request)` takes
+        /// the effect; otherwise as `Executor.typed`. An effect listed twice,
+        /// and an implementation of the form of one effect, don't compile.
+        pub fn routesOf(comptime effects: []const M.Effect, impl: anytype) [effects.len]Route {
+            comptime for (effects, 0..) |effect, i| for (effects[0..i]) |earlier| {
+                if (effect == earlier) @compileError(@tagName(effect) ++ " is listed twice");
             };
-            var out: [ops.len]Route = undefined;
-            inline for (ops, &out) |op, *route| route.* = .{ .op = op, .executor = Executor.ofMany(op, impl) };
+            var out: [effects.len]Route = undefined;
+            inline for (effects, &out) |effect, *route|
+                route.* = .{ .effect = effect, .executor = Executor.ofMany(effect, impl) };
             return out;
         }
 
-        /// The executor for an operation.
+        /// The executor of an effect.
         pub const Route = struct {
-            op: M.Operation,
+            effect: M.Effect,
             executor: Executor,
         };
 
@@ -368,7 +376,7 @@ pub fn Host(comptime M: type) type {
         };
 
         pub const Options = struct {
-            /// Operations without a route are shell effects.
+            /// The executor of each effect that has one; the others are the shell's.
             routes: []const Route = &.{},
             timers: []const Timer = &.{},
             /// Passed to the callbacks.
@@ -377,9 +385,9 @@ pub fn Host(comptime M: type) type {
             /// and `failed` events, never with `waiting`. A `rejected` event
             /// is the runtime's, passed on as it is.
             onEvent: *const fn (ctx: ?*anyopaque, event: Event) void,
-            /// Called on the core thread with a shell effect to run. The
-            /// shell reports back with `resolve`. Without it, a shell effect
-            /// fails as `Internal`.
+            /// Called on the core thread with a call that asks for an effect
+            /// of the shell's: its `effect`. The shell reports back with
+            /// `resolve`. Without it, a shell effect fails as `Internal`.
             onEffect: ?*const fn (ctx: ?*anyopaque, request: *const Request) void = null,
         };
 
@@ -434,7 +442,7 @@ pub fn Host(comptime M: type) type {
                 .executors = @splat(null),
                 .scratch = .init(gpa),
             };
-            for (options.routes) |route| host.executors[@backingInt(route.op)] = route.executor;
+            for (options.routes) |route| host.executors[@backingInt(route.effect)] = route.executor;
             host.core = try io.concurrent(run, .{host});
             errdefer host.shutDown();
             for (options.timers) |timer| try host.group.concurrent(io, tick, .{ host, timer.task, timer.every });
@@ -452,13 +460,13 @@ pub fn Host(comptime M: type) type {
         fn shutDown(host: *Self) void {
             host.mailbox.push(host.io, &host.stop);
             host.core.await(host.io);
-            if (has_operations) for (host.jobs.values()) |work| work.cancel();
+            if (has_effects) for (host.jobs.values()) |work| work.cancel();
             host.group.cancel(host.io);
             while (host.mailbox.take()) |msg| switch (msg.body) {
                 .slice => |q| q.done.set(host.io),
                 else => host.release(msg),
             };
-            if (has_operations) for (host.jobs.values()) |work| host.freeWork(work);
+            if (has_effects) for (host.jobs.values()) |work| host.freeWork(work);
             host.jobs.deinit(host.gpa);
             host.scratch.deinit();
         }
@@ -519,20 +527,20 @@ pub fn Host(comptime M: type) type {
             d.post(.{ .edit = .{ .fields = typed.clone(d.arena, fields), .revision = revision } });
         }
 
-        /// Reports the outcome of a shell effect: a result of the case of
-        /// the request's operation, or an error.
+        /// Reports the outcome of a shell effect of the call `request_id`: a
+        /// result of the case of the effect, or an error.
         pub fn resolve(host: *Self, request_id: u64, outcome: Outcome) void {
             const d = host.draft();
             d.post(.{ .resolve = .{ .id = request_id, .outcome = typed.clone(d.arena, outcome) } });
         }
 
-        /// Reports progress of a request in flight: the case of its operation.
+        /// Reports progress of the effect a call waits for: the case of the effect.
         pub fn progress(host: *Self, request_id: u64, data: M.Progress) void {
             const d = host.draft();
             d.post(.{ .progress = .{ .id = request_id, .data = typed.clone(d.arena, data) } });
         }
 
-        /// Asks to cancel a request in flight. Its executor is told.
+        /// Asks to cancel a call in flight. The executor of its effect is told.
         pub fn cancel(host: *Self, request_id: u64) void {
             host.draft().post(.{ .cancel = request_id });
         }
@@ -612,10 +620,10 @@ pub fn Host(comptime M: type) type {
                 .send => |s| host.emit(rt.sendAny(s.action, s.payload, s.revision)),
                 .edit => |e| host.emit(rt.edit(e.fields, e.revision)),
                 .notify => |n| host.emit(rt.notify(n)),
-                // A message about a request that ended is an ordinary race, and dropped.
+                // A message about a call that ended or was replaced is an ordinary race, and dropped.
                 .progress => |p| {
                     if (comptime !has_operations) unreachable;
-                    if (rt.isLate(p.id)) return;
+                    if (gone(rt, p.id)) return;
                     host.emit(rt.progress(p.id, p.data));
                 },
                 .resolve => |r| {
@@ -624,12 +632,12 @@ pub fn Host(comptime M: type) type {
                     if (host.jobs.contains(r.id)) return host.options.onEvent(host.options.ctx, .{ .rejected = .{
                         .message = .{ .resolve = r.id },
                         .reason = .not_available,
-                        .detail = "an executor runs this request",
+                        .detail = "an executor runs the effect of this call",
                     } });
                     host.emit(rt.resolve(r.id, r.outcome));
                 },
                 .cancel => |id| {
-                    if (rt.isLate(id)) return;
+                    if (gone(rt, id)) return;
                     const event = rt.cancel(id);
                     if (event == .shown) if (host.jobs.get(id)) |work| work.cancel();
                     host.emit(event);
@@ -640,8 +648,11 @@ pub fn Host(comptime M: type) type {
                     if (event != .rejected) host.emit(event);
                 },
                 .done => |work| {
-                    defer host.forget(work);
-                    if (rt.isInFlight(work.job.id)) host.emit(rt.resolve(work.job.id, work.outcome));
+                    if (comptime !has_effects) unreachable;
+                    // The call's next effect may be its job before this one is freed.
+                    if (host.jobs.get(work.job.id) == work) _ = host.jobs.swapRemove(work.job.id);
+                    defer host.freeWork(work);
+                    if (rt.awaits(work.job.id)) host.emit(rt.resolve(work.job.id, work.outcome));
                 },
                 .slice => |q| {
                     defer q.done.set(host.io);
@@ -649,10 +660,16 @@ pub fn Host(comptime M: type) type {
                 },
             }
             // Work nobody waits for any more is told to stop.
-            if (has_operations) for (host.jobs.values()) |work| if (!rt.isInFlight(work.job.id)) work.cancel();
+            if (has_effects) for (host.jobs.values()) |work| if (!rt.isInFlight(work.job.id)) work.cancel();
         }
 
-        /// Runs the requests the message started and pushes its event.
+        /// Is the id that of a call that ended, or that a newer one replaced?
+        /// Progress and cancelling for it are dropped.
+        fn gone(rt: *const Rt, id: u64) bool {
+            return rt.isLate(id) or (rt.awaits(id) and !rt.isInFlight(id));
+        }
+
+        /// Runs the effects the message asked for and pushes its event.
         fn emit(host: *Self, event: Event) void {
             for (host.runtime.takeStarted()) |request| host.dispatch(request);
             // With no view open yet, there is nothing to show while the machine waits.
@@ -666,23 +683,27 @@ pub fn Host(comptime M: type) type {
             return .{ .items = items, .view = rt.top().?.view };
         }
 
-        // ---- requests ----
+        // ---- effects ----
 
-        /// Passes a request on: to its executor on a worker thread, or to the shell.
+        /// Passes the effect a call asks for on: to its executor on a worker
+        /// thread, or to the shell. One asked for in a call marked as
+        /// cancelling starts cancelled.
         fn dispatch(host: *Self, request: *const Request) void {
-            if (comptime !has_operations) unreachable;
-            const executor = host.executors[@backingInt(request.call.op)] orelse {
+            if (comptime !has_effects) unreachable;
+            const effect = request.waitsFor().?;
+            const executor = host.executors[@backingInt(effect)] orelse {
                 if (host.options.onEffect) |onEffect| return onEffect(host.options.ctx, request);
-                return host.failLater(request, "no executor and no shell runs this operation");
+                return host.failLater(request, "no executor and no shell runs this effect");
             };
             const work = host.newWork(request, executor);
+            if (host.runtime.isCancelling(request.call.id)) work.job.cancelled.store(true, .release);
             host.group.concurrent(host.io, runWork, .{work}) catch {
                 work.outcome = .{ .failure = .{ .name = .Internal, .cause = "no thread to run the executor on" } };
                 host.mailbox.push(host.io, &work.done);
             };
         }
 
-        /// Fails a request once the current message is handled.
+        /// Fails an effect once the current message is handled.
         fn failLater(host: *Self, request: *const Request, cause: []const u8) void {
             const work = host.newWork(request, null);
             work.outcome = .{ .failure = .{ .name = .Internal, .cause = cause } };
@@ -704,15 +725,16 @@ pub fn Host(comptime M: type) type {
             }
         }
 
-        /// The job copies the payload and the subject of the request: the
-        /// executor reads them on another thread, also once the runtime has
-        /// freed a request that ended or that a newer one replaced.
+        /// The job copies the request of the effect and the subject of the
+        /// call: the executor reads them on another thread, also once the
+        /// runtime has asked for the next effect or freed a call that ended.
         fn newWork(host: *Self, request: *const Request, executor: ?Executor) *Work {
+            if (comptime !has_effects) unreachable;
             const work = must(host.gpa.create(Work));
             work.* = .{
                 .job = .{
                     .id = request.call.id,
-                    .op = request.call.op,
+                    .effect = request.waitsFor().?,
                     .payload = undefined,
                     .subject = undefined,
                     .arena = undefined,
@@ -726,20 +748,14 @@ pub fn Host(comptime M: type) type {
             };
             const arena = work.arena_state.allocator();
             work.job.arena = arena;
-            work.job.payload = typed.clone(arena, request.payload);
+            work.job.payload = typed.clone(arena, request.effect.?);
             work.job.subject = typed.clone(arena, request.subject);
             must(host.jobs.put(host.gpa, work.job.id, work));
             return work;
         }
 
-        fn forget(host: *Self, work: *Work) void {
-            if (comptime !has_operations) unreachable;
-            _ = host.jobs.swapRemove(work.job.id);
-            host.freeWork(work);
-        }
-
         fn freeWork(host: *Self, work: *Work) void {
-            if (comptime !has_operations) unreachable;
+            if (comptime !has_effects) unreachable;
             work.arena_state.deinit();
             host.gpa.destroy(work);
         }

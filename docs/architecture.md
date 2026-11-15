@@ -18,15 +18,16 @@ The examples are taken from a notes app that syncs with a server, as in the form
         │                            run platform effects (clipboard, open URL, pickers)
         │  C ABI: messages in (queued) · events out (callback)   (C structs, one header)
  ┌──────┴────────────────────────────────────────────────────────────┐
- │ bridge / host: routes each effect request to an executor            │
+ │ bridge / host: routes each effect to the executor of that effect    │
  │   ├─ core executors: files, network, clock          ← injected       │
  │   └─ shell executors: platform effects               ← over the ABI  │
  ├────────────────────────────────────────────────────────────────────┤
  │ runtime (generic library, pure): the machine, the view stack,       │
- │   availability, routes, error routing, the requests in flight        │
+ │   availability, routes, error routing, the calls in flight and the   │
+ │   order of the calls of one subject                                  │
  ├────────────────────────────────────────────────────────────────────┤
- │ app core (per project, pure): model, reducers, request builders,     │
- │   view models, form validators                                       │
+ │ app core (per project, pure): model, the steps of each operation,    │
+ │   request builders, view models, form validators                     │
  └────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -48,8 +49,8 @@ The examples are taken from a notes app that syncs with a server, as in the form
 - Executors
   - Generic or per project: per project (some generic: clock, files)
   - Does IO?: **yes**
-  - Zig: `Executor.typed(op, &impl)` for one operation or `Host.routesOf(ops, &impl)` for many,
-    on the types of each operation
+  - Zig: `Executor.typed(effect, &impl)` for one effect or `Host.routesOf(effects, &impl)` for
+    many, on the types of each effect
 - Shells
   - Generic or per project: per project and platform
   - Does IO?: UI only
@@ -67,33 +68,43 @@ run a seed again and replay its steps (§5.1).
 2. The runtime checks it (is the action available, does the payload match) and resolves the
    machine's targets. Most actions end at a view, and the runtime returns
    `Shown(view, view_model, actions, …)`.
-3. If the machine reaches an **operation**, the app core turns it into **exactly one effect
-   request** (`App.prepare`). The operation's *mode* says what the machine does meanwhile (§7.1):
+3. If the machine reaches an **operation**, the runtime makes a **call** of it, and the app core
+   makes the call's **request** from the model once (`App.prepare`): what the call is to do, with
+   every value it needs. No executor gets it; every step of the call reads it. The operation's
+   *mode* says what the machine does meanwhile (§7.1):
    - For a **blocking** operation the machine waits. The runtime returns `Shown` with the
-     request in `running` as the entry whose mode is blocking, which `Shown.blocking()` finds,
+     call in `running` as the entry whose mode is blocking, which `Shown.blocking()` finds,
      and no actions enabled except quitting, or `Waiting` if no view is open yet. While it
      waits, `send()` is rejected as *busy*; `Shown` events still arrive (for progress or other
      results).
    - For a **detached** or **concurrent** operation the machine continues at once, so the user
-     can go on while the request runs.
-   - Some operations need no IO, such as changing a sort order. For those, `prepare` returns
-     no request. The app core applies them immediately.
+     can go on while the call runs.
    - `prepare` can also fail early by returning an error. For example, it re-checks a form and
      returns `Form.Invalid`.
-4. The host takes the requests the message started from the runtime (`take_started`) and passes
-   each to an executor, chosen by the operation's name.
-5. The host reports the outcome with `resolve(id, result=…)` or `resolve(id, error=OpError(…))`.
-   No request ends with an error only the app core raises (the machine's `core_errors`, such as
-   `Form.Invalid`) or only the runtime (`Busy`, `Superseded`): the runtime makes it `Internal`.
-6. The app core's reducer folds the result into the model (`App.apply` / `App.apply_error`),
-   with the request `prepare` made on the call. Errors can carry data; a sync conflict, for
-   example, comes with the notes that conflict. `apply` may refuse a result that it can't take,
-   which then counts as a failure. After a blocking operation the machine then continues with
-   the operation's `then` or its error route, back to step 2.
+4. The app core orders the **steps** of the call (`App.step`): it is asked for the first, and
+   answers with the request of an **effect**, one piece of IO the operation lists, with `done`, or
+   with an error that fails the operation. Some operations need no IO, such as changing a sort
+   order: their first step is `done`. A call waits for one effect at a time.
+5. The host takes the effects the message asked for from the runtime (`take_started`) and passes
+   each to the executor of that effect.
+6. The host reports how the effect ended with `resolve(id, result=…)` or
+   `resolve(id, error=OpError(…))`, under the id of the call. No effect ends with an error only
+   the app core raises (the machine's `core_errors`, such as `Form.Invalid`) or only the runtime
+   (`Busy`, `Superseded`): the runtime makes it `Internal`.
+7. `step` is handed the effect that ended, with its result or its error, and the call with its
+   request. It folds that into the model and answers with the next effect, back to step 5, or
+   ends the operation. Errors can carry data; a sync conflict, for example, comes with the notes
+   that conflict. A failed step is handed to `step` like a result: the app core may go on, to
+   read what a conflict left behind, and fail the operation after. The operation has one
+   outcome, that of its last step: after a blocking operation the machine continues with the
+   operation's `then` or its error route, back to step 2.
 
-**One request per operation** keeps the machine simple, and each test step resolves one thing.
-Multi-step IO, such as writing a note, uploading it and reading the notebook again, happens inside
-one executor call, which returns one result.
+**An operation is steps the app core orders**
+([ADR 0060](../../docs/adr/0060-an-operation-is-steps-the-app-core-orders-and-an-executor-runs-one-effect.md)).
+Which step follows which, what a failed step leaves to do and what the model takes from each is
+logic, so it is in the pure core, where a journey states it and the simulation runs it. An
+executor does one piece of IO and decides nothing. Writing a note, uploading it and reading the
+notebook again is three effects of one call.
 
 **Changes from outside the app** are reported with `notify(kind, data)`: a file watcher, or the
 app becoming active again. The machine declares each kind and the type of its data; over the C
@@ -108,9 +119,8 @@ and counts the edit, and the shell renders the form the next `Shown` carries.
 
 ## 3. Executors and routing
 
-The host routes each request to an executor by the operation's name. That mapping is
-configuration passed in when the host is built, not part of the machine, so the format stays
-generic:
+The host routes each effect to an executor by the effect's name. That mapping is configuration
+passed in when the host is built, not part of the machine, so the format stays generic:
 
 - core
   - Examples: the file system, a server's API, token storage
@@ -120,7 +130,7 @@ generic:
   - Runs in: the shell, over the C ABI
 - none
   - Examples: changing a sort order or an option
-  - Runs in: the app core itself (`prepare` makes no request)
+  - Runs in: the app core itself (the first step of the call is `done`)
 
 Tests inject fake or scripted executors in the same place.
 
@@ -160,12 +170,13 @@ An app with several windows creates a core for each.
   - Uses: Small machines, each with one mistake
   - Zig: `test/compile_test.zig`, `test/check_test.zig`
 - Runtime
-  - What: Format semantics: the stack, availability, payloads, requests and resolve, errors
+  - What: Format semantics: the stack, availability, payloads, calls, their steps and resolve,
+    errors, the order of the calls of one subject
   - Uses: A toy `App`; the test acts as the host
-  - Zig: `test/runtime_test.zig`
+  - Zig: `test/runtime_test.zig`, `test/steps_test.zig`
 - App core
-  - What: **Journeys**: send an action, check the request it makes, resolve it with a prepared
-    result, check the view, view model and state
+  - What: **Journeys**: send an action, check each effect its call asks for, resolve it with a
+    prepared result, check the view, view model and state
   - Uses: No executors at all
 - Integration
   - What: The core and fake executors fit together
@@ -176,7 +187,7 @@ An app with several windows creates a core for each.
   - Zig: `src/sim.zig` (the simulator), `test/sim_test.zig`
 - Concurrency and scale
   - What: Operation modes, tasks, progress, cancelling, typed checks, paging
-  - Uses: `Host` + fakes that keep a request in flight
+  - Uses: `Host` + fakes that keep an effect in flight
 - Host
   - What: The mailbox, the callbacks, executors on worker threads, shell effects, timers and the C
     ABI; messages from many threads at once
@@ -190,7 +201,8 @@ An app with several windows creates a core for each.
     shell in C and one in C++ compiled on it with every warning an error (`test/header/`)
   - Zig: `test/typed_test.zig`
 - Typed executors
-  - What: The Zig types of a machine's executors; typed executors through a host
+  - What: The Zig types of a machine's executors; typed executors through a host, one effect
+    after the other
   - Uses: the types of a small machine; `Host` + typed executors, on real threads
   - Zig: `test/typed_executor_test.zig`
 - Executors
@@ -201,7 +213,8 @@ An app with several windows creates a core for each.
   - Uses: Few, small UI tests
 
 Most tests should be **app-core journeys**. They need no IO and no UI, run in milliseconds, and
-make the core's requests explicit: "syncing asks for `Op.Sync {notebook: …}`".
+make the core's effects and their order explicit: "saving asks for `Note.Write {id, text}`, then
+`Note.Upload {id}`, then `Notebook.Read`".
 
 ### 5.1 Simulation testing
 
@@ -211,19 +224,22 @@ for: a result that arrives after the user opened another notebook, or a menu-bar
 while a context menu is open.
 
 - **Messages.** The simulator picks among user actions with generated payloads, form edits,
-  results and failures of requests in any order, progress, cancelling, tasks, and changes from
+  results and failures of effects in any order, progress, cancelling, tasks, and changes from
   outside. It also sends what a correct shell wouldn't (an unavailable action, a stale revision,
   a bad payload) and checks that those are rejected and change nothing.
+- **Steps.** Every effect a call asks for is one the simulator answers at once or holds, so it
+  fails any step, holds any in flight, and changes the world between two: a call that stops half
+  way is a case it finds.
 - **Payloads.** Values are made from each action's payload type, and the fields of an edit from
   the type of its form. For names that mean something in the project, such as a note's id, the
   project says what a user could pick right now. It is told where the value goes: the payload
-  of which action, the field of which form, or the progress data of which operation, so a
-  `path` of a payload can be a file and one of a form a folder.
-- **Outcomes.** The project's `World` executes each request: it returns the result of the
-  operation's type or fails it, as an executor does, and builds the data of an error that
-  carries data. Nothing is made up from a type. The simulator fails a request with any error of
-  the machine a request can end with, never with one only the app core raises (`core_errors`)
-  or the runtime (`Busy`, `Superseded`).
+  of which action, the field of which form, or the progress data of which effect, so a `path`
+  of a payload can be a file and one of a form a folder.
+- **Outcomes.** The project's `World` executes each effect: it returns the result of the
+  effect's type or fails it, as an executor does, and builds the data of an error that carries
+  data. Nothing is made up from a type. The simulator fails an effect with any error of the
+  machine an effect can end with, never with one only the app core raises (`core_errors`) or the
+  runtime (`Busy`, `Superseded`).
 - **One seed.** Every choice comes from one seeded random generator and the core is
   deterministic, so running a seed again reproduces its violation. Each seed runs twice and both
   runs must take the same course.
@@ -239,8 +255,9 @@ The invariants live in two places:
 - Generic, for every machine
   - Where: The simulator (`Simulator.generic`)
   - Examples: An available action is never rejected. The machine never fails and no operation ends
-    in `Internal`. Every view other than a main view can be left. A request in flight is held by an
-    executor. Once every executor has answered, nothing is running
+    in `Internal`. Every view other than a main view can be left. An effect in flight is held by
+    an executor. No two calls of one subject hold its turn at once, and a call waits only behind
+    one of its subject. Once every executor has answered, nothing is running
 - The project's own
   - Where: The project's simulation code (the `check` hook of its `World`)
   - Examples: Conflicted notes exist only while signed in. With nothing in flight, the core's
@@ -253,16 +270,19 @@ The invariants live in two places:
 The runtime has no async/await and needs none. Each call takes one message, updates the state and
 returns at once; it never waits.
 
-- **Waiting is data.** A request in flight is an entry in a table: the one blocking or detached
-  request, and the concurrent requests by id. Each entry stores what happens next: the `then`
-  target, the params and the user action. A later `resolve(id, …)` looks the entry up and carries
-  on. An async design would keep the same thing in a suspended function.
-- **The runtime never starts work.** It hands out requests; executors, shells and timers do the
+- **Waiting is data.** A call in flight is an entry in a table: the one blocking or detached
+  call, and the concurrent calls by id. Each entry stores the call's request, the effect it waits
+  for, and what happens next: the `then` target, the params and the user action. A later
+  `resolve(id, …)` looks the entry up, hands the app core's `step` the effect that ended, and
+  carries on with the next effect or the end of the operation. An async design would keep the
+  same thing in a suspended function, and chain the steps as code; here `step` says the sequence
+  as data.
+- **The runtime never starts work.** It hands out effects; executors, shells and timers do the
   work.
 - **No language support needed.** Nothing depends on async in the language, which suits Zig: it
   has no language-level async.
 
-So a test can keep requests in flight while it sends actions, starts tasks, and reports progress
+So a test can keep effects in flight while it sends actions, starts tasks, and reports progress
 and results in any order, all through plain synchronous calls.
 
 ### 6.2 One core thread with a mailbox
@@ -275,15 +295,17 @@ one message at a time from its **mailbox**:
 - `resolve(id, outcome)`, `progress(id, data)`: Core executors, on worker threads
 - `start_task(name)`: Timers owned by the host, e.g. every few minutes for `AutoSync`
 - `notify(kind, data)`: A file watcher, or a shell telling the core the app became active again
-- `cancel(id)`: Shells (the user pressed Cancel); the core then tells the executor
+- `cancel(id)`: Shells (the user pressed Cancel); the core then tells the executor of the effect
+  in flight
 
-Messages are handled in arrival order. When results arrive in an awkward order, request ids
+Messages are handled in arrival order. When results arrive in an awkward order, call ids
 (§7.1) sort it out; no locks around the model are needed.
 
 **Concurrency lives only in the executors.** File and network work runs on the threads of the
 host's `Io`, or whatever IO mechanism the executors use, and posts its outcome back to the
-mailbox. Work that must not overlap is serialized by the executors, not by the runtime. Timers
-belong to the host, not to the runtime: tests skip them and call `start_task` directly.
+mailbox. Work that must not overlap is ordered by the runtime: the calls of one subject run one
+at a time (§7.1), so the executors hold no lock. Timers belong to the host, not to the runtime:
+tests skip them and call `start_task` directly.
 
 ### 6.3 Events are pushed to the shells
 
@@ -316,32 +338,35 @@ timers and two callbacks, and it has one function per message of §6.2.
 
 - **The mailbox** is an unbounded queue. A message call copies its data, queues it and returns;
   it never waits for the core thread.
-- **Executors.** A route names the executor of an operation. The host makes a *job* with a copy
-  of the request's payload and subject, and runs the executor on a thread of the `Io`. The
-  executor returns the outcome, and reports progress through the job's `Reporter`, which the host
-  implements. A request that is cancelled, or that a newer one replaced, has its job marked as
-  cancelled, and the executor is told. A job holds no host: `Host(M).TestJob(op)` is a job of
-  the operation `op` for a test that runs an executor of it itself, and records the progress it
-  reports (ADR 0048, ADR 0051). An executor fails its request with `job.fail(err, cause)`,
-  where `err` is an `M.Error` or a case of `M.Failure`; `OpError.of(err, cause)` builds the
-  failure, for the job of a host and that of the simulator alike (ADR 0057).
-- **Shell effects.** An operation without a route goes to the effect callback. The shell reports
-  its outcome with `resolve`.
+- **Executors.** A route names the executor of an effect. For each effect a call asks for, the
+  host makes a *job* with a copy of the effect's request and the call's subject, and runs the
+  executor on a thread of the `Io`. The executor returns the outcome, and reports progress
+  through the job's `Reporter`, which the host implements. The effect of a call that is
+  cancelled, or that a newer one replaced, has its job marked as cancelled, and the executor is
+  told; an effect asked for in a call marked as cancelling starts cancelled. A job holds no host:
+  `Host(M).TestJob(effect)` is a job of the effect `effect` for a test that runs an executor of
+  it itself, and records the progress it reports (ADR 0048, ADR 0051). An executor fails its
+  effect with `job.fail(err, cause)`, where `err` is an `M.Error` or a case of `M.Failure`;
+  `OpError.of(err, cause)` builds the failure, for the job of a host and that of the simulator
+  alike (ADR 0057).
+- **Shell effects.** An effect without a route goes to the effect callback. The shell reports
+  its outcome with `resolve`, under the id of the call.
 - **Timers.** A timer names a task and an interval. The host starts the task at each interval; a
   task that can't start then is skipped without an event.
 - **Events.** Each message ends in at most one event for the callback: `shown`, `rejected`,
-  `finished` or `failed`. While the machine waits for a blocking request, the event is a `shown`
-  whose `running` holds that request with its mode, blocking.
+  `finished` or `failed`. While the machine waits for a blocking call, the event is a `shown`
+  whose `running` holds that call with its mode, blocking.
 - **Data.** A message carries its data as values of the machine's Zig types. The host copies
   them when the message is queued. The C ABI builds them from C structs in the message's own
   memory (§6.5), so the runtime and the app core only see Zig values.
 - **Wrong calls.** The runtime refuses a message with a `rejected` event, and the host passes
   that on as it is: a message before `start` (the C ABI drops it before it is queued), a second
   `start`, cancelling an operation that
-  isn't cancellable, a request id the runtime never handed out. A message the C ABI can't read
-  is `rejected` as `unreadable`, and a shell's `resolve` for a request an executor runs as
-  `not_available`. A result, a progress report or a cancel for a request that is no longer in
-  flight is an ordinary race, and dropped without an event.
+  isn't cancellable, a call id the runtime never handed out. A message the C ABI can't read
+  is `rejected` as `unreadable`, and a shell's `resolve` for a call whose effect an executor
+  runs as `not_available`. A result, a progress report or a cancel for a call that is no longer
+  in flight is an ordinary race, and dropped without an event; the outcome of the effect of a
+  replaced call is passed on, since it ends that call's hold on its subject.
 - **Out of memory.** The host and the runtime abort: an app with a UI can't go on without its
   core. No message and no hook of the app core returns `OutOfMemory`; a hook allocates with
   `uim.must`.
@@ -388,8 +413,9 @@ typedef struct app_shown {
     const app_form *form;          // the form of the top view, or NULL
     const app_action_id *actions;  // the available actions
     size_t actions_len;
-    const app_running *running;    // {id, op, has_task, task, mode, cancellable, cancelling} each;
-                                   // app_blocking finds the one the machine waits for
+    const app_running *running;    // {id, op, has_task, task, has_effect, effect, mode, cancellable,
+                                   // cancelling, doing} each, a call in flight and the effect it
+                                   // waits for; app_blocking finds the one the machine waits for
     size_t running_len;
 } app_shown;
 
@@ -414,12 +440,13 @@ typedef struct app_rejected {
 } app_rejected;
 typedef struct app_failed { app_failed_reason reason; const char *cause; } app_failed;
 
-// A shell effect to run: app_effect_<Op> reads `payload` as its struct.
+// A shell effect to run, a step of the call `request_id`: app_effect_<Effect> reads `payload`
+// as its struct. The next step of the call, if any, comes as an effect of its own.
 typedef struct app_effect {
     uint64_t request_id;
-    app_op_id op_id;
+    app_effect_id effect_id;
     const void *payload;
-    const void *subject;           // app_effect_subject reads it
+    const void *subject;           // what the call acts on; app_effect_subject reads it
 } app_effect;
 
 // The outcome of a shell effect.
@@ -454,8 +481,8 @@ void      app_start(app_core *, app_event_fn on_event, app_effect_fn on_effect, 
 // `action` says what `payload` points to: an action has one payload type.
 void app_send  (app_core *, uint64_t revision, app_action_id action, const void *payload);
 void app_edit  (app_core *, uint64_t revision, app_form_id form, const void *fields);
-// `op_id` is the one of the effect; it says what `outcome->result` points to.
-void app_resolve(app_core *, uint64_t request_id, app_op_id op_id, const app_outcome *outcome);
+// `effect_id` is the one of the effect; it says what `outcome->result` points to.
+void app_resolve(app_core *, uint64_t request_id, app_effect_id effect_id, const app_outcome *outcome);
 // Fails a shell effect with an error without data; `cause` may be NULL.
 void app_fail(app_core *, uint64_t request_id, app_error_id error_id, const char *cause);
 void app_cancel(app_core *, uint64_t request_id);
@@ -476,9 +503,9 @@ void app_release_window(const app_window *);
 
 And these come from the machine, here for a view `NoteContextMenu` whose params are a `NoteId`
 and whose view model is a `Menu`, an action `notes.item.select` with the same payload, an
-operation `Op.CopyToClipboard` whose `request` is a `ClipboardText`, without a `result`, an
-error `Sync.Conflict` whose data is a `NoteId`, a list `notes` of `NotesView` of `NoteInfo`s,
-the notification kind `watcher` with a `NotebookStatus` and the form `RenameNote` with
+effect `Clipboard.Copy` whose `request` is a `ClipboardText`, without a `result`, an error
+`Sync.Conflict` whose data is a `NoteId`, a list `notes` of `NotesView` of `NoteInfo`s, the
+notification kind `watcher` with a `NotebookStatus` and the form `RenameNote` with
 `RenameFields`:
 
 ```c
@@ -487,9 +514,10 @@ typedef enum app_view_id {
     APP_VIEW_NoteContextMenu = 1,    /* params: app_NoteId; view model: app_Menu */
     …
 } app_view_id;
-/* So for app_op_id (APP_OP_Op_CopyToClipboard, …), app_error_id (APP_ERROR_Sync_Conflict, …),
- * app_action_id (APP_ACTION_notes_item_select, …), app_form_id, app_notification_id,
- * app_list_id and app_task_id. A kind without ids is a uint32_t. */
+/* So for app_op_id (APP_OP_Op_Copy, …), app_effect_id (APP_EFFECT_Clipboard_Copy, …),
+ * app_error_id (APP_ERROR_Sync_Conflict, …), app_action_id (APP_ACTION_notes_item_select, …),
+ * app_form_id, app_notification_id, app_list_id and app_task_id. A kind without ids is a
+ * uint32_t. */
 typedef enum app_RenameNote_field {   /* the fields of the form, in the order of its type */
     APP_RenameNote_title = 0, …
 } app_RenameNote_field;
@@ -501,13 +529,13 @@ struct app_NoteId { const char *id; };
 static inline const app_Menu *app_shown_NoteContextMenu(const app_event *event);  /* NULL for another view */
 static inline const app_NoteId *app_params_NoteContextMenu(const app_event *event);
 static inline const app_RenameFields *app_form_RenameNote(const app_event *event);
-static inline const app_ClipboardText *app_effect_Op_CopyToClipboard(const app_effect *effect);
+static inline const app_ClipboardText *app_effect_Clipboard_Copy(const app_effect *effect);
 static inline const app_NoteInfo *app_items_notes(const app_window *window);
 static inline void app_send_notes_item_select(app_core *, uint64_t revision, const app_NoteId *payload);
 static inline void app_edit_RenameNote_title(app_core *, uint64_t revision, const char *value);
 static inline const char *app_RenameNote_error(const app_form *form, app_RenameNote_field field);
 static inline const char *app_RenameNote_hint(const app_form *form, app_RenameNote_field field);
-static inline void app_resolve_Op_CopyToClipboard(app_core *, uint64_t request_id);  /* no result */
+static inline void app_resolve_Clipboard_Copy(app_core *, uint64_t request_id);  /* no result */
 static inline void app_notify_watcher(app_core *, const app_NotebookStatus *data);
 static inline const char *app_view_name(app_view_id id);   /* and one per kind of id, for logging */
 static inline const app_running *app_blocking(const app_event *event);  /* NULL if nothing blocks */
@@ -528,40 +556,43 @@ static inline const char *app_SortOrder_text(app_SortOrder value);  /* NULL for 
   `detail` beside it is text for logs.
 - **Values with a type.** Every value that crosses has a type in the machine (ADR 0017): the
   params and the view model of a view, the fields of its form, the items of its lists, the
-  payload of an action, the payload of an effect (the operation's `request`), its subject and
-  its result, the data of an error whose name the machine's `error_data` declares, the data
-  of a notification and the settings `app_create` takes. In the structs of the ABI each is a
-  `const void *`:
+  payload of an action, the payload of an effect (the effect's `request`), the subject of its
+  call and its result, the data of an error whose name the machine's `error_data` declares, the
+  data of a notification and the settings `app_create` takes. The request of an operation stays
+  in the core. In the structs of the ABI each is a `const void *`:
   - a struct, if the type is a struct with fields
   - a `uint32_t`, the index of the case, if the type is an enum
   - `NULL` without a type, or for a struct without fields, since there is nothing to pass
 
   A shell doesn't cast one by an id. The header's typed functions read each as its struct, or
-  `NULL` for a value of another view, form, operation or list: `app_shown_<View>`,
-  `app_params_<View>`, `app_form_<Form>`, `app_effect_<Op>`, `app_effect_subject` and
+  `NULL` for a value of another view, form, effect or list: `app_shown_<View>`,
+  `app_params_<View>`, `app_form_<Form>`, `app_effect_<Effect>`, `app_effect_subject` and
   `app_items_<list>`; `app_blocking` finds the entry of a shown event's `running` that the
   machine waits for, or `NULL`. An entry's `doing` is what the app core's `doing` hook says of
-  the request, a text that is empty without the hook and never `NULL`. And they pass each as its struct: one `app_send_<action>` per
-  action, with the action's payload or without one (ADR 0050), `app_edit_<Form>_<field>`
-  with one field's value, `app_resolve_<Op>` with a result, or without one for an operation
-  that has none, and `app_notify_<kind>` with the data (ADR 0046). `app_fail` fails an effect
+  the call and its step, a text that is empty without the hook and never `NULL`, and its
+  `effect` is the effect it waits for, if `has_effect`. And they pass each as its struct: one
+  `app_send_<action>` per action, with the action's payload or without one (ADR 0050),
+  `app_edit_<Form>_<field>` with one field's value, `app_resolve_<Effect>` with a result, or
+  without one for an effect that has none, and `app_notify_<kind>` with the data (ADR 0046).
+  `app_fail` fails an effect
   with an error that carries no data; a shell builds no `app_outcome` but for an error with
   data. `app_<Form>_error` and `app_<Form>_hint` read the text of a field, named by the enum
   `app_<Form>_field` (ADR 0053). They are `static inline` over the exported functions, which stay public:
   every machine exports the same symbols.
-- **Ids.** A function names a view, an operation, an action, a form, a notification kind and a
-  list by its id: its index in the machine (ADR 0034). Each kind has a C enum of its own,
-  `app_view_id`, `app_op_id`, `app_error_id`, `app_action_id`, `app_form_id`,
-  `app_notification_id`, `app_list_id` and `app_task_id`, and so do the enums of the machine's
-  types. C++ refuses an id of another kind, Swift imports each as a type of its own, and a C
-  compiler warns on a mix. An id out of range refuses the message. Events carry ids too: the
-  view, the stack and the actions of a shown event, its form, and the operation and the task of
-  a request in flight. `app_<kind>_name(id)` names an id, for logging. `app_send` names no
-  view: the revision already refuses a message sent for another view stack, the action names
-  the one type of its payload, and the runtime refuses a payload of another type than the
-  action's (ADR 0057). A request resolved with an unknown `op_id`, without an outcome, with an
-  `error_id` that isn't the one of the error's name, or with a result or data the core can't
-  read fails as `Internal`.
+- **Ids.** A function names a view, an operation, an effect, an action, a form, a notification
+  kind and a list by its id: its index in the machine (ADR 0034). Each kind has a C enum of its
+  own, `app_view_id`, `app_op_id`, `app_effect_id`, `app_error_id`, `app_action_id`,
+  `app_form_id`, `app_notification_id`, `app_list_id` and `app_task_id`, and so do the enums of
+  the machine's types. C++ refuses an id of another kind, Swift imports each as a type of its
+  own, and a C compiler warns on a mix. An id out of range refuses the message. Events carry ids
+  too: the view, the stack and the actions of a shown event, its form, and the operation, the
+  effect and the task of a call in flight. `app_<kind>_name(id)` names an id, for logging.
+  `app_send` names no view: the revision already refuses a message sent for another view stack,
+  the action names the one type of its payload, and the runtime refuses a payload of another
+  type than the action's (ADR 0057). An effect resolved with an unknown `effect_id`, with the id
+  of another effect than the one in flight, without an outcome, with an `error_id` that isn't
+  the one of the error's name, or with a result or data the core can't read fails as
+  `Internal`.
 - **Structs from types.** Every struct a value of the ABI has gets a C struct, built from the
   Zig type:
   - a field is a field of the C struct, in the order of the type; a struct is held by value
@@ -595,7 +626,7 @@ static inline const char *app_SortOrder_text(app_SortOrder value);  /* NULL for 
   newline as `\n` and every other byte, UTF-8 among them, as a three-digit octal escape, which
   can't run into the character after it, as a hex escape can. A text with values in it is
   formatted by the app core and carried by a view model; the header has no template. What
-  a request in flight is doing is the `doing` of its entry in `running`, the same for every
+  a call in flight is doing is the `doing` of its entry in `running`, the same for every
   view, so a busy overlay reads no view model.
 - **Memory.** An event and an effect a callback is passed, and the window `app_slice` returns,
   are each one allocation with everything they point to, and belong to the shell until it gives
@@ -617,9 +648,9 @@ static inline const char *app_SortOrder_text(app_SortOrder value);  /* NULL for 
 - **One copy each way.** A value is copied once on its way in and once on its way out. Inside
   the core nothing is a C struct: the runtime, the `App` hooks and the executors work on the Zig
   types the machine names (ADR 0017).
-- **Inside the core** a value has one owner (ADR 0030). A request in flight owns one copy of the
-  context and the payload of its action, and the job of its executor a copy of its payload and
-  its subject. An open view owns its params; the runtime's `Shown` points at them, and a view
+- **Inside the core** a value has one owner (ADR 0030). A call in flight owns one copy of the
+  context and the payload of its action, its request and the request of the effect it waits
+  for, and the job of an executor a copy of the effect's request and of the call's subject. An open view owns its params; the runtime's `Shown` points at them, and a view
   that closes is freed when the next message begins. An event of the ABI holds a copy. The items of a window
   are built once, in the memory of the caller of `slice`, and converted once.
 
@@ -630,12 +661,12 @@ Several things stay inside the core and have no ABI functions:
 
 The shells see only the events and the shell effects.
 
-## 7. Requests beside the user, cancelling, typed requests and long lists
+## 7. Calls beside the user, cancelling, typed steps and long lists
 
-### 7.1 Operation modes and tasks
+### 7.1 Operation modes, tasks and the order of calls
 
 Each operation has a **mode** in the machine ([format](ui-machine-format.md), section 5.2).
-It says what the machine does while the request runs:
+It says what the machine does while its call runs, whatever steps the call takes:
 
 - `blocking` (default)
   - The user meanwhile: Waits: actions are rejected as busy, only quitting gets through
@@ -651,91 +682,109 @@ It says what the machine does while the request runs:
   - The user meanwhile: Goes on freely
   - `then`: Followed at once
   - A failure: Goes to the app core, which shows a notice
-  - Use it for: Loading what a view shows; operations that need no request
+  - Use it for: Loading what a view shows; operations that need no IO
 
 - **One slot.** Blocking and detached operations share one slot, so two of them never run at
   once. The `actions` of a `Shown` event leave out every action that could start one while the
   slot is taken.
-- **Latest wins.** A newer request for a concurrent operation replaces an older one. Selecting
-  three notes in a row starts three load requests, and only the last result is applied. The app
-  core hears of each replaced request as the error `Superseded`.
-- **One table.** The runtime keeps the requests in flight, each under its id with its
-  operation, task, subject and latest progress data, and hands the list (`running`) to the
-  `state` and `viewModel` hooks. The app core keeps no table of its own. Each entry also says
-  what the request is doing, in the words of the app core's `doing` hook, and the `shown`
-  event carries the list.
+- **Latest wins.** A newer call of a concurrent operation replaces an older one. Selecting
+  three notes in a row makes three load calls, and only the last result is applied. The app
+  core hears of each replaced call as the error `Superseded`, and the call takes no further
+  step.
+- **One outcome.** An operation ends once, with the outcome of its last step. Its mode, `then`,
+  its error routes, the one slot and latest-wins are the operation's and read no step.
+- **One table.** The runtime keeps the calls in flight, each under its id with its operation,
+  task, subject, request, the effect it waits for and that effect's latest progress data, and
+  hands the list (`running`) to the `state` and `viewModel` hooks. The app core keeps no table
+  of its own. Each entry also says what the call is doing, in the words of the app core's
+  `doing` hook, and the `shown` event carries the list.
 - **Tasks.** The machine declares tasks under `tasks`, for example
   `.{ .name = .AutoSync, .op = .@"Op.Sync", .when = .signedIn }`. The host starts them from its timers with
-  `start_task(name)`, because time is IO. A task runs its operation as a concurrent request,
+  `start_task(name)`, because time is IO. A task runs its operation as a concurrent call,
   only while its `when` holds, and never twice at once.
-- **No navigation without the user.** The outcome of a concurrent request or a task goes to the
-  app core's reducers, and the top view is shown again. Errors become a *notice* in the view
+- **No navigation without the user.** The outcome of a concurrent call or a task goes to the
+  app core's `step`, and the top view is shown again. Errors become a *notice* in the view
   model (for example "Couldn't sync: offline"), not a dialog, so an open dialog and its input
   stay as they are. Only the failure of a detached operation opens a dialog later, and it opens
   on top.
 - **In-flight work in the state.** The app core can show work in flight in the live state,
   from the `running` its `state` hook is handed. A condition that reads it disables an action,
   or stops a task from starting, while that work runs.
-- **Requests name their subject.** A request carries what it acts on (`subject`), for example
-  the notebook that was open when it was made. An executor acts on the subject, not on whatever
-  is current when it runs. The machine names one subject type, and each operation says whether
-  its requests have a subject.
-- **Late outcomes.** The runtime applies every outcome of a request in flight. Whether an outcome
-  still matters (its subject is no longer current, or newer facts arrived first) is the app
-  core's decision, in its reducers.
-- **Changes from outside** stay `notify`. They need no request and no result, only "something
+- **Calls name their subject.** A call carries what it acts on (`subject`), for example the
+  notebook that was open when it was made. An executor acts on the subject, not on whatever is
+  current when it runs. The machine names one subject type, and each operation says whether its
+  calls have a subject.
+- **The calls of one subject run one at a time.** A call whose subject equals that of a call
+  that has begun waits for it to end before its first step is asked for, so no other call's
+  step comes between two steps of one call. Calls wait in the order they were made, and a call
+  without a subject waits for none. A replaced call whose effect is still in flight holds the
+  turn until that effect ends. The order is the runtime's, and data: an entry of `running`
+  without an effect waits, and `calls()` lists every call with its turn, which the simulator
+  checks. The runtime compares subjects, so a subject is made of values that can be compared.
+- **Late outcomes.** The runtime hands every outcome of an effect in flight to `step`. Whether an
+  outcome still matters (its subject is no longer current, or newer facts arrived first) is the
+  app core's decision, in `step`.
+- **Changes from outside** stay `notify`. They need no call and no effect, only "something
   changed, here is the new data".
 
 ### 7.2 Progress and cancelling
 
-- **Progress.** An executor reports progress for any request in flight with
-  `progress(id, data)`. The runtime keeps the latest data of each request in `running`, where
-  view models read it, and the app core's `onProgress` hook hears of each report.
+- **Progress.** An executor reports progress for the effect a call waits for with
+  `progress(id, data)`, the data of that effect. The runtime keeps the latest data of each call's
+  effect in `running`, where view models read it, and the app core's `onProgress` hook hears of
+  each report.
 - **Cancelling.** Operations marked `cancellable` in the machine can be cancelled with
   `cancel(id)`:
-  1. The runtime marks the request as cancelling and returns the top view shown again, whose
+  1. The runtime marks the call as cancelling and returns the top view shown again, whose
      `running` shows that. `cancel` for an operation that isn't cancellable is `rejected`.
-  2. The host tells the executor of a request it holds a job for.
-  3. The executor stops and fails the request with the error `Cancelled`, or resolves it normally
+  2. The host tells the executor of the effect in flight, if it holds a job for it.
+  3. The executor stops and fails the effect with the error `Cancelled`, or resolves it normally
      if it was too late.
-  4. `Cancelled` is routed like any other error. Routed to `stay`, a cancelled operation leaves
-     its dialog open with its input.
-- **Late messages.** `progress`, `cancel` and `resolve` for a request that is no longer in flight
+  4. `step` is handed the step that ended, so the app core says what is left to do before the
+     operation ends. The mark holds until a step ends with `Cancelled`: an effect asked for while
+     it holds starts cancelled.
+  5. The operation's error, `Cancelled` or another, is routed like any other error. Routed to
+     `stay`, a cancelled operation leaves its dialog open with its input.
+- **Late messages.** `progress`, `cancel` and `resolve` for a call that is no longer in flight
   are ignored. They are ordinary races: the user presses Cancel as the result arrives, or a newer
-  request replaced the one that just finished. An id the runtime never handed out is a bug of the
+  call replaced the one that just finished. An id the runtime never handed out is a bug of the
   driver, and `rejected` as `unknown_request`.
 - **What the shell sees.** `request.cancellable` and `Shown.running`, which lists every
-  request in flight with `cancellable` and `cancelling`. The shell uses them to show Cancel
+  call in flight with `cancellable` and `cancelling`. The shell uses them to show Cancel
   buttons.
 
-### 7.3 Typed requests and results
+### 7.3 Typed steps
 
-- **Declaring them.** Operations may name the types of their `request` and `result`, Zig
-  types that many operations can share.
-- **Checked by the compiler.** A hook of the app core and a typed executor are called for one
-  operation, known at compile time, with its types: the app core builds a request of that
-  type, an executor returns a result of it, and a reducer gets that result with its request.
-  The wrong shape, and the request or the result of another operation, don't compile
-  ([ADR 0039](../../docs/adr/0039-a-hook-is-called-with-the-types-of-its-case.md)). Nor does
-  an action that can't reach the operation, in a hook's switch over `call.action`, or a payload
-  of the wrong type in `send`
+- **Declaring them.** An operation may name the type of its `request`, and lists the effects it
+  may ask for; an effect may name the types of its `request`, its `result` and its `progress`.
+  Zig types that many operations and effects can share.
+- **Checked by the compiler.** A hook of the app core is called for one operation, known at
+  compile time, with its types, and a typed executor for one effect with the effect's: the app
+  core builds a request of the operation's type, `step` is handed `M.Last(op)`, a union of the
+  effects the operation lists, each with its result or its error, and answers with `M.Next(op)`,
+  the request of one of them, `done` or `fail`. The app core switches over `last` without a
+  default. The wrong shape, and the request or the result of another effect, don't compile
+  ([ADR 0039](../../docs/adr/0039-a-hook-is-called-with-the-types-of-its-case.md),
+  [ADR 0060](../../docs/adr/0060-an-operation-is-steps-the-app-core-orders-and-an-executor-runs-one-effect.md)).
+  Nor does an action that can't reach the operation, in a hook's switch over `call.action`, or a
+  payload of the wrong type in `send`
   ([ADR 0047](../../docs/adr/0047-a-reducer-gets-its-request-and-an-action-has-the-types-of-its-case.md)).
   An action has one payload type in the whole machine, and its case of `call.action` holds it
   ([ADR 0050](../../docs/adr/0050-an-action-has-one-payload-type-and-a-call-carries-it-with-its-action.md)).
 - **From outside the core** a value arrives as a case of a union: a shell's `resolve`, a
-  driver's `progress`. A result that is another operation's becomes the error `Internal` and
-  isn't applied; progress data of another operation is `rejected`.
-- **Subjects.** The machine may name the type of a request's `subject`, and an operation
-  whether its requests have one.
+  driver's `progress`. A result of another effect than the one in flight becomes the error
+  `Internal`, which `step` is handed; progress data of another effect is `rejected`.
+- **Subjects.** The machine may name the type of a call's `subject`, and an operation whether
+  its calls have one.
 - **Errors** are the cases of the enum `Error`, and carry optional data. `error_data` declares the
   type of an error's data. An error that carries the data of another name, or none, becomes `Internal`.
 - **Across the C ABI.** The same types are the structs a shell gets for an effect's payload and
-  subject and passes for its result (§6.5).
-- **Typed executors.** `Executor.typed(op, &impl)` serves one operation: `impl.run(job,
-  request)` takes the request and returns the result as their types (ADR 0036). An
-  implementation whose `run(comptime op, job, request)` takes the operation serves many, and
-  `Host.routesOf(ops, &impl)` routes each of `ops` to it; an operation that isn't listed is a
-  shell effect (ADR 0048). The form of `run` is told by the type of its first parameter, and the
+  its call's subject and passes for its result (§6.5).
+- **Typed executors.** `Executor.typed(effect, &impl)` serves one effect: `impl.run(job,
+  request)` takes the effect's request and returns its result as their types (ADR 0036). An
+  implementation whose `run(comptime effect, job, request)` takes the effect serves many, and
+  `Host.routesOf(effects, &impl)` routes each of `effects` to it; an effect that isn't listed is
+  the shell's (ADR 0048). The form of `run` is told by the type of its first parameter, and the
   wrong form for either is a compile error that names the form wanted (ADR 0051).
 
 ### 7.4 Long lists: pages in the core, windows for the shell

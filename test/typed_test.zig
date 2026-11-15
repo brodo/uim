@@ -226,7 +226,10 @@ test "the header lays out every struct as Zig does" {
     try expectSameLayout(abi.Effect, h.t_effect);
     try expectSameLayout(abi.Window, h.t_window);
     // An id and an enum are C enums as wide as the uint32_t the core writes.
-    const ids = .{ h.t_view_id, h.t_op_id, h.t_error_id, h.t_action_id, h.t_form_id, h.t_list_id, h.t_Speed, h.t_kind };
+    const ids = .{
+        h.t_view_id, h.t_op_id,   h.t_effect_id, h.t_error_id, h.t_action_id,
+        h.t_form_id, h.t_list_id, h.t_Speed,     h.t_kind,
+    };
     inline for (ids) |id| try expectEqual(4, @sizeOf(id));
     try expectSameLayout(abi.ErrorInfo, h.t_error_info);
     try expectSameLayout(abi.Running, h.t_running);
@@ -277,7 +280,7 @@ test "the header has the machine's texts and the text of each case of an enum th
     try expect(!@hasDecl(h, "t_Pace_text"));
 }
 
-test "the header numbers views, operations and enums as the machine does" {
+test "the header numbers views, operations, effects and enums as the machine does" {
     try expectEqual(@backingInt(g.View.Home), h.T_VIEW_Home);
     try expectEqual(@backingInt(g.View.Detail), h.T_VIEW_Detail);
     try expectEqual(@backingInt(g.View.Err), h.T_VIEW_Err);
@@ -285,6 +288,22 @@ test "the header numbers views, operations and enums as the machine does" {
     try expectEqual(@backingInt(g.Operation.@"Op.Loose"), h.T_OP_Op_Loose);
     try expectEqual(@backingInt(g.Operation.@"Op.Plain"), h.T_OP_Op_Plain);
     try expectEqual(@backingInt(g.Operation.@"Op.Run"), h.T_OP_Op_Run);
+    inline for (@typeInfo(g.Effect).@"enum".field_names) |name| {
+        const constant = comptime blk: {
+            var c: [name.len]u8 = name[0..name.len].*;
+            for (&c) |*ch| if (ch.* == '.') {
+                ch.* = '_';
+            };
+            break :blk "T_EFFECT_" ++ c;
+        };
+        try expectEqual(@backingInt(@field(g.Effect, name)), @field(h, constant));
+    }
+    // An effect is named by the functions that read and resolve it; an operation has none.
+    try expect(@hasDecl(h, "t_effect_Fs_Pick") and @hasDecl(h, "t_resolve_Fs_Pick"));
+    try expect(@hasDecl(h, "t_resolve_Fs_Plain") and !@hasDecl(h, "t_effect_Fs_Plain")); // no request type
+    try expect(!@hasDecl(h, "t_effect_Op_Pick") and !@hasDecl(h, "t_resolve_Op_Pick"));
+    try expectEqualStrings("Fs.Loose", std.mem.span(h.t_effect_name(h.T_EFFECT_Fs_Loose)));
+    try expect(h.t_effect_name(99) == null);
     try expectEqual(@backingInt(t.Speed.very_slow), h.T_Speed_very_slow);
     try expectEqual(@backingInt(t.Pace.slow), h.T_Pace_slow);
     try expectEqual(@backingInt(t.Oddity.odder), h.T_Oddity_odder);
@@ -331,17 +350,47 @@ const Core = struct {
         // The fields of the action's payload, by name.
         var fields: g.Context = .{};
         uim.typed.merge(&fields, call.action);
-        return .{ .request = uim.typed.pick(g.RequestOf(op), fields).? };
+        return .{ .request = uim.typed.pick(g.OpRequestOf(op), fields).? };
     }
 
-    pub fn apply(c: *Core, comptime op: g.Operation, _: Rt.Call(op), result: ?g.ResultOf(op)) void {
-        c.keep(result.?);
+    /// Asks for the effects of the operation in their order, and keeps the
+    /// result of the last, or the data of an error, which fails the operation.
+    pub fn step(c: *Core, _: Allocator, comptime op: g.Operation, call: Rt.Call(op), last: ?g.Last(op)) g.Next(op) {
+        const effects = comptime uim.compile.tagNames(g.EffectOf(op));
+        const l = last orelse return ask(op, call, effects[0]);
+        switch (l) {
+            inline else => |ended, effect| {
+                const at = comptime uim.compile.indexOf(effects, @tagName(effect)).?;
+                switch (ended) {
+                    .result => |result| {
+                        if (at + 1 < effects.len) return ask(op, call, effects[at + 1]);
+                        c.keep(result);
+                        return .done;
+                    },
+                    .failure => |err| {
+                        c.keepError(err);
+                        return .{ .fail = err };
+                    },
+                }
+            },
+        }
     }
 
-    pub fn applyError(c: *Core, comptime op: g.Operation, _: Rt.Call(op), err: Rt.OpError) void {
+    /// The step of `op` that asks for the effect `name`, with the request of the call if the
+    /// effect takes one.
+    fn ask(comptime op: g.Operation, call: Rt.Call(op), comptime name: []const u8) g.Next(op) {
+        const R = g.RequestOf(@field(g.Effect, name));
+        return @unionInit(g.Next(op), name, if (R == void) {} else call.request.?);
+    }
+
+    fn keepError(c: *Core, err: Rt.OpError) void {
         if (err.data) |data| switch (data) {
             inline else => |of_error| c.keep(of_error),
         } else c.last = null;
+    }
+
+    pub fn applyError(c: *Core, comptime op: g.Operation, _: Rt.Call(op), err: Rt.OpError) void {
+        c.keepError(err);
     }
 
     /// Op.Pick acts on a path; the other operations have no subject.
@@ -349,10 +398,11 @@ const Core = struct {
         return .{ .path = "here" };
     }
 
-    /// What a request is doing: its operation, and what it acts on if it has a subject.
+    /// What a call is doing: its operation, what it acts on if it has a subject, and its step.
     pub fn doing(_: *Core, a: Allocator, comptime op: g.Operation, call: Rt.Call(op)) []const u8 {
-        const subject_of = call.subject orelse return uim.must(a.print("doing {t}", .{op}));
-        return uim.must(a.print("doing {t} for {s}", .{ op, subject_of.path }));
+        const step_name = if (call.step) |s| @tagName(std.meta.activeTag(s)) else "waiting";
+        const subject_of = call.subject orelse return uim.must(a.print("doing {t}, {s}", .{ op, step_name }));
+        return uim.must(a.print("doing {t} for {s}, {s}", .{ op, subject_of.path, step_name }));
     }
 
     pub fn viewModel(
@@ -413,7 +463,7 @@ const Core = struct {
     }
 };
 
-/// Runs `Op.Run`: its result is the request it was handed.
+/// Runs `Fs.Run`: its result is the request it was handed.
 const Echo = struct {
     pub fn run(_: *Echo, _: *Host.Job, request: t.Pick) !t.Pick {
         return request;
@@ -443,7 +493,7 @@ const Project = struct {
         };
         p.core = .{ .arena = p.arena.allocator(), .forms = .init(gpa) };
         p.echo = .{};
-        p.table = .{.{ .op = .@"Op.Run", .executor = .typed(.@"Op.Run", &p.echo) }};
+        p.table = .{.{ .effect = .@"Fs.Run", .executor = .typed(.@"Fs.Run", &p.echo) }};
         return p;
     }
 
@@ -541,21 +591,21 @@ const Log = struct {
         var out: Io.Writer.Allocating = .init(log.gpa);
         const w = &out.writer;
         (blk: {
-            w.print("effect {s} subject=", .{h.t_op_name(effect.*.op_id)}) catch |e| break :blk e;
+            w.print("effect {s} subject=", .{h.t_effect_name(effect.*.effect_id)}) catch |e| break :blk e;
             if (@as(?*const h.t_Path, h.t_effect_subject(effect))) |path| {
                 w.print("(path={s}) ", .{path.path}) catch |e| break :blk e;
             } else w.writeAll("NULL ") catch |e| break :blk e;
-            // The typed functions read the payload of their operation, and nothing for another.
-            if (@as(?*const h.t_Pick, h.t_effect_Op_Pick(effect))) |pick| {
+            // The typed functions read the payload of their effect, and nothing for another.
+            if (@as(?*const h.t_Pick, h.t_effect_Fs_Pick(effect))) |pick| {
                 describePick(w, pick) catch |e| break :blk e;
-            } else if (@as(?*const h.t_Loose, h.t_effect_Op_Loose(effect))) |loose| {
+            } else if (@as(?*const h.t_Loose, h.t_effect_Fs_Loose(effect))) |loose| {
                 w.print("value={s}", .{loose.value}) catch |e| break :blk e;
                 if (loose.has_labels != 0) for (loose.labels[0..loose.labels_len]) |label| {
                     w.print(" {s}:{s}", .{ label.key, label.value }) catch |e| break :blk e;
                 };
-            } else if (effect.*.op_id == h.T_OP_Op_Plain) {
+            } else if (effect.*.effect_id == h.T_EFFECT_Fs_Plain) {
                 w.writeAll(if (effect.*.payload == null) "NULL" else "?") catch |e| break :blk e;
-            } else @panic("an operation the machine doesn't have");
+            } else @panic("an effect the machine doesn't have");
         }) catch @panic("out of memory");
         log.add(&out, effect.*.request_id);
     }
@@ -717,12 +767,12 @@ test "a session through the C header: structs in, structs out" {
     pick.modes_len = modes.len;
     h.t_send_pick(core, 3, &pick);
     try expectEqualStrings(
-        "effect Op.Pick subject=(path=here) count=3 ratio=0.5 flag=1 mode=2 note=hi items=[a #x #y size=7][b] " ++
+        "effect Fs.Pick subject=(path=here) count=3 ratio=0.5 flag=1 mode=2 note=hi items=[a #x #y size=7][b] " ++
             "where=4,here sizes=1,-2, modes=1,0,",
         try log.next(),
     );
     try expectEqualStrings(
-        "shown Home revision=3 blocking=Op.Pick(doing Op.Pick for here) params=NULL model=null",
+        "shown Home revision=3 blocking=Op.Pick(doing Op.Pick for here, Fs.Pick) params=NULL model=null",
         try log.next(),
     );
 
@@ -735,7 +785,7 @@ test "a session through the C header: structs in, structs out" {
         .has_mode = 1,
         .mode = h.T_Pace_slow,
     };
-    h.t_resolve_Op_Pick(core, log.request, &result);
+    h.t_resolve_Fs_Pick(core, log.request, &result);
     try expectEqualStrings(
         "shown Home revision=3 blocking=- params=NULL " ++
             "model={\"items\":[{\"name\":\"c\",\"tags\":[\"x\"]}],\"total\":12,\"mode\":\"slow\"}",
@@ -766,9 +816,9 @@ test "a session through the C header: structs in, structs out" {
     pick = std.mem.zeroes(h.t_Pick);
     pick.count = 1;
     h.t_send(core, 3, h.T_ACTION_pick, &pick);
-    try expectEqualStrings("effect Op.Pick subject=(path=here) count=1", try log.next());
+    try expectEqualStrings("effect Fs.Pick subject=(path=here) count=1", try log.next());
     _ = try log.next();
-    h.t_resolve(core, log.request, h.T_OP_Op_Pick, &h.t_outcome{ .@"error" = null, .result = null });
+    h.t_resolve(core, log.request, h.T_EFFECT_Fs_Pick, &h.t_outcome{ .@"error" = null, .result = null });
     try expectEqualStrings(
         "shown Err revision=4 blocking=- params=NULL error=Internal:the Found is NULL model=null",
         try log.next(),
@@ -779,7 +829,7 @@ test "a session through the C header: structs in, structs out" {
     _ = try log.next();
     _ = try log.next();
     const failure: h.t_op_error = .{ .error_id = h.T_ERROR_Pick_Failed, .cause = "no luck", .data = null };
-    h.t_resolve(core, log.request, h.T_OP_Op_Pick, &h.t_outcome{ .@"error" = &failure, .result = null });
+    h.t_resolve(core, log.request, h.T_EFFECT_Fs_Pick, &h.t_outcome{ .@"error" = &failure, .result = null });
     try expectEqualStrings(
         "shown Err revision=6 blocking=- params=NULL error=Pick.Failed:no luck model=null",
         try log.next(),
@@ -787,22 +837,34 @@ test "a session through the C header: structs in, structs out" {
     h.t_send(core, 6, h.T_ACTION_close, null);
     _ = try log.next();
 
-    // A map, and a result that holds itself.
+    // A call of two steps: each is an effect of its own under the id of the call. Then a map, and a
+    // result that holds itself.
     const labels = [_]h.t_Label{ .{ .key = "a", .value = "1" }, .{ .key = "b", .value = "2" } };
     const loose: h.t_Loose = .{ .value = "thing", .has_labels = 1, .labels = &labels, .labels_len = labels.len };
     h.t_send_loose(core, 7, &loose);
-    try expectEqualStrings("effect Op.Loose subject=NULL value=thing a:1 b:2", try log.next());
-    _ = try log.next();
+    try expectEqualStrings("effect Fs.Plain subject=NULL NULL", try log.next());
+    try expectEqualStrings(
+        "shown Home revision=7 blocking=Op.Loose(doing Op.Loose, Fs.Plain) params=NULL model=null",
+        try log.next(),
+    );
+    const call = log.request;
+    h.t_resolve_Fs_Plain(core, call);
+    try expectEqualStrings("effect Fs.Loose subject=NULL value=thing a:1 b:2", try log.next());
+    try expectEqualStrings(
+        "shown Home revision=7 blocking=Op.Loose(doing Op.Loose, Fs.Loose) params=NULL model=null",
+        try log.next(),
+    );
+    try expectEqual(call, log.request);
     const leaves = [_]h.t_Tree{std.mem.zeroes(h.t_Tree)};
     const tree: h.t_Tree = .{ .has_children = 1, .children = &leaves, .children_len = leaves.len };
-    h.t_resolve_Op_Loose(core, log.request, &tree);
+    h.t_resolve_Fs_Loose(core, log.request, &tree);
     try expectEqualStrings("shown Home revision=7 blocking=- params=NULL model={\"children\":[{}]}", try log.next());
 
     // No type: nothing to send, and nothing to resolve with.
     h.t_send_plain(core, 7);
-    try expectEqualStrings("effect Op.Plain subject=NULL NULL", try log.next());
+    try expectEqualStrings("effect Fs.Plain subject=NULL NULL", try log.next());
     _ = try log.next();
-    h.t_resolve_Op_Plain(core, log.request);
+    h.t_resolve_Fs_Plain(core, log.request);
     try expectEqualStrings("shown Home revision=7 blocking=- params=NULL model=null", try log.next());
 
     // A payload as a struct, for an operation an executor runs: the executor
@@ -823,7 +885,7 @@ test "a session through the C header: structs in, structs out" {
     pick.modes_len = modes.len;
     h.t_send_run(core, 7, &pick);
     try expectEqualStrings(
-        "shown Home revision=7 blocking=Op.Run(doing Op.Run) params=NULL model=null",
+        "shown Home revision=7 blocking=Op.Run(doing Op.Run, Fs.Run) params=NULL model=null",
         try log.next(),
     );
     try expectEqualStrings(
@@ -878,9 +940,9 @@ test "a session through the C header: structs in, structs out" {
     };
     for (cases) |case| {
         h.t_send(core, revision, h.T_ACTION_pick, &pick);
-        try expectEqualStrings("effect Op.Pick subject=(path=here) count=1", try log.next());
+        try expectEqualStrings("effect Fs.Pick subject=(path=here) count=1", try log.next());
         _ = try log.next();
-        h.t_resolve(core, log.request, h.T_OP_Op_Pick, &h.t_outcome{ .@"error" = &case.failure, .result = null });
+        h.t_resolve(core, log.request, h.T_EFFECT_Fs_Pick, &h.t_outcome{ .@"error" = &case.failure, .result = null });
         const err_shown = try log.next();
         const prefix = try log.gpa.print("shown Err revision={d} blocking=- params=NULL ", .{revision + 1});
         defer log.gpa.free(prefix);
@@ -1034,12 +1096,12 @@ test "a shell effect fails as Internal when the shell passed no effect callback"
     pick.where = .{ .x = 1, .has_label = 1, .label = "here" };
     h.t_send_pick(core, 1, &pick);
     try expectEqualStrings(
-        "shown Home revision=1 blocking=Op.Pick(doing Op.Pick for here) params=NULL model=null",
+        "shown Home revision=1 blocking=Op.Pick(doing Op.Pick for here, Fs.Pick) params=NULL model=null",
         try log.next(),
     );
     try expectEqualStrings(
         "shown Err revision=2 blocking=- params=NULL " ++
-            "error=Internal:no executor and no shell runs this operation model=null",
+            "error=Internal:no executor and no shell runs this effect model=null",
         try log.next(),
     );
 }
@@ -1061,7 +1123,7 @@ test "a message before start is dropped where it is sent, and nothing arrives fo
     h.t_send(core, 1, 99, null);
     h.t_edit_Rename_name(core, 1, "early");
     h.t_notify_moved(core, &h.t_Path{ .path = "early.txt" });
-    h.t_resolve(core, 1, h.T_OP_Op_Pick, null);
+    h.t_resolve(core, 1, h.T_EFFECT_Fs_Pick, null);
     h.t_cancel(core, 1);
     try expect(h.t_slice(core, 1, h.T_LIST_items, 0, 1) == null);
 

@@ -1,11 +1,12 @@
 //! Simulation testing for a UI machine.
 //!
 //! A `Simulator` drives a `Runtime(M)` with random messages: user actions
-//! with generated payloads, form edits, results and failures of requests in
+//! with generated payloads, form edits, results and failures of effects in
 //! any order, progress, cancelling, tasks and changes from outside. It acts
-//! as the host: it runs the requests the runtime hands out through the
-//! project's `World` and keeps some of them in flight. After every message it
-//! checks invariants:
+//! as the host: it runs each effect a call asks for through the project's
+//! `World`, which answers effects, and keeps some of them in flight, so any
+//! step of a call can fail, be held, or have the world change before the
+//! next. After every message it checks invariants:
 //!
 //! - generic ones that hold for every machine (`Simulator.generic`),
 //! - and the project's own, in `World.check`, which may read the live state
@@ -69,7 +70,7 @@ pub const Candidates = union(enum) {
 };
 
 pub const Options = struct {
-    /// How likely a request stays in flight instead of finishing at once.
+    /// How likely an effect stays in flight instead of finishing at once.
     keepsInFlightchance: f64 = 0.4,
 };
 
@@ -104,12 +105,14 @@ pub fn Simulation(comptime M: type) type {
         // A machine without operations, tasks, forms or notifications has no
         // value of their types, so no step holds one.
         const has_operations = tables.operations.len != 0;
+        const has_effects = @typeInfo(M.Effect).@"enum".field_names.len != 0;
         const has_tasks = tables.tasks.len != 0;
         const has_forms = @typeInfo(M.Form).@"enum".field_names.len != 0;
 
-        /// A held request, named by its operation and its place among the
-        /// requests held for that operation, oldest first. Unlike an id, it
-        /// still means something after earlier steps are dropped.
+        /// A held effect, named by the operation of its call and its place
+        /// among the effects held for calls of that operation, oldest first.
+        /// Unlike an id, it still means something after earlier steps are
+        /// dropped.
         pub const Ref = Maybe(struct {
             op: M.Operation,
             k: usize,
@@ -133,7 +136,7 @@ pub fn Simulation(comptime M: type) type {
             notify: u64,
         };
 
-        /// A step with the decisions made while it ran: for each request the
+        /// A step with the decisions made while it ran: for each effect the
         /// runtime handed out, whether it stayed in flight.
         pub const Recorded = struct {
             step: Step,
@@ -161,21 +164,22 @@ pub fn Simulation(comptime M: type) type {
 
         /// Where a value the simulator makes goes, beside the name of its
         /// field: the payload of an action, a field of a form, or the data
-        /// of a progress report of a request of an operation. A field of a
-        /// struct inside one is named by its own name, in the same place.
+        /// of a progress report of an effect. A field of a struct inside one
+        /// is named by its own name, in the same place.
         pub const Place = union(enum) {
             payload: M.Action,
             form: M.Form,
-            progress: M.Operation,
+            progress: M.Effect,
         };
 
-        /// A request as `execute` runs it: what it asks for, and the error
-        /// it ends with, which `fail` sets, as `Job.fail` of a host does.
+        /// An effect as `execute` runs it: the call that asks for it, whose
+        /// `effect` it is, and the error it ends with, which `fail` sets, as
+        /// `Job.fail` of a host does.
         pub const Job = struct {
             request: *const Request,
             failure: ?OpError = null,
 
-            /// Ends the request with an error: `return job.fail(err, cause)`
+            /// Ends the effect with an error: `return job.fail(err, cause)`
             /// from `execute`, with the failure `OpError.of(err, cause)`. The
             /// cause and what the data points to are built in the arena
             /// `execute` is given.
@@ -204,18 +208,19 @@ pub fn Simulation(comptime M: type) type {
             };
 
             /// Wraps a pointer to an implementation. Each hook about an
-            /// operation or an error takes it as a `comptime` parameter and
+            /// effect or an error takes it as a `comptime` parameter and
             /// gets and returns its types, as the hooks of an app core do.
             /// It declares, where the machine needs them:
-            /// - `execute(arena, comptime op, job: *Job) !M.ResultOf(op)`: the executor. It runs
-            ///   when the request finishes, which may be many messages after it was made, and
-            ///   fails the request with `job.fail`. Required if an operation has a result type;
-            ///   without it, a request of an operation without one ends with no result.
+            /// - `execute(arena, comptime effect, job: *Job) !M.ResultOf(effect)`: the executor
+            ///   of one effect, which `job.request.effect` holds with its request. It runs when
+            ///   the effect finishes, which may be many messages after it was asked for, and
+            ///   fails it with `job.fail`. Required if an effect has a result type; without it,
+            ///   an effect without one ends with no result.
             /// - `fail(arena, comptime err: M.DataError, request) !?M.DataOf(err)`: the data of
-            ///   the error `err` an executor would report for `request`, or null if it couldn't
-            ///   fail with it now (the request is then not failed). Required if the machine
-            ///   declares `error_data`. An error without data needs nothing: the simulator fails
-            ///   with its name and the cause "simulated".
+            ///   the error `err` an executor would report for the effect `request` waits for, or
+            ///   null if it couldn't fail with it now (the effect is then not failed). Required
+            ///   if the machine declares `error_data`. An error without data needs nothing: the
+            ///   simulator fails with its name and the cause "simulated".
             /// And any of:
             /// - `candidates(arena, place: Place, field, shown) !?Candidates`: the values a user
             ///   could pick for the field `field` at `place`, e.g. the changed paths for the
@@ -229,9 +234,9 @@ pub fn Simulation(comptime M: type) type {
             pub fn of(impl: anytype) World {
                 const T = @typeInfo(@TypeOf(impl)).pointer.child;
                 comptime {
-                    const results = @typeInfo(M.Result).@"union".field_types;
-                    if (!@hasDecl(T, "execute")) for (tables.operations, results) |o, R| {
-                        if (R != void) @compileError(@typeName(T) ++ " has no `execute` hook for " ++ o.name ++
+                    const results = @typeInfo(M.Result).@"union";
+                    if (!@hasDecl(T, "execute")) for (results.field_names, results.field_types) |name, R| {
+                        if (R != void) @compileError(@typeName(T) ++ " has no `execute` hook for " ++ name ++
                             ", which has a result type");
                     };
                     if (!@hasDecl(T, "fail") and @typeInfo(M.DataError).@"enum".field_names.len != 0)
@@ -242,14 +247,14 @@ pub fn Simulation(comptime M: type) type {
                         return @ptrCast(@alignCast(p));
                     }
                     fn execute(a: Allocator, p: *anyopaque, request: *const Request) anyerror!Outcome {
-                        if (comptime !has_operations) unreachable;
-                        switch (request.call.op) {
-                            inline else => |op| {
-                                const name = @tagName(op);
+                        if (comptime !has_effects) unreachable;
+                        switch (request.waitsFor().?) {
+                            inline else => |effect| {
+                                const name = @tagName(effect);
                                 if (comptime !@hasDecl(T, "execute"))
                                     return .{ .result = @unionInit(M.Result, name, {}) };
                                 var job: Job = .{ .request = request };
-                                const result: M.ResultOf(op) = self(p).execute(a, op, &job) catch |e| {
+                                const result: M.ResultOf(effect) = self(p).execute(a, effect, &job) catch |e| {
                                     const reported: anyerror = e;
                                     if (reported == error.OpFailed) if (job.failure) |f| return .{ .failure = f };
                                     return e;
@@ -306,9 +311,9 @@ pub fn Simulation(comptime M: type) type {
             }
         };
 
-        /// A request the simulator finishes, fails or cancels later, also
-        /// after a newer one replaced it. `arena` holds its copy of the
-        /// runtime's request and the outcome its executor builds.
+        /// An effect the simulator finishes, fails or cancels later, also
+        /// after a newer call replaced its call. `arena` holds its copy of the
+        /// runtime's call, with the effect, and the outcome its executor builds.
         const Held = struct {
             arena: ArenaAllocator,
             request: *const Request,
@@ -325,7 +330,7 @@ pub fn Simulation(comptime M: type) type {
             record: ArenaAllocator,
             /// Holds the values of the message being chosen and run.
             scratch: ArenaAllocator,
-            /// The requests in flight, oldest first.
+            /// The effects in flight, oldest first.
             held: std.ArrayList(*Held) = .empty,
             /// The messages sent so far.
             log: std.ArrayList([]const u8) = .empty,
@@ -391,9 +396,11 @@ pub fn Simulation(comptime M: type) type {
                 return null;
             }
 
-            /// True when no request is in flight.
+            /// True when no call is in flight and no effect is held.
             pub fn quiet(sim: *const Simulator) bool {
-                return sim.held.items.len == 0 and sim.rt.pending == null and sim.rt.background.count() == 0;
+                const rt = sim.rt;
+                return sim.held.items.len == 0 and rt.pending == null and rt.background.count() == 0 and
+                    rt.draining.count() == 0;
             }
 
             fn runInner(sim: *Simulator, steps: usize) Err!void {
@@ -429,7 +436,8 @@ pub fn Simulation(comptime M: type) type {
                 try sim.settle();
             }
 
-            /// Lets every request in flight finish. Afterwards nothing may be running.
+            /// Lets every effect in flight finish, and with them every call.
+            /// Afterwards nothing may be running.
             fn settle(sim: *Simulator) Err!void {
                 for (0..1000) |_| {
                     if (sim.held.items.len == 0 or sim.finished) break;
@@ -440,7 +448,7 @@ pub fn Simulation(comptime M: type) type {
                 const shown = try sim.shownNow();
                 if (shown == null or shown.?.running.len != 0) {
                     const count = if (shown) |s| s.running.len else 0;
-                    return sim.violate("requests still in flight after every executor answered: {d}", .{count});
+                    return sim.violate("calls still in flight after every executor answered: {d}", .{count});
                 }
             }
 
@@ -500,9 +508,9 @@ pub fn Simulation(comptime M: type) type {
                 }
             }
 
-            /// The places in `held` of the requests the runtime still waits
-            /// for. A concurrent request that a newer one replaced is held
-            /// but not in flight.
+            /// The places in `held` of the effects whose calls are still in
+            /// flight. The effect of a concurrent call that a newer one
+            /// replaced is held, but its call is not in flight.
             fn flying(sim: *Simulator) Allocator.Error![]const usize {
                 var out: std.ArrayList(usize) = .empty;
                 for (sim.held.items, 0..) |h, i| {
@@ -549,7 +557,7 @@ pub fn Simulation(comptime M: type) type {
                 try sim.steps.append(a, .{ .step = typed.clone(a, step) });
             }
 
-            /// Whether the request that was just handed out stays in flight.
+            /// Whether the effect that was just handed out stays in flight.
             fn keepsInFlight(sim: *Simulator) Allocator.Error!bool {
                 const held = if (sim.replaying) |recorded| blk: {
                     if (recorded.len == 0) break :blk false;
@@ -563,9 +571,10 @@ pub fn Simulation(comptime M: type) type {
 
             // ---- the host ----
 
-            /// Runs the requests the runtime started until it starts no
-            /// more: each stays in flight or is answered at once. Returns
-            /// the runtime's last event.
+            /// Runs the effects the calls ask for until they ask for no
+            /// more: each stays in flight or is answered at once, and an
+            /// answered one may lead to the next step. Returns the
+            /// runtime's last event.
             fn drive(sim: *Simulator, first: Event) Err!Event {
                 if (comptime !has_operations) return first;
                 var ev = first;
@@ -587,8 +596,8 @@ pub fn Simulation(comptime M: type) type {
                 }
             }
 
-            /// Runs one request: it stays in flight, or the executor answers
-            /// at once. Returns the runtime's event, or null if the request
+            /// Runs one effect: it stays in flight, or the executor answers
+            /// at once. Returns the runtime's event, or null if the effect
             /// is held. Takes `h`.
             fn runRequest(sim: *Simulator, h: *Held) Err!?Event {
                 const held = sim.keepsInFlight() catch |e| {
@@ -731,9 +740,9 @@ pub fn Simulation(comptime M: type) type {
                 }
             }
 
-            /// Does the simulator fail a request with the error? Not with one
-            /// no request ends with (`M.reportable`), and not with `Cancelled`,
-            /// which a request ends with when the simulator cancels it.
+            /// Does the simulator fail an effect with the error? Not with one
+            /// no effect ends with (`M.reportable`), and not with `Cancelled`,
+            /// which an effect ends with when the simulator cancels its call.
             fn reportable(name: M.Error) bool {
                 return name != .Cancelled and M.reportable(name);
             }
@@ -852,9 +861,10 @@ pub fn Simulation(comptime M: type) type {
                 defer sim.freeHeld(h);
                 const outcome = try sim.execute(h);
                 const call = &h.request.call;
+                const effect = h.request.waitsFor().?;
                 const what = switch (outcome) {
-                    .result => try a.print("finish {t} #{d}", .{ call.op, call.id }),
-                    .failure => |e| try a.print("finish {t} #{d} with {t}", .{ call.op, call.id, e.name }),
+                    .result => try a.print("finish {t} {t} #{d}", .{ call.op, effect, call.id }),
+                    .failure => |e| try a.print("finish {t} {t} #{d} with {t}", .{ call.op, effect, call.id, e.name }),
                 };
                 try sim.did(what, try sim.drive(sim.rt.resolve(h.request.call.id, outcome)), true);
                 return true;
@@ -873,30 +883,32 @@ pub fn Simulation(comptime M: type) type {
                 const h = sim.held.orderedRemove(index);
                 defer sim.freeHeld(h);
                 const call = &h.request.call;
-                const what = try a.print("fail {t} #{d} with {t}", .{ call.op, call.id, err.name });
+                const effect = h.request.waitsFor().?;
+                const what = try a.print("fail {t} {t} #{d} with {t}", .{ call.op, effect, call.id, err.name });
                 try sim.did(what, try sim.drive(sim.rt.resolve(call.id, .{ .failure = err })), true);
                 return true;
             }
 
             fn progress(sim: *Simulator, ref: Ref, seed: u64) Err!bool {
-                if (comptime !has_operations) return false;
+                if (comptime !has_effects) return false;
                 const a = sim.scratch.allocator();
                 const index = sim.heldIndex(ref) orelse return false;
-                const call = &sim.held.items[index].request.call;
+                const held = sim.held.items[index].request;
+                const call = &held.call;
                 if (!sim.inFlight(call.id)) return false;
                 const shown = try sim.shownNow() orelse return false;
                 // The data comes from the step's own seed, so a replay sends the same.
                 const outer = sim.prng;
                 sim.prng = .init(seed);
                 defer sim.prng = outer;
-                const data: M.Progress = switch (call.op) {
-                    inline else => |op| blk: {
-                        const T = @FieldType(M.Progress, @tagName(op));
-                        const made = sim.value(T, .{ .progress = op }, "", shown, 0) catch |e| switch (e) {
+                const data: M.Progress = switch (held.waitsFor().?) {
+                    inline else => |effect| blk: {
+                        const T = M.ProgressOf(effect);
+                        const made = sim.value(T, .{ .progress = effect }, "", shown, 0) catch |e| switch (e) {
                             error.NoValue => return false,
                             else => |other| return other,
                         };
-                        break :blk @unionInit(M.Progress, @tagName(op), made);
+                        break :blk @unionInit(M.Progress, @tagName(effect), made);
                     },
                 };
                 try sim.begin(.{ .progress = .{ .ref = ref, .seed = seed } });
@@ -905,7 +917,8 @@ pub fn Simulation(comptime M: type) type {
                 return true;
             }
 
-            /// The executor gives a held request up at once: it ends with `Cancelled`.
+            /// The executor gives a held effect up at once: it ends with
+            /// `Cancelled`, which the call's `step` is handed.
             fn cancel(sim: *Simulator, ref: Ref) Err!bool {
                 if (comptime !has_operations) return false;
                 const a = sim.scratch.allocator();
@@ -1150,8 +1163,40 @@ pub fn Simulation(comptime M: type) type {
                 }
 
                 for (shown.running) |running| {
-                    if (!sim.isHeld(running.id))
-                        try problems.add("a request is in flight that no executor holds: {t}", .{running.op});
+                    if (running.effect != null and !sim.isHeld(running.id))
+                        try problems.add("an effect is in flight that no executor holds: {t}", .{running.op});
+                }
+                if (has_operations) try sim.turns(problems);
+            }
+
+            /// The calls of one subject run one at a time, in the order they
+            /// were made: of those that hold the turn, which have begun or
+            /// were replaced with an effect in flight, no two have one
+            /// subject, and a call waits only behind one of its subject that
+            /// holds the turn or was made before it.
+            fn turns(sim: *Simulator, problems: *Problems) Err!void {
+                const calls = sim.rt.calls(sim.scratch.allocator());
+                for (calls, 0..) |c, i| {
+                    const call = &c.request.call;
+                    const subject = c.request.subject orelse {
+                        const alone = "{t} #{d} waits, but has no subject";
+                        if (c.turn == .waiting) try problems.add(alone, .{ call.op, call.id });
+                        continue;
+                    };
+                    var behind = false;
+                    for (calls, 0..) |other, j| {
+                        if (i == j or !typed.eql(subject, other.request.subject orelse continue)) continue;
+                        const holds = c.turn != .waiting and other.turn != .waiting;
+                        if (holds and i < j) try problems.add(
+                            "{t} #{d} and {t} #{d} hold the turn of one subject at once",
+                            .{ c.request.call.op, c.request.call.id, other.request.call.op, other.request.call.id },
+                        );
+                        behind = behind or other.turn != .waiting or j < i;
+                    }
+                    if (c.turn == .waiting and !behind) try problems.add(
+                        "{t} #{d} waits, but no call of its subject is before it",
+                        .{ c.request.call.op, c.request.call.id },
+                    );
                 }
             }
 

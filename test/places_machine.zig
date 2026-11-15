@@ -92,8 +92,9 @@ pub const machine: uim.Machine = .{
     },
     .operations = &.{
         .{ .name = .@"Op.Sync", .then = .stay, .mode = .concurrent },
-        .{ .name = .@"Op.Tag", .then = .stay, .params = Tagged, .request = Tagged, .result = Repo },
+        .{ .name = .@"Op.Tag", .then = .stay, .params = Tagged, .request = Tagged, .effects = &.{.Tag} },
     },
+    .effects = &.{.{ .name = .Tag, .request = Tagged, .result = Repo }},
     .tasks = &.{
         .{ .name = .AutoSync, .op = .@"Op.Sync", .when = .autoIsOn },
     },

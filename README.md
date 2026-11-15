@@ -11,27 +11,31 @@ The API of each part is described at the top of its file and on its declarations
 
 - `src/def.zig`: A machine as its author writes it (`uim.Machine`)
 - `src/compile.zig`: `Compiled(machine)`, the enums, unions and tables the rest runs a machine
-  on, the type of each case (`M.RequestOf(op)`, `M.ViewModelOf(view)`, …), the actions that
-  can reach an operation, each with its payload (`M.ActionOf(op)`), the one payload type of
-  an action (`M.PayloadOf(action)`), the form of a view (`M.formOf(view)`) and the machine's
-  texts (`M.texts`)
-- `src/check.zig`: The checks Zig's compiler doesn't make, run at compile time, and which
-  actions reach each operation
+  on, the type of each case (`M.RequestOf(effect)`, `M.OpRequestOf(op)`, `M.ViewModelOf(view)`,
+  …), the types of a step of an operation, built from the effects it lists (`M.Last(op)`,
+  `M.Next(op)`, …), the actions that can reach an operation, each with its payload
+  (`M.ActionOf(op)`), the one payload type of an action (`M.PayloadOf(action)`), the form of a
+  view (`M.formOf(view)`) and the machine's texts (`M.texts`)
+- `src/check.zig`: The checks Zig's compiler doesn't make, run at compile time, which actions
+  reach each operation, and which hook an app core lacks for a machine (`check.appCore`)
 - `src/machine.zig`: The tables a machine compiles into
-- `src/runtime.zig`: `Runtime(M)`, and `App.of(&impl)` for the hooks of an app core, each
-  called with the types of the operation, view, list or form it is for
+- `src/runtime.zig`: `Runtime(M)`, which runs each operation as a call of steps the app core
+  orders, one effect at a time, the calls of one subject one after the other, and
+  `App.of(&impl)` for the hooks of an app core, each called with the types of the operation,
+  view, list or form it is for
 - `src/typed.zig`: Copying, comparing and picking values of a machine's types
 - `src/form_store.zig`: `FormStore(M)`, the values of a machine's forms as an app core holds
   them
-- `src/host.zig`: `Host(M)`, the core thread, with `Executor`s, jobs, a job for tests and timers
+- `src/host.zig`: `Host(M)`, the core thread, with `Executor`s, each written on the types of one
+  effect and routed by effect, jobs, a job for tests and timers
 - `src/abi.zig`: `Abi(Project)` and `exportAll`, the C ABI of a core
 - `src/cabi.zig`: The C struct of a type, and the copies between the two
 - `src/header.zig`, `src/gen_main.zig`: `uim-gen`, which writes the C header of a machine's ABI,
   with its typed inline functions, its texts as string constants and the text of each case of
   an enum that has one
 - `src/sim.zig`: `Simulation(M)`, the simulator, and `World.of(&impl)` for what a project
-  tells it: its executor, typed per operation, the data of its errors, the values a user could
-  pick where they go, changes from outside and its invariants
+  tells it: its executor, which answers effects, typed per effect, the data of its errors, the
+  values a user could pick where they go, changes from outside and its invariants
 - `src/layers.zig`: `layers.Layering(Layer)`, which checks from their source that a project's
   files keep to their layers: their imports, their IO and what they read of the process
 - `test/`: The tests of each part, on machines written in Zig beside them; `test/header/` has a

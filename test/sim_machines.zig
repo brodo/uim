@@ -83,17 +83,26 @@ pub const busy = struct {
             },
         },
         .operations = &.{
-            .{ .name = .@"Op.Run", .then = .back },
+            .{ .name = .@"Op.Run", .then = .back, .effects = &.{.Run} },
+            // It needs no IO.
             .{ .name = .@"Op.Flip", .then = .stay, .mode = .concurrent },
-            .{ .name = .@"Op.Pick", .then = .stay, .mode = .concurrent },
+            .{ .name = .@"Op.Pick", .then = .stay, .mode = .concurrent, .effects = &.{.Pick} },
             .{
                 .name = .@"Op.Slow",
                 .then = .stay,
                 .errors = &.{.{ .name = .@"E.Slow", .do = .stay }},
                 .cancellable = true,
+                .effects = &.{.Slow},
             },
-            .{ .name = .@"Op.Push", .then = .stay, .mode = .detached, .cancellable = true, .progress = Percent },
-            .{ .name = .@"Op.Bg", .then = .stay, .mode = .concurrent },
+            .{ .name = .@"Op.Push", .then = .stay, .mode = .detached, .cancellable = true, .effects = &.{.Push} },
+            .{ .name = .@"Op.Bg", .then = .stay, .mode = .concurrent, .effects = &.{.Bg} },
+        },
+        .effects = &.{
+            .{ .name = .Run },
+            .{ .name = .Pick },
+            .{ .name = .Slow },
+            .{ .name = .Push, .progress = Percent },
+            .{ .name = .Bg },
         },
         .tasks = &.{
             .{ .name = .Tick, .op = .@"Op.Bg" },
@@ -144,9 +153,10 @@ pub const no_way_out = struct {
             },
         },
         .operations = &.{
-            .{ .name = .@"Op.Run", .then = .back },
+            .{ .name = .@"Op.Run", .then = .back, .effects = &.{.Run} },
             .{ .name = .@"Op.Flip", .then = .stay, .mode = .concurrent },
         },
+        .effects = &.{.{ .name = .Run }},
     };
 
     pub const M = uim.Compiled(machine);
@@ -197,9 +207,10 @@ pub const plain = struct {
             },
         },
         .operations = &.{
-            .{ .name = .@"Op.Run", .then = .back },
+            .{ .name = .@"Op.Run", .then = .back, .effects = &.{.Run} },
             .{ .name = .@"Op.Flip", .then = .stay, .mode = .concurrent },
         },
+        .effects = &.{.{ .name = .Run }},
     };
 
     pub const M = uim.Compiled(machine);
@@ -228,7 +239,8 @@ pub const unlaid = struct {
             .view_model = Tally,
             .actions = &.{.{ .name = .bump, .do = .to(.@"Op.Bump") }},
         }},
-        .operations = &.{.{ .name = .@"Op.Bump", .result = Tally, .then = .stay, .mode = .concurrent }},
+        .operations = &.{.{ .name = .@"Op.Bump", .then = .stay, .mode = .concurrent, .effects = &.{.Bump} }},
+        .effects = &.{.{ .name = .Bump, .result = Tally }},
     };
 
     pub const M = uim.Compiled(machine);

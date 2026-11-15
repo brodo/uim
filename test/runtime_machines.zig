@@ -1,5 +1,7 @@
 //! The machines of runtime_test.zig, each a namespace with its `machine` and `M`, the
-//! compiled one. They share the types below.
+//! compiled one. They share the types below. An operation that needs IO lists
+//! one effect of its name without `Op.`, which has the operation's request type,
+//! but for `steps`, whose operations take several.
 
 const uim = @import("uim");
 
@@ -73,6 +75,80 @@ pub const Bare = struct {
 /// A label: a key and its value.
 pub const Label = struct { key: []const u8, value: []const u8 };
 
+/// What a call of `steps` acts on.
+pub const Folder = struct { path: []const u8 };
+
+/// The folder an action of `steps` names; the home folder without one.
+pub const Target = struct { path: ?[]const u8 = null };
+
+pub const Paths = struct { paths: []const []const u8 };
+pub const Note = struct { note: []const u8 };
+pub const Sealed = struct { id: []const u8 };
+pub const Count = struct { files: i64 };
+pub const SaveRequest = struct { note: []const u8, paths: []const []const u8 };
+
+/// Operations of several steps on folders: a save clears what was staged,
+/// writes the files, seals them with a note and counts the files; a pull
+/// fetches and counts; a peek counts. The calls of one folder run one at a
+/// time.
+pub const steps = struct {
+    pub const machine: uim.Machine = .{
+        .start = .to(.Home),
+        .state = State,
+        .conditions = conditions,
+        .subject = Folder,
+        .other_errors = &.{.@"Disk.Clash"},
+        .errors = &.{ .{ .name = .Cancelled, .do = .stay }, .{ .name = .any, .do = .to(.Err) } },
+        .views = &.{
+            .{
+                .name = .Home,
+                .kind = .main,
+                .actions = &.{
+                    .{ .name = .save, .do = .to(.@"Op.Save"), .payload = Target },
+                    .{ .name = .pull, .do = .to(.@"Op.Pull"), .payload = Target },
+                    .{ .name = .peek, .do = .to(.@"Op.Peek"), .payload = Target },
+                },
+            },
+            .{
+                .name = .Err,
+                .kind = .dialog,
+                .actions = &.{
+                    .{ .name = .close, .do = .back },
+                },
+            },
+        },
+        .operations = &.{
+            .{
+                .name = .@"Op.Save",
+                .then = .stay,
+                .request = SaveRequest,
+                .subject = true,
+                .effects = &.{ .@"Disk.Clear", .@"Disk.Write", .@"Disk.Seal", .@"Disk.Scan" },
+            },
+            .{
+                .name = .@"Op.Pull",
+                .then = .stay,
+                .mode = .concurrent,
+                .cancellable = true,
+                .subject = true,
+                .effects = &.{ .@"Net.Fetch", .@"Disk.Scan" },
+            },
+            .{ .name = .@"Op.Peek", .then = .stay, .mode = .concurrent, .subject = true, .effects = &.{.@"Disk.Scan"} },
+        },
+        .effects = &.{
+            .{ .name = .@"Disk.Clear" },
+            .{ .name = .@"Disk.Write", .request = Paths },
+            .{ .name = .@"Disk.Seal", .request = Note, .result = Sealed },
+            .{ .name = .@"Disk.Scan", .result = Count },
+            .{ .name = .@"Net.Fetch", .progress = Percent },
+        },
+    };
+
+    pub const M = uim.Compiled(machine);
+
+    pub const conditions = struct {};
+};
+
 pub const actions = struct {
     pub const machine: uim.Machine = .{
         .start = .to(.Home),
@@ -130,8 +206,9 @@ pub const actions = struct {
             }, .otherwise = .to(.Small) },
         },
         .operations = &.{
-            .{ .name = .@"Op.A", .then = .back, .params = Mode },
+            .{ .name = .@"Op.A", .then = .back, .params = Mode, .effects = &.{.A} },
         },
+        .effects = &.{.{ .name = .A }},
     };
 
     pub const M = uim.Compiled(machine);
@@ -236,9 +313,15 @@ pub const error_data = struct {
             },
         },
         .operations = &.{
-            .{ .name = .@"Op.Go", .then = .stay, .errors = &.{.{ .name = .@"E.Conflict", .do = .to(.Conflicts) }} },
-            .{ .name = .@"Op.Bg", .then = .stay },
+            .{
+                .name = .@"Op.Go",
+                .then = .stay,
+                .errors = &.{.{ .name = .@"E.Conflict", .do = .to(.Conflicts) }},
+                .effects = &.{.Go},
+            },
+            .{ .name = .@"Op.Bg", .then = .stay, .effects = &.{.Bg} },
         },
+        .effects = &.{ .{ .name = .Go }, .{ .name = .Bg } },
         .tasks = &.{
             .{ .name = .Tick, .op = .@"Op.Bg" },
         },
@@ -272,8 +355,9 @@ pub const error_loop = struct {
             },
         },
         .operations = &.{
-            .{ .name = .@"Op.A", .then = .stay },
+            .{ .name = .@"Op.A", .then = .stay, .effects = &.{.A} },
         },
+        .effects = &.{.{ .name = .A }},
     };
 
     pub const M = uim.Compiled(machine);
@@ -436,10 +520,11 @@ pub const modes = struct {
             }, .otherwise = .to(.@"Op.Save") },
         },
         .operations = &.{
-            .{ .name = .@"Op.Load", .then = .stay, .mode = .concurrent, .result = MaybeN },
-            .{ .name = .@"Op.Push", .then = .back, .mode = .detached, .cancellable = true },
-            .{ .name = .@"Op.Save", .then = .to(.Other) },
+            .{ .name = .@"Op.Load", .then = .stay, .mode = .concurrent, .effects = &.{.Load} },
+            .{ .name = .@"Op.Push", .then = .back, .mode = .detached, .cancellable = true, .effects = &.{.Push} },
+            .{ .name = .@"Op.Save", .then = .to(.Other), .effects = &.{.Save} },
         },
+        .effects = &.{ .{ .name = .Load, .result = MaybeN }, .{ .name = .Push }, .{ .name = .Save } },
     };
 
     pub const M = uim.Compiled(machine);
@@ -533,12 +618,13 @@ pub const navigation = struct {
             },
         },
         .operations = &.{
-            .{ .name = .@"Op.Done", .then = .back },
-            .{ .name = .@"Op.Fails", .then = .stay, .errors = &.{
+            .{ .name = .@"Op.Done", .then = .back, .effects = &.{.Done} },
+            .{ .name = .@"Op.Fails", .then = .stay, .effects = &.{.Fails}, .errors = &.{
                 .{ .name = .@"E.Swap", .do = .replace(.Swap) },
                 .{ .name = .@"E.Stay", .do = .stay },
             } },
         },
+        .effects = &.{ .{ .name = .Done }, .{ .name = .Fails } },
     };
 
     pub const M = uim.Compiled(machine);
@@ -665,25 +751,32 @@ pub const reducers = struct {
             .{ .name = .R, .cases = &.{.{ .when = .ok, .do = .to(.@"Op.Load") }}, .otherwise = .stay },
         },
         .operations = &.{
-            .{ .name = .@"Op.Init", .then = .to(.Home), .mode = .concurrent },
-            .{ .name = .@"Op.Save", .then = .to(.Done), .request = OpRequest, .result = MaybeN },
+            .{ .name = .@"Op.Init", .then = .to(.Home), .mode = .concurrent, .effects = &.{.Init} },
+            .{ .name = .@"Op.Save", .then = .to(.Done), .request = OpRequest, .effects = &.{.Save} },
             .{
                 .name = .@"Op.Load",
                 .then = .stay,
                 .mode = .concurrent,
                 .request = OpRequest,
-                .result = MaybeN,
                 .subject = true,
-                .progress = Percent,
+                .effects = &.{.Load},
             },
-            .{ .name = .@"Op.Push", .then = .stay, .mode = .detached, .request = OpRequest },
+            .{ .name = .@"Op.Push", .then = .stay, .mode = .detached, .request = OpRequest, .effects = &.{.Push} },
             // A concurrent operation whose failure leads to a blocking one.
             .{
                 .name = .@"Op.Check",
                 .then = .to(.@"Op.Load"),
                 .mode = .concurrent,
                 .errors = &.{.{ .name = .any, .do = .to(.@"Op.Save") }},
+                .effects = &.{.Check},
             },
+        },
+        .effects = &.{
+            .{ .name = .Init },
+            .{ .name = .Save, .request = OpRequest, .result = MaybeN },
+            .{ .name = .Load, .request = OpRequest, .result = MaybeN, .progress = Percent },
+            .{ .name = .Push, .request = OpRequest },
+            .{ .name = .Check },
         },
     };
 
@@ -734,10 +827,17 @@ pub const requests = struct {
             },
         },
         .operations = &.{
-            .{ .name = .@"Op.A", .then = .to(.Done) },
+            .{ .name = .@"Op.A", .then = .to(.Done), .effects = &.{.A} },
+            // It needs no IO: it lists no effect.
             .{ .name = .@"Op.P", .then = .to(.Done) },
-            .{ .name = .@"Op.Check", .then = .to(.Done), .errors = &.{.{ .name = .@"Form.Invalid", .do = .stay }} },
+            .{
+                .name = .@"Op.Check",
+                .then = .to(.Done),
+                .errors = &.{.{ .name = .@"Form.Invalid", .do = .stay }},
+                .effects = &.{.Check},
+            },
         },
+        .effects = &.{ .{ .name = .A }, .{ .name = .Check } },
     };
 
     pub const M = uim.Compiled(machine);
@@ -797,8 +897,9 @@ pub const requires = struct {
             },
         },
         .operations = &.{
-            .{ .name = .@"Op.Slow", .then = .stay },
+            .{ .name = .@"Op.Slow", .then = .stay, .effects = &.{.Slow} },
         },
+        .effects = &.{.{ .name = .Slow }},
     };
 
     pub const M = uim.Compiled(machine);
@@ -848,9 +949,10 @@ pub const revisions = struct {
             },
         },
         .operations = &.{
-            .{ .name = .@"Op.A", .then = .to(.Sure) },
-            .{ .name = .@"Op.B", .then = .home },
+            .{ .name = .@"Op.A", .then = .to(.Sure), .effects = &.{.A} },
+            .{ .name = .@"Op.B", .then = .home, .effects = &.{.B} },
         },
+        .effects = &.{ .{ .name = .A }, .{ .name = .B } },
     };
 
     pub const M = uim.Compiled(machine);
@@ -881,9 +983,10 @@ pub const subjects = struct {
         },
         .subject = Repo,
         .operations = &.{
-            .{ .name = .@"Op.Named", .then = .stay, .subject = true },
-            .{ .name = .@"Op.Bare", .then = .stay },
+            .{ .name = .@"Op.Named", .then = .stay, .subject = true, .effects = &.{.Named} },
+            .{ .name = .@"Op.Bare", .then = .stay, .effects = &.{.Bare} },
         },
+        .effects = &.{ .{ .name = .Named }, .{ .name = .Bare } },
     };
 
     pub const M = uim.Compiled(machine);
@@ -925,9 +1028,14 @@ pub const tasks = struct {
             },
         },
         .operations = &.{
-            .{ .name = .@"Op.A", .then = .to(.Elsewhere), .request = OpRequest, .result = Done },
-            .{ .name = .@"Op.Slow", .then = .to(.Elsewhere), .cancellable = true, .progress = Percent },
-            .{ .name = .@"Op.Bg", .then = .to(.Elsewhere) },
+            .{ .name = .@"Op.A", .then = .to(.Elsewhere), .request = OpRequest, .effects = &.{.A} },
+            .{ .name = .@"Op.Slow", .then = .to(.Elsewhere), .cancellable = true, .effects = &.{.Slow} },
+            .{ .name = .@"Op.Bg", .then = .to(.Elsewhere), .effects = &.{.Bg} },
+        },
+        .effects = &.{
+            .{ .name = .A, .request = OpRequest, .result = Done },
+            .{ .name = .Slow, .progress = Percent },
+            .{ .name = .Bg },
         },
         .tasks = &.{
             .{ .name = .Tick, .op = .@"Op.Bg", .when = .ok },
@@ -965,8 +1073,9 @@ pub const unrouted = struct {
             },
         },
         .operations = &.{
-            .{ .name = .@"Op.X", .then = .back },
+            .{ .name = .@"Op.X", .then = .back, .effects = &.{.X} },
         },
+        .effects = &.{.{ .name = .X }},
     };
 
     pub const M = uim.Compiled(machine);

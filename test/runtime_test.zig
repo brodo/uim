@@ -109,16 +109,43 @@ fn World(comptime M: type) type {
             must(w.submitted.append(w.a, must(w.a.print("{t} {s}", .{ op, form }))));
             w.action = actionText(w.a, call.action);
             if (w.prepare_fails) |e| return .{ .fail = e };
-            for (w.pure) |p| if (p == op) return .none;
-            return .{ .request = if (M.RequestOf(op) == void) {} else .{ .op = @tagName(op) } };
+            return .{ .request = if (M.OpRequestOf(op) == void) {} else .{ .op = @tagName(op) } };
         }
 
-        pub fn apply(w: *Self, comptime op: M.Operation, call: R.Call(op), result: ?M.ResultOf(op)) ?R.OpError {
-            const text = if (result) |r| json(w.a, r) else "null";
-            must(w.applied.append(w.a, must(w.a.print("{t} {s}", .{ op, text }))));
-            w.saw("apply", op, call.request);
-            defer w.refuse = null;
-            return w.refuse;
+        /// One step: the operation's one effect, with the call's request,
+        /// then done with its result, unless `refuse` fails it; a failed
+        /// effect fails the operation. One that is pure, or lists no
+        /// effect, is done at once, unless `refuse` fails it.
+        pub fn step(w: *Self, _: Allocator, comptime op: M.Operation, call: R.Call(op), last: ?M.Last(op)) M.Next(op) {
+            const effects = comptime uim.compile.tagNames(M.EffectOf(op));
+            const l = last orelse {
+                const pure = std.mem.indexOfScalar(M.Operation, w.pure, op) != null;
+                if (effects.len == 0 or pure) {
+                    must(w.applied.append(w.a, must(w.a.print("{t} null", .{op}))));
+                    w.saw("step", op, call.request);
+                    defer w.refuse = null;
+                    return if (w.refuse) |e| .{ .fail = e } else .done;
+                }
+                const effect = @field(M.Effect, effects[0]);
+                const request: M.RequestOf(effect) = if (M.RequestOf(effect) == void) {} else call.request.?;
+                return @unionInit(M.Next(op), effects[0], request);
+            };
+            if (comptime effects.len == 0) unreachable;
+            w.saw("step", op, call.request);
+            switch (l) {
+                inline else => |ended| switch (ended) {
+                    .result => |result| {
+                        must(w.applied.append(w.a, must(w.a.print("{t} {s}", .{ op, json(w.a, result) }))));
+                        defer w.refuse = null;
+                        return if (w.refuse) |e| .{ .fail = e } else .done;
+                    },
+                    .failure => |err| {
+                        must(w.applied.append(w.a, must(w.a.print("{t} {t}", .{ op, err.name }))));
+                        w.error_data = if (err.data) |d| caseJson(w.a, d) else "";
+                        return .{ .fail = err };
+                    },
+                },
+            }
         }
 
         pub fn applyError(w: *Self, comptime op: M.Operation, call: R.Call(op), err: R.OpError) void {
@@ -127,8 +154,8 @@ fn World(comptime M: type) type {
             w.saw("applyError", op, call.request);
         }
 
-        pub fn onProgress(w: *Self, comptime op: M.Operation, call: R.Call(op), data: M.ProgressOf(op)) void {
-            must(w.progress.append(w.a, json(w.a, data)));
+        pub fn onProgress(w: *Self, comptime op: M.Operation, call: R.Call(op), data: M.StepProgress(op)) void {
+            must(w.progress.append(w.a, caseJson(w.a, data)));
             w.saw("onProgress", op, call.request);
         }
 
@@ -217,16 +244,18 @@ fn World(comptime M: type) type {
             if (data.x) |x| w.live.x = x;
         }
 
-        /// The result an executor returns for `op`.
+        /// The result an executor returns for the effect of `op`.
         fn resultOf(w: *Self, op: M.Operation) M.Result {
             switch (op) {
                 inline else => |o| {
-                    const Case = @FieldType(M.Result, @tagName(o));
+                    const effects = comptime uim.compile.tagNames(M.EffectOf(o));
+                    if (comptime effects.len == 0) unreachable;
+                    const Case = @FieldType(M.Result, effects[0]);
                     const result: Case = if (Case == void) {} else if (@hasField(Case, "done"))
                         .{ .done = @tagName(o) }
                     else
                         .{ .n = w.n };
-                    return @unionInit(M.Result, @tagName(o), result);
+                    return @unionInit(M.Result, effects[0], result);
                 },
             }
         }
@@ -245,6 +274,7 @@ fn World(comptime M: type) type {
 
 /// The active case of a tagged union as JSON text.
 fn caseJson(a: Allocator, value: anytype) []const u8 {
+    if (comptime @typeInfo(@TypeOf(value)).@"union".field_names.len == 0) unreachable;
     switch (value) {
         inline else => |case| return json(a, case),
     }
@@ -923,14 +953,14 @@ test "nothing happens before start or after quit" {
 
 const Requests = Session(rt_requests);
 
-test "an operation becomes one request, and resolve continues" {
+test "an operation of one effect asks for it, and resolve continues" {
     const s = try Requests.create();
     defer s.destroy();
     _ = s.rt.start();
     const r = try s.requested(s.send(.run, {}));
     try expectEqual(1, r.call.id);
     try expectEqual(.@"Op.A", r.call.op);
-    try expectEqual({}, r.payload.@"Op.A");
+    try expectEqual({}, r.effect.?.A);
     try expectEqual(.run, r.call.action.?);
     try expectEqual(0, s.world.applied.items.len); // nothing applied before the result arrives
     try expectEqual(.Done, (try Requests.shown(s.resolveOk(1, .@"Op.A"))).view);
@@ -1020,7 +1050,7 @@ test "a request resolved with an error only the core raises is the error Interna
         const ev = try Requests.shown(s.rt.resolve(id, .{ .failure = .{ .name = raised, .cause = "reported" } }));
         try expectEqual(.Err, ev.view);
         try expectEqual(.Internal, ev.@"error".?.name);
-        const cause = "Op.A ended with " ++ @tagName(raised) ++ ", which only the core raises";
+        const cause = "A ended with " ++ @tagName(raised) ++ ", which only the core raises";
         try expectContains(ev.@"error".?.cause, cause);
     }
     try expect(!rt_requests.reportable(.@"Form.Invalid"));
@@ -1029,15 +1059,15 @@ test "a request resolved with an error only the core raises is the error Interna
     try expect(rt_requests.reportable(.@"Git.Boom"));
 }
 
-test "a request resolved with the result of another operation is the error Internal" {
+test "an effect resolved with the result of another effect is the error Internal" {
     const s = try Requests.create();
     defer s.destroy();
     _ = s.rt.start();
     const id = (try s.requested(s.send(.run, {}))).call.id;
-    const ev = try Requests.shown(s.resolveOk(id, .@"Op.P"));
+    const ev = try Requests.shown(s.resolveOk(id, .@"Op.Check"));
     try expectEqual(.Err, ev.view);
     try expectEqual(.Internal, ev.@"error".?.name);
-    try expectContains(ev.@"error".?.cause, "Op.A result is that of Op.P");
+    try expectContains(ev.@"error".?.cause, "A result is that of Check");
     try expectEqualStrings("Op.A Internal", s.world.applied.items[s.world.applied.items.len - 1]);
 }
 
@@ -1065,13 +1095,13 @@ test "the live state is built once per message, and again when a hook may have c
     before = s.world.states;
     _ = try Requests.rejected(s.send(.guarded, {}));
     try expectEqual(1, s.world.states - before);
-    // A request made changes what is in flight; `apply` may change the model.
+    // A call made changes what is in flight; `step` may change the model.
     before = s.world.states;
     const id = (try s.requested(s.send(.run, {}))).call.id;
-    try expectEqual(2, s.world.states - before); // for the action, and after `prepare`
+    try expectEqual(2, s.world.states - before); // for the action, and after `prepare` and `step`
     before = s.world.states;
     _ = try Requests.shown(s.resolveOk(id, .@"Op.A"));
-    try expectEqual(1, s.world.states - before); // after `apply`
+    try expectEqual(1, s.world.states - before); // after `step`
 }
 
 test "notify updates the app and shows the view again" {
@@ -1130,13 +1160,13 @@ test "progress and cancel" {
     const id = req.call.id;
     try expectStrings(&.{"1 Op.Slow -"}, s.world.state_running);
     try expectStrings(&.{"1 Op.Slow -"}, s.world.view_model_running);
-    try expect((try Tasks.shown(s.rt.progress(id, .{ .@"Op.Slow" = .{ .percent = 5 } }))).running[0].cancellable);
+    try expect((try Tasks.shown(s.rt.progress(id, .{ .Slow = .{ .percent = 5 } }))).running[0].cancellable);
     try expectStrings(&.{"{\"percent\":5}"}, s.world.progress.items);
     // The live state and the view model see the request in flight, with its latest progress.
     try expectStrings(&.{"1 Op.Slow {\"percent\":5}"}, s.world.state_running);
     try expectStrings(&.{"1 Op.Slow {\"percent\":5}"}, s.world.view_model_running);
-    // The data of another operation never reaches the app core.
-    const r = try Tasks.rejected(s.rt.progress(id, .{ .@"Op.Bg" = {} }));
+    // The data of another effect never reaches the app core.
+    const r = try Tasks.rejected(s.rt.progress(id, .{ .Bg = {} }));
     try expectEqual(id, r.message.progress);
     try expectEqual(.wrong_payload, r.reason);
     try expectEqual(1, s.world.progress.items.len);
@@ -1159,13 +1189,13 @@ test "late messages about a finished request are ignored" {
     _ = s.rt.start();
     const id = (try s.requested(s.send(.slow, {}))).call.id;
     _ = s.resolveOk(id, .@"Op.Slow");
-    try expectEqual(.Elsewhere, (try Tasks.shown(s.rt.progress(id, .{ .@"Op.Slow" = .{ .percent = 1 } }))).view);
+    try expectEqual(.Elsewhere, (try Tasks.shown(s.rt.progress(id, .{ .Slow = .{ .percent = 1 } }))).view);
     try expectEqual(0, (try Tasks.shown(s.rt.cancel(id))).running.len);
     try expectEqual(.Elsewhere, (try Tasks.shown(s.resolveOk(id, .@"Op.Slow"))).view);
     try expectStrings(&.{"Op.Slow {}"}, s.world.applied.items); // applied once
     try expectEqual(0, s.world.progress.items.len);
     // never made
-    try expectEqual(.unknown_request, (try Tasks.rejected(s.rt.progress(99, .{ .@"Op.Bg" = {} }))).reason);
+    try expectEqual(.unknown_request, (try Tasks.rejected(s.rt.progress(99, .{ .Bg = {} }))).reason);
 }
 
 test "typed request and result" {
@@ -1173,7 +1203,7 @@ test "typed request and result" {
     defer s.destroy();
     _ = s.rt.start();
     const r = try s.requested(s.send(.run, {}));
-    try expectEqualStrings("Op.A", r.payload.@"Op.A".op);
+    try expectEqualStrings("Op.A", r.effect.?.A.op);
     try expectEqual(.Elsewhere, (try Tasks.shown(s.resolveOk(r.call.id, .@"Op.A"))).view);
     try expectStrings(&.{"Op.A {\"done\":\"Op.A\"}"}, s.world.applied.items);
 }
@@ -1369,7 +1399,7 @@ test "an error with declared data carries the data of its name" {
     ev = try ErrorData.shown(s.rt.resolve(id, .{ .failure = wrong }));
     try expectEqual(.Err, ev.view);
     try expectEqual(.Internal, ev.@"error".?.name);
-    try expectContains(ev.@"error".?.cause, "Op.Go E.Conflict: its data is that of E.Lost");
+    try expectContains(ev.@"error".?.cause, "Go E.Conflict: its data is that of E.Lost");
     try expectEqualStrings("Op.Go Internal", s.world.applied.items[1]);
     _ = s.send(.close, {});
 
@@ -1377,7 +1407,7 @@ test "an error with declared data carries the data of its name" {
     id = (try s.requested(s.send(.go, {}))).call.id;
     ev = try ErrorData.shown(s.resolveErr(id, .@"E.Conflict"));
     try expectEqual(.Internal, ev.@"error".?.name);
-    try expectContains(ev.@"error".?.cause, "Op.Go E.Conflict: it has no data");
+    try expectContains(ev.@"error".?.cause, "Go E.Conflict: it has no data");
     _ = s.send(.close, {});
 
     // An error without declared data carries none.
@@ -1553,22 +1583,23 @@ test "the hooks after prepare get the request of their call, and a driver reads 
     _ = s.rt.start();
     _ = s.rt.takeStarted();
     const id = (try s.requested(s.send(.reload, {}))).call.id;
-    try expectEqualStrings("Op.Load", s.rt.request(id).?.payload.@"Op.Load".op);
-    _ = s.rt.progress(id, .{ .@"Op.Load" = .{ .percent = 50 } });
+    try expectEqualStrings("Op.Load", s.rt.request(id).?.request.@"Op.Load".op);
+    try expectEqualStrings("Op.Load", s.rt.request(id).?.effect.?.Load.op);
+    _ = s.rt.progress(id, .{ .Load = .{ .percent = 50 } });
     _ = s.resolveOk(id, .@"Op.Load");
     try expectEqual(null, s.rt.request(id)); // no longer in flight
     try expectStrings(&.{
         "subject Op.Load {\"op\":\"Op.Load\"}",
         "onProgress Op.Load {\"op\":\"Op.Load\"}",
-        "apply Op.Load {\"op\":\"Op.Load\"}",
+        "step Op.Load {\"op\":\"Op.Load\"}",
     }, s.world.requests.items);
-    // A call that made no request has none.
+    // A call that needs no IO has its request too, and is done at its first step.
     s.world.pure = &.{.@"Op.Save"};
     _ = s.send(.save, {});
-    try expectEqualStrings("apply Op.Save null", s.world.requests.items[3]);
+    try expectEqualStrings("step Op.Save {\"op\":\"Op.Save\"}", s.world.requests.items[3]);
 }
 
-test "a refused result goes the way of a failure: applyError, then the error route" {
+test "a refused result goes the way of a failure: the error route, and applyError isn't told" {
     const s = try Reducers.create();
     defer s.destroy();
     _ = s.rt.start();
@@ -1579,23 +1610,24 @@ test "a refused result goes the way of a failure: applyError, then the error rou
     try expectEqualSlices(ev.stack, &.{ .Home, .Err }); // not its `then`
     try expectEqual(.Refused, ev.@"error".?.name);
     try expectEqualStrings("not a result", ev.@"error".?.cause);
-    try expectStrings(&.{ "Op.Save {}", "Op.Save Refused" }, s.world.applied.items);
-    try expectEqualStrings("applyError Op.Save {\"op\":\"Op.Save\"}", s.world.requests.items[1]);
+    try expectStrings(&.{"Op.Save {}"}, s.world.applied.items);
+    try expectStrings(&.{"step Op.Save {\"op\":\"Op.Save\"}"}, s.world.requests.items);
 
-    // A concurrent request: the app core hears of it, and nothing navigates.
+    // A concurrent call: nothing navigates.
     _ = s.send(.close, {});
     const load = (try s.requested(s.send(.load, .{}))).call.id;
     s.world.refuse = .{ .name = .Refused };
     const after = try Reducers.shown(s.resolveOk(load, .@"Op.Load"));
     try expectEqualSlices(after.stack, &.{.Home});
     try expectEqual(null, after.@"error");
-    try expectStrings(&.{ "Op.Load {}", "Op.Load Refused" }, s.world.applied.items[2..]);
+    try expectStrings(&.{"Op.Load {}"}, s.world.applied.items[1..]);
 
-    // A call without a request is refused at once.
+    // A call that needs no IO fails at its first step.
     s.world.pure = &.{.@"Op.Save"};
     s.world.refuse = .{ .name = .Refused };
     try expectEqualSlices((try Reducers.shown(s.send(.save, {}))).stack, &.{ .Home, .Err });
-    try expectStrings(&.{ "Op.Save null", "Op.Save Refused" }, s.world.applied.items[4..]);
+    try expectStrings(&.{"Op.Save null"}, s.world.applied.items[2..]);
+    try expectEqual(0, s.rt.takeStarted().len);
 }
 
 test "an operation that would wait for a taken slot fails with Busy before it is prepared" {

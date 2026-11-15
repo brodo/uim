@@ -151,11 +151,19 @@ pub const machine: uim.Machine = .{
     },
     .subject = Path,
     .settings = Setup,
+    // Each operation asks for the effects it lists in their order, with its own request where the
+    // effect takes one: Op.Loose takes two steps.
     .operations = &.{
-        .{ .name = .@"Op.Pick", .then = .stay, .request = Pick, .result = Found, .subject = true },
-        .{ .name = .@"Op.Loose", .then = .stay, .request = Loose, .result = Tree },
-        .{ .name = .@"Op.Plain", .then = .stay },
-        .{ .name = .@"Op.Run", .then = .stay, .request = Pick, .result = Pick },
+        .{ .name = .@"Op.Pick", .then = .stay, .request = Pick, .subject = true, .effects = &.{.@"Fs.Pick"} },
+        .{ .name = .@"Op.Loose", .then = .stay, .request = Loose, .effects = &.{ .@"Fs.Plain", .@"Fs.Loose" } },
+        .{ .name = .@"Op.Plain", .then = .stay, .effects = &.{.@"Fs.Plain"} },
+        .{ .name = .@"Op.Run", .then = .stay, .request = Pick, .effects = &.{.@"Fs.Run"} },
+    },
+    .effects = &.{
+        .{ .name = .@"Fs.Pick", .request = Pick, .result = Found },
+        .{ .name = .@"Fs.Loose", .request = Loose, .result = Tree },
+        .{ .name = .@"Fs.Plain" },
+        .{ .name = .@"Fs.Run", .request = Pick, .result = Pick },
     },
 };
 

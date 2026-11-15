@@ -6,8 +6,9 @@
 //!
 //! 1. The parts fit: names are defined once, an action has one payload type,
 //!    the conditions the machine names exist, the fields of a form may each be
-//!    left out, `then` follows an operation, a view can be left, and a
-//!    `requires` leads to a view.
+//!    left out, `then` follows an operation, a view can be left, a
+//!    `requires` leads to a view, an operation lists only effects the
+//!    machine has, and some operation lists every effect.
 //! 2. Every view, route and operation can be reached from `start` or a task.
 //! 3. A detached operation doesn't continue with a blocking or detached one,
 //!    and its error routes don't close a view.
@@ -18,7 +19,8 @@
 //!    without a zero byte.
 //!
 //! `reaching` finds, by following targets the same way, which actions can
-//! lead to each operation.
+//! lead to each operation. `appCore` says which hook an app core lacks for
+//! a machine, such as `step` for a machine with effects.
 
 const std = @import("std");
 const def = @import("def.zig");
@@ -26,6 +28,37 @@ const m = @import("machine.zig");
 
 /// The errors the runtime and the host raise themselves. They carry no data.
 pub const own_errors = [_][]const u8{ "Internal", "Busy", "Superseded", "Cancelled" };
+
+/// What the app core's `step` answers with beside the request of an effect.
+const step_answers = [_][]const u8{ "done", "fail" };
+
+/// What an app core of the type `T` lacks for the compiled machine `M`, or
+/// null: the hooks `Runtime(M).App.of` needs. `state` always; `prepare` if an
+/// operation has a request type; `step` if the machine has effects;
+/// `viewModel` if a view has a view model type; `validate` if it has forms;
+/// and `subject` if an operation has a subject.
+pub fn appCore(comptime T: type, comptime M: type) ?[]const u8 {
+    const name = @typeName(T);
+    if (!@hasDecl(T, "state")) return name ++ " has no `state` hook";
+    if (!@hasDecl(T, "prepare") and !allVoid(M.OpRequest))
+        return name ++ " has no `prepare` hook for the requests of the machine's operations";
+    if (!@hasDecl(T, "step") and M.definition.effects.len != 0)
+        return name ++ " has no `step` hook for the machine's effects";
+    if (!@hasDecl(T, "viewModel") and !allVoid(M.ViewModel))
+        return name ++ " has no `viewModel` hook for the machine's view models";
+    if (!@hasDecl(T, "validate") and @typeInfo(M.Fields).@"union".field_names.len != 0)
+        return name ++ " has no `validate` hook for the machine's forms";
+    if (!@hasDecl(T, "subject")) for (M.definition.operations) |o| {
+        if (o.subject) return name ++ " has no `subject` hook for " ++ @tagName(o.name);
+    };
+    return null;
+}
+
+/// Whether every case of the tagged union `U` is `void`.
+fn allVoid(comptime U: type) bool {
+    for (@typeInfo(U).@"union".field_types) |Case| if (Case != void) return false;
+    return true;
+}
 
 /// The first problem of the machine `d`, whose tables are `tables` and whose
 /// context is the struct `Context`; null if it has none.
@@ -136,6 +169,34 @@ fn Checker(comptime Context: type) type {
                         .{},
                     );
             }
+            return effects(d);
+        }
+
+        /// An effect is defined once, under a name `step` doesn't answer
+        /// with, an operation lists effects the machine has, each once, and
+        /// some operation lists every effect.
+        fn effects(comptime d: def.Machine) ?[]const u8 {
+            var names: []const []const u8 = &.{};
+            for (d.effects) |e| {
+                const at = "effects." ++ @tagName(e.name);
+                if (contains(names, @tagName(e.name))) return say(at, "the name is already defined", .{});
+                if (contains(&step_answers, @tagName(e.name)))
+                    return say(at, "an effect can't be called \"{s}\": `step` answers with it", .{@tagName(e.name)});
+                names = names ++ .{@tagName(e.name)};
+            }
+            var listed: []const []const u8 = &.{};
+            for (d.operations) |o| {
+                var own: []const []const u8 = &.{};
+                for (o.effects) |e| {
+                    const at = "operations." ++ @tagName(o.name) ++ ".effects." ++ @tagName(e);
+                    if (!contains(names, @tagName(e))) return say(at, "the machine has no such effect", .{});
+                    if (contains(own, @tagName(e))) return say(at, "the effect is already listed", .{});
+                    own = own ++ .{@tagName(e)};
+                }
+                listed = listed ++ own;
+            }
+            for (names) |name| if (!contains(listed, name))
+                return say("effects." ++ name, "no operation lists the effect", .{});
             return null;
         }
 

@@ -1,12 +1,12 @@
 //! Writes the C header of the ABI that `abi.exportAll` exports for a
 //! compiled machine: the functions, the event structs, an id type with a
-//! constant for every view, operation, error, action, form, notification
-//! kind, list and task, an enum of the fields of each form, a struct for
-//! every type a value of the ABI has, and typed `static inline` functions
-//! over the exported ones: one that reads each value of an event, an effect
-//! or a window as its struct, and one that sends each action, edits each
-//! field of a form, reads the error and the hint of a field, resolves each
-//! operation, sends each notification and names each id. `uim-gen` is a
+//! constant for every view, operation, effect, error, action, form,
+//! notification kind, list and task, an enum of the fields of each form, a
+//! struct for every type a value of the ABI has, and typed `static inline`
+//! functions over the exported ones: one that reads each value of an event,
+//! an effect or a window as its struct, and one that sends each action, edits
+//! each field of a form, reads the error and the hint of a field, resolves
+//! each effect, sends each notification and names each id. `uim-gen` is a
 //! program built around `write` for one machine.
 //!
 //! The types are read from the Zig types of the machine (cabi.zig says how
@@ -69,7 +69,8 @@ pub fn write(comptime M: type, prefix: []const u8, w: *Writer) Writer.Error!void
     const kinds = comptime noted(S, compile.tagNames(M.NotificationKind), caseTypes(M.Notification), "data");
     const lists = comptime noted(S, compile.tagNames(M.List), caseTypes(M.Item), "items");
     try h.ids("view", "The views: `view_id` of $p_shown.", comptime viewNotes(d));
-    try h.ids("op", "The operations: `op_id` of $p_effect.", comptime opNotes(M));
+    try h.ids("op", "The operations: `op` of $p_running.", comptime opNotes(M));
+    try h.ids("effect", "The effects: `effect_id` of $p_effect, and `effect` of $p_running.", comptime effectNotes(M));
     try h.ids("error", "The errors: `error_id` of $p_error_info and $p_op_error.", comptime errorNotes(M));
     try h.ids("action", "The actions: `action` of $p_send, and the `actions` of $p_shown.", actions);
     try h.ids("form", "The forms: `form` of $p_edit, and `form_id` of $p_form.", forms);
@@ -195,9 +196,14 @@ const intro =
     \\ * the subject and the result of an effect, the data of an error and of a
     \\ * notification. The `static inline` functions at the end read and pass
     \\ * each as its struct: $p_shown_<View>, $p_params_<View>, $p_form_<Form>,
-    \\ * $p_effect_<Op>, $p_items_<list>, $p_send_<action>,
-    \\ * $p_edit_<Form>_<field>, $p_resolve_<Op> and $p_notify_<kind>. Each
-    \\ * reads NULL for a value of another view, operation, form or list.
+    \\ * $p_effect_<Effect>, $p_items_<list>, $p_send_<action>,
+    \\ * $p_edit_<Form>_<field>, $p_resolve_<Effect> and $p_notify_<kind>. Each
+    \\ * reads NULL for a value of another view, effect, form or list.
+    \\ *
+    \\ * An operation runs as a call, whose steps the core orders: each is one
+    \\ * effect. A shell effect is a step of the call `request_id`, which the
+    \\ * shell resolves under that id; the next step, if any, comes as an
+    \\ * effect of its own.
     \\ * $p_<Form>_error and $p_<Form>_hint read the text of a field of a form,
     \\ * named by the enum $p_<Form>_field.
     \\ *
@@ -206,7 +212,7 @@ const intro =
     \\ * whose `T` holds the struct itself is a pointer instead, NULL when
     \\ * absent.
     \\ *
-    \\ * A function names a view, an operation, an action, a form, a
+    \\ * A function names a view, an operation, an effect, an action, a form, a
     \\ * notification kind, a list and a task by its id, and so does an event.
     \\ * $p_<kind>_name(id) names an id, for logging.
     \\ *
@@ -353,17 +359,17 @@ fn typedFunctions(comptime M: type, h: Header) Writer.Error!void {
                 "        ? form->" ++ note ++ "s[field] : NULL;\n}\n\n");
         };
     }
-    inline for (d.operations) |o| {
-        const name = comptime ident(@tagName(o.name));
-        if (comptime pointer(S, o.request)) |P| try h.fixed(
-            "/* The payload of an effect of " ++ @tagName(o.name) ++ ", or NULL for another effect. */\n" ++
+    inline for (d.effects) |e| {
+        const name = comptime ident(@tagName(e.name));
+        if (comptime pointer(S, e.request)) |P| try h.fixed(
+            "/* The payload of an effect " ++ @tagName(e.name) ++ ", or NULL for another effect. */\n" ++
                 "static inline const " ++ P ++ " *$p_effect_" ++ name ++ "(const $p_effect *effect) {\n" ++
-                "    return effect && effect->op_id == $P_OP_" ++ name ++
+                "    return effect && effect->effect_id == $P_EFFECT_" ++ name ++
                 "\n        ? (const " ++ P ++ " *)effect->payload : NULL;\n}\n\n",
         );
     }
     if (comptime pointer(S, d.subject)) |P| try h.fixed(
-        "/* What an effect acts on, or NULL for an operation without a subject. */\n" ++
+        "/* What the call of an effect acts on, or NULL for an operation without a subject. */\n" ++
             "static inline const " ++ P ++ " *$p_effect_subject(const $p_effect *effect) {\n" ++
             "    return effect ? (const " ++ P ++ " *)effect->subject : NULL;\n}\n\n",
     );
@@ -423,19 +429,19 @@ fn typedFunctions(comptime M: type, h: Header) Writer.Error!void {
                 "    $p_edit(core, revision, $P_FORM_" ++ form ++ ", &fields);\n}\n\n");
         }
     }
-    inline for (d.operations) |o| {
-        const name = comptime ident(@tagName(o.name));
-        if (comptime pointer(S, o.result)) |P| try h.fixed(
-            "/* Resolves an effect of " ++ @tagName(o.name) ++ " with its result. */\n" ++
+    inline for (d.effects) |e| {
+        const name = comptime ident(@tagName(e.name));
+        if (comptime pointer(S, e.result)) |P| try h.fixed(
+            "/* Resolves an effect " ++ @tagName(e.name) ++ " with its result. */\n" ++
                 "static inline void $p_resolve_" ++ name ++
                 "($p_core *core, uint64_t request_id, const " ++ P ++ " *result) {\n" ++
                 "    $p_outcome outcome = {NULL, result};\n" ++
-                "    $p_resolve(core, request_id, $P_OP_" ++ name ++ ", &outcome);\n}\n\n",
+                "    $p_resolve(core, request_id, $P_EFFECT_" ++ name ++ ", &outcome);\n}\n\n",
         ) else try h.fixed(
-            "/* Resolves an effect of " ++ @tagName(o.name) ++ ", which has no result. */\n" ++
+            "/* Resolves an effect " ++ @tagName(e.name) ++ ", which has no result. */\n" ++
                 "static inline void $p_resolve_" ++ name ++ "($p_core *core, uint64_t request_id) {\n" ++
                 "    $p_outcome outcome = {NULL, NULL};\n" ++
-                "    $p_resolve(core, request_id, $P_OP_" ++ name ++ ", &outcome);\n}\n\n",
+                "    $p_resolve(core, request_id, $P_EFFECT_" ++ name ++ ", &outcome);\n}\n\n",
         );
     }
     inline for (d.notifications) |n| {
@@ -483,12 +489,13 @@ fn stringLiteral(text: []const u8, w: *Writer) Writer.Error!void {
 }
 
 /// The kinds of ids, as they are called in the header.
-const id_kinds = [_][]const u8{ "view", "op", "error", "action", "form", "notification", "list", "task" };
+const id_kinds = [_][]const u8{ "view", "op", "effect", "error", "action", "form", "notification", "list", "task" };
 
 fn namesOfKind(comptime M: type, comptime kind: []const u8) []const []const u8 {
     const d = M.definition;
     if (std.mem.eql(u8, kind, "view")) return compile.namesOf(d.views);
     if (std.mem.eql(u8, kind, "op")) return compile.namesOf(d.operations);
+    if (std.mem.eql(u8, kind, "effect")) return compile.namesOf(d.effects);
     if (std.mem.eql(u8, kind, "error")) return compile.tagNames(M.Error);
     if (std.mem.eql(u8, kind, "action")) return compile.tagNames(M.Action);
     if (std.mem.eql(u8, kind, "form")) return compile.tagNames(M.Form);
@@ -549,9 +556,17 @@ fn opNotes(comptime M: type) []const Id {
     var out: []const Id = &.{};
     for (d.operations) |o| out = out ++ .{Id{
         .name = @tagName(o.name),
-        .note = "payload: " ++ pointee(S, o.request) ++
-            "; subject: " ++ pointee(S, if (o.subject) d.subject else null) ++
-            "; result: " ++ pointee(S, o.result),
+        .note = "subject of its effects: " ++ pointee(S, if (o.subject) d.subject else null),
+    }};
+    return out;
+}
+
+fn effectNotes(comptime M: type) []const Id {
+    const S = SettingsOf(M.definition);
+    var out: []const Id = &.{};
+    for (M.definition.effects) |e| out = out ++ .{Id{
+        .name = @tagName(e.name),
+        .note = "payload: " ++ pointee(S, e.request) ++ "; result: " ++ pointee(S, e.result),
     }};
     return out;
 }
@@ -704,10 +719,10 @@ fn checkNames(comptime M: type, comptime types: Types) void {
             upper.add(form ++ "_" ++ ident(field), of);
         }
     }
-    for (d.operations) |o| {
-        const of = "the operation " ++ @tagName(o.name);
-        if (pointer(S, o.request) != null) lower.add("effect_" ++ ident(@tagName(o.name)), of);
-        lower.add("resolve_" ++ ident(@tagName(o.name)), of);
+    for (d.effects) |e| {
+        const of = "the effect " ++ @tagName(e.name);
+        if (pointer(S, e.request) != null) lower.add("effect_" ++ ident(@tagName(e.name)), of);
+        lower.add("resolve_" ++ ident(@tagName(e.name)), of);
     }
     if (pointer(S, d.subject) != null) lower.add("effect_subject", "the subject");
     for (compile.tagNames(M.List)) |list| {
@@ -768,12 +783,14 @@ const fixed_types =
     \\    const char *cause;
     \\} $p_error_info;
     \\
-    \\/* A request in flight. `id` is what $p_cancel takes. */
+    \\/* A call in flight. `id` is what $p_cancel takes. */
     \\typedef struct $p_running {
     \\    uint64_t id;
     \\    $p_op_id op;
     \\    uint8_t has_task; /* whether it belongs to a background task */
     \\    $p_task_id task; /* if `has_task` */
+    \\    uint8_t has_effect; /* whether it waits for an effect; else for a call of its subject to end */
+    \\    $p_effect_id effect; /* if `has_effect` */
     \\    $p_mode mode;
     \\    uint8_t cancellable;
     \\    uint8_t cancelling;
@@ -813,7 +830,7 @@ const fixed_types =
     \\    const $p_form *form; /* the form of the top view, or NULL */
     \\    const $p_action_id *actions; /* the available actions */
     \\    size_t actions_len;
-    \\    const $p_running *running; /* the requests in flight; $p_blocking finds the one the machine waits for */
+    \\    const $p_running *running; /* the calls in flight; $p_blocking finds the one the machine waits for */
     \\    size_t running_len;
     \\} $p_shown;
     \\
@@ -888,11 +905,12 @@ const fixed_types =
     \\    const $p_failed *failed;
     \\} $p_event;
     \\
-    \\/* A shell effect to run: $p_effect_<Op> reads its payload. The shell's
-    \\ * until $p_release_effect. */
+    \\/* A shell effect to run, a step of the call `request_id`: $p_effect_<Effect>
+    \\ * reads its payload, and $p_effect_subject what the call acts on. The
+    \\ * shell's until $p_release_effect. */
     \\typedef struct $p_effect {
     \\    uint64_t request_id;
-    \\    $p_op_id op_id;
+    \\    $p_effect_id effect_id;
     \\    const void *payload;
     \\    const void *subject;
     \\} $p_effect;
@@ -916,7 +934,7 @@ const fixed_types =
     \\/* The outcome of a shell effect, for $p_resolve. */
     \\typedef struct $p_outcome {
     \\    const $p_op_error *error; /* NULL if the effect succeeded */
-    \\    const void *result; /* if `error` is NULL; what it points to depends on the operation */
+    \\    const void *result; /* if `error` is NULL; what it points to depends on the effect */
     \\} $p_outcome;
     \\
     \\/* Receives every event, on the core thread. */
@@ -948,8 +966,8 @@ const fixed_functions =
     \\void $p_send($p_core *core, uint64_t revision, $p_action_id action, const void *payload);
     \\/* `form` says what `fields` points to. */
     \\void $p_edit($p_core *core, uint64_t revision, $p_form_id form, const void *fields);
-    \\/* `op_id` is the one of the effect. $p_resolve_<Op> passes it. */
-    \\void $p_resolve($p_core *core, uint64_t request_id, $p_op_id op_id, const $p_outcome *outcome);
+    \\/* `effect_id` is the one of the effect. $p_resolve_<Effect> passes it. */
+    \\void $p_resolve($p_core *core, uint64_t request_id, $p_effect_id effect_id, const $p_outcome *outcome);
     \\/* Fails an effect with an error that carries no data, and `cause`, NULL
     \\ * for none. An error with data is passed with $p_resolve. */
     \\void $p_fail($p_core *core, uint64_t request_id, $p_error_id error_id, const char *cause);

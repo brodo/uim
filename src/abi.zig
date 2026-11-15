@@ -4,19 +4,19 @@
 //!
 //! Every value that crosses has a type in the machine: the params and the
 //! view model of a view, the items of its lists, the payload of an action,
-//! the payload of an effect (the operation's `request`), its subject and its
-//! result, the data of an error whose name `error_data` declares, the data of
-//! a notification, the fields of a form and the settings of `create`. Each
-//! crosses as a `Shaped`: a pointer to the C struct of its type, to a
+//! the payload of an effect (the effect's `request`), the subject of its call
+//! and its result, the data of an error whose name `error_data` declares, the
+//! data of a notification, the fields of a form and the settings of `create`.
+//! Each crosses as a `Shaped`: a pointer to the C struct of its type, to a
 //! `uint32_t` for a union without data, or null where the machine names no
-//! type. Which one is fixed per view, list, action, operation, error name,
+//! type. Which one is fixed per view, list, action, effect, error name,
 //! notification kind and form, and for the subject and the settings per
 //! machine, which an operation has or has not; the
 //! header `uim-gen` writes says it, and its typed functions read and pass
 //! each as its struct. A function names each of those by its id, a constant
 //! of that header whose C enum is the kind's: the index of a view, an
-//! operation, an action, a form, a notification kind, a list or a task in the
-//! machine. An id out of range refuses the message. Events carry ids too; the
+//! operation, an effect, an action, a form, a notification kind, a list or a
+//! task in the machine. An id out of range refuses the message. Events carry ids too; the
 //! header has a function that names each id, for logging. cabi.zig copies
 //! a value between its Zig type and its C struct, once in each direction, and
 //! checks what comes in.
@@ -122,12 +122,12 @@ pub const Shown = extern struct {
     /// The ids of the actions that are available.
     actions: [*]const u32,
     actions_len: usize,
-    /// The requests in flight. The one whose mode is blocking, if any, is
+    /// The calls in flight. The one whose mode is blocking, if any, is
     /// the one the machine waits for.
     running: [*]const Running,
     running_len: usize,
 
-    /// The blocking request the machine waits for, if any.
+    /// The blocking call the machine waits for, if any.
     pub fn blocking(shown: *const Shown) ?*const Running {
         for (shown.running[0..shown.running_len]) |*r| if (r.mode == .blocking) return r;
         return null;
@@ -149,11 +149,12 @@ pub const Form = extern struct {
     fields_len: usize,
 };
 
-/// A shell effect to run. `op_id` is the id of its operation, which says
-/// what `payload` and `subject` point to.
+/// A shell effect to run, a step of the call `request_id`. `effect_id` is
+/// the id of the effect, which says what `payload` points to; `subject` is
+/// what the call acts on.
 pub const Effect = extern struct {
     request_id: u64,
-    op_id: u32,
+    effect_id: u32,
     payload: Shaped,
     subject: Shaped,
 };
@@ -164,7 +165,7 @@ pub const ErrorInfo = extern struct {
     cause: [*:0]const u8,
 };
 
-/// A request in flight. `id` is what `cancel` takes.
+/// A call in flight. `id` is what `cancel` takes.
 pub const Running = extern struct {
     id: u64,
     /// The id of its operation.
@@ -172,6 +173,10 @@ pub const Running = extern struct {
     /// Whether it belongs to a background task: `task` is the task's id.
     has_task: u8,
     task: u32,
+    /// Whether it waits for an effect: `effect` is the effect's id. A call
+    /// without one waits for a call of its subject to end.
+    has_effect: u8,
+    effect: u32,
     mode: Mode,
     cancellable: u8,
     cancelling: u8,
@@ -217,8 +222,8 @@ pub const Failed = extern struct {
 pub const Outcome = extern struct {
     /// The error the effect ended with, or null if it succeeded.
     @"error": ?*const OpError = null,
-    /// The result, if `error` is null: the operation's result type. Not
-    /// read for an operation without one.
+    /// The result, if `error` is null: the effect's result type. Not read
+    /// for an effect without one.
     result: Shaped = null,
 };
 
@@ -306,6 +311,8 @@ pub fn writeEvent(comptime M: type, gpa: Allocator, event: rt_mod.Runtime(M).Eve
                 .op = @backingInt(r.op),
                 .has_task = @intFromBool(r.task != null),
                 .task = if (r.task) |task| @backingInt(task) else 0,
+                .has_effect = @intFromBool(r.effect != null),
+                .effect = if (r.effect) |effect| @backingInt(effect) else 0,
                 .mode = switch (r.mode) {
                     .blocking => .blocking,
                     .detached => .detached,
@@ -431,6 +438,7 @@ pub fn Abi(comptime Project: type) type {
         const H = host_mod.Host(M);
         const tables: m.Tables = M.machine;
         const has_operations = tables.operations.len != 0;
+        const has_effects = count(M.Effect) != 0;
 
         pub const Core = struct {
             gpa: Allocator,
@@ -602,25 +610,26 @@ pub fn Abi(comptime Project: type) type {
             return .{ .edit = .{ .fields = try cabi.readCase(M.Fields, a, form, fields, why), .revision = revision } };
         }
 
-        /// The outcome of the shell effect `request_id`. `op_id` is the one
-        /// the effect callback was passed; it says what `outcome.result`
-        /// points to. An unknown `op_id`, a null `outcome`, an unknown
-        /// `error_id`, or a result or data that
-        /// can't be read fails the request as `Internal`.
-        pub fn resolve(core: *Core, request_id: u64, op_id: u32, outcome: ?*const Outcome) callconv(.c) void {
-            if (comptime !has_operations) return;
+        /// The outcome of the shell effect of the call `request_id`.
+        /// `effect_id` is the one the effect callback was passed; it says
+        /// what `outcome.result` points to. An unknown `effect_id`, a null
+        /// `outcome`, an unknown `error_id`, or a result or data that can't
+        /// be read fails the effect as `Internal`.
+        pub fn resolve(core: *Core, request_id: u64, effect_id: u32, outcome: ?*const Outcome) callconv(.c) void {
+            if (comptime !has_effects) return;
             if (!core.started.load(.acquire)) return;
             const d = core.host.draft();
-            const reported = outcomeOf(d.arena, op_id, outcome) catch oom();
+            const reported = outcomeOf(d.arena, effect_id, outcome) catch oom();
             d.post(.{ .resolve = .{ .id = request_id, .outcome = reported } });
         }
 
-        /// Fails the shell effect `request_id` with the error `error_id`, one
-        /// without data, and `cause`, NULL for none. An unknown `error_id`,
-        /// an error that carries data, which `resolve` passes with its
-        /// outcome, or a cause that can't be read fails it as `Internal`.
+        /// Fails the shell effect of the call `request_id` with the error
+        /// `error_id`, one without data, and `cause`, NULL for none. An
+        /// unknown `error_id`, an error that carries data, which `resolve`
+        /// passes with its outcome, or a cause that can't be read fails it
+        /// as `Internal`.
         pub fn fail(core: *Core, request_id: u64, error_id: u32, cause: ?[*:0]const u8) callconv(.c) void {
-            if (comptime !has_operations) return;
+            if (comptime !has_effects) return;
             if (!core.started.load(.acquire)) return;
             const d = core.host.draft();
             const failure = failureWithout(d.arena, error_id, cause) catch oom();
@@ -646,13 +655,13 @@ pub fn Abi(comptime Project: type) type {
             return .{ .failure = .{ .name = .Internal, .cause = cause } };
         }
 
-        fn outcomeOf(a: Allocator, op_id: u32, outcome: ?*const Outcome) Allocator.Error!Rt.Outcome {
-            if (op_id >= tables.operations.len) return internal("resolved with an unknown operation id");
-            const op: M.Operation = @fromBackingInt(@intCast(op_id));
+        fn outcomeOf(a: Allocator, effect_id: u32, outcome: ?*const Outcome) Allocator.Error!Rt.Outcome {
+            if (effect_id >= count(M.Effect)) return internal("resolved with an unknown effect id");
+            const effect: M.Effect = @fromBackingInt(@intCast(effect_id));
             const o = outcome orelse return internal("resolved without an outcome");
             var why: []const u8 = "";
             const e = o.@"error" orelse {
-                const result = cabi.readCase(M.Result, a, op, o.result, &why) catch |err| switch (err) {
+                const result = cabi.readCase(M.Result, a, effect, o.result, &why) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.Invalid => return internal(why),
                 };
@@ -749,25 +758,26 @@ pub fn Abi(comptime Project: type) type {
         }
 
         fn onEffect(ctx: ?*anyopaque, request: *const Rt.Request) void {
-            if (comptime !has_operations) unreachable;
+            if (comptime !has_effects) unreachable;
             const core: *Core = @ptrCast(@alignCast(ctx.?));
             const on_effect = if (core.started.load(.acquire)) core.callbacks.on_effect else null;
             const run = on_effect orelse return core.host.resolve(request.call.id, .{ .failure = .{
                 .name = .Internal,
-                .cause = "no executor and no shell runs this operation",
+                .cause = "no executor and no shell runs this effect",
             } });
             run(core.callbacks.ctx, writeEffect(core.gpa, request) catch oom());
         }
 
-        /// The effect of `request`, in an allocation of its own.
+        /// The effect `request` waits for, in an allocation of its own.
         fn writeEffect(gpa: Allocator, request: *const Rt.Request) Allocator.Error!*const Effect {
             const owned = try OwnedEffect.create(gpa);
             errdefer OwnedEffect.release(&owned.value);
             const a = owned.allocator();
+            const effect = request.effect.?;
             owned.value = .{
                 .request_id = request.call.id,
-                .op_id = @backingInt(request.call.op),
-                .payload = try cabi.writeCase(a, request.payload),
+                .effect_id = @backingInt(std.meta.activeTag(effect)),
+                .payload = try cabi.writeCase(a, effect),
                 .subject = if (request.subject) |s| try cabi.writeValue(a, s) else null,
             };
             return &owned.value;

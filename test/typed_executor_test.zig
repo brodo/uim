@@ -1,7 +1,7 @@
 //! Executors written on the types of the machine in typed_machine.zig, run
-//! through a `Host`: a job's request is the struct of its operation, and so
-//! are its result and the data of a typed error, with a list of labels, a
-//! type that holds itself and operations without a type.
+//! through a `Host`: a job's request is the struct of its effect, and so are
+//! its result and the data of a typed error, with a list of labels, a type
+//! that holds itself, effects without a type, and an operation of two steps.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -21,20 +21,21 @@ const expectEqualStrings = std.testing.expectEqualStrings;
 // ---- the types ----
 
 test "a request, a result and error data are the types the machine names, or void" {
-    try expectEqual(t.Pick, @FieldType(g.Request, "Op.Pick"));
-    try expectEqual(t.Found, @FieldType(g.Result, "Op.Pick"));
-    try expectEqual(t.Pick, @FieldType(g.Result, "Op.Run"));
-    try expectEqual(t.Loose, @FieldType(g.Request, "Op.Loose"));
-    try expectEqual(t.Tree, @FieldType(g.Result, "Op.Loose"));
-    try expectEqual(void, @FieldType(g.Request, "Op.Plain"));
-    try expectEqual(void, @FieldType(g.Result, "Op.Plain"));
+    try expectEqual(t.Pick, @FieldType(g.Request, "Fs.Pick"));
+    try expectEqual(t.Found, @FieldType(g.Result, "Fs.Pick"));
+    try expectEqual(t.Pick, @FieldType(g.Result, "Fs.Run"));
+    try expectEqual(t.Loose, @FieldType(g.Request, "Fs.Loose"));
+    try expectEqual(t.Tree, @FieldType(g.Result, "Fs.Loose"));
+    try expectEqual(void, @FieldType(g.Request, "Fs.Plain"));
+    try expectEqual(void, @FieldType(g.Result, "Fs.Plain"));
+    try expectEqual(t.Pick, @FieldType(g.OpRequest, "Op.Pick"));
     try expectEqual(t.Path, @FieldType(g.Failure, "Pick.Conflict"));
     try expectEqual(t.Oddity, @FieldType(g.Failure, "Pick.Odd"));
 }
 
 // ---- executors through a host ----
 
-/// Runs `Op.Pick` on the machine's types.
+/// Runs `Fs.Pick` on the machine's types.
 const Picker = struct {
     pub fn run(_: *Picker, job: *Job, request: t.Pick) !t.Found {
         if (request.where) |where| if (where.x < 0)
@@ -52,14 +53,23 @@ const Picker = struct {
     }
 };
 
-/// Runs `Op.Run`: its result is the request it was handed.
+/// Runs `Fs.Run`: its result is the request it was handed.
 const Echo = struct {
     pub fn run(_: *Echo, _: *Job, request: t.Pick) !t.Pick {
         return request;
     }
 };
 
-/// Runs `Op.Loose`, whose request holds a map and whose result holds itself:
+/// Runs `Fs.Plain`, which has no types, and counts how often.
+const Counter = struct {
+    runs: std.atomic.Value(usize) = .init(0),
+
+    pub fn run(c: *Counter, _: *Job, _: void) !void {
+        _ = c.runs.fetchAdd(1, .monotonic);
+    }
+};
+
+/// Runs `Fs.Loose`, whose request holds a map and whose result holds itself:
 /// a tree with a child for the value and one for each label.
 const Grower = struct {
     pub fn run(_: *Grower, job: *Job, request: t.Loose) !t.Tree {
@@ -88,17 +98,36 @@ const Core = struct {
         // The fields of the action's payload, by name.
         var fields: g.Context = .{};
         uim.typed.merge(&fields, call.action);
-        return .{ .request = uim.typed.pick(g.RequestOf(op), fields).? };
+        return .{ .request = uim.typed.pick(g.OpRequestOf(op), fields).? };
     }
 
-    /// The test reads the last result of any operation, so it is kept as the runtime stores it.
-    pub fn apply(c: *Core, comptime op: g.Operation, _: Rt.Call(op), result: ?g.ResultOf(op)) void {
-        c.last = if (result) |r| @unionInit(g.Result, @tagName(op), uim.typed.clone(c.arena, r)) else null;
+    /// Asks for the effects of the operation in their order, with the call's request where one
+    /// takes it. The test reads the result of the last, of any effect, so it is kept as the runtime
+    /// stores it.
+    pub fn step(c: *Core, _: Allocator, comptime op: g.Operation, call: Rt.Call(op), last: ?g.Last(op)) g.Next(op) {
+        const effects = comptime uim.compile.tagNames(g.EffectOf(op));
+        const l = last orelse return ask(op, call, effects[0]);
+        switch (l) {
+            inline else => |ended, effect| switch (ended) {
+                .result => |result| {
+                    const at = comptime uim.compile.indexOf(effects, @tagName(effect)).?;
+                    if (at + 1 < effects.len) return ask(op, call, effects[at + 1]);
+                    c.last = @unionInit(g.Result, @tagName(effect), uim.typed.clone(c.arena, result));
+                    c.data = null;
+                    return .done;
+                },
+                .failure => |err| {
+                    c.last = null;
+                    c.data = uim.typed.clone(c.arena, err.data);
+                    return .{ .fail = err };
+                },
+            },
+        }
     }
 
-    pub fn applyError(c: *Core, comptime op: g.Operation, _: Rt.Call(op), err: Rt.OpError) void {
-        c.last = null;
-        c.data = uim.typed.clone(c.arena, err.data);
+    fn ask(comptime op: g.Operation, call: Rt.Call(op), comptime name: []const u8) g.Next(op) {
+        const R = g.RequestOf(@field(g.Effect, name));
+        return @unionInit(g.Next(op), name, if (R == void) {} else call.request.?);
     }
 
     /// Op.Pick acts on a path; the other operations have no subject.
@@ -179,6 +208,7 @@ const Fixture = struct {
     picker: Picker = .{},
     echo: Echo = .{},
     grower: Grower = .{},
+    counter: Counter = .{},
     recorder: Recorder,
     rt: *Rt,
     host: *Host,
@@ -201,11 +231,10 @@ const Fixture = struct {
         errdefer f.rt.destroy();
         f.host = try Host.create(gpa, io, f.rt, .{
             .routes = &.{
-                .{ .op = .@"Op.Pick", .executor = .typed(.@"Op.Pick", &f.picker) },
-                .{ .op = .@"Op.Run", .executor = .typed(.@"Op.Run", &f.echo) },
-                .{ .op = .@"Op.Loose", .executor = .typed(.@"Op.Loose", &f.grower) },
-                // Routed to the wrong operation.
-                .{ .op = .@"Op.Plain", .executor = .typed(.@"Op.Run", &f.echo) },
+                .{ .effect = .@"Fs.Pick", .executor = .typed(.@"Fs.Pick", &f.picker) },
+                .{ .effect = .@"Fs.Run", .executor = .typed(.@"Fs.Run", &f.echo) },
+                .{ .effect = .@"Fs.Loose", .executor = .typed(.@"Fs.Loose", &f.grower) },
+                .{ .effect = .@"Fs.Plain", .executor = .typed(.@"Fs.Plain", &f.counter) },
             },
             .ctx = &f.recorder,
             .onEvent = Recorder.onEvent,
@@ -236,14 +265,14 @@ test "a typed executor gets its request as a struct and returns a struct" {
     defer f.destroy();
     const items: []const t.Item = &.{ .{ .name = "a", .tags = &.{"x"} }, .{ .name = "b", .tags = &.{}, .size = 2 } };
     try expectEqualStrings("Home", try f.run(.pick, .{ .count = 3, .mode = .very_slow, .items = items }));
-    const found = f.core.last.?.@"Op.Pick";
+    const found = f.core.last.?.@"Fs.Pick";
     try expectEqual(6, found.total);
     try expectEqual(.slow, found.mode.?);
     try expectEqualStrings("x", found.items[0].tags[0]);
     try expectEqual(2, found.items[1].size.?);
 
     try expectEqualStrings("Home", try f.run(.pick, .{ .count = 1, .note = "n" }));
-    const empty = f.core.last.?.@"Op.Pick";
+    const empty = f.core.last.?.@"Fs.Pick";
     try expectEqual(.{ 0, 0, null }, .{ empty.items.len, empty.total, empty.mode });
 }
 
@@ -261,7 +290,7 @@ test "a struct goes through a typed executor unchanged" {
         .modes = &.{.b},
     };
     try expectEqualStrings("Home", try f.run(.run, pick));
-    const back = f.core.last.?.@"Op.Run";
+    const back = f.core.last.?.@"Fs.Run";
     try expectEqual(.{ 2, 0.5, false, .fast }, .{ back.count, back.ratio.?, back.flag.?, back.mode.? });
     try expectEqual(null, back.note);
     try expectEqualStrings("a", back.items.?[0].name);
@@ -283,25 +312,28 @@ test "a typed error carries its data struct; an error without declared data has 
     try expectEqual(null, f.core.data);
 }
 
-test "a typed executor takes a map and returns a type that holds itself" {
+test "the steps of a call run one after the other on their executors, and a map and a type that holds itself" {
     const f = try Fixture.create();
     defer f.destroy();
     const labels: []const t.Label = &.{
         .{ .key = "a", .value = "flat" },
         .{ .key = "b", .value = "deep" },
     };
+    // Op.Loose asks for Fs.Plain, then for Fs.Loose.
     try expectEqualStrings("Home", try f.run(.loose, .{ .value = "x", .labels = labels }));
-    const tree = f.core.last.?.@"Op.Loose";
+    try expectEqual(1, f.counter.runs.load(.monotonic));
+    const tree = f.core.last.?.@"Fs.Loose";
     try expectEqual(3, tree.children.?.len);
     try expectEqual(null, tree.children.?[1].children);
     try expectEqual(1, tree.children.?[2].children.?.len);
 }
 
-test "a typed executor routed to another operation fails the request as Internal" {
-    const f = try Fixture.create();
-    defer f.destroy();
-    try expectEqualStrings(
-        "Err: Internal, the executor of Op.Run was routed to another operation",
-        try f.run(.plain, {}),
-    );
+test "a typed executor routed to another effect fails it as Internal" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    var echo: Echo = .{};
+    const job = Host.TestJob(.@"Fs.Plain").create(arena_state.allocator(), std.testing.io, {}, null);
+    try std.testing.expectError(error.OpFailed, job.run(.typed(.@"Fs.Run", &echo)));
+    try expectEqual(.Internal, job.job.failure.?.name);
+    try expectEqualStrings("the executor of Fs.Run was routed to another effect", job.job.failure.?.cause);
 }

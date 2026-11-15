@@ -276,6 +276,57 @@ test "a detached operation doesn't continue with a blocking one, and its error r
     }));
 }
 
+test "an operation lists effects the machine has, and some operation lists every effect" {
+    const run = comptime home(&.{.{ .name = .run, .do = .to(.@"Op.Run") }});
+    comptime var machine = machineOf(&.{run}, &.{.{ .name = .@"Op.Run", .then = .stay, .effects = &.{.Read} }});
+    try expectProblem(machine, "operations.Op.Run.effects.Read: the machine has no such effect");
+    machine.effects = comptime &.{ .{ .name = .Read }, .{ .name = .Write } };
+    try expectProblem(machine, "effects.Write: no operation lists the effect");
+    machine.effects = comptime &.{ .{ .name = .Read }, .{ .name = .Read } };
+    try expectProblem(machine, "effects.Read: the name is already defined");
+    machine.effects = comptime &.{ .{ .name = .Read }, .{ .name = .done } };
+    try expectProblem(machine, "effects.done: an effect can't be called \"done\": `step` answers with it");
+    machine.effects = comptime &.{.{ .name = .Read }};
+    machine.operations = comptime &.{.{ .name = .@"Op.Run", .then = .stay, .effects = &.{ .Read, .Read } }};
+    try expectProblem(machine, "operations.Op.Run.effects.Read: the effect is already listed");
+    machine.operations = comptime &.{.{ .name = .@"Op.Run", .then = .stay, .effects = &.{.Read} }};
+    try expectFine(machine);
+}
+
+test "an app core has the hooks its machine needs, and `step` for one with effects" {
+    const Read = struct { path: []const u8 };
+    const run = comptime home(&.{.{ .name = .run, .do = .to(.@"Op.Run") }});
+    comptime var machine = machineOf(&.{run}, &.{.{ .name = .@"Op.Run", .then = .stay, .effects = &.{.Read} }});
+    machine.effects = comptime &.{.{ .name = .Read, .request = Read }};
+    const M = uim.Compiled(machine);
+    const Stateless = struct {};
+    const Steps = struct {
+        pub fn state() void {}
+        pub fn step() void {}
+    };
+    const NoSteps = struct {
+        pub fn state() void {}
+    };
+    try std.testing.expectEqualStrings(
+        @typeName(Stateless) ++ " has no `state` hook",
+        comptime uim.check.appCore(Stateless, M).?,
+    );
+    try std.testing.expectEqualStrings(
+        @typeName(NoSteps) ++ " has no `step` hook for the machine's effects",
+        comptime uim.check.appCore(NoSteps, M).?,
+    );
+    try std.testing.expectEqual(null, comptime uim.check.appCore(Steps, M));
+    // A machine without effects needs no `step`: every call is done at its first.
+    const Bare = uim.Compiled(machineOf(&.{run}, &.{.{ .name = .@"Op.Run", .then = .stay }}));
+    try std.testing.expectEqual(null, comptime uim.check.appCore(NoSteps, Bare));
+    // An operation's request needs `prepare`.
+    machine.operations = comptime &.{.{ .name = .@"Op.Run", .then = .stay, .request = Read, .effects = &.{.Read} }};
+    try std.testing.expectEqualStrings(
+        @typeName(Steps) ++ " has no `prepare` hook for the requests of the machine's operations",
+        comptime uim.check.appCore(Steps, uim.Compiled(machine)).?,
+    );
+}
+
 test "a text is a constant of UTF-8, and the text of an enum is a function of its value" {
     const fine = struct {
         pub const commit = "Commit";
