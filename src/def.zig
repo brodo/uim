@@ -67,6 +67,11 @@ pub const Machine = struct {
     /// The type of what a request acts on: one for the whole machine. An
     /// operation with `subject = true` names one with each request.
     subject: ?type = null,
+    /// The app's text that never changes, the same on every platform: a
+    /// namespace whose public declarations are each a text, such as
+    /// `pub const commit = "Commit";`. The header has a string constant
+    /// `<P>_TEXT_<name>` for each.
+    texts: type = struct {},
     /// The type of the settings a shell creates a core with, a struct. The
     /// C ABI hands them to the project's `create`; the runtime never reads them.
     settings: ?type = null,

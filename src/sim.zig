@@ -176,21 +176,11 @@ pub fn Simulation(comptime M: type) type {
             failure: ?OpError = null,
 
             /// Ends the request with an error: `return job.fail(err, cause)`
-            /// from `execute`. `err` is an `M.Error`, or a value of
-            /// `M.Failure`, whose case is the error and carries the data. The
+            /// from `execute`, with the failure `OpError.of(err, cause)`. The
             /// cause and what the data points to are built in the arena
             /// `execute` is given.
             pub fn fail(job: *Job, err: anytype, cause: []const u8) error{OpFailed} {
-                const T = @TypeOf(err);
-                job.failure = if (T == M.Error or T == @TypeOf(.name))
-                    .{ .name = err, .cause = cause }
-                else blk: {
-                    const failure: M.Failure = err;
-                    const name = switch (failure) {
-                        inline else => |_, tag| @field(M.Error, @tagName(tag)),
-                    };
-                    break :blk .{ .name = name, .cause = cause, .data = failure };
-                };
+                job.failure = .of(err, cause);
                 return error.OpFailed;
             }
         };
@@ -669,7 +659,7 @@ pub fn Simulation(comptime M: type) type {
                 const shown = try sim.shownNow() orelse return false;
                 var forms: std.ArrayList(M.Form) = .empty;
                 for (0..sim.rt.depth()) |i| {
-                    if (viewOf(sim.rt.frameAt(i).view).form) |f| try forms.append(a, @fromBackingInt(@intCast(f)));
+                    if (M.formOf(sim.rt.frameAt(i).view)) |f| try forms.append(a, f);
                 }
                 if (forms.items.len == 0) return false;
                 switch (sim.choose(M.Form, forms.items)) {
@@ -816,8 +806,7 @@ pub fn Simulation(comptime M: type) type {
                 const shown = try sim.shownNow() orelse return false;
                 const form = std.meta.activeTag(fields);
                 const open = for (0..sim.rt.depth()) |i| {
-                    const f = viewOf(sim.rt.frameAt(i).view).form orelse continue;
-                    if (f == @backingInt(form)) break true;
+                    if (M.formOf(sim.rt.frameAt(i).view) == form) break true;
                 } else false;
                 if (!open) return false;
                 try sim.begin(.{ .edit = fields });

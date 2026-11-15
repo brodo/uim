@@ -12,8 +12,9 @@ The API of each part is described at the top of its file and on its declarations
 - `src/def.zig`: A machine as its author writes it (`uim.Machine`)
 - `src/compile.zig`: `Compiled(machine)`, the enums, unions and tables the rest runs a machine
   on, the type of each case (`M.RequestOf(op)`, `M.ViewModelOf(view)`, …), the actions that
-  can reach an operation, each with its payload (`M.ActionOf(op)`), and the one payload type of
-  an action (`M.PayloadOf(action)`)
+  can reach an operation, each with its payload (`M.ActionOf(op)`), the one payload type of
+  an action (`M.PayloadOf(action)`), the form of a view (`M.formOf(view)`) and the machine's
+  texts (`M.texts`)
 - `src/check.zig`: The checks Zig's compiler doesn't make, run at compile time, and which
   actions reach each operation
 - `src/machine.zig`: The tables a machine compiles into
@@ -26,7 +27,8 @@ The API of each part is described at the top of its file and on its declarations
 - `src/abi.zig`: `Abi(Project)` and `exportAll`, the C ABI of a core
 - `src/cabi.zig`: The C struct of a type, and the copies between the two
 - `src/header.zig`, `src/gen_main.zig`: `uim-gen`, which writes the C header of a machine's ABI,
-  with its typed inline functions
+  with its typed inline functions, its texts as string constants and the text of each case of
+  an enum that has one
 - `src/sim.zig`: `Simulation(M)`, the simulator, and `World.of(&impl)` for what a project
   tells it: its executor, typed per operation, the data of its errors, the values a user could
   pick where they go, changes from outside and its invariants

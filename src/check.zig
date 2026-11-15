@@ -12,6 +12,10 @@
 //! 3. A detached operation doesn't continue with a blocking or detached one,
 //!    and its error routes don't close a view.
 //! 4. Every required param is supplied on every way to a view or operation.
+//! 5. The texts are text (`texts`): each declaration of the machine's `texts`
+//!    is a constant `[]const u8` or string literal, and the `text` of an enum
+//!    among the types that cross is `fn (E) []const u8`; every text is UTF-8
+//!    without a zero byte.
 //!
 //! `reaching` finds, by following targets the same way, which actions can
 //! lead to each operation.
@@ -423,6 +427,83 @@ fn Checker(comptime Context: type) type {
             }
             return null;
         }
+    };
+}
+
+/// The first problem of the texts of `d` and of the `text` of each enum
+/// among `types` and the types they hold, or null.
+pub fn texts(comptime d: def.Machine, comptime types: []const type) ?[]const u8 {
+    const T = d.texts;
+    const info = switch (@typeInfo(T)) {
+        .@"struct" => |info| info,
+        else => return say("texts", "the texts are a namespace: a struct of constants", .{}),
+    };
+    if (info.field_names.len != 0)
+        return say("texts." ++ info.field_names[0], "a text is a pub const, not a field", .{});
+    for (info.decl_names) |name| {
+        const at = "texts." ++ name;
+        const V = @TypeOf(@field(T, name));
+        if (!isText(V)) return say(at, "a text is a []const u8 or a string literal, not a {s}", .{@typeName(V)});
+        if (!@typeInfo(@TypeOf(&@field(T, name))).pointer.attrs.@"const")
+            return say(at, "a text is a pub const, not a var", .{});
+        if (textProblem(@field(T, name))) |p| return say(at, "{s}", .{p});
+    }
+    var seen: []const type = &.{};
+    for (types) |E| for (enumsIn(E, &seen)) |Enum| {
+        if (!@hasDecl(Enum, "text")) continue;
+        const at = @typeName(Enum) ++ ".text";
+        const Want = fn (Enum) []const u8;
+        if (@TypeOf(Enum.text) != Want) return say(
+            at,
+            "the text of an enum is `pub fn text(value: @This()) []const u8`, not a {s}",
+            .{@typeName(@TypeOf(Enum.text))},
+        );
+        for (@typeInfo(Enum).@"enum".field_names) |case| {
+            if (textProblem(Enum.text(@field(Enum, case)))) |p| return say(at, "of {s}: {s}", .{ case, p });
+        }
+    };
+    return null;
+}
+
+/// Is a value of `V` a text: a slice of bytes, or a pointer to an array of them?
+fn isText(comptime V: type) bool {
+    const p = switch (@typeInfo(V)) {
+        .pointer => |p| p,
+        else => return false,
+    };
+    if (!p.attrs.@"const") return false;
+    return switch (p.size) {
+        .slice => p.child == u8,
+        .one => switch (@typeInfo(p.child)) {
+            .array => |a| a.child == u8,
+            else => false,
+        },
+        else => false,
+    };
+}
+
+/// What C can't hold of `text` as a string, or null.
+fn textProblem(comptime text: []const u8) ?[]const u8 {
+    if (!std.unicode.utf8ValidateSlice(text)) return "the text is not UTF-8";
+    if (std.mem.indexOfScalar(u8, text, 0) != null) return "the text holds a zero byte, which ends a C string";
+    return null;
+}
+
+/// The enums among `T` and the types it holds that aren't in `seen`, which
+/// gets every type visited.
+fn enumsIn(comptime T: type, comptime seen: *[]const type) []const type {
+    if (std.mem.indexOfScalar(type, seen.*, T) != null) return &.{};
+    seen.* = seen.* ++ .{T};
+    return switch (@typeInfo(T)) {
+        .optional => |o| enumsIn(o.child, seen),
+        .pointer => |p| enumsIn(p.child, seen),
+        .@"enum" => &.{T},
+        .@"struct" => |s| blk: {
+            var out: []const type = &.{};
+            for (s.field_types) |F| out = out ++ enumsIn(F, seen);
+            break :blk out;
+        },
+        else => &.{},
     };
 }
 

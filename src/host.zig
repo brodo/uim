@@ -138,21 +138,11 @@ pub fn Host(comptime M: type) type {
             }
 
             /// Ends the request with an error: `return job.fail(err, cause)`
-            /// from `run`. `err` is an `M.Error`, or a value of `M.Failure`,
-            /// whose case is the error and carries the data. The
+            /// from `run`, with the failure `OpError.of(err, cause)`. The
             /// cause and what the data points to must live as long as the
             /// job: the executor builds them in the job's arena.
             pub fn fail(job: *Job, err: anytype, cause: []const u8) error{OpFailed} {
-                const T = @TypeOf(err);
-                job.failure = if (T == M.Error or T == @TypeOf(.name))
-                    .{ .name = err, .cause = cause }
-                else blk: {
-                    const failure: M.Failure = err;
-                    const name = switch (failure) {
-                        inline else => |_, tag| @field(M.Error, @tagName(tag)),
-                    };
-                    break :blk .{ .name = name, .cause = cause, .data = failure };
-                };
+                job.failure = .of(err, cause);
                 return error.OpFailed;
             }
 

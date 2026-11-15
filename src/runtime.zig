@@ -124,6 +124,19 @@ pub fn Runtime(comptime M: type) type {
             name: M.Error,
             cause: []const u8 = "",
             data: ?M.Failure = null,
+
+            /// The failure `err` and `cause` say: `err` is an `M.Error` (or
+            /// its enum literal), or a value of `M.Failure`, whose case is
+            /// the error and carries the data.
+            pub fn of(err: anytype, cause: []const u8) OpError {
+                const T = @TypeOf(err);
+                if (T == M.Error or T == @TypeOf(.enum_literal)) return .{ .name = err, .cause = cause };
+                const failure: M.Failure = err;
+                const name = switch (failure) {
+                    inline else => |_, tag| @field(M.Error, @tagName(tag)),
+                };
+                return .{ .name = name, .cause = cause, .data = failure };
+            }
         };
 
         /// An open view and the params it holds.
@@ -226,6 +239,9 @@ pub fn Runtime(comptime M: type) type {
             subject: ?M.Subject,
             /// The data of its latest progress report: the case of `op`.
             progress: ?M.Progress,
+            /// What it is doing, in the app's words: what the app core's
+            /// `doing` hook says of it, and empty for an app core without one.
+            doing: []const u8 = "",
         };
 
         /// What the app core's `validate` hook says of the form `form`: its
@@ -349,6 +365,7 @@ pub fn Runtime(comptime M: type) type {
                 applyError: *const fn (*anyopaque, *const OpCall, ?*const Request, OpError) void,
                 onProgress: *const fn (*anyopaque, *const OpCall, *const Request, M.Progress) void,
                 viewModel: *const fn (Allocator, *anyopaque, Frame, []const Running) M.ViewModel,
+                doing: *const fn (Allocator, *anyopaque, *const Request) []const u8,
                 slice: *const fn (Allocator, *anyopaque, Frame, M.List, usize, usize) ?[]const M.Item,
                 edit: *const fn (*anyopaque, M.Fields) void,
                 validate: *const fn (Allocator, *anyopaque, M.Form) CheckedForm,
@@ -387,6 +404,10 @@ pub fn Runtime(comptime M: type) type {
             ///   never refuses may return `void`. `applyError` hears of every error of a call
             ///   but the one its own `prepare` returned.
             /// - `onProgress(comptime op, call: Call(op), data: M.ProgressOf(op)) void`.
+            /// - `doing(arena, comptime op, call: Call(op)) []const u8`: what a request in
+            ///   flight is doing, in the app's words, asked whenever `running` is built. It is
+            ///   the `doing` of the request's entry, which is empty without the hook. It must
+            ///   not change the model.
             /// - `edit(comptime form, fields: M.FieldsOf(form)) void`.
             /// - `onExternal(comptime kind, data: M.NotificationOf(kind)) void`.
             /// - `slice(arena, comptime view, comptime list, params, offset, limit) ?[]const M.ItemOf(list)`:
@@ -488,6 +509,12 @@ pub fn Runtime(comptime M: type) type {
                             },
                         }
                     }
+                    fn doing(a: Allocator, p: *anyopaque, made: *const Request) []const u8 {
+                        if (comptime !has_operations or !@hasDecl(T, "doing")) return "";
+                        switch (made.call.op) {
+                            inline else => |op| return self(p).doing(a, op, callOf(op, &made.call, made)),
+                        }
+                    }
                     fn sliceHook(
                         a: Allocator,
                         p: *anyopaque,
@@ -556,6 +583,7 @@ pub fn Runtime(comptime M: type) type {
                         .applyError = applyError,
                         .onProgress = onProgress,
                         .viewModel = viewModel,
+                        .doing = doing,
                         .slice = sliceHook,
                         .edit = editHook,
                         .validate = validate,
@@ -850,8 +878,7 @@ pub fn Runtime(comptime M: type) type {
             rt.begin();
             if (rt.stale(message, revision)) |ev| return ev;
             const open = for (rt.stack.items) |f| {
-                const of = viewDef(f.frame.view).form orelse continue;
-                if (of == indexOf(form)) break true;
+                if (M.formOf(f.frame.view) == form) break true;
             } else false;
             if (!open) return reject(message, .no_form, print(
                 rt.scratch.allocator(),
@@ -1552,12 +1579,12 @@ pub fn Runtime(comptime M: type) type {
 
         fn runningList(rt: *Self, a: Allocator) []const Running {
             var out: std.ArrayList(Running) = .empty;
-            if (rt.pending) |p| must(out.append(a, rt.runningOf(p)));
-            for (rt.background.values()) |b| must(out.append(a, rt.runningOf(b)));
+            if (rt.pending) |p| must(out.append(a, rt.runningOf(a, p)));
+            for (rt.background.values()) |b| must(out.append(a, rt.runningOf(a, b)));
             return out.items;
         }
 
-        fn runningOf(rt: *Self, box: *const Box) Running {
+        fn runningOf(rt: *Self, a: Allocator, box: *const Box) Running {
             const r = &box.request;
             return .{
                 .id = r.call.id,
@@ -1568,6 +1595,7 @@ pub fn Runtime(comptime M: type) type {
                 .cancelling = rt.cancelling.contains(r.call.id),
                 .subject = r.subject,
                 .progress = box.progress,
+                .doing = rt.app.vtable.doing(a, rt.app.ptr, r),
             };
         }
 

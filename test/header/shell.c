@@ -6,15 +6,24 @@ static void on_event(void *ctx, const t_event *event) {
     t_core *core = (t_core *)ctx;
     const t_Model *home = t_shown_Home(event);
     const t_RenameFields *rename = t_form_Rename(event);
-    if (home && event->shown->form == NULL) t_send_plain(core, event->shown->revision, event->shown->view_id);
+    if (home && event->shown->form == NULL) t_send_plain(core, event->shown->revision);
     if (rename && rename->has_name) t_edit_Rename_name(core, event->shown->revision, rename->name);
     if (event->shown && t_Rename_error(event->shown->form, T_Rename_name))
         t_edit_Rename_keep(core, event->shown->revision, 1);
     (void)t_Rename_hint(event->shown ? event->shown->form : NULL, T_Rename_keep);
     (void)t_view_name(event->shown ? event->shown->view_id : T_VIEW_Home);
     if (t_blocking(event)) (void)t_op_name(t_blocking(event)->op);
+    /* What the blocking request is doing, in the app's words: a text, never NULL. */
+    if (t_blocking(event)) (void)t_blocking(event)->doing[0];
+    /* The app's words: a constant, and the text of an enum's case. */
+    if (home && home->has_last) (void)t_Speed_text(T_Speed_slow);
+    (void)t_Speed_text(T_Speed_fast)[0];
     t_release_event(event);
 }
+
+/* A text is a string constant, its escapes read as the 29 bytes of the Zig text. */
+static const char pick_text[] = T_TEXT_pick;
+typedef char tricky_has_29_bytes[sizeof(T_TEXT_tricky) == 29 + 1 ? 1 : -1];
 
 static void on_effect(void *ctx, const t_effect *effect) {
     t_core *core = (t_core *)ctx;
@@ -40,11 +49,12 @@ int shell_main(void) {
     t_window *window;
     /* The callbacks come after the core, so their context can be the core. */
     t_start(core, on_event, on_effect, core);
-    t_send_open(core, 1, T_VIEW_Home, &path);
+    t_send_open(core, 1, &path);
     t_notify_moved(core, &path);
     window = t_slice(core, 1, T_LIST_items, 0, 10);
     if (t_items_items(window)) (void)t_items_items(window)[0].name;
     t_release_window(window);
+    (void)pick_text;
     t_destroy(core);
     return 0;
 }

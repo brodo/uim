@@ -29,6 +29,7 @@ pub const machine: uim.Machine = .{
     .error_data = &.{ … }, // the type of the data of each error name
     .notifications = &.{ … }, // the type of the data of each kind of notify
     .forms = &.{ … }, // the type of the fields of each form
+    .texts = texts, // the namespace of the app's constant words
     .global = &.{ … }, // actions
     .views = &.{ … },
     .routes = &.{ … },
@@ -62,6 +63,7 @@ pub const M = uim.Compiled(machine);
   (section 5)
 - `settings` (optional): The type of the settings a shell creates a core with, a struct. The C
   ABI hands them to the project; the runtime never reads them
+- `texts` (optional): The namespace of the app's words that never change (section 1.3)
 
 ### 1.1 Syntax
 
@@ -120,6 +122,45 @@ pub const SyncStatus = enum { idle, busy };
 - **`?T`** may be null, and has `= null` as its default so that a value can leave it out. Every
   other field must be there.
 - **What a type can't say,** such as a string that must not be empty, the app core checks.
+
+### 1.3 Texts
+
+What an app says to its user is the same on every platform, so it is written in the core
+(ADR 0058):
+
+```zig
+pub const texts = struct {
+    pub const trash = "Trash";
+    pub const empty_trash = "Empty Trash";
+};
+
+pub const SortOrder = enum {
+    newest,
+    oldest,
+
+    pub fn text(order: SortOrder) []const u8 {
+        return switch (order) {
+            .newest => "Newest first",
+            .oldest => "Oldest first",
+        };
+    }
+};
+```
+
+- **A text that never changes** is a public constant of the namespace `texts`: a `[]const u8`
+  or a string literal of UTF-8 without a zero byte. `M.texts` is the namespace, for a view
+  model, a test and the app core, and the header has a string constant `<P>_TEXT_<name>` for
+  each.
+- **A case of an enum has a text** if an enum among the types that cross declares
+  `pub fn text(value: @This()) []const u8`. The header has `<p>_<Enum>_text(value)`, which
+  returns the text of the case and `NULL` for a value that is no case, so a shell switches over
+  no case to show it.
+- **A text with values in it** is a function of the app core, and a view model carries its
+  result: the header has no template, and a shell substitutes nothing.
+- **What a request in flight is doing** is the `doing` of its entry in the event's `running`,
+  which the app core's `doing` hook words (section 10).
+- **The words of a platform**, such as the items of its standard menus or what it calls its
+  file manager, stay in its shell.
 
 ## 2. Names and targets
 
@@ -597,7 +638,8 @@ form is valid, an error and a hint per field, and how many edits of it the runti
 
 1. **Declaring:** `forms` names each form with the type of its fields, a struct whose every
    field is `?T`, so that an edit can leave it out. A view names one as its `form`. A form is
-   declared nowhere else.
+   declared nowhere else. `M.formOf(view)` is the form of a view, or null, at compile time and
+   at run time.
 2. **Editing:** field edits go to the app core with `edit(form, fields)`. They are not actions,
    and they are refused if no open view has the form. An edit sends the fields that changed.
    The app core keeps the values: it merges each edit, presets the values when a view opens,
@@ -665,8 +707,12 @@ such as `views.Home.actions.open: reaches Item without its required params: id`:
 - A view or operation can be reached without one of its required params. A param counts as
   supplied if the view the action is sent in requires it, if the action sets it in `params`,
   or if the action's payload requires it. `start`, a task and a `requires` supply none.
+- `texts` is not a struct, has a field, or declares something that is not a constant text; a
+  text is not UTF-8 or holds a zero byte. The `text` of an enum among the types that cross is
+  not `fn (E) []const u8`, or a case's text is not UTF-8 or holds a zero byte (section 1.3).
+
 Reachability is only checked on a machine without the problems before it, detached operations
-after that, and params last.
+after that, params after that, and texts last.
 
 The C ABI (`uim.abi.Abi`) and the header (`uim-gen`) check one thing more: every type that
 crosses has a C layout (section 1.2). A type without one is a compile error that names it, such
@@ -681,7 +727,8 @@ These are the events the runtime produces, in the reference runtime's names:
   The top view changed, was shown again, or its data changed. Render `view_model` (section 3.4)
   and `form` (section 8), and enable exactly `actions`. `revision` changes whenever the view
   stack changes. `running` lists every request in flight with its `mode`, `cancellable`,
-  `cancelling`, its subject and the data of its latest progress report. The entry whose mode is
+  `cancelling`, its subject, the data of its latest progress report and `doing`, what it is
+  doing in the app's words (empty for an app core without the `doing` hook). The entry whose mode is
   `blocking`, if there is one, is the request the machine waits for; then `actions` holds at
   most actions that quit
 - `Waiting`: The machine waits for a blocking request and no view is open yet, as it can at
@@ -790,10 +837,14 @@ Calls and requests:
 - `running` is the list of the requests in flight, each with its id, operation, task, mode,
   subject and latest progress data. The runtime keeps it; `state` and `view_model` are handed
   it, so the app core keeps no table of its own.
+- `doing(op, call)` says what a request in flight is doing, in the app's words, such as
+  "Saving…". The runtime asks it for every request whenever it builds `running`, and the
+  entry carries the text as `doing`. The hook is optional: without it the text is empty. It
+  must not change the model.
 - The live state is built once per message, and again after a hook that can change the model
   (`prepare`, `apply`, `apply_error`, `on_progress`, `edit`, `on_open`, `on_close`,
   `on_external`) or when the requests in flight change; so is the form of the top view.
-  `state`, `view_model`, `validate` and `slice` must not change the model.
+  `state`, `view_model`, `validate`, `doing` and `slice` must not change the model.
 
 The hooks:
 - `state(running)`
@@ -808,6 +859,7 @@ The hooks:
 - `on_close(view, params)`
 - `on_external(kind, data)`
 - `on_progress(op, call, data)`
+- `doing(op, call)`: a text
 - `slice(view, list, params, offset, limit)`: the items of the window, as a list, or nothing
   if the app core has none
 

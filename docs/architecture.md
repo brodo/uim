@@ -312,7 +312,9 @@ timers and two callbacks, and it has one function per message of §6.2.
   implements. A request that is cancelled, or that a newer one replaced, has its job marked as
   cancelled, and the executor is told. A job holds no host: `Host(M).TestJob(op)` is a job of
   the operation `op` for a test that runs an executor of it itself, and records the progress it
-  reports (ADR 0048, ADR 0051).
+  reports (ADR 0048, ADR 0051). An executor fails its request with `job.fail(err, cause)`,
+  where `err` is an `M.Error` or a case of `M.Failure`; `OpError.of(err, cause)` builds the
+  failure, for the job of a host and that of the simulator alike (ADR 0057).
 - **Shell effects.** An operation without a route goes to the effect callback. The shell reports
   its outcome with `resolve`.
 - **Timers.** A timer names a task and an interval. The host starts the task at each interval; a
@@ -438,10 +440,9 @@ void      app_start(app_core *, app_event_fn on_event, app_effect_fn on_effect, 
 
 // Messages: queued for the core thread; they return immediately. Outcomes arrive via on_event.
 // Before app_start each returns at once and queues nothing: the message is dropped.
-// `revision` and `view_id` are those of the shown event the user acted on; a stale message is
-// refused (§6.3). `action` says what `payload` points to: an action has one payload type.
-void app_send  (app_core *, uint64_t revision, app_view_id view_id, app_action_id action,
-                const void *payload);
+// `revision` is that of the shown event the user acted on; a stale message is refused (§6.3).
+// `action` says what `payload` points to: an action has one payload type.
+void app_send  (app_core *, uint64_t revision, app_action_id action, const void *payload);
 void app_edit  (app_core *, uint64_t revision, app_form_id form, const void *fields);
 // `op_id` is the one of the effect; it says what `outcome->result` points to.
 void app_resolve(app_core *, uint64_t request_id, app_op_id op_id, const app_outcome *outcome);
@@ -492,8 +493,7 @@ static inline const app_NoteId *app_params_NoteContextMenu(const app_event *even
 static inline const app_RenameFields *app_form_RenameNote(const app_event *event);
 static inline const app_ClipboardText *app_effect_Op_CopyToClipboard(const app_effect *effect);
 static inline const app_NoteInfo *app_items_notes(const app_window *window);
-static inline void app_send_notes_item_select(app_core *, uint64_t revision, app_view_id view_id,
-                                              const app_NoteId *payload);
+static inline void app_send_notes_item_select(app_core *, uint64_t revision, const app_NoteId *payload);
 static inline void app_edit_RenameNote_title(app_core *, uint64_t revision, const char *value);
 static inline const char *app_RenameNote_error(const app_form *form, app_RenameNote_field field);
 static inline const char *app_RenameNote_hint(const app_form *form, app_RenameNote_field field);
@@ -501,6 +501,8 @@ static inline void app_resolve_Op_CopyToClipboard(app_core *, uint64_t request_i
 static inline void app_notify_watcher(app_core *, const app_NotebookStatus *data);
 static inline const char *app_view_name(app_view_id id);   /* and one per kind of id, for logging */
 static inline const app_running *app_blocking(const app_event *event);  /* NULL if nothing blocks */
+#define APP_TEXT_trash "Trash"                                   /* one per text of the machine */
+static inline const char *app_SortOrder_text(app_SortOrder value);  /* NULL for a value that is no case */
 ```
 
 - **Layout.** A string is UTF-8 and ends with a zero byte. An array is a pointer `x` and a count
@@ -528,7 +530,8 @@ static inline const app_running *app_blocking(const app_event *event);  /* NULL 
   `NULL` for a value of another view, form, operation or list: `app_shown_<View>`,
   `app_params_<View>`, `app_form_<Form>`, `app_effect_<Op>`, `app_effect_subject` and
   `app_items_<list>`; `app_blocking` finds the entry of a shown event's `running` that the
-  machine waits for, or `NULL`. And they pass each as its struct: one `app_send_<action>` per
+  machine waits for, or `NULL`. An entry's `doing` is what the app core's `doing` hook says of
+  the request, a text that is empty without the hook and never `NULL`. And they pass each as its struct: one `app_send_<action>` per
   action, with the action's payload or without one (ADR 0050), `app_edit_<Form>_<field>`
   with one field's value, `app_resolve_<Op>` with a result, or without one for an operation
   that has none, and `app_notify_<kind>` with the data (ADR 0046). `app_fail` fails an effect
@@ -543,11 +546,10 @@ static inline const app_running *app_blocking(const app_event *event);  /* NULL 
   types. C++ refuses an id of another kind, Swift imports each as a type of its own, and a C
   compiler warns on a mix. An id out of range refuses the message. Events carry ids too: the
   view, the stack and the actions of a shown event, its form, and the operation and the task of
-  a request in flight. `app_<kind>_name(id)` names an id, for
-  logging. The `view_id` of `app_send` is not compared with the top view and says nothing of
-  the payload: the revision already refuses a message sent for another view stack, the action
-  names the one type of its payload, and the runtime refuses a payload of another type than the
-  action's. A request resolved with an unknown `op_id`, without an outcome, with an
+  a request in flight. `app_<kind>_name(id)` names an id, for logging. `app_send` names no
+  view: the revision already refuses a message sent for another view stack, the action names
+  the one type of its payload, and the runtime refuses a payload of another type than the
+  action's (ADR 0057). A request resolved with an unknown `op_id`, without an outcome, with an
   `error_id` that isn't the one of the error's name, or with a result or data the core can't
   read fails as `Internal`.
 - **Structs from types.** Every struct a value of the ABI has gets a C struct, built from the
@@ -574,6 +576,17 @@ static inline const app_running *app_blocking(const app_event *event);  /* NULL 
   or case name that can't be part of a C identifier becomes `_`. Two things that need the same
   C name don't compile, and neither does a field of a declared struct that is called as a word
   C reserves.
+- **Words** (ADR 0058). Each text of the machine's `texts` is a string constant
+  `APP_TEXT_<name>`, a `#define` of a string literal, which C99, C++17 and Swift read as a
+  constant (Swift as a `String`). An enum among the types that cross that declares
+  `pub fn text(value: @This()) []const u8` gets `app_<Enum>_text(value)`, which returns the
+  text of the case, written when the header is, and `NULL` for a value that is no case. A
+  literal holds printable ASCII as it is, escapes `"`, `\` and `?` (no trigraph), writes a
+  newline as `\n` and every other byte, UTF-8 among them, as a three-digit octal escape, which
+  can't run into the character after it, as a hex escape can. A text with values in it is
+  formatted by the app core and carried by a view model; the header has no template. What
+  a request in flight is doing is the `doing` of its entry in `running`, the same for every
+  view, so a busy overlay reads no view model.
 - **Memory.** An event and an effect a callback is passed, and the window `app_slice` returns,
   are each one allocation with everything they point to, and belong to the shell until it gives
   them back with `app_release_event`, `app_release_effect` or `app_release_window`: from any
@@ -638,7 +651,9 @@ It says what the machine does while the request runs:
   core hears of each replaced request as the error `Superseded`.
 - **One table.** The runtime keeps the requests in flight, each under its id with its
   operation, task, subject and latest progress data, and hands the list (`running`) to the
-  `state` and `viewModel` hooks. The app core keeps no table of its own.
+  `state` and `viewModel` hooks. The app core keeps no table of its own. Each entry also says
+  what the request is doing, in the words of the app core's `doing` hook, and the `shown`
+  event carries the list.
 - **Tasks.** The machine declares tasks under `tasks`, for example
   `.{ .name = .AutoSync, .op = .@"Op.Sync", .when = .signedIn }`. The host starts them from its timers with
   `start_task(name)`, because time is IO. A task runs its operation as a concurrent request,

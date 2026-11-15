@@ -85,6 +85,8 @@ fn World(comptime M: type) type {
         /// The requests in flight as `state` and `viewModel` saw them last: "id Op.A {progress}".
         state_running: []const []const u8 = &.{},
         view_model_running: []const []const u8 = &.{},
+        /// The `doing` of the first request in flight a hook was handed last.
+        doing_seen: []const u8 = "",
 
         pub fn state(w: *Self, _: Allocator, running: []const R.Running) M.State {
             w.states += 1;
@@ -98,6 +100,7 @@ fn World(comptime M: type) type {
                 const progress = if (r.progress) |data| caseJson(w.a, data) else "-";
                 text.* = must(w.a.print("{d} {t} {s}", .{ r.id, r.op, progress }));
             }
+            w.doing_seen = if (running.len != 0) must(w.a.dupe(u8, running[0].doing)) else "";
             return out;
         }
 
@@ -132,6 +135,11 @@ fn World(comptime M: type) type {
         pub fn subject(w: *Self, _: Allocator, comptime op: M.Operation, call: R.Call(op)) M.Subject {
             w.saw("subject", op, call.request);
             return .{ .repo = w.subject_repo };
+        }
+
+        /// What a request is doing: its operation, its id and its request, as text.
+        pub fn doing(_: *Self, a: Allocator, comptime op: M.Operation, call: R.Call(op)) []const u8 {
+            return must(a.print("doing {t} {d} {s}", .{ op, call.id, json(a, call.request.?) }));
         }
 
         /// The action of a call and its payload, as text.
@@ -196,17 +204,12 @@ fn World(comptime M: type) type {
 
         pub fn onOpen(w: *Self, comptime view: M.View, _: M.ViewParamsOf(view)) void {
             must(w.opened.append(w.a, view));
-            if (comptime formOf(view)) |form| w.forms.open(form);
+            if (comptime M.formOf(view)) |form| w.forms.open(form);
         }
 
         pub fn onClose(w: *Self, comptime view: M.View, _: M.ViewParamsOf(view)) void {
             must(w.closed.append(w.a, view));
-            if (comptime formOf(view)) |form| w.forms.close(form);
-        }
-
-        fn formOf(comptime view: M.View) ?M.Form {
-            const index = M.machine.views[@backingInt(view)].form orelse return null;
-            return @fromBackingInt(index);
+            if (comptime M.formOf(view)) |form| w.forms.close(form);
         }
 
         pub fn onExternal(w: *Self, comptime kind: M.NotificationKind, data: M.NotificationOf(kind)) void {
@@ -949,6 +952,20 @@ test "a blocking request is shown as busy, and comes out of takeStarted once" {
     try expectEqual(0, (s.rt.takeStarted()).len);
 }
 
+test "a request in flight says what it is doing, in the words of the app core's hook" {
+    const s = try Requests.create();
+    defer s.destroy();
+    _ = s.rt.start();
+    const ev = try Requests.shown(s.send(.run, {}));
+    // The hook is called for the operation of the request, with its call.
+    try expectEqualStrings("doing Op.A 1 {}", ev.blocking().?.doing);
+    try expectEqualStrings("doing Op.A 1 {}", s.world.doing_seen); // `viewModel` was handed it too
+    const again = try Requests.shown(s.rt.refresh());
+    try expectEqualStrings("doing Op.A 1 {}", again.running[0].doing);
+    const done = try Requests.shown(s.resolveOk(1, .@"Op.A"));
+    try expectEqual(0, done.running.len);
+}
+
 test "busy while a request is pending" {
     const s = try Requests.create();
     defer s.destroy();
@@ -1369,6 +1386,32 @@ test "an error with declared data carries the data of its name" {
     try expectEqualStrings("", s.world.error_data);
 }
 
+test "OpError.of builds a failure from an error or from a case of Failure" {
+    const plain: ErrorData.R.OpError = .of(.@"E.Other", "gone");
+    try expectEqual(.@"E.Other", plain.name);
+    try expectEqualStrings("gone", plain.cause);
+    try expectEqual(null, plain.data);
+    const named: ErrorData.R.OpError = .of(rt_error_data.Error.@"E.Other", "");
+    try expectEqual(.@"E.Other", named.name);
+    const failure: rt_error_data.Failure = .{ .@"E.Lost" = .{ .done = "x" } };
+    const lost: ErrorData.R.OpError = .of(failure, "late");
+    try expectEqual(.@"E.Lost", lost.name);
+    try expectEqualStrings("late", lost.cause);
+    try expectEqualStrings("x", lost.data.?.@"E.Lost".done);
+}
+
+test "formOf says the form of a view, at compile time and at run time" {
+    try comptime expectEqual(rt_actions.Form.F, rt_actions.formOf(.D).?);
+    try comptime expectEqual(null, rt_actions.formOf(.Home));
+    var view: rt_actions.View = .Home;
+    try expectEqual(null, rt_actions.formOf(view));
+    view = .D;
+    try expectEqual(.F, rt_actions.formOf(view).?);
+    var bare: rt_bare.View = .Dlg;
+    _ = &bare;
+    try expectEqual(null, rt_bare.formOf(bare));
+}
+
 test "the data of an error from prepare or from a task is checked too" {
     const s = try ErrorData.create();
     defer s.destroy();
@@ -1433,13 +1476,13 @@ test "the host, the C ABI and the simulator run a machine with nothing but views
     var seen: Seen = .{ .io = std.testing.io };
     const core = C.create(null).?;
     C.start(core, Seen.onEvent, null, &seen);
-    C.send(core, 1, @backingInt(rt_bare.View.Home), @backingInt(rt_bare.Action.open), null);
-    C.send(core, 2, @backingInt(rt_bare.View.Dlg), @backingInt(rt_bare.Action.close), null);
+    C.send(core, 1, @backingInt(rt_bare.Action.open), null);
+    C.send(core, 2, @backingInt(rt_bare.Action.close), null);
     C.edit(core, 3, 0, null); // it has no form, no notification and no list: each id is out of range
     C.notify(core, 0, null);
     C.resolve(core, 1, 0, null);
     try std.testing.expectEqual(null, C.slice(core, 3, 0, 0, 1));
-    C.send(core, 3, @backingInt(rt_bare.View.Home), @backingInt(rt_bare.Action.quit), null);
+    C.send(core, 3, @backingInt(rt_bare.Action.quit), null);
     try seen.finished.waitTimeout(seen.io, .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } });
     C.destroy(core);
     try std.testing.expectEqual(3, seen.shown.load(.monotonic));

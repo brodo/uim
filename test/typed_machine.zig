@@ -1,6 +1,6 @@
 //! A machine whose types cross the C ABI, for typed_test.zig: every kind of
 //! field, ints of several widths, a list of structs, types that hold
-//! themselves and an enum.
+//! themselves, an enum with a text and the machine's texts.
 
 const std = @import("std");
 const uim = @import("uim");
@@ -29,7 +29,19 @@ pub const Pick = struct {
     modes: ?[]const Letter = null,
 };
 
-pub const Speed = enum { fast, slow, very_slow };
+pub const Speed = enum {
+    fast,
+    slow,
+    very_slow,
+
+    pub fn text(value: Speed) []const u8 {
+        return switch (value) {
+            .fast => "Fast",
+            .slow => "Slow",
+            .very_slow => "Very slow\u{2026}",
+        };
+    }
+};
 
 pub const Where = struct {
     x: i32,
@@ -84,8 +96,18 @@ pub const Oddity = enum { odd, odder };
 /// A label: a key and its value.
 pub const Label = struct { key: []const u8, value: []const u8 };
 
+/// What the app says, on every platform.
+pub const texts = struct {
+    pub const pick = "Pick";
+    /// Every byte C escapes: a quote, a backslash, a question mark (which
+    /// could begin a trigraph), a newline, a tab and UTF-8.
+    pub const tricky = "\"Say \\what\"??=\n\tnext \u{2026} \u{1F600}";
+    pub const empty: []const u8 = "";
+};
+
 pub const machine: uim.Machine = .{
     .start = .to(.Home),
+    .texts = texts,
     .state = State,
     .other_errors = &.{ .@"Pick.Gone", .@"Pick.Failed" },
     .conditions = conditions,

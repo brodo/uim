@@ -268,3 +268,75 @@ test "a detached operation doesn't continue with a blocking one, and its error r
         .{ .name = .@"Op.Load", .mode = .concurrent, .then = .stay },
     }));
 }
+
+test "a text is a constant of UTF-8, and the text of an enum is a function of its value" {
+    const fine = struct {
+        pub const commit = "Commit";
+        pub const ellipsis: []const u8 = "Working\u{2026}";
+    };
+    comptime var machine = machineOf(&.{home(&.{})}, &.{});
+    machine.texts = fine;
+    try expectFine(machine);
+
+    machine.texts = struct {
+        pub const count = 3;
+    };
+    try expectProblem(machine, "texts.count: a text is a []const u8 or a string literal, not a comptime_int");
+    machine.texts = struct {
+        pub var changing: []const u8 = "now";
+    };
+    try expectProblem(machine, "texts.changing: a text is a pub const, not a var");
+    machine.texts = struct {
+        pub const broken = "\xff";
+    };
+    try expectProblem(machine, "texts.broken: the text is not UTF-8");
+    machine.texts = struct {
+        pub const cut = "a\x00b";
+    };
+    try expectProblem(machine, "texts.cut: the text holds a zero byte, which ends a C string");
+    machine.texts = struct {
+        x: u8,
+    };
+    try expectProblem(machine, "texts.x: a text is a pub const, not a field");
+    machine.texts = u8;
+    try expectProblem(machine, "texts: the texts are a namespace: a struct of constants");
+
+    // The text of an enum among the types that cross.
+    try expectFine(withEnum(Said));
+    try expectProblem(
+        withEnum(Wrong),
+        @typeName(Wrong) ++ ".text: the text of an enum is `pub fn text(value: @This()) []const u8`, not a " ++
+            @typeName(@TypeOf(Wrong.text)),
+    );
+    try expectProblem(withEnum(Bytes), @typeName(Bytes) ++ ".text: of yes: the text is not UTF-8");
+}
+
+/// A machine whose view model holds a list of `E`.
+fn withEnum(comptime E: type) Machine {
+    const Model = struct { said: ?[]const E = null };
+    return machineOf(&.{.{ .name = .Home, .kind = .main, .view_model = Model }}, &.{});
+}
+
+/// Enums with a text, one right and two wrong.
+pub const Said = enum {
+    yes,
+    no,
+
+    pub fn text(value: Said) []const u8 {
+        return if (value == .yes) "Yes" else "No";
+    }
+};
+pub const Wrong = enum {
+    yes,
+
+    pub fn text(_: Wrong) ?[]const u8 {
+        return null;
+    }
+};
+pub const Bytes = enum {
+    yes,
+
+    pub fn text(_: Bytes) []const u8 {
+        return "\xc3";
+    }
+};

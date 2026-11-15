@@ -77,6 +77,19 @@ pub fn write(comptime M: type, prefix: []const u8, w: *Writer) Writer.Error!void
     try h.ids("list", "The lists: `list` of $p_slice and of $p_window.", lists);
     try h.ids("task", "The tasks: `task` of $p_running.", comptime plain(compile.namesOf(d.tasks)));
 
+    // ---- the texts ----
+
+    const text_names = comptime @typeInfo(d.texts).@"struct".decl_names;
+    if (text_names.len != 0) {
+        try w.writeAll("/* The texts of the app: string constants of UTF-8. */\n");
+        inline for (text_names) |name| {
+            try h.fixed("#define $P_TEXT_" ++ comptime ident(name) ++ " ");
+            try stringLiteral(@field(d.texts, name), w);
+            try w.writeAll("\n");
+        }
+        try w.writeAll("\n");
+    }
+
     try h.fixed(fixed_types);
 
     // ---- the fields of each form ----
@@ -197,6 +210,10 @@ const intro =
     \\ * notification kind, a list and a task by its id, and so does an event.
     \\ * $p_<kind>_name(id) names an id, for logging.
     \\ *
+    \\ * The app's words: $P_TEXT_<name> is a text of the machine, a string
+    \\ * constant, and $p_<Enum>_text(value) the text of a case of an enum that
+    \\ * declares one, NULL for a value that is no case.
+    \\ *
     \\ * What the core is passed is checked: an id out of range, a string that
     \\ * is NULL or not UTF-8, an array that is NULL though its count is not 0
     \\ * and an enum out of range refuse the message with a $p_rejected event,
@@ -293,6 +310,17 @@ fn typedFunctions(comptime M: type, h: Header) Writer.Error!void {
         \\
         \\
     );
+    inline for (comptime textEnums(typesOf(M).enums)) |E| {
+        const name = comptime cName(S, E);
+        try h.fixed("/* The text of a case of " ++ name ++ ", or NULL for a value that is no case. */\n" ++
+            "static inline const char *$p_" ++ name ++ "_text($p_" ++ name ++ " value) {\n    switch (value) {\n");
+        inline for (@typeInfo(E).@"enum".field_names) |case| {
+            try h.fixed("    case $P_" ++ name ++ "_" ++ comptime ident(case) ++ ": return ");
+            try stringLiteral(comptime E.text(@field(E, case)), h.w);
+            try h.w.writeAll(";\n");
+        }
+        try h.w.writeAll("    default: return NULL;\n    }\n}\n\n");
+    }
     inline for (d.views) |v| {
         const name = comptime ident(@tagName(v.name));
         if (comptime pointer(S, v.view_model)) |P| try h.fixed(
@@ -353,8 +381,8 @@ fn typedFunctions(comptime M: type, h: Header) Writer.Error!void {
     inline for (comptime compile.tagNames(M.Action)) |action| {
         const name = comptime ident(action);
         const begin = "static inline void $p_send_" ++ name;
-        const call = "    $p_send(core, revision, view_id, $P_ACTION_" ++ name;
-        const args = "($p_core *core, uint64_t revision, $p_view_id view_id";
+        const call = "    $p_send(core, revision, $P_ACTION_" ++ name;
+        const args = "($p_core *core, uint64_t revision";
         if (comptime pointer(S, M.PayloadOf(@field(M.Action, action)))) |payload| {
             try h.fixed("/* Sends " ++ action ++ " with its payload. */\n" ++
                 begin ++ args ++ ", const " ++ payload ++ " *payload) {\n" ++
@@ -424,6 +452,34 @@ fn typedFunctions(comptime M: type, h: Header) Writer.Error!void {
     // The names of the ids.
     try h.fixed("/* The name of an id, for logging; NULL for one the machine doesn't have. */\n");
     inline for (id_kinds) |kind| try h.nameFunction(kind, comptime namesOfKind(M, kind));
+}
+
+/// The enums of `enums` that declare a `text`.
+fn textEnums(comptime enums: []const type) []const type {
+    var out: []const type = &.{};
+    for (enums) |E| if (@hasDecl(E, "text")) {
+        out = out ++ .{E};
+    };
+    return out;
+}
+
+/// Writes `text` as a C string literal that C99, C++17 and Swift read as
+/// the same bytes: printable ASCII as it is, but for `"`, `\` and `?` (which
+/// could begin a trigraph), each escaped; a newline as `\n`; and every other
+/// byte, a byte of UTF-8 among them, as a three-digit octal escape, which
+/// unlike a hex escape can't run into the character after it.
+fn stringLiteral(text: []const u8, w: *Writer) Writer.Error!void {
+    try w.writeByte('"');
+    for (text) |ch| switch (ch) {
+        '"', '\\', '?' => {
+            try w.writeByte('\\');
+            try w.writeByte(ch);
+        },
+        '\n' => try w.writeAll("\\n"),
+        ' '...'!', '#'...'>', '@'...'[', ']'...'~' => try w.writeByte(ch),
+        else => try w.print("\\{o:0>3}", .{ch}),
+    };
+    try w.writeByte('"');
 }
 
 /// The kinds of ids, as they are called in the header.
@@ -616,8 +672,10 @@ fn checkNames(comptime M: type, comptime types: Types) void {
         lower.add(kind ++ "_name", "the ABI");
         for (namesOfKind(M, kind)) |name| upper.add(upperOf(kind) ++ "_" ++ ident(name), "the " ++ kind ++ " " ++ name);
     }
+    for (@typeInfo(d.texts).@"struct".decl_names) |name| upper.add("TEXT_" ++ ident(name), "the text " ++ name);
     for (types.enums) |T| {
         lower.add(cName(S, T), "the type " ++ @typeName(T));
+        if (@hasDecl(T, "text")) lower.add(cName(S, T) ++ "_text", "the text of " ++ @typeName(T));
         for (@typeInfo(T).@"enum".field_names) |case|
             upper.add(cName(S, T) ++ "_" ++ ident(case), "the type " ++ @typeName(T));
     }
@@ -719,6 +777,7 @@ const fixed_types =
     \\    $p_mode mode;
     \\    uint8_t cancellable;
     \\    uint8_t cancelling;
+    \\    const char *doing; /* what it is doing, in the app's words; "" if the app core says nothing */
     \\} $p_running;
     \\
     \\/* The form of the top view: whether it is valid, its fields ($p_form_<Form>
@@ -741,7 +800,7 @@ const fixed_types =
     \\
     \\/* The top view changed, was shown again, or its data changed. Render
     \\ * the view model ($p_shown_<View> reads it), enable exactly `actions`,
-    \\ * and pass `revision` and `view_id` back with $p_send. */
+    \\ * and pass `revision` back with each message. */
     \\typedef struct $p_shown {
     \\    uint64_t revision;
     \\    $p_view_id view_id;
@@ -884,10 +943,9 @@ const fixed_functions =
     \\/* Messages: queued for the core thread; they return at once. Before
     \\ * $p_start each returns at once and queues nothing: the message is
     \\ * dropped, and no event ever answers it. $p_slice then returns NULL. */
-    \\/* `revision` and `view_id` are those of the $p_shown the user acted on.
-    \\ * `action` says what `payload` points to: the action has one payload
-    \\ * type. `view_id` is used for nothing else. */
-    \\void $p_send($p_core *core, uint64_t revision, $p_view_id view_id, $p_action_id action, const void *payload);
+    \\/* `revision` is that of the $p_shown the user acted on. `action` says
+    \\ * what `payload` points to: the action has one payload type. */
+    \\void $p_send($p_core *core, uint64_t revision, $p_action_id action, const void *payload);
     \\/* `form` says what `fields` points to. */
     \\void $p_edit($p_core *core, uint64_t revision, $p_form_id form, const void *fields);
     \\/* `op_id` is the one of the effect. $p_resolve_<Op> passes it. */

@@ -104,7 +104,7 @@ pub const Event = extern struct {
 
 /// The top view changed, was shown again, or its data changed. The shell
 /// renders `view_model` and enables exactly `actions`, and passes `revision`
-/// back with `send`, `edit` and `slice`, and `view_id` with `send`.
+/// back with `send`, `edit` and `slice`.
 pub const Shown = extern struct {
     revision: u64,
     /// The index of the view in the machine. It says what `params` and
@@ -176,6 +176,9 @@ pub const Running = extern struct {
     mode: Mode,
     cancellable: u8,
     cancelling: u8,
+    /// What it is doing, in the app's words: empty if the app core says
+    /// nothing of it, never null.
+    doing: [*:0]const u8,
 };
 
 /// The functions whose message can be refused.
@@ -311,6 +314,7 @@ pub fn writeEvent(comptime M: type, gpa: Allocator, event: rt_mod.Runtime(M).Eve
                 },
                 .cancellable = @intFromBool(r.cancellable),
                 .cancelling = @intFromBool(r.cancelling),
+                .doing = try text(a, r.doing),
             };
             if (shown.@"error") |e|
                 b.error_info = .{ .error_id = @backingInt(e.name), .cause = try text(a, e.cause) };
@@ -541,25 +545,22 @@ pub fn Abi(comptime Project: type) type {
             return error.Invalid;
         }
 
-        /// `revision` and `view_id` are those of the `shown` event the user
-        /// acted on, and `action` is the id of the action, which says what
-        /// `payload` points to: the one payload type of the action.
-        /// `view_id` is checked to be a view and read for nothing else.
-        pub fn send(core: *Core, revision: u64, view_id: u32, action: u32, payload: Shaped) callconv(.c) void {
+        /// `revision` is that of the `shown` event the user acted on, and
+        /// `action` is the id of the action, which says what `payload` points
+        /// to: the one payload type of the action.
+        pub fn send(core: *Core, revision: u64, action: u32, payload: Shaped) callconv(.c) void {
             if (!core.started.load(.acquire)) return;
             const known: ?M.Action = if (action < count(M.Action)) @fromBackingInt(@intCast(action)) else null;
-            post(core, .{ .send = known }, sendBody, .{ revision, view_id, action, payload });
+            post(core, .{ .send = known }, sendBody, .{ revision, action, payload });
         }
 
         fn sendBody(
             a: Allocator,
             why: *[]const u8,
             revision: u64,
-            view_id: u32,
             action_id: u32,
             payload: Shaped,
         ) cabi.ReadError!H.Message.Body {
-            if (view_id >= tables.views.len) return invalid(why, "the machine has no such view");
             if (action_id >= count(M.Action)) return invalid(why, "the machine has no such action");
             const action: M.Action = @fromBackingInt(@intCast(action_id));
             return .{ .send = .{

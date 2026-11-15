@@ -200,6 +200,8 @@ fn describe(w: *Io.Writer, event: *const abi.Event) Io.Writer.Error!void {
                 try s.write(r.cancellable == 1);
                 try s.objectField("cancelling");
                 try s.write(r.cancelling == 1);
+                try s.objectField("doing");
+                try s.write(std.mem.span(r.doing));
                 try s.endObject();
             }
             try s.endArray();
@@ -803,7 +805,6 @@ fn numbered(value: i64) Held(types.N) {
 }
 
 const home = @backingInt(g.View.Home);
-const saved = @backingInt(g.View.Saved);
 const err_view = @backingInt(g.View.Err);
 
 test "the C ABI: a session through the exported functions" {
@@ -823,15 +824,17 @@ test "the C ABI: a session through the exported functions" {
         try recorder.next("shown"),
     );
 
-    C.send(core, 0, home, act(.save), null);
+    C.send(core, 0, act(.save), null);
     try expectEqualStrings(
         "{\"type\":\"rejected\",\"action\":\"save\",\"reason\":\"stale\",\"detail\":\"sent for revision 0, now at 1\"}",
         try recorder.next("rejected"),
     );
-    C.send(core, 1, home, act(.save), null);
+    C.send(core, 1, act(.save), null);
     try expectContains(
         try recorder.next("\"blocking\":\"Op.Save\""),
-        "{\"id\":1,\"op\":\"Op.Save\",\"mode\":\"blocking\",\"task\":null,\"cancellable\":false,\"cancelling\":false}",
+        // The app core has no `doing` hook: the text is empty.
+        "{\"id\":1,\"op\":\"Op.Save\",\"mode\":\"blocking\",\"task\":null," ++
+            "\"cancellable\":false,\"cancelling\":false,\"doing\":\"\"}",
     );
     try expectContains(try recorder.next("\"view\":\"Saved\""), "\"revision\":3"); // one main view closed, one opened
 
@@ -848,7 +851,7 @@ test "the C ABI: a session through the exported functions" {
     C.release_window(none);
     C.release_window(null);
 
-    C.send(core, 3, saved, act(.home), null);
+    C.send(core, 3, act(.home), null);
     C.notify(core, @backingInt(g.NotificationKind.appActivated), null);
     try expectContains(try recorder.next("\"external\":1"), "\"revision\":5");
     C.notify(core, 99, null);
@@ -864,7 +867,7 @@ test "the C ABI: a session through the exported functions" {
         "\"edit\",\"reason\":\"unreadable\",\"detail\":\"the machine has no such form\"",
     );
 
-    C.send(core, 5, home, act(.copy), null);
+    C.send(core, 5, act(.copy), null);
     const effect = try recorder.effect(0);
     try expectEqualStrings("Op.Copy", effect.op);
     try expectEqualStrings("{}", effect.payload);
@@ -874,40 +877,29 @@ test "the C ABI: a session through the exported functions" {
     _ = try recorder.next("\"last\":[\"Op.Save ok\",\"Op.Copy ok 9\"]");
 
     // The action says what the payload points to.
-    C.send(core, 5, home, act(.load), &numbered(2));
+    C.send(core, 5, act(.load), &numbered(2));
     const load = try recorder.effect(1);
     try expectEqualStrings("{\"n\":2}", load.payload);
     C.resolve(core, load.id, opId("Op.Load"), &.{ .result = &numbered(2) });
     _ = try recorder.next("\"last\":[\"Op.Save ok\",\"Op.Copy ok 9\",\"Op.Load ok 2\"]");
-    // The view is not read: the payload is the one type of the action, whatever view is named.
-    C.send(core, 5, saved, act(.load), &numbered(3));
-    const again = try recorder.effect(2);
-    try expectEqualStrings("{\"n\":3}", again.payload);
-    C.resolve(core, again.id, opId("Op.Load"), &.{ .result = &numbered(3) });
-    _ = try recorder.next("\"Op.Load ok 3\"]");
-    C.send(core, 5, 99, act(.load), &numbered(2));
-    try expectContains(
-        try recorder.next("rejected"),
-        "\"load\",\"reason\":\"unreadable\",\"detail\":\"the machine has no such view\"",
-    );
-    C.send(core, 5, home, 99, null);
+    C.send(core, 5, 99, null);
     try expectContains(
         try recorder.next("rejected"),
         "\"send\",\"reason\":\"unreadable\",\"detail\":\"the machine has no such action\"",
     );
-    C.send(core, 5, home, act(.load), null);
+    C.send(core, 5, act(.load), null);
     try expectContains(
         try recorder.next("rejected"),
         "\"action\":\"load\",\"reason\":\"unreadable\",\"detail\":\"the payload is NULL\"",
     );
 
-    C.send(core, 5, home, act(.copy), null);
-    const failing = try recorder.effect(3);
+    C.send(core, 5, act(.copy), null);
+    const failing = try recorder.effect(2);
     const denied: abi.OpError = .{ .error_id = @backingInt(g.Error.@"Clipboard.Denied"), .cause = "no" };
     C.resolve(core, failing.id, opId("Op.Copy"), &.{ .@"error" = &denied });
     const refused = try recorder.next("\"view\":\"Err\"");
     try expectContains(refused, "\"error\":{\"name\":\"Clipboard.Denied\",\"cause\":\"no\"}");
-    C.send(core, 6, err_view, act(.close), null);
+    C.send(core, 6, act(.close), null);
     try expectContains(try recorder.next("\"view\":\"Home\""), "\"revision\":7");
 
     // An outcome the core can't read fails the effect.
@@ -923,15 +915,15 @@ test "the C ABI: a session through the exported functions" {
         .{ opId("Op.Copy"), &.{ .@"error" = &.{ .error_id = 99 } }, "resolved with an unknown error id" },
         .{ opId("Op.Copy"), &.{ .@"error" = &busy }, "Subject.repo is not UTF-8" },
     };
-    for (unreadable, 4..) |case, index| {
-        C.send(core, revision, home, act(.copy), null);
+    for (unreadable, 3..) |case, index| {
+        C.send(core, revision, act(.copy), null);
         C.resolve(core, (try recorder.effect(index)).id, case[0], case[1]);
         try expectContains(try recorder.next("\"view\":\"Err\""), case[2]);
-        C.send(core, revision + 1, err_view, act(.close), null);
+        C.send(core, revision + 1, act(.close), null);
         revision += 2;
     }
 
-    C.send(core, revision, home, act(.quit), null);
+    C.send(core, revision, act(.quit), null);
     try expectEqualStrings("{\"type\":\"finished\"}", try recorder.next("finished"));
 }
 
@@ -1008,7 +1000,8 @@ test "the event structs are laid out as C lays them out" {
     try expectEqual(20, @offsetOf(abi.Running, "mode"));
     try expectEqual(24, @offsetOf(abi.Running, "cancellable"));
     try expectEqual(25, @offsetOf(abi.Running, "cancelling"));
-    try expectEqual(32, @sizeOf(abi.Running));
+    try expectEqual(24 + word, @offsetOf(abi.Running, "doing"));
+    try expectEqual(std.mem.alignForward(usize, 24 + 2 * word, 8), @sizeOf(abi.Running));
 
     try expectEqual(.{ word, 2 * word }, .{ @offsetOf(abi.ErrorInfo, "cause"), @sizeOf(abi.ErrorInfo) });
     try expectEqual(
@@ -1034,6 +1027,7 @@ fn inFlight(
     task: ?g.Task,
     cancellable: bool,
     cancelling: bool,
+    doing: []const u8,
 ) Rt.Running {
     return .{
         .id = id,
@@ -1044,6 +1038,7 @@ fn inFlight(
         .cancelling = cancelling,
         .subject = null,
         .progress = null,
+        .doing = doing,
     };
 }
 
@@ -1063,9 +1058,9 @@ test "a shown event as a struct: strings, arrays, and what can be absent" {
         .view_model = .{ .Err = .{ .last = &.{"a\"b"}, .settled = 3, .progress = 0, .external = 0 } },
         .actions = &.{ .close, .save, .quit },
         .running = &.{
-            inFlight(7, .@"Op.Save", .blocking, null, false, false),
-            inFlight(8, .@"Op.Bg", .concurrent, .Tick, true, true),
-            inFlight(9, .@"Op.Push", .detached, null, true, false),
+            inFlight(7, .@"Op.Save", .blocking, null, false, false, "Saving\u{2026}"),
+            inFlight(8, .@"Op.Bg", .concurrent, .Tick, true, true, ""),
+            inFlight(9, .@"Op.Push", .detached, null, true, false, "Pushing 2 of 3"),
         },
         .revision = 12,
         .form = null,
@@ -1099,6 +1094,7 @@ test "a shown event as a struct: strings, arrays, and what can be absent" {
     try expectEqual(0, first.has_task);
     try expectEqual(abi.Mode.blocking, first.mode);
     try expectEqual(.{ 0, 0 }, .{ first.cancellable, first.cancelling });
+    try expectEqualStrings("Saving\u{2026}", std.mem.span(first.doing));
     const second = shown.running[1];
     try expectEqual(8, second.id);
     try expectEqual(opId("Op.Bg"), second.op);
@@ -1106,10 +1102,12 @@ test "a shown event as a struct: strings, arrays, and what can be absent" {
     try expectEqual(@backingInt(g.Task.Tick), second.task);
     try expectEqual(abi.Mode.concurrent, second.mode);
     try expectEqual(.{ 1, 1 }, .{ second.cancellable, second.cancelling });
+    try expectEqualStrings("", std.mem.span(second.doing)); // empty, never null
     const third = shown.running[2];
     try expectEqual(opId("Op.Push"), third.op);
     try expectEqual(abi.Mode.detached, third.mode);
     try expectEqual(.{ 1, 0 }, .{ third.cancellable, third.cancelling });
+    try expectEqualStrings("Pushing 2 of 3", std.mem.span(third.doing));
 
     // Now with everything absent or empty.
     const bare: Rt.Shown = .{
@@ -1176,7 +1174,7 @@ const sample_shown: Rt.Shown = .{
     } },
     .actions = &.{ .save, .load },
     .running = &.{
-        inFlight(1, .@"Op.Save", .blocking, .Tick, false, false),
+        inFlight(1, .@"Op.Save", .blocking, .Tick, false, false, "Saving"),
     },
     .revision = 1,
     .form = null,

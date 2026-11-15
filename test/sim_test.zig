@@ -83,11 +83,11 @@ fn Core(comptime M: type) type {
         }
 
         pub fn onOpen(c: *Self, comptime view: M.View, _: M.ViewParamsOf(view)) void {
-            if (comptime M.machine.views[@backingInt(view)].form != null) c.forms.open(.F);
+            if (comptime M.formOf(view) != null) c.forms.open(.F);
         }
 
         pub fn onClose(c: *Self, comptime view: M.View, _: M.ViewParamsOf(view)) void {
-            if (comptime M.machine.views[@backingInt(view)].form != null) c.forms.close(.F);
+            if (comptime M.formOf(view) != null) c.forms.close(.F);
         }
 
         pub fn validate(c: *Self, _: Allocator, comptime form: M.Form) Rt.Checked(form) {

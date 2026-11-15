@@ -40,6 +40,10 @@ pub fn Compiled(comptime d: def.Machine) type {
 
         /// The live state the conditions read.
         pub const State = d.state;
+        /// The machine's texts (`def.Machine.texts`): a namespace of
+        /// constants a view model, a test and the app core read, and the
+        /// header exports as `<P>_TEXT_<name>`.
+        pub const texts = d.texts;
 
         pub const View = EnumOf(namesOf(d.views));
         pub const Route = EnumOf(namesOf(d.routes));
@@ -137,6 +141,13 @@ pub fn Compiled(comptime d: def.Machine) type {
         }
         pub fn ProgressOf(comptime op: Operation) type {
             return @FieldType(Progress, @tagName(op));
+        }
+        /// The form of `view`, or null for a view without one; at compile
+        /// time and at run time.
+        pub fn formOf(view: View) ?Form {
+            if (form_names.len == 0) return null;
+            const index = machine.views[@backingInt(view)].form orelse return null;
+            return @fromBackingInt(index);
         }
         pub fn FieldsOf(comptime form: Form) type {
             return @FieldType(Fields, @tagName(form));
@@ -238,7 +249,7 @@ pub fn Compiled(comptime d: def.Machine) type {
         /// What is wrong with the machine (check.zig), or null.
         pub const problem: ?[]const u8 = blk: {
             @setEvalBranchQuota(quota);
-            break :blk check.problem(d, &tables, Context);
+            break :blk check.problem(d, &tables, Context) orelse check.texts(d, crossing);
         };
 
         const tables: m.Tables = blk: {
