@@ -104,7 +104,7 @@ const Core = struct {
     /// Asks for the effects of the operation in their order, with the call's request where one
     /// takes it. The test reads the result of the last, of any effect, so it is kept as the runtime
     /// stores it.
-    pub fn step(c: *Core, _: Allocator, comptime op: g.Operation, call: Rt.Call(op), last: ?g.Last(op)) g.Next(op) {
+    pub fn step(c: *Core, _: Allocator, comptime op: g.Operation, call: Rt.StepCall(op), last: ?g.Last(op)) g.Next(op) {
         const effects = comptime uim.compile.tagNames(g.EffectOf(op));
         const l = last orelse return ask(op, call, effects[0]);
         switch (l) {
@@ -125,7 +125,7 @@ const Core = struct {
         }
     }
 
-    fn ask(comptime op: g.Operation, call: Rt.Call(op), comptime name: []const u8) g.Next(op) {
+    fn ask(comptime op: g.Operation, call: Rt.StepCall(op), comptime name: []const u8) g.Next(op) {
         const R = g.RequestOf(@field(g.Effect, name));
         return @unionInit(g.Next(op), name, if (R == void) {} else call.request.?);
     }

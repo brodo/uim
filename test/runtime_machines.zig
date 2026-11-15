@@ -122,6 +122,7 @@ pub const steps = struct {
                 .name = .@"Op.Save",
                 .then = .stay,
                 .request = SaveRequest,
+                .keeps = Left,
                 .subject = true,
                 .effects = &.{ .@"Disk.Clear", .@"Disk.Write", .@"Disk.Seal", .@"Disk.Scan" },
             },
@@ -130,6 +131,7 @@ pub const steps = struct {
                 .then = .stay,
                 .mode = .concurrent,
                 .cancellable = true,
+                .keeps = Left,
                 .subject = true,
                 .effects = &.{ .@"Net.Fetch", .@"Disk.Scan" },
             },
@@ -145,6 +147,14 @@ pub const steps = struct {
     };
 
     pub const M = uim.Compiled(machine);
+
+    /// What a save or a pull keeps between its steps: how many steps
+    /// ended, and the error a step failed with, which fails the operation
+    /// once the files are counted.
+    pub const Left = struct {
+        ended: u32 = 0,
+        failure: ?M.OpError = null,
+    };
 
     pub const conditions = struct {};
 };

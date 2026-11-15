@@ -9,8 +9,8 @@
 //! An operation runs as a call. `prepare` makes the call's request from the
 //! model once, and the app core's `step` orders the steps: it asks for one
 //! effect at a time, is handed how that ended, and answers with the next
-//! effect, `done` or an error. The call keeps its request and the effect it
-//! waits for, so waiting is data. The calls of one subject run one at a
+//! effect, `done` or an error. The call keeps its request, the effect it
+//! waits for and what `step` keeps between its steps, so waiting is data. The calls of one subject run one at a
 //! time: a call whose subject equals that of a call that has begun waits for
 //! it to end before its first step is asked for.
 //!
@@ -34,7 +34,9 @@
 //!
 //! Who owns a value: a call in flight owns one copy of the context and the
 //! payload of the action behind it, which its call, its `then` and its
-//! error routes read. An open view owns its params, and a view that closes
+//! error routes read, and what the call keeps between its steps
+//! (`M.KeptOf(op)`), with what `step` allocated for it with `keep`: both go
+//! when the runtime lets go of the call. An open view owns its params, and a view that closes
 //! while a message is handled lives until the next message begins, so the
 //! context of an action points into the top view's params. A call lives
 //! while it is in flight; a driver that needs it longer copies it.
@@ -165,6 +167,10 @@ pub fn Runtime(comptime M: type) type {
         /// operation without a subject. `step` is the effect the call waits
         /// for with its request, and in `step` the one that just ended; null
         /// before the first, and while the call waits for one of its subject.
+        /// `effect` is the effect of `step`, null where `step` is. `kept` is
+        /// what the call keeps between its steps (`M.KeptOf(op)`), which only
+        /// `step` writes, through `StepCall(op)`: null in `prepare` and
+        /// `subject`, and in `applyError` for a call that was not prepared.
         pub fn Call(comptime op: M.Operation) type {
             return struct {
                 action: M.CallAction(op),
@@ -178,6 +184,35 @@ pub fn Runtime(comptime M: type) type {
                 request: ?M.OpRequestOf(op),
                 subject: ?M.Subject,
                 step: ?M.StepOf(op),
+                effect: ?M.Effect,
+                kept: ?*const M.KeptOf(op),
+            };
+        }
+
+        /// The call of the operation `op` as `step` gets it: what `Call(op)`
+        /// holds, with what the call keeps between its steps, which `step`
+        /// reads and writes. `kept` starts as `.{}` and lives from the first
+        /// step to the end of the call. `keep` allocates what `step` puts in
+        /// `kept`: its memory lives as long as the call, and the runtime
+        /// frees it when the call ends, with `done`, with an error, or as a
+        /// call a newer one replaced, so what `step` answers with may point
+        /// into it. `request` is the request `prepare` made.
+        pub fn StepCall(comptime op: M.Operation) type {
+            return struct {
+                action: M.CallAction(op),
+                params: M.OpParamsOf(op),
+                form: ?M.Form,
+                view: ?M.View,
+                stack: []const M.View,
+                task: ?M.Task,
+                mode: m.Mode,
+                id: u64,
+                request: ?M.OpRequestOf(op),
+                subject: ?M.Subject,
+                step: ?M.StepOf(op),
+                effect: ?M.Effect,
+                kept: *M.KeptOf(op),
+                keep: Allocator,
             };
         }
 
@@ -377,11 +412,11 @@ pub fn Runtime(comptime M: type) type {
                 state: *const fn (Allocator, *const anyopaque, []const Running) State,
                 prepare: *const fn (Allocator, *anyopaque, *const OpCall) Made,
                 subject: *const fn (Allocator, *const anyopaque, *const OpCall, M.OpRequest) M.Subject,
-                step: *const fn (Allocator, *anyopaque, *const Request, ?Ending) Asked,
-                applyError: *const fn (*anyopaque, *const OpCall, ?*const Request, OpError) void,
-                onProgress: *const fn (*anyopaque, *const Request, M.Progress) void,
+                step: *const fn (Allocator, *anyopaque, *Box, ?Ending) Asked,
+                applyError: *const fn (*anyopaque, *const OpCall, ?*const Box, OpError) void,
+                onProgress: *const fn (*anyopaque, *const Box, M.Progress) void,
                 viewModel: *const fn (Allocator, *const anyopaque, Frame, []const Running) M.ViewModel,
-                doing: *const fn (Allocator, *const anyopaque, *const Request) []const u8,
+                doing: *const fn (Allocator, *const anyopaque, *const Box) []const u8,
                 slice: *const fn (Allocator, *const anyopaque, Frame, M.List, usize, usize) ?[]const M.Item,
                 edit: *const fn (*anyopaque, M.Fields) void,
                 validate: *const fn (Allocator, *const anyopaque, M.Form) CheckedForm,
@@ -393,7 +428,8 @@ pub fn Runtime(comptime M: type) type {
             /// Wraps a pointer to an implementation. Each hook that is about
             /// an operation, a view, a list, a form or a notification kind
             /// takes it as a `comptime` parameter and is called with the
-            /// types of that one: `M.OpParamsOf(op)` in `Call(op)`,
+            /// types of that one: `M.OpParamsOf(op)` and `M.KeptOf(op)` in
+            /// `Call(op)` and `StepCall(op)`,
             /// `M.OpRequestOf(op)` in `Prepared(op)`, `M.Last(op)` and
             /// `M.Next(op)`, built from the effects `op` lists,
             /// `M.StepProgress(op)`, `M.ViewParamsOf(view)`, `M.ViewModelOf(view)`,
@@ -408,13 +444,14 @@ pub fn Runtime(comptime M: type) type {
             /// - `prepare(arena, comptime op, call: Call(op)) Prepared(op)`: the request of a
             ///   call, made once from the model, or the error that fails it at once. It may be
             ///   left out if no operation has a request type; every call then has an empty one.
-            /// - `step(arena, comptime op, call: Call(op), last: ?M.Last(op)) M.Next(op)`: the
+            /// - `step(arena, comptime op, call: StepCall(op), last: ?M.Last(op)) M.Next(op)`: the
             ///   reducer, which orders the steps of a call. `last` is null for the first step;
             ///   after that it is the effect that ended, with its result or its error, which
             ///   includes `Cancelled`. It folds that into the model and answers with the request
             ///   of the next effect, with `done`, or with the error that fails the operation.
-            ///   It may be left out if the machine has no effects: every call is then done at
-            ///   its first step.
+            ///   What it found on the way it keeps in `call.kept`, allocated with `call.keep`,
+            ///   for the steps after. It may be left out if the machine has no effects: every
+            ///   call is then done at its first step.
             /// - `subject(arena, comptime op, call: Call(op)) M.Subject`: what the call acts on,
             ///   asked for an operation with a subject once `call.request` is made. It may be
             ///   left out if there is none.
@@ -426,12 +463,13 @@ pub fn Runtime(comptime M: type) type {
             /// And any of:
             /// - `applyError(comptime op, call: Call(op), err) void`: an error of a call that
             ///   neither `prepare` nor `step` saw: `Busy`, when the slot is taken and the call is
-            ///   not prepared, and `Superseded`, when a newer call replaced it.
+            ///   not prepared, and `Superseded`, when a newer call replaced it. `call.kept` is
+            ///   what a replaced call kept, which the runtime frees.
             /// - `onProgress(comptime op, call: Call(op), data: M.StepProgress(op)) void`.
             /// - `doing(arena, comptime op, call: Call(op)) []const u8`: what a call in flight
             ///   is doing, in the app's words, asked whenever `running` is built; `call.step`
-            ///   is its step. It is the `doing` of the call's entry, which is empty without the
-            ///   hook.
+            ///   is its step, `call.effect` its effect and `call.kept` what it kept. It is the
+            ///   `doing` of the call's entry, which is empty without the hook.
             /// - `edit(comptime form, fields: M.FieldsOf(form)) void`.
             /// - `onExternal(comptime kind, data: M.NotificationOf(kind)) void`.
             /// - `slice(arena, comptime view, comptime list, params, offset, limit) ?[]const M.ItemOf(list)`:
@@ -450,7 +488,8 @@ pub fn Runtime(comptime M: type) type {
                     fn reader(p: *const anyopaque) *const T {
                         return @ptrCast(@alignCast(p));
                     }
-                    fn callOf(comptime op: M.Operation, call: *const OpCall, made: ?*const Request) Call(op) {
+                    fn callOf(comptime op: M.Operation, call: *const OpCall, made: ?*const Box) Call(op) {
+                        const made_request: ?*const Request = if (made) |b| &b.request else null;
                         return .{
                             .action = M.callAction(op, call.action, call.payload),
                             .params = @field(call.params, @tagName(op)),
@@ -460,10 +499,22 @@ pub fn Runtime(comptime M: type) type {
                             .task = call.task,
                             .mode = call.mode,
                             .id = call.id,
-                            .request = if (made) |r| @field(r.request, @tagName(op)) else null,
-                            .subject = if (made) |r| r.subject else null,
-                            .step = if (made) |r| if (r.effect) |e| stepOf(op, e) else null else null,
+                            .request = if (made_request) |r| @field(r.request, @tagName(op)) else null,
+                            .subject = if (made_request) |r| r.subject else null,
+                            .step = if (made_request) |r| if (r.effect) |e| stepOf(op, e) else null else null,
+                            .effect = if (made_request) |r| r.waitsFor() else null,
+                            .kept = if (made) |b| keptOf(op, b) else null,
                         };
+                    }
+                    fn stepCallOf(comptime op: M.Operation, box: *Box) StepCall(op) {
+                        const call = callOf(op, &box.request.call, box);
+                        var out: StepCall(op) = undefined;
+                        inline for (@typeInfo(Call(op)).@"struct".field_names) |name| {
+                            if (comptime !std.mem.eql(u8, name, "kept")) @field(out, name) = @field(call, name);
+                        }
+                        out.kept = keptOf(op, box);
+                        out.keep = box.arena.allocator();
+                        return out;
                     }
                     fn stateHook(a: Allocator, p: *const anyopaque, in_flight: []const Running) State {
                         return reader(p).state(a, in_flight);
@@ -499,31 +550,31 @@ pub fn Runtime(comptime M: type) type {
                             },
                         }
                     }
-                    fn step(a: Allocator, p: *anyopaque, made: *const Request, last: ?Ending) Asked {
+                    fn step(a: Allocator, p: *anyopaque, made: *Box, last: ?Ending) Asked {
                         if (comptime !has_operations) unreachable;
                         if (comptime !@hasDecl(T, "step")) return .done;
                         // The step types of every operation are built in this one function.
                         @setEvalBranchQuota(1_000_000);
-                        switch (made.call.op) {
+                        switch (made.request.call.op) {
                             inline else => |op| {
                                 const of_op: ?M.Last(op) = if (last) |l| lastOf(op, l) else null;
-                                const next: M.Next(op) = self(p).step(a, op, callOf(op, &made.call, made), of_op);
+                                const next: M.Next(op) = self(p).step(a, op, stepCallOf(op, made), of_op);
                                 return askedOf(op, next);
                             },
                         }
                     }
-                    fn applyError(p: *anyopaque, call: *const OpCall, made: ?*const Request, err: OpError) void {
+                    fn applyError(p: *anyopaque, call: *const OpCall, made: ?*const Box, err: OpError) void {
                         if (comptime !has_operations or !@hasDecl(T, "applyError")) return;
                         switch (call.op) {
                             inline else => |op| self(p).applyError(op, callOf(op, call, made), err),
                         }
                     }
-                    fn onProgress(p: *anyopaque, made: *const Request, data: M.Progress) void {
+                    fn onProgress(p: *anyopaque, made: *const Box, data: M.Progress) void {
                         if (comptime !has_operations or !@hasDecl(T, "onProgress")) return;
-                        switch (made.call.op) {
+                        switch (made.request.call.op) {
                             inline else => |op| {
                                 const of_op = progressOf(op, data);
-                                self(p).onProgress(op, callOf(op, &made.call, made), of_op);
+                                self(p).onProgress(op, callOf(op, &made.request.call, made), of_op);
                             },
                         }
                     }
@@ -542,10 +593,10 @@ pub fn Runtime(comptime M: type) type {
                             },
                         }
                     }
-                    fn doing(a: Allocator, p: *const anyopaque, made: *const Request) []const u8 {
+                    fn doing(a: Allocator, p: *const anyopaque, made: *const Box) []const u8 {
                         if (comptime !has_operations or !@hasDecl(T, "doing")) return "";
-                        switch (made.call.op) {
-                            inline else => |op| return reader(p).doing(a, op, callOf(op, &made.call, made)),
+                        switch (made.request.call.op) {
+                            inline else => |op| return reader(p).doing(a, op, callOf(op, &made.request.call, made)),
                         }
                     }
                     fn sliceHook(
@@ -631,6 +682,26 @@ pub fn Runtime(comptime M: type) type {
 
         // ---- between the runtime's unions and the types of one operation ----
 
+        /// What the call of `box`, a call of `op`, keeps between its steps.
+        fn keptOf(comptime op: M.Operation, box: *const Box) *M.KeptOf(op) {
+            if (comptime M.KeptOf(op) == void) return @constCast(&{});
+            return @ptrCast(@alignCast(box.kept.?));
+        }
+
+        /// Makes what a call of `box` keeps, `.{}`, in the call's arena; an
+        /// operation without `keeps` has none.
+        fn makeKept(box: *Box) void {
+            switch (box.request.call.op) {
+                inline else => |op| {
+                    const K = M.KeptOf(op);
+                    if (comptime K == void) return;
+                    const kept = must(box.arena.allocator().create(K));
+                    kept.* = .{};
+                    box.kept = kept;
+                },
+            }
+        }
+
         /// `request`, the request of an effect `op` lists, as the step of `op` it is.
         fn stepOf(comptime op: M.Operation, asked: M.Request) M.StepOf(op) {
             const names = comptime @typeInfo(M.StepOf(op)).@"union".field_names;
@@ -693,10 +764,15 @@ pub fn Runtime(comptime M: type) type {
 
         /// A call in flight, with what the machine needs when it ends.
         /// `arena` holds everything it points to but its effect, which
-        /// `step_arena` holds, and its progress.
+        /// `step_arena` holds, and its progress. It holds what the call
+        /// keeps between its steps too, `kept`, and what `step` allocated
+        /// for it: the `keep` of `StepCall(op)`.
         const Box = struct {
             arena: ArenaAllocator,
             request: Request,
+            /// What the call keeps between its steps, an `M.KeptOf(op)` in
+            /// `arena`: null before the call is made, and for an operation without `keeps`.
+            kept: ?*anyopaque = null,
             turn: Turn = .waiting,
             then_override: ?m.Target = null,
             /// The context of the action behind it. The params of the call
@@ -983,7 +1059,7 @@ pub fn Runtime(comptime M: type) type {
                 ));
                 _ = box.progress_arena.reset(.retain_capacity);
                 box.progress = typed.clone(box.progress_arena.allocator(), data);
-                rt.app.vtable.onProgress(rt.app.ptr, r, data);
+                rt.app.vtable.onProgress(rt.app.ptr, box, data);
                 rt.changed();
             }
             return rt.guard(rt.snapshot());
@@ -1264,7 +1340,7 @@ pub fn Runtime(comptime M: type) type {
         /// waits for it: the driver takes it with `takeStarted`.
         fn advance(rt: *Self, box: *Box, last: ?Ending) Went {
             const a = rt.scratch.allocator();
-            const asked = rt.app.vtable.step(a, rt.app.ptr, &box.request, last);
+            const asked = rt.app.vtable.step(a, rt.app.ptr, box, last);
             rt.changed();
             switch (asked) {
                 .effect => |request_of| {
@@ -1363,7 +1439,7 @@ pub fn Runtime(comptime M: type) type {
 
         /// The call `onError` tells the app core of, with the request it
         /// made, if any.
-        const Tell = struct { call: *const OpCall, made: ?*const Request = null };
+        const Tell = struct { call: *const OpCall, made: ?*const Box = null };
 
         /// Follows the error route of `err`, whose name and cause are copied
         /// here, once. The app core hears of it if `tell` is set: for `Busy`,
@@ -1552,7 +1628,7 @@ pub fn Runtime(comptime M: type) type {
                 _ = rt.cancelling.remove(old.request.call.id);
                 const cause = print(a, "call {d} replaced it", .{newer});
                 const superseded: OpError = .{ .name = .Superseded, .cause = cause };
-                rt.app.vtable.applyError(rt.app.ptr, &old.request.call, &old.request, superseded);
+                rt.app.vtable.applyError(rt.app.ptr, &old.request.call, old, superseded);
                 if (old.turn == .begun) {
                     old.turn = .draining;
                     must(rt.draining.put(rt.gpa, old.request.call.id, old));
@@ -1864,7 +1940,7 @@ pub fn Runtime(comptime M: type) type {
                 .subject = r.subject,
                 .effect = r.waitsFor(),
                 .progress = box.progress,
-                .doing = rt.app.vtable.doing(a, rt.app.ptr, r),
+                .doing = rt.app.vtable.doing(a, rt.app.ptr, box),
             };
         }
 
@@ -1898,6 +1974,7 @@ pub fn Runtime(comptime M: type) type {
                 rt.app.vtable.subject(box.arena.allocator(), rt.app.ptr, call, request_of)
             else
                 null;
+            makeKept(box);
             rt.next_id = call.id + 1;
         }
 

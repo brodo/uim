@@ -92,7 +92,8 @@ run a seed again and replay its steps (§5.1).
    the app core raises (the machine's `core_errors`, such as `Form.Invalid`) or only the runtime
    (`Busy`, `Superseded`): the runtime makes it `Internal`.
 7. `step` is handed the effect that ended, with its result or its error, and the call with its
-   request. It folds that into the model and answers with the next effect, back to step 5, or
+   request and what it kept from the steps before (§7.3). It folds that into the model, keeps
+   on the call what the steps after need, and answers with the next effect, back to step 5, or
    ends the operation. Errors can carry data; a sync conflict, for example, comes with the notes
    that conflict. A failed step is handed to `step` like a result: the app core may go on, to
    read what a conflict left behind, and fail the operation after. The operation has one
@@ -721,9 +722,11 @@ It says what the machine does while its call runs, whatever steps the call takes
   its error routes, the one slot and latest-wins are the operation's and read no step.
 - **One table.** The runtime keeps the calls in flight, each under its id with its operation,
   task, subject, request, the effect it waits for and that effect's latest progress data, and
-  hands the list (`running`) to the `state` and `viewModel` hooks. The app core keeps no table
-  of its own. Each entry also says what the call is doing, in the words of the app core's
-  `doing` hook, and the `shown` event carries the list.
+  what the call kept between its steps, and hands the list (`running`) to the `state` and
+  `viewModel` hooks. The app core keeps no table of its own: what `step` finds on the way, it
+  keeps on the call (§7.3), and the runtime frees it when the call ends. Each entry also says
+  what the call is doing, in the words of the app core's `doing` hook, and the `shown` event
+  carries the list.
 - **Tasks.** The machine declares tasks under `tasks`, for example
   `.{ .name = .AutoSync, .op = .@"Op.Sync", .when = .signedIn }`. The host starts them from its timers with
   `start_task(name)`, because time is IO. A task runs its operation as a concurrent call,
@@ -803,6 +806,18 @@ It says what the machine does while its call runs, whatever steps the call takes
   hooks take `*T`. `const` is shallow: it rules out a write to the app core's own fields, not
   one through a pointer the app core holds
   ([ADR 0062](../../docs/adr/0062-a-hook-that-only-reads-gets-a-const-app-core.md)).
+- **What a call keeps.** An operation may name the type of what its calls keep between their
+  steps, `keeps`, a struct whose every field has a default; `M.KeptOf(op)` is that type, `void`
+  without one. A call starts with `.{}`. `step` gets the call as `StepCall(op)`, whose `kept` is
+  a `*M.KeptOf(op)` it reads and writes and whose `keep` allocates what it puts there, in an
+  arena of the call's. The other hooks get `Call(op)`, whose `kept` is a `?*const
+  M.KeptOf(op)`: null in `prepare` and `subject`, and for a call that was not prepared. The
+  runtime frees both when the call ends, with `done`, with an error, or as a call a newer one
+  replaced. It crosses no C ABI, is no part of `running`, and the simulator makes no value of it
+  ([ADR 0063](../../docs/adr/0063-a-call-keeps-a-value-of-the-app-cores-between-its-steps.md)).
+- **The effect of a step.** `call.effect` is the effect of `call.step` as an `M.Effect`, null
+  where `call.step` is, and `M.effectOf(op, e)` is the `M.Effect` of a case of `M.EffectOf(op)`.
+  Words common to every operation read it without a switch over the effects of one.
 - **From outside the core** a value arrives as a case of a union: a shell's `resolve`, a
   driver's `progress`. A result of another effect than the one in flight becomes the error
   `Internal`, which `step` is handed; progress data of another effect is `rejected`.

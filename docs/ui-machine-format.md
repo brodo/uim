@@ -411,6 +411,7 @@ state, the top view, the action's context, the current action's payload and the 
     .name = .@"Op.Sync",
     .then = .back,
     .request = SyncRequest,
+    .keeps = SyncLeft,
     .subject = true,
     .effects = &.{ .@"Notes.Upload", .@"Notes.Download", .@"Notebook.Read" },
     .errors = &.{
@@ -439,6 +440,12 @@ the action submitted, and the view stack) and hands it to the app core:
   with `resolve(id, …)`, under the id of the call; `step` is handed how the effect ended, folds
   that into the model and answers with the next. One effect of a call is in flight at a time.
   What the machine does meanwhile depends on the operation's `mode` (section 5.2).
+- **What the call keeps.** What `step` finds on the way and needs in a later step, such as
+  the error an upload failed with, it keeps on the call, in a value of the type the operation
+  names in `keeps`. A call starts with `.{}`. Only `step` writes it; the other hooks of the
+  call read it. The runtime holds it from the first step to the end of the call, and frees it,
+  with what `step` allocated for it, when the call ends, with `done`, with an error, or as a
+  call a newer one replaced. It stays in the core: no executor and no shell sees it.
 - **No IO.** If the app core needs none, the first step is `done`.
 - **An early failure.** `prepare` returns an error before any step, e.g. `Form.Invalid`.
 
@@ -477,6 +484,9 @@ last step.
 - `cancellable`: `true` means the user may cancel the call while it runs. The executor of the
   effect in flight then fails it with the error `Cancelled`, which `step` is handed
 - `request`: The type of the call's request, which the app core's `prepare` builds
+- `keeps`: The type of what a call keeps between its steps, which the app core's `step`
+  writes: a struct whose every field has a default. Without it the call keeps nothing. It
+  crosses no C ABI and needs no C layout
 - `subject`: `true` means the call names what it acts on (section 10): a value of the
   machine's `subject` type. Without it the call has none
 - `effects`: The names of the effects its `step` may ask for, each once
@@ -753,6 +763,7 @@ such as `views.Home.actions.open: reaches Item without its required params: id`:
 - `valid_form` is used on a view without a form or on a global action, or a field of a form is
   not `?T`.
 - An operation has `subject = true` and the machine names no `subject` type.
+- An operation's `keeps` is not a struct, or has a field without a default.
 - An effect is defined twice or called `done` or `fail`; an operation lists an effect the
   machine doesn't have, or one twice; no operation lists an effect.
 - `then` is used on an action whose `do` isn't an operation.
@@ -894,8 +905,13 @@ Calls and steps:
   action submitted (`call.form`: the form of the view the action was sent in, for an action
   with `valid_form`; only the first operation the action runs has it), and, once `prepare` made
   it, the request and the subject (`call.request`, `call.subject`). `call.step` is the effect the
-  call waits for with its request, and in `step` the one that just ended. Ids grow, so of two
-  calls the one with the greater id is newer.
+  call waits for with its request, and in `step` the one that just ended; `call.effect` is its
+  effect, as one of the machine's effects, which words common to every operation read. Ids
+  grow, so of two calls the one with the greater id is newer.
+- `call.kept` is what the call keeps between its steps, of the operation's `keeps` type. `step`
+  reads and writes it, and allocates what it puts there with `call.keep`, whose memory lives as
+  long as the call. The other hooks read it; `prepare` and `subject` run before the first step
+  and see none, nor does `apply_error` for a call that was not prepared.
 - `call.action` is the action that led to the call with its payload, one of those that can
   reach the operation: the checks follow targets from each action as the runtime does (section
   9), and the type of `call.action` is a union of just those, each case holding the payload of
@@ -917,12 +933,13 @@ Calls and steps:
   is the machine's `subject` (section 1). An executor acts on the subject and never on whatever
   is current when the effect reaches it.
 - `running` is the list of the calls in flight, each with its id, operation, task, mode,
-  subject, the effect it waits for and that effect's latest progress data. The runtime keeps it;
-  `state` and `view_model` are handed it, so the app core keeps no table of its own.
+  subject, the effect it waits for and that effect's latest progress data. The runtime keeps the
+  calls, each with what it kept, which is no part of `running`; `state` and `view_model` are
+  handed `running`, so the app core keeps no table of its own.
 - `doing(op, call)` says what a call in flight is doing, in the app's words, such as
-  "Uploading…": `call.step` is its step. The runtime asks it for every call whenever it builds
-  `running`, and the entry carries the text as `doing`. The hook is optional: without it the
-  text is empty.
+  "Uploading…": `call.step` is its step, `call.effect` its effect. The runtime asks it for every
+  call whenever it builds `running`, and the entry carries the text as `doing`. The hook is
+  optional: without it the text is empty.
 - The live state is built once per message, and again after a hook that can change the model
   (`prepare`, `step`, `apply_error`, `on_progress`, `edit`, `on_open`, `on_close`,
   `on_external`) or when the calls in flight change; so is the form of the top view.

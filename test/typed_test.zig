@@ -375,7 +375,7 @@ const Core = struct {
 
     /// Asks for the effects of the operation in their order, and keeps the
     /// result of the last, or the data of an error, which fails the operation.
-    pub fn step(c: *Core, _: Allocator, comptime op: g.Operation, call: Rt.Call(op), last: ?g.Last(op)) g.Next(op) {
+    pub fn step(c: *Core, _: Allocator, comptime op: g.Operation, call: Rt.StepCall(op), last: ?g.Last(op)) g.Next(op) {
         const effects = comptime uim.compile.tagNames(g.EffectOf(op));
         const l = last orelse return ask(op, call, effects[0]);
         switch (l) {
@@ -398,7 +398,7 @@ const Core = struct {
 
     /// The step of `op` that asks for the effect `name`, with the request of the call if the
     /// effect takes one.
-    fn ask(comptime op: g.Operation, call: Rt.Call(op), comptime name: []const u8) g.Next(op) {
+    fn ask(comptime op: g.Operation, call: Rt.StepCall(op), comptime name: []const u8) g.Next(op) {
         const R = g.RequestOf(@field(g.Effect, name));
         return @unionInit(g.Next(op), name, if (R == void) {} else call.request.?);
     }

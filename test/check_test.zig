@@ -293,6 +293,21 @@ test "an operation lists effects the machine has, and some operation lists every
     try expectFine(machine);
 }
 
+test "what a call keeps is a struct whose every field has a default" {
+    const run = comptime home(&.{.{ .name = .run, .do = .to(.@"Op.Run") }});
+    const Counted = struct { steps: u32 = 0, found: ?[]const u8 = null };
+    const Bare = struct { steps: u32 = 0, found: []const u8 };
+    try expectFine(machineOf(&.{run}, &.{.{ .name = .@"Op.Run", .then = .stay, .keeps = Counted }}));
+    try expectProblem(
+        machineOf(&.{run}, &.{.{ .name = .@"Op.Run", .then = .stay, .keeps = Bare }}),
+        "operations.Op.Run.keeps.found: a field of what a call keeps needs a default: a call starts with .{}",
+    );
+    try expectProblem(
+        machineOf(&.{run}, &.{.{ .name = .@"Op.Run", .then = .stay, .keeps = u32 }}),
+        "operations.Op.Run.keeps: what a call keeps is a struct",
+    );
+}
+
 test "an app core has the hooks its machine needs, and `step` for one with effects" {
     const Read = struct { path: []const u8 };
     const run = comptime home(&.{.{ .name = .run, .do = .to(.@"Op.Run") }});

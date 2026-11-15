@@ -198,6 +198,10 @@ pub const Operation = struct {
     /// app core's `prepare` makes it from the model once, and every step of
     /// the call reads it. No executor gets it.
     request: ?type = null,
+    /// The type of what a call keeps between its steps, a struct whose every
+    /// field has a default: a call starts with `.{}`. Only the app core's
+    /// `step` writes it, and it lives as long as the call. It crosses no C ABI.
+    keeps: ?type = null,
     /// The call names what it acts on: a value of the machine's `subject`.
     subject: bool = false,
     /// The effects the app core's `step` may ask for in a call of it.

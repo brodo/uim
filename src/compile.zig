@@ -16,7 +16,8 @@
 //! - the types of a step of an operation: `EffectOf(op)`, the effects it
 //!   lists, `StepOf(op)`, one of them with its request, `Last(op)`, the one
 //!   that ended with its result or its error, and `Next(op)`, what the app
-//!   core's `step` answers
+//!   core's `step` answers; `effectOf(op, e)`, a case of `EffectOf(op)` as
+//!   the `Effect` it is; and `KeptOf(op)`, what a call keeps between its steps
 //! - `OpError`, a failed operation or effect
 //! - `ActionOf(op)`, the actions that can reach an operation, each with its
 //!   payload, and `PayloadOf(action)`, the one payload type of an action
@@ -184,6 +185,20 @@ pub fn Compiled(comptime d: def.Machine) type {
         /// The effects `op` lists, in its order.
         pub fn EffectOf(comptime op: Operation) type {
             return EnumOf(listed(op));
+        }
+
+        /// `effect`, one of the effects `op` lists, as the `Effect` it is.
+        pub fn effectOf(comptime op: Operation, effect: EffectOf(op)) Effect {
+            if (comptime listed(op).len == 0) unreachable;
+            return switch (effect) {
+                inline else => |tag| @field(Effect, @tagName(tag)),
+            };
+        }
+
+        /// What a call of `op` keeps between its steps: the type it names in
+        /// `keeps`, `void` for one without.
+        pub fn KeptOf(comptime op: Operation) type {
+            return d.operations[@backingInt(op)].keeps orelse void;
         }
 
         /// How the effect `effect` ended: its result, or its error.

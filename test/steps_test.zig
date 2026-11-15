@@ -16,18 +16,17 @@ const expectEqual = std.testing.expectEqual;
 const expectEqualStrings = std.testing.expectEqualStrings;
 
 /// An app core of steps: it orders the steps of each operation, keeps what
-/// they found, and logs every step it is handed.
+/// they found, and logs every step it is handed. What a call found on the
+/// way, it keeps on the call (`machines.steps.Left`).
 const Core = struct {
     a: Allocator,
     sealed: []const u8 = "",
     files: i64 = 0,
-    /// The error a failed step left a call with, by the id of the call,
-    /// until a later step fails the operation with it.
-    failures: std.AutoHashMapUnmanaged(u64, R.OpError) = .empty,
     /// "Op.Save Disk.Write" for each step that ended, "Op.Save Disk.Seal Disk.Clash" for one that
     /// failed, "Op.Save first" for the first.
     log: std.ArrayList([]const u8) = .empty,
-    /// "Op.Peek 3 Superseded" for each error applyError heard of.
+    /// "Op.Peek 3 Superseded" for each error applyError heard of, with "kept 1 Cancelled" for a
+    /// call that kept something: how many steps ended, and the error it kept.
     told: std.ArrayList([]const u8) = .empty,
 
     pub fn state(_: *const Core, _: Allocator, _: []const R.Running) machines.State {
@@ -46,18 +45,29 @@ const Core = struct {
         return .{ .path = target.path orelse "home" };
     }
 
-    /// What a call is doing: its operation and the effect it waits for.
+    /// What a call is doing: its operation and the effect it waits for, and how many steps ended
+    /// for one that keeps count.
     pub fn doing(_: *const Core, a: Allocator, comptime op: M.Operation, call: R.Call(op)) []const u8 {
-        const step_name = if (call.step) |s| @tagName(std.meta.activeTag(s)) else "waiting";
-        return must(a.print("{t}: {s}", .{ op, step_name }));
+        const effect_name = if (call.effect) |e| @tagName(e) else "waiting";
+        if (comptime M.KeptOf(op) == void) return must(a.print("{t}: {s}", .{ op, effect_name }));
+        return must(a.print("{t}: {s} after {d}", .{ op, effect_name, call.kept.?.ended }));
     }
 
     pub fn applyError(c: *Core, comptime op: M.Operation, call: R.Call(op), err: R.OpError) void {
-        must(c.told.append(c.a, must(c.a.print("{t} {d} {t}", .{ op, call.id, err.name }))));
+        const told = must(c.a.print("{t} {d} {t}", .{ op, call.id, err.name }));
+        const kept = if (comptime M.KeptOf(op) == void) null else call.kept;
+        const left = if (kept) |k| must(c.a.print(" kept {d} {s}", .{
+            k.ended,
+            if (k.failure) |f| @tagName(f.name) else "-",
+        })) else "";
+        must(c.told.append(c.a, must(std.mem.concat(c.a, u8, &.{ told, left }))));
     }
 
-    pub fn step(c: *Core, _: Allocator, comptime op: M.Operation, call: R.Call(op), last: ?M.Last(op)) M.Next(op) {
+    pub fn step(c: *Core, _: Allocator, comptime op: M.Operation, call: R.StepCall(op), last: ?M.Last(op)) M.Next(op) {
         c.note(op, last);
+        if (comptime M.KeptOf(op) != void) {
+            if (last != null) call.kept.ended += 1;
+        }
         switch (op) {
             .@"Op.Save" => {
                 const request = call.request.?;
@@ -81,9 +91,9 @@ const Core = struct {
                             return .{ .@"Disk.Scan" = {} };
                         },
                         // Count what a clash left behind, and fail after.
-                        .failure => |err| return c.countThenFail(op, call.id, err),
+                        .failure => |err| return countThenFail(op, call, err),
                     },
-                    .@"Disk.Scan" => |ended| return c.counted(op, call.id, ended),
+                    .@"Disk.Scan" => |ended| return c.counted(op, call, ended),
                 }
             },
             .@"Op.Pull" => {
@@ -92,33 +102,34 @@ const Core = struct {
                     .@"Net.Fetch" => |ended| switch (ended) {
                         .result => .{ .@"Disk.Scan" = {} },
                         // Cancelled or failed: count what is there, and fail after.
-                        .failure => |err| c.countThenFail(op, call.id, err),
+                        .failure => |err| countThenFail(op, call, err),
                     },
-                    .@"Disk.Scan" => |ended| c.counted(op, call.id, ended),
+                    .@"Disk.Scan" => |ended| c.counted(op, call, ended),
                 };
             },
             .@"Op.Peek" => {
                 const l = last orelse return .{ .@"Disk.Scan" = {} };
                 return switch (l) {
-                    .@"Disk.Scan" => |ended| c.counted(op, call.id, ended),
+                    .@"Disk.Scan" => |ended| c.counted(op, call, ended),
                 };
             },
         }
     }
 
-    /// Keeps `err` for the call, and asks to count the files.
-    fn countThenFail(c: *Core, comptime op: M.Operation, id: u64, err: R.OpError) M.Next(op) {
-        must(c.failures.put(c.a, id, .{ .name = err.name, .cause = must(c.a.dupe(u8, err.cause)) }));
+    /// Keeps `err` on the call, its cause copied with the call's `keep`, and asks to count the files.
+    fn countThenFail(comptime op: M.Operation, call: R.StepCall(op), err: R.OpError) M.Next(op) {
+        call.kept.failure = .{ .name = err.name, .cause = must(call.keep.dupe(u8, err.cause)) };
         return .{ .@"Disk.Scan" = {} };
     }
 
-    /// The files were counted: done, or failed with the error an earlier step left.
-    fn counted(c: *Core, comptime op: M.Operation, id: u64, ended: M.Ended(.@"Disk.Scan")) M.Next(op) {
+    /// The files were counted: done, or failed with the error an earlier step left, if the call
+    /// keeps one.
+    fn counted(c: *Core, comptime op: M.Operation, call: R.StepCall(op), ended: M.Ended(.@"Disk.Scan")) M.Next(op) {
         switch (ended) {
             .result => |count| c.files = count.files,
             .failure => |err| return .{ .fail = err },
         }
-        if (c.failures.fetchRemove(id)) |kept| return .{ .fail = kept.value };
+        if (comptime M.KeptOf(op) != void) if (call.kept.failure) |failure| return .{ .fail = failure };
         return .done;
     }
 
@@ -209,13 +220,85 @@ test "the types of a step are built from the effects an operation lists" {
     try expect(comptime std.mem.indexOfScalar(type, M.crossing, machines.Paths) != null);
 }
 
+test "an operation names what its calls keep, which only step writes" {
+    const Left = machines.steps.Left;
+    try expectEqual(Left, M.KeptOf(.@"Op.Save"));
+    try expectEqual(void, M.KeptOf(.@"Op.Peek"));
+    try expectEqual(*Left, @FieldType(R.StepCall(.@"Op.Save"), "kept"));
+    try expectEqual(Allocator, @FieldType(R.StepCall(.@"Op.Save"), "keep"));
+    try expectEqual(?*const Left, @FieldType(R.Call(.@"Op.Save"), "kept"));
+    try expectEqual(?*const void, @FieldType(R.Call(.@"Op.Peek"), "kept"));
+    // It stays in the core.
+    try expect(comptime std.mem.indexOfScalar(type, M.crossing, Left) == null);
+    // A case of the effects of one operation is the machine's `Effect` it names.
+    try expectEqual(M.Effect.@"Disk.Scan", M.effectOf(.@"Op.Pull", .@"Disk.Scan"));
+    try expectEqual(M.Effect.@"Disk.Seal", M.effectOf(.@"Op.Save", .@"Disk.Seal"));
+}
+
+test "a call keeps a value between its steps, which goes with the call" {
+    const s = try Session.create();
+    defer s.destroy();
+    // Done: the save keeps count of its steps, and `doing` reads it.
+    _ = s.rt.send(.save, .{}, null);
+    _ = s.ok(1, .{ .@"Disk.Clear" = {} });
+    var ev = try shown(s.ok(1, .{ .@"Disk.Write" = {} }));
+    try expectEqualStrings("Op.Save: Disk.Seal after 2", ev.blocking().?.doing);
+    try expectEqual(.@"Disk.Seal", ev.blocking().?.effect.?);
+    _ = s.ok(1, .{ .@"Disk.Seal" = .{ .id = "s1" } });
+    ev = try shown(s.ok(1, .{ .@"Disk.Scan" = .{ .files = 2 } }));
+    try expectEqual(.Home, ev.view);
+    // Failed: the error of the seal, kept with a cause copied with `keep`, fails the save after the count.
+    _ = s.rt.send(.save, .{}, null);
+    _ = s.ok(2, .{ .@"Disk.Clear" = {} });
+    _ = s.ok(2, .{ .@"Disk.Write" = {} });
+    var cause = "clash in a.txt".*;
+    _ = s.fail(2, .@"Disk.Clash", &cause);
+    @memset(&cause, 'x');
+    ev = try shown(s.ok(2, .{ .@"Disk.Scan" = .{ .files = 1 } }));
+    try expectEqual(.@"Disk.Clash", ev.@"error".?.name);
+    try expectEqualStrings("clash in a.txt", ev.@"error".?.cause);
+    _ = s.rt.send(.close, {}, null);
+    // A new call starts with `.{}`.
+    ev = try shown(s.rt.send(.save, .{}, null));
+    try expectEqualStrings("Op.Save: Disk.Clear after 0", ev.blocking().?.doing);
+    _ = s.ok(3, .{ .@"Disk.Clear" = {} });
+    // The runtime lets go of a call in flight with what it kept: the test's allocator sees no leak.
+}
+
+test "a call a newer one replaced is told with what it kept, which goes when its effect ends" {
+    const s = try Session.create();
+    defer s.destroy();
+    _ = s.rt.send(.pull, .{ .path = "a" }, null);
+    _ = s.fail(1, .@"Disk.Clash", "fetch");
+    try expectStrings(&.{"1 Disk.Scan"}, s.asked());
+    // The newer pull replaces it: `applyError` sees what it kept.
+    _ = s.rt.send(.pull, .{ .path = "a" }, null);
+    try expectStrings(&.{"Op.Pull 1 Superseded kept 1 Disk.Clash"}, s.core.told.items);
+    try expect(s.rt.awaits(1));
+    _ = s.ok(1, .{ .@"Disk.Scan" = .{ .files = 2 } });
+    try expectStrings(&.{"2 Net.Fetch"}, s.asked());
+    // The newer call keeps its own, from `.{}`.
+    const ev = try shown(s.ok(2, .{ .@"Net.Fetch" = {} }));
+    try expectEqualStrings("Op.Pull: Disk.Scan after 1", ev.running[0].doing);
+    _ = s.ok(2, .{ .@"Disk.Scan" = .{ .files = 3 } });
+    try expectEqual(3, s.core.files);
+    // A call replaced while it waited for its first step kept `.{}`, and goes at once.
+    _ = s.rt.send(.pull, .{ .path = "a" }, null);
+    _ = s.rt.send(.pull, .{ .path = "a" }, null);
+    try expectEqual(.waiting, s.rt.turnOf(4).?);
+    _ = s.rt.send(.pull, .{ .path = "a" }, null);
+    try expectEqualStrings("Op.Pull 4 Superseded kept 0 -", s.core.told.items[2]);
+    try expectEqual(null, s.rt.turnOf(4));
+    // The runtime lets go of the replaced call 3 and the waiting call 5 with what they kept.
+}
+
 test "a call asks for one effect at a time, in the order the app core says" {
     const s = try Session.create();
     defer s.destroy();
     var ev = try shown(s.rt.send(.save, .{ .path = "a" }, null));
     try expectStrings(&.{"1 Disk.Clear"}, s.asked());
     try expectEqual(.@"Disk.Clear", ev.blocking().?.effect.?);
-    try expectEqualStrings("Op.Save: Disk.Clear", ev.blocking().?.doing);
+    try expectEqualStrings("Op.Save: Disk.Clear after 0", ev.blocking().?.doing);
     ev = try shown(s.ok(1, .{ .@"Disk.Clear" = {} }));
     try expectStrings(&.{"1 Disk.Write"}, s.asked());
     // The request of the effect comes from that of the call, which `prepare` made once.
@@ -223,7 +306,8 @@ test "a call asks for one effect at a time, in the order the app core says" {
     try expectEqualStrings("b.txt", write.effect.?.@"Disk.Write".paths[1]);
     try expectEqualStrings("fix", write.request.@"Op.Save".note);
     try expectEqualStrings("a", write.subject.?.path);
-    try expectEqualStrings("Op.Save: Disk.Write", ev.blocking().?.doing);
+    // `doing` reads what the call kept: one step ended.
+    try expectEqualStrings("Op.Save: Disk.Write after 1", ev.blocking().?.doing);
     _ = s.ok(1, .{ .@"Disk.Write" = {} });
     try expectStrings(&.{"1 Disk.Seal"}, s.asked());
     try expectEqualStrings("fix", s.rt.request(1).?.effect.?.@"Disk.Seal".note);
@@ -319,7 +403,7 @@ test "a call whose subject equals that of a begun call waits for it, and one of 
     var ev = try shown(s.rt.send(.save, .{ .path = "a" }, null));
     try expectEqual(0, s.asked().len);
     try expectEqual(null, ev.blocking().?.effect);
-    try expectEqualStrings("Op.Save: waiting", ev.blocking().?.doing);
+    try expectEqualStrings("Op.Save: waiting after 0", ev.blocking().?.doing);
     try expectEqual(.waiting, s.rt.turnOf(3).?);
     try expectEqual(.waiting, s.rt.turnOf(4).?);
     try expectEqual(.not_available, s.ok(4, .{ .@"Disk.Clear" = {} }).rejected.reason);

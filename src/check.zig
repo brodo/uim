@@ -7,8 +7,9 @@
 //! 1. The parts fit: names are defined once, an action has one payload type,
 //!    the conditions the machine names exist, the fields of a form may each be
 //!    left out, `then` follows an operation, a view can be left, a
-//!    `requires` leads to a view, an operation lists only effects the
-//!    machine has, and some operation lists every effect.
+//!    `requires` leads to a view, what a call keeps is a struct whose every
+//!    field has a default, an operation lists only effects the machine has,
+//!    and some operation lists every effect.
 //! 2. Every view, route and operation can be reached from `start` or a task.
 //! 3. A detached operation doesn't continue with a blocking or detached one,
 //!    and its error routes don't close a view.
@@ -186,6 +187,16 @@ fn Checker(comptime Context: type) type {
                         "it has a subject, but the machine names no subject type",
                         .{},
                     );
+                if (o.keeps) |K| {
+                    const at = "operations." ++ @tagName(o.name) ++ ".keeps";
+                    if (@typeInfo(K) != .@"struct") return say(at, "what a call keeps is a struct", .{});
+                    const s = @typeInfo(K).@"struct";
+                    for (s.field_names, s.field_attrs) |name, attr| if (attr.default_value_ptr == null) return say(
+                        at ++ "." ++ name,
+                        "a field of what a call keeps needs a default: a call starts with .{{}}",
+                        .{},
+                    );
+                }
             }
             return effects(d);
         }

@@ -13,7 +13,8 @@ The API of each part is described at the top of its file and on its declarations
 - `src/compile.zig`: `Compiled(machine)`, the enums, unions and tables the rest runs a machine
   on, the type of each case (`M.RequestOf(effect)`, `M.OpRequestOf(op)`, `M.ViewModelOf(view)`,
   …), the types of a step of an operation, built from the effects it lists (`M.Last(op)`,
-  `M.Next(op)`, …), the actions that can reach an operation, each with its payload
+  `M.Next(op)`, `M.effectOf(op, e)`, …), what a call of it keeps between its steps
+  (`M.KeptOf(op)`), the actions that can reach an operation, each with its payload
   (`M.ActionOf(op)`), the one payload type of an action (`M.PayloadOf(action)`), the form of a
   view (`M.formOf(view)`) and the machine's texts (`M.texts`)
 - `src/check.zig`: The checks Zig's compiler doesn't make, run at compile time, which actions
@@ -21,7 +22,8 @@ The API of each part is described at the top of its file and on its declarations
   can write through where it only reads (`check.appCore`)
 - `src/machine.zig`: The tables a machine compiles into
 - `src/runtime.zig`: `Runtime(M)`, which runs each operation as a call of steps the app core
-  orders, one effect at a time, the calls of one subject one after the other, and
+  orders, one effect at a time, each with what it keeps between its steps, the calls of one
+  subject one after the other, and
   `App.of(&impl)` for the hooks of an app core, each called with the types of the operation,
   view, list or form it is for, the hooks that only read on a `*const` app core
 - `src/typed.zig`: Copying, comparing and picking values of a machine's types

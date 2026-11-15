@@ -122,7 +122,13 @@ fn World(comptime M: type) type {
         /// then done with its result, unless `refuse` fails it; a failed
         /// effect fails the operation. One that is pure, or lists no
         /// effect, is done at once, unless `refuse` fails it.
-        pub fn step(w: *Self, _: Allocator, comptime op: M.Operation, call: R.Call(op), last: ?M.Last(op)) M.Next(op) {
+        pub fn step(
+            w: *Self,
+            _: Allocator,
+            comptime op: M.Operation,
+            call: R.StepCall(op),
+            last: ?M.Last(op),
+        ) M.Next(op) {
             const effects = comptime uim.compile.tagNames(M.EffectOf(op));
             const l = last orelse {
                 const pure = std.mem.indexOfScalar(M.Operation, w.pure, op) != null;

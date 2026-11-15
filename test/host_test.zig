@@ -45,7 +45,7 @@ const Core = struct {
 
     /// The one effect of the operation, with the call's request, then done with its result, or
     /// failed with its error.
-    pub fn step(c: *Core, _: Allocator, comptime op: g.Operation, call: Rt.Call(op), last: ?g.Last(op)) g.Next(op) {
+    pub fn step(c: *Core, _: Allocator, comptime op: g.Operation, call: Rt.StepCall(op), last: ?g.Last(op)) g.Next(op) {
         const effect = comptime uim.compile.tagNames(g.EffectOf(op))[0];
         const l = last orelse return @unionInit(g.Next(op), effect, call.request.?);
         switch (@field(l, effect)) {

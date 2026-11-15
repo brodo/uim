@@ -70,7 +70,13 @@ fn Core(comptime M: type) type {
 
         /// An operation asks for the one effect it lists, if any, and is
         /// done with its result, or fails with its error.
-        pub fn step(c: *Self, _: Allocator, comptime op: M.Operation, _: Rt.Call(op), last: ?M.Last(op)) M.Next(op) {
+        pub fn step(
+            c: *Self,
+            _: Allocator,
+            comptime op: M.Operation,
+            _: Rt.StepCall(op),
+            last: ?M.Last(op),
+        ) M.Next(op) {
             const effects = comptime uim.compile.tagNames(M.EffectOf(op));
             const l = last orelse {
                 if (comptime effects.len != 0) return @unionInit(M.Next(op), effects[0], {});
@@ -444,7 +450,7 @@ const Tallies = struct {
         t: *Tallies,
         _: Allocator,
         comptime op: U.M.Operation,
-        _: Rt.Call(op),
+        _: Rt.StepCall(op),
         last: ?U.M.Last(op),
     ) U.M.Next(op) {
         const l = last orelse return .{ .Bump = {} };
@@ -523,7 +529,13 @@ const Folders = struct {
         return .{ .path = target.path orelse "home" };
     }
 
-    pub fn step(_: *Folders, _: Allocator, comptime op: F.Operation, call: Rt.Call(op), last: ?F.Last(op)) F.Next(op) {
+    pub fn step(
+        _: *Folders,
+        _: Allocator,
+        comptime op: F.Operation,
+        call: Rt.StepCall(op),
+        last: ?F.Last(op),
+    ) F.Next(op) {
         const effects = comptime uim.compile.tagNames(F.EffectOf(op));
         const l = last orelse return ask(op, call, effects[0]);
         switch (l) {
@@ -538,7 +550,7 @@ const Folders = struct {
         }
     }
 
-    fn ask(comptime op: F.Operation, call: Rt.Call(op), comptime effect: []const u8) F.Next(op) {
+    fn ask(comptime op: F.Operation, call: Rt.StepCall(op), comptime effect: []const u8) F.Next(op) {
         const request: F.RequestOf(@field(F.Effect, effect)) = switch (@field(F.Effect, effect)) {
             .@"Disk.Write" => .{ .paths = call.request.?.paths },
             .@"Disk.Seal" => .{ .note = call.request.?.note },
