@@ -238,6 +238,77 @@ pub const plain = struct {
     pub const conditions = struct {};
 };
 
+/// Six doors, each with six actions: one opens the next door, the others go
+/// back to the first. The third door opens through a gate that holds while
+/// `$.ok` does. Behind the sixth is a vault with an operation that can fail.
+pub const locks = struct {
+    const Name = uim.def.Name;
+
+    /// A door whose action `right` goes `to`, and whose other actions go home.
+    fn door(
+        comptime name: Name,
+        comptime kind: uim.def.Kind,
+        comptime right: Name,
+        comptime to: uim.def.Target,
+    ) uim.def.View {
+        var actions: []const uim.def.Action = &.{};
+        inline for (.{ .a, .b, .c, .d, .e, .f }) |action| {
+            const do: uim.def.Target = if (action == right) to else .home;
+            actions = actions ++ [_]uim.def.Action{.{ .name = action, .do = do }};
+        }
+        return .{ .name = name, .kind = kind, .actions = actions };
+    }
+
+    pub const machine: uim.Machine = .{
+        .start = .to(.Door1),
+        .state = State,
+        .other_errors = &.{ .Sometimes, .Rarely },
+        .conditions = conditions,
+        .errors = &.{.{ .name = .any, .do = .to(.Err) }},
+        .views = &.{
+            door(.Door1, .main, .c, .to(.Door2)),
+            door(.Door2, .dialog, .f, .to(.Door3)),
+            door(.Door3, .dialog, .a, .to(.Gate)),
+            door(.Door4, .dialog, .e, .to(.Door5)),
+            door(.Door5, .dialog, .b, .to(.Door6)),
+            door(.Door6, .dialog, .d, .to(.Vault)),
+            .{
+                .name = .Vault,
+                .kind = .dialog,
+                .actions = &.{
+                    .{ .name = .open, .do = .to(.@"Op.Open") },
+                    .{ .name = .close, .do = .home },
+                },
+            },
+            .{
+                .name = .Err,
+                .kind = .dialog,
+                .actions = &.{.{ .name = .close, .do = .back }},
+            },
+        },
+        .routes = &.{
+            .{ .name = .Gate, .cases = &.{.{ .when = .ok, .do = .to(.Door4) }}, .otherwise = .home },
+        },
+        .operations = &.{
+            .{
+                .name = .@"Op.Open",
+                .then = .stay,
+                .errors = &.{.{ .name = .Sometimes, .do = .stay }},
+                .effects = &.{.Open},
+            },
+        },
+        .effects = &.{.{ .name = .Open }},
+    };
+
+    pub const M = uim.Compiled(machine);
+
+    pub const conditions = struct {
+        pub fn ok(s: *const State) bool {
+            return s.ok;
+        }
+    };
+};
+
 /// A machine whose view model and result hold an `i128`, which has no C
 /// layout. It runs on the runtime and in the simulator; only the C ABI and
 /// the header ask for a C layout, and refuse it.

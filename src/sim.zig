@@ -28,6 +28,23 @@
 //!         defer short.deinit();
 //!         std.debug.print("{f}\n", .{short});
 //!     }
+//!
+//! A random session (`simulate`) starts at the first view. An exploration
+//! (`explore`) counts the machine's points (`Point`, `points`): a view
+//! shown, an action a view accepts sent there, a case of a route or its
+//! `otherwise` taken, an effect asked for and ended either way, a call of an
+//! operation ended, an error route taken, a task started, a notification
+//! sent. The runtime's `probe` tells it the routes, the error routes and the
+//! calls that ended. The steps up to the message that first reached a point
+//! are its prefix. Each round replays a prefix on a fresh core, chosen by
+//! weight, and goes on with random messages that prefer what was never done;
+//! a prefix that replays differently is a violation. `explore` returns the
+//! violation, if any, and a `Coverage`: the points reached, each with its
+//! prefix, and those not reached.
+//!
+//!     const found = try S.explore(gpa, &maker, 1, .{ .rounds = 2000, .messages = 20 });
+//!     defer found.coverage.deinit();
+//!     for (found.coverage.missed) |p| std.debug.print("{f}\n", .{p});
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -151,6 +168,250 @@ pub fn Simulation(comptime M: type) type {
             step: Step,
             defers: []const bool = &.{},
         };
+
+        // ---- points ----
+
+        /// One thing of the machine's tables that happened in a session.
+        pub const Point = union(enum) {
+            /// The view was shown.
+            view: M.View,
+            /// An action the view accepts was sent there while available.
+            action: struct { view: M.View, action: M.Action },
+            /// A case of a route was taken, by its place among the route's cases.
+            case: struct { route: M.Route, case: m.Index },
+            /// The `otherwise` of a route was taken.
+            otherwise: M.Route,
+            /// The effect was asked for.
+            asked: M.Effect,
+            /// The effect ended with a result.
+            result: M.Effect,
+            /// The effect ended with an error.
+            failed: M.Effect,
+            /// A call of the operation ended without an error.
+            ended: M.Operation,
+            /// The operation took its own error route of the error, null for its route of any error.
+            op_error: struct { op: M.Operation, @"error": ?M.Error },
+            /// An operation took the machine's error route of the error, null for its route of any error.
+            machine_error: ?M.Error,
+            /// The task was started.
+            task: M.Task,
+            /// A notification of the kind was sent.
+            notification: M.NotificationKind,
+
+            /// The point as a Zig literal, the way a test lists it.
+            pub fn format(p: Point, w: *std.Io.Writer) std.Io.Writer.Error!void {
+                switch (p) {
+                    .view => |v| try w.print(".{{ .view = .{f} }}", .{id(v)}),
+                    .action => |x| try w.print(".{{ .action = .{{ .view = .{f}, .action = .{f} }} }}", .{
+                        id(x.view),
+                        id(x.action),
+                    }),
+                    .case => |x| try w.print(".{{ .case = .{{ .route = .{f}, .case = {d} }} }}", .{
+                        id(x.route),
+                        x.case,
+                    }),
+                    .otherwise => |r| try w.print(".{{ .otherwise = .{f} }}", .{id(r)}),
+                    .asked => |e| try w.print(".{{ .asked = .{f} }}", .{id(e)}),
+                    .result => |e| try w.print(".{{ .result = .{f} }}", .{id(e)}),
+                    .failed => |e| try w.print(".{{ .failed = .{f} }}", .{id(e)}),
+                    .ended => |o| try w.print(".{{ .ended = .{f} }}", .{id(o)}),
+                    .op_error => |x| if (x.@"error") |e|
+                        try w.print(".{{ .op_error = .{{ .op = .{f}, .@\"error\" = .{f} }} }}", .{ id(x.op), id(e) })
+                    else
+                        try w.print(".{{ .op_error = .{{ .op = .{f}, .@\"error\" = null }} }}", .{id(x.op)}),
+                    .machine_error => |x| if (x) |e|
+                        try w.print(".{{ .machine_error = .{f} }}", .{id(e)})
+                    else
+                        try w.writeAll(".{ .machine_error = null }"),
+                    .task => |t| try w.print(".{{ .task = .{f} }}", .{id(t)}),
+                    .notification => |k| try w.print(".{{ .notification = .{f} }}", .{id(k)}),
+                }
+            }
+
+            fn id(tag: anytype) std.zig.FormatId {
+                return std.zig.fmtIdP(@tagName(tag));
+            }
+        };
+
+        /// Where each kind of point begins in `points`, and how many there are.
+        const Layout = struct {
+            action: [tables.views.len]usize,
+            case: [tables.routes.len]usize,
+            otherwise: usize,
+            asked: usize,
+            result: usize,
+            failed: usize,
+            ended: usize,
+            op_error: [tables.operations.len]usize,
+            machine_error: usize,
+            task: usize,
+            notification: usize,
+            len: usize,
+        };
+
+        const effect_count = @typeInfo(M.Effect).@"enum".field_names.len;
+        const error_count = @typeInfo(M.Error).@"enum".field_names.len;
+        const notification_count = @typeInfo(M.NotificationKind).@"enum".field_names.len;
+
+        /// The errors `routes` routes, each once, in their order: an index of
+        /// `M.Error`, or null for any error. A route of an error named before
+        /// is never taken.
+        fn routedErrors(comptime routes: []const m.ErrorRoute) []const ?m.Index {
+            comptime {
+                var out: []const ?m.Index = &.{};
+                for (routes) |r| {
+                    const seen = for (out) |e| {
+                        if (e == r.@"error") break true;
+                    } else false;
+                    if (!seen) out = out ++ [_]?m.Index{r.@"error"};
+                }
+                return out;
+            }
+        }
+
+        /// The errors each operation routes itself.
+        const op_routed: [tables.operations.len][]const ?m.Index = blk: {
+            var out: [tables.operations.len][]const ?m.Index = undefined;
+            for (tables.operations, 0..) |op, i| out[i] = routedErrors(op.errors);
+            break :blk out;
+        };
+        const machine_routed = routedErrors(tables.errors);
+
+        const layout: Layout = blk: {
+            @setEvalBranchQuota(100_000);
+            var l: Layout = undefined;
+            var at: usize = tables.views.len;
+            for (tables.views, 0..) |v, i| {
+                l.action[i] = at;
+                at += v.accepts.len;
+            }
+            for (tables.routes, 0..) |r, i| {
+                l.case[i] = at;
+                at += r.cases.len;
+            }
+            l.otherwise = at;
+            at += tables.routes.len;
+            l.asked = at;
+            at += effect_count;
+            l.result = at;
+            at += effect_count;
+            l.failed = at;
+            at += effect_count;
+            l.ended = at;
+            at += tables.operations.len;
+            for (op_routed, 0..) |routed, i| {
+                l.op_error[i] = at;
+                at += routed.len;
+            }
+            l.machine_error = at;
+            at += machine_routed.len;
+            l.task = at;
+            at += tables.tasks.len;
+            l.notification = at;
+            at += notification_count;
+            l.len = at;
+            break :blk l;
+        };
+
+        /// Every point of the machine, built at compile time from its tables:
+        /// the views, the actions each accepts, the cases and the `otherwise`
+        /// of each route, each effect asked for and ended either way, each
+        /// operation ended and each error route it can take, each of the
+        /// machine's error routes, the tasks and the kinds of notification.
+        pub const points: [layout.len]Point = blk: {
+            @setEvalBranchQuota(1_000_000);
+            var out: [layout.len]Point = undefined;
+            for (tables.views, 0..) |v, i| {
+                const view: M.View = @fromBackingInt(i);
+                out[i] = .{ .view = view };
+                for (v.accepts, 0..) |info, k| {
+                    const action: M.Action = @fromBackingInt(info.def.action);
+                    out[layout.action[i] + k] = .{ .action = .{ .view = view, .action = action } };
+                }
+            }
+            for (tables.routes, 0..) |r, i| {
+                const route: M.Route = @fromBackingInt(i);
+                for (0..r.cases.len) |k| out[layout.case[i] + k] = .{ .case = .{ .route = route, .case = k } };
+                out[layout.otherwise + i] = .{ .otherwise = route };
+            }
+            for (0..effect_count) |i| {
+                const effect: M.Effect = @fromBackingInt(i);
+                out[layout.asked + i] = .{ .asked = effect };
+                out[layout.result + i] = .{ .result = effect };
+                out[layout.failed + i] = .{ .failed = effect };
+            }
+            for (op_routed, 0..) |routed, i| {
+                const op: M.Operation = @fromBackingInt(i);
+                out[layout.ended + i] = .{ .ended = op };
+                for (routed, 0..) |e, k|
+                    out[layout.op_error[i] + k] = .{ .op_error = .{ .op = op, .@"error" = errorOf(e) } };
+            }
+            for (machine_routed, 0..) |e, k| out[layout.machine_error + k] = .{ .machine_error = errorOf(e) };
+            for (0..tables.tasks.len) |i| out[layout.task + i] = .{ .task = @fromBackingInt(i) };
+            for (0..notification_count) |i| out[layout.notification + i] = .{ .notification = @fromBackingInt(i) };
+            break :blk out;
+        };
+
+        fn errorOf(e: ?m.Index) ?M.Error {
+            if (comptime error_count == 0) unreachable;
+            return if (e) |i| @fromBackingInt(@intCast(i)) else null;
+        }
+
+        /// The place of `p` in `points`, or null if the machine has no such point.
+        fn pointIndex(p: Point) ?usize {
+            switch (p) {
+                .view => |v| return @backingInt(v),
+                .action => |x| {
+                    for (viewOf(x.view).accepts, 0..) |info, k|
+                        if (info.def.action == @backingInt(x.action)) return layout.action[@backingInt(x.view)] + k;
+                    return null;
+                },
+                .case => |x| {
+                    if (comptime tables.routes.len == 0) unreachable;
+                    const r = @backingInt(x.route);
+                    if (x.case >= tables.routes[r].cases.len) return null;
+                    return layout.case[r] + x.case;
+                },
+                .otherwise => |r| return layout.otherwise + @backingInt(r),
+                .asked => |e| return layout.asked + @backingInt(e),
+                .result => |e| return layout.result + @backingInt(e),
+                .failed => |e| return layout.failed + @backingInt(e),
+                .ended => |o| return layout.ended + @backingInt(o),
+                .op_error => |x| {
+                    if (comptime !has_operations) unreachable;
+                    const o = @backingInt(x.op);
+                    for (op_routed[o], 0..) |e, k| if (errorOf(e) == x.@"error") return layout.op_error[o] + k;
+                    return null;
+                },
+                .machine_error => |x| {
+                    for (machine_routed, 0..) |e, k| if (errorOf(e) == x) return layout.machine_error + k;
+                    return null;
+                },
+                .task => |t| return layout.task + @backingInt(t),
+                .notification => |k| return layout.notification + @backingInt(k),
+            }
+        }
+
+        /// The point the runtime's probe was told of.
+        fn pointOf(way: Rt.Way) Point {
+            return switch (way) {
+                .case => |x| .{ .case = .{ .route = x.route, .case = x.case } },
+                .otherwise => |r| .{ .otherwise = r },
+                .op_error => |x| .{ .op_error = .{ .op = x.op, .@"error" = ownError(x.op, x.route) } },
+                .machine_error => |x| .{ .machine_error = machineError(x.route) },
+                .ended => |o| .{ .ended = o },
+            };
+        }
+
+        fn ownError(op: M.Operation, route: m.Index) ?M.Error {
+            if (comptime !has_operations) unreachable;
+            return errorOf(tables.operations[@backingInt(op)].errors[route].@"error");
+        }
+
+        fn machineError(route: m.Index) ?M.Error {
+            if (comptime tables.errors.len == 0) unreachable;
+            return errorOf(tables.errors[route].@"error");
+        }
 
         /// An invariant did not hold. `log` lists the messages sent so far,
         /// the last one last; `steps` holds them as replayable steps.
@@ -357,6 +618,9 @@ pub fn Simulation(comptime M: type) type {
             /// The recorded decisions, while replaying a step.
             replaying: ?[]const bool = null,
             problem: []const u8 = "",
+            /// The exploration this simulator runs a round of, which it tells
+            /// the points it reaches and asks what is left to reach.
+            explorer: ?*Explorer = null,
 
             /// A simulator for a runtime that has not been started. `rt` and
             /// what `world` points to must outlive it.
@@ -415,7 +679,126 @@ pub fn Simulation(comptime M: type) type {
 
             fn runInner(sim: *Simulator, steps: usize) Err!void {
                 _ = try sim.runStep(.start);
+                try sim.randomMessages(steps);
+                try sim.settle();
+            }
+
+            /// A round of an exploration: replays `prefix`, or starts the
+            /// session if there is none, sends up to `messages` random
+            /// messages and lets every request finish. Every step of the
+            /// prefix applies, and its last message reaches the point at
+            /// `target` in `points` again.
+            fn round(sim: *Simulator, prefix: ?[]const Recorded, target: ?usize, messages: usize) Error!?Violation {
+                sim.roundInner(prefix, target, messages) catch |e| switch (e) {
+                    error.Violation => return sim.takeViolation(),
+                    else => |other| return other,
+                };
+                return null;
+            }
+
+            fn roundInner(sim: *Simulator, prefix: ?[]const Recorded, target: ?usize, messages: usize) Err!void {
+                const differ = "two runs of the same seed differ at message {d}: ";
+                const steps = prefix orelse {
+                    _ = try sim.runStep(.start);
+                    return sim.continueRound(messages);
+                };
+                for (steps, 1..) |recorded, n| {
+                    sim.between();
+                    if (sim.finished) return sim.violate(differ ++ "the session finished before it", .{n});
+                    _ = sim.scratch.reset(.retain_capacity);
+                    sim.replaying = recorded.defers;
+                    if (!try sim.runStep(recorded.step))
+                        return sim.violate(differ ++ "its step did not apply when replayed", .{n});
+                }
+                sim.replaying = null;
+                if (target) |i| if (sim.explorer.?.first[i] != steps.len)
+                    return sim.violate(differ ++ "replayed, it did not reach {f}", .{ steps.len, points[i] });
+                return sim.continueRound(messages);
+            }
+
+            fn continueRound(sim: *Simulator, messages: usize) Err!void {
+                try sim.randomMessages(messages);
+                try sim.settle();
+            }
+
+            /// No message runs: what happens now is not counted as a point.
+            fn between(sim: *Simulator) void {
+                if (sim.explorer) |ex| ex.now = 0;
+            }
+
+            /// In an exploration, is the effect `request` waits for one to
+            /// fail: it never ended with an error, or never with one that an
+            /// error route of its operation or of the machine names, or never
+            /// with one that a route of any error takes?
+            fn unfailed(sim: *const Simulator, request: *const Request) bool {
+                if (comptime !has_operations) return false;
+                const ex = sim.explorer orelse return false;
+                const effect = request.waitsFor().?;
+                if (!ex.reached(.{ .failed = effect })) return true;
+                const own = tables.operations[@backingInt(request.call.op)].errors;
+                var any = false;
+                for ([_][]const m.ErrorRoute{ own, tables.errors }) |routes| for (routes) |route| {
+                    const index = route.@"error" orelse {
+                        any = true;
+                        continue;
+                    };
+                    const name: M.Error = @fromBackingInt(@intCast(index));
+                    if (reportable(name) and !ex.tried[Explorer.tryIndex(effect, name)]) return true;
+                };
+                if (!any) return false;
+                var others = false;
+                for (std.enums.values(M.Error)) |name| {
+                    if (!reportable(name) or name == .Internal) continue;
+                    if (named(own, name) or named(tables.errors, name)) continue;
+                    if (ex.tried[Explorer.tryIndex(effect, name)]) return false;
+                    others = true;
+                }
+                return others;
+            }
+
+            fn named(routes: []const m.ErrorRoute, name: M.Error) bool {
+                for (routes) |route| if (route.@"error" == @backingInt(name)) return true;
+                return false;
+            }
+
+            /// In an exploration, the place in `held` of an effect to fail, if one is held.
+            fn heldUnfailed(sim: *const Simulator) ?usize {
+                if (sim.explorer == null) return null;
+                for (sim.held.items, 0..) |h, i| if (sim.unfailed(h.request)) return i;
+                return null;
+            }
+
+            /// In an exploration, does the top view have an available action never sent there?
+            fn unsentAvailable(sim: *Simulator) Err!bool {
+                const ex = sim.explorer orelse return false;
+                const view = (sim.rt.top() orelse return false).view;
+                for (sim.rt.availableActions()) |action| {
+                    if (!ex.reached(.{ .action = .{ .view = view, .action = action } })) return true;
+                }
+                return false;
+            }
+
+            /// Counts `p` as reached by the message that runs, in an exploration.
+            fn reach(sim: *Simulator, p: Point) void {
+                if (sim.explorer) |ex| ex.reach(p);
+            }
+
+            /// An effect ended with `outcome`.
+            fn effectEnded(sim: *Simulator, effect: M.Effect, outcome: Outcome) void {
+                const ex = sim.explorer orelse return;
+                switch (outcome) {
+                    .result => ex.reach(.{ .result = effect }),
+                    .failure => |e| {
+                        ex.reach(.{ .failed = effect });
+                        ex.tried[Explorer.tryIndex(effect, e.name)] = true;
+                    },
+                }
+            }
+
+            /// Sends up to `steps` random messages.
+            fn randomMessages(sim: *Simulator, steps: usize) Err!void {
                 for (0..steps) |_| {
+                    sim.between();
                     if (sim.finished) break;
                     _ = sim.scratch.reset(.retain_capacity);
                     var left = try sim.weights();
@@ -432,7 +815,6 @@ pub fn Simulation(comptime M: type) type {
                         left[index] = 0; // nothing to do of that kind right now
                     }
                 }
-                try sim.settle();
             }
 
             fn replayInner(sim: *Simulator, steps: []const Recorded) Err!void {
@@ -450,10 +832,12 @@ pub fn Simulation(comptime M: type) type {
             /// Afterwards nothing may be running.
             fn settle(sim: *Simulator) Err!void {
                 for (0..1000) |_| {
+                    sim.between();
                     if (sim.held.items.len == 0 or sim.finished) break;
                     _ = sim.scratch.reset(.retain_capacity);
                     _ = try sim.finish(sim.refOf(0));
                 }
+                sim.between();
                 if (sim.finished) return;
                 const shown = try sim.shownNow();
                 if (shown == null or shown.?.running.len != 0) {
@@ -473,13 +857,16 @@ pub fn Simulation(comptime M: type) type {
             fn weights(sim: *Simulator) Err![@typeInfo(Choice).@"enum".field_names.len]u32 {
                 const held: u32 = @intFromBool(sim.held.items.len != 0);
                 const in_flight: u32 = @intFromBool((try sim.flying()).len != 0);
+                // In an exploration, what was never done comes first.
+                const unsent: u32 = @intFromBool(try sim.unsentAvailable());
+                const to_fail: u32 = @intFromBool(sim.heldUnfailed() != null);
                 var out: [@typeInfo(Choice).@"enum".field_names.len]u32 = undefined;
                 for (&out, 0..) |*w, i| w.* = switch (@as(Choice, @fromBackingInt(@intCast(i)))) {
-                    .send => 10,
+                    .send => 10 + 30 * unsent,
                     .edit => 4,
                     .misuse => 1,
                     .finish => 6 * held,
-                    .fail => 2 * held,
+                    .fail => 2 * held + 20 * to_fail,
                     .progress => in_flight,
                     .cancel => in_flight,
                     .task => @intFromBool(has_tasks),
@@ -496,7 +883,7 @@ pub fn Simulation(comptime M: type) type {
                     .edit => return sim.pickEdit(),
                     .misuse => return sim.pickMisuse(),
                     .finish => return sim.finish(sim.refOf(r.uintLessThan(usize, sim.held.items.len))),
-                    .fail => return sim.pickFail(r.uintLessThan(usize, sim.held.items.len)),
+                    .fail => return sim.pickFail(sim.heldUnfailed() orelse r.uintLessThan(usize, sim.held.items.len)),
                     .progress => {
                         const index = sim.choose(usize, try sim.flying());
                         return sim.progress(sim.refOf(index), r.int(u32));
@@ -565,15 +952,20 @@ pub fn Simulation(comptime M: type) type {
                 const a = sim.record.allocator();
                 sim.defers = .empty;
                 try sim.steps.append(a, .{ .step = typed.clone(a, step) });
+                if (sim.explorer) |ex| ex.now = @intCast(sim.steps.items.len);
             }
 
             /// Whether the effect that was just handed out stays in flight.
-            fn keepsInFlight(sim: *Simulator) Allocator.Error!bool {
+            /// In an exploration, an effect to fail stays, so it can be failed.
+            fn keepsInFlight(sim: *Simulator, request: *const Request) Allocator.Error!bool {
                 const held = if (sim.replaying) |recorded| blk: {
                     if (recorded.len == 0) break :blk false;
                     sim.replaying = recorded[1..];
                     break :blk recorded[0];
-                } else sim.random().float(f64) < sim.options.keepsInFlightchance;
+                } else if (sim.unfailed(request))
+                    true
+                else
+                    sim.random().float(f64) < sim.options.keepsInFlightchance;
                 try sim.defers.append(sim.record.allocator(), held);
                 sim.steps.items[sim.steps.items.len - 1].defers = sim.defers.items;
                 return held;
@@ -593,6 +985,7 @@ pub fn Simulation(comptime M: type) type {
                     var started: std.ArrayList(*Held) = .empty;
                     errdefer for (started.items) |h| sim.freeHeld(h);
                     for (sim.rt.takeStarted()) |r| {
+                        sim.reach(.{ .asked = r.waitsFor().? });
                         const h = try sim.hold(r);
                         started.append(sim.scratch.allocator(), h) catch |e| {
                             sim.freeHeld(h);
@@ -610,7 +1003,7 @@ pub fn Simulation(comptime M: type) type {
             /// at once. Returns the runtime's event, or null if the effect
             /// is held. Takes `h`.
             fn runRequest(sim: *Simulator, h: *Held) Err!?Event {
-                const held = sim.keepsInFlight() catch |e| {
+                const held = sim.keepsInFlight(h.request) catch |e| {
                     sim.freeHeld(h);
                     return e;
                 };
@@ -622,7 +1015,9 @@ pub fn Simulation(comptime M: type) type {
                     return null;
                 }
                 defer sim.freeHeld(h);
-                return sim.rt.resolve(h.request.call.id, try sim.execute(h));
+                const outcome = try sim.execute(h);
+                sim.effectEnded(h.request.waitsFor().?, outcome);
+                return sim.rt.resolve(h.request.call.id, outcome);
             }
 
             fn execute(sim: *Simulator, h: *Held) Allocator.Error!Outcome {
@@ -657,19 +1052,32 @@ pub fn Simulation(comptime M: type) type {
                 const a = sim.scratch.allocator();
                 const shown = try sim.shownNow() orelse return false;
                 const view = sim.rt.top().?.view;
+                // In an exploration, the actions never sent in this view come first, `quit` among them.
+                var fresh: std.ArrayList(M.Action) = .empty;
                 var actions: std.ArrayList(M.Action) = .empty;
                 for (shown.actions) |action| {
+                    if (sim.explorer) |ex| if (!ex.reached(.{ .action = .{ .view = view, .action = action } })) {
+                        try fresh.append(a, action);
+                        continue;
+                    };
                     if (findAction(view, action).?.do != .quit) try actions.append(a, action);
                 }
+                sim.shuffle(fresh.items);
+                for (fresh.items) |action| if (try sim.trySend(view, action, shown)) |sent| return sent;
                 sim.shuffle(actions.items);
                 for (actions.items[0..@min(5, actions.items.len)]) |action| {
-                    const payload = sim.payloadOf(action, findAction(view, action).?, shown) catch |e| switch (e) {
-                        error.NoValue => continue,
-                        else => |other| return other,
-                    };
-                    return sim.send(action, payload);
+                    if (try sim.trySend(view, action, shown)) |sent| return sent;
                 }
                 return false;
+            }
+
+            /// Sends `action` with a payload made for it; null if there is no value for it now.
+            fn trySend(sim: *Simulator, view: M.View, action: M.Action, shown: *const Shown) Err!?bool {
+                const payload = sim.payloadOf(action, findAction(view, action).?, shown) catch |e| switch (e) {
+                    error.NoValue => return null,
+                    else => |other| return other,
+                };
+                return try sim.send(action, payload);
             }
 
             fn pickEdit(sim: *Simulator) Err!bool {
@@ -776,6 +1184,19 @@ pub fn Simulation(comptime M: type) type {
                     if (std.mem.indexOfScalar(M.Error, names.items, name) != null) continue;
                     try others.append(a, name);
                 }
+                if (sim.explorer) |ex| {
+                    // In an exploration, an error the effect never ended with comes first: one
+                    // with a route of its own, then any other.
+                    const effect = sim.held.items[index].request.waitsFor().?;
+                    for ([_][]const M.Error{ names.items, others.items }) |list| {
+                        var untried: std.ArrayList(M.Error) = .empty;
+                        for (list) |name| {
+                            if (!ex.tried[Explorer.tryIndex(effect, name)]) try untried.append(a, name);
+                        }
+                        if (untried.items.len != 0)
+                            return sim.fail(sim.refOf(index), sim.choose(M.Error, untried.items));
+                    }
+                }
                 if (others.items.len != 0) try names.append(a, sim.choose(M.Error, others.items));
                 if (names.items.len == 0) return false;
                 return sim.fail(sim.refOf(index), sim.choose(M.Error, names.items));
@@ -814,6 +1235,7 @@ pub fn Simulation(comptime M: type) type {
                 const text = switch (payload) {
                     inline else => |case| try show(a, case),
                 };
+                if (reason == null) sim.reach(.{ .action = .{ .view = shown.view, .action = action } });
                 try sim.did(try a.print("send {t} {s}", .{ action, text }), ev, true);
                 if (reason) |why|
                     return sim.violate("{t} was available in {t} but rejected: {s}", .{ action, shown.view, why });
@@ -872,6 +1294,7 @@ pub fn Simulation(comptime M: type) type {
                 const outcome = try sim.execute(h);
                 const call = &h.request.call;
                 const effect = h.request.waitsFor().?;
+                sim.effectEnded(effect, outcome);
                 const what = switch (outcome) {
                     .result => try a.print("finish {t} {t} #{d}", .{ call.op, effect, call.id }),
                     .failure => |e| try a.print("finish {t} {t} #{d} with {t}", .{ call.op, effect, call.id, e.name }),
@@ -894,6 +1317,7 @@ pub fn Simulation(comptime M: type) type {
                 defer sim.freeHeld(h);
                 const call = &h.request.call;
                 const effect = h.request.waitsFor().?;
+                sim.effectEnded(effect, .{ .failure = err });
                 const what = try a.print("fail {t} {t} #{d} with {t}", .{ call.op, effect, call.id, err.name });
                 try sim.did(what, try sim.drive(sim.rt.resolve(call.id, .{ .failure = err })), true);
                 return true;
@@ -943,6 +1367,7 @@ pub fn Simulation(comptime M: type) type {
                     defer sim.freeHeld(h);
                     const cause = try a.print("{t} was cancelled", .{h.request.call.op});
                     const cancelled: Outcome = .{ .failure = .{ .name = .Cancelled, .cause = cause } };
+                    sim.effectEnded(h.request.waitsFor().?, cancelled);
                     break :blk try sim.drive(sim.rt.resolve(id, cancelled));
                 };
                 try sim.did(try a.print("cancel #{d}", .{id}), ev, true);
@@ -956,7 +1381,9 @@ pub fn Simulation(comptime M: type) type {
                 if (sim.rt.depth() == 0) return false;
                 try sim.begin(.{ .task = which });
                 const what = try sim.scratch.allocator().print("task {t}", .{which});
-                try sim.did(what, try sim.drive(sim.rt.startTask(which)), true);
+                const ev = try sim.drive(sim.rt.startTask(which));
+                if (ev != .rejected) sim.reach(.{ .task = which });
+                try sim.did(what, ev, true);
                 return true;
             }
 
@@ -973,6 +1400,7 @@ pub fn Simulation(comptime M: type) type {
                 try sim.begin(.{ .notify = seed });
                 const ev = try sim.drive(sim.rt.notify(notification));
                 const reason = try whyRejected(a, ev);
+                if (reason == null) sim.reach(.{ .notification = std.meta.activeTag(notification) });
                 try sim.did(try a.print("notify {s}", .{kind}), ev, true);
                 if (reason) |why| return sim.violate("the notification {s} was rejected: {s}", .{ kind, why });
                 return true;
@@ -1115,6 +1543,12 @@ pub fn Simulation(comptime M: type) type {
                     for (sim.last_stack.items) |view| try line.print(a, " {t}", .{view});
                 if (ev == .rejected) try line.print(a, ": {t} ({s})", .{ ev.rejected.reason, ev.rejected.detail });
                 try sim.trace.append(a, line.items);
+                if (sim.explorer) |ex| {
+                    const top_view: ?M.View = if (sim.finished) null else if (sim.rt.top()) |f| f.view else null;
+                    const available = if (top_view == null) &.{} else try a.dupe(M.Action, sim.rt.availableActions());
+                    while (ex.ends.items.len < sim.steps.items.len) try ex.ends.append(ex.gpa, .{});
+                    ex.ends.items[sim.steps.items.len - 1] = .{ .view = top_view, .available = available };
+                }
                 if (ev == .failed)
                     return sim.violate("the machine failed: {t} — {s}", .{ ev.failed.reason, ev.failed.cause });
                 if (check_after and ev != .finished) try sim.check(try sim.shownNow());
@@ -1140,6 +1574,7 @@ pub fn Simulation(comptime M: type) type {
             fn remember(sim: *Simulator, shown: *const Shown) Allocator.Error!void {
                 sim.last_stack.clearRetainingCapacity();
                 try sim.last_stack.appendSlice(sim.gpa, shown.stack);
+                for (shown.stack) |view| sim.reach(.{ .view = view });
             }
 
             fn liveState(sim: *Simulator) Rt.State {
@@ -1299,6 +1734,272 @@ pub fn Simulation(comptime M: type) type {
                 if (at < b.len) b[at] else "nothing",
             });
             return .{ .arena = arena, .seed = seed, .problem = problem, .log = log, .steps = &.{} };
+        }
+
+        /// How long an exploration runs.
+        pub const Budget = struct {
+            /// The most rounds it runs; it ends before when every point is reached.
+            rounds: usize,
+            /// How many random messages a round sends after its prefix.
+            messages: usize,
+        };
+
+        /// The points an exploration reached, each with its prefix, and those it did not.
+        pub const Coverage = struct {
+            /// Holds the prefixes and the lists.
+            arena: ArenaAllocator,
+            /// The points reached, in the order of `points`.
+            reached: []const Reached,
+            /// The points no round reached, in the order of `points`.
+            missed: []const Point,
+            /// How many rounds ran.
+            rounds: usize,
+
+            /// A point and its prefix: the steps that first reached it, its last
+            /// message the one that did, or the shortest that reached it since.
+            pub const Reached = struct {
+                point: Point,
+                prefix: []const Recorded,
+            };
+
+            pub fn deinit(c: Coverage) void {
+                c.arena.deinit();
+            }
+
+            /// Was `p` reached?
+            pub fn has(c: *const Coverage, p: Point) bool {
+                const i = pointIndex(p) orelse return false;
+                for (c.reached) |r| if (pointIndex(r.point) == i) return true;
+                return false;
+            }
+        };
+
+        /// What an exploration found: the violation, if an invariant did not
+        /// hold, and the coverage up to it.
+        pub const Explored = struct {
+            violation: ?Violation,
+            coverage: Coverage,
+
+            pub fn deinit(e: Explored) void {
+                if (e.violation) |v| v.deinit();
+                e.coverage.deinit();
+            }
+        };
+
+        /// An exploration: the corpus of prefixes, at most one per point, and
+        /// what the round that runs reached. The simulator and the runtime's
+        /// probe tell it the points.
+        const Explorer = struct {
+            gpa: Allocator,
+            /// Holds the prefixes.
+            corpus: ArenaAllocator,
+            /// Holds the tables below.
+            own: ArenaAllocator,
+            /// The prefix of each point of `points`, null for one no round reached.
+            prefixes: []?[]const Recorded,
+            /// Where each prefix ends.
+            last: []End,
+            /// How often each prefix was chosen and its round reached no new point.
+            fruitless: []u32,
+            /// For each point, the number of the message of this round that first
+            /// reached it, counted from 1; 0 for none.
+            first: []u32,
+            /// Where each message of this round ended; the simulator's record holds the actions.
+            ends: std.ArrayList(End) = .empty,
+            /// For each effect and error, whether the effect ended with the error.
+            tried: []bool,
+            /// The number of the message that runs, counted from 1; 0 between messages.
+            now: u32 = 0,
+
+            /// Where a session is after a message: the top view, null where
+            /// the session finished, and the actions available there.
+            const End = struct {
+                view: ?M.View = null,
+                available: []const M.Action = &.{},
+            };
+
+            const action_count = @typeInfo(M.Action).@"enum".field_names.len;
+
+            fn init(gpa: Allocator) Allocator.Error!Explorer {
+                var own: ArenaAllocator = .init(gpa);
+                errdefer own.deinit();
+                const a = own.allocator();
+                const prefixes = try a.alloc(?[]const Recorded, points.len);
+                @memset(prefixes, null);
+                const last = try a.alloc(End, points.len);
+                @memset(last, .{});
+                const fruitless = try a.alloc(u32, points.len);
+                @memset(fruitless, 0);
+                const first = try a.alloc(u32, points.len);
+                @memset(first, 0);
+                const tried = try a.alloc(bool, effect_count * error_count);
+                @memset(tried, false);
+                return .{
+                    .gpa = gpa,
+                    .corpus = .init(gpa),
+                    .own = own,
+                    .prefixes = prefixes,
+                    .last = last,
+                    .fruitless = fruitless,
+                    .first = first,
+                    .tried = tried,
+                };
+            }
+
+            fn deinit(ex: *Explorer) void {
+                ex.ends.deinit(ex.gpa);
+                ex.corpus.deinit();
+                ex.own.deinit();
+            }
+
+            fn tryIndex(effect: M.Effect, name: M.Error) usize {
+                return @as(usize, @backingInt(effect)) * error_count + @backingInt(name);
+            }
+
+            /// The message that runs reached `p`.
+            fn reach(ex: *Explorer, p: Point) void {
+                if (ex.now == 0) return;
+                const i = pointIndex(p) orelse return;
+                if (ex.first[i] == 0) ex.first[i] = ex.now;
+            }
+
+            /// Did this round or an earlier one reach `p`?
+            fn reached(ex: *const Explorer, p: Point) bool {
+                const i = pointIndex(p) orelse return true;
+                return ex.first[i] != 0 or ex.prefixes[i] != null;
+            }
+
+            fn took(ptr: *anyopaque, way: Rt.Way) void {
+                const ex: *Explorer = @ptrCast(@alignCast(ptr));
+                ex.reach(pointOf(way));
+            }
+
+            fn count(ex: *const Explorer) usize {
+                var n: usize = 0;
+                for (ex.prefixes) |p| n += @intFromBool(p != null);
+                return n;
+            }
+
+            /// The point whose prefix the next round replays, by weight: more
+            /// with each action available at its end that was never sent in that
+            /// view, less each time it was chosen and its round reached nothing
+            /// new. Null to start from nothing, if no prefix can go on.
+            fn choose(ex: *const Explorer, r: std.Random) ?usize {
+                // The actions of each view that were never sent there.
+                var open: [tables.views.len][action_count]bool = @splat(@splat(false));
+                for (tables.views, 0..) |v, i| {
+                    for (v.accepts, 0..) |info, k| open[i][info.def.action] = ex.prefixes[layout.action[i] + k] == null;
+                }
+                var total: u64 = 0;
+                for (0..points.len) |i| total += ex.weight(i, &open);
+                if (total == 0) return null;
+                var at = r.uintLessThan(u64, total);
+                for (0..points.len) |i| {
+                    const w = ex.weight(i, &open);
+                    if (at < w) return i;
+                    at -= w;
+                }
+                unreachable;
+            }
+
+            fn weight(ex: *const Explorer, i: usize, open: *const [tables.views.len][action_count]bool) u64 {
+                if (ex.prefixes[i] == null) return 0;
+                const view = ex.last[i].view orelse return 0; // the session finished: nothing goes on from it
+                var unsent: u64 = 0;
+                for (ex.last[i].available) |action| unsent += @intFromBool(open[@backingInt(view)][@backingInt(action)]);
+                const base: u64 = 1024 * (1 + 16 * unsent);
+                return @max(1, base / (1 + @as(u64, ex.fruitless[i])));
+            }
+
+            /// Keeps the steps up to the message that first reached each point
+            /// this round, as its prefix, where it has none or a longer one.
+            /// The prefix replayed for `chosen` counts as fruitless if no
+            /// point was new.
+            fn keep(ex: *Explorer, steps: []const Recorded, chosen: ?usize) Allocator.Error!void {
+                const made = try ex.gpa.alloc(?[]const Recorded, steps.len);
+                defer ex.gpa.free(made);
+                @memset(made, null);
+                var new = false;
+                for (ex.first, 0..) |k, i| {
+                    if (k == 0) continue;
+                    if (ex.prefixes[i]) |old| if (old.len <= k) continue;
+                    new = new or ex.prefixes[i] == null;
+                    const prefix = made[k - 1] orelse blk: {
+                        const copy = typed.clone(ex.corpus.allocator(), steps[0..k]);
+                        made[k - 1] = copy;
+                        break :blk copy;
+                    };
+                    ex.prefixes[i] = prefix;
+                    const end: End = if (k - 1 < ex.ends.items.len) ex.ends.items[k - 1] else .{};
+                    const available = try ex.corpus.allocator().dupe(M.Action, end.available);
+                    ex.last[i] = .{ .view = end.view, .available = available };
+                    ex.fruitless[i] = 0;
+                }
+                if (!new) if (chosen) |c| {
+                    ex.fruitless[c] += 1;
+                };
+            }
+
+            /// The coverage so far. It takes the corpus with it.
+            fn coverage(ex: *Explorer, rounds: usize) Allocator.Error!Coverage {
+                const a = ex.corpus.allocator();
+                var reached_: std.ArrayList(Coverage.Reached) = .empty;
+                var missed: std.ArrayList(Point) = .empty;
+                for (points, ex.prefixes) |p, prefix| {
+                    if (prefix) |steps|
+                        try reached_.append(a, .{ .point = p, .prefix = steps })
+                    else
+                        try missed.append(a, p);
+                }
+                const c: Coverage = .{
+                    .arena = ex.corpus,
+                    .reached = reached_.items,
+                    .missed = missed.items,
+                    .rounds = rounds,
+                };
+                ex.corpus = .init(ex.gpa);
+                return c;
+            }
+        };
+
+        /// Explores the machine from the prefixes that reached something new.
+        /// Each round makes a fresh core of `maker` (see `simulate`), replays
+        /// a prefix chosen by weight, sends `budget.messages` random messages
+        /// after it, preferring the actions never sent in their view and the
+        /// errors an effect never ended with, and lets every request finish,
+        /// with the invariants checked after every message. A message that
+        /// reaches a point first, or in fewer steps than its prefix, makes the
+        /// steps up to it the point's prefix. The first round starts from
+        /// nothing. `seed` drives every choice, so the same seed and budget
+        /// give the same rounds and the same result.
+        pub fn explore(gpa: Allocator, maker: anytype, seed: u64, budget: Budget) !Explored {
+            var ex: Explorer = try .init(gpa);
+            defer ex.deinit();
+            var prng: std.Random.DefaultPrng = .init(seed);
+            const r = prng.random();
+            var rounds: usize = 0;
+            var violation: ?Violation = null;
+            errdefer if (violation) |v| v.deinit();
+            while (rounds < budget.rounds and ex.count() < points.len) {
+                rounds += 1;
+                const chosen = if (rounds == 1) null else ex.choose(r);
+                const core = try maker.make();
+                defer core.destroy();
+                var sim: Simulator = .init(gpa, core.runtime, core.world, r.int(u64), .{});
+                defer sim.deinit();
+                sim.explorer = &ex;
+                core.runtime.probe = .{ .ptr = &ex, .took = Explorer.took };
+                @memset(ex.first, 0);
+                ex.ends.clearRetainingCapacity();
+                const prefix = if (chosen) |i| ex.prefixes[i].? else null;
+                if (try sim.round(prefix, chosen, budget.messages)) |found| {
+                    violation = found;
+                    violation.?.seed = seed;
+                    break;
+                }
+                try ex.keep(sim.steps.items, chosen);
+            }
+            return .{ .violation = violation, .coverage = try ex.coverage(rounds) };
         }
 
         /// Runs recorded steps against a fresh core of `maker` (see `simulate`).

@@ -39,7 +39,9 @@ The API of each part is described at the top of its file and on its declarations
   an enum or a union that has one
 - `src/sim.zig`: `Simulation(M)`, the simulator, and `World.of(&impl)` for what a project
   tells it: its executor, which answers effects, typed per effect, the data of its errors, the
-  values a user could pick where they go, changes from outside and its invariants
+  values a user could pick where they go, changes from outside and its invariants. It runs
+  random sessions (`simulate`) and explorations (`explore`), which replay the prefix of a
+  point of the machine and go on from there, and return the points they did not reach
 - `src/layers.zig`: `layers.Layering(Layer)`, which checks from their source that a project's
   files keep to their layers: their imports, their IO and what they read of the process
 - `test/`: The tests of each part, on machines written in Zig beside them; `test/header/` has a

@@ -273,6 +273,38 @@ while a context menu is open.
   violation is reported with the shortest sequence of steps the simulator finds that still
   violates: it replays the steps with chunks left out, then single ones (`shrink`).
 
+A random session (`simulate`) starts at the first view. An **exploration** (`explore`) goes on
+from where earlier sessions reached something new, and says what no session reached
+([ADR 0069](../../docs/adr/0069-the-simulator-explores-from-the-prefixes-that-reached-something-new.md)):
+
+- **Points.** A point is one thing of the machine's tables that happened: a view was shown, an
+  action a view accepts was sent there while available, a case of a route or its `otherwise`
+  was taken, an effect was asked for or ended with a result or an error, a call of an operation
+  ended, an operation took one of its error routes or one of the machine's, a task was started,
+  a notification of a kind was sent. `Simulation(M).Point` names one with the machine's enums,
+  and `Simulation(M).points` lists them all, built at compile time from the tables. The
+  simulator sees the views, actions and effects; the runtime tells the rest to its optional
+  `probe`, which a host and the C ABI leave unset.
+- **Prefixes.** The steps up to the message that first reached a point, with their deferral
+  decisions, are the point's prefix. A point has one; a shorter one that reaches it later takes
+  its place.
+- **Rounds.** Each round makes a fresh core, replays a prefix and sends `budget.messages` random
+  messages after it, then lets every request finish, with the invariants checked after every
+  message. A prefix is chosen by weight: more with each action available at its end that was
+  never sent in that view, less each time its round reached nothing new. After it, the actions never sent in their
+  view come first, and an effect that never ended with an error, or never with one an error
+  route names, is held and failed with such an error. `budget.rounds` bounds the rounds; the
+  exploration ends before when every point is reached.
+- **Determinism.** Every step of a prefix applies when it is replayed, and its last message
+  reaches its point again; anything else is a violation, as two runs of a seed that differ are.
+  The seed drives the choice of prefixes and every message after them, so one seed and budget
+  give the same rounds and the same result. A violation holds the steps of its round, the prefix
+  among them, and `shrink` and `replay` take it.
+- **Coverage.** `explore` returns the violation, if there is one, and a `Coverage`: the points
+  reached, each with its prefix, and those not reached. A project's test lists the points it
+  accepts as not reached, as values of `Point`, and fails on any other and on an accepted one a
+  round reached.
+
 The simulator is part of the library (`src/sim.zig`): `sim.Simulation(M)` for the compiled
 machine `M`. What it needs to know about a project comes from the project's `World`.
 

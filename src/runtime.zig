@@ -4,7 +4,10 @@
 //! driven with `start`, `send` (or `sendAny`), `edit`, `resolve`, `progress`,
 //! `cancel`, `notify`, `refresh` and `startTask`. Each returns the event a shell sees,
 //! `rejected` for a message it refuses; the effects it asked for come out of
-//! `takeStarted`, which the driver calls after every message.
+//! `takeStarted`, which the driver calls after every message. A driver that
+//! counts where the machine goes, as the simulator does, sets `probe`, which
+//! is told each case of a route and each error route taken, and each call that
+//! ended without an error.
 //!
 //! An operation runs as a call. `prepare` makes the call's request from the
 //! model once, and the app core's `step` orders the steps: it asks for one
@@ -884,6 +887,28 @@ pub fn Runtime(comptime M: type) type {
             view: ?M.View,
         };
 
+        /// A way the machine went that is not seen from outside it: what a
+        /// `Probe` is told.
+        pub const Way = union(enum) {
+            /// A case of a route, by its place among the route's cases.
+            case: struct { route: M.Route, case: m.Index },
+            /// The `otherwise` of a route.
+            otherwise: M.Route,
+            /// An error route of the operation's own, by its place among them.
+            op_error: struct { op: M.Operation, route: m.Index },
+            /// An error route of the machine's, by its place among them, for an error of `op`.
+            machine_error: struct { op: M.Operation, route: m.Index },
+            /// A call of the operation ended without an error.
+            ended: M.Operation,
+        };
+
+        /// What the runtime tells of the ways it goes: a simulator counts
+        /// them. `took` must not call the runtime.
+        pub const Probe = struct {
+            ptr: *anyopaque,
+            took: *const fn (*anyopaque, Way) void,
+        };
+
         gpa: Allocator,
         app: App,
         /// Holds the cause of the failure, for the runtime's lifetime.
@@ -928,6 +953,10 @@ pub fn Runtime(comptime M: type) type {
         broken_cause: []const u8 = "",
         /// Steps the current message has taken in `resolveTarget`.
         steps: usize = 0,
+        /// Told each case of a route and each error route the machine
+        /// takes, and each call that ends without an error. A host and the
+        /// C ABI set none.
+        probe: ?Probe = null,
 
         pub fn create(gpa: Allocator, app: App) *Self {
             const rt = must(gpa.create(Self));
@@ -1286,6 +1315,11 @@ pub fn Runtime(comptime M: type) type {
             rt.changed();
         }
 
+        /// Tells the probe, if there is one, the way the machine went.
+        fn probed(rt: *const Self, way: Way) void {
+            if (rt.probe) |p| p.took(p.ptr, way);
+        }
+
         /// What is broken fails the machine.
         fn guard(rt: *Self, result: Broken!Event) Event {
             return result catch rt.fail(.internal, rt.broken_cause);
@@ -1426,7 +1460,10 @@ pub fn Runtime(comptime M: type) type {
                     must(rt.started.append(rt.gpa, box.request.call.id));
                     return .going;
                 },
-                .done => return .done,
+                .done => {
+                    rt.probed(.{ .ended = box.request.call.op });
+                    return .done;
+                },
                 .fail => |err| return .{ .fail = rt.checkError(box.request.call.op, err) },
             }
         }
@@ -1533,12 +1570,17 @@ pub fn Runtime(comptime M: type) type {
                 rt.changed();
             }
             const id = indexOf(err.name);
-            const next = errorRoute(opDef(op).errors, id) orelse errorRoute(tables.errors, id) orelse
-                return rt.fail(.no_error_route, print(
-                    rt.scratch.allocator(),
-                    "{t}: {t} has no error route ({s})",
-                    .{ op, err.name, err.cause },
-                ));
+            const next = if (errorRoute(opDef(op).errors, id)) |found| blk: {
+                rt.probed(.{ .op_error = .{ .op = op, .route = found.place } });
+                break :blk found.target;
+            } else if (errorRoute(tables.errors, id)) |found| blk: {
+                rt.probed(.{ .machine_error = .{ .op = op, .route = found.place } });
+                break :blk found.target;
+            } else return rt.fail(.no_error_route, print(
+                rt.scratch.allocator(),
+                "{t}: {t} has no error route ({s})",
+                .{ op, err.name, err.cause },
+            ));
             return rt.resolveTarget(next, action, payload, context, null, null);
         }
 
@@ -1592,9 +1634,17 @@ pub fn Runtime(comptime M: type) type {
                             .payload = payload,
                             .@"error" = rt.err,
                         };
-                        target = for (route.cases, 0..) |do, i| {
-                            if (M.conditions.routeCase(toEnum(M.Route, r), i, cx)) break do;
-                        } else route.otherwise;
+                        const which = toEnum(M.Route, r);
+                        const taken: ?usize = for (0..route.cases.len) |i| {
+                            if (M.conditions.routeCase(which, i, cx)) break i;
+                        } else null;
+                        if (taken) |i| {
+                            rt.probed(.{ .case = .{ .route = which, .case = @intCast(i) } });
+                            target = route.cases[i];
+                        } else {
+                            rt.probed(.{ .otherwise = which });
+                            target = route.otherwise;
+                        }
                         continue;
                     },
                     .operation => |o| {
@@ -2120,8 +2170,13 @@ fn noCase(comptime U: type) bool {
     return @typeInfo(U).@"union".field_names.len == 0;
 }
 
-fn errorRoute(routes: []const m.ErrorRoute, id: m.Index) ?m.Target {
-    for (routes) |r| if (r.@"error") |e| if (e == id) return r.target;
-    for (routes) |r| if (r.@"error" == null) return r.target;
+/// An error route, with its place among the routes it was found in.
+const FoundRoute = struct { place: m.Index, target: m.Target };
+
+/// The route of the error `id` among `routes`: the first that names it,
+/// else the first for any error.
+fn errorRoute(routes: []const m.ErrorRoute, id: m.Index) ?FoundRoute {
+    for (routes, 0..) |r, i| if (r.@"error") |e| if (e == id) return .{ .place = @intCast(i), .target = r.target };
+    for (routes, 0..) |r, i| if (r.@"error" == null) return .{ .place = @intCast(i), .target = r.target };
     return null;
 }

@@ -616,3 +616,155 @@ test "the simulator holds and fails any step, and the calls of one subject never
     try expect(saw_write and held);
     try expect(f.waits != 0);
 }
+
+/// The app core and the world of `machines.locks`. `$.ok` holds, or, in a
+/// flaky one, only in every other core made: a core that answers the same
+/// steps differently. The views it is shown are counted in `seen`.
+const Locks = struct {
+    const L = machines.locks.M;
+    const S = sim.Simulation(L);
+    const Rt = S.Rt;
+
+    runtime: *Rt,
+    world: S.World,
+    ok: bool,
+    seen: *std.EnumSet(L.View),
+
+    pub fn destroy(l: *Locks) void {
+        l.runtime.destroy();
+        gpa.destroy(l);
+    }
+
+    pub fn state(l: *const Locks, _: Allocator, _: []const Rt.Running) L.State {
+        return .{ .ok = l.ok };
+    }
+
+    pub fn step(
+        _: *Locks,
+        _: Allocator,
+        comptime op: L.Operation,
+        _: Rt.StepCall(op),
+        last: ?L.Last(op),
+    ) L.Next(op) {
+        const l = last orelse return .{ .Open = {} };
+        return switch (l.Open) {
+            .result => .done,
+            .failure => |err| .{ .fail = err },
+        };
+    }
+
+    pub fn check(l: *Locks, _: *const S.Simulator, shown: *const Rt.Shown, _: *sim.Problems) !void {
+        l.seen.insert(shown.view);
+    }
+
+    const Make = struct {
+        seen: *std.EnumSet(L.View),
+        made: *usize,
+        flaky: bool = false,
+
+        pub fn make(mk: *const Make) !*Locks {
+            const l = try gpa.create(Locks);
+            l.* = .{ .runtime = undefined, .world = .of(l), .ok = !mk.flaky or mk.made.* % 2 == 0, .seen = mk.seen };
+            l.runtime = Rt.create(gpa, .of(l));
+            mk.made.* += 1;
+            return l;
+        }
+    };
+};
+
+test "the points of a machine are built from its tables" {
+    const S = Locks.S;
+    // 8 views, 39 actions they accept, a case and an otherwise, an effect asked for and
+    // ended either way, an operation ended, its error route and the machine's.
+    try expectEqual(55, S.points.len);
+    try expectEqual(S.Point{ .view = .Door1 }, S.points[0]);
+    const text = try gpa.print("{f}", .{S.Point{ .op_error = .{ .op = .@"Op.Open", .@"error" = .Sometimes } }});
+    defer gpa.free(text);
+    try expectEqualStrings(".{ .op_error = .{ .op = .@\"Op.Open\", .@\"error\" = .Sometimes } }", text);
+}
+
+test "an exploration reaches a view that random sessions of as many messages do not" {
+    const S = Locks.S;
+    const rounds = 60;
+    const messages = 40;
+    var seen: std.EnumSet(Locks.L.View) = .empty;
+    var made: usize = 0;
+    const mk: Locks.Make = .{ .seen = &seen, .made = &made };
+    for (0..rounds) |seed| {
+        const core = try mk.make();
+        defer core.destroy();
+        var s: S.Simulator = .init(gpa, core.runtime, core.world, seed, .{});
+        defer s.deinit();
+        try expect(try s.run(messages) == null);
+    }
+    try expect(!seen.contains(.Vault));
+
+    seen = .empty;
+    const found = try S.explore(gpa, &mk, 1, .{ .rounds = rounds, .messages = messages });
+    defer found.deinit();
+    try expect(found.violation == null);
+    try expect(seen.contains(.Vault));
+    const coverage = found.coverage;
+    try expect(coverage.has(.{ .view = .Vault }));
+    try expect(coverage.has(.{ .case = .{ .route = .Gate, .case = 0 } }));
+    try expect(coverage.has(.{ .op_error = .{ .op = .@"Op.Open", .@"error" = .Sometimes } }));
+    try expect(coverage.has(.{ .machine_error = null }));
+    // `$.ok` always holds, so the gate's otherwise is the one point left.
+    try expectEqual(1, coverage.missed.len);
+    try expectEqual(S.Point{ .otherwise = .Gate }, coverage.missed[0]);
+    try expectEqual(rounds, coverage.rounds);
+
+    // A prefix replays to its point: its last message reaches it.
+    for (coverage.reached) |r| {
+        try expect(r.prefix.len != 0);
+        try expect(r.prefix[0].step == .start);
+    }
+    for (coverage.reached) |r| if (r.point == .view and r.point.view == .Vault) {
+        seen = .empty;
+        try expect(try S.replay(gpa, &mk, r.prefix, 0) == null);
+        try expect(seen.contains(.Vault));
+    };
+}
+
+test "an exploration is driven by its seed" {
+    const S = Locks.S;
+    var seen: std.EnumSet(Locks.L.View) = .empty;
+    var made: usize = 0;
+    const mk: Locks.Make = .{ .seen = &seen, .made = &made };
+    const budget: S.Budget = .{ .rounds = 30, .messages = 30 };
+    const first = try S.explore(gpa, &mk, 7, budget);
+    defer first.deinit();
+    const second = try S.explore(gpa, &mk, 7, budget);
+    defer second.deinit();
+    try expect(first.violation == null and second.violation == null);
+    const a = first.coverage;
+    const b = second.coverage;
+    try expectEqual(a.rounds, b.rounds);
+    try expectEqual(a.missed.len, b.missed.len);
+    for (a.missed, b.missed) |x, y| try expectEqual(x, y);
+    try expectEqual(a.reached.len, b.reached.len);
+    for (a.reached, b.reached) |x, y| {
+        try expectEqual(x.point, y.point);
+        try expectEqual(x.prefix.len, y.prefix.len);
+    }
+}
+
+test "a core that answers a prefix differently the second time" {
+    const S = Locks.S;
+    var seen: std.EnumSet(Locks.L.View) = .empty;
+    var made: usize = 0;
+    const mk: Locks.Make = .{ .seen = &seen, .made = &made, .flaky = true };
+    const found = try S.explore(gpa, &mk, 1, .{ .rounds = 200, .messages = 40 });
+    const v = found.violation orelse {
+        found.deinit();
+        return error.TestExpectedViolation;
+    };
+    found.coverage.deinit();
+    // Shrinking keeps it as it is: a replay does not compare two runs.
+    const short = try S.shrink(gpa, &mk, v, 400);
+    defer short.deinit();
+    try expectContains(short.problem, "two runs of the same seed differ");
+    try expectEqual(1, short.seed);
+    try expect(short.steps.len != 0);
+    try expect(short.steps[0].step == .start);
+}
