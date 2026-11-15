@@ -134,8 +134,14 @@ fn Core(comptime M: type) type {
             const asks = std.mem.eql(u8, field, "path") or std.mem.eql(u8, field, "title");
             if (asks) try c.asked.append(gpa, place);
             switch (place) {
-                .payload => if (std.mem.eql(u8, field, "path"))
-                    return .{ .bytes = if (c.has_files) &.{ "a.txt", "b.txt" } else &.{} },
+                .payload => {
+                    if (std.mem.eql(u8, field, "path"))
+                        return .{ .bytes = if (c.has_files) &.{ "a.txt", "b.txt" } else &.{} };
+                    // The case `file` of a union is asked for by its name, as a field.
+                    if (std.mem.eql(u8, field, "file")) return .{ .bytes = &.{"f.txt"} };
+                    // A field of a struct of a case by its own name.
+                    if (std.mem.eql(u8, field, "line")) return .{ .int = &.{42} };
+                },
                 .form, .progress => {},
             }
             return null;
@@ -233,6 +239,34 @@ test "every kind of message is sent" {
     try expectEqual(@typeInfo(Busy.Step).@"union".field_names.len, seen.count());
     try expect(core.picked != 0);
     try expect(core.progress != 0);
+}
+
+test "a union in a payload is a case the simulator chooses, with a value it makes" {
+    const Case = std.meta.Tag(machines.Figure);
+    const mk: Maker(busy) = .{};
+    var seen: std.EnumSet(Case) = .empty;
+    // The world is asked for the value of a case by its name, and for a field of the struct of a
+    // case by its own.
+    var file = false;
+    var line_ = false;
+    for (0..4) |seed| {
+        const core = try mk.make();
+        defer core.destroy();
+        var s: Busy.Simulator = .init(gpa, core.runtime, core.world, seed, .{});
+        defer s.deinit();
+        try expect(try s.run(400) == null);
+        for (s.log.items) |line| {
+            if (!std.mem.startsWith(u8, line, "send pick ")) continue;
+            inline for (@typeInfo(machines.Figure).@"union".field_names) |case| {
+                if (std.mem.indexOf(u8, line, "{\"" ++ case ++ "\":") != null) seen.insert(@field(Case, case));
+            }
+            if (std.mem.indexOf(u8, line, "\"file\":\"f.txt\"") != null) file = true;
+            if (std.mem.indexOf(u8, line, "\"line\":42") != null) line_ = true;
+            try expect(std.mem.indexOf(u8, line, "\"file\":\"sample\"") == null);
+        }
+    }
+    try expectEqual(@typeInfo(machines.Figure).@"union".field_names.len, seen.count());
+    try expect(file and line_);
 }
 
 test "an operation that crashes in the app core" {

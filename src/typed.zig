@@ -91,8 +91,9 @@ pub fn eql(a: anytype, b: @TypeOf(a)) bool {
 }
 
 /// A value of `T`, a type of a machine, with nothing in it: the empty
-/// string, 0, false, the first case of a union, an empty list or map, and
-/// null where a value may be absent.
+/// string, 0, false, the first case of an enum, the first case of a union
+/// that isn't a pointer, an empty list or map, and null where a value may be
+/// absent.
 pub fn blank(comptime T: type) T {
     if (T == void) return {};
     if (T == []const u8) return "";
@@ -101,11 +102,21 @@ pub fn blank(comptime T: type) T {
         .int, .float => return 0,
         .@"enum" => return @fromBackingInt(@intCast(0)),
         .optional => return null,
-        .pointer => return &.{},
+        .pointer => |p| {
+            if (p.size != .slice) @compileError("no blank " ++ @typeName(T));
+            return &.{};
+        },
         .@"struct" => |s| {
             var out: T = undefined;
             inline for (s.field_names, s.field_types) |name, Field| @field(out, name) = blank(Field);
             return out;
+        },
+        .@"union" => |u| {
+            inline for (u.field_names, u.field_types) |name, Case| {
+                const pointer = @typeInfo(Case) == .pointer and @typeInfo(Case).pointer.size == .one;
+                if (comptime !pointer) return @unionInit(T, name, blank(Case));
+            }
+            @compileError("no blank " ++ @typeName(T) ++ ": every case is a pointer");
         },
         else => @compileError("no blank " ++ @typeName(T)),
     }
@@ -205,6 +216,13 @@ test "values compare all the way down, and a blank one has nothing in it" {
     try std.testing.expect(!eql(a, none));
     const empty: Item = .{ .name = "", .tags = &.{} };
     try std.testing.expect(eql(empty, blank(Item)));
+    // A blank union is its first case that isn't a pointer, blank.
+    const Nested = union(enum) {
+        const Self = @This();
+        inner: *const Self,
+        item: Item,
+    };
+    try std.testing.expect(eql(Nested{ .item = empty }, blank(Nested)));
 }
 
 test "a struct picked from a context, and merged back" {

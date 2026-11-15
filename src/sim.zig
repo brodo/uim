@@ -14,7 +14,7 @@
 //!
 //! The values it sends are made from the machine's types: a payload is a
 //! value of the type of its action, the fields of an edit one of the type of
-//! its form.
+//! its form. A tagged union is a case it chooses, with a value of the case.
 //!
 //! Everything is driven by one seed, and the core is deterministic. A
 //! `Violation` therefore names the seed and the messages that led to it, and
@@ -83,6 +83,15 @@ const Choice = enum { send, edit, misuse, finish, fail, progress, cancel, task, 
 fn show(a: Allocator, x: anytype) Allocator.Error![]const u8 {
     if (@TypeOf(x) == void) return "{}";
     return std.json.Stringify.valueAlloc(a, x, .{ .emit_null_optional_fields = false });
+}
+
+/// Does a case of the type `Case` hold no union or struct, so a value of it
+/// can't hold its union again?
+fn leafCase(comptime Case: type) bool {
+    return switch (@typeInfo(Case)) {
+        .@"struct", .@"union", .pointer => Case == []const u8,
+        else => true,
+    };
 }
 
 /// `T`, or `void` for a part of a step that a machine without such things can't have.
@@ -165,7 +174,8 @@ pub fn Simulation(comptime M: type) type {
         /// Where a value the simulator makes goes, beside the name of its
         /// field: the payload of an action, a field of a form, or the data
         /// of a progress report of an effect. A field of a struct inside one
-        /// is named by its own name, in the same place.
+        /// is named by its own name, in the same place, and the value of a
+        /// case of a union by the name of the case.
         pub const Place = union(enum) {
             payload: M.Action,
             form: M.Form,
@@ -1044,6 +1054,12 @@ pub fn Simulation(comptime M: type) type {
                         return box;
                     },
                     .pointer => |p| {
+                        if (p.size == .one) {
+                            // A case of a union through which it holds itself.
+                            const item = try a.create(p.child);
+                            item.* = try sim.value(p.child, place, name, shown, depth + 1);
+                            return item;
+                        }
                         const items = try a.alloc(p.child, r.intRangeAtMost(usize, 1, 3));
                         for (items) |*item| item.* = try sim.value(p.child, place, name, shown, depth);
                         return items;
@@ -1053,6 +1069,26 @@ pub fn Simulation(comptime M: type) type {
                         inline for (s.field_names, s.field_types) |field, Field|
                             @field(out, field) = try sim.value(Field, place, field, shown, depth);
                         return out;
+                    },
+                    .@"union" => |u| {
+                        // A case, and a value of it, named as a field by the name of the case.
+                        // A union that holds itself ends after a few levels, with a case
+                        // that holds no union or struct, where it has one.
+                        var cases: [u.field_names.len]usize = undefined;
+                        var count: usize = 0;
+                        inline for (u.field_types, 0..) |Case, i| {
+                            if (depth < 2 or comptime leafCase(Case)) {
+                                cases[count] = i;
+                                count += 1;
+                            }
+                        }
+                        const pick_ = if (count == 0)
+                            r.uintLessThan(usize, u.field_names.len)
+                        else
+                            cases[r.uintLessThan(usize, count)];
+                        inline for (u.field_names, u.field_types, 0..) |case, Case, i| if (i == pick_)
+                            return @unionInit(T, case, try sim.value(Case, place, case, shown, depth + 1));
+                        unreachable;
                     },
                     else => @compileError("no random value of a " ++ @typeName(T)),
                 }

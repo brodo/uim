@@ -29,10 +29,11 @@ The API of each part is described at the top of its file and on its declarations
 - `src/host.zig`: `Host(M)`, the core thread, with `Executor`s, each written on the types of one
   effect and routed by effect, jobs, a job for tests and timers
 - `src/abi.zig`: `Abi(Project)` and `exportAll`, the C ABI of a core
-- `src/cabi.zig`: The C struct of a type, and the copies between the two
+- `src/cabi.zig`: The C struct of a type, a tagged union's among them, and the copies between
+  the two
 - `src/header.zig`, `src/gen_main.zig`: `uim-gen`, which writes the C header of a machine's ABI,
   with its typed inline functions, its texts as string constants and the text of each case of
-  an enum that has one
+  an enum or a union that has one
 - `src/sim.zig`: `Simulation(M)`, the simulator, and `World.of(&impl)` for what a project
   tells it: its executor, which answers effects, typed per effect, the data of its errors, the
   values a user could pick where they go, changes from outside and its invariants

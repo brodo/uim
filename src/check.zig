@@ -522,14 +522,20 @@ pub fn texts(comptime d: def.Machine, comptime types: []const type) ?[]const u8 
     for (types) |E| for (enumsIn(E, &seen)) |Enum| {
         if (!@hasDecl(Enum, "text")) continue;
         const at = @typeName(Enum) ++ ".text";
-        const Want = fn (Enum) []const u8;
+        // A union's text is the text of its case, so it takes the tag, as the header's does.
+        const union_ = @typeInfo(Enum) == .@"union";
+        const Tag = if (union_) std.meta.Tag(Enum) else Enum;
+        const Want = fn (Tag) []const u8;
         if (@TypeOf(Enum.text) != Want) return say(
             at,
-            "the text of an enum is `pub fn text(value: @This()) []const u8`, not a {s}",
+            if (union_)
+                "the text of a union is `pub fn text(tag: std.meta.Tag(@This())) []const u8`, not a {s}"
+            else
+                "the text of an enum is `pub fn text(value: @This()) []const u8`, not a {s}",
             .{@typeName(@TypeOf(Enum.text))},
         );
-        for (@typeInfo(Enum).@"enum".field_names) |case| {
-            if (textProblem(Enum.text(@field(Enum, case)))) |p| return say(at, "of {s}: {s}", .{ case, p });
+        for (@typeInfo(Tag).@"enum".field_names) |case| {
+            if (textProblem(Enum.text(@field(Tag, case)))) |p| return say(at, "of {s}: {s}", .{ case, p });
         }
     };
     return null;
@@ -559,8 +565,8 @@ fn textProblem(comptime text: []const u8) ?[]const u8 {
     return null;
 }
 
-/// The enums among `T` and the types it holds that aren't in `seen`, which
-/// gets every type visited.
+/// The enums and the tagged unions among `T` and the types it holds that
+/// aren't in `seen`, which gets every type visited.
 fn enumsIn(comptime T: type, comptime seen: *[]const type) []const type {
     if (std.mem.indexOfScalar(type, seen.*, T) != null) return &.{};
     seen.* = seen.* ++ .{T};
@@ -571,6 +577,11 @@ fn enumsIn(comptime T: type, comptime seen: *[]const type) []const type {
         .@"struct" => |s| blk: {
             var out: []const type = &.{};
             for (s.field_types) |F| out = out ++ enumsIn(F, seen);
+            break :blk out;
+        },
+        .@"union" => |u| blk: {
+            var out: []const type = if (u.tag_type != null) &.{T} else &.{};
+            for (u.field_types) |F| out = out ++ enumsIn(F, seen);
             break :blk out;
         },
         else => &.{},

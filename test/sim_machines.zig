@@ -19,7 +19,23 @@ pub const Pick = struct {
     deep: ?bool = null,
     depth: ?i64 = null,
     tags: ?[]const Tag = null,
+    figure: ?Figure = null,
 };
+
+/// One of several things: the simulator chooses a case and makes its value.
+pub const Figure = union(enum) {
+    none,
+    file: []const u8,
+    count: i64,
+    mark: Tag,
+    at: At,
+    around: *const Figure,
+    many: Many,
+};
+
+pub const At = struct { line: i64 };
+
+pub const Many = struct { figures: []const Figure };
 
 pub const Tag = enum { a, b };
 

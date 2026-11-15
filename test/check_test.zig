@@ -367,7 +367,32 @@ test "a text is a constant of UTF-8, and the text of an enum is a function of it
             @typeName(@TypeOf(Wrong.text)),
     );
     try expectProblem(withEnum(Bytes), @typeName(Bytes) ++ ".text: of yes: the text is not UTF-8");
+
+    // The text of a tagged union is that of its case: it takes the tag.
+    try expectFine(withEnum(Answer));
+    try expectProblem(
+        withEnum(ByValue),
+        @typeName(ByValue) ++ ".text: the text of a union is `pub fn text(tag: std.meta.Tag(@This())) " ++
+            "[]const u8`, not a " ++ @typeName(@TypeOf(ByValue.text)),
+    );
 }
+
+/// Tagged unions with a text, one right and one wrong.
+pub const Answer = union(enum) {
+    yes,
+    because: []const u8,
+
+    pub fn text(tag: std.meta.Tag(Answer)) []const u8 {
+        return if (tag == .yes) "Yes" else "Because";
+    }
+};
+pub const ByValue = union(enum) {
+    yes,
+
+    pub fn text(_: ByValue) []const u8 {
+        return "Yes";
+    }
+};
 
 /// A machine whose view model holds a list of `E`.
 fn withEnum(comptime E: type) Machine {

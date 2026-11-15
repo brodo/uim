@@ -1,7 +1,9 @@
 //! A machine whose types cross the C ABI, for typed_test.zig: every kind of
 //! field, ints of several widths, a list of structs, types that hold
-//! themselves, an enum with a text and the machine's texts.
+//! themselves, an enum with a text, a tagged union as a field, as the items of
+//! a list and as a whole value, and the machine's texts.
 
+const std = @import("std");
 const uim = @import("uim");
 
 pub const State = struct {};
@@ -26,6 +28,37 @@ pub const Pick = struct {
     where: ?Where = null,
     sizes: ?[]const i16 = null,
     modes: ?[]const Letter = null,
+    shape: ?Shape = null,
+    shapes: ?[]const Shape = null,
+};
+
+/// One of several things, each with its own data: nothing, a string, a
+/// number, an enum, a struct, and itself, through a pointer and through a
+/// struct.
+pub const Shape = union(enum) {
+    none,
+    label: []const u8,
+    count: i64,
+    speed: Speed,
+    at: Where,
+    inverse: *const Shape,
+    group: Group,
+
+    pub fn text(tag: std.meta.Tag(Shape)) []const u8 {
+        return switch (tag) {
+            .none => "Nothing",
+            .label => "A label",
+            .count => "A number",
+            .speed => "A speed",
+            .at => "A place",
+            .inverse => "The inverse",
+            .group => "A group",
+        };
+    }
+};
+
+pub const Group = struct {
+    shapes: []const Shape,
 };
 
 pub const Speed = enum {
@@ -112,7 +145,11 @@ pub const machine: uim.Machine = .{
     .conditions = conditions,
     .errors = &.{.{ .name = .any, .do = .to(.Err) }},
     .error_data = &.{ .{ .name = .@"Pick.Conflict", .type = Path }, .{ .name = .@"Pick.Odd", .type = Oddity } },
-    .notifications = &.{ .{ .name = .moved, .type = Path }, .{ .name = .linked, .type = Chain } },
+    .notifications = &.{
+        .{ .name = .moved, .type = Path },
+        .{ .name = .linked, .type = Chain },
+        .{ .name = .drawn, .type = Shape },
+    },
     .forms = &.{.{ .name = .Rename, .type = RenameFields }},
     .views = &.{
         .{
@@ -126,6 +163,7 @@ pub const machine: uim.Machine = .{
                 .{ .name = .loose, .do = .to(.@"Op.Loose"), .payload = Loose },
                 .{ .name = .plain, .do = .to(.@"Op.Plain") },
                 .{ .name = .run, .do = .to(.@"Op.Run"), .payload = Pick },
+                .{ .name = .draw, .do = .to(.@"Op.Draw") },
                 .{ .name = .quit, .do = .quit },
             },
         },
@@ -158,12 +196,14 @@ pub const machine: uim.Machine = .{
         .{ .name = .@"Op.Loose", .then = .stay, .request = Loose, .effects = &.{ .@"Fs.Plain", .@"Fs.Loose" } },
         .{ .name = .@"Op.Plain", .then = .stay, .effects = &.{.@"Fs.Plain"} },
         .{ .name = .@"Op.Run", .then = .stay, .request = Pick, .effects = &.{.@"Fs.Run"} },
+        .{ .name = .@"Op.Draw", .then = .stay, .effects = &.{.@"Fs.Draw"} },
     },
     .effects = &.{
         .{ .name = .@"Fs.Pick", .request = Pick, .result = Found },
         .{ .name = .@"Fs.Loose", .request = Loose, .result = Tree },
         .{ .name = .@"Fs.Plain" },
         .{ .name = .@"Fs.Run", .request = Pick, .result = Pick },
+        .{ .name = .@"Fs.Draw", .result = Shape },
     },
 };
 

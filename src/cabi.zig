@@ -15,14 +15,19 @@
 //!   when absent
 //! - a struct without fields is one `uint8_t` nobody reads, since C has no
 //!   empty struct; where the ABI passes a pointer to a value, it passes null
+//! - a `union(enum)` is a struct of its `tag`, the index of its case, and a
+//!   pointer per case that holds a value, named for the case and null unless
+//!   the tag names it (`Union`); a string case is its `const char *`
 //!
 //! Any other type has no C layout: the C ABI and the header refuse it with a
-//! compile error (`requireLayouts`). A built struct can't name itself, so
-//! every pointer of a C struct to a struct is a `?*const anyopaque` here;
-//! the layout is the same.
+//! compile error (`requireLayouts`), an untagged, `extern` or `packed` union
+//! among them. A built struct can't name itself, so every pointer of a C
+//! struct to a struct is a `?*const anyopaque` here; the layout is the same.
 //!
 //! Reading checks what C can get wrong: a string that is NULL or not UTF-8,
-//! an array that is NULL though its count is not 0, and an enum out of range.
+//! an array that is NULL though its count is not 0, an enum or a tag out of
+//! range, and a NULL pointer of the case a tag names. The pointers of the
+//! other cases are not read.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -56,8 +61,86 @@ pub fn Held(comptime T: type) type {
         .bool => u8,
         .@"enum" => u32,
         .@"struct" => C(T),
+        .@"union" => Union(T),
         else => @compileError("no C type holds a " ++ @typeName(T)),
     };
+}
+
+/// How the case `name` of the tagged union `U` is held in its C struct.
+pub const CaseShape = enum {
+    /// No field: the case holds no value, as `void` or a struct without fields.
+    none,
+    /// A `const char *`: the case is a string.
+    text,
+    /// A pointer to the value as it is held in C.
+    value,
+    /// A pointer to the value as it is held in C, for a case of `*const T`,
+    /// through which a union may hold itself.
+    ref,
+};
+
+pub fn caseShapeOf(comptime U: type, comptime name: []const u8) CaseShape {
+    const F = @FieldType(U, name);
+    if (F == void or isBare(F)) return .none;
+    if (F == []const u8) return .text;
+    const at = @typeName(U) ++ "." ++ name;
+    return switch (@typeInfo(F)) {
+        .int, .float, .bool, .@"enum", .@"struct", .@"union" => .value,
+        .pointer => |p| if (p.size == .one and p.attrs.@"const" and
+            (@typeInfo(p.child) == .@"struct" or @typeInfo(p.child) == .@"union"))
+            .ref
+        else
+            @compileError(at ++ ": a case is a value, a *const to a struct or a union, or a string, not a " ++
+                @typeName(F) ++ "; a list gets a struct of its own"),
+        .optional => @compileError(at ++ ": a case can't be a ?T; a case without a value is void"),
+        else => @compileError(at ++ ": no C type holds a " ++ @typeName(F)),
+    };
+}
+
+/// The type of the value of the case `name` of `U`: what its pointer points
+/// to, for a case of `*const T` the `T`.
+pub fn CaseValue(comptime U: type, comptime name: []const u8) type {
+    const F = @FieldType(U, name);
+    return if (comptime caseShapeOf(U, name) == .ref) @typeInfo(F).pointer.child else F;
+}
+
+/// The C struct of the tagged union `U`: `tag`, the index of the case, and a
+/// field per case that holds a value, named for the case: a pointer to the
+/// value, null unless `tag` names the case. Every field is zero by default.
+pub fn Union(comptime U: type) type {
+    @setEvalBranchQuota(1_000_000);
+    const u = @typeInfo(U).@"union";
+    if (u.tag_type == null or u.layout != .auto) @compileError("C has no layout for the union " ++ @typeName(U) ++
+        ": a union that crosses is a union(enum)");
+    if (u.field_names.len == 0) @compileError("C has no layout for " ++ @typeName(U) ++ ", which has no case");
+    var names: []const []const u8 = &.{"tag"};
+    var types: []const type = &.{u32};
+    for (u.field_names) |name| {
+        if (std.mem.eql(u8, name, "tag")) @compileError(@typeName(U) ++
+            ".tag: a case is a field beside the tag of the C struct, so it can't be called tag");
+        switch (caseShapeOf(U, name)) {
+            .none => continue,
+            .text => types = types ++ .{?[*:0]const u8},
+            .value => {
+                _ = Held(@FieldType(U, name));
+                types = types ++ .{?*const anyopaque};
+            },
+            .ref => types = types ++ .{?*const anyopaque},
+        }
+        names = names ++ .{name};
+    }
+    var attrs: [names.len]std.lang.Type.Struct.FieldAttributes = undefined;
+    for (&attrs, types) |*a, F| {
+        const zero: F = std.mem.zeroes(F);
+        a.* = .{ .default_value_ptr = @ptrCast(&zero) };
+    }
+    return @Struct(.@"extern", null, names, types[0..names.len], &attrs);
+}
+
+/// The index of the case `name` of the tagged union `U`: its tag in C.
+fn caseIndex(comptime U: type, comptime name: []const u8) u32 {
+    for (@typeInfo(U).@"union".field_names, 0..) |n, i| if (std.mem.eql(u8, n, name)) return i;
+    unreachable;
 }
 
 /// How the field of type `F` of a struct is held in C.
@@ -83,14 +166,15 @@ pub fn shapeOf(comptime Owner: type, comptime name: []const u8) Shape {
     const at = @typeName(Owner) ++ "." ++ name;
     switch (p.size) {
         .one => {
-            if (!optional or !p.attrs.@"const" or @typeInfo(p.child) != .@"struct")
-                @compileError(at ++ ": a pointer must be a ?*const to a struct");
+            const held = @typeInfo(p.child) == .@"struct" or @typeInfo(p.child) == .@"union";
+            if (!optional or !p.attrs.@"const" or !held)
+                @compileError(at ++ ": a pointer must be a ?*const to a struct or a union");
             return .box;
         },
         .slice => {
             if (!p.attrs.@"const") @compileError(at ++ ": a list must be a []const");
             if (p.child != []const u8) switch (@typeInfo(p.child)) {
-                .int, .float, .bool, .@"enum", .@"struct" => {},
+                .int, .float, .bool, .@"enum", .@"struct", .@"union" => {},
                 else => @compileError(at ++ ": no C type holds a list of " ++ @typeName(p.child)),
             };
             return if (optional) .optional_list else .list;
@@ -230,6 +314,31 @@ fn readHeld(
             }
             return out;
         },
+        .@"union" => |u| {
+            if (from.tag >= u.field_names.len) return invalid(at ++ ".tag is not a case of " ++ short(T), why);
+            inline for (u.field_names, 0..) |name, i| if (from.tag == i) {
+                const case_at = at ++ "." ++ name;
+                const V = CaseValue(T, name);
+                const value: @FieldType(T, name) = switch (comptime caseShapeOf(T, name)) {
+                    .none => if (V == void) {} else .{},
+                    .text => try readText(arena, case_at, @field(from, name), why),
+                    .value, .ref => blk: {
+                        const p = @field(from, name) orelse return invalid(case_at ++ " is NULL", why);
+                        const held: *const Held(V) = @ptrCast(@alignCast(p));
+                        // A union in a union is named as its type, so a union that holds itself
+                        // is read by one function.
+                        const inner_at = comptime if (@typeInfo(V) == .@"union") short(V) else case_at;
+                        const read_value = try readHeld(V, arena, inner_at, held, why);
+                        if (comptime caseShapeOf(T, name) == .value) break :blk read_value;
+                        const box = try arena.create(V);
+                        box.* = read_value;
+                        break :blk box;
+                    },
+                };
+                return @unionInit(T, name, value);
+            };
+            unreachable;
+        },
         else => comptime unreachable, // `Held` refused it
     }
 }
@@ -266,6 +375,27 @@ pub fn write(arena: Allocator, x: anytype) Allocator.Error!Held(@TypeOf(x)) {
                 }
             }
             return out;
+        },
+        .@"union" => switch (x) {
+            inline else => |v, tag| {
+                const name = @tagName(tag);
+                var out: Held(T) = .{ .tag = comptime caseIndex(T, name) };
+                switch (comptime caseShapeOf(T, name)) {
+                    .none => {},
+                    .text => @field(out, name) = try write(arena, v),
+                    .value => {
+                        const held = try arena.create(Held(@TypeOf(v)));
+                        held.* = try write(arena, v);
+                        @field(out, name) = held;
+                    },
+                    .ref => {
+                        const held = try arena.create(Held(@TypeOf(v.*)));
+                        held.* = try write(arena, v.*);
+                        @field(out, name) = held;
+                    },
+                }
+                return out;
+            },
         },
         else => comptime unreachable, // `Held` refused it
     }
@@ -481,6 +611,112 @@ test "what C can get wrong is refused, with the place" {
         try std.testing.expectError(error.Invalid, read(Pick, a, &case[0], &why));
         try std.testing.expectEqualStrings(case[1], why);
     }
+}
+
+const Figure = union(enum) {
+    none,
+    label: []const u8,
+    speed: Speed,
+    size: i32,
+    at: Where,
+    not: *const Figure,
+    group: Group,
+    empty: struct {},
+};
+
+const Group = struct {
+    shapes: []const Figure,
+    top: ?*const Figure = null,
+};
+
+const Drawing = struct {
+    first: ?Figure = null,
+    group: Group,
+};
+
+test "the C struct of a tagged union: its tag and a pointer per case with a value" {
+    const s = @typeInfo(Held(Figure)).@"struct";
+    const expected = [_][]const u8{ "tag", "label", "speed", "size", "at", "not", "group" };
+    try std.testing.expectEqual(expected.len, s.field_names.len);
+    inline for (expected, s.field_names) |want, have| try std.testing.expectEqualStrings(want, have);
+    try std.testing.expectEqual(.@"extern", s.layout);
+    try std.testing.expectEqual(u32, @FieldType(Held(Figure), "tag"));
+    try std.testing.expectEqual(?[*:0]const u8, @FieldType(Held(Figure), "label"));
+    try std.testing.expectEqual(?*const anyopaque, @FieldType(Held(Figure), "at"));
+    // A union of cases without values is its tag.
+    try std.testing.expectEqual(1, @typeInfo(Held(union(enum) { a, b })).@"struct".field_names.len);
+    // A field, an item of a list and the box of a struct may hold a union.
+    try std.testing.expectEqual(Held(Figure), @FieldType(Held(Drawing), "first"));
+    try std.testing.expectEqual(Shape.list, shapeOf(Group, "shapes"));
+    try std.testing.expectEqual(Shape.box, shapeOf(Group, "top"));
+}
+
+test "a tagged union goes to C and comes back, case by case" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var why: []const u8 = "";
+    const inner: Figure = .{ .label = "in" };
+    const shapes = [_]Figure{
+        .none,
+        .{ .label = "l" },
+        .{ .speed = .slow },
+        .{ .size = -3 },
+        .{ .at = .{ .x = 5, .label = "five" } },
+        .{ .not = &inner },
+        .{ .group = .{
+            .shapes = &.{ .{ .size = 1 }, .{ .not = &.{ .group = .{ .shapes = &.{} } } } },
+            .top = &.none,
+        } },
+        .{ .empty = .{} },
+    };
+    for (shapes, 0..) |shape, i| {
+        const held = try write(a, shape);
+        try std.testing.expectEqual(i, held.tag);
+        const back = try read(Figure, a, &held, &why);
+        try std.testing.expectEqualStrings(try jsonOf(a, shape), try jsonOf(a, back));
+    }
+    // Only the pointer of the case is set.
+    const at = try write(a, shapes[4]);
+    try std.testing.expectEqual(null, at.label);
+    try std.testing.expectEqual(null, at.not);
+    const where: *const Held(Where) = @ptrCast(@alignCast(at.at.?));
+    try std.testing.expectEqual(5, where.x);
+    try std.testing.expectEqualStrings("l", std.mem.span((try write(a, shapes[1])).label.?));
+    const none = try write(a, @as(Figure, .none));
+    try std.testing.expectEqual(.{ null, null, null }, .{ none.label, none.at, none.group });
+}
+
+test "a tag out of range and a NULL case are refused, and other cases are not read" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var why: []const u8 = "";
+    const bogus: *const anyopaque = @ptrFromInt(0x8);
+    // The tag names `size`; the pointers of the other cases are garbage that is not read.
+    const size: i32 = 4;
+    const good: Held(Figure) = .{ .tag = 3, .size = &size, .at = bogus, .label = @ptrCast(bogus) };
+    try std.testing.expectEqual(4, (try read(Figure, a, &good, &why)).size);
+
+    const Case = struct { Held(Figure), []const u8 };
+    const cases = [_]Case{
+        .{ .{ .tag = 8 }, "Figure.tag is not a case of Figure" },
+        .{ .{ .tag = 1 }, "Figure.label is NULL" },
+        .{ .{ .tag = 4 }, "Figure.at is NULL" },
+        .{ .{ .tag = 5 }, "Figure.not is NULL" },
+    };
+    for (cases) |case| {
+        try std.testing.expectError(error.Invalid, read(Figure, a, &case[0], &why));
+        try std.testing.expectEqualStrings(case[1], why);
+    }
+    // Inside a struct, the place is the field's.
+    const first: Held(Drawing) = .{ .has_first = 1, .first = .{ .tag = 6 } };
+    try std.testing.expectError(error.Invalid, read(Drawing, a, &first, &why));
+    try std.testing.expectEqualStrings("Drawing.first.group is NULL", why);
+}
+
+fn jsonOf(a: Allocator, x: anytype) ![]const u8 {
+    return std.json.Stringify.valueAlloc(a, x, .{ .emit_null_optional_fields = false });
 }
 
 test "the cases of a union: a struct, an enum and nothing" {

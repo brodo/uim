@@ -7,9 +7,9 @@
 //! the payload of an effect (the effect's `request`), the subject of its call
 //! and its result, the data of an error whose name `error_data` declares, the
 //! data of a notification, the fields of a form and the settings of `create`.
-//! Each crosses as a `Shaped`: a pointer to the C struct of its type, to a
-//! `uint32_t` for a union without data, or null where the machine names no
-//! type. Which one is fixed per view, list, action, effect, error name,
+//! Each crosses as a `Shaped`: a pointer to the C struct of its type (a
+//! tagged union's among them), to the `uint32_t` of an enum, or null where
+//! the machine names no type. Which one is fixed per view, list, action, effect, error name,
 //! notification kind and form, and for the subject and the settings per
 //! machine, which an operation has or has not; the
 //! header `uim-gen` writes says it, and its typed functions read and pass
@@ -81,7 +81,7 @@ pub const EventFn = *const fn (ctx: ?*anyopaque, event: *const Event) callconv(.
 pub const EffectFn = *const fn (ctx: ?*anyopaque, effect: *const Effect) callconv(.c) void;
 
 /// A value with a type in the machine: a pointer to its C struct, to the
-/// `uint32_t` of a union without data, or null without a type.
+/// `uint32_t` of an enum, or null without a type.
 pub const Shaped = ?*const anyopaque;
 
 pub const EventType = enum(u32) { shown = 1, rejected = 2, finished = 3, failed = 4 };

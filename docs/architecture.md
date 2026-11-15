@@ -234,7 +234,8 @@ while a context menu is open.
   the type of its form. For names that mean something in the project, such as a note's id, the
   project says what a user could pick right now. It is told where the value goes: the payload
   of which action, the field of which form, or the progress data of which effect, so a `path`
-  of a payload can be a file and one of a form a folder.
+  of a payload can be a file and one of a form a folder. A tagged union is a case the simulator
+  chooses, and the project is asked for its value by the name of the case, as for a field.
 - **Outcomes.** The project's `World` executes each effect: it returns the result of the
   effect's type or fails it, as an executor does, and builds the data of an error that carries
   data. Nothing is made up from a type. The simulator fails an effect with any error of the
@@ -562,6 +563,7 @@ static inline const char *app_SortOrder_text(app_SortOrder value);  /* NULL for 
   in the core. In the structs of the ABI each is a `const void *`:
   - a struct, if the type is a struct with fields
   - a `uint32_t`, the index of the case, if the type is an enum
+  - the struct of a union, if the type is a tagged union
   - `NULL` without a type, or for a struct without fields, since there is nothing to pass
 
   A shell doesn't cast one by an id. The header's typed functions read each as its struct, or
@@ -606,11 +608,31 @@ static inline const char *app_SortOrder_text(app_SortOrder value);  /* NULL for 
     not be read
   - `?*const T`, for a struct that holds itself, is a pointer, `NULL` when absent
   - a struct without fields has one `uint8_t unused`, since C has no empty struct
+  - a `union(enum)` is a struct `<prefix>_<type>` of its `tag`, the C enum
+    `<prefix>_<type>_tag`, the index of the case with a constant `<PREFIX>_<type>_<case>` per
+    case, and a field per case that holds a value, named for the case: a pointer to the value,
+    `NULL` unless the tag names the case. A string case is its `const char *`, a case of
+    `*const T` points to the `T`, and a case without a value (`void` or a struct without fields)
+    has no field. It is laid out as an event is, whose `type` names the one pointer that is set
+    ([ADR 0061](../../docs/adr/0061-a-tagged-union-crosses-the-c-abi-as-a-tag-and-a-pointer-per-case.md))
   - every struct is declared before any is defined, so one can point to another; a struct is
     defined after the structs it holds by value
 
-  A type C has no layout for, such as an `i128`, a hash map or a list of lists, is a compile
-  error of `abi.Abi` and of the header; the runtime and the simulator run on it.
+  ```c
+  typedef enum app_Preview_tag {
+      APP_Preview_empty = 0, APP_Preview_text = 1, APP_Preview_image = 2,
+  } app_Preview_tag;
+  struct app_Preview {
+      app_Preview_tag tag;
+      const char *text;               /* NULL unless `tag` is APP_Preview_text */
+      const app_ImageInfo *image;     /* NULL unless `tag` is APP_Preview_image */
+  };
+  ```
+
+  A shell reads a case with one check for `NULL`, and one that passes a union sets the tag and
+  the pointer of its case. A type C has no layout for, such as an `i128`, a hash map, a list of
+  lists or a union without a tag, is a compile error of `abi.Abi` and of the header; the runtime
+  and the simulator run on it.
 - **Names.** A struct is called as its Zig type without its namespace, a field as its field;
   the settings are `app_settings`, whatever their Zig type is called.
   Only the types a value of the ABI has are declared. A character of a view, operation, error
@@ -621,7 +643,9 @@ static inline const char *app_SortOrder_text(app_SortOrder value);  /* NULL for 
   `APP_TEXT_<name>`, a `#define` of a string literal, which C99, C++17 and Swift read as a
   constant (Swift as a `String`). An enum among the types that cross that declares
   `pub fn text(value: @This()) []const u8` gets `app_<Enum>_text(value)`, which returns the
-  text of the case, written when the header is, and `NULL` for a value that is no case. A
+  text of the case, written when the header is, and `NULL` for a value that is no case; a
+  tagged union that declares `pub fn text(tag: std.meta.Tag(@This())) []const u8` gets
+  `app_<Union>_text(tag)`, which takes the tag. A
   literal holds printable ASCII as it is, escapes `"`, `\` and `?` (no trigraph), writes a
   newline as `\n` and every other byte, UTF-8 among them, as a three-digit octal escape, which
   can't run into the character after it, as a hex escape can. A text with values in it is
@@ -636,11 +660,13 @@ static inline const char *app_SortOrder_text(app_SortOrder value);  /* NULL for 
   function is passed, and everything that points to, is copied before the function returns.
 - **Out of the core.** The core thread writes each event, and each effect, into an arena of its
   own (`abi.writeEvent`), which the release frees. `cabi.write` makes the C struct of a Zig
-  value.
+  value; the value of a union's case is written into the same arena.
 - **Into the core.** What a function is passed is copied into the memory of its message before
   the function returns: `cabi.read` makes the Zig value of a C struct. It checks what a C struct
   can hold and its type can't: a string that is `NULL` or not UTF-8, an array that is `NULL`
-  though its count is not 0, and an enum out of range. A message that fails the check, or names
+  though its count is not 0, an enum out of range, and a union whose tag is out of range or
+  whose pointer of the case the tag names is `NULL`; the pointers of its other cases are not
+  read. A message that fails the check, or names
   an action, a form or a notification kind the machine doesn't have, ends in `rejected` with the
   reason `unreadable` and a detail such as `Item.name is NULL`; an edit refused so of a form of
   the machine still counts in the form's `edits`. A result or error data that fails it fails

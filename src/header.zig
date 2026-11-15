@@ -15,6 +15,9 @@
 //!   namespace, and a field as its field
 //! - an enum is a C enum `<prefix>_<Name>` with a constant
 //!   `<PREFIX>_<Name>_<case>` per case
+//! - a tagged union is a struct `<prefix>_<Name>` of a `tag`, the C enum
+//!   `<prefix>_<Name>_tag` with a constant `<PREFIX>_<Name>_<case>` per case,
+//!   and a pointer per case that holds a value, named for the case
 //! - a character of a name that can't be part of a C identifier becomes `_`
 //!
 //! Two things that need the same C name, and a field called as a word C
@@ -118,7 +121,31 @@ pub fn write(comptime M: type, prefix: []const u8, w: *Writer) Writer.Error!void
             try h.fixed(std.fmt.comptimePrint("    $P_{s}_{s} = {d},\n", .{ cName(S, T), ident(case), i }));
         try h.fixed("} $p_" ++ cName(S, T) ++ ";\n\n");
     }
-    inline for (types.structs) |T| {
+    inline for (types.structs) |T| if (@typeInfo(T) == .@"union") {
+        const name = comptime cName(S, T);
+        try h.fixed("/* The cases of " ++ name ++ ": its `tag`. */\ntypedef enum $p_" ++ name ++ "_tag {\n");
+        inline for (@typeInfo(T).@"union".field_names, 0..) |case, i|
+            try h.fixed(std.fmt.comptimePrint("    $P_{s}_{s} = {d},\n", .{ name, ident(case), i }));
+        try h.fixed("} $p_" ++ name ++ "_tag;\n\n");
+    };
+    inline for (types.structs) |T| if (@typeInfo(T) == .@"union") {
+        const name = comptime cName(S, T);
+        try h.fixed("/* One of the cases of `tag`. The field of the case `tag` names points to\n" ++
+            " * its value; the fields of the other cases are NULL. */\nstruct $p_" ++ name ++ " {\n" ++
+            "    $p_" ++ name ++ "_tag tag;\n");
+        inline for (@typeInfo(T).@"union".field_names) |case| {
+            const note = " /* NULL unless `tag` is $P_" ++ name ++ "_" ++ comptime ident(case) ++ " */\n";
+            switch (comptime cabi.caseShapeOf(T, case)) {
+                .none => {},
+                .text => try h.fixed("    const char *" ++ case ++ ";" ++ note),
+                .value, .ref => {
+                    const P = comptime cType(S, cabi.CaseValue(T, case));
+                    try h.fixed("    const " ++ P ++ spaced(P) ++ "*" ++ case ++ ";" ++ note);
+                },
+            }
+        }
+        try w.writeAll("};\n\n");
+    } else {
         try h.fixed("struct $p_" ++ cName(S, T) ++ " {\n");
         const names = @typeInfo(T).@"struct".field_names;
         if (names.len == 0) try w.writeAll("    uint8_t unused; /* C has no struct without fields */\n");
@@ -143,7 +170,7 @@ pub fn write(comptime M: type, prefix: []const u8, w: *Writer) Writer.Error!void
             }
         }
         try w.writeAll("};\n\n");
-    }
+    };
 
     if (comptime pointer(S, d.settings)) |P| try h.fixed(
         "/* Creates a core and its threads with `settings`. NULL if that fails, or\n" ++
@@ -212,18 +239,26 @@ const intro =
     \\ * whose `T` holds the struct itself is a pointer instead, NULL when
     \\ * absent.
     \\ *
+    \\ * A tagged union is a struct of its `tag`, a $p_<Union>_tag, and a
+    \\ * pointer per case that holds a value, named for the case: the one the
+    \\ * tag names points to the value, a string case is its `const char *`,
+    \\ * and the others are NULL. A case without a value has no field. A shell
+    \\ * that passes a union sets the tag and the pointer of its case.
+    \\ *
     \\ * A function names a view, an operation, an effect, an action, a form, a
     \\ * notification kind, a list and a task by its id, and so does an event.
     \\ * $p_<kind>_name(id) names an id, for logging.
     \\ *
     \\ * The app's words: $P_TEXT_<name> is a text of the machine, a string
     \\ * constant, and $p_<Enum>_text(value) the text of a case of an enum that
-    \\ * declares one, NULL for a value that is no case.
+    \\ * declares one, NULL for a value that is no case; $p_<Union>_text(tag)
+    \\ * the same for a union.
     \\ *
     \\ * What the core is passed is checked: an id out of range, a string that
-    \\ * is NULL or not UTF-8, an array that is NULL though its count is not 0
-    \\ * and an enum out of range refuse the message with a $p_rejected event,
-    \\ * or fail the effect as `Internal`.
+    \\ * is NULL or not UTF-8, an array that is NULL though its count is not 0,
+    \\ * an enum or a tag out of range and a NULL pointer of the case a tag
+    \\ * names refuse the message with a $p_rejected event, or fail the effect
+    \\ * as `Internal`.
     \\ */
     \\
 ;
@@ -316,13 +351,17 @@ fn typedFunctions(comptime M: type, h: Header) Writer.Error!void {
         \\
         \\
     );
-    inline for (comptime textEnums(typesOf(M).enums)) |E| {
+    inline for (comptime textEnums(typesOf(M).enums ++ typesOf(M).structs)) |E| {
         const name = comptime cName(S, E);
-        try h.fixed("/* The text of a case of " ++ name ++ ", or NULL for a value that is no case. */\n" ++
-            "static inline const char *$p_" ++ name ++ "_text($p_" ++ name ++ " value) {\n    switch (value) {\n");
-        inline for (@typeInfo(E).@"enum".field_names) |case| {
+        // A union's text is that of its case, and the function takes the tag.
+        const Tag = if (@typeInfo(E) == .@"union") std.meta.Tag(E) else E;
+        const arg = if (Tag == E) "value" else "tag";
+        const param = if (Tag == E) "$p_" ++ name ++ " value" else "$p_" ++ name ++ "_tag tag";
+        try h.fixed("/* The text of a case of " ++ name ++ ", or NULL for a " ++ arg ++ " that is no case. */\n" ++
+            "static inline const char *$p_" ++ name ++ "_text(" ++ param ++ ") {\n    switch (" ++ arg ++ ") {\n");
+        inline for (@typeInfo(Tag).@"enum".field_names) |case| {
             try h.fixed("    case $P_" ++ name ++ "_" ++ comptime ident(case) ++ ": return ");
-            try stringLiteral(comptime E.text(@field(E, case)), h.w);
+            try stringLiteral(comptime E.text(@field(Tag, case)), h.w);
             try h.w.writeAll(";\n");
         }
         try h.w.writeAll("    default: return NULL;\n    }\n}\n\n");
@@ -403,7 +442,7 @@ fn typedFunctions(comptime M: type, h: Header) Writer.Error!void {
             const shape = comptime cabi.shapeOf(f.type, field);
             const B = compile.Bare(@FieldType(f.type, field));
             const value: struct { []const u8, []const u8 } = comptime switch (shape) {
-                .optional => if (@typeInfo(B) == .@"struct")
+                .optional => if (@typeInfo(B) == .@"struct" or @typeInfo(B) == .@"union")
                     .{ "const " ++ cType(S, B) ++ " *value", "    fields." ++ field ++ " = *value;\n" }
                 else
                     .{ declared(S, B) ++ "value", "    fields." ++ field ++ " = value;\n" },
@@ -460,10 +499,10 @@ fn typedFunctions(comptime M: type, h: Header) Writer.Error!void {
     inline for (id_kinds) |kind| try h.nameFunction(kind, comptime namesOfKind(M, kind));
 }
 
-/// The enums of `enums` that declare a `text`.
-fn textEnums(comptime enums: []const type) []const type {
+/// The enums and the unions of `types` that declare a `text`.
+fn textEnums(comptime types: []const type) []const type {
     var out: []const type = &.{};
-    for (enums) |E| if (@hasDecl(E, "text")) {
+    for (types) |E| if (@typeInfo(E) != .@"struct" and @hasDecl(E, "text")) {
         out = out ++ .{E};
     };
     return out;
@@ -512,15 +551,19 @@ fn pointer(comptime S: type, comptime T: ?type) ?[]const u8 {
     return switch (@typeInfo(t)) {
         .void => null,
         .@"struct" => |s| if (s.field_names.len == 0) null else "$p_" ++ cName(S, t),
-        .@"enum" => "$p_" ++ cName(S, t),
-        else => @compileError("a value of the ABI is a struct or an enum, not a " ++ @typeName(t)),
+        .@"enum", .@"union" => "$p_" ++ cName(S, t),
+        else => @compileError("a value of the ABI is a struct, an enum or a union, not a " ++ @typeName(t)),
     };
 }
 
 /// What a `const void *` of `T` points to, for a note.
 fn pointee(comptime S: type, comptime T: ?type) []const u8 {
     const p = pointer(S, T) orelse return "NULL";
-    return if (@typeInfo(T.?) == .@"enum") p ++ ", an enum" else p;
+    return switch (@typeInfo(T.?)) {
+        .@"enum" => p ++ ", an enum",
+        .@"union" => p ++ ", a union",
+        else => p,
+    };
 }
 
 fn plain(comptime names: []const []const u8) []const Id {
@@ -589,7 +632,7 @@ fn cType(comptime S: type, comptime T: type) []const u8 {
         .bool => "uint8_t",
         .int => |i| std.fmt.comptimePrint("{s}int{d}_t", .{ if (i.signedness == .unsigned) "u" else "", i.bits }),
         .float => |f| if (f.bits == 32) "float" else "double",
-        .@"enum", .@"struct" => "$p_" ++ cName(S, T),
+        .@"enum", .@"struct", .@"union" => "$p_" ++ cName(S, T),
         else => unreachable, // `write` refused it (`cabi.requireLayouts`)
     };
 }
@@ -613,7 +656,8 @@ fn caseTypes(comptime U: type) []const type {
 /// The enums and the structs the header declares.
 const Types = struct {
     enums: []const type,
-    /// A struct comes after the structs it holds by value.
+    /// The structs and the tagged unions, each a C struct. A struct comes
+    /// after the structs and the unions it holds by value.
     structs: []const type,
 };
 
@@ -637,6 +681,12 @@ fn visit(comptime T: type, comptime types: *Types, comptime seen: *[]const type)
             if (std.mem.indexOfScalar(type, seen.*, T) != null) return;
             seen.* = seen.* ++ .{T};
             for (s.field_types) |F| visit(F, types, seen);
+            types.structs = types.structs ++ .{T};
+        },
+        .@"union" => |u| {
+            if (std.mem.indexOfScalar(type, seen.*, T) != null) return;
+            seen.* = seen.* ++ .{T};
+            for (u.field_types) |F| visit(F, types, seen);
             types.structs = types.structs ++ .{T};
         },
         else => {},
@@ -696,6 +746,16 @@ fn checkNames(comptime M: type, comptime types: Types) void {
     }
     for (types.structs) |T| {
         lower.add(cName(S, T), "the type " ++ @typeName(T));
+        if (@typeInfo(T) == .@"union") {
+            lower.add(cName(S, T) ++ "_tag", "the type " ++ @typeName(T));
+            if (@hasDecl(T, "text")) lower.add(cName(S, T) ++ "_text", "the text of " ++ @typeName(T));
+            for (@typeInfo(T).@"union".field_names) |case| {
+                upper.add(cName(S, T) ++ "_" ++ ident(case), "the type " ++ @typeName(T));
+                if (cabi.caseShapeOf(T, case) != .none and !isFieldName(case))
+                    @compileError(@typeName(T) ++ "." ++ case ++ ": the case has no C name");
+            }
+            continue;
+        }
         for (@typeInfo(T).@"struct".field_names) |name| {
             if (!isFieldName(name)) @compileError(@typeName(T) ++ "." ++ name ++ ": the field has no C name");
         }

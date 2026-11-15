@@ -31,6 +31,15 @@ static void on_effect(void *ctx, const t_effect *effect) {
     t_core *core = (t_core *)ctx;
     const t_Pick *pick = t_effect_Fs_Pick(effect);
     const t_Path *subject = t_effect_subject(effect);
+    /* A union: the field of the case its tag names, which is not NULL, and the text of the case. */
+    if (pick && pick->has_shape) {
+        switch (pick->shape.tag) {
+        case T_Shape_label: (void)pick->shape.label[0]; break;
+        case T_Shape_inverse: (void)pick->shape.inverse->tag; break;
+        case T_Shape_group: (void)pick->shape.group->shapes_len; break;
+        default: (void)t_Shape_text(pick->shape.tag); break;
+        }
+    }
     if (pick && subject) {
         t_Found found = {0};
         found.total = (uint64_t)pick->count;
@@ -49,11 +58,17 @@ int shell_main(void) {
     t_settings setup = {"core", 1, 3};
     t_core *core = t_create(&setup);
     t_Path path = {"a"};
+    int64_t count = 3;
+    t_Shape drawn = {0};
     t_window *window;
     /* The callbacks come after the core, so their context can be the core. */
     t_start(core, on_event, on_effect, core);
     t_send_open(core, 1, &path);
     t_notify_moved(core, &path);
+    /* A shell that passes a union sets the tag and the pointer of its case. */
+    drawn.tag = T_Shape_count;
+    drawn.count = &count;
+    t_notify_drawn(core, &drawn);
     window = t_slice(core, 1, T_LIST_items, 0, 10);
     if (t_items_items(window)) (void)t_items_items(window)[0].name;
     t_release_window(window);

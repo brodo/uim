@@ -209,7 +209,9 @@ test "the header lays out every struct as Zig does" {
     comptime var declared = 0;
     inline for (comptime std.meta.declarations(types)) |name| {
         const T = @field(types, name);
-        if (@TypeOf(T) != type or @typeInfo(T) != .@"struct") continue;
+        if (@TypeOf(T) != type) continue;
+        // A tagged union is a C struct: its tag, and a pointer per case with a value.
+        if (@typeInfo(T) != .@"struct" and @typeInfo(T) != .@"union") continue;
         // The header leaves out what no value of the ABI uses.
         if (@hasDecl(h, "t_" ++ name)) {
             try expectSameLayout(Held(T), @field(h, "t_" ++ name));
@@ -219,7 +221,7 @@ test "the header lays out every struct as Zig does" {
     // The settings are `t_settings`, whatever their Zig type is called.
     try expect(!@hasDecl(h, "t_Setup"));
     try expectSameLayout(Held(types.Setup), h.t_settings);
-    try expectEqual(12, declared);
+    try expectEqual(14, declared);
     try expectSameLayout(abi.Event, h.t_event);
     try expectSameLayout(abi.Shown, h.t_shown);
     try expectSameLayout(abi.Form, h.t_form);
@@ -228,7 +230,7 @@ test "the header lays out every struct as Zig does" {
     // An id and an enum are C enums as wide as the uint32_t the core writes.
     const ids = .{
         h.t_view_id, h.t_op_id,   h.t_effect_id, h.t_error_id, h.t_action_id,
-        h.t_form_id, h.t_list_id, h.t_Speed,     h.t_kind,
+        h.t_form_id, h.t_list_id, h.t_Speed,     h.t_kind,     h.t_Shape_tag,
     };
     inline for (ids) |id| try expectEqual(4, @sizeOf(id));
     try expectSameLayout(abi.ErrorInfo, h.t_error_info);
@@ -278,6 +280,24 @@ test "the header has the machine's texts and the text of each case of an enum th
     try expectEqual(null, h.t_Speed_text(99));
     // An enum without a text has no function.
     try expect(!@hasDecl(h, "t_Pace_text"));
+    // A union's text takes the tag.
+    try expectEqualStrings("A group", std.mem.span(h.t_Shape_text(h.T_Shape_group)));
+    try expectEqualStrings(t.Shape.text(.inverse), std.mem.span(h.t_Shape_text(h.T_Shape_inverse)));
+    try expectEqual(null, h.t_Shape_text(99));
+}
+
+test "the header numbers the cases of a union as the machine does, and a case without a value has no field" {
+    inline for (@typeInfo(t.Shape).@"union".field_names, 0..) |name, i| {
+        try expectEqual(i, @field(h, "T_Shape_" ++ name));
+        try expectEqual(i, @backingInt(@field(std.meta.Tag(t.Shape), name)));
+    }
+    try expect(!@hasField(h.t_Shape, "none"));
+    try expectEqual([*c]const u8, @FieldType(h.t_Shape, "label"));
+    try expectEqual([*c]const i64, @FieldType(h.t_Shape, "count"));
+    try expectEqual([*c]const h.t_Shape, @FieldType(h.t_Shape, "inverse"));
+    try expectEqual([*c]const h.t_Group, @FieldType(h.t_Shape, "group"));
+    try expectEqual(h.t_Shape, @FieldType(h.t_Pick, "shape"));
+    try expectEqual([*c]const h.t_Shape, @FieldType(h.t_Pick, "shapes"));
 }
 
 test "the header numbers views, operations, effects and enums as the machine does" {
@@ -603,7 +623,7 @@ const Log = struct {
                 if (loose.has_labels != 0) for (loose.labels[0..loose.labels_len]) |label| {
                     w.print(" {s}:{s}", .{ label.key, label.value }) catch |e| break :blk e;
                 };
-            } else if (effect.*.effect_id == h.T_EFFECT_Fs_Plain) {
+            } else if (effect.*.effect_id == h.T_EFFECT_Fs_Plain or effect.*.effect_id == h.T_EFFECT_Fs_Draw) {
                 w.writeAll(if (effect.*.payload == null) "NULL" else "?") catch |e| break :blk e;
             } else @panic("an effect the machine doesn't have");
         }) catch @panic("out of memory");
@@ -699,6 +719,44 @@ fn describePick(w: *Io.Writer, pick: *const h.t_Pick) Io.Writer.Error!void {
     if (pick.has_modes != 0) {
         try w.writeAll(" modes=");
         for (0..pick.modes_len) |i| try w.print("{d},", .{pick.modes[i]});
+    }
+    if (pick.has_shape != 0) {
+        try w.writeAll(" shape=");
+        try describeShape(w, &pick.shape);
+    }
+    if (pick.has_shapes != 0) {
+        try w.writeAll(" shapes=");
+        for (0..pick.shapes_len) |i| {
+            try describeShape(w, &pick.shapes[i]);
+            try w.writeAll(",");
+        }
+    }
+}
+
+/// A union as a shell reads it: the field of the case its tag names, which is not NULL.
+fn describeShape(w: *Io.Writer, of: [*c]const h.t_Shape) Io.Writer.Error!void {
+    const shape: *const h.t_Shape = of;
+    try w.print("{s}", .{h.t_Shape_text(shape.tag)});
+    switch (shape.tag) {
+        h.T_Shape_none => {},
+        h.T_Shape_label => try w.print(":{s}", .{shape.label}),
+        h.T_Shape_count => try w.print(":{d}", .{shape.count.*}),
+        h.T_Shape_speed => try w.print(":{s}", .{h.t_Speed_text(shape.speed.*)}),
+        h.T_Shape_at => try w.print(":{d}", .{shape.at.*.x}),
+        h.T_Shape_inverse => {
+            try w.writeAll("(");
+            try describeShape(w, shape.inverse);
+            try w.writeAll(")");
+        },
+        h.T_Shape_group => {
+            try w.writeAll("[");
+            for (0..shape.group.*.shapes_len) |i| {
+                if (i != 0) try w.writeAll(",");
+                try describeShape(w, &shape.group.*.shapes[i]);
+            }
+            try w.writeAll("]");
+        },
+        else => @panic("a case Shape doesn't have"),
     }
 }
 
@@ -1066,6 +1124,124 @@ test "a view model, the items of a list, a notification and the fields of a form
             "form=Rename valid=0 edits=5 name= keep=1 error[0]=Required hint[1]=It stays",
         try log.next(),
     );
+}
+
+/// A `t_Shape` as a shell builds one: the tag, and the fields of `case` set, the others NULL.
+fn shaped(tag: anytype, case: anytype) h.t_Shape {
+    var shape = std.mem.zeroes(h.t_Shape);
+    shape.tag = @intCast(tag);
+    inline for (@typeInfo(@TypeOf(case)).@"struct".field_names) |name| @field(shape, name) = @field(case, name);
+    return shape;
+}
+
+test "a tagged union through the C header: a field, the items of a list and a whole value" {
+    const gpa = std.testing.allocator;
+    var log: Log = .{ .gpa = gpa, .io = std.testing.io };
+    defer log.deinit();
+    const setup: h.t_settings = .{ .label = "unions", .has_limit = 0, .limit = 0 };
+    const core = h.t_create(&setup).?;
+    defer h.t_destroy(core);
+    h.t_start(core, Log.onEvent, Log.onEffect, &log);
+    try expectEqualStrings("shown Home revision=1 blocking=- params=NULL model=null", try log.next());
+
+    // A shell sets the tag and the pointer of its case; one that holds itself points to
+    // another, directly or through a struct.
+    const count: i64 = 7;
+    const speed: h.t_Speed = h.T_Speed_slow;
+    const where: h.t_Where = .{ .x = 4, .has_label = 0, .label = null };
+    const labelled = shaped(h.T_Shape_label, .{ .label = "x" });
+    const inner = [_]h.t_Shape{
+        shaped(h.T_Shape_count, .{ .count = &count }),
+        shaped(h.T_Shape_none, .{}),
+        shaped(h.T_Shape_speed, .{ .speed = &speed }),
+    };
+    const group: h.t_Group = .{ .shapes = &inner, .shapes_len = inner.len };
+    const shapes = [_]h.t_Shape{
+        shaped(h.T_Shape_inverse, .{ .inverse = &labelled }),
+        shaped(h.T_Shape_group, .{ .group = &group }),
+    };
+    var pick: h.t_Pick = std.mem.zeroes(h.t_Pick);
+    pick.count = 1;
+    pick.has_shape = 1;
+    pick.shape = shaped(h.T_Shape_at, .{ .at = &where });
+    pick.has_shapes = 1;
+    pick.shapes = &shapes;
+    pick.shapes_len = shapes.len;
+
+    // Into the core, and out again as the payload of an effect, in its arena.
+    h.t_send_pick(core, 1, &pick);
+    try expectEqualStrings(
+        "effect Fs.Pick subject=(path=here) count=1 shape=A place:4 " ++
+            "shapes=The inverse(A label:x),A group[A number:7,Nothing,A speed:Slow],",
+        try log.next(),
+    );
+    _ = try log.next();
+    h.t_resolve_Fs_Pick(core, log.request, &std.mem.zeroes(h.t_Found));
+    _ = try log.next();
+    // An executor gets it as its Zig value.
+    h.t_send_run(core, 1, &pick);
+    _ = try log.next();
+    try expectEqualStrings(
+        "shown Home revision=1 blocking=- params=NULL model={\"count\":1,\"shape\":{\"at\":{\"x\":4}}," ++
+            "\"shapes\":[{\"inverse\":{\"label\":\"x\"}},{\"group\":{\"shapes\":[{\"count\":7},{\"none\":{}}," ++
+            "{\"speed\":\"slow\"}]}}]}",
+        try log.next(),
+    );
+
+    // A union as the whole result of an effect.
+    h.t_send_draw(core, 1);
+    try expectEqualStrings("effect Fs.Draw subject=NULL NULL", try log.next());
+    _ = try log.next();
+    h.t_resolve_Fs_Draw(core, log.request, &shaped(h.T_Shape_group, .{ .group = &group }));
+    try expectEqualStrings(
+        "shown Home revision=1 blocking=- params=NULL " ++
+            "model={\"group\":{\"shapes\":[{\"count\":7},{\"none\":{}},{\"speed\":\"slow\"}]}}",
+        try log.next(),
+    );
+    // A tag out of range, and a NULL pointer of the case the tag names, fail it as Internal.
+    const unreadable = [_]struct { h.t_Shape, []const u8 }{
+        .{ shaped(7, .{}), "Shape.tag is not a case of Shape" },
+        .{ shaped(h.T_Shape_at, .{ .label = "not read" }), "Shape.at is NULL" },
+    };
+    var revision: u64 = 1;
+    for (unreadable) |case| {
+        h.t_send_draw(core, revision);
+        _ = try log.next();
+        _ = try log.next();
+        h.t_resolve_Fs_Draw(core, log.request, &case[0]);
+        const failed = try gpa.print(
+            "shown Err revision={d} blocking=- params=NULL error=Internal:{s} model=null",
+            .{ revision + 1, case[1] },
+        );
+        defer gpa.free(failed);
+        try expectEqualStrings(failed, try log.next());
+        h.t_send_close(core, revision + 1);
+        _ = try log.next();
+        revision += 2;
+    }
+
+    // A union as the whole data of a notification. The pointers of the other cases are not read.
+    const garbage: [*c]const u8 = @ptrFromInt(0x8);
+    const elsewhere: [*c]const h.t_Where = @ptrFromInt(0x8);
+    h.t_notify_drawn(core, &shaped(h.T_Shape_none, .{ .label = garbage, .at = elsewhere }));
+    const drawn = try gpa.print("shown Home revision={d} blocking=- params=NULL model={{\"none\":{{}}}}", .{revision});
+    defer gpa.free(drawn);
+    try expectEqualStrings(drawn, try log.next());
+    const countless = shaped(h.T_Shape_count, .{});
+    const nowhere: h.t_Group = .{ .shapes = null, .shapes_len = 1 };
+    const refused = [_]struct { ?*const h.t_Shape, []const u8 }{
+        .{ &shaped(9, .{}), "Shape.tag is not a case of Shape" },
+        .{ &shaped(h.T_Shape_label, .{}), "Shape.label is NULL" },
+        .{ &shaped(h.T_Shape_inverse, .{ .inverse = &countless }), "Shape.count is NULL" },
+        .{ &shaped(h.T_Shape_group, .{ .group = &nowhere }), "Group.shapes is NULL, but shapes_len is not 0" },
+        .{ null, "the Shape is NULL" },
+    };
+    for (refused) |case| {
+        h.t_notify_drawn(core, case[0]);
+        const rejected = try gpa.print("rejected notify:drawn: unreadable: {s}", .{case[1]});
+        defer gpa.free(rejected);
+        try expectEqualStrings(rejected, try log.next());
+    }
 }
 
 /// Keeps the first event it is handed, and gives back the others.

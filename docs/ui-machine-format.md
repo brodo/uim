@@ -105,6 +105,12 @@ pub const NoteList = struct {
 };
 
 pub const SyncStatus = enum { idle, busy };
+
+pub const Preview = union(enum) {
+    empty,
+    text: []const u8,
+    image: ImageInfo,
+};
 ```
 
 - **Naming types.** Where the machine has a value, it names the type of it: the live state, a
@@ -112,15 +118,24 @@ pub const SyncStatus = enum { idle, busy };
   `request`, an effect's `request`, `result` and `progress`, the machine's `subject` and
   `settings`, and the types of `error_data`, `notifications` and `forms`. The live state, params,
   view models, payloads, the fields of forms and the settings are structs; the others may also
-  be enums.
+  be enums or tagged unions.
 - **What crosses the C ABI** is a type the ABI can lay out: `[]const u8` (a string), an int of
-  8, 16, 32 or 64 bits, `f32` and `f64`, `bool`, an enum, a struct of these, `[]const T` and
-  `?T`. A struct that holds itself does so through `?*const T` or a list. An item of a list is
-  a string, a number, a bool, an enum or a struct: a list of lists or of `?T` gets a struct of
-  its own. Any other type, such as an `i128`, a `u7` or a hash map, has no C layout: the C ABI
+  8, 16, 32 or 64 bits, `f32` and `f64`, `bool`, an enum, a `union(enum)`, a struct of these,
+  `[]const T` and `?T`. A struct that holds itself does so through `?*const T` or a list. An
+  item of a list is a string, a number, a bool, an enum, a union or a struct: a list of lists or
+  of `?T` gets a struct of its own. Any other type, such as an `i128`, a `u7`, a hash map or a
+  union without a tag (an `extern` or a `packed` one among them), has no C layout: the C ABI
   and the header refuse it with a compile error (section 9), while the runtime and the
   simulator run on it. The live state and an operation's request don't cross, so they may hold
   anything.
+- **A tagged union** is a value that is one of several things, each with its own data, such
+  as a preview that is empty, a text or an image. It stands where an enum may: as a field, as
+  the item of a list, and as a whole value where the machine doesn't ask for a struct
+  ([ADR 0061](../../docs/adr/0061-a-tagged-union-crosses-the-c-abi-as-a-tag-and-a-pointer-per-case.md)).
+  A case holds no value (`void` or a struct without fields), or a string, a number, a bool, an
+  enum, a struct or a union, or a `*const T` of a struct or a union, through which a union may
+  hold itself. A case that is a list or a `?T` gets a struct of its own, and a case can't be
+  called `tag`, which its C struct holds.
 - **An int keeps its width.** A `u32` crosses as a `uint32_t`, so a type can say that a number
   is never negative or fits in 32 bits.
 - **A map** is a list like any other: a slice of a struct of a key and a value.
@@ -160,6 +175,9 @@ pub const SortOrder = enum {
   `pub fn text(value: @This()) []const u8`. The header has `<p>_<Enum>_text(value)`, which
   returns the text of the case and `NULL` for a value that is no case, so a shell switches over
   no case to show it.
+- **A case of a tagged union has a text** if the union declares
+  `pub fn text(tag: std.meta.Tag(@This())) []const u8`: the text of a case doesn't depend on
+  its value. The header has `<p>_<Union>_text(tag)`, which takes the tag.
 - **A text with values in it** is a function of the app core, and a view model carries its
   result: the header has no template, and a shell substitutes nothing.
 - **What a call in flight is doing** is the `doing` of its entry in the event's `running`,
@@ -751,7 +769,8 @@ such as `views.Home.actions.open: reaches Item without its required params: id`:
   or if the action's payload requires it. `start`, a task and a `requires` supply none.
 - `texts` is not a struct, has a field, or declares something that is not a constant text; a
   text is not UTF-8 or holds a zero byte. The `text` of an enum among the types that cross is
-  not `fn (E) []const u8`, or a case's text is not UTF-8 or holds a zero byte (section 1.3).
+  not `fn (E) []const u8`, the `text` of a union is not `fn (std.meta.Tag(U)) []const u8`, or
+  a case's text is not UTF-8 or holds a zero byte (section 1.3).
 
 Reachability is only checked on a machine without the problems before it, detached operations
 after that, params after that, and texts last.
@@ -927,5 +946,6 @@ The [Zig library](../README.md) implements this contract in Zig names. Over its 
 value with a type is the C struct of its type: the params and the view model of a view, the
 items of its lists, the payload of an action, the `request` and `result` of an effect and the
 `subject` of its call, the data of an error that `error_data` declares, the data of a
-notification and the fields of a form, and the C header has a typed function for each. An enum crosses as the number
-of its case. [architecture.md](architecture.md), section 6.5, says how each type is laid out.
+notification and the fields of a form, and the C header has a typed function for each. An
+enum crosses as the number of its case, and a tagged union as its tag and a pointer per case.
+[architecture.md](architecture.md), section 6.5, says how each type is laid out.
