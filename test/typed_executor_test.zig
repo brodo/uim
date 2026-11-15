@@ -150,7 +150,7 @@ const Recorder = struct {
             else => return,
         };
         // The core is busy: the view comes again when the operation is done.
-        if (shown.busy != null) return;
+        if (shown.blocking() != null) return;
         const text = if (shown.@"error") |e|
             r.gpa.print("{t}: {t}, {s}", .{ shown.view, e.name, e.cause })
         else

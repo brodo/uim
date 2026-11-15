@@ -387,7 +387,7 @@ pub fn Simulation(comptime M: type) type {
                 }
                 if (sim.finished) return;
                 const shown = try sim.shownNow();
-                if (shown == null or shown.?.running.len != 0 or shown.?.busy != null) {
+                if (shown == null or shown.?.running.len != 0) {
                     const count = if (shown) |s| s.running.len else 0;
                     return sim.violate("requests still in flight after every executor answered: {d}", .{count});
                 }
@@ -1051,8 +1051,8 @@ pub fn Simulation(comptime M: type) type {
                     const to_main = do == .view and tables.views[do.view].kind == .main;
                     leaves = leaves or do == .back or do == .home or to_main;
                 }
-                if (shown.busy) |op| {
-                    if (acts) try problems.add("actions are available while the machine waits for {t}", .{op});
+                if (shown.blocking()) |request| {
+                    if (acts) try problems.add("actions are available while the machine waits for {t}", .{request.op});
                 } else if (shown.kind != .main and !leaves) {
                     const stuck = "{t} cannot be left: no available action goes back, home or to a main view";
                     try problems.add(stuck, .{shown.view});

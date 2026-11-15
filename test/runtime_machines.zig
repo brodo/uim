@@ -110,7 +110,7 @@ pub const actions = struct {
                     .{ .name = .close, .do = .back },
                     .{ .name = .onX, .do = .to(.Home), .when = .hasParamsXInModeX },
                     .{ .name = .again, .do = .replace(.D) },
-                    .{ .name = .fresh, .do = .replace(.D), .params = .of(.{ .x = null }) },
+                    .{ .name = .fixup, .do = .replace(.D), .params = .of(.{ .mode = "fixup" }) },
                 },
             },
             .{

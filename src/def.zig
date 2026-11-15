@@ -135,7 +135,7 @@ pub const Action = struct {
     /// The type of the payload, a struct.
     payload: ?type = null,
     /// Constants added to the action's context: `.of(.{ .format = .pdf })`.
-    /// One that is null clears that param of the view.
+    /// Each sets its param to a value; none is null.
     params: ?Constants = null,
 };
 
@@ -150,11 +150,6 @@ pub const Constants = struct {
 
     pub fn names(comptime c: Constants) []const [:0]const u8 {
         return @typeInfo(c.Literal).@"struct".field_names;
-    }
-
-    /// Is the constant `name` null? It clears the param then.
-    pub fn clears(comptime c: Constants, comptime name: []const u8) bool {
-        return @FieldType(c.Literal, name) == @TypeOf(null);
     }
 
     pub fn value(comptime c: Constants) c.Literal {

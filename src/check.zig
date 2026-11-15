@@ -10,8 +10,7 @@
 //! 2. Every view, route and operation can be reached from `start` or a task.
 //! 3. A detached operation doesn't continue with a blocking or detached one,
 //!    and its error routes don't close a view.
-//! 4. Every required param is supplied on every way to a view or operation,
-//!    and an action only clears params its view declares.
+//! 4. Every required param is supplied on every way to a view or operation.
 //!
 //! `reaching` finds, by following targets the same way, which actions can
 //! lead to each operation.
@@ -133,6 +132,10 @@ fn Checker(comptime Context: type) type {
                 names = names ++ .{@tagName(a.name)};
                 if (c.condition(here, a.when)) |p| return p;
                 if (a.payload) |P| if (@typeInfo(P) != .@"struct") return say(here, "a payload is a struct", .{});
+                if (a.params) |constants| for (constants.names()) |name| {
+                    if (@FieldType(constants.Literal, name) == @TypeOf(null))
+                        return say(here, "the constant \"{s}\" is null; a constant sets a value", .{name});
+                };
                 if (a.valid_form and global) return say(here, "\"valid_form\" is used on a global action", .{});
                 if (a.valid_form and !has_form) return say(here, "\"valid_form\" is used on a view without a form", .{});
                 const runs_operation = a.do.where == .name and contains(namesOf(c.d.operations), @tagName(a.do.name.?));
@@ -299,15 +302,6 @@ fn Checker(comptime Context: type) type {
             for (&op_required, d.operations) |*r, o| r.* = fields(o.params, .required);
             const required = view_required ++ @as([d.routes.len]Names, @splat(0)) ++ op_required;
 
-            // A global action may clear what at least one global view declares.
-            var global_declared: Names = 0;
-            for (d.views) |v| if (v.global) {
-                global_declared |= fields(v.params, .all);
-            };
-            for (d.global) |a| {
-                if (clearsDeclared("global.actions." ++ @tagName(a.name), a, global_declared)) |p| return p;
-            }
-
             for (d.views, c.t.views, 0..) |v, tv, vi| {
                 for (d.global, c.t.global) |a, ta| if (inherits(tv, ta)) {
                     const at = "global.actions." ++ @tagName(a.name) ++ " (sent in " ++ @tagName(v.name) ++ ")";
@@ -315,7 +309,6 @@ fn Checker(comptime Context: type) type {
                 };
                 for (v.actions, tv.actions) |a, ta| {
                     const at = "views." ++ @tagName(v.name) ++ ".actions." ++ @tagName(a.name);
-                    if (clearsDeclared(at, a, fields(v.params, .all))) |p| return p;
                     if (c.walk(at, ta, supplied(a, view_required[vi]), &required)) |p| return p;
                 }
                 if (tv.requires) |otherwise| {
@@ -330,20 +323,13 @@ fn Checker(comptime Context: type) type {
             return null;
         }
 
-        fn clearsDeclared(comptime at: []const u8, comptime a: def.Action, comptime declared: Names) ?[]const u8 {
-            const constants = a.params orelse return null;
-            for (constants.names()) |name| if (constants.clears(name) and declared & bit(name) == 0)
-                return say(at, "clears \"{s}\", which is not a declared param of the view", .{name});
-            return null;
-        }
-
         /// What the action `a` supplies when it is sent in a view that
-        /// requires `view_required`: those without the ones it clears, its
-        /// constants, and the fields its payload always has.
+        /// requires `view_required`: those, its constants, and the fields its
+        /// payload always has.
         fn supplied(comptime a: def.Action, comptime view_required: Names) Names {
             var out = view_required;
             if (a.params) |constants| for (constants.names()) |name| {
-                if (constants.clears(name)) out &= ~bit(name) else out |= bit(name);
+                out |= bit(name);
             };
             return out | fields(a.payload, .required);
         }

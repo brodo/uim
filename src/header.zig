@@ -269,6 +269,19 @@ fn typedFunctions(comptime M: type, h: Header) Writer.Error!void {
     );
 
     // What an event, an effect and a window hold, as their structs.
+    try h.fixed(
+        \\/* The blocking request the machine waits for: the entry of a shown event's
+        \\ * `running` whose mode is blocking, or NULL for none and for another event. */
+        \\static inline const $p_running *$p_blocking(const $p_event *event) {
+        \\    if (!event || !event->shown) return NULL;
+        \\    for (size_t i = 0; i < event->shown->running_len; i++) {
+        \\        if (event->shown->running[i].mode == $P_MODE_BLOCKING) return &event->shown->running[i];
+        \\    }
+        \\    return NULL;
+        \\}
+        \\
+        \\
+    );
     inline for (d.views) |v| {
         const name = comptime ident(@tagName(v.name));
         if (comptime pointer(v.view_model)) |P| try h.fixed(
@@ -727,9 +740,7 @@ const fixed_types =
     \\    const $p_form *form; /* the form of the top view, or NULL */
     \\    const $p_action_id *actions; /* the available actions */
     \\    size_t actions_len;
-    \\    uint8_t has_busy; /* whether the machine waits for a blocking operation */
-    \\    $p_op_id busy; /* if `has_busy` */
-    \\    const $p_running *running;
+    \\    const $p_running *running; /* the requests in flight; $p_blocking finds the one the machine waits for */
     \\    size_t running_len;
     \\} $p_shown;
     \\

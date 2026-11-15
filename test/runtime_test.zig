@@ -575,7 +575,7 @@ test "a view holds only the params it declares" {
     try expect(!s.rt.isAvailable(.onX));
 }
 
-test "an action hands its view's params on, without those a null constant clears" {
+test "an action hands its view's params on, and its constants win over them" {
     const s = try Act.create();
     defer s.destroy();
     _ = s.hstart();
@@ -583,9 +583,9 @@ test "an action hands its view's params on, without those a null constant clears
     const again = (try Act.shown(s.hsend(.again, {}))).params.D;
     try expectEqualStrings("squash", again.mode.?);
     try expectEqualStrings("1", again.x.?);
-    const fresh = (try Act.shown(s.hsend(.fresh, {}))).params.D;
-    try expectEqualStrings("squash", fresh.mode.?);
-    try expectEqual(null, fresh.x);
+    const fixup = (try Act.shown(s.hsend(.fixup, {}))).params.D;
+    try expectEqualStrings("fixup", fixup.mode.?);
+    try expectEqualStrings("1", fixup.x.?);
 }
 
 test "Shown points at the open view's params, and a closed view's last until the next message" {
@@ -911,7 +911,7 @@ test "a blocking request is shown as busy, and comes out of takeStarted once" {
     defer s.destroy();
     _ = s.rt.start();
     const ev = try Requests.shown(s.send(.run, {}));
-    try expectEqual(.@"Op.A", ev.busy.?);
+    try expectEqual(.@"Op.A", ev.blocking().?.op);
     try expectEqual(.blocking, ev.running[0].mode);
     const started = s.rt.takeStarted();
     try expectEqual(1, started.len);
@@ -1019,7 +1019,7 @@ test "notify updates the app and shows the view again" {
     try expectEqual(0, count(first.actions, .guarded));
     _ = s.send(.run, {});
     const ev = try Requests.shown(s.notify(.{ .ok = true }));
-    try expectEqual(.@"Op.A", ev.busy.?); // shown again while busy, but nothing is clickable
+    try expectEqual(.@"Op.A", ev.blocking().?.op); // shown again while busy, but nothing is clickable
     try expectEqual(0, ev.actions.len);
 }
 
@@ -1038,7 +1038,7 @@ test "a task never navigates and runs beside a blocking request" {
     try expectEqual(.Tick, bg.call.task.?);
     const ev = try Tasks.shown(s.resolveOk(bg.call.id, .@"Op.Bg"));
     try expectEqual(.Home, ev.view);
-    try expectEqual(.@"Op.Slow", ev.busy.?);
+    try expectEqual(.@"Op.Slow", ev.blocking().?.op);
     try expectEqual(1, ev.running.len);
     try expectEqual(.@"Op.Slow", ev.running[0].op);
     try expectEqual(.Elsewhere, (try Tasks.shown(s.resolveOk(fg_id, .@"Op.Slow"))).view);
@@ -1170,7 +1170,7 @@ test "a detached operation continues at once and keeps other operations out" {
     _ = s.send(.open, {});
     const ev = try Modes.shown(s.send(.push, {}));
     try expectEqual(.Home, ev.view); // its `then` (back) ran at once
-    try expect(ev.busy == null);
+    try expect(ev.blocking() == null);
     try expectEqual(1, ev.running.len);
     try expectEqual(.detached, ev.running[0].mode);
     // what could start a blocking operation is disabled
@@ -1211,7 +1211,7 @@ test "the latest concurrent request wins, and its outcome never navigates" {
     _ = s.send(.load, .{ .n = 1 });
     const ev = try Modes.shown(s.send(.load, .{ .n = 2 }));
     try expectEqual(1, ev.running.len);
-    try expect(ev.busy == null);
+    try expect(ev.blocking() == null);
     const started = s.rt.takeStarted();
     try expectEqual(1, started.len); // the replaced one no longer needs to run
     try expectEqual(2, started[0].call.payload.MaybeN.n.?);
@@ -1240,7 +1240,7 @@ test "a concurrent operation runs beside a blocking one, but not the other way r
     const save = (try s.requested(s.send(.save, {}))).call.id;
     // blocking stops every action
     try expectEqual(.busy, (try Modes.rejected(s.send(.load, .{}))).reason);
-    try expectEqual(.@"Op.Save", (try Modes.shown(s.resolveOk(load, .@"Op.Load"))).busy.?);
+    try expectEqual(.@"Op.Save", (try Modes.shown(s.resolveOk(load, .@"Op.Load"))).blocking().?.op);
     try expectEqual(.Other, (try Modes.shown(s.resolveOk(save, .@"Op.Save"))).view);
 }
 
@@ -1248,7 +1248,7 @@ test "a concurrent operation can continue with a blocking one" {
     const s = try Modes.create();
     defer s.destroy();
     _ = s.rt.start();
-    try expectEqual(.@"Op.Save", (try Modes.shown(s.send(.loadThenSave, {}))).busy.?);
+    try expectEqual(.@"Op.Save", (try Modes.shown(s.send(.loadThenSave, {}))).blocking().?.op);
     const started = s.rt.takeStarted(); // both, in the order they started
     try expectEqual(2, started.len);
     try expectEqual(.@"Op.Load", started[0].call.op);

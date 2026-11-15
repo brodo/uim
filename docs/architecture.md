@@ -64,8 +64,9 @@ replays exactly. That makes it useful for bug reports.
    `Shown(view, view_model, actions, …)`.
 3. If the machine reaches an **operation**, the app core turns it into **exactly one effect
    request** (`App.prepare`). The operation's *mode* says what the machine does meanwhile (§7.1):
-   - For a **blocking** operation the machine waits. The runtime returns `Shown` with `busy`
-     set and no actions enabled except quitting, or `Waiting` if no view is open yet. While it
+   - For a **blocking** operation the machine waits. The runtime returns `Shown` with the
+     request in `running` as the entry whose mode is blocking, which `Shown.blocking()` finds,
+     and no actions enabled except quitting, or `Waiting` if no view is open yet. While it
      waits, `send()` is rejected as *busy*; `Shown` events still arrive (for progress or other
      results).
    - For a **detached** or **concurrent** operation the machine continues at once, so the user
@@ -120,6 +121,8 @@ Tests inject fake or scripted executors in the same place.
 
 The rule: **state goes in the core if a condition, a route, an operation, a validator or a test
 reads it, or if it must survive a restart**. Everything else is visual and stays in the shell.
+A core serves one window: it has one view stack, and its messages and events name no window.
+An app with several windows creates a core for each.
 
 - Facts about the app's data
   - Owner: core
@@ -303,7 +306,7 @@ timers and two callbacks, and it has one function per message of §6.2.
   task that can't start then is skipped without an event.
 - **Events.** Each message ends in at most one event for the callback: `shown`, `rejected`,
   `finished` or `failed`. While the machine waits for a blocking request, the event is a `shown`
-  with `busy` set.
+  whose `running` holds that request with its mode, blocking.
 - **Data.** A message carries its data as values of the machine's Zig types. The host copies
   them when the message is queued. The C ABI builds them from C structs in the message's own
   memory (§6.5), so the runtime and the app core only see Zig values.
@@ -355,9 +358,8 @@ typedef struct app_shown {
     const app_form *form;          // the form of the top view, or NULL
     const app_action_id *actions;  // the available actions
     size_t actions_len;
-    uint8_t has_busy;              // whether the machine waits for a blocking operation
-    app_op_id busy;                // which, if `has_busy`
-    const app_running *running;    // {id, op, has_task, task, mode, cancellable, cancelling} each
+    const app_running *running;    // {id, op, has_task, task, mode, cancellable, cancelling} each;
+                                   // app_blocking finds the one the machine waits for
     size_t running_len;
 } app_shown;
 
@@ -471,6 +473,7 @@ static inline void app_send_notes_item_select(app_core *, uint64_t revision, app
 static inline void app_edit_RenameNote_title(app_core *, uint64_t revision, const char *value);
 static inline void app_notify_watcher(app_core *, const app_NotebookStatus *data);
 static inline const char *app_view_name(app_view_id id);   /* and one per kind of id, for logging */
+static inline const app_running *app_blocking(const app_event *event);  /* NULL if nothing blocks */
 ```
 
 - **Layout.** A string is UTF-8 and ends with a zero byte. An array is a pointer `x` and a count
@@ -497,7 +500,8 @@ static inline const char *app_view_name(app_view_id id);   /* and one per kind o
   A shell doesn't cast one by an id. The header's typed functions read each as its struct, or
   `NULL` for a value of another view, form, operation or list: `app_shown_<View>`,
   `app_params_<View>`, `app_form_<Form>`, `app_effect_<Op>`, `app_effect_subject` and
-  `app_items_<list>`. And they pass each as its struct: `app_send_<action>` with the action's
+  `app_items_<list>`; `app_blocking` finds the entry of a shown event's `running` that the
+  machine waits for, or `NULL`. And they pass each as its struct: `app_send_<action>` with the action's
   payload (an action that takes payloads of several types, or none in some views, has
   `app_send_<action>_<Type>` per type and `app_send_<action>` without), `app_edit_<Form>_<field>`
   with one field's value, `app_resolve_<Op>` with a result and `app_notify_<kind>` with the
@@ -509,8 +513,8 @@ static inline const char *app_view_name(app_view_id id);   /* and one per kind o
   `app_notification_id`, `app_list_id` and `app_task_id`, and so do the enums of the machine's
   types. C++ refuses an id of another kind, Swift imports each as a type of its own, and a C
   compiler warns on a mix. An id out of range refuses the message. Events carry ids too: the
-  view, the stack and the actions of a shown event, its form, the operation it is `busy` with,
-  and the operation and the task of a request in flight. `app_<kind>_name(id)` names an id, for
+  view, the stack and the actions of a shown event, its form, and the operation and the task of
+  a request in flight. `app_<kind>_name(id)` names an id, for
   logging. The `view_id` of `app_send` is not compared with the top view: the revision already
   refuses a message sent for another view stack, and the runtime a payload of another type than
   the action's. A request resolved with an unknown `op_id`, without an outcome, with an

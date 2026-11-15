@@ -165,21 +165,14 @@ test "every required param is supplied on every way to a view or operation" {
     );
 }
 
-test "a null constant clears a param of the view, which is then not supplied" {
-    const cleared: View = comptime .{ .name = .Item, .kind = .dialog, .params = Id, .actions = &.{
+test "a constant is never null" {
+    const nulled: View = comptime .{ .name = .Item, .kind = .dialog, .params = Id, .actions = &.{
         close,
         .{ .name = .more, .do = .replace(.Item), .params = .of(.{ .id = null }) },
     } };
     try expectProblem(
-        machineOf(&.{ home(&.{.{ .name = .open, .do = .to(.Item), .payload = Id }}), cleared }, &.{}),
-        "views.Item.actions.more: reaches Item without its required params: id",
-    );
-    try expectProblem(
-        machineOf(&.{ home(&.{
-            .{ .name = .open, .do = .to(.Item), .payload = Id },
-            .{ .name = .a, .do = .stay, .params = .of(.{ .id = null }) },
-        }), item }, &.{}),
-        "views.Home.actions.a: clears \"id\", which is not a declared param of the view",
+        machineOf(&.{ home(&.{.{ .name = .open, .do = .to(.Item), .payload = Id }}), nulled }, &.{}),
+        "views.Item.actions.more: the constant \"id\" is null; a constant sets a value",
     );
 }
 

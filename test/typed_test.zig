@@ -159,7 +159,6 @@ fn shownWith(path: []const u8) Rt.Shown {
         .@"error" = null,
         .view_model = .{ .Detail = .{} },
         .actions = &.{.close},
-        .busy = null,
         .running = &.{},
         .revision = 2,
         .form = .{ .valid = false, .edits = 3, .checked = .{ .Rename = .{
@@ -504,10 +503,10 @@ fn describeEvent(w: *Io.Writer, event: *const h.t_event) Io.Writer.Error!void {
     switch (event.type) {
         h.T_EVENT_SHOWN => {
             const shown: *const h.t_shown = event.shown;
-            try w.print("shown {s} revision={d} busy={s} params=", .{
+            try w.print("shown {s} revision={d} blocking={s} params=", .{
                 h.t_view_name(shown.view_id),
                 shown.revision,
-                if (shown.has_busy != 0) std.mem.span(h.t_op_name(shown.busy)) else "-",
+                if (@as(?*const h.t_running, h.t_blocking(event))) |r| std.mem.span(h.t_op_name(r.op)) else "-",
             });
             if (@as(?*const h.t_Path, h.t_params_Detail(event))) |params| {
                 try w.print("(path={s})", .{params.path});
@@ -605,7 +604,7 @@ test "a session through the C header: structs in, structs out" {
     try expectEqual(env.count(), created_with.?.variables);
 
     h.t_start(core, Log.onEvent, Log.onEffect, &log);
-    try expectEqualStrings("shown Home revision=1 busy=- params=NULL model=null", try log.next());
+    try expectEqualStrings("shown Home revision=1 blocking=- params=NULL model=null", try log.next());
 
     // A payload as a struct becomes the params of the view, as a struct. It
     // is copied before the call returns.
@@ -616,14 +615,14 @@ test "a session through the C header: structs in, structs out" {
     gpa.free(path);
     open.path = null;
     try expectEqualStrings(
-        "shown Detail revision=2 busy=- params=(path=docs/a b.md) model=null " ++
+        "shown Detail revision=2 blocking=- params=(path=docs/a b.md) model=null " ++
             "form=Rename valid=0 edits=0 name=- keep=0 error[0]=Required",
         try log.next(),
     );
 
     // The same action has another payload in this view, and a send of its own for it.
     h.t_send_pick_Sure(core, 2, h.T_VIEW_Detail, &h.t_Sure{ .sure = 1 });
-    try expectEqualStrings("shown Home revision=3 busy=- params=NULL model=null", try log.next());
+    try expectEqualStrings("shown Home revision=3 blocking=- params=NULL model=null", try log.next());
 
     // Every kind of field, on its way to the shell as the payload of an effect.
     const tags = [_][*c]const u8{ "x", "y" };
@@ -660,7 +659,7 @@ test "a session through the C header: structs in, structs out" {
             "where=4,here sizes=1,-2, modes=1,0,",
         try log.next(),
     );
-    try expectEqualStrings("shown Home revision=3 busy=Op.Pick params=NULL model=null", try log.next());
+    try expectEqualStrings("shown Home revision=3 blocking=Op.Pick params=NULL model=null", try log.next());
 
     // The result as a struct.
     const found = [_]h.t_Item{.{ .name = "c", .tags = &tags, .tags_len = 1, .has_size = 0, .size = 0 }};
@@ -673,7 +672,7 @@ test "a session through the C header: structs in, structs out" {
     };
     h.t_resolve_Op_Pick(core, log.request, &result);
     try expectEqualStrings(
-        "shown Home revision=3 busy=- params=NULL " ++
+        "shown Home revision=3 blocking=- params=NULL " ++
             "model={\"items\":[{\"name\":\"c\",\"tags\":[\"x\"]}],\"total\":12,\"mode\":\"slow\"}",
         try log.next(),
     );
@@ -708,7 +707,7 @@ test "a session through the C header: structs in, structs out" {
     _ = try log.next();
     h.t_resolve(core, log.request, h.T_OP_Op_Pick, &h.t_outcome{ .@"error" = null, .result = null });
     try expectEqualStrings(
-        "shown Err revision=4 busy=- params=NULL error=Internal:the Found is NULL model=null",
+        "shown Err revision=4 blocking=- params=NULL error=Internal:the Found is NULL model=null",
         try log.next(),
     );
     h.t_send(core, 4, h.T_VIEW_Err, h.T_ACTION_close, null);
@@ -719,7 +718,7 @@ test "a session through the C header: structs in, structs out" {
     const failure: h.t_op_error = .{ .error_id = h.T_ERROR_Pick_Failed, .cause = "no luck", .data = null };
     h.t_resolve(core, log.request, h.T_OP_Op_Pick, &h.t_outcome{ .@"error" = &failure, .result = null });
     try expectEqualStrings(
-        "shown Err revision=6 busy=- params=NULL error=Pick.Failed:no luck model=null",
+        "shown Err revision=6 blocking=- params=NULL error=Pick.Failed:no luck model=null",
         try log.next(),
     );
     h.t_send(core, 6, h.T_VIEW_Err, h.T_ACTION_close, null);
@@ -734,14 +733,14 @@ test "a session through the C header: structs in, structs out" {
     const leaves = [_]h.t_Tree{std.mem.zeroes(h.t_Tree)};
     const tree: h.t_Tree = .{ .has_children = 1, .children = &leaves, .children_len = leaves.len };
     h.t_resolve_Op_Loose(core, log.request, &tree);
-    try expectEqualStrings("shown Home revision=7 busy=- params=NULL model={\"children\":[{}]}", try log.next());
+    try expectEqualStrings("shown Home revision=7 blocking=- params=NULL model={\"children\":[{}]}", try log.next());
 
     // No type: nothing to send, and nothing to resolve with.
     h.t_send_plain(core, 7, h.T_VIEW_Home);
     try expectEqualStrings("effect Op.Plain subject=NULL NULL", try log.next());
     _ = try log.next();
     h.t_resolve(core, log.request, h.T_OP_Op_Plain, &h.t_outcome{ .@"error" = null, .result = null });
-    try expectEqualStrings("shown Home revision=7 busy=- params=NULL model=null", try log.next());
+    try expectEqualStrings("shown Home revision=7 blocking=- params=NULL model=null", try log.next());
 
     // A payload as a struct, for an operation an executor runs: the executor
     // gets it as its Zig struct, and no effect reaches the shell.
@@ -760,9 +759,9 @@ test "a session through the C header: structs in, structs out" {
     pick.modes = &modes;
     pick.modes_len = modes.len;
     h.t_send_run(core, 7, h.T_VIEW_Home, &pick);
-    try expectEqualStrings("shown Home revision=7 busy=Op.Run params=NULL model=null", try log.next());
+    try expectEqualStrings("shown Home revision=7 blocking=Op.Run params=NULL model=null", try log.next());
     try expectEqualStrings(
-        "shown Home revision=7 busy=- params=NULL model={\"count\":2,\"mode\":\"slow\",\"note\":\"run\"," ++
+        "shown Home revision=7 blocking=- params=NULL model={\"count\":2,\"mode\":\"slow\",\"note\":\"run\"," ++
             "\"items\":[{\"name\":\"a\",\"tags\":[\"x\",\"y\"],\"size\":7},{\"name\":\"b\",\"tags\":[]}]," ++
             "\"where\":{\"x\":-1},\"modes\":[\"b\",\"a\"]}",
         try log.next(),
@@ -817,7 +816,7 @@ test "a session through the C header: structs in, structs out" {
         _ = try log.next();
         h.t_resolve(core, log.request, h.T_OP_Op_Pick, &h.t_outcome{ .@"error" = &case.failure, .result = null });
         const err_shown = try log.next();
-        const prefix = try log.gpa.print("shown Err revision={d} busy=- params=NULL ", .{revision + 1});
+        const prefix = try log.gpa.print("shown Err revision={d} blocking=- params=NULL ", .{revision + 1});
         defer log.gpa.free(prefix);
         try expect(std.mem.startsWith(u8, err_shown, prefix));
         const rest = err_shown[prefix.len..];
@@ -839,7 +838,7 @@ test "a view model, the items of a list, a notification and the fields of a form
     const core = h.t_create(&setup).?;
     defer h.t_destroy(core);
     h.t_start(core, Log.onEvent, Log.onEffect, &log);
-    try expectEqualStrings("shown Home revision=1 busy=- params=NULL model=null", try log.next());
+    try expectEqualStrings("shown Home revision=1 blocking=- params=NULL model=null", try log.next());
 
     // A window of items, as structs one after another.
     const window: *h.t_window = h.t_slice(core, 1, h.T_LIST_items, 3, 2);
@@ -861,7 +860,7 @@ test "a view model, the items of a list, a notification and the fields of a form
 
     // The data of a notification, as the struct of its kind.
     h.t_notify_moved(core, &h.t_Path{ .path = "b.txt" });
-    try expectEqualStrings("shown Home revision=1 busy=- params=NULL model={\"path\":\"b.txt\"}", try log.next());
+    try expectEqualStrings("shown Home revision=1 blocking=- params=NULL model={\"path\":\"b.txt\"}", try log.next());
     h.t_notify(core, h.T_NOTIFICATION_moved, &h.t_Path{ .path = null });
     try expectEqualStrings("rejected notify:moved: unreadable: Path.path is NULL", try log.next());
     h.t_notify(core, h.T_NOTIFICATION_moved, null);
@@ -873,7 +872,7 @@ test "a view model, the items of a list, a notification and the fields of a form
     const tail: h.t_Chain = .{ .name = "b", .next = null };
     h.t_notify_linked(core, &h.t_Chain{ .name = "a", .next = &tail });
     try expectEqualStrings(
-        "shown Home revision=1 busy=- params=NULL model={\"name\":\"a\",\"next\":{\"name\":\"b\"}}",
+        "shown Home revision=1 blocking=- params=NULL model={\"name\":\"a\",\"next\":{\"name\":\"b\"}}",
         try log.next(),
     );
 
@@ -881,20 +880,20 @@ test "a view model, the items of a list, a notification and the fields of a form
     // valid, how many edits it had, and an error and a hint per field.
     h.t_send_open(core, 1, h.T_VIEW_Home, &h.t_Path{ .path = "a" });
     try expectEqualStrings(
-        "shown Detail revision=2 busy=- params=(path=a) model={\"name\":\"a\",\"next\":{\"name\":\"b\"}} " ++
+        "shown Detail revision=2 blocking=- params=(path=a) model={\"name\":\"a\",\"next\":{\"name\":\"b\"}} " ++
             "form=Rename valid=0 edits=0 name=- keep=0 error[0]=Required",
         try log.next(),
     );
     // An edit of one field, as the struct of the form with that field present.
     h.t_edit_Rename_name(core, 2, "c.txt");
     try expectEqualStrings(
-        "shown Detail revision=2 busy=- params=(path=a) model={\"name\":\"c.txt\"} " ++
+        "shown Detail revision=2 blocking=- params=(path=a) model={\"name\":\"c.txt\"} " ++
             "form=Rename valid=1 edits=1 name=c.txt keep=0",
         try log.next(),
     );
     h.t_edit_Rename_keep(core, 2, 1);
     try expectEqualStrings(
-        "shown Detail revision=2 busy=- params=(path=a) model={\"keep\":true} " ++
+        "shown Detail revision=2 blocking=- params=(path=a) model={\"keep\":true} " ++
             "form=Rename valid=1 edits=2 name=c.txt keep=1 hint[1]=It stays",
         try log.next(),
     );
@@ -905,7 +904,7 @@ test "a view model, the items of a list, a notification and the fields of a form
     try expectEqualStrings("rejected edit: unreadable: the machine has no such form", try log.next());
     h.t_edit_Rename_name(core, 2, "");
     try expectEqualStrings(
-        "shown Detail revision=2 busy=- params=(path=a) model={\"name\":\"\"} " ++
+        "shown Detail revision=2 blocking=- params=(path=a) model={\"name\":\"\"} " ++
             "form=Rename valid=0 edits=3 name= keep=1 error[0]=Required hint[1]=It stays",
         try log.next(),
     );
@@ -933,14 +932,14 @@ test "a shell effect fails as Internal when the shell passed no effect callback"
     const core = h.t_create(&setup).?;
     defer h.t_destroy(core);
     h.t_start(core, Log.onEvent, null, &log);
-    try expectEqualStrings("shown Home revision=1 busy=- params=NULL model=null", try log.next());
+    try expectEqualStrings("shown Home revision=1 blocking=- params=NULL model=null", try log.next());
     var pick: h.t_Pick = std.mem.zeroes(h.t_Pick);
     pick.has_where = 1;
     pick.where = .{ .x = 1, .has_label = 1, .label = "here" };
     h.t_send_pick_Pick(core, 1, h.T_VIEW_Home, &pick);
-    try expectEqualStrings("shown Home revision=1 busy=Op.Pick params=NULL model=null", try log.next());
+    try expectEqualStrings("shown Home revision=1 blocking=Op.Pick params=NULL model=null", try log.next());
     try expectEqualStrings(
-        "shown Err revision=2 busy=- params=NULL " ++
+        "shown Err revision=2 blocking=- params=NULL " ++
             "error=Internal:no executor and no shell runs this operation model=null",
         try log.next(),
     );

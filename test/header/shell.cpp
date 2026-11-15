@@ -11,6 +11,7 @@ static void on_event(void *ctx, const t_event *event) {
     if (event->shown && event->shown->form && event->shown->form->errors[T_FIELD_Rename_name])
         t_edit_Rename_keep(core, event->shown->revision, 1);
     (void)t_view_name(event->shown ? event->shown->view_id : T_VIEW_Home);
+    if (t_blocking(event)) (void)t_op_name(t_blocking(event)->op);
     t_release_event(event);
 }
 

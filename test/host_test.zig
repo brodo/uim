@@ -131,8 +131,8 @@ const Gate = struct {
 /// Writes an event of the ABI as one JSON object with a `type`, for the tests to search,
 /// with the names of the ids it carries:
 /// - `shown`: `view`, `kind`, `params`, `stack`, `error` (null or `name` and `cause`),
-///   `viewModel`, `actions`, `busy` (null or an operation), `running` (each with `id`, `op`,
-///   `mode`, `task`, `cancellable`, `cancelling`) and `revision`
+///   `viewModel`, `actions`, `blocking` (null or the operation of the blocking request),
+///   `running` (each with `id`, `op`, `mode`, `task`, `cancellable`, `cancelling`) and `revision`
 /// - `rejected`: `action`, a label of the message, `reason` and `detail`
 /// - `finished`
 /// - `failed`: `reason` and `cause`
@@ -181,8 +181,8 @@ fn describe(w: *Io.Writer, event: *const abi.Event) Io.Writer.Error!void {
             try s.beginArray();
             for (shown.actions[0..shown.actions_len]) |id| try s.write(nameOf(g.Action, id));
             try s.endArray();
-            try s.objectField("busy");
-            try s.write(if (shown.has_busy != 0) g.machine.operations[shown.busy].name else null);
+            try s.objectField("blocking");
+            try s.write(if (shown.blocking()) |r| g.machine.operations[r.op].name else null);
             try s.objectField("running");
             try s.beginArray();
             for (shown.running[0..shown.running_len]) |r| {
@@ -446,11 +446,11 @@ test "a blocking request is shown as busy, run by its executor and followed" {
     f.host.send(.save, {}, 1);
     const busy = try f.recorder.next("\"type\":\"shown\"");
     try expectContains(busy, "\"view\":\"Home\"");
-    try expectContains(busy, "\"busy\":\"Op.Save\"");
+    try expectContains(busy, "\"blocking\":\"Op.Save\"");
     try expectContains(busy, "\"actions\":[\"quit\"]");
     const done = try f.recorder.next("\"type\":\"shown\"");
     try expectContains(done, "\"view\":\"Saved\"");
-    try expectContains(done, "\"busy\":null");
+    try expectContains(done, "\"blocking\":null");
     try expectContains(done, "\"last\":[\"Op.Save ok\"]");
     try expectContains(done, "\"running\":[]");
     try expectEqual(1, f.gate.runs.load(.monotonic));
@@ -462,7 +462,7 @@ test "a concurrent request runs beside the user; its payload reaches the executo
     f.gate.held.store(true, .release);
     f.host.send(.load, .{ .n = 7 }, null);
     const running = try f.recorder.next("\"op\":\"Op.Load\"");
-    try expectContains(running, "\"busy\":null");
+    try expectContains(running, "\"blocking\":null");
     try expectContains(running, "\"mode\":\"concurrent\"");
     f.gate.held.store(false, .release);
     _ = try f.recorder.next("\"last\":[\"Op.Load ok 7\"]");
@@ -533,9 +533,9 @@ test "an operation without a route is a shell effect, resolved by the shell" {
     const effect = try f.recorder.effect(0);
     try expectEqualStrings("Op.Copy", effect.op);
     try expectEqualStrings("{}", effect.payload);
-    _ = try f.recorder.next("\"busy\":\"Op.Copy\"");
+    _ = try f.recorder.next("\"blocking\":\"Op.Copy\"");
     f.host.resolve(effect.id, .{ .result = .{ .@"Op.Copy" = .{ .n = 4 } } });
-    const done = try f.recorder.next("\"busy\":null");
+    const done = try f.recorder.next("\"blocking\":null");
     try expectContains(done, "\"last\":[\"Op.Copy ok 4\"]");
     // Late: the effect was resolved already.
     f.host.resolve(effect.id, .{ .result = .{ .@"Op.Copy" = .{} } });
@@ -608,7 +608,7 @@ test "the host passes on what the runtime refuses" {
 
     f.gate.held.store(true, .release);
     f.host.send(.save, {}, null);
-    const id = try runningId(try f.recorder.next("\"busy\":\"Op.Save\""));
+    const id = try runningId(try f.recorder.next("\"blocking\":\"Op.Save\""));
     f.host.cancel(id);
     try expectContains(try f.recorder.next("rejected"), "\"reason\":\"not_cancellable\"");
     try expectEqual(0, f.gate.told.load(.monotonic)); // the executor was not told
@@ -811,7 +811,8 @@ test "the C ABI: a session through the exported functions" {
         "{\"type\":\"shown\",\"view\":\"Home\",\"kind\":\"main\",\"params\":false,\"stack\":[\"Home\"]," ++
             "\"error\":null," ++
             "\"viewModel\":{\"last\":[],\"settled\":0,\"progress\":0,\"external\":0}," ++
-            "\"actions\":[\"save\",\"load\",\"push\",\"copy\",\"quit\"],\"busy\":null,\"running\":[],\"revision\":1}",
+            "\"actions\":[\"save\",\"load\",\"push\",\"copy\",\"quit\"]," ++
+            "\"blocking\":null,\"running\":[],\"revision\":1}",
         try recorder.next("shown"),
     );
 
@@ -822,7 +823,7 @@ test "the C ABI: a session through the exported functions" {
     );
     C.send(core, 1, home, act(.save), null);
     try expectContains(
-        try recorder.next("\"busy\":\"Op.Save\""),
+        try recorder.next("\"blocking\":\"Op.Save\""),
         "{\"id\":1,\"op\":\"Op.Save\",\"mode\":\"blocking\",\"task\":null,\"cancellable\":false,\"cancelling\":false}",
     );
     try expectContains(try recorder.next("\"view\":\"Saved\""), "\"revision\":3"); // one main view closed, one opened
@@ -966,11 +967,9 @@ test "the event structs are laid out as C lays them out" {
     try expectEqual(16 + 5 * word, @offsetOf(abi.Shown, "form"));
     try expectEqual(16 + 6 * word, @offsetOf(abi.Shown, "actions"));
     try expectEqual(16 + 7 * word, @offsetOf(abi.Shown, "actions_len"));
-    try expectEqual(16 + 8 * word, @offsetOf(abi.Shown, "has_busy"));
-    try expectEqual(20 + 8 * word, @offsetOf(abi.Shown, "busy"));
-    try expectEqual(24 + 8 * word, @offsetOf(abi.Shown, "running"));
-    try expectEqual(24 + 9 * word, @offsetOf(abi.Shown, "running_len"));
-    try expectEqual(24 + 10 * word, @sizeOf(abi.Shown));
+    try expectEqual(16 + 8 * word, @offsetOf(abi.Shown, "running"));
+    try expectEqual(16 + 9 * word, @offsetOf(abi.Shown, "running_len"));
+    try expectEqual(16 + 10 * word, @sizeOf(abi.Shown));
 
     try expectEqual(
         .{ 0, 4, 8, 16, 16 + word, 16 + 2 * word, 16 + 3 * word, 16 + 4 * word },
@@ -1056,7 +1055,6 @@ test "a shown event as a struct: strings, arrays, and what can be absent" {
         .@"error" = .{ .name = .@"Git.Failed", .cause = "exit 1" },
         .view_model = .{ .Err = .{ .last = &.{"a\"b"}, .settled = 3, .progress = 0, .external = 0 } },
         .actions = &.{ .close, .save, .quit },
-        .busy = .@"Op.Save",
         .running = &.{
             inFlight(7, .@"Op.Save", .blocking, null, false, false),
             inFlight(8, .@"Op.Bg", .concurrent, .Tick, true, true),
@@ -1086,8 +1084,7 @@ test "a shown event as a struct: strings, arrays, and what can be absent" {
     try expectEqual(act(.close), shown.actions[0]);
     try expectEqual(act(.save), shown.actions[1]);
     try expectEqual(act(.quit), shown.actions[2]);
-    try expectEqual(1, shown.has_busy);
-    try expectEqual(opId("Op.Save"), shown.busy);
+    try expectEqual(&shown.running[0], shown.blocking().?);
     try expectEqual(3, shown.running_len);
     const first = shown.running[0];
     try expectEqual(7, first.id);
@@ -1116,7 +1113,6 @@ test "a shown event as a struct: strings, arrays, and what can be absent" {
         .@"error" = null,
         .view_model = .{ .Home = .{ .last = &.{}, .settled = 0, .progress = 0, .external = 0 } },
         .actions = &.{},
-        .busy = null,
         .running = &.{},
         .revision = 13,
         .form = null,
@@ -1129,7 +1125,7 @@ test "a shown event as a struct: strings, arrays, and what can be absent" {
     try expectEqual(abi.Kind.menu, again.shown.?.kind);
     try expectEqual(.{ null, 0 }, .{ modelOf(again.shown.?).last, modelOf(again.shown.?).last_len });
     try expectEqual(null, again.shown.?.@"error");
-    try expectEqual(0, again.shown.?.has_busy);
+    try expectEqual(null, again.shown.?.blocking());
     try expectEqual(.{ 0, 0, 0 }, .{ again.shown.?.stack_len, again.shown.?.actions_len, again.shown.?.running_len });
 }
 
@@ -1172,7 +1168,6 @@ const sample_shown: Rt.Shown = .{
         .external = 0,
     } },
     .actions = &.{ .save, .load },
-    .busy = .@"Op.Save",
     .running = &.{
         inFlight(1, .@"Op.Save", .blocking, .Tick, false, false),
     },

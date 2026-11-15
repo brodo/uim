@@ -197,8 +197,8 @@ For each view opened or closed the runtime calls the app core's `on_open(view, p
 - `payload`: The type of the action's payload, a struct. Without `payload`, the action takes no
   payload
 - `params`: Constants added to the action's context (section 3.2), e.g.
-  `.of(.{ .format = .pdf })`. Lets two actions share a dialog. A constant that is null clears
-  that param of the view
+  `.of(.{ .format = .pdf })`. Lets two actions share a dialog. A constant sets its param to a
+  value; it is never null
 - `then`: Only allowed when `do` is an operation. Replaces that operation's `then` for this
   action, e.g. a link in Settings that opens a browser but keeps Settings open
 
@@ -232,8 +232,7 @@ Params carry context from one view to the next, such as the note a context menu 
 ```
 
 - **Context.** Each action has a context: the top view's params, plus the action's `params`,
-  plus its payload. Later ones win, and a constant that is null clears a param of the view. The
-  context stays the same while the action is resolved, through routes, operations and their
+  plus its payload. Later ones win. The context stays the same while the action is resolved, through routes, operations and their
   error routes.
 - **Declaring.** A view or an operation declares the params it holds with `params`, a struct
   like `payload`, here `const NoteTitle = struct { id: []const u8, title: ?[]const u8 = null };`.
@@ -241,11 +240,11 @@ Params carry context from one view to the next, such as the note a context menu 
   operation's call holds only its declared fields. Everything else is dropped. A view or
   operation without `params` holds none, so a main view doesn't carry the context of the menu
   or dialog the user came from.
-- **Clearing.** Two params that mean different things get different names. Where a view must
-  not hand a param on, the action clears it with a null constant. `MoveNoteDialog` holds the
-  `folder` to move into. Its `folder.new.open` has `.params = .of(.{ .folder = null })`, so
-  `CreateFolderDialog`, whose `folder` is the parent, creates the folder at the top level, not
-  inside that one.
+- **Names.** Two params that mean different things get different names, so a param a view
+  holds never reaches a view that reads another meaning into it. An action can't clear a param.
+  `MoveNoteDialog` holds the `folder` to move into, and `CreateFolderDialog` the `parent` to
+  create in. Opened by `folder.new.open` of `MoveNoteDialog`, `CreateFolderDialog` has no
+  `parent` and creates the folder at the top level, not inside the one to move into.
 - **Required params.** Every param that isn't `?T` is supplied on every way that leads to the
   view or operation (section 9). An action that only makes sense with an optional param says so
   in its `when`.
@@ -638,11 +637,10 @@ such as `views.Home.actions.open: reaches Item without its required params: id`:
 - A view, route or operation can't be reached from `start` or from a task.
 - A detached operation's `then` leads to a blocking or detached operation, or one of its error
   routes closes a view (section 5.2).
+- An action has a constant that is null.
 - A view or operation can be reached without one of its required params. A param counts as
-  supplied if the view the action is sent in requires it and the action doesn't clear it, if
-  the action sets it in `params`, or if the action's payload requires it. `start`, a task and a
-  `requires` supply none.
-- An action clears a param that its view doesn't declare.
+  supplied if the view the action is sent in requires it, if the action sets it in `params`,
+  or if the action's payload requires it. `start`, a task and a `requires` supply none.
 - A type that crosses the C ABI has no C layout (section 1.2).
 
 Reachability is only checked on a machine without the problems before it, detached operations
@@ -652,12 +650,13 @@ after that, and params last.
 
 These are the events the runtime produces, in the reference runtime's names:
 
-- `Shown(view, kind, params, stack, error, view_model, form, actions, busy, running, revision)`:
+- `Shown(view, kind, params, stack, error, view_model, form, actions, running, revision)`:
   The top view changed, was shown again, or its data changed. Render `view_model` (section 3.4)
-  and `form` (section 8), and enable exactly `actions`. `revision` changes whenever the view stack changes. `busy` names the blocking operation
-  the machine waits for; then `actions` holds at most actions that quit. `running` lists every
-  request in flight with its `mode`, `cancellable`, `cancelling`, its subject and the data of
-  its latest progress report
+  and `form` (section 8), and enable exactly `actions`. `revision` changes whenever the view
+  stack changes. `running` lists every request in flight with its `mode`, `cancellable`,
+  `cancelling`, its subject and the data of its latest progress report. The entry whose mode is
+  `blocking`, if there is one, is the request the machine waits for; then `actions` holds at
+  most actions that quit
 - `Waiting`: The machine waits for a blocking request and no view is open yet, as it can at
   `start`. There is nothing to show
 - `Rejected(message, reason, detail)`: The message was refused and nothing ran. It is the one

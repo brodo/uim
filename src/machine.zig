@@ -81,9 +81,6 @@ pub const Action = struct {
     valid_form: bool = false,
     /// The case of `Payload` it takes: a value of its tag, 0 for none.
     payload: Index = 0,
-    /// The params of the view that the action's constants clear: those whose
-    /// constant is null.
-    clears: []const []const u8 = &.{},
 };
 
 pub const Route = struct {

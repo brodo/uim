@@ -277,12 +277,12 @@ pub fn Runtime(comptime M: type) type {
         };
 
         /// The top view changed, was shown again, or its data changed. Render
-        /// `view_model` and enable exactly `actions`. `busy` names the
-        /// blocking operation the machine waits for. `revision` changes
-        /// whenever the view stack changes; the shell passes it back with
-        /// `send`, `edit` and `slice`. `params` are those of the open view,
-        /// and `error` is the runtime's: neither is a copy. `form` is the
-        /// form of the top view, if it has one.
+        /// `view_model` and enable exactly `actions`. `running` lists the
+        /// requests in flight; `blocking` finds the one the machine waits for.
+        /// `revision` changes whenever the view stack changes; the shell
+        /// passes it back with `send`, `edit` and `slice`. `params` are those
+        /// of the open view, and `error` is the runtime's: neither is a copy.
+        /// `form` is the form of the top view, if it has one.
         pub const Shown = struct {
             view: M.View,
             kind: m.Kind,
@@ -292,9 +292,15 @@ pub fn Runtime(comptime M: type) type {
             view_model: M.ViewModel,
             form: ?Form,
             actions: []const M.Action,
-            busy: ?M.Operation,
             running: []const Running,
             revision: u64,
+
+            /// The blocking request the machine waits for, if any: the entry
+            /// of `running` whose mode is blocking.
+            pub fn blocking(shown: *const Shown) ?*const Running {
+                for (shown.running) |*r| if (r.mode == .blocking) return r;
+                return null;
+            }
         };
 
         /// A message was refused and nothing ran. `detail` says more about
@@ -956,12 +962,11 @@ pub fn Runtime(comptime M: type) type {
             ));
 
             rt.err = null;
-            // The top view's params without those a null constant clears, then
-            // the action's constants, then the payload. It points into the view's params,
-            // which outlive this message even if the view closes.
+            // The top view's params, then the action's constants, then the
+            // payload. It points into the view's params, which outlive this
+            // message even if the view closes.
             var context: M.Context = .{};
             typed.merge(&context, frame.params);
-            typed.clear(&context, info.def.clears);
             typed.merge(&context, M.actionConstants(sourceOf(info), info.place));
             typed.merge(&context, payload);
             const form: ?M.Form = if (info.def.valid_form)
@@ -1340,7 +1345,6 @@ pub fn Runtime(comptime M: type) type {
                 .view_model = view_model,
                 .form = if (rt.topForm()) |f| typed.clone(a, f.*) else null,
                 .actions = rt.available(a),
-                .busy = if (rt.waiting()) |w| w.call.op else null,
                 .running = running,
                 .revision = rt.revision,
             };

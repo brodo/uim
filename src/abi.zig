@@ -123,11 +123,16 @@ pub const Shown = extern struct {
     /// The ids of the actions that are available.
     actions: [*]const u32,
     actions_len: usize,
-    /// Whether the machine waits for a blocking operation: `busy` is its id.
-    has_busy: u8,
-    busy: u32,
+    /// The requests in flight. The one whose mode is blocking, if any, is
+    /// the one the machine waits for.
     running: [*]const Running,
     running_len: usize,
+
+    /// The blocking request the machine waits for, if any.
+    pub fn blocking(shown: *const Shown) ?*const Running {
+        for (shown.running[0..shown.running_len]) |*r| if (r.mode == .blocking) return r;
+        return null;
+    }
 };
 
 /// The form of the top view: whether it is valid, how many edits of it the
@@ -328,8 +333,6 @@ pub fn writeEvent(comptime M: type, gpa: Allocator, event: rt_mod.Runtime(M).Eve
                 .form = if (shown.form != null) &b.form else null,
                 .actions = actions.ptr,
                 .actions_len = shown.actions.len,
-                .has_busy = @intFromBool(shown.busy != null),
-                .busy = if (shown.busy) |op| @backingInt(op) else 0,
                 .running = running.ptr,
                 .running_len = running.len,
             };

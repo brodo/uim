@@ -472,7 +472,6 @@ pub fn Compiled(comptime d: def.Machine) type {
             var out: Context = .{};
             const literal = c.value();
             for (c.names()) |name| {
-                if (c.clears(name)) continue;
                 @field(out, name) = convert(@FieldType(Context, name), @field(literal, name));
             }
             return out;
@@ -578,12 +577,10 @@ pub fn Compiled(comptime d: def.Machine) type {
             var out: [list.len]m.Action = undefined;
             for (&out, list) |*action, a| {
                 const here = at ++ ".actions." ++ @tagName(a.name);
-                var clears: []const []const u8 = &.{};
                 if (a.params) |c| for (c.names()) |name| {
                     if (!@hasField(Context, name)) @compileError(
                         here ++ ": no view and no operation declares the param \"" ++ name ++ "\"",
                     );
-                    if (c.clears(name)) clears = clears ++ .{name};
                 };
                 action.* = .{
                     .action = indexOf(action_names, @tagName(a.name)).?,
@@ -591,7 +588,6 @@ pub fn Compiled(comptime d: def.Machine) type {
                     .then = if (a.then) |t| target(t, here) else null,
                     .valid_form = a.valid_form,
                     .payload = if (a.payload) |P| std.mem.indexOfScalar(type, payload_cases, P).? else 0,
-                    .clears = clears,
                 };
             }
             const done = out;

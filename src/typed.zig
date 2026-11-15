@@ -155,15 +155,6 @@ pub fn merge(into: anytype, from: anytype) void {
     }
 }
 
-/// Sets each field of `into`, such as a `Context`, that `names` names to null.
-pub fn clear(into: anytype, names: []const []const u8) void {
-    inline for (@typeInfo(@typeInfo(@TypeOf(into)).pointer.child).@"struct".field_names) |field| {
-        for (names) |name| {
-            if (std.mem.eql(u8, name, field)) @field(into, field) = null;
-        }
-    }
-}
-
 const Item = struct {
     name: []const u8,
     tags: []const []const u8,
@@ -238,7 +229,4 @@ test "a struct picked from a context, and merged back" {
     merge(&into, resized);
     try std.testing.expectEqualStrings("newer", into.name.?);
     try std.testing.expectEqual(9, into.size.?);
-    clear(&into, &.{ "size", "unknown" });
-    try std.testing.expectEqualStrings("newer", into.name.?);
-    try std.testing.expectEqual(null, into.size);
 }
