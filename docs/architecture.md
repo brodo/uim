@@ -302,8 +302,9 @@ from where earlier sessions reached something new, and says what no session reac
   among them, and `shrink` and `replay` take it.
 - **Coverage.** `explore` returns the violation, if there is one, and a `Coverage`: the points
   reached, each with its prefix, and those not reached. A project's test lists the points it
-  accepts as not reached, as values of `Point`, and fails on any other and on an accepted one a
-  round reached.
+  accepts as not reached, as values of `Point`, and fails on any other. Of those it
+  says no round can reach, it fails on one a round reached; one that only the budget leaves out
+  may be reached.
 
 The simulator is part of the library (`src/sim.zig`): `sim.Simulation(M)` for the compiled
 machine `M`. What it needs to know about a project comes from the project's `World`.
