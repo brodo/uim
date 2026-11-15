@@ -205,3 +205,26 @@ pub const plain = struct {
 
     pub const conditions = struct {};
 };
+
+/// A machine whose view model and result hold an `i128`, which has no C
+/// layout. It runs on the runtime and in the simulator; only the C ABI and
+/// the header ask for a C layout, and refuse it.
+pub const unlaid = struct {
+    pub const Tally = struct {
+        count: i128,
+    };
+
+    pub const machine: uim.Machine = .{
+        .start = .to(.Home),
+        .state = State,
+        .views = &.{.{
+            .name = .Home,
+            .kind = .main,
+            .view_model = Tally,
+            .actions = &.{.{ .name = .bump, .do = .to(.@"Op.Bump") }},
+        }},
+        .operations = &.{.{ .name = .@"Op.Bump", .result = Tally, .then = .stay, .mode = .concurrent }},
+    };
+
+    pub const M = uim.Compiled(machine);
+};

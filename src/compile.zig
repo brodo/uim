@@ -31,7 +31,6 @@ const std = @import("std");
 const def = @import("def.zig");
 const m = @import("machine.zig");
 const check = @import("check.zig");
-const cabi = @import("cabi.zig");
 
 /// The compiled form of `d`.
 pub fn Compiled(comptime d: def.Machine) type {
@@ -243,8 +242,9 @@ pub fn Compiled(comptime d: def.Machine) type {
         /// params and the view model of a view, the items of its lists, the
         /// payload of an action, the request and the result of an operation,
         /// the subject, the data of an error and of a notification, the
-        /// fields of a form and the settings. Every one has a C layout, or the machine
-        /// doesn't compile.
+        /// fields of a form and the settings. The C ABI and the header ask each
+        /// for a C layout (`cabi.requireLayouts`); the runtime and the
+        /// simulator don't.
         pub const crossing: []const type = blk: {
             @setEvalBranchQuota(quota);
             var out: []const type = &.{};
@@ -263,7 +263,6 @@ pub fn Compiled(comptime d: def.Machine) type {
             for (d.notifications) |n| out = with(out, n.type);
             for (d.forms) |f| out = with(out, f.type);
             out = with(out, d.settings);
-            for (out) |T| _ = cabi.Held(T);
             break :blk out;
         };
 

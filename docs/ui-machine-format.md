@@ -109,8 +109,9 @@ pub const SyncStatus = enum { idle, busy };
   8, 16, 32 or 64 bits, `f32` and `f64`, `bool`, an enum, a struct of these, `[]const T` and
   `?T`. A struct that holds itself does so through `?*const T` or a list. An item of a list is
   a string, a number, a bool, an enum or a struct: a list of lists or of `?T` gets a struct of
-  its own. Any other type, such as an `i128`, a `u7` or a hash map, is a compile error. The
-  live state doesn't cross, so it may hold anything.
+  its own. Any other type, such as an `i128`, a `u7` or a hash map, has no C layout: the C ABI
+  and the header refuse it with a compile error (section 9), while the runtime and the
+  simulator run on it. The live state doesn't cross, so it may hold anything.
 - **An int keeps its width.** A `u32` crosses as a `uint32_t`, so a type can say that a number
   is never negative or fits in 32 bits.
 - **A map** is a list like any other: a slice of a struct of a key and a value.
@@ -641,10 +642,13 @@ such as `views.Home.actions.open: reaches Item without its required params: id`:
 - A view or operation can be reached without one of its required params. A param counts as
   supplied if the view the action is sent in requires it, if the action sets it in `params`,
   or if the action's payload requires it. `start`, a task and a `requires` supply none.
-- A type that crosses the C ABI has no C layout (section 1.2).
-
 Reachability is only checked on a machine without the problems before it, detached operations
 after that, and params last.
+
+The C ABI (`uim.abi.Abi`) and the header (`uim-gen`) check one thing more: every type that
+crosses has a C layout (section 1.2). A type without one is a compile error that names it, such
+as `C has no type for a i128`. A machine that only runs on the runtime or in the simulator
+needs none.
 
 ## 10. Runtime contract
 

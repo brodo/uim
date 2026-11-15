@@ -24,7 +24,7 @@ const ArenaAllocator = std.heap.ArenaAllocator;
 const Io = std.Io;
 const typed = @import("typed.zig");
 const rt_mod = @import("runtime.zig");
-const must = rt_mod.must;
+const must = @import("must.zig").must;
 
 /// Messages in arrival order. Queuing never fails and never waits for the
 /// core thread.

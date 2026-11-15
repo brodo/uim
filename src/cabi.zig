@@ -16,9 +16,10 @@
 //! - a struct without fields is one `uint8_t` nobody reads, since C has no
 //!   empty struct; where the ABI passes a pointer to a value, it passes null
 //!
-//! Any other type has no C layout and is a compile error. A built struct
-//! can't name itself, so every pointer of a C struct to a struct is a
-//! `?*const anyopaque` here; the layout is the same.
+//! Any other type has no C layout: the C ABI and the header refuse it with a
+//! compile error (`requireLayouts`). A built struct can't name itself, so
+//! every pointer of a C struct to a struct is a `?*const anyopaque` here;
+//! the layout is the same.
 //!
 //! Reading checks what C can get wrong: a string that is NULL or not UTF-8,
 //! an array that is NULL though its count is not 0, and an enum out of range.
@@ -31,6 +32,13 @@ pub const ReadError = error{
     /// The C value holds what its type can't; `why` says what.
     Invalid,
 };
+
+/// Refuses with a compile error a type of `types` that has no C layout. The
+/// C ABI and the header ask it of every type that crosses (`M.crossing`); a
+/// machine that only runs on the runtime or in the simulator needs none.
+pub fn requireLayouts(comptime types: []const type) void {
+    for (types) |T| _ = Held(T);
+}
 
 /// How a value of `T` is held in C: as a field, as an item of an array and
 /// as what a pointer of the ABI points to.

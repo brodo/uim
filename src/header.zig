@@ -38,6 +38,7 @@ pub fn isPrefix(prefix: []const u8) bool {
 /// which `isPrefix` accepts.
 pub fn write(comptime M: type, prefix: []const u8, w: *Writer) Writer.Error!void {
     @setEvalBranchQuota(100_000_000);
+    comptime cabi.requireLayouts(M.crossing);
     const types = comptime typesOf(M);
     comptime checkNames(M, types);
     const d = M.definition;
@@ -517,7 +518,7 @@ fn cType(comptime T: type) []const u8 {
         .int => |i| std.fmt.comptimePrint("{s}int{d}_t", .{ if (i.signedness == .unsigned) "u" else "", i.bits }),
         .float => |f| if (f.bits == 32) "float" else "double",
         .@"enum", .@"struct" => "$p_" ++ cName(T),
-        else => unreachable, // `cabi.Held` refused it
+        else => unreachable, // `write` refused it (`cabi.requireLayouts`)
     };
 }
 

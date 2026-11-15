@@ -277,3 +277,47 @@ test "a world without hooks" {
     defer s.deinit();
     try expect(try s.run(200) == null);
 }
+
+/// The app core of `machines.unlaid`: it adds up the counts its results bring.
+const Tallies = struct {
+    const U = machines.unlaid;
+    const Rt = uim.Runtime(U.M);
+
+    count: i128 = 0,
+
+    pub fn state(_: *Tallies, _: Allocator, _: []const Rt.Running) U.M.State {
+        return .{ .ok = true };
+    }
+
+    pub fn viewModel(t: *Tallies, _: Allocator, comptime _: U.M.View, _: void, _: []const Rt.Running) U.Tally {
+        return .{ .count = t.count };
+    }
+
+    pub fn apply(t: *Tallies, comptime _: U.M.Operation, _: Rt.Call(.@"Op.Bump"), result: ?U.Tally) void {
+        if (result) |r| t.count += r.count;
+    }
+};
+
+test "a type without a C layout runs on the runtime and in the simulator" {
+    // An `i128` has no C layout, so `uim.abi.Abi` and `uim.header.write` refuse the machine with
+    // a compile error, which a test can't catch. The runtime and the simulator take it.
+    const U = machines.unlaid;
+    var tallies: Tallies = .{};
+    const rt = Tallies.Rt.create(gpa, .of(&tallies));
+    defer rt.destroy();
+    try expectEqual(0, rt.start().shown.view_model.Home.count);
+    try expect(rt.send(.bump, {}, null) == .shown);
+    const started = rt.takeStarted();
+    try expectEqual(1, started.len);
+    const big: i128 = 1 << 100;
+    const shown = rt.resolve(started[0].call.id, .{ .result = .{ .@"Op.Bump" = .{ .count = big } } });
+    try expectEqual(big, shown.shown.view_model.Home.count);
+
+    var again: Tallies = .{};
+    const core = Tallies.Rt.create(gpa, .of(&again));
+    defer core.destroy();
+    var nothing: struct {} = .{};
+    var s: sim.Simulation(U.M).Simulator = .init(gpa, core, .of(&nothing), 3, .{});
+    defer s.deinit();
+    try expect(try s.run(100) == null);
+}

@@ -33,6 +33,7 @@ const Allocator = std.mem.Allocator;
 const ArenaAllocator = std.heap.ArenaAllocator;
 const m = @import("machine.zig");
 const typed = @import("typed.zig");
+const must = @import("must.zig").must;
 
 /// A message that takes more steps than this through routes, operations and
 /// error routes without showing a view fails the machine.
@@ -91,13 +92,6 @@ pub const RejectedReason = enum(u32) {
 
 /// The app core and the machine disagree where no operation can take the blame.
 const Broken = error{Broken};
-
-/// `result`, or the end of the process if memory ran out.
-pub fn must(result: anytype) @typeInfo(@TypeOf(result)).error_union.payload {
-    return result catch |e| switch (e) {
-        error.OutOfMemory => @panic("out of memory"),
-    };
-}
 
 /// The text of `format` with `args`, allocated in `a`.
 fn print(a: Allocator, comptime format: []const u8, args: anytype) []const u8 {

@@ -5,7 +5,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const must = @import("runtime.zig").must;
+const must = @import("must.zig").must;
 
 /// A deep copy of `x`, a value of the types of a machine, in `arena`. Without
 /// memory it aborts, as the runtime does.

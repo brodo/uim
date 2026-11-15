@@ -420,7 +420,10 @@ fn text(a: Allocator, s: []const u8) Allocator.Error![*:0]const u8 {
 /// The functions of the ABI for `Project`, in the C calling convention.
 pub fn Abi(comptime Project: type) type {
     return struct {
-        const M = Project.machine;
+        const M = blk: {
+            cabi.requireLayouts(Project.machine.crossing);
+            break :blk Project.machine;
+        };
         const Rt = rt_mod.Runtime(M);
         const H = host_mod.Host(M);
         const tables: m.Tables = M.machine;

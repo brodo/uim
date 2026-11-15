@@ -21,7 +21,7 @@ pub const Runtime = runtime.Runtime;
 pub const Host = host.Host;
 /// `result`, or the end of the process if memory ran out: how a hook of an
 /// app core allocates.
-pub const must = runtime.must;
+pub const must = @import("must.zig").must;
 
 test {
     _ = def;

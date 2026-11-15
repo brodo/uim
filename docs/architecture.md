@@ -41,7 +41,9 @@ The examples are taken from a notes app that syncs with a server, as in the form
     with the types of that one
 - Host / bridge
   - Generic or per project: generic
-  - Does IO?: no; it calls executors
+  - Does IO?: none of the app's own: no files, no network, nothing of the app's data. It owns the
+    core thread and its mailbox, runs the timers of tasks on its `Io`, and calls each executor
+    on a thread of that `Io` (§6.4)
   - Zig: `Host` (`src/host.zig`), `abi.Abi` (`src/abi.zig`)
 - Executors
   - Generic or per project: per project (some generic: clock, files)
@@ -53,8 +55,8 @@ The examples are taken from a notes app that syncs with a server, as in the form
   - Does IO?: UI only
 
 "Pure" means no IO, no clock and no randomness. Time and ids come in as data. The runtime plus the
-app core is a deterministic function of the messages it receives, so a recorded message log
-replays exactly. That makes it useful for bug reports.
+app core is a deterministic function of the messages it receives: the simulator relies on it to
+run a seed again and replay its steps (§5.1).
 
 ## 2. The message cycle
 
@@ -537,7 +539,7 @@ static inline const app_running *app_blocking(const app_event *event);  /* NULL 
     defined after the structs it holds by value
 
   A type C has no layout for, such as an `i128`, a hash map or a list of lists, is a compile
-  error.
+  error of `abi.Abi` and of the header; the runtime and the simulator run on it.
 - **Names.** A struct is called as its Zig type without its namespace, a field as its field.
   Only the types a value of the ABI has are declared. A character of a view, operation, error
   or case name that can't be part of a C identifier becomes `_`. Two things that need the same
