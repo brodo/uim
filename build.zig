@@ -31,6 +31,19 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&b.addRunArtifact(tests).step);
     }
 
+    // The library's layers, read from its source, which is copied beside the test.
+    const layers_dir = b.addWriteFiles();
+    _ = layers_dir.addCopyDirectory(b.path("src"), "src", .{ .include_extensions = &.{".zig"} });
+    const layers_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = layers_dir.addCopyFile(b.path("test/layers_test.zig"), "layers_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "uim", .module = uim }},
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(layers_tests).step);
+
     // A machine whose types cross the C ABI, and the header of its ABI as a
     // C compiler reads it. The test calls the core through that header.
     const typed_h = headerOf(b, b.path("src"), "typed.h", b.path("test/typed_machine.zig"), "t");

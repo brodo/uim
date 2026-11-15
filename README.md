@@ -32,6 +32,8 @@ The API of each part is described at the top of its file and on its declarations
 - `src/sim.zig`: `Simulation(M)`, the simulator, and `World.of(&impl)` for what a project
   tells it: its executor, typed per operation, the data of its errors, the values a user could
   pick where they go, changes from outside and its invariants
+- `src/layers.zig`: `layers.Layering(Layer)`, which checks from their source that a project's
+  files keep to their layers: their imports, their IO and what they read of the process
 - `test/`: The tests of each part, on machines written in Zig beside them; `test/header/` has a
   shell in C and one in C++ that the tests compile on a header with every warning an error
 

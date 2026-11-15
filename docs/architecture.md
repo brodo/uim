@@ -54,6 +54,9 @@ The examples are taken from a notes app that syncs with a server, as in the form
   - Generic or per project: per project and platform
   - Does IO?: UI only
 
+A test checks these layers from the source (§5,
+[ADR 0059](../../docs/adr/0059-a-test-checks-the-layers-from-the-source.md)).
+
 "Pure" means no IO, no clock and no randomness. Time and ids come in as data. The runtime plus the
 app core is a deterministic function of the messages it receives: the simulator relies on it to
 run a seed again and replay its steps (§5.1).
@@ -145,6 +148,13 @@ An app with several windows creates a core for each.
 
 ## 5. Testing
 
+- Layers
+  - What: Each file keeps to its layer: the layers and modules it imports, how much IO it does
+    (none, threads and timers, or any), whether it reads the process, and the paths it may not
+    use. A file imported without a layer fails
+  - Uses: `uim.layers.Layering(Layer)` on every file of the library or the project, with its
+    source from `@embedFile`; the build copies `src/` beside the test
+  - Zig: `src/layers.zig`, `test/layers_test.zig`
 - Machine
   - What: What a machine compiles into, and the mistakes that keep one from compiling
   - Uses: Small machines, each with one mistake

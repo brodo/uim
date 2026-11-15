@@ -15,6 +15,8 @@ pub const host = @import("host.zig");
 pub const abi = @import("abi.zig");
 pub const header = @import("header.zig");
 pub const form_store = @import("form_store.zig");
+/// Checks a project's layers from its source.
+pub const layers = @import("layers.zig");
 /// A machine as its author writes it.
 pub const Machine = def.Machine;
 pub const Compiled = compile.Compiled;
@@ -39,4 +41,5 @@ test {
     _ = abi;
     _ = header;
     _ = form_store;
+    _ = layers;
 }
