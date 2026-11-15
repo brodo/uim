@@ -159,62 +159,123 @@ pub fn Simulation(comptime M: type) type {
             }
         };
 
+        /// Where a value the simulator makes goes, beside the name of its
+        /// field: the payload of an action, a field of a form, or the data
+        /// of a progress report of a request of an operation. A field of a
+        /// struct inside one is named by its own name, in the same place.
+        pub const Place = union(enum) {
+            payload: M.Action,
+            form: M.Form,
+            progress: M.Operation,
+        };
+
+        /// A request as `execute` runs it: what it asks for, and the error
+        /// it ends with, which `fail` sets, as `Job.fail` of a host does.
+        pub const Job = struct {
+            request: *const Request,
+            failure: ?OpError = null,
+
+            /// Ends the request with an error: `return job.fail(err, cause)`
+            /// from `execute`. `err` is an `M.Error`, or a value of
+            /// `M.Failure`, whose case is the error and carries the data. The
+            /// cause and what the data points to are built in the arena
+            /// `execute` is given.
+            pub fn fail(job: *Job, err: anytype, cause: []const u8) error{OpFailed} {
+                const T = @TypeOf(err);
+                job.failure = if (T == M.Error or T == @TypeOf(.name))
+                    .{ .name = err, .cause = cause }
+                else blk: {
+                    const failure: M.Failure = err;
+                    const name = switch (failure) {
+                        inline else => |_, tag| @field(M.Error, @tagName(tag)),
+                    };
+                    break :blk .{ .name = name, .cause = cause, .data = failure };
+                };
+                return error.OpFailed;
+            }
+        };
+
         /// What the simulator needs to know about a project: its executor,
         /// the values a user could pick, how the world changes from outside,
-        /// and the project's own invariants. Build one with `World.of(&impl)`;
-        /// every hook the implementation doesn't declare has a default. These
-        /// hooks may fail, unlike those of the app core: an error other
-        /// than `OutOfMemory` is a violation, except in
-        /// `execute`, where it is the error `Internal` of the request.
+        /// and the project's own invariants. Build one with `World.of(&impl)`.
+        /// These hooks may fail, unlike those of the app core: an error other
+        /// than `OutOfMemory` is a violation, except in `execute`, where it
+        /// is the error `Internal` of the request.
         pub const World = struct {
             ptr: *anyopaque,
             vtable: *const VTable,
 
             pub const VTable = struct {
                 execute: *const fn (Allocator, *anyopaque, *const Request) anyerror!Outcome,
-                candidates: *const fn (Allocator, *anyopaque, []const u8, *const Shown) anyerror!?Candidates,
+                candidates: *const fn (Allocator, *anyopaque, Place, []const u8, *const Shown) anyerror!?Candidates,
                 disturb: *const fn (Allocator, *anyopaque, std.Random) anyerror!?M.Notification,
-                fail: *const fn (Allocator, *anyopaque, *const Request, M.Error) anyerror!OpError,
+                fail: *const fn (Allocator, *anyopaque, *const Request, M.Error) anyerror!?OpError,
                 check: *const fn (*anyopaque, *const Simulator, *const Shown, *Problems) anyerror!void,
             };
 
-            /// Wraps a pointer to an implementation. It may declare any of:
-            /// - `execute(arena, request) !Outcome`: the executor. It runs when the
-            ///   request finishes, which may be many messages after it was made.
-            ///   Default: a result of the operation's type with nothing in it.
-            /// - `candidates(arena, name, shown) !?Candidates`: the values a user could pick
-            ///   for the payload or form field `name`, e.g. the changed paths for "path". Empty if
-            ///   there are none right now (the action is then skipped); null if the name means
-            ///   nothing special (the simulator then makes a value up from the type). Default: null.
+            /// Wraps a pointer to an implementation. Each hook about an
+            /// operation or an error takes it as a `comptime` parameter and
+            /// gets and returns its types, as the hooks of an app core do.
+            /// It declares, where the machine needs them:
+            /// - `execute(arena, comptime op, job: *Job) !M.ResultOf(op)`: the executor. It runs
+            ///   when the request finishes, which may be many messages after it was made, and
+            ///   fails the request with `job.fail`. Required if an operation has a result type;
+            ///   without it, a request of an operation without one ends with no result.
+            /// - `fail(arena, comptime err: M.DataError, request) !?M.DataOf(err)`: the data of
+            ///   the error `err` an executor would report for `request`, or null if it couldn't
+            ///   fail with it now (the request is then not failed). Required if the machine
+            ///   declares `error_data`. An error without data needs nothing: the simulator fails
+            ///   with its name and the cause "simulated".
+            /// And any of:
+            /// - `candidates(arena, place: Place, field, shown) !?Candidates`: the values a user
+            ///   could pick for the field `field` at `place`, e.g. the changed paths for the
+            ///   `path` of a payload. Empty if there are none right now (the action or the edit
+            ///   is then skipped); null if the field means nothing special there (the simulator
+            ///   then makes a value up from the type). Default: null.
             /// - `disturb(arena, random) !?M.Notification`: changes the world outside the app and
             ///   returns what to notify the core with. Default: null.
-            /// - `fail(arena, request, error_name) !OpError`: the error an executor would report
-            ///   for `request`, with the data it carries. Default: the name, with the cause
-            ///   "simulated" and, for an error `error_data` declares, data with nothing in it.
             /// - `check(sim, shown, problems) !void`: the project's invariants. `sim.quiet()` is
             ///   true when no request is in flight.
             pub fn of(impl: anytype) World {
                 const T = @typeInfo(@TypeOf(impl)).pointer.child;
+                comptime {
+                    const results = @typeInfo(M.Result).@"union".field_types;
+                    if (!@hasDecl(T, "execute")) for (tables.operations, results) |o, R| {
+                        if (R != void) @compileError(@typeName(T) ++ " has no `execute` hook for " ++ o.name ++
+                            ", which has a result type");
+                    };
+                    if (!@hasDecl(T, "fail") and @typeInfo(M.DataError).@"enum".field_names.len != 0)
+                        @compileError(@typeName(T) ++ " has no `fail` hook for the errors of the machine's error_data");
+                }
                 const Wrap = struct {
                     fn self(p: *anyopaque) *T {
                         return @ptrCast(@alignCast(p));
                     }
                     fn execute(a: Allocator, p: *anyopaque, request: *const Request) anyerror!Outcome {
-                        if (@hasDecl(T, "execute")) return self(p).execute(a, request);
+                        if (comptime !has_operations) unreachable;
                         switch (request.call.op) {
                             inline else => |op| {
-                                const blank = typed.blank(@FieldType(M.Result, @tagName(op)));
-                                return .{ .result = @unionInit(M.Result, @tagName(op), blank) };
+                                const name = @tagName(op);
+                                if (comptime !@hasDecl(T, "execute"))
+                                    return .{ .result = @unionInit(M.Result, name, {}) };
+                                var job: Job = .{ .request = request };
+                                const result: M.ResultOf(op) = self(p).execute(a, op, &job) catch |e| {
+                                    const reported: anyerror = e;
+                                    if (reported == error.OpFailed) if (job.failure) |f| return .{ .failure = f };
+                                    return e;
+                                };
+                                return .{ .result = @unionInit(M.Result, name, result) };
                             },
                         }
                     }
                     fn candidates(
                         a: Allocator,
                         p: *anyopaque,
-                        name: []const u8,
+                        place: Place,
+                        field: []const u8,
                         shown: *const Shown,
                     ) anyerror!?Candidates {
-                        return if (@hasDecl(T, "candidates")) self(p).candidates(a, name, shown) else null;
+                        return if (@hasDecl(T, "candidates")) self(p).candidates(a, place, field, shown) else null;
                     }
                     fn disturb(a: Allocator, p: *anyopaque, random: std.Random) anyerror!?M.Notification {
                         return if (@hasDecl(T, "disturb")) self(p).disturb(a, random) else null;
@@ -224,12 +285,12 @@ pub fn Simulation(comptime M: type) type {
                         p: *anyopaque,
                         request: *const Request,
                         error_name: M.Error,
-                    ) anyerror!OpError {
-                        if (@hasDecl(T, "fail")) return self(p).fail(a, request, error_name);
-                        inline for (@typeInfo(M.Failure).@"union".field_names) |name| {
+                    ) anyerror!?OpError {
+                        inline for (@typeInfo(M.DataError).@"enum".field_names) |name| {
                             if (std.mem.eql(u8, name, @tagName(error_name))) {
-                                const blank = typed.blank(@FieldType(M.Failure, name));
-                                const data = @unionInit(M.Failure, name, blank);
+                                const err = @field(M.DataError, name);
+                                const made: ?M.DataOf(err) = try self(p).fail(a, err, request);
+                                const data = @unionInit(M.Failure, name, made orelse return null);
                                 return .{ .name = error_name, .cause = "simulated", .data = data };
                             }
                         }
@@ -593,7 +654,7 @@ pub fn Simulation(comptime M: type) type {
                 }
                 sim.shuffle(actions.items);
                 for (actions.items[0..@min(5, actions.items.len)]) |action| {
-                    const payload = sim.payloadOf(findAction(view, action).?, shown) catch |e| switch (e) {
+                    const payload = sim.payloadOf(action, findAction(view, action).?, shown) catch |e| switch (e) {
                         error.NoValue => continue,
                         else => |other| return other,
                     };
@@ -626,7 +687,7 @@ pub fn Simulation(comptime M: type) type {
                             @field(fields, name) = if (optional and i != at)
                                 null
                             else
-                                sim.typedText(Child, name, shown) catch |e| switch (e) {
+                                sim.typedText(Child, .{ .form = form }, name, shown) catch |e| switch (e) {
                                     error.NoValue => return false,
                                     else => |other| return other,
                                 };
@@ -638,9 +699,15 @@ pub fn Simulation(comptime M: type) type {
 
             /// A value for a form field: text a validator may refuse for a
             /// string, otherwise a value of the field's type.
-            fn typedText(sim: *Simulator, comptime T: type, name: []const u8, shown: *const Shown) GenError!T {
-                if (T != []const u8) return sim.value(T, name, shown, 0);
-                if (try sim.picked(T, name, shown)) |text| return text;
+            fn typedText(
+                sim: *Simulator,
+                comptime T: type,
+                place: Place,
+                name: []const u8,
+                shown: *const Shown,
+            ) GenError!T {
+                if (T != []const u8) return sim.value(T, place, name, shown, 0);
+                if (try sim.picked(T, place, name, shown)) |text| return text;
                 return sim.choose([]const u8, &.{ "", "topic", "two words", long_text });
             }
 
@@ -673,13 +740,11 @@ pub fn Simulation(comptime M: type) type {
                 }
             }
 
-            /// Can an executor report the error? Not those the runtime raises
-            /// itself, nor `Form.Invalid`, which the app core raises before a request.
+            /// Does the simulator fail a request with the error? Not with one
+            /// no request ends with (`M.reportable`), and not with `Cancelled`,
+            /// which a request ends with when the simulator cancels it.
             fn reportable(name: M.Error) bool {
-                return switch (name) {
-                    .Busy, .Superseded, .Cancelled => false,
-                    else => !eql(@tagName(name), "Form.Invalid"),
-                };
+                return name != .Cancelled and M.reportable(name);
             }
 
             fn pickFail(sim: *Simulator, index: usize) Err!bool {
@@ -809,11 +874,14 @@ pub fn Simulation(comptime M: type) type {
                 if (comptime !has_operations) return false;
                 const a = sim.scratch.allocator();
                 const index = sim.heldIndex(ref) orelse return false;
+                const held = sim.held.items[index];
+                const world = sim.world;
+                const failed = world.vtable.fail(held.arena.allocator(), world.ptr, held.request, error_name) catch |e|
+                    return sim.hookFailed("fail", e);
+                const err = failed orelse return false;
                 try sim.begin(.{ .fail = .{ .ref = ref, .error_name = error_name } });
                 const h = sim.held.orderedRemove(index);
                 defer sim.freeHeld(h);
-                const err = sim.world.vtable.fail(h.arena.allocator(), sim.world.ptr, h.request, error_name) catch |e|
-                    return sim.hookFailed("fail", e);
                 const call = &h.request.call;
                 const what = try a.print("fail {t} #{d} with {t}", .{ call.op, call.id, err.name });
                 try sim.did(what, try sim.drive(sim.rt.resolve(call.id, .{ .failure = err })), true);
@@ -834,7 +902,7 @@ pub fn Simulation(comptime M: type) type {
                 const data: M.Progress = switch (call.op) {
                     inline else => |op| blk: {
                         const T = @FieldType(M.Progress, @tagName(op));
-                        const made = sim.value(T, "", shown, 0) catch |e| switch (e) {
+                        const made = sim.value(T, .{ .progress = op }, "", shown, 0) catch |e| switch (e) {
                             error.NoValue => return false,
                             else => |other| return other,
                         };
@@ -899,12 +967,20 @@ pub fn Simulation(comptime M: type) type {
 
             // ---- values from types ----
 
-            /// What the world says a user could pick for `name`, if it is of
-            /// the type `T`: null if the name means nothing special,
-            /// `error.NoValue` if there is nothing to pick right now.
-            fn picked(sim: *Simulator, comptime T: type, name: []const u8, shown: *const Shown) GenError!?T {
+            /// What the world says a user could pick for the field `name` at
+            /// `place`, if it is of the type `T`: null if the field means
+            /// nothing special there, `error.NoValue` if there is nothing to
+            /// pick right now.
+            fn picked(
+                sim: *Simulator,
+                comptime T: type,
+                place: Place,
+                name: []const u8,
+                shown: *const Shown,
+            ) GenError!?T {
                 const case = if (T == []const u8) "bytes" else if (@typeInfo(T) == .int) "int" else return null;
-                const found = sim.world.vtable.candidates(sim.scratch.allocator(), sim.world.ptr, name, shown) catch |e|
+                const world = sim.world;
+                const found = world.vtable.candidates(sim.scratch.allocator(), world.ptr, place, name, shown) catch |e|
                     return sim.hookFailed("candidates", e);
                 const candidates = found orelse return null;
                 if (std.meta.activeTag(candidates) != @field(std.meta.Tag(Candidates), case))
@@ -917,23 +993,36 @@ pub fn Simulation(comptime M: type) type {
 
             /// The payload of an action: a value of its type, with the fields
             /// that may be left out only now and then.
-            fn payloadOf(sim: *Simulator, action: *const m.Action, shown: *const Shown) GenError!M.Payload {
+            fn payloadOf(
+                sim: *Simulator,
+                action: M.Action,
+                def: *const m.Action,
+                shown: *const Shown,
+            ) GenError!M.Payload {
                 inline for (@typeInfo(M.Payload).@"union".field_names, 0..) |name, case| {
-                    if (case == action.payload) {
-                        const made = try sim.value(@FieldType(M.Payload, name), "", shown, 0);
+                    if (case == def.payload) {
+                        const made = try sim.value(@FieldType(M.Payload, name), .{ .payload = action }, "", shown, 0);
                         return @unionInit(M.Payload, name, made);
                     }
                 }
                 unreachable; // an action's payload is a case of `M.Payload`
             }
 
-            /// A value of the type `T` for the field `name`. `error.NoValue`
-            /// if a value is needed that the user could not pick right now.
-            fn value(sim: *Simulator, comptime T: type, name: []const u8, shown: *const Shown, depth: u8) GenError!T {
+            /// A value of the type `T` for the field `name` at `place`.
+            /// `error.NoValue` if a value is needed that the user could not
+            /// pick right now.
+            fn value(
+                sim: *Simulator,
+                comptime T: type,
+                place: Place,
+                name: []const u8,
+                shown: *const Shown,
+                depth: u8,
+            ) GenError!T {
                 const a = sim.scratch.allocator();
                 const r = sim.random();
                 if (T == void) return;
-                if (try sim.picked(T, name, shown)) |pick_| return pick_;
+                if (try sim.picked(T, place, name, shown)) |pick_| return pick_;
                 if (T == []const u8) return "sample";
                 switch (@typeInfo(T)) {
                     .bool => return r.boolean(),
@@ -945,21 +1034,21 @@ pub fn Simulation(comptime M: type) type {
                         const boxed = @typeInfo(o.child) == .pointer and @typeInfo(o.child).pointer.size == .one;
                         if (boxed and depth >= 2) return null;
                         if (r.boolean()) return null;
-                        if (!boxed) return try sim.value(o.child, name, shown, depth);
+                        if (!boxed) return try sim.value(o.child, place, name, shown, depth);
                         const Child = @typeInfo(o.child).pointer.child;
                         const box = try a.create(Child);
-                        box.* = try sim.value(Child, name, shown, depth + 1);
+                        box.* = try sim.value(Child, place, name, shown, depth + 1);
                         return box;
                     },
                     .pointer => |p| {
                         const items = try a.alloc(p.child, r.intRangeAtMost(usize, 1, 3));
-                        for (items) |*item| item.* = try sim.value(p.child, name, shown, depth);
+                        for (items) |*item| item.* = try sim.value(p.child, place, name, shown, depth);
                         return items;
                     },
                     .@"struct" => |s| {
                         var out: T = undefined;
                         inline for (s.field_names, s.field_types) |field, Field|
-                            @field(out, field) = try sim.value(Field, field, shown, depth);
+                            @field(out, field) = try sim.value(Field, place, field, shown, depth);
                         return out;
                     },
                     else => @compileError("no random value of a " ++ @typeName(T)),

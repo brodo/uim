@@ -615,6 +615,33 @@ pub fn Abi(comptime Project: type) type {
             d.post(.{ .resolve = .{ .id = request_id, .outcome = reported } });
         }
 
+        /// Fails the shell effect `request_id` with the error `error_id`, one
+        /// without data, and `cause`, NULL for none. An unknown `error_id`,
+        /// an error that carries data, which `resolve` passes with its
+        /// outcome, or a cause that can't be read fails it as `Internal`.
+        pub fn fail(core: *Core, request_id: u64, error_id: u32, cause: ?[*:0]const u8) callconv(.c) void {
+            if (comptime !has_operations) return;
+            if (!core.started.load(.acquire)) return;
+            const d = core.host.draft();
+            const failure = failureWithout(d.arena, error_id, cause) catch oom();
+            d.post(.{ .resolve = .{ .id = request_id, .outcome = failure } });
+        }
+
+        fn failureWithout(a: Allocator, error_id: u32, cause: ?[*:0]const u8) Allocator.Error!Rt.Outcome {
+            if (error_id >= count(M.Error)) return internal("failed with an unknown error id");
+            const name: M.Error = @fromBackingInt(@intCast(error_id));
+            inline for (@typeInfo(M.Failure).@"union".field_names) |with_data| {
+                if (std.mem.eql(u8, with_data, @tagName(name)))
+                    return internal("failed with " ++ with_data ++ ", which carries data: resolve it with an outcome");
+            }
+            var why: []const u8 = "";
+            const text_of = if (cause) |c| cabi.readText(a, "the cause of the error", c, &why) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Invalid => return internal(why),
+            } else "";
+            return .{ .failure = .{ .name = name, .cause = text_of } };
+        }
+
         fn internal(cause: []const u8) Rt.Outcome {
             return .{ .failure = .{ .name = .Internal, .cause = cause } };
         }
@@ -754,13 +781,13 @@ fn oom() noreturn {
 
 /// The functions `exportAll` exports, without the prefix.
 pub const function_names = [_][]const u8{
-    "create", "destroy", "start",         "send",           "edit",           "resolve", "cancel",
-    "notify", "slice",   "release_event", "release_effect", "release_window",
+    "create", "destroy", "start", "send",          "edit",           "resolve",        "fail",
+    "cancel", "notify",  "slice", "release_event", "release_effect", "release_window",
 };
 
 /// Exports the ABI of `Project` as `<prefix>_create`, `<prefix>_destroy`,
 /// `<prefix>_start`, `<prefix>_send`, `<prefix>_edit`, `<prefix>_resolve`,
-/// `<prefix>_cancel`, `<prefix>_notify`, `<prefix>_slice`,
+/// `<prefix>_fail`, `<prefix>_cancel`, `<prefix>_notify`, `<prefix>_slice`,
 /// `<prefix>_release_event`, `<prefix>_release_effect` and
 /// `<prefix>_release_window`.
 pub fn exportAll(comptime Project: type, comptime prefix: []const u8) void {

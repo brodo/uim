@@ -184,10 +184,12 @@ test "an event holds copies of its params and its form, and the typed functions 
     const form: *const h.t_form = c.shown.*.form;
     try expectEqual(@as(c_uint, h.T_FORM_Rename), form.form_id);
     try expectEqual(.{ 0, 3, 2 }, .{ form.valid, form.edits, form.fields_len });
-    try expectEqualStrings("Taken", std.mem.span(form.errors[h.T_FIELD_Rename_name]));
-    try expect(form.errors[h.T_FIELD_Rename_keep] == null);
-    try expect(form.hints[h.T_FIELD_Rename_name] == null);
-    try expectEqualStrings("It stays", std.mem.span(form.hints[h.T_FIELD_Rename_keep]));
+    try expectEqualStrings("Taken", std.mem.span(h.t_Rename_error(form, h.T_Rename_name)));
+    try expect(h.t_Rename_error(form, h.T_Rename_keep) == null);
+    try expect(h.t_Rename_hint(form, h.T_Rename_name) == null);
+    try expectEqualStrings("It stays", std.mem.span(h.t_Rename_hint(form, h.T_Rename_keep)));
+    try expect(h.t_Rename_error(null, h.T_Rename_name) == null);
+    try expect(h.t_Rename_hint(form, 7) == null); // no such field
     const fields = h.t_form_Rename(c);
     try expectEqualStrings("a.txt", std.mem.span(fields.*.name));
     try expectEqual(.{ 1, 1 }, .{ fields.*.has_keep, fields.*.keep });
@@ -280,7 +282,7 @@ test "the header numbers views, operations and enums as the machine does" {
     try expectEqualStrings("items", std.mem.span(h.t_list_name(h.T_LIST_items)));
     try expect(h.t_view_name(99) == null);
     try expect(h.t_task_name(0) == null); // the machine has no tasks
-    try expectEqual(.{ 0, 1 }, .{ h.T_FIELD_Rename_name, h.T_FIELD_Rename_keep });
+    try expectEqual(.{ 0, 1 }, .{ h.T_Rename_name, h.T_Rename_keep });
     inline for (abi.function_names) |name| try expect(@hasDecl(h, "t_" ++ name));
 }
 
@@ -291,8 +293,8 @@ test "the header numbers views, operations and enums as the machine does" {
 const Core = struct {
     arena: Allocator,
     last: ?[]const u8 = null,
-    /// The fields of the form Rename, as the edits left them.
-    rename: t.RenameFields = .{},
+    /// The fields of the form Rename while its view is open, as the edits left them.
+    forms: uim.FormStore(g),
 
     pub fn state(_: *Core, _: Allocator, _: []const Rt.Running) t.State {
         return .{};
@@ -360,16 +362,25 @@ const Core = struct {
 
     pub fn edit(c: *Core, comptime form: g.Form, fields: g.FieldsOf(form)) void {
         c.keep(fields);
-        uim.typed.merge(&c.rename, uim.typed.clone(c.arena, fields));
+        c.forms.edit(form, fields);
+    }
+
+    pub fn onOpen(c: *Core, comptime view: g.View, _: g.ViewParamsOf(view)) void {
+        if (view == .Detail) c.forms.open(.Rename);
+    }
+
+    pub fn onClose(c: *Core, comptime view: g.View, _: g.ViewParamsOf(view)) void {
+        if (view == .Detail) c.forms.close(.Rename);
     }
 
     /// A name is required; keeping it gets a hint.
     pub fn validate(c: *Core, _: Allocator, comptime form: g.Form) Rt.Checked(form) {
-        const blank = c.rename.name == null or c.rename.name.?.len == 0;
+        const rename = c.forms.get(form).?; // asked for the form of the top view, which is open
+        const blank = rename.name == null or rename.name.?.len == 0;
         return .{
-            .fields = c.rename,
+            .fields = rename,
             .errors = .{ .name = if (blank) "Required" else null },
-            .hints = .{ .keep = if (c.rename.keep orelse false) "It stays" else null },
+            .hints = .{ .keep = if (rename.keep orelse false) "It stays" else null },
         };
     }
 };
@@ -402,7 +413,7 @@ const Project = struct {
             .limit = settings.limit,
             .child_sees = try childSees(p.arena.allocator(), io),
         };
-        p.core = .{ .arena = p.arena.allocator() };
+        p.core = .{ .arena = p.arena.allocator(), .forms = .init(gpa) };
         p.echo = .{};
         p.table = .{.{ .op = .@"Op.Run", .executor = .typed(.@"Op.Run", &p.echo) }};
         return p;
@@ -410,6 +421,7 @@ const Project = struct {
 
     pub fn destroy(p: *Project) void {
         const gpa = p.arena.child_allocator;
+        p.core.forms.deinit();
         p.arena.deinit();
         gpa.destroy(p);
     }
@@ -760,7 +772,7 @@ test "a session through the C header: structs in, structs out" {
     h.t_send_plain(core, 7, h.T_VIEW_Home);
     try expectEqualStrings("effect Op.Plain subject=NULL NULL", try log.next());
     _ = try log.next();
-    h.t_resolve(core, log.request, h.T_OP_Op_Plain, &h.t_outcome{ .@"error" = null, .result = null });
+    h.t_resolve_Op_Plain(core, log.request);
     try expectEqualStrings("shown Home revision=7 blocking=- params=NULL model=null", try log.next());
 
     // A payload as a struct, for an operation an executor runs: the executor
@@ -847,6 +859,33 @@ test "a session through the C header: structs in, structs out" {
         revision += 2;
     }
 
+    // An error without data fails an effect with `fail`; one with data is passed with its
+    // outcome, so `fail` makes it Internal, as an unknown error.
+    const fails = [_]struct { id: h.t_error_id, cause: ?[*:0]const u8, shown: []const u8 }{
+        .{ .id = h.T_ERROR_Pick_Gone, .cause = "gone", .shown = "error=Pick.Gone:gone" },
+        .{ .id = h.T_ERROR_Pick_Gone, .cause = null, .shown = "error=Pick.Gone: " },
+        .{
+            .id = h.T_ERROR_Pick_Conflict,
+            .cause = "x",
+            .shown = "error=Internal:failed with Pick.Conflict, which carries data: resolve it with an outcome",
+        },
+        .{ .id = 99, .cause = "x", .shown = "error=Internal:failed with an unknown error id" },
+    };
+    for (fails) |case| {
+        h.t_send(core, revision, h.T_VIEW_Home, h.T_ACTION_pick, &pick);
+        _ = try log.next();
+        _ = try log.next();
+        h.t_fail(core, log.request, case.id, case.cause);
+        const failed = try log.next();
+        if (std.mem.indexOf(u8, failed, case.shown) == null) {
+            std.debug.print("\"{s}\" does not contain \"{s}\"\n", .{ failed, case.shown });
+            return error.TestExpectedContains;
+        }
+        h.t_send(core, revision + 1, h.T_VIEW_Err, h.T_ACTION_close, null);
+        _ = try log.next();
+        revision += 2;
+    }
+
     h.t_send_quit(core, revision, h.T_VIEW_Home);
     try expectEqualStrings("finished", try log.next());
 }
@@ -918,15 +957,18 @@ test "a view model, the items of a list, a notification and the fields of a form
             "form=Rename valid=1 edits=2 name=c.txt keep=1 hint[1]=It stays",
         try log.next(),
     );
-    // A refused edit is not counted.
+    // A refused edit is counted too, as one whose fields can't be read: a shell compares
+    // what it sent for the form with `edits`. An edit of no form of the machine is of none.
     h.t_edit_Rename_keep(core, 1, 0);
     try expectEqualStrings("rejected edit:Rename: stale: sent for revision 1, now at 2", try log.next());
+    h.t_edit(core, 2, h.T_FORM_Rename, null);
+    try expectEqualStrings("rejected edit:Rename: unreadable: the RenameFields is NULL", try log.next());
     h.t_edit(core, 2, 99, null);
     try expectEqualStrings("rejected edit: unreadable: the machine has no such form", try log.next());
     h.t_edit_Rename_name(core, 2, "");
     try expectEqualStrings(
         "shown Detail revision=2 blocking=- params=(path=a) model={\"name\":\"\"} " ++
-            "form=Rename valid=0 edits=3 name= keep=1 error[0]=Required hint[1]=It stays",
+            "form=Rename valid=0 edits=5 name= keep=1 error[0]=Required hint[1]=It stays",
         try log.next(),
     );
 }

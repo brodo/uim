@@ -1,11 +1,12 @@
 //! Writes the C header of the ABI that `abi.exportAll` exports for a
 //! compiled machine: the functions, the event structs, an id type with a
 //! constant for every view, operation, error, action, form, notification
-//! kind, list and task, a struct for every type a value of the ABI has, and
-//! typed `static inline` functions over the exported ones: one that reads
-//! each value of an event, an effect or a window as its struct, and one that
-//! sends each action, edits each field of a form, resolves each operation
-//! with a result, sends each notification and names each id. `uim-gen` is a
+//! kind, list and task, an enum of the fields of each form, a struct for
+//! every type a value of the ABI has, and typed `static inline` functions
+//! over the exported ones: one that reads each value of an event, an effect
+//! or a window as its struct, and one that sends each action, edits each
+//! field of a form, reads the error and the hint of a field, resolves each
+//! operation, sends each notification and names each id. `uim-gen` is a
 //! program built around `write` for one machine.
 //!
 //! The types are read from the Zig types of the machine (cabi.zig says how
@@ -78,15 +79,18 @@ pub fn write(comptime M: type, prefix: []const u8, w: *Writer) Writer.Error!void
 
     try h.fixed(fixed_types);
 
-    // ---- the fields of each form, by their index in $p_form ----
+    // ---- the fields of each form ----
 
-    if (d.forms.len != 0) {
-        try h.fixed("/* The fields of each form: the index of each in `errors` and `hints` of $p_form. */\nenum {\n");
-        inline for (d.forms) |f| inline for (@typeInfo(f.type).@"struct".field_names, 0..) |field, i| {
-            const form = comptime ident(@tagName(f.name));
-            try h.fixed(comptime std.fmt.comptimePrint("    $P_FIELD_{s}_{s} = {d},\n", .{ form, ident(field), i }));
-        };
-        try w.writeAll("};\n\n");
+    inline for (d.forms) |f| {
+        const form = comptime ident(@tagName(f.name));
+        const fields = @typeInfo(f.type).@"struct".field_names;
+        if (fields.len != 0) {
+            try h.fixed("/* The fields of the form " ++ @tagName(f.name) ++ ": what $p_" ++ form ++
+                "_error and $p_" ++ form ++ "_hint take. */\ntypedef enum $p_" ++ form ++ "_field {\n");
+            inline for (fields, 0..) |field, i|
+                try h.fixed(comptime std.fmt.comptimePrint("    $P_{s}_{s} = {d},\n", .{ form, ident(field), i }));
+            try h.fixed("} $p_" ++ form ++ "_field;\n\n");
+        }
     }
 
     // ---- the types ----
@@ -181,6 +185,8 @@ const intro =
     \\ * $p_effect_<Op>, $p_items_<list>, $p_send_<action>,
     \\ * $p_edit_<Form>_<field>, $p_resolve_<Op> and $p_notify_<kind>. Each
     \\ * reads NULL for a value of another view, operation, form or list.
+    \\ * $p_<Form>_error and $p_<Form>_hint read the text of a field of a form,
+    \\ * named by the enum $p_<Form>_field.
     \\ *
     \\ * In a struct, a field whose type is `?T` has a `has_x` in front of it;
     \\ * with `has_x` 0 the value is absent and `x` must not be read. A `?T`
@@ -310,6 +316,14 @@ fn typedFunctions(comptime M: type, h: Header) Writer.Error!void {
                 "    return event && event->shown && event->shown->form && event->shown->form->form_id == $P_FORM_" ++
                 name ++ "\n        ? (const " ++ P ++ " *)event->shown->form->fields : NULL;\n}\n\n",
         );
+        if (@typeInfo(f.type).@"struct".field_names.len != 0) inline for (.{ "error", "hint" }) |note| {
+            try h.fixed("/* The " ++ note ++ " of a field of the form, if it is " ++ @tagName(f.name) ++
+                ", or NULL for none and for another form. */\n" ++
+                "static inline const char *$p_" ++ name ++ "_" ++ note ++
+                "(const $p_form *form, $p_" ++ name ++ "_field field) {\n" ++
+                "    return form && form->form_id == $P_FORM_" ++ name ++ " && (size_t)field < form->fields_len\n" ++
+                "        ? form->" ++ note ++ "s[field] : NULL;\n}\n\n");
+        };
     }
     inline for (d.operations) |o| {
         const name = comptime ident(@tagName(o.name));
@@ -388,6 +402,11 @@ fn typedFunctions(comptime M: type, h: Header) Writer.Error!void {
                 "static inline void $p_resolve_" ++ name ++
                 "($p_core *core, uint64_t request_id, const " ++ P ++ " *result) {\n" ++
                 "    $p_outcome outcome = {NULL, result};\n" ++
+                "    $p_resolve(core, request_id, $P_OP_" ++ name ++ ", &outcome);\n}\n\n",
+        ) else try h.fixed(
+            "/* Resolves an effect of " ++ @tagName(o.name) ++ ", which has no result. */\n" ++
+                "static inline void $p_resolve_" ++ name ++ "($p_core *core, uint64_t request_id) {\n" ++
+                "    $p_outcome outcome = {NULL, NULL};\n" ++
                 "    $p_resolve(core, request_id, $P_OP_" ++ name ++ ", &outcome);\n}\n\n",
         );
     }
@@ -616,16 +635,21 @@ fn checkNames(comptime M: type, comptime types: Types) void {
     }
     for (d.forms) |f| {
         const of = "the form " ++ @tagName(f.name);
-        if (pointer(S, f.type) != null) lower.add("form_" ++ ident(@tagName(f.name)), of);
-        for (@typeInfo(f.type).@"struct".field_names) |field| {
-            lower.add("edit_" ++ ident(@tagName(f.name)) ++ "_" ++ ident(field), of);
-            upper.add("FIELD_" ++ ident(@tagName(f.name)) ++ "_" ++ ident(field), of);
+        const form = ident(@tagName(f.name));
+        if (pointer(S, f.type) != null) lower.add("form_" ++ form, of);
+        const fields = @typeInfo(f.type).@"struct".field_names;
+        if (fields.len != 0) for ([_][]const u8{ "field", "error", "hint" }) |suffix| {
+            lower.add(form ++ "_" ++ suffix, of);
+        };
+        for (fields) |field| {
+            lower.add("edit_" ++ form ++ "_" ++ ident(field), of);
+            upper.add(form ++ "_" ++ ident(field), of);
         }
     }
     for (d.operations) |o| {
         const of = "the operation " ++ @tagName(o.name);
         if (pointer(S, o.request) != null) lower.add("effect_" ++ ident(@tagName(o.name)), of);
-        if (pointer(S, o.result) != null) lower.add("resolve_" ++ ident(@tagName(o.name)), of);
+        lower.add("resolve_" ++ ident(@tagName(o.name)), of);
     }
     if (pointer(S, d.subject) != null) lower.add("effect_subject", "the subject");
     for (compile.tagNames(M.List)) |list| {
@@ -697,11 +721,14 @@ const fixed_types =
     \\    uint8_t cancelling;
     \\} $p_running;
     \\
-    \\/* The form of the top view: whether it is valid, how many edits of it the
-    \\ * core has applied, its fields ($p_form_<Form> reads them), and an error
-    \\ * and a hint per field, NULL for none, indexed by the $P_FIELD_ constants.
-    \\ * A text field that has sent more edits than `edits` counts shows what it
-    \\ * holds: the event is the echo of an older keystroke. */
+    \\/* The form of the top view: whether it is valid, its fields ($p_form_<Form>
+    \\ * reads them), an error and a hint per field, NULL for none, which
+    \\ * $p_<Form>_error and $p_<Form>_hint read, and `edits`: how many edits of
+    \\ * the form the core received while the session runs, those it refused too.
+    \\ * A shell counts the edits it sends for the form. A text field that has
+    \\ * sent more than `edits` counts shows what it holds: the event is the echo
+    \\ * of an older keystroke. One with as many shows the fields: what the core
+    \\ * made of the edits, or a value it set. */
     \\typedef struct $p_form {
     \\    $p_form_id form_id;
     \\    uint8_t valid;
@@ -863,8 +890,11 @@ const fixed_functions =
     \\void $p_send($p_core *core, uint64_t revision, $p_view_id view_id, $p_action_id action, const void *payload);
     \\/* `form` says what `fields` points to. */
     \\void $p_edit($p_core *core, uint64_t revision, $p_form_id form, const void *fields);
-    \\/* `op_id` is the one of the effect. */
+    \\/* `op_id` is the one of the effect. $p_resolve_<Op> passes it. */
     \\void $p_resolve($p_core *core, uint64_t request_id, $p_op_id op_id, const $p_outcome *outcome);
+    \\/* Fails an effect with an error that carries no data, and `cause`, NULL
+    \\ * for none. An error with data is passed with $p_resolve. */
+    \\void $p_fail($p_core *core, uint64_t request_id, $p_error_id error_id, const char *cause);
     \\void $p_cancel($p_core *core, uint64_t request_id);
     \\/* `kind` says what `data` points to. */
     \\void $p_notify($p_core *core, $p_notification_id kind, const void *data);
@@ -876,7 +906,9 @@ const fixed_functions =
     \\$p_window *$p_slice($p_core *core, uint64_t revision, $p_list_id list, uint32_t offset, uint32_t limit);
     \\
     \\/* Give back what a callback was passed and what $p_slice returned; from
-    \\ * any thread, also after $p_destroy. NULL is ignored. */
+    \\ * any thread, also after $p_destroy. NULL is ignored. What an event, an
+    \\ * effect or a window points to lives as long as it: a view that keeps a
+    \\ * row of an event keeps the event. */
     \\void $p_release_event(const $p_event *event);
     \\void $p_release_effect(const $p_effect *effect);
     \\void $p_release_window(const $p_window *window);

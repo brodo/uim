@@ -257,7 +257,9 @@ pub fn Runtime(comptime M: type) type {
 
         /// The form of the top view, as a shell renders it: what the app
         /// core's `validate` said of it, whether it is valid, and how many
-        /// edits of it the runtime has applied in the session.
+        /// edits of it the runtime has received in the session, those it
+        /// refused too. A shell that counts the edits it sends for the form
+        /// knows by `edits` whether the event includes every one of them.
         pub const Form = struct {
             valid: bool,
             edits: u64,
@@ -640,7 +642,7 @@ pub fn Runtime(comptime M: type) type {
         /// `form_arena`. Null when it is to be asked again, as `live` is.
         form: ?Form = null,
         form_arena: ArenaAllocator,
-        /// How many edits of each form the runtime has applied.
+        /// How many edits of each form the runtime has received in the session.
         edits: [form_names.len]u64 = @splat(0),
         broken_cause: []const u8 = "",
         /// Steps the current message has taken in `resolveTarget`.
@@ -769,6 +771,8 @@ pub fn Runtime(comptime M: type) type {
 
         /// Reports the outcome of a request in flight. A late outcome, for a
         /// request a newer one replaced, is ignored: the top view is shown again.
+        /// A failure with an error no request ends with (`M.reportable`:
+        /// `Busy`, `Superseded` and the machine's `core_errors`) is `Internal`.
         pub fn resolve(rt: *Self, request_id: u64, outcome: Outcome) Event {
             const message: Message = .{ .resolve = request_id };
             if (rt.gate(message, true)) |ev| return ev;
@@ -836,11 +840,13 @@ pub fn Runtime(comptime M: type) type {
         }
 
         /// Reports edited fields of a form (not an action: nothing
-        /// navigates). Rejected if stale or no open view has the form.
+        /// navigates). Rejected if stale or no open view has the form. It
+        /// is counted in the form's `edits` either way, while the session runs.
         pub fn edit(rt: *Self, fields: M.Fields, revision: ?u64) Event {
             const form = std.meta.activeTag(fields);
             const message: Message = .{ .edit = form };
             if (rt.gate(message, true)) |ev| return ev;
+            rt.edits[indexOf(form)] += 1;
             rt.begin();
             if (rt.stale(message, revision)) |ev| return ev;
             const open = for (rt.stack.items) |f| {
@@ -853,9 +859,22 @@ pub fn Runtime(comptime M: type) type {
                 .{form},
             ));
             rt.app.vtable.edit(rt.app.ptr, fields);
-            rt.edits[indexOf(form)] += 1;
             rt.changed();
             return rt.guard(rt.snapshot());
+        }
+
+        /// A message a driver could not read, as from the C ABI: it is
+        /// rejected as `rejected` says. An edit of a form the machine has is
+        /// counted in the form's `edits`, as one the runtime refuses is,
+        /// while the session runs.
+        pub fn refuse(rt: *Self, rejected: Rejected) Event {
+            if (rt.status == .running) switch (rejected.message) {
+                .edit => |of| if (of) |form| {
+                    rt.edits[indexOf(form)] += 1;
+                },
+                else => {},
+            };
+            return .{ .rejected = rejected };
         }
 
         /// The items of a window into a long list of the top view's view
@@ -1017,7 +1036,7 @@ pub fn Runtime(comptime M: type) type {
                 defer rt.freeBox(box);
                 const call = &box.request.call;
                 return switch (outcome) {
-                    .failure => |err| rt.settle(call, &box.request, null, rt.checkError(call.op, err), true),
+                    .failure => |err| rt.settle(call, &box.request, null, rt.reportedError(call.op, err), true),
                     .result => |result| rt.settle(call, &box.request, result, rt.resultError(call.op, result), true),
                 };
             }
@@ -1027,7 +1046,7 @@ pub fn Runtime(comptime M: type) type {
             defer rt.freeBox(box);
             const call = &box.request.call;
             const err: ?OpError = switch (outcome) {
-                .failure => |e| rt.checkError(call.op, e),
+                .failure => |e| rt.reportedError(call.op, e),
                 .result => |result| rt.resultError(call.op, result) orelse rt.applyResult(call, &box.request, result),
             };
             const tell: Tell = .{ .call = call, .made = &box.request };
@@ -1413,7 +1432,10 @@ pub fn Runtime(comptime M: type) type {
             const frame = rt.top() orelse return null;
             const index = viewDef(frame.view).form orelse return null;
             const form = toEnum(M.Form, index);
-            if (rt.form) |*held| if (held.form() == form) return held;
+            if (rt.form) |*held| if (held.form() == form) {
+                held.edits = rt.edits[index];
+                return held;
+            };
             _ = rt.form_arena.reset(.retain_capacity);
             const checked = rt.app.vtable.validate(rt.form_arena.allocator(), rt.app.ptr, form);
             const valid = switch (checked) {
@@ -1483,6 +1505,16 @@ pub fn Runtime(comptime M: type) type {
             const of = std.meta.activeTag(result);
             if (of == op) return null;
             const cause = print(rt.scratch.allocator(), "{t} result is that of {t}", .{ op, of });
+            return .{ .name = .Internal, .cause = cause };
+        }
+
+        /// The error a driver resolved a request with, checked: `Internal` for
+        /// one no request ends with (`M.reportable`), which only the runtime
+        /// or the app core raises.
+        fn reportedError(rt: *Self, op: M.Operation, err: OpError) OpError {
+            if (M.reportable(err.name)) return rt.checkError(op, err);
+            const a = rt.scratch.allocator();
+            const cause = print(a, "{t} ended with {t}, which only the core raises", .{ op, err.name });
             return .{ .name = .Internal, .cause = cause };
         }
 

@@ -48,9 +48,15 @@ pub const Machine = struct {
     /// The type of the data of each error name that carries data.
     error_data: []const Typed = &.{},
     /// The errors the app raises that have no data and no route of their
-    /// own. With the runtime's own errors, those of `error_data` and those
-    /// an error route names, they are the errors of the machine: `Error`.
+    /// own. With the runtime's own errors, those of `error_data`, those
+    /// an error route names and `core_errors`, they are the errors of the
+    /// machine: `Error`.
     other_errors: []const Name = &.{},
+    /// The errors only the app core raises, from `prepare` or `apply`, such
+    /// as `Form.Invalid`: no request ends with one. The runtime turns one a
+    /// driver resolves a request with into `Internal`, and the simulator
+    /// never fails a request with one.
+    core_errors: []const Name = &.{},
     /// The type of the data of each kind of `notify`.
     notifications: []const Typed = &.{},
     /// The forms, each with the type of its fields: a struct whose every

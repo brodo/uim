@@ -618,7 +618,7 @@ pub fn Host(comptime M: type) type {
             switch (msg.body) {
                 .stop => return,
                 .start => host.emit(rt.start()),
-                .refuse => |r| return host.options.onEvent(host.options.ctx, .{ .rejected = r }),
+                .refuse => |r| return host.options.onEvent(host.options.ctx, rt.refuse(r)),
                 .send => |s| host.emit(rt.sendAny(s.action, s.payload, s.revision)),
                 .edit => |e| host.emit(rt.edit(e.fields, e.revision)),
                 .notify => |n| host.emit(rt.notify(n)),

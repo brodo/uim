@@ -41,13 +41,17 @@ fn Core(comptime M: type) type {
         never_in_dialog: bool,
         always_ok: bool,
         ok: bool = true,
-        title: []const u8 = "",
-        amend: bool = false,
+        /// The values of the form F while a view of it is open.
+        forms: uim.FormStore(M) = .init(gpa),
         has_files: bool = true,
         picked: usize = 0,
         progress: i64 = 0,
+        /// The places the simulator asked for a `path` or a `title` at.
+        asked: std.ArrayList(S.Place) = .empty,
 
         pub fn destroy(c: *Self) void {
+            c.asked.deinit(gpa);
+            c.forms.deinit();
             c.runtime.destroy();
             gpa.destroy(c);
         }
@@ -75,15 +79,21 @@ fn Core(comptime M: type) type {
         }
 
         pub fn edit(c: *Self, comptime form: M.Form, fields: M.FieldsOf(form)) void {
-            if (fields.title) |title| c.title = if (title.len == 0) "" else "set";
-            if (fields.amend) |amend| c.amend = amend;
+            c.forms.edit(form, fields);
+        }
+
+        pub fn onOpen(c: *Self, comptime view: M.View, _: M.ViewParamsOf(view)) void {
+            if (comptime M.machine.views[@backingInt(view)].form != null) c.forms.open(.F);
+        }
+
+        pub fn onClose(c: *Self, comptime view: M.View, _: M.ViewParamsOf(view)) void {
+            if (comptime M.machine.views[@backingInt(view)].form != null) c.forms.close(.F);
         }
 
         pub fn validate(c: *Self, _: Allocator, comptime form: M.Form) Rt.Checked(form) {
-            return .{
-                .fields = .{ .title = c.title, .amend = c.amend },
-                .errors = .{ .title = if (c.title.len == 0) "Required" else null },
-            };
+            const fields = c.forms.get(form).?; // the form of the top view is open
+            const title = fields.title orelse "";
+            return .{ .fields = fields, .errors = .{ .title = if (title.len == 0) "Required" else null } };
         }
 
         /// Is `op` the operation called `name`? Not every machine here has it.
@@ -93,9 +103,27 @@ fn Core(comptime M: type) type {
 
         // ---- the world ----
 
-        pub fn candidates(c: *Self, _: Allocator, name: []const u8, _: *const Rt.Shown) !?sim.Candidates {
-            if (!std.mem.eql(u8, name, "path")) return null;
-            return .{ .bytes = if (c.has_files) &.{ "a.txt", "b.txt" } else &.{} };
+        /// The files of the `path` of a payload; the title of the form is made up.
+        pub fn candidates(
+            c: *Self,
+            _: Allocator,
+            place: S.Place,
+            field: []const u8,
+            _: *const Rt.Shown,
+        ) !?sim.Candidates {
+            const asks = std.mem.eql(u8, field, "path") or std.mem.eql(u8, field, "title");
+            if (asks) try c.asked.append(gpa, place);
+            switch (place) {
+                .payload => if (std.mem.eql(u8, field, "path"))
+                    return .{ .bytes = if (c.has_files) &.{ "a.txt", "b.txt" } else &.{} },
+                .form, .progress => {},
+            }
+            return null;
+        }
+
+        /// A slow request fails with why it was slow.
+        pub fn fail(_: *Self, _: Allocator, comptime err: M.DataError, _: *const Rt.Request) !?M.DataOf(err) {
+            return .{ .why = "slow" };
         }
 
         pub fn disturb(c: *Self, _: Allocator, random: std.Random) !?M.Notification {
@@ -268,14 +296,79 @@ test "steps replay the course of a run" {
     for (first.log.items, second.log.items) |a, b| try expectEqualStrings(a, b);
 }
 
-test "a world without hooks" {
-    const mk: Maker(busy) = .{};
+test "a world without hooks, for a machine without results and error data" {
+    const mk: Maker(plain) = .{};
     const core = try mk.make();
     defer core.destroy();
     var nothing: struct {} = .{};
-    var s: Busy.Simulator = .init(gpa, core.runtime, .of(&nothing), 5, .{});
+    var s: Plain.Simulator = .init(gpa, core.runtime, .of(&nothing), 5, .{});
     defer s.deinit();
     try expect(try s.run(200) == null);
+}
+
+test "a world with only the hook its machine needs: the data of its errors" {
+    const mk: Maker(busy) = .{};
+    const core = try mk.make();
+    defer core.destroy();
+    const Slow = struct {
+        const Self = @This();
+        const Request = Busy.Rt.Request;
+        failed: usize = 0,
+        pub fn fail(w: *Self, _: Allocator, comptime err: busy.DataError, _: *const Request) !?busy.DataOf(err) {
+            w.failed += 1;
+            // Now and then the executor could not fail so: the request is not failed.
+            if (w.failed % 2 == 0) return null;
+            return .{ .why = "slow", .again = &.{ .why = "slower" } };
+        }
+    };
+    var slow: Slow = .{};
+    var s: Busy.Simulator = .init(gpa, core.runtime, .of(&slow), 5, .{});
+    defer s.deinit();
+    try expect(try s.run(400) == null);
+    try expect(slow.failed != 0);
+}
+
+test "the world is told where a value goes" {
+    const mk: Maker(busy) = .{};
+    const core = try mk.make();
+    defer core.destroy();
+    var s: Busy.Simulator = .init(gpa, core.runtime, core.world, 2, .{});
+    defer s.deinit();
+    try expect(try s.run(400) == null);
+    var payload = false;
+    var form = false;
+    for (core.asked.items) |place| switch (place) {
+        .payload => |action| {
+            try expectEqual(.pick, action);
+            payload = true;
+        },
+        .form => |f| {
+            try expectEqual(.F, f);
+            form = true;
+        },
+        .progress => {},
+    };
+    try expect(payload and form);
+}
+
+test "a request is never failed with an error only the core raises" {
+    const mk: Maker(busy) = .{};
+    var failed: usize = 0;
+    for (0..20) |seed| {
+        const core = try mk.make();
+        defer core.destroy();
+        var s: Busy.Simulator = .init(gpa, core.runtime, core.world, seed, .{});
+        defer s.deinit();
+        try expect(try s.run(150) == null);
+        for (s.log.items) |line| {
+            if (!std.mem.startsWith(u8, line, "fail ")) continue;
+            failed += 1;
+            inline for (.{ "Busy", "Superseded", "Cancelled", "Form.Invalid" }) |raised| {
+                try expect(!std.mem.endsWith(u8, line, " with " ++ raised));
+            }
+        }
+    }
+    try expect(failed != 0);
 }
 
 /// The app core of `machines.unlaid`: it adds up the counts its results bring.
@@ -316,8 +409,15 @@ test "a type without a C layout runs on the runtime and in the simulator" {
     var again: Tallies = .{};
     const core = Tallies.Rt.create(gpa, .of(&again));
     defer core.destroy();
-    var nothing: struct {} = .{};
-    var s: sim.Simulation(U.M).Simulator = .init(gpa, core, .of(&nothing), 3, .{});
+    const Counter = struct {
+        const Self = @This();
+        const Job = sim.Simulation(U.M).Job;
+        pub fn execute(_: *Self, _: Allocator, comptime op: U.M.Operation, _: *Job) !U.M.ResultOf(op) {
+            return .{ .count = 1 << 100 };
+        }
+    };
+    var counter: Counter = .{};
+    var s: sim.Simulation(U.M).Simulator = .init(gpa, core, .of(&counter), 3, .{});
     defer s.deinit();
     try expect(try s.run(100) == null);
 }

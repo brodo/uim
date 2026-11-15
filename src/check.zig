@@ -73,6 +73,15 @@ fn Checker(comptime Context: type) type {
             if (unique("forms", d.forms)) |p| return p;
             for (d.error_data) |e| if (contains(&own_errors, @tagName(e.name)))
                 return say("error_data." ++ @tagName(e.name), "the runtime raises this error itself, without data", .{});
+            var core: []const []const u8 = &.{};
+            for (d.core_errors) |name| {
+                const at = "core_errors." ++ @tagName(name);
+                if (contains(&own_errors, @tagName(name))) return say(at, "the runtime raises this error itself", .{});
+                if (contains(core, @tagName(name))) return say(at, "the error is already listed", .{});
+                for (d.other_errors) |other| if (std.mem.eql(u8, @tagName(other), @tagName(name)))
+                    return say(at, "the error is also one of other_errors; a core error is declared here alone", .{});
+                core = core ++ .{@tagName(name)};
+            }
             for (d.forms) |f| {
                 const at = "forms." ++ @tagName(f.name);
                 if (@typeInfo(f.type) != .@"struct") return say(at, "the fields of a form are a struct", .{});

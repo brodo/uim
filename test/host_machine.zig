@@ -39,6 +39,8 @@ pub const machine: uim.Machine = .{
     .start = .to(.Home),
     .state = State,
     .other_errors = &.{ .@"Clipboard.Denied", .@"Git.Failed" },
+    // Only the app core raises it: an executor that reports it ends its request with `Internal`.
+    .core_errors = &.{.@"Input.Invalid"},
     .conditions = conditions,
     .errors = &.{ .{ .name = .Cancelled, .do = .stay }, .{ .name = .any, .do = .to(.Err) } },
     .error_data = &.{.{ .name = .@"Clipboard.Busy", .type = Subject }},

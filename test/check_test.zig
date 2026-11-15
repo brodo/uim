@@ -130,6 +130,19 @@ test "the parts of a machine fit" {
     comptime var own = machineOf(&.{home(&.{})}, &.{});
     own.error_data = comptime &.{.{ .name = .Cancelled, .type = Id }};
     try expectProblem(own, "error_data.Cancelled: the runtime raises this error itself, without data");
+    comptime var core = machineOf(&.{home(&.{})}, &.{});
+    core.core_errors = comptime &.{.Busy};
+    try expectProblem(core, "core_errors.Busy: the runtime raises this error itself");
+    core.core_errors = comptime &.{ .@"Form.Invalid", .@"Form.Invalid" };
+    try expectProblem(core, "core_errors.Form.Invalid: the error is already listed");
+    core.core_errors = comptime &.{.@"Form.Invalid"};
+    core.other_errors = comptime &.{.@"Form.Invalid"};
+    try expectProblem(
+        core,
+        "core_errors.Form.Invalid: the error is also one of other_errors; a core error is declared here alone",
+    );
+    core.other_errors = comptime &.{};
+    try expectFine(core);
     try expectProblem(
         machineOf(&.{home(&.{.{ .name = .run, .do = .to(.@"Op.X") }})}, &.{
             .{ .name = .@"Op.X", .then = .stay, .subject = true },

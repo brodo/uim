@@ -80,6 +80,8 @@ run a seed again and replay its steps (§5.1).
 4. The host takes the requests the message started from the runtime (`take_started`) and passes
    each to an executor, chosen by the operation's name.
 5. The host reports the outcome with `resolve(id, result=…)` or `resolve(id, error=OpError(…))`.
+   No request ends with an error only the app core raises (the machine's `core_errors`, such as
+   `Form.Invalid`) or only the runtime (`Busy`, `Superseded`): the runtime makes it `Internal`.
 6. The app core's reducer folds the result into the model (`App.apply` / `App.apply_error`),
    with the request `prepare` made on the call. Errors can carry data; a sync conflict, for
    example, comes with the notes that conflict. `apply` may refuse a result that it can't take,
@@ -135,10 +137,11 @@ An app with several windows creates a core for each.
     event also carries `actions`, the available actions, so shells enable controls without
     evaluating any rules.
 - The values of a form
-  - Owner: core. The app core keeps them, presets them and may set them; its `validate` hook
-    returns them with an error and a hint per field. The runtime keeps what `validate` said of
-    the form of the top view, decides from it whether the form is valid, counts its edits and
-    sends it with each `Shown` ([format](ui-machine-format.md), section 8)
+  - Owner: core. The app core keeps them in a `uim.FormStore(M)`, which the library builds from
+    the machine's forms, presets them and may set them; its `validate` hook returns them with an
+    error and a hint per field. The runtime keeps what `validate` said of the form of the top
+    view, decides from it whether the form is valid, counts the edits it receives and sends it
+    with each `Shown` ([format](ui-machine-format.md), section 8)
 
 ## 5. Testing
 
@@ -203,7 +206,14 @@ while a context menu is open.
   a bad payload) and checks that those are rejected and change nothing.
 - **Payloads.** Values are made from each action's payload type, and the fields of an edit from
   the type of its form. For names that mean something in the project, such as a note's id, the
-  project says what a user could pick right now.
+  project says what a user could pick right now. It is told where the value goes: the payload
+  of which action, the field of which form, or the progress data of which operation, so a
+  `path` of a payload can be a file and one of a form a folder.
+- **Outcomes.** The project's `World` executes each request: it returns the result of the
+  operation's type or fails it, as an executor does, and builds the data of an error that
+  carries data. Nothing is made up from a type. The simulator fails a request with any error of
+  the machine a request can end with, never with one only the app core raises (`core_errors`)
+  or the runtime (`Busy`, `Superseded`).
 - **One seed.** Every choice comes from one seeded random generator and the core is
   deterministic, so running a seed again reproduces its violation. Each seed runs twice and both
   runs must take the same course.
@@ -372,11 +382,11 @@ typedef struct app_shown {
 } app_shown;
 
 // The form of the top view: app_form_<Form> reads `fields` as its struct; `errors` and `hints`
-// hold one text per field, NULL for none, by the APP_FIELD_<Form>_<field> constants.
+// hold one text per field, NULL for none, which app_<Form>_error and app_<Form>_hint read.
 typedef struct app_form {
     app_form_id form_id;
     uint8_t valid;
-    uint64_t edits;                // the edits of this form the core has applied
+    uint64_t edits;                // the edits of this form the core received, refused ones too
     const void *fields;
     const char *const *errors;
     const char *const *hints;
@@ -435,6 +445,8 @@ void app_send  (app_core *, uint64_t revision, app_view_id view_id, app_action_i
 void app_edit  (app_core *, uint64_t revision, app_form_id form, const void *fields);
 // `op_id` is the one of the effect; it says what `outcome->result` points to.
 void app_resolve(app_core *, uint64_t request_id, app_op_id op_id, const app_outcome *outcome);
+// Fails a shell effect with an error without data; `cause` may be NULL.
+void app_fail(app_core *, uint64_t request_id, app_error_id error_id, const char *cause);
 void app_cancel(app_core *, uint64_t request_id);
 void app_notify(app_core *, app_notification_id kind, const void *data);
 
@@ -444,7 +456,8 @@ app_window *app_slice(app_core *, uint64_t revision, app_list_id list,  // a win
                                                                         // NULL if the revision is stale
                                                                         // or the view has no such list
 
-// What the shell gives back, from any thread, also after app_destroy.
+// What the shell gives back, from any thread, also after app_destroy. What each points to
+// lives as long as it does.
 void app_release_event(const app_event *);
 void app_release_effect(const app_effect *);
 void app_release_window(const app_window *);
@@ -466,7 +479,9 @@ typedef enum app_view_id {
 /* So for app_op_id (APP_OP_Op_CopyToClipboard, …), app_error_id (APP_ERROR_Sync_Conflict, …),
  * app_action_id (APP_ACTION_notes_item_select, …), app_form_id, app_notification_id,
  * app_list_id and app_task_id. A kind without ids is a uint32_t. */
-enum { APP_FIELD_RenameNote_title = 0, … };  /* the index of each field in app_form */
+typedef enum app_RenameNote_field {   /* the fields of the form, in the order of its type */
+    APP_RenameNote_title = 0, …
+} app_RenameNote_field;
 
 typedef struct app_NoteId app_NoteId;
 struct app_NoteId { const char *id; };
@@ -480,6 +495,9 @@ static inline const app_NoteInfo *app_items_notes(const app_window *window);
 static inline void app_send_notes_item_select(app_core *, uint64_t revision, app_view_id view_id,
                                               const app_NoteId *payload);
 static inline void app_edit_RenameNote_title(app_core *, uint64_t revision, const char *value);
+static inline const char *app_RenameNote_error(const app_form *form, app_RenameNote_field field);
+static inline const char *app_RenameNote_hint(const app_form *form, app_RenameNote_field field);
+static inline void app_resolve_Op_CopyToClipboard(app_core *, uint64_t request_id);  /* no result */
 static inline void app_notify_watcher(app_core *, const app_NotebookStatus *data);
 static inline const char *app_view_name(app_view_id id);   /* and one per kind of id, for logging */
 static inline const app_running *app_blocking(const app_event *event);  /* NULL if nothing blocks */
@@ -512,8 +530,11 @@ static inline const app_running *app_blocking(const app_event *event);  /* NULL 
   `app_items_<list>`; `app_blocking` finds the entry of a shown event's `running` that the
   machine waits for, or `NULL`. And they pass each as its struct: one `app_send_<action>` per
   action, with the action's payload or without one (ADR 0050), `app_edit_<Form>_<field>`
-  with one field's value, `app_resolve_<Op>` with a result and `app_notify_<kind>` with the
-  data (ADR 0046). They are `static inline` over the exported functions, which stay public:
+  with one field's value, `app_resolve_<Op>` with a result, or without one for an operation
+  that has none, and `app_notify_<kind>` with the data (ADR 0046). `app_fail` fails an effect
+  with an error that carries no data; a shell builds no `app_outcome` but for an error with
+  data. `app_<Form>_error` and `app_<Form>_hint` read the text of a field, named by the enum
+  `app_<Form>_field` (ADR 0053). They are `static inline` over the exported functions, which stay public:
   every machine exports the same symbols.
 - **Ids.** A function names a view, an operation, an action, a form, a notification kind and a
   list by its id: its index in the machine (ADR 0034). Each kind has a C enum of its own,
@@ -567,8 +588,9 @@ static inline const app_running *app_blocking(const app_event *event);  /* NULL 
   can hold and its type can't: a string that is `NULL` or not UTF-8, an array that is `NULL`
   though its count is not 0, and an enum out of range. A message that fails the check, or names
   an action, a form or a notification kind the machine doesn't have, ends in `rejected` with the
-  reason `unreadable` and a detail such as `Item.name is NULL`. A result or error data that
-  fails it fails the effect as `Internal`, with that detail as the cause.
+  reason `unreadable` and a detail such as `Item.name is NULL`; an edit refused so of a form of
+  the machine still counts in the form's `edits`. A result or error data that fails it fails
+  the effect as `Internal`, with that detail as the cause.
 - **One copy each way.** A value is copied once on its way in and once on its way out. Inside
   the core nothing is a C struct: the runtime, the `App` hooks and the executors work on the Zig
   types the machine names (ADR 0017).

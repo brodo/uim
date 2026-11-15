@@ -38,6 +38,7 @@ pub const busy = struct {
         .start = .to(.Home),
         .state = State,
         .other_errors = &.{.Sometimes},
+        .core_errors = &.{.@"Form.Invalid"},
         .conditions = conditions,
         .errors = &.{.{ .name = .any, .do = .to(.Err) }},
         .error_data = &.{.{ .name = .@"E.Slow", .type = Why }},

@@ -56,8 +56,8 @@ pub fn Compiled(comptime d: def.Machine) type {
         pub const List = EnumOf(list_names);
 
         /// The errors of the machine: those the runtime raises itself, those
-        /// `error_data` declares, those an error route names and the
-        /// `other_errors`.
+        /// `error_data` declares, those an error route names, the
+        /// `other_errors` and the `core_errors`.
         pub const Error = EnumOf(error_names);
         /// The error that led to a view.
         pub const ErrorInfo = struct { name: Error, cause: []const u8 };
@@ -65,7 +65,22 @@ pub fn Compiled(comptime d: def.Machine) type {
         /// The errors the machine declares data for, each with its data: what
         /// `Job.fail` of a host takes. An error without declared data is
         /// failed by name.
-        pub const Failure = UnionOf(EnumOf(namesOf(d.error_data)), namesOf(d.error_data), typesOf(d.error_data));
+        pub const Failure = UnionOf(DataError, namesOf(d.error_data), typesOf(d.error_data));
+        /// The errors that carry data: those of `error_data`.
+        pub const DataError = EnumOf(namesOf(d.error_data));
+        /// The data of the error `err`.
+        pub fn DataOf(comptime err: DataError) type {
+            return @FieldType(Failure, @tagName(err));
+        }
+
+        /// Can a request end with the error `err`? Not with `Busy` or
+        /// `Superseded`, which only the runtime raises, nor with one of the
+        /// `core_errors`, which only the app core raises.
+        pub fn reportable(err: Error) bool {
+            if (err == .Busy or err == .Superseded) return false;
+            inline for (d.core_errors) |name| if (err == @field(Error, @tagName(name))) return false;
+            return true;
+        }
 
         /// An action's context: every param and payload field name of the
         /// machine, each with its one type. A view or an operation takes the
@@ -379,7 +394,7 @@ pub fn Compiled(comptime d: def.Machine) type {
             for (lists) |list| for (list) |e| {
                 if (e.name != .any and indexOf(out, @tagName(e.name)) == null) out = out ++ .{@tagName(e.name)};
             };
-            for (d.other_errors) |name| {
+            for (d.other_errors ++ d.core_errors) |name| {
                 if (indexOf(out, @tagName(name)) == null) out = out ++ .{@tagName(name)};
             }
             break :blk out;

@@ -20,13 +20,16 @@ The API of each part is described at the top of its file and on its declarations
 - `src/runtime.zig`: `Runtime(M)`, and `App.of(&impl)` for the hooks of an app core, each
   called with the types of the operation, view, list or form it is for
 - `src/typed.zig`: Copying, comparing and picking values of a machine's types
+- `src/form_store.zig`: `FormStore(M)`, the values of a machine's forms as an app core holds
+  them
 - `src/host.zig`: `Host(M)`, the core thread, with `Executor`s, jobs, a job for tests and timers
 - `src/abi.zig`: `Abi(Project)` and `exportAll`, the C ABI of a core
 - `src/cabi.zig`: The C struct of a type, and the copies between the two
 - `src/header.zig`, `src/gen_main.zig`: `uim-gen`, which writes the C header of a machine's ABI,
   with its typed inline functions
 - `src/sim.zig`: `Simulation(M)`, the simulator, and `World.of(&impl)` for what a project
-  tells it
+  tells it: its executor, typed per operation, the data of its errors, the values a user could
+  pick where they go, changes from outside and its invariants
 - `test/`: The tests of each part, on machines written in Zig beside them; `test/header/` has a
   shell in C and one in C++ that the tests compile on a header with every warning an error
 

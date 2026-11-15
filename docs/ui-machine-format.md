@@ -54,6 +54,8 @@ pub const M = uim.Compiled(machine);
 - `errors` (optional): Default error routing for all operations
 - `error_data` (optional): The type of the data an error carries, by error name (section 5.3)
 - `other_errors` (optional): The errors without data and without a route of their own (section 5.4)
+- `core_errors` (optional): The errors only the app core raises, which no request ends with
+  (section 5.4)
 - `notifications` (optional): The type of the data of each kind of `notify` (section 7.2)
 - `forms` (optional): The forms, each with the type of its fields, a struct (section 8)
 - `subject` (optional): The type of what a request acts on, one for the whole machine
@@ -494,13 +496,21 @@ about. `error_data` declares its type once per error name, because an error name
 
 ```zig
 .other_errors = &.{ .@"Sync.Failed", .@"Disk.Full" },
+.core_errors = &.{.@"Form.Invalid"},
 ```
 
 The errors of a machine are a closed set, the enum `Error`: the runtime's own (`Internal`,
-`Busy`, `Superseded`, `Cancelled`), those `error_data` declares, those an error route names, and
-the `other_errors`. An executor and the app core fail an operation with one of them, so a name
-the machine doesn't have is a compile error. `other_errors` lists the errors that have no data
-and no route of their own: an `.any` route takes them.
+`Busy`, `Superseded`, `Cancelled`), those `error_data` declares, those an error route names, the
+`other_errors` and the `core_errors`. An executor and the app core fail an operation with one of
+them, so a name the machine doesn't have is a compile error. `other_errors` lists the errors that
+have no data and no route of their own: an `.any` route takes them.
+
+`core_errors` lists the errors only the app core raises, from `prepare` or `apply`, such as
+`Form.Invalid`; one may have a route of its own. With `Busy` and `Superseded`, which only the
+runtime raises, they are the errors no request ends with (`M.reportable` is false): a request a
+driver resolves with one of them, from an executor, a shell or the simulator, ends with
+`Internal`, and the simulator never fails a request with one. A core error is not one of the
+runtime's own and not one of `other_errors`.
 
 ## 6. Conditions
 
@@ -583,7 +593,7 @@ lowerCamel dotted name, like an action's.
 
 Form rules live in the app core, which every shell shares, not in the machine. A form has two
 parts: its fields, whose type the machine names, and an envelope the library adds: whether the
-form is valid, an error and a hint per field, and how many edits of it the runtime has applied.
+form is valid, an error and a hint per field, and how many edits of it the runtime has received.
 
 1. **Declaring:** `forms` names each form with the type of its fields, a struct whose every
    field is `?T`, so that an edit can leave it out. A view names one as its `form`. A form is
@@ -591,7 +601,13 @@ form is valid, an error and a hint per field, and how many edits of it the runti
 2. **Editing:** field edits go to the app core with `edit(form, fields)`. They are not actions,
    and they are refused if no open view has the form. An edit sends the fields that changed.
    The app core keeps the values: it merges each edit, presets the values when a view opens,
-   and may set them in a reducer.
+   and may set them in a reducer. `uim.FormStore(M)` holds them for it: a field of the app core
+   with `get`, `set`, `open`, `close` and `edit` per form, each form null while it is not open.
+   `open` sets a form to the `initial` of its fields type, a `pub const initial: @This()`, or to
+   every field null for a type without one; a preset from the model is set after `open`. `edit`
+   merges the fields an edit sends into what the store holds. The store copies what it keeps.
+   The defaults of the fields don't say what a form starts with: each is null, which is what an
+   edit that leaves the field alone sends.
 3. **Validating:** the app core's `validate(form)` returns the fields as it holds them, with an
    error and a hint per field (null for none). The runtime asks for the form of the top view
    when the view opens, after an edit, before an action with `valid_form`, and whenever the
@@ -599,8 +615,10 @@ form is valid, an error and a hint per field, and how many edits of it the runti
    change while a dialog is open. It keeps the answer until a hook that can change the model
    runs. A form is valid when no field has an error.
 4. **Showing:** every `Shown` of a view with a form carries the form: what `validate` said,
-   `valid`, and `edits`, the number of edits of that form the runtime has applied. A text
-   field that has sent more edits than an event counts is ahead of it, and keeps its text.
+   `valid`, and `edits`, the number of edits of that form the runtime has received while the
+   session runs, whatever it made of them: applied, stale, for a form no open view has, or
+   unreadable over the C ABI. A shell counts the edits it sends for a form; a text field that
+   has sent more edits than an event counts is ahead of it, and keeps its text.
 5. **Gating:** the machine only reads `valid`, through `valid_form` on the actions that submit.
 6. **Re-checking:** the operation behind a submit validates again as it builds its request, and
    so does one that a confirmation leads to. If that check fails it returns `Form.Invalid`,
@@ -638,6 +656,8 @@ such as `views.Home.actions.open: reaches Item without its required params: id`:
 - `then` is used on an action whose `do` isn't an operation.
 - A view other than a main view has no actions.
 - `error_data` declares an error the runtime raises itself (section 5.3).
+- `core_errors` names an error the runtime raises itself, one twice, or one of `other_errors`
+  (section 5.4).
 - A view, route or operation can't be reached from `start` or from a task.
 - A detached operation's `then` leads to a blocking or detached operation, or one of its error
   routes closes a view (section 5.2).

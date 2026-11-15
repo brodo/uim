@@ -699,6 +699,7 @@ pub const requests = struct {
         .start = .to(.Home),
         .state = State,
         .other_errors = &.{.@"Git.Boom"},
+        .core_errors = &.{.@"Form.Invalid"},
         .conditions = conditions,
         .errors = &.{.{ .name = .any, .do = .to(.Err) }},
         .notifications = &.{.{ .name = .watcher, .type = Watcher }},

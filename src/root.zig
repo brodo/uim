@@ -14,11 +14,14 @@ pub const sim = @import("sim.zig");
 pub const host = @import("host.zig");
 pub const abi = @import("abi.zig");
 pub const header = @import("header.zig");
+pub const form_store = @import("form_store.zig");
 /// A machine as its author writes it.
 pub const Machine = def.Machine;
 pub const Compiled = compile.Compiled;
 pub const Runtime = runtime.Runtime;
 pub const Host = host.Host;
+/// The values of the forms of a machine, as an app core holds them.
+pub const FormStore = form_store.FormStore;
 /// `result`, or the end of the process if memory ran out: how a hook of an
 /// app core allocates.
 pub const must = @import("must.zig").must;
@@ -35,4 +38,5 @@ test {
     _ = host;
     _ = abi;
     _ = header;
+    _ = form_store;
 }

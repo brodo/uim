@@ -119,6 +119,8 @@ const Gate = struct {
             try gate.io.sleep(.fromMilliseconds(1), .awake);
         }
         if (op == .@"Op.Push") job.progress(.{ .@"Op.Push" = .{ .n = 5 } });
+        // An error only the app core raises, which no executor may report.
+        if ((request.n orelse 0) == 13) return job.fail(.@"Input.Invalid", "thirteen");
         return .{ .n = request.n };
     }
 
@@ -465,6 +467,13 @@ test "a concurrent request runs beside the user; its payload reaches the executo
     try expectContains(running, "\"mode\":\"concurrent\"");
     f.gate.held.store(false, .release);
     _ = try f.recorder.next("\"last\":[\"Op.Load ok 7\"]");
+}
+
+test "an executor that fails with an error only the app core raises ends its request with Internal" {
+    const f = try Fixture.started(.{});
+    defer f.destroy();
+    f.host.send(.load, .{ .n = 13 }, null);
+    _ = try f.recorder.next("\"last\":[\"Op.Load Internal\"]");
 }
 
 test "a request that a newer one replaced is told to stop, and its outcome is dropped" {

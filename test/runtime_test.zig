@@ -48,8 +48,8 @@ fn World(comptime M: type) type {
         closed: std.ArrayList(M.View) = .empty,
         /// "F {json}" for the fields of each edit.
         edits: std.ArrayList([]const u8) = .empty,
-        /// The `name` of the form F, as the edits left it.
-        form_name: ?[]const u8 = null,
+        /// The values of the forms of the open views, as the edits left them.
+        forms: uim.FormStore(M) = .init(std.testing.allocator),
         /// What `validate` says of the field `name`.
         form_error: ?[]const u8 = null,
         form_hint: ?[]const u8 = null,
@@ -182,13 +182,13 @@ fn World(comptime M: type) type {
 
         pub fn edit(w: *Self, comptime form: M.Form, fields: M.FieldsOf(form)) void {
             must(w.edits.append(w.a, must(w.a.print("{t} {s}", .{ form, json(w.a, fields) }))));
-            if (fields.name) |name| w.form_name = must(w.a.dupe(u8, name));
+            w.forms.edit(form, fields);
         }
 
         pub fn validate(w: *Self, _: Allocator, comptime form: M.Form) R.Checked(form) {
             w.validated += 1;
             return .{
-                .fields = .{ .name = w.form_name },
+                .fields = w.forms.get(form) orelse uim.FormStore(M).initial(form),
                 .errors = .{ .name = w.form_error },
                 .hints = .{ .name = w.form_hint },
             };
@@ -196,10 +196,17 @@ fn World(comptime M: type) type {
 
         pub fn onOpen(w: *Self, comptime view: M.View, _: M.ViewParamsOf(view)) void {
             must(w.opened.append(w.a, view));
+            if (comptime formOf(view)) |form| w.forms.open(form);
         }
 
         pub fn onClose(w: *Self, comptime view: M.View, _: M.ViewParamsOf(view)) void {
             must(w.closed.append(w.a, view));
+            if (comptime formOf(view)) |form| w.forms.close(form);
+        }
+
+        fn formOf(comptime view: M.View) ?M.Form {
+            const index = M.machine.views[@backingInt(view)].form orelse return null;
+            return @fromBackingInt(index);
         }
 
         pub fn onExternal(w: *Self, comptime kind: M.NotificationKind, data: M.NotificationOf(kind)) void {
@@ -268,6 +275,7 @@ fn Session(comptime M: type) type {
 
         fn destroy(s: *Self) void {
             s.rt.destroy();
+            s.world.forms.deinit();
             s.arena.deinit();
             std.testing.allocator.destroy(s);
         }
@@ -653,9 +661,13 @@ test "the form of the top view comes with the event: its fields, its notes, whet
     try expectEqualStrings("x", edited.checked.F.fields.name.?);
     try expectEqualStrings("Taken", edited.checked.F.errors.name.?);
     try expect(!edited.valid);
-    // A refused edit is not counted.
-    _ = s.rt.edit(.{ .F = .{ .name = "y" } }, home_revision);
-    try expectEqual(2, (try Revisions.shown(s.rt.edit(.{ .F = .{} }, ask_revision))).form.?.edits);
+    // A refused edit is counted too: the count is of the edits the runtime received.
+    _ = try Revisions.rejected(s.rt.edit(.{ .F = .{ .name = "y" } }, home_revision));
+    try expectEqual(3, (try Revisions.shown(s.rt.edit(.{ .F = .{} }, ask_revision))).form.?.edits);
+    // So is one the driver could not read, of a form the machine has.
+    _ = try Revisions.rejected(s.rt.refuse(.{ .message = .{ .edit = .F }, .reason = .unreadable }));
+    _ = try Revisions.rejected(s.rt.refuse(.{ .message = .{ .edit = null }, .reason = .unreadable }));
+    try expectEqual(5, (try Revisions.shown(s.rt.edit(.{ .F = .{} }, ask_revision))).form.?.edits);
 }
 
 test "validate is asked when a form opens, after an edit and when the model may have changed, once each" {
@@ -982,6 +994,24 @@ test "prepare can fail early, without a request" {
     try expectEqual(.@"Form.Invalid", ev.@"error".?.name);
 }
 
+test "a request resolved with an error only the core raises is the error Internal" {
+    inline for (.{ .@"Form.Invalid", .Busy, .Superseded }) |raised| {
+        const s = try Requests.create();
+        defer s.destroy();
+        _ = s.rt.start();
+        const id = (try s.requested(s.send(.run, {}))).call.id;
+        const ev = try Requests.shown(s.rt.resolve(id, .{ .failure = .{ .name = raised, .cause = "reported" } }));
+        try expectEqual(.Err, ev.view);
+        try expectEqual(.Internal, ev.@"error".?.name);
+        const cause = "Op.A ended with " ++ @tagName(raised) ++ ", which only the core raises";
+        try expectContains(ev.@"error".?.cause, cause);
+    }
+    try expect(!rt_requests.reportable(.@"Form.Invalid"));
+    try expect(rt_requests.reportable(.Cancelled));
+    try expect(rt_requests.reportable(.Internal));
+    try expect(rt_requests.reportable(.@"Git.Boom"));
+}
+
 test "a request resolved with the result of another operation is the error Internal" {
     const s = try Requests.create();
     defer s.destroy();
@@ -1173,6 +1203,8 @@ test "edits reach the app core unless stale or the form is gone" {
     try expectEqual(.F, gone.message.edit.?);
     try expectEqual(.no_form, gone.reason);
     try expectStrings(&.{"F {\"name\":\"x\"}"}, s.world.edits.items);
+    // Every edit the runtime received counts, also those of a form that was not open.
+    try expectEqual(3, (try Revisions.shown(s.send(.open, {}))).form.?.edits);
 }
 
 // ---- modes ----
