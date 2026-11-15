@@ -19,26 +19,36 @@ The examples are taken from a notes app that syncs with a server, as in the form
 │   draw shown events, send actions and form edits,      │
 │   read windows of long lists, run shell effects        │
 │   (clipboard, open URL, pickers)                       │
-└───────────────────────────┬────────────────────────────┘
-                            │ C structs, one header from uim-gen
-┌───────────────────────────┴────────────────────────────┐
-│ C ABI (abi.Abi): messages in, queued; queries          │
-│   (app_slice); events and shell effects out, through   │
-│   callbacks; a value is copied once each way           │
-├────────────────────────────────────────────────────────┤      ┌──────────────────┐
-│ host (Host): the core thread and its mailbox, the      │ jobs │ core executors   │
-│   timers that start tasks; routes each effect: one     ├─────>│ (injected, IO):  │
-│   with a route to its executor, on a thread of the     │<─────┤ files, network,  │
-│   Io, one without to the shell                         │      │ clock            │
-├────────────────────────────────────────────────────────┤      └──────────────────┘
-│ runtime (Runtime(M), generic, pure): the machine, the  │ outcomes, progress
+└────────────────────────────────────────────────────────┘
+      │ app_send, app_edit, app_resolve,       ^ callbacks: events,
+      │ app_slice, …                           │ shell effects
+      v                                        │
+┌────────────────────────────────────────────────────────┐
+│ C ABI (abi.Abi), one header from uim-gen: a C struct   │
+│   in becomes a Zig value, an event or effect out       │
+│   becomes C structs; one copy each way                 │
+└────────────────────────────────────────────────────────┘
+      │ queues messages,                       ^ events,
+      │ waits for queries                      │ shell effects
+      v                                        │
+┌────────────────────────────────────────────────────────┐     ┌────────────────────┐
+│ host (Host): the core thread and its mailbox, the      │ job │ core executors     │
+│   timers that start tasks; sends an effect with a      ├────>│ (injected, do IO): │
+│   route to its executor, on a thread of the Io, and    │<────┤ files, network,    │
+│   one without to the shell                             │     │ clock; return an   │
+└────────────────────────────────────────────────────────┘     │ outcome, report    │
+      │ one message at a time                  ^ events,       │ progress           │
+      v                                        │ effects       └────────────────────┘
+┌────────────────────────────────────────────────────────┐
+│ runtime (Runtime(M), generic, pure): the machine, the  │
 │   view stack, availability, routes, error routing,     │
 │   the calls in flight, the order of the calls of one   │
-│   subject                                              │
-├────────────────────────────────────────────────────────┤
-│ app core (App.of(&impl), per project, pure): the       │
-│   model, the request and the steps of each operation,  │
-│   state, view models, form validators                  │
+│   subject; it calls the app core's hooks:              │
+│  ┌──────────────────────────────────────────────────┐  │
+│  │ app core (App.of(&impl), per project, pure): the │  │
+│  │   model, the request and the steps of each       │  │
+│  │   operation, state, view models, form validators │  │
+│  └──────────────────────────────────────────────────┘  │
 └────────────────────────────────────────────────────────┘
 ```
 
@@ -548,6 +558,7 @@ static inline const app_NoteId *app_params_NoteContextMenu(const app_event *even
 static inline const app_RenameFields *app_form_RenameNote(const app_event *event);
 static inline const app_ClipboardText *app_effect_Clipboard_Copy(const app_effect *effect);
 static inline const app_Percent *app_progress_Notes_Download(const app_running *running);  /* NULL for another effect */
+static inline const app_Percent *app_progress_as_Percent(const app_running *running);  /* NULL for another type */
 static inline const app_NoteInfo *app_items_notes(const app_window *window);
 static inline void app_send_notes_item_select(app_core *, uint64_t revision, const app_NoteId *payload);
 static inline void app_edit_RenameNote_title(app_core *, uint64_t revision, const char *value);
@@ -587,8 +598,8 @@ static inline const char *app_SortOrder_text(app_SortOrder value);  /* NULL for 
   A shell doesn't cast one by an id. The header's typed functions read each as its struct, or
   `NULL` for a value of another view, form, effect or list: `app_shown_<View>`,
   `app_params_<View>`, `app_form_<Form>`, `app_effect_<Effect>`, `app_effect_subject`,
-  `app_progress_<Effect>` and `app_items_<list>`; `app_blocking` finds the entry of a shown
-  event's `running` that the machine waits for, or `NULL`. An entry's `doing` is what the app
+  `app_progress_<Effect>`, `app_progress_as_<Type>` and `app_items_<list>`; `app_blocking` finds
+  the entry of a shown event's `running` that the machine waits for, or `NULL`. An entry's `doing` is what the app
   core's `doing` hook says of the call and its step, a text that is empty without the hook and
   never `NULL`, and its `effect` is the effect it waits for, if `has_effect`. Its `progress` is
   the data of the latest progress report of that effect, written into the event, if
@@ -598,6 +609,14 @@ static inline const char *app_SortOrder_text(app_SortOrder value);  /* NULL for 
   and `NULL` for an entry that waits for another effect or has none; `app_running` has one
   layout for every machine, and its `effect` is the tag
   ([ADR 0064](../../docs/adr/0064-an-entry-of-running-carries-its-progress-and-its-words-are-built-once.md)).
+  `app_progress_as_<Type>(running)`, one per type that an effect names as its progress and that
+  passes something, reads it as that struct for an entry whose effect is any of those that
+  report the type, and `NULL` otherwise: the header lists the effects, so a shell that shows the
+  progress of whatever call it is names none, and an effect the machine adds with the type is
+  read without a change to the shell. A type that is an enum reads as the pointer to its
+  `uint32_t`, as the function of an effect does. `progress_as_<Type>` is checked with the other
+  names
+  ([ADR 0068](../../docs/adr/0068-the-header-reads-the-progress-of-a-call-by-its-type-too.md)).
   And they pass each as its struct: one
   `app_send_<action>` per action, with the action's payload or without one (ADR 0050),
   `app_edit_<Form>_<field>` with one field's value, `app_resolve_<Effect>` with a result, or
@@ -787,8 +806,9 @@ It says what the machine does while its call runs, whatever steps the call takes
 - **Progress.** An executor reports progress for the effect a call waits for with
   `progress(id, data)`, the data of that effect. The runtime keeps the latest data of each call's
   effect in `running`, and the app core's `onProgress` hook hears of each report. A shell reads
-  it from the call's entry in the event, the same for every view; a view model may read it from
-  the `running` it is handed, for what only its view shows of a call (ADR 0064).
+  it from the call's entry in the event, the same for every view, by its effect or by its type
+  (section 6.5); a view model may read it from the `running` it is handed, for what only its
+  view shows of a call (ADR 0064, ADR 0068).
 - **Cancelling.** Operations marked `cancellable` in the machine can be cancelled with
   `cancel(id)`:
   1. The runtime marks the call as cancelling and returns the top view shown again, whose
