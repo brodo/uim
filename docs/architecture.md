@@ -14,21 +14,32 @@ The examples are taken from a notes app that syncs with a server, as in the form
 ## 1. Layers
 
 ```
- shells (one per platform) ──────── render view models, send actions and form edits,
-        │                            run platform effects (clipboard, open URL, pickers)
-        │  C ABI: messages in (queued) · events out (callback)   (C structs, one header)
- ┌──────┴────────────────────────────────────────────────────────────┐
- │ bridge / host: routes each effect to the executor of that effect    │
- │   ├─ core executors: files, network, clock          ← injected       │
- │   └─ shell executors: platform effects               ← over the ABI  │
- ├────────────────────────────────────────────────────────────────────┤
- │ runtime (generic library, pure): the machine, the view stack,       │
- │   availability, routes, error routing, the calls in flight and the   │
- │   order of the calls of one subject                                  │
- ├────────────────────────────────────────────────────────────────────┤
- │ app core (per project, pure): model, the steps of each operation,    │
- │   request builders, view models, form validators                     │
- └────────────────────────────────────────────────────────────────────┘
+┌────────────────────────────────────────────────────────┐
+│ shells, one per platform: UI only                      │
+│   draw shown events, send actions and form edits,      │
+│   read windows of long lists, run shell effects        │
+│   (clipboard, open URL, pickers)                       │
+└───────────────────────────┬────────────────────────────┘
+                            │ C structs, one header from uim-gen
+┌───────────────────────────┴────────────────────────────┐
+│ C ABI (abi.Abi): messages in, queued; queries          │
+│   (app_slice); events and shell effects out, through   │
+│   callbacks; a value is copied once each way           │
+├────────────────────────────────────────────────────────┤      ┌──────────────────┐
+│ host (Host): the core thread and its mailbox, the      │ jobs │ core executors   │
+│   timers that start tasks; routes each effect: one     ├─────>│ (injected, IO):  │
+│   with a route to its executor, on a thread of the     │<─────┤ files, network,  │
+│   Io, one without to the shell                         │      │ clock            │
+├────────────────────────────────────────────────────────┤      └──────────────────┘
+│ runtime (Runtime(M), generic, pure): the machine, the  │ outcomes, progress
+│   view stack, availability, routes, error routing,     │
+│   the calls in flight, the order of the calls of one   │
+│   subject                                              │
+├────────────────────────────────────────────────────────┤
+│ app core (App.of(&impl), per project, pure): the       │
+│   model, the request and the steps of each operation,  │
+│   state, view models, form validators                  │
+└────────────────────────────────────────────────────────┘
 ```
 
 - Runtime
