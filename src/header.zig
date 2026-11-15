@@ -127,22 +127,17 @@ pub fn write(comptime M: type, prefix: []const u8, w: *Writer) Writer.Error!void
         try w.writeAll("};\n\n");
     }
 
-    const environ_note =
-        " * `environment` is what the core and its children see: an array\n" ++
-        " * of `NAME=value` strings in UTF-8 that ends with NULL, the shape of C's\n" ++
-        " * `environ`, which a shell may pass as it has it; NULL is an empty\n" ++
-        " * environment. An entry that is not UTF-8, has no `=` or has an empty\n" ++
-        " * name is left out; of two with one name the later one counts. The core\n" ++
-        " * copies it, and reads nothing of the process itself.\n";
     if (comptime pointer(S, d.settings)) |P| try h.fixed(
         "/* Creates a core and its threads with `settings`. NULL if that fails, or\n" ++
             " * if the settings are NULL or can't be read. Nothing happens until\n" ++
-            " * $p_start.\n" ++ environ_note ++ " */\n" ++
-            "$p_core *$p_create(const " ++ P ++ " *settings, const char *const *environment);\n\n",
+            " * $p_start. The core reads nothing of the process it runs in: what it\n" ++
+            " * uses of the shell's environment is a field of the settings.\n */\n" ++
+            "$p_core *$p_create(const " ++ P ++ " *settings);\n\n",
     ) else try h.fixed(
         "/* Creates a core and its threads; `settings` is NULL: the machine names\n" ++
-            " * none. NULL if that fails. Nothing happens until $p_start.\n" ++ environ_note ++ " */\n" ++
-            "$p_core *$p_create(const void *settings, const char *const *environment);\n\n",
+            " * none. NULL if that fails. Nothing happens until $p_start. The core\n" ++
+            " * reads nothing of the process it runs in.\n */\n" ++
+            "$p_core *$p_create(const void *settings);\n\n",
     );
     try h.fixed(fixed_functions);
     try typedFunctions(M, h);

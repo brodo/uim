@@ -1368,7 +1368,7 @@ const BareProject = struct {
         return std.testing.allocator;
     }
 
-    pub fn create(gpa: Allocator, _: std.Io, _: *const std.process.Environ.Map, _: void) !*BareProject {
+    pub fn create(gpa: Allocator, _: std.Io, _: void) !*BareProject {
         return gpa.create(BareProject);
     }
 
@@ -1399,7 +1399,7 @@ test "the host, the C ABI and the simulator run a machine with nothing but views
     const C = uim.abi.Abi(BareProject);
     inline for (uim.abi.function_names) |name| _ = &@field(C, name);
     var seen: Seen = .{ .io = std.testing.io };
-    const core = C.create(null, null).?;
+    const core = C.create(null).?;
     C.start(core, Seen.onEvent, null, &seen);
     C.send(core, 1, @backingInt(rt_bare.View.Home), @backingInt(rt_bare.Action.open), null);
     C.send(core, 2, @backingInt(rt_bare.View.Dlg), @backingInt(rt_bare.Action.close), null);

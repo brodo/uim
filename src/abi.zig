@@ -29,11 +29,9 @@
 //!
 //! The project type declares:
 //! - `machine`: the compiled machine, `uim.Compiled(...)`
-//! - `create(gpa, io, env, settings) !*Project` and `destroy(p) void`: `env`
-//!   is the core's copy of the environment the shell passed, a
-//!   `*const std.process.Environ.Map` that lives as long as the project, and
-//!   `settings` the `machine.Settings` the shell created the core with,
-//!   valid during the call
+//! - `create(gpa, io, settings) !*Project` and `destroy(p) void`: `settings`
+//!   is the `machine.Settings` the shell created the core with, valid
+//!   during the call
 //! - `app(p) uim.Runtime(machine).App`
 //! - optionally `routes(p) []const uim.Host(machine).Route` and
 //!   `timers(p) []const uim.Host(machine).Timer`
@@ -43,14 +41,10 @@
 //! the object that owns the core. A message function called before `start`
 //! returns at once and the message is dropped.
 //!
-//! The environment is the shell's to give: `create` takes it as an array of
-//! `NAME=value` strings (`readEnviron`) and copies it. The core reads
-//! nothing of the process, and links no libc for it. On a POSIX system the
-//! core's `Io` has the copy, so a child started through it inherits it and
-//! its program is looked up on its `PATH`. On Windows the `Io` of the
-//! standard library holds either the process's environment or none, so it
-//! holds none: a child gets the copy only through `environ_map`, and the
-//! standard library looks its program up on the process's `PATH`.
+//! A core reads nothing of the process it runs in, and is handed no
+//! environment: what a project uses of the shell's is a field of its
+//! settings. The core's `Io` holds no environment on any platform, so a
+//! child it starts gets only what the project gives it in `environ_map`.
 //!
 //! Memory: an event and an effect a callback is passed, and the window
 //! `slice` returns, are each an allocation of its own, with everything they
@@ -71,7 +65,6 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ArenaAllocator = std.heap.ArenaAllocator;
 const Io = std.Io;
-const Environ = std.process.Environ;
 const m = @import("machine.zig");
 const cabi = @import("cabi.zig");
 const typed = @import("typed.zig");
@@ -438,10 +431,7 @@ pub fn Abi(comptime Project: type) type {
 
         pub const Core = struct {
             gpa: Allocator,
-            /// The copy of the environment the shell passed to `create`.
-            env: Environ.Map,
-            /// The same environment, as the `Io` has it.
-            env_block: Environ.Block,
+            /// The core's `Io`.
             threaded: Io.Threaded,
             project: *Project,
             runtime: *Rt,
@@ -459,14 +449,13 @@ pub fn Abi(comptime Project: type) type {
 
         /// Creates a core and its threads with `settings`, a pointer to the
         /// C struct of the machine's `Settings`, NULL for a machine without
-        /// settings, and `environ`, the environment as `readEnviron` reads it.
-        /// Null if that fails, or the settings can't be read. Nothing happens
-        /// until `start`.
-        pub fn create(settings: Shaped, environ: ?[*:null]const ?[*:0]const u8) callconv(.c) ?*Core {
-            return tryCreate(settings, environ) catch null;
+        /// settings. Null if that fails, or the settings can't be read.
+        /// Nothing happens until `start`.
+        pub fn create(settings: Shaped) callconv(.c) ?*Core {
+            return tryCreate(settings) catch null;
         }
 
-        fn tryCreate(settings: Shaped, environ: ?[*:null]const ?[*:0]const u8) !*Core {
+        fn tryCreate(settings: Shaped) !*Core {
             const gpa = if (@hasDecl(Project, "allocator")) Project.allocator() else std.heap.smp_allocator;
             var arena: ArenaAllocator = .init(gpa);
             defer arena.deinit();
@@ -477,25 +466,15 @@ pub fn Abi(comptime Project: type) type {
             errdefer gpa.destroy(core);
             core.* = .{
                 .gpa = gpa,
-                .env = try readEnviron(gpa, environ),
-                .env_block = undefined,
                 .threaded = undefined,
                 .project = undefined,
                 .runtime = undefined,
                 .host = undefined,
             };
-            errdefer core.env.deinit();
-            // On Windows the `Io` holds the process's environment or none, so
-            // it holds none: a child gets the environment through `environ_map`.
-            core.env_block = if (Environ.Block == Environ.PosixBlock)
-                try core.env.createPosixBlock(gpa, .{})
-            else
-                .empty;
-            errdefer core.env_block.deinit(gpa);
-            core.threaded = .init(gpa, .{ .environ = .{ .block = core.env_block } });
+            core.threaded = .init(gpa, .{});
             errdefer core.threaded.deinit();
             const io = core.threaded.io();
-            core.project = try Project.create(gpa, io, &core.env, read);
+            core.project = try Project.create(gpa, io, read);
             errdefer core.project.destroy();
             core.runtime = Rt.create(gpa, core.project.app());
             errdefer core.runtime.destroy();
@@ -519,8 +498,6 @@ pub fn Abi(comptime Project: type) type {
             c.runtime.destroy();
             c.project.destroy();
             c.threaded.deinit();
-            c.env_block.deinit(c.gpa);
-            c.env.deinit();
             c.gpa.destroy(c);
         }
 
@@ -769,43 +746,6 @@ pub fn Abi(comptime Project: type) type {
             return &owned.value;
         }
     };
-}
-
-/// The environment a shell passes to `create`, as a map: `environ` is an
-/// array of `NAME=value` strings that ends with a null pointer, the shape
-/// of C's `environ`; null is an empty environment. Each string is UTF-8 and
-/// ends with a zero byte. An entry that is not UTF-8, has no `=` or has an
-/// empty name is left out; of two entries with one name the later one
-/// counts. Everything is copied.
-pub fn readEnviron(gpa: Allocator, environ: ?[*:null]const ?[*:0]const u8) Allocator.Error!Environ.Map {
-    var map: Environ.Map = .init(gpa);
-    errdefer map.deinit();
-    const all = environ orelse return map;
-    var i: usize = 0;
-    while (all[i]) |entry| : (i += 1) {
-        const line = std.mem.span(entry);
-        if (!std.unicode.utf8ValidateSlice(line)) continue;
-        const eq = std.mem.findScalar(u8, line, '=') orelse continue;
-        if (!Environ.Map.validateKeyForPut(line[0..eq])) continue;
-        try map.put(line[0..eq], line[eq + 1 ..]);
-    }
-    return map;
-}
-
-test "an environment is read from NAME=value strings" {
-    const gpa = std.testing.allocator;
-    const entries = [_:null]?[*:0]const u8{
-        "PATH=/bin:/usr/bin", "EMPTY=", "A=b=c", "NOEQUALS", "=hidden", "PATH=/opt/bin", "BAD=\xff",
-    };
-    var map = try readEnviron(gpa, &entries);
-    defer map.deinit();
-    try std.testing.expectEqual(3, map.count());
-    try std.testing.expectEqualStrings("/opt/bin", map.get("PATH").?);
-    try std.testing.expectEqualStrings("", map.get("EMPTY").?);
-    try std.testing.expectEqualStrings("b=c", map.get("A").?);
-    var none = try readEnviron(gpa, null);
-    defer none.deinit();
-    try std.testing.expectEqual(0, none.count());
 }
 
 fn oom() noreturn {

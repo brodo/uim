@@ -30,8 +30,7 @@ static void on_effect(void *ctx, const t_effect *effect) {
 int shell_main(void);
 int shell_main(void) {
     t_settings setup = {"core", 1, 3};
-    const char *const env[] = {"PATH=/bin", NULL};
-    t_core *core = t_create(&setup, env);
+    t_core *core = t_create(&setup);
     t_Path path = {"a"};
     t_window *window;
     /* The callbacks come after the core, so their context can be the core. */

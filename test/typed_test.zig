@@ -4,6 +4,7 @@
 //! executor runs.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const uim = @import("uim");
@@ -392,15 +393,14 @@ const Project = struct {
         return std.testing.allocator;
     }
 
-    pub fn create(gpa: Allocator, _: Io, env: *const std.process.Environ.Map, settings: g.Settings) !*Project {
+    pub fn create(gpa: Allocator, io: Io, settings: g.Settings) !*Project {
         const p = try gpa.create(Project);
         p.arena = .init(gpa);
         // What the shell created the core with, copied: the settings are valid during `create` only.
         created_with = .{
             .label = try p.arena.allocator().dupe(u8, settings.label),
             .limit = settings.limit,
-            .variables = env.count(),
-            .home = if (env.get("HOME")) |home| try p.arena.allocator().dupe(u8, home) else null,
+            .child_sees = try childSees(p.arena.allocator(), io),
         };
         p.core = .{ .arena = p.arena.allocator() };
         p.echo = .{};
@@ -424,7 +424,18 @@ const Project = struct {
 };
 
 /// What the last project was created with.
-var created_with: ?struct { label: []const u8, limit: ?u32, variables: usize, home: ?[]const u8 } = null;
+var created_with: ?struct { label: []const u8, limit: ?u32, child_sees: ?[]const u8 } = null;
+
+/// What `env` prints when the core's `Io` starts it without an `environ_map`:
+/// the variables the `Io` holds. Null where there is no `/usr/bin/env`.
+fn childSees(arena: Allocator, io: Io) !?[]const u8 {
+    if (builtin.os.tag == .windows) return null;
+    const ran = std.process.run(arena, io, .{ .argv = &.{"/usr/bin/env"} }) catch |e| switch (e) {
+        error.FileNotFound => return null,
+        else => return e,
+    };
+    return ran.stdout;
+}
 
 comptime {
     abi.exportAll(Project, "t");
@@ -605,15 +616,13 @@ test "a session through the C header: structs in, structs out" {
     var log: Log = .{ .gpa = gpa, .io = std.testing.io };
     defer log.deinit();
     const setup: h.t_settings = .{ .label = "first", .has_limit = 1, .limit = 7 };
-    // The environment as the shell has it; an entry without `=` or without a name is left out.
-    const environ = [_:null]?[*:0]const u8{ "HOME=/home/ada", "PATH=/bin", "LOOSE", "=x", "HOME=/home/grace" };
-    const core = h.t_create(&setup, &environ).?;
+    const core = h.t_create(&setup).?;
     defer h.t_destroy(core);
-    // The settings reach the project, with the environment the shell passed.
+    // The settings reach the project.
     try expectEqualStrings("first", created_with.?.label);
     try expectEqual(7, created_with.?.limit);
-    try expectEqual(2, created_with.?.variables);
-    try expectEqualStrings("/home/grace", created_with.?.home.?);
+    // The core's `Io` holds no environment: a child it starts sees none.
+    if (created_with.?.child_sees) |seen| try expectEqualStrings("", seen);
 
     h.t_start(core, Log.onEvent, Log.onEffect, &log);
     try expectEqualStrings("shown Home revision=1 blocking=- params=NULL model=null", try log.next());
@@ -847,7 +856,7 @@ test "a view model, the items of a list, a notification and the fields of a form
     var log: Log = .{ .gpa = gpa, .io = std.testing.io };
     defer log.deinit();
     const setup: h.t_settings = .{ .label = "second", .has_limit = 0, .limit = 0 };
-    const core = h.t_create(&setup, null).?;
+    const core = h.t_create(&setup).?;
     defer h.t_destroy(core);
     h.t_start(core, Log.onEvent, Log.onEffect, &log);
     try expectEqualStrings("shown Home revision=1 blocking=- params=NULL model=null", try log.next());
@@ -941,7 +950,7 @@ test "a shell effect fails as Internal when the shell passed no effect callback"
     var log: Log = .{ .gpa = gpa, .io = std.testing.io };
     defer log.deinit();
     const setup: h.t_settings = .{ .label = "no effects", .has_limit = 0, .limit = 0 };
-    const core = h.t_create(&setup, null).?;
+    const core = h.t_create(&setup).?;
     defer h.t_destroy(core);
     h.t_start(core, Log.onEvent, null, &log);
     try expectEqualStrings("shown Home revision=1 blocking=- params=NULL model=null", try log.next());
@@ -958,9 +967,9 @@ test "a shell effect fails as Internal when the shell passed no effect callback"
 }
 
 test "a core is not created without its settings, or with settings it can't read" {
-    try expectEqual(null, h.t_create(null, null));
+    try expectEqual(null, h.t_create(null));
     const unreadable: h.t_settings = .{ .label = null, .has_limit = 0, .limit = 0 };
-    try expectEqual(null, h.t_create(&unreadable, null));
+    try expectEqual(null, h.t_create(&unreadable));
 }
 
 test "a message before start is dropped where it is sent, and nothing arrives for it" {
@@ -968,7 +977,7 @@ test "a message before start is dropped where it is sent, and nothing arrives fo
     var log: Log = .{ .gpa = gpa, .io = std.testing.io };
     defer log.deinit();
     const setup: h.t_settings = .{ .label = "early", .has_limit = 0, .limit = 0 };
-    const core = h.t_create(&setup, null).?;
+    const core = h.t_create(&setup).?;
     // Every message function but destroy returns at once before start, and queues nothing.
     h.t_send_open(core, 1, h.T_VIEW_Home, &h.t_Path{ .path = "early" });
     h.t_send(core, 1, h.T_VIEW_Home, 99, null);
@@ -994,7 +1003,7 @@ test "a message before start is dropped where it is sent, and nothing arrives fo
 test "an event the shell keeps outlives the core, until the shell releases it" {
     var keeper: Keeper = .{ .io = std.testing.io };
     const setup: h.t_settings = .{ .label = "kept", .has_limit = 0, .limit = 0 };
-    const core = h.t_create(&setup, null).?;
+    const core = h.t_create(&setup).?;
     h.t_start(core, Keeper.onEvent, null, &keeper);
     try keeper.got.waitTimeout(keeper.io, .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } });
     h.t_destroy(core);

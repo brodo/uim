@@ -741,7 +741,7 @@ const Project = struct {
         return std.testing.allocator;
     }
 
-    pub fn create(gpa: Allocator, io: Io, _: *const std.process.Environ.Map, _: void) !*Project {
+    pub fn create(gpa: Allocator, io: Io, _: void) !*Project {
         const p = try gpa.create(Project);
         p.arena = .init(gpa);
         p.core = .{ .a = p.arena.allocator() };
@@ -801,7 +801,7 @@ test "the C ABI: a session through the exported functions" {
     const gpa = std.testing.allocator;
     var recorder: Recorder = .{ .gpa = gpa, .io = std.testing.io };
     defer recorder.deinit();
-    const core = C.create(null, null).?;
+    const core = C.create(null).?;
     defer C.destroy(core);
 
     C.start(core, cEvent, cEffect, &recorder);

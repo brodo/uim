@@ -331,18 +331,14 @@ timers and two callbacks, and it has one function per message of §6.2.
 The functions are `abi.Abi(Project)` (`src/abi.zig`), generic over the project's app core, routes
 and timers. `abi.exportAll(Project, "app")` exports them under a prefix, here `app`. The machine
 is compiled into the core, so the shell doesn't pass it. The shell passes the settings the
-machine names (`Machine.settings`) and the environment to `app_create`, and the callbacks to
-`app_start`, so their context can be the object that owns the core. The environment is an
-array of `NAME=value` strings in UTF-8 that ends with `NULL`, the shape of C's `environ`, which
-a shell passes as it has it or builds from what its platform gives; `NULL` is an empty
-environment. An entry that is not UTF-8, has no `=` or has an empty name is left out, and of
-two entries of one name the later one counts. The core copies it during the call and reads
-nothing of the process itself, so it links no libc for it. The project's `create` gets the
-settings and the copy, which the core's `Io` has too on a POSIX system: a child process started
-through it inherits it and is found on its `PATH`. On Windows the `Io` of Zig's standard
-library holds the process's environment or none, so it holds none: a child gets the copy
-through `environ_map`, and the standard library looks its program up on the process's `PATH`
-(ADR 0051). Until `app_start` every message function returns at once and queues nothing:
+machine names (`Machine.settings`) to `app_create`, and the callbacks to `app_start`, so their
+context can be the object that owns the core. The core reads nothing of the process it runs in
+and is handed no environment: what a project uses of the shell's environment is a field of its
+settings, which the shell fills, and the project's `create` gets the settings. The core's `Io`
+holds no environment on any platform, so a child process started through it gets only the
+`environ_map` the project passes, and a project names its program by a path
+([ADR 0056](../../docs/adr/0056-a-core-has-no-environment-and-its-settings-name-what-it-uses.md)).
+Until `app_start` every message function returns at once and queues nothing:
 a message sent before it is dropped, and no event answers it.
 
 The shells get the ABI as one C header, which `uim-gen --prefix=app` writes from the machine
@@ -423,10 +419,9 @@ typedef void (*app_event_fn)(void *ctx, const app_event *event);
 typedef void (*app_effect_fn)(void *ctx, const app_effect *effect);
 
 // `settings` is the struct of the machine's settings type, app_settings whatever it is called
-// in Zig, or `const void *` and NULL for a machine without one. `environment` is an array of
-// "NAME=value" strings that ends with NULL, or NULL for none; the core copies it. NULL if it
+// in Zig, or `const void *` and NULL for a machine without one; the core copies it. NULL if it
 // fails, or the settings are NULL or can't be read.
-app_core *app_create(const app_settings *settings, const char *const *environment);
+app_core *app_create(const app_settings *settings);
 void      app_destroy(app_core *);  // stops every thread; not from inside a callback
 // Begins the session with the callbacks; `on_effect` may be NULL.
 void      app_start(app_core *, app_event_fn on_event, app_effect_fn on_effect, void *ctx);
