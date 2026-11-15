@@ -11,11 +11,12 @@
 //! data, or null where the machine names no type. Which one is fixed per
 //! view, list, action, operation, error name, notification kind and form, and
 //! for the subject per machine, which an operation has or has not; the
-//! header `uim-gen` writes says it. A function names each of those by its id,
-//! a `uint32_t` constant of that header: the index of a view, an operation,
-//! an action, a form, a notification kind, a list or a task in the machine.
-//! An id out of range refuses the message. Events carry ids too; the header
-//! has a table of the names of each kind of id, for logging. cabi.zig copies
+//! header `uim-gen` writes says it, and its typed functions read and pass
+//! each as its struct. A function names each of those by its id, a constant
+//! of that header whose C enum is the kind's: the index of a view, an
+//! operation, an action, a form, a notification kind, a list or a task in the
+//! machine. An id out of range refuses the message. Events carry ids too; the
+//! header has a function that names each id, for logging. cabi.zig copies
 //! a value between its Zig type and its C struct, once in each direction, and
 //! checks what comes in.
 //! A value that fails the check refuses its message with a `rejected` event,
@@ -33,17 +34,20 @@
 //!   `timers(p) []const uim.Host(machine).Timer`
 //! - optionally `allocator() Allocator`; the default is `std.heap.smp_allocator`
 //!
-//! Memory: what a callback is passed, and everything that points to, is valid
-//! only during the callback. What a function is passed, and everything that
-//! points to, is copied before the function returns. The window `slice`
-//! returns, and everything it points to, belongs to the caller, who frees it
-//! with `free`. When memory runs out, the core aborts.
+//! Memory: an event and an effect a callback is passed, and the window
+//! `slice` returns, are each an allocation of its own, with everything they
+//! point to. They belong to the shell, which gives each back with
+//! `release_event`, `release_effect` or `release_window`, from any thread and
+//! also after `destroy`: they hold nothing of the core. `destroy` frees none
+//! of them. What a function is passed, and everything that points to, is
+//! copied before the function returns. When memory runs out, the core aborts.
 //!
 //! Layout: the structs are `extern`, so they are laid out as a C compiler
 //! lays out the same fields in the same order. A string is UTF-8 and ends
 //! with a zero byte. An array is a pointer and a count; the pointer must not
 //! be read when the count is 0. What can be absent is a null pointer. An enum
-//! is a `uint32_t`, a flag a `uint8_t` that is 0 or 1.
+//! and an id are a C enum, as wide as a `uint32_t`, a flag a `uint8_t` that is
+//! 0 or 1.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -56,19 +60,14 @@ const host_mod = @import("host.zig");
 const rt_mod = @import("runtime.zig");
 const nameOf = host_mod.nameOf;
 
-/// Receives every event, on the core thread.
+/// Receives every event, on the core thread. The event is the shell's until
+/// it calls `release_event`.
 pub const EventFn = *const fn (ctx: ?*anyopaque, event: *const Event) callconv(.c) void;
 
-/// Receives a shell effect to run, on the core thread. `op_id` is the index
-/// of the operation in the machine. The shell reports the outcome with
-/// `resolve`.
-pub const EffectFn = *const fn (
-    ctx: ?*anyopaque,
-    request_id: u64,
-    op_id: u32,
-    payload: Shaped,
-    subject: Shaped,
-) callconv(.c) void;
+/// Receives a shell effect to run, on the core thread. The shell reports the
+/// outcome with `resolve`, and the effect is the shell's until it calls
+/// `release_effect`.
+pub const EffectFn = *const fn (ctx: ?*anyopaque, effect: *const Effect) callconv(.c) void;
 
 /// A value with a type in the machine: a pointer to its C struct, to the
 /// `uint32_t` of a union without data, or null without a type.
@@ -107,6 +106,8 @@ pub const Shown = extern struct {
     /// The error that led to this view, or null.
     @"error": ?*const ErrorInfo,
     view_model: Shaped,
+    /// The form of the top view, or null if it has none.
+    form: ?*const Form,
     /// The ids of the actions that are available.
     actions: [*]const u32,
     actions_len: usize,
@@ -115,6 +116,30 @@ pub const Shown = extern struct {
     busy: u32,
     running: [*]const Running,
     running_len: usize,
+};
+
+/// The form of the top view: whether it is valid, how many edits of it the
+/// core has applied, its fields (the struct of the form's fields type), and
+/// an error and a hint per field, in the order of the fields, null for none.
+pub const Form = extern struct {
+    /// The id of the form. It says what `fields` points to.
+    form_id: u32,
+    valid: u8,
+    edits: u64,
+    fields: Shaped,
+    errors: ?[*]const ?[*:0]const u8,
+    hints: ?[*]const ?[*:0]const u8,
+    /// How many fields the form has: the length of `errors` and `hints`.
+    fields_len: usize,
+};
+
+/// A shell effect to run. `op_id` is the id of its operation, which says
+/// what `payload` and `subject` point to.
+pub const Effect = extern struct {
+    request_id: u64,
+    op_id: u32,
+    payload: Shaped,
+    subject: Shaped,
 };
 
 pub const ErrorInfo = extern struct {
@@ -179,8 +204,10 @@ pub const Outcome = extern struct {
 };
 
 /// A window of a long list, from `slice`. `items` points to `items_len`
-/// values of the list's item type, one after another. Null if there are none.
+/// values of the item type of the list `list`, one after another. Null if
+/// there are none.
 pub const Window = extern struct {
+    list: u32,
     items: Shaped,
     items_len: usize,
 };
@@ -196,116 +223,183 @@ pub const OpError = extern struct {
     data: Shaped = null,
 };
 
-/// Builds the `Event` of an event of `Runtime(M)` in memory it keeps and
-/// reuses, so building one allocates nothing once that memory has grown.
-/// Used by one thread.
-pub fn EventBuffer(comptime M: type) type {
+/// What a value of the ABI is allocated in: one arena that holds the value
+/// and everything it points to, and is freed with it.
+fn Owned(comptime T: type) type {
     return struct {
-        const Self = @This();
-        const Rt = rt_mod.Runtime(M);
-
-        /// What the event points to.
         arena: ArenaAllocator,
-        error_info: ErrorInfo = undefined,
-        shown: Shown = undefined,
-        rejected: Rejected = undefined,
-        failed: Failed = undefined,
-        event: Event = undefined,
+        value: T,
 
-        pub fn init(gpa: Allocator) Self {
-            return .{ .arena = .init(gpa) };
+        const Self = @This();
+
+        /// A new one, with `value` undefined, in an arena of `gpa`.
+        fn create(gpa: Allocator) Allocator.Error!*Self {
+            var arena: ArenaAllocator = .init(gpa);
+            errdefer arena.deinit();
+            const owned = try arena.allocator().create(Self);
+            owned.* = .{ .arena = arena, .value = undefined };
+            return owned;
         }
 
-        pub fn deinit(b: *Self) void {
-            b.arena.deinit();
-            b.* = undefined;
+        /// The allocator of what the value points to.
+        fn allocator(owned: *Self) Allocator {
+            return owned.arena.allocator();
         }
 
-        /// The event as the ABI passes it, valid until the next `fill` or
-        /// `deinit`. `event` is not `waiting`, which the host doesn't pass on.
-        pub fn fill(b: *Self, event: Rt.Event) Allocator.Error!*const Event {
-            _ = b.arena.reset(.retain_capacity);
-            const a = b.arena.allocator();
-            switch (event) {
-                .shown => |shown| {
-                    const stack = try a.alloc(u32, shown.stack.len);
-                    for (stack, shown.stack) |*id, view| id.* = @backingInt(view);
-                    const actions = try a.alloc(u32, shown.actions.len);
-                    for (actions, shown.actions) |*id, action| id.* = @backingInt(action);
-                    const running = try a.alloc(Running, shown.running.len);
-                    for (running, shown.running) |*out, r| out.* = .{
-                        .id = r.id,
-                        .op = @backingInt(r.op),
-                        .has_task = @intFromBool(r.task != null),
-                        .task = if (r.task) |task| @backingInt(task) else 0,
-                        .mode = switch (r.mode) {
-                            .blocking => .blocking,
-                            .detached => .detached,
-                            .concurrent => .concurrent,
-                        },
-                        .cancellable = @intFromBool(r.cancellable),
-                        .cancelling = @intFromBool(r.cancelling),
-                    };
-                    if (shown.@"error") |e|
-                        b.error_info = .{ .error_id = @backingInt(e.name), .cause = try text(a, e.cause) };
-                    b.shown = .{
-                        .revision = shown.revision,
-                        .view_id = @backingInt(shown.view),
-                        .kind = switch (shown.kind) {
-                            .main => .main,
-                            .dialog => .dialog,
-                            .foldout => .foldout,
-                            .popover => .popover,
-                            .menu => .menu,
-                        },
-                        .params = try cabi.writeCase(a, shown.params),
-                        .stack = stack.ptr,
-                        .stack_len = shown.stack.len,
-                        .@"error" = if (shown.@"error" != null) &b.error_info else null,
-                        .view_model = try cabi.writeCase(a, shown.view_model),
-                        .actions = actions.ptr,
-                        .actions_len = shown.actions.len,
-                        .has_busy = @intFromBool(shown.busy != null),
-                        .busy = if (shown.busy) |op| @backingInt(op) else 0,
-                        .running = running.ptr,
-                        .running_len = running.len,
-                    };
-                    b.event = .{ .type = .shown, .shown = &b.shown };
-                },
-                .rejected => |rejected| {
-                    const id: ?u64 = switch (rejected.message) {
-                        .start => null,
-                        .send => |action| if (action) |x| idOf(x) else null,
-                        .edit => |form| if (form) |x| idOf(x) else null,
-                        .notify => |kind| if (kind) |x| idOf(x) else null,
-                        .progress, .resolve, .cancel => |request_id| request_id,
-                        .start_task => |task| idOf(task),
-                    };
-                    b.rejected = .{
-                        .message = switch (rejected.message) {
-                            inline else => |_, tag| @field(MessageKind, @tagName(tag)),
-                        },
-                        .has_id = @intFromBool(id != null),
-                        .id = id orelse 0,
-                        .reason = rejected.reason,
-                        .detail = try text(a, rejected.detail),
-                    };
-                    b.event = .{ .type = .rejected, .rejected = &b.rejected };
-                },
-                .finished => b.event = .{ .type = .finished },
-                .failed => |failed| {
-                    b.failed = .{ .reason = failed.reason, .cause = try text(a, failed.cause) };
-                    b.event = .{ .type = .failed, .failed = &b.failed };
-                },
-                .waiting => unreachable,
-            }
-            return &b.event;
-        }
-
-        fn text(a: Allocator, s: []const u8) Allocator.Error![*:0]const u8 {
-            return (try a.dupeSentinel(u8, s, 0)).ptr;
+        /// Frees the value that `create` made, and everything it points to.
+        fn release(value: *const T) void {
+            const owned: *const Self = @alignCast(@fieldParentPtr("value", value));
+            var arena = owned.arena;
+            arena.deinit();
         }
     };
+}
+
+/// An event and the structs it points to, in one allocation.
+const EventParts = struct {
+    event: Event,
+    shown: Shown,
+    rejected: Rejected,
+    failed: Failed,
+    error_info: ErrorInfo,
+    form: Form,
+};
+
+const OwnedEvent = Owned(EventParts);
+
+/// The `Event` of an event of `Runtime(M)`, in an allocation of its own in
+/// `gpa`, which `releaseEvent` frees. `event` is not `waiting`, which the
+/// host doesn't pass on.
+pub fn writeEvent(comptime M: type, gpa: Allocator, event: rt_mod.Runtime(M).Event) Allocator.Error!*const Event {
+    const owned = try OwnedEvent.create(gpa);
+    errdefer OwnedEvent.release(&owned.value);
+    const a = owned.allocator();
+    const b = &owned.value;
+    switch (event) {
+        .shown => |shown| {
+            const stack = try a.alloc(u32, shown.stack.len);
+            for (stack, shown.stack) |*id, view| id.* = @backingInt(view);
+            const actions = try a.alloc(u32, shown.actions.len);
+            for (actions, shown.actions) |*id, action| id.* = @backingInt(action);
+            const running = try a.alloc(Running, shown.running.len);
+            for (running, shown.running) |*out, r| out.* = .{
+                .id = r.id,
+                .op = @backingInt(r.op),
+                .has_task = @intFromBool(r.task != null),
+                .task = if (r.task) |task| @backingInt(task) else 0,
+                .mode = switch (r.mode) {
+                    .blocking => .blocking,
+                    .detached => .detached,
+                    .concurrent => .concurrent,
+                },
+                .cancellable = @intFromBool(r.cancellable),
+                .cancelling = @intFromBool(r.cancelling),
+            };
+            if (shown.@"error") |e|
+                b.error_info = .{ .error_id = @backingInt(e.name), .cause = try text(a, e.cause) };
+            if (shown.form) |*f| b.form = try writeForm(M, a, f);
+            b.shown = .{
+                .revision = shown.revision,
+                .view_id = @backingInt(shown.view),
+                .kind = switch (shown.kind) {
+                    .main => .main,
+                    .dialog => .dialog,
+                    .foldout => .foldout,
+                    .popover => .popover,
+                    .menu => .menu,
+                },
+                .params = try cabi.writeCase(a, shown.params),
+                .stack = stack.ptr,
+                .stack_len = shown.stack.len,
+                .@"error" = if (shown.@"error" != null) &b.error_info else null,
+                .view_model = try cabi.writeCase(a, shown.view_model),
+                .form = if (shown.form != null) &b.form else null,
+                .actions = actions.ptr,
+                .actions_len = shown.actions.len,
+                .has_busy = @intFromBool(shown.busy != null),
+                .busy = if (shown.busy) |op| @backingInt(op) else 0,
+                .running = running.ptr,
+                .running_len = running.len,
+            };
+            b.event = .{ .type = .shown, .shown = &b.shown };
+        },
+        .rejected => |rejected| {
+            const id: ?u64 = switch (rejected.message) {
+                .start => null,
+                .send => |action| if (action) |x| idOf(x) else null,
+                .edit => |form| if (form) |x| idOf(x) else null,
+                .notify => |kind| if (kind) |x| idOf(x) else null,
+                .progress, .resolve, .cancel => |request_id| request_id,
+                .start_task => |task| idOf(task),
+            };
+            b.rejected = .{
+                .message = switch (rejected.message) {
+                    inline else => |_, tag| @field(MessageKind, @tagName(tag)),
+                },
+                .has_id = @intFromBool(id != null),
+                .id = id orelse 0,
+                .reason = rejected.reason,
+                .detail = try text(a, rejected.detail),
+            };
+            b.event = .{ .type = .rejected, .rejected = &b.rejected };
+        },
+        .finished => b.event = .{ .type = .finished },
+        .failed => |failed| {
+            b.failed = .{ .reason = failed.reason, .cause = try text(a, failed.cause) };
+            b.event = .{ .type = .failed, .failed = &b.failed };
+        },
+        .waiting => unreachable,
+    }
+    return &b.event;
+}
+
+/// The C struct of the form of a `shown` event, in `a`.
+fn writeForm(comptime M: type, a: Allocator, f: *const rt_mod.Runtime(M).Form) Allocator.Error!Form {
+    switch (f.checked) {
+        inline else => |checked, form| {
+            const names = @typeInfo(@TypeOf(checked.errors)).@"struct".field_names;
+            const errors = try a.alloc(?[*:0]const u8, names.len);
+            const hints = try a.alloc(?[*:0]const u8, names.len);
+            inline for (names, 0..) |name, i| {
+                errors[i] = if (@field(checked.errors, name)) |note| try text(a, note) else null;
+                hints[i] = if (@field(checked.hints, name)) |note| try text(a, note) else null;
+            }
+            return .{
+                .form_id = @backingInt(form),
+                .valid = @intFromBool(f.valid),
+                .edits = f.edits,
+                .fields = try cabi.writeValue(a, checked.fields),
+                .errors = if (names.len == 0) null else errors.ptr,
+                .hints = if (names.len == 0) null else hints.ptr,
+                .fields_len = names.len,
+            };
+        },
+    }
+}
+
+/// Frees an event `writeEvent` made. Any thread may call it.
+pub fn releaseEvent(event: ?*const Event) callconv(.c) void {
+    const e = event orelse return;
+    const parts: *const EventParts = @alignCast(@fieldParentPtr("event", e));
+    OwnedEvent.release(parts);
+}
+
+const OwnedEffect = Owned(Effect);
+
+/// Frees an effect the effect callback was passed. Any thread may call it.
+pub fn releaseEffect(effect: ?*const Effect) callconv(.c) void {
+    OwnedEffect.release(effect orelse return);
+}
+
+const OwnedWindow = Owned(Window);
+
+/// Frees a window that `slice` returned. Any thread may call it.
+pub fn releaseWindow(window: ?*const Window) callconv(.c) void {
+    OwnedWindow.release(window orelse return);
+}
+
+fn text(a: Allocator, s: []const u8) Allocator.Error![*:0]const u8 {
+    return (try a.dupeSentinel(u8, s, 0)).ptr;
 }
 
 /// The functions of the ABI for `Project`, in the C calling convention.
@@ -326,10 +420,6 @@ pub fn Abi(comptime Project: type) type {
             on_event: EventFn,
             on_effect: ?EffectFn,
             ctx: ?*anyopaque,
-            /// The event of the callback that is running. Core thread only.
-            events: EventBuffer(M),
-            /// The payload and the subject of the effect callback that is running. Core thread only.
-            effects: ArenaAllocator,
         };
 
         /// Creates a core and its threads. Null if that fails. Nothing happens until `start`.
@@ -350,8 +440,6 @@ pub fn Abi(comptime Project: type) type {
                 .on_event = on_event,
                 .on_effect = on_effect,
                 .ctx = ctx,
-                .events = .init(gpa),
-                .effects = .init(gpa),
             };
             errdefer core.threaded.deinit();
             const io = core.threaded.io();
@@ -370,15 +458,15 @@ pub fn Abi(comptime Project: type) type {
         }
 
         /// Handles the messages queued so far, stops every thread and frees
-        /// the core. No callback runs after it returns. Not from inside a callback.
+        /// the core. No callback runs after it returns. Not from inside a
+        /// callback. The events, effects and windows the shell holds stay
+        /// valid until it releases them.
         pub fn destroy(core: ?*Core) callconv(.c) void {
             const c = core orelse return;
             c.host.destroy();
             c.runtime.destroy();
             c.project.destroy();
             c.threaded.deinit();
-            c.events.deinit();
-            c.effects.deinit();
             c.gpa.destroy(c);
         }
 
@@ -551,10 +639,10 @@ pub fn Abi(comptime Project: type) type {
 
         // ---- queries: answered by the core thread; not from inside a callback ----
 
-        /// A window of a long list, to be freed with `free`. `list` is the
-        /// id of the list. It says what the items are. Null if the revision
-        /// is stale, the view has no such list, or it is called from inside
-        /// a callback.
+        /// A window of a long list, the caller's until it calls
+        /// `release_window`. `list` is the id of the list. It says what the
+        /// items are. Null if the revision is stale, the view has no such
+        /// list, or it is called from inside a callback.
         pub fn slice(core: *Core, revision: u64, list: u32, offset: u32, limit: u32) callconv(.c) ?*Window {
             if (list >= count(M.List)) return null;
             const which: M.List = @fromBackingInt(@intCast(list));
@@ -564,12 +652,6 @@ pub fn Abi(comptime Project: type) type {
             };
         }
 
-        /// A window and the memory its items are in, which holds it too.
-        const Owned = struct {
-            window: Window,
-            arena: ArenaAllocator,
-        };
-
         fn trySlice(
             core: *Core,
             revision: u64,
@@ -577,46 +659,50 @@ pub fn Abi(comptime Project: type) type {
             offset: u32,
             limit: u32,
         ) (Allocator.Error || H.SliceError)!?*Window {
-            var arena: ArenaAllocator = .init(core.gpa);
-            errdefer arena.deinit();
-            const a = arena.allocator();
+            const owned = try OwnedWindow.create(core.gpa);
+            errdefer OwnedWindow.release(&owned.value);
+            const a = owned.allocator();
             const window = try core.host.slice(a, list, offset, limit, revision) orelse {
-                arena.deinit();
+                OwnedWindow.release(&owned.value);
                 return null;
             };
-            const owned = try a.create(Owned);
-            owned.window = .{
+            owned.value = .{
+                .list = @backingInt(list),
                 .items = try cabi.writeItems(M.Item, a, list, window.items),
                 .items_len = window.items.len,
             };
-            owned.arena = arena;
-            return &owned.window;
+            return &owned.value;
         }
 
-        /// Frees a window that `slice` returned.
-        pub fn free(core: *Core, window: ?*Window) callconv(.c) void {
-            _ = core;
-            const w = window orelse return;
-            const owned: *Owned = @fieldParentPtr("window", w);
-            var arena = owned.arena;
-            arena.deinit();
-        }
+        pub const release_event = releaseEvent;
+        pub const release_effect = releaseEffect;
+        pub const release_window = releaseWindow;
 
         // ---- callbacks, on the core thread ----
 
         fn onEvent(ctx: ?*anyopaque, event: Rt.Event) void {
             const core: *Core = @ptrCast(@alignCast(ctx.?));
-            core.on_event(core.ctx, core.events.fill(event) catch oom());
+            core.on_event(core.ctx, writeEvent(M, core.gpa, event) catch oom());
         }
 
         fn onEffect(ctx: ?*anyopaque, request: *const Rt.Request) void {
             if (comptime !has_operations) unreachable;
             const core: *Core = @ptrCast(@alignCast(ctx.?));
-            _ = core.effects.reset(.retain_capacity);
-            const a = core.effects.allocator();
-            const payload = cabi.writeCase(a, request.payload) catch oom();
-            const subject = if (request.subject) |s| cabi.writeValue(a, s) catch oom() else null;
-            core.on_effect.?(core.ctx, request.call.id, @backingInt(request.call.op), payload, subject);
+            core.on_effect.?(core.ctx, writeEffect(core.gpa, request) catch oom());
+        }
+
+        /// The effect of `request`, in an allocation of its own.
+        fn writeEffect(gpa: Allocator, request: *const Rt.Request) Allocator.Error!*const Effect {
+            const owned = try OwnedEffect.create(gpa);
+            errdefer OwnedEffect.release(&owned.value);
+            const a = owned.allocator();
+            owned.value = .{
+                .request_id = request.call.id,
+                .op_id = @backingInt(request.call.op),
+                .payload = try cabi.writeCase(a, request.payload),
+                .subject = if (request.subject) |s| try cabi.writeValue(a, s) else null,
+            };
+            return &owned.value;
         }
     };
 }
@@ -627,12 +713,15 @@ fn oom() noreturn {
 
 /// The functions `exportAll` exports, without the prefix.
 pub const function_names = [_][]const u8{
-    "create", "destroy", "start", "send", "edit", "resolve", "cancel", "notify", "slice", "free",
+    "create", "destroy", "start",         "send",           "edit",           "resolve", "cancel",
+    "notify", "slice",   "release_event", "release_effect", "release_window",
 };
 
 /// Exports the ABI of `Project` as `<prefix>_create`, `<prefix>_destroy`,
 /// `<prefix>_start`, `<prefix>_send`, `<prefix>_edit`, `<prefix>_resolve`,
-/// `<prefix>_cancel`, `<prefix>_notify`, `<prefix>_slice` and `<prefix>_free`.
+/// `<prefix>_cancel`, `<prefix>_notify`, `<prefix>_slice`,
+/// `<prefix>_release_event`, `<prefix>_release_effect` and
+/// `<prefix>_release_window`.
 pub fn exportAll(comptime Project: type, comptime prefix: []const u8) void {
     const F = Abi(Project);
     inline for (function_names) |name| {

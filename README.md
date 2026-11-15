@@ -20,10 +20,12 @@ The API of each part is described at the top of its file and on its declarations
 - `src/host.zig`: `Host(M)`, the core thread, with `Executor`s and timers
 - `src/abi.zig`: `Abi(Project)` and `exportAll`, the C ABI of a core
 - `src/cabi.zig`: The C struct of a type, and the copies between the two
-- `src/header.zig`, `src/gen_main.zig`: `uim-gen`, which writes the C header of a machine's ABI
+- `src/header.zig`, `src/gen_main.zig`: `uim-gen`, which writes the C header of a machine's ABI,
+  with its typed inline functions
 - `src/sim.zig`: `Simulation(M)`, the simulator, and `World.of(&impl)` for what a project
   tells it
-- `test/`: The tests of each part, on machines written in Zig beside them
+- `test/`: The tests of each part, on machines written in Zig beside them; `test/header/` has a
+  shell in C and one in C++ that the tests compile on a header with every warning an error
 
 ## Build
 

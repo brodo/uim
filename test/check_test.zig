@@ -11,7 +11,6 @@ const Operation = uim.def.Operation;
 
 const State = struct {
     ok: bool = true,
-    forms: struct { F: ?struct { valid: bool } = null } = .{},
 };
 const Id = struct { id: []const u8 };
 const MaybeId = struct { id: ?[]const u8 = null };
@@ -101,8 +100,10 @@ test "the parts of a machine fit" {
     main_requires.requires = comptime .{ .holds = .ok, .otherwise = .back };
     try expectProblem(machineOf(&.{main_requires}, &.{}), "views.Home.requires: \"otherwise\" must be a view");
     comptime var forms = machineOf(&.{home(&.{})}, &.{});
-    forms.forms = comptime &.{.{ .name = .G, .type = Name }};
-    try expectProblem(forms, "forms.G: the form is not a field of the state's forms");
+    forms.forms = comptime &.{.{ .name = .G, .type = Id }};
+    try expectProblem(forms, "forms.G.id: a field of a form is ?T, so that an edit can leave it out");
+    forms.forms = comptime &.{ .{ .name = .G, .type = Name }, .{ .name = .G, .type = Name } };
+    try expectProblem(forms, "forms.G: the name is already defined");
     comptime var own = machineOf(&.{home(&.{})}, &.{});
     own.error_data = comptime &.{.{ .name = .Cancelled, .type = Id }};
     try expectProblem(own, "error_data.Cancelled: the runtime raises this error itself, without data");

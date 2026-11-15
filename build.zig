@@ -33,8 +33,9 @@ pub fn build(b: *std.Build) void {
 
     // A machine whose types cross the C ABI, and the header of its ABI as a
     // C compiler reads it. The test calls the core through that header.
+    const typed_h = headerOf(b, b.path("src"), "typed.h", b.path("test/typed_machine.zig"), "t");
     const typed_header = b.addTranslateC(.{
-        .root_source_file = headerOf(b, b.path("src"), "typed.h", b.path("test/typed_machine.zig"), "t"),
+        .root_source_file = typed_h,
         .target = target,
         .optimize = optimize,
     });
@@ -50,6 +51,19 @@ pub fn build(b: *std.Build) void {
         }),
     });
     test_step.dependOn(&b.addRunArtifact(typed_tests).step);
+
+    // A shell in C and one in C++ on that header, with every warning an error.
+    const shells = b.addObject(.{
+        .name = "header_shells",
+        .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true }),
+    });
+    shells.root_module.addIncludePath(typed_h.dirname());
+    const warnings = [_][]const u8{ "-Wall", "-Wextra", "-Wpedantic", "-Werror" };
+    const c_flags = warnings ++ .{"-std=c99"};
+    const cpp_flags = warnings ++ .{"-std=c++17"};
+    shells.root_module.addCSourceFile(.{ .file = b.path("test/header/shell.c"), .flags = &c_flags });
+    shells.root_module.addCSourceFile(.{ .file = b.path("test/header/shell.cpp"), .flags = &cpp_flags });
+    test_step.dependOn(&shells.step);
 }
 
 /// For the build script of a project that depends on this package: the C

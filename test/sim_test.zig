@@ -55,7 +55,7 @@ fn Core(comptime M: type) type {
         // ---- the app core ----
 
         pub fn state(c: *Self, _: Allocator, _: []const Rt.Running) M.State {
-            return .{ .ok = c.ok, .forms = .{ .F = .{ .valid = c.title.len != 0 } } };
+            return .{ .ok = c.ok };
         }
 
         pub fn prepare(c: *Self, _: Allocator, comptime op: M.Operation, _: Rt.Call(op)) Rt.Prepared(op) {
@@ -77,6 +77,13 @@ fn Core(comptime M: type) type {
         pub fn edit(c: *Self, comptime form: M.Form, fields: M.FieldsOf(form)) void {
             if (fields.title) |title| c.title = if (title.len == 0) "" else "set";
             if (fields.amend) |amend| c.amend = amend;
+        }
+
+        pub fn validate(c: *Self, _: Allocator, comptime form: M.Form) Rt.Checked(form) {
+            return .{
+                .fields = .{ .title = c.title, .amend = c.amend },
+                .errors = .{ .title = if (c.title.len == 0) "Required" else null },
+            };
         }
 
         /// Is `op` the operation called `name`? Not every machine here has it.

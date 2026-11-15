@@ -7,17 +7,6 @@ const uim = @import("uim");
 pub const State = struct {
     ok: bool,
     x: ?i64 = null,
-    forms: Forms,
-};
-
-pub const Forms = struct {
-    F: ?Form = null,
-};
-
-pub const Form = struct {
-    valid: bool,
-    errors: ?[]const Label = null,
-    hints: ?[]const Label = null,
 };
 
 pub const Watcher = struct {

@@ -55,7 +55,7 @@ pub const M = uim.Compiled(machine);
 - `error_data` (optional): The type of the data an error carries, by error name (section 5.3)
 - `other_errors` (optional): The errors without data and without a route of their own (section 5.4)
 - `notifications` (optional): The type of the data of each kind of `notify` (section 7.2)
-- `forms` (optional): The type of the fields an edit of each form sends, a struct (section 8)
+- `forms` (optional): The forms, each with the type of its fields, a struct (section 8)
 - `subject` (optional): The type of what a request acts on, one for the whole machine
   (section 5)
 
@@ -158,8 +158,8 @@ A **target** says where to go next. It can be any of these:
   needs at least one action, so it can be left
 - `global`: `true` to also accept the top-level `global` actions. If a view and `global` define
   the same action, the view's version wins
-- `form`: A form id. While the view is open, the core publishes that form in the state
-  (section 8)
+- `form`: The name of one of the machine's `forms`. While the view is on top, every `Shown`
+  carries the form (section 8)
 - `params`: The type of the params the view holds (section 3.2). Without it the view holds none
 - `view_model`: The type of the view model (section 3.4). Without it the view has none
 - `lists`: The long lists of the view model that `slice` reads, each with the type of its items
@@ -190,8 +190,8 @@ For each view opened or closed the runtime calls the app core's `on_open(view, p
 - `do`: Required. The target to go to
 - `when`: The name of a condition (section 6). The action is **available** only while it holds.
   It may read the live state, the top view and the top view's params
-- `valid_form`: `true` means the action also needs the form of this view to be valid. A form
-  the state doesn't publish counts as invalid
+- `valid_form`: `true` means the action also needs the form of this view to be valid: no field
+  has an error (section 8)
 - `payload`: The type of the action's payload, a struct. Without `payload`, the action takes no
   payload
 - `params`: Constants added to the action's context (section 3.2), e.g.
@@ -535,8 +535,8 @@ the function.
 ## 7. Live state
 
 `state` names the struct of the data the core publishes, such as the account, the notebook, the
-editor, the settings and the forms. The app core builds it in its `state` hook, and the
-conditions read it. It is typed, so Zig's compiler checks both.
+editor and the settings. The app core builds it in its `state` hook, and the conditions read
+it. It is typed, so Zig's compiler checks both.
 
 ### 7.1 Invariants
 
@@ -561,32 +561,37 @@ lowerCamel dotted name, like an action's.
 ## 8. Forms
 
 ```zig
-pub const State = struct {
-    …
-    forms: Forms,
-};
-pub const Forms = struct {
-    CreateNoteDialog: ?NoteForm = null, // const NoteForm = struct { valid: bool, … };
-};
-
 .forms = &.{
     .{ .name = .CreateNoteDialog, .type = NoteFields }, // struct { title: ?[]const u8 = null, … }
 },
+
+.{ .name = .CreateNoteDialog, .kind = .dialog, .form = .CreateNoteDialog, … },
 ```
 
-Form rules live in the core's view models, which every shell shares, not in the machine.
-1. **Form ids** are the fields of the struct of the state's `forms`. A view names one as its
-   `form`.
+Form rules live in the app core, which every shell shares, not in the machine. A form has two
+parts: its fields, whose type the machine names, and an envelope the library adds: whether the
+form is valid, an error and a hint per field, and how many edits of it the runtime has applied.
+
+1. **Declaring:** `forms` names each form with the type of its fields, a struct whose every
+   field is `?T`, so that an edit can leave it out. A view names one as its `form`. A form is
+   declared nowhere else.
 2. **Editing:** field edits go to the app core with `edit(form, fields)`. They are not actions,
-   and they are refused if no open view has the form. `forms` declares the type of the fields
-   an edit of each form sends, a struct like a payload. An edit sends the fields that changed,
-   so a field is usually `?T`. A form `forms` doesn't list takes no fields.
-3. **Publishing:** after each edit the core publishes the form in the state, with a `valid`
-   field. The values stay in the app core, which shows them through the view model.
-4. **Gating:** the machine only reads `valid`, through `valid_form` on the actions that submit.
-5. **Re-checking:** the operation behind a submit validates again, because the world can change
-   while a dialog is open. If that check fails it returns `Form.Invalid`, which is routed to
-   `.stay`: the dialog stays open, the input is kept, and the error is shown.
+   and they are refused if no open view has the form. An edit sends the fields that changed.
+   The app core keeps the values: it merges each edit, presets the values when a view opens,
+   and may set them in a reducer.
+3. **Validating:** the app core's `validate(form)` returns the fields as it holds them, with an
+   error and a hint per field (null for none). The runtime asks for the form of the top view
+   when the view opens, after an edit, before an action with `valid_form`, and whenever the
+   model may have changed since: the facts a rule reads, such as the branches that exist, can
+   change while a dialog is open. It keeps the answer until a hook that can change the model
+   runs. A form is valid when no field has an error.
+4. **Showing:** every `Shown` of a view with a form carries the form: what `validate` said,
+   `valid`, and `edits`, the number of edits of that form the runtime has applied. A text
+   field that has sent more edits than an event counts is ahead of it, and keeps its text.
+5. **Gating:** the machine only reads `valid`, through `valid_form` on the actions that submit.
+6. **Re-checking:** the operation behind a submit validates again as it builds its request, and
+   so does one that a confirmation leads to. If that check fails it returns `Form.Invalid`,
+   which is routed to `.stay`: the dialog stays open, the input is kept, and the error is shown.
 
 A multi-step flow has one form, and therefore one validity flag, per step.
 
@@ -612,8 +617,8 @@ such as `views.Home.actions.open: reaches Item without its required params: id`:
   fields of a form are not a struct.
 - A view's `requires.otherwise` isn't `.back`, `.home` or a view; it is `.back` or `.home` on a
   main view.
-- `valid_form` is used on a view without a form or on a global action, or a name of `forms`
-  isn't a field of the state's `forms`.
+- `valid_form` is used on a view without a form or on a global action, or a field of a form is
+  not `?T`.
 - An operation has `subject = true` and the machine names no `subject` type.
 - `then` is used on an action whose `do` isn't an operation.
 - A view other than a main view has no actions.
@@ -635,9 +640,9 @@ after that, and params last.
 
 These are the events the runtime produces, in the reference runtime's names:
 
-- `Shown(view, kind, params, stack, error, view_model, actions, busy, running, revision)`: The top
-  view changed, was shown again, or its data changed. Render `view_model` (section 3.4) and enable
-  exactly `actions`. `revision` changes whenever the view stack changes. `busy` names the blocking operation
+- `Shown(view, kind, params, stack, error, view_model, form, actions, busy, running, revision)`:
+  The top view changed, was shown again, or its data changed. Render `view_model` (section 3.4)
+  and `form` (section 8), and enable exactly `actions`. `revision` changes whenever the view stack changes. `busy` names the blocking operation
   the machine waits for; then `actions` holds at most actions that quit. `running` lists every
   request in flight with its `mode`, `cancellable`, `cancelling`, its subject and the data of
   its latest progress report
@@ -673,7 +678,8 @@ These are the events the runtime produces, in the reference runtime's names:
 The runtime has this API:
 - `start()` begins.
 - `send(action, payload, revision)` delivers a user action.
-- `edit(form, fields, revision)` reports edited form fields and shows the top view again.
+- `edit(form, fields, revision)` reports edited form fields, counts the edit, and shows the top
+  view again.
 - `resolve(request_id, result=… | error=…)` reports an effect's outcome.
 - `take_started()` returns the requests started since the last call that are still in flight, in
   any mode; one that a newer request already replaced isn't included. Every request leaves the
@@ -714,7 +720,8 @@ for a list the app core has no items for.
 **Typed per case.** A hook that is about an operation, a view, a list, a form or a notification
 kind is called for one of them, known at compile time, with the types the machine names for
 it: the params, the request, the result and the progress data of that operation, the params
-and the view model of that view, the items of that list, the fields of that form. The app core
+and the view model of that view, the items of that list, the fields and the errors and hints of
+that form. The app core
 never names a case of a union, so a request, a result, a view model or an item of another
 operation, view or list doesn't compile. A hook with a `switch` on its operation or view only
 compiles the branch of each one.
@@ -735,14 +742,15 @@ Calls and requests:
   it, so the app core keeps no table of its own.
 - The live state is built once per message, and again after a hook that can change the model
   (`prepare`, `apply`, `apply_error`, `on_progress`, `edit`, `on_open`, `on_close`,
-  `on_external`) or when the requests in flight change. `state`, `view_model` and `slice`
-  must not change the model.
+  `on_external`) or when the requests in flight change; so is the form of the top view.
+  `state`, `view_model`, `validate` and `slice` must not change the model.
 
 The hooks:
 - `state(running)`
 - `prepare(op, call)`: a request of the operation's type, none, or an error
 - `subject(op, call)`
 - `edit(form, fields)`
+- `validate(form)`: the fields of the form, with an error and a hint per field
 - `apply(op, call, result)`
 - `apply_error(op, call, error)`
 - `view_model(view, params, running)`
@@ -757,5 +765,5 @@ The [Zig library](../README.md) implements this contract in Zig names. Over its 
 value with a type is the C struct of its type: the params and the view model of a view, the
 items of its lists, the payload of an action, the `request`, `subject` and `result` of an
 operation, the data of an error that `error_data` declares, the data of a notification and the
-fields of a form. An enum crosses as the number of its case. [architecture.md](architecture.md),
-section 6.5, says how each type is laid out.
+fields of a form, and the C header has a typed function for each. An enum crosses as the number
+of its case. [architecture.md](architecture.md), section 6.5, says how each type is laid out.

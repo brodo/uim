@@ -230,12 +230,54 @@ pub fn Runtime(comptime M: type) type {
             progress: ?M.Progress,
         };
 
+        /// What the app core's `validate` hook says of the form `form`: its
+        /// fields as the app core holds them, and an error and a hint per
+        /// field, null for none. The form is valid when no field has an error.
+        pub fn Checked(comptime form: M.Form) type {
+            return struct {
+                fields: M.FieldsOf(form),
+                errors: M.NotesOf(form) = .{},
+                hints: M.NotesOf(form) = .{},
+
+                pub fn valid(c: Checked(form)) bool {
+                    inline for (@typeInfo(M.NotesOf(form)).@"struct".field_names) |name| {
+                        if (@field(c.errors, name) != null) return false;
+                    }
+                    return true;
+                }
+            };
+        }
+
+        /// What `validate` said of a form: the case of the form.
+        pub const CheckedForm = @Union(.auto, M.Form, form_names, &checked_types, &@splat(.{}));
+        const form_names = @typeInfo(M.Form).@"enum".field_names;
+        const checked_types: [form_names.len]type = blk: {
+            var out: [form_names.len]type = undefined;
+            for (&out, form_names) |*T, name| T.* = Checked(@field(M.Form, name));
+            break :blk out;
+        };
+
+        /// The form of the top view, as a shell renders it: what the app
+        /// core's `validate` said of it, whether it is valid, and how many
+        /// edits of it the runtime has applied in the session.
+        pub const Form = struct {
+            valid: bool,
+            edits: u64,
+            checked: CheckedForm,
+
+            /// Which form it is.
+            pub fn form(f: *const Form) M.Form {
+                return std.meta.activeTag(f.checked);
+            }
+        };
+
         /// The top view changed, was shown again, or its data changed. Render
         /// `view_model` and enable exactly `actions`. `busy` names the
         /// blocking operation the machine waits for. `revision` changes
         /// whenever the view stack changes; the shell passes it back with
         /// `send`, `edit` and `slice`. `params` are those of the open view,
-        /// and `error` is the runtime's: neither is a copy.
+        /// and `error` is the runtime's: neither is a copy. `form` is the
+        /// form of the top view, if it has one.
         pub const Shown = struct {
             view: M.View,
             kind: m.Kind,
@@ -243,6 +285,7 @@ pub fn Runtime(comptime M: type) type {
             stack: []const M.View,
             @"error": ?ErrorInfo,
             view_model: M.ViewModel,
+            form: ?Form,
             actions: []const M.Action,
             busy: ?M.Operation,
             running: []const Running,
@@ -301,6 +344,7 @@ pub fn Runtime(comptime M: type) type {
                 viewModel: *const fn (Allocator, *anyopaque, Frame, []const Running) M.ViewModel,
                 slice: *const fn (Allocator, *anyopaque, Frame, M.List, usize, usize) ?[]const M.Item,
                 edit: *const fn (*anyopaque, M.Fields) void,
+                validate: *const fn (Allocator, *anyopaque, M.Form) CheckedForm,
                 onOpen: *const fn (*anyopaque, Frame) void,
                 onClose: *const fn (*anyopaque, Frame) void,
                 onExternal: *const fn (*anyopaque, M.Notification) void,
@@ -323,6 +367,9 @@ pub fn Runtime(comptime M: type) type {
             ///   on, asked for an operation with a subject. It may be left out if there is none.
             /// - `viewModel(arena, comptime view, params, running) M.ViewModelOf(view)`: what the
             ///   shell renders. It may be left out if no view has a view model type.
+            /// - `validate(arena, comptime form) Checked(form)`: the fields of the form as the
+            ///   app core holds them, with an error and a hint per field. It may be left out if
+            ///   the machine has no forms. It must not change the model.
             /// And any of:
             /// - `apply(comptime op, call: Call(op), result: ?M.ResultOf(op)) void`,
             ///   `applyError(comptime op, call: Call(op), err) void`: the reducers. The result
@@ -343,6 +390,8 @@ pub fn Runtime(comptime M: type) type {
                         if (@hasDecl(T, hook_name) or allVoid(U)) continue;
                         @compileError(@typeName(T) ++ " has no `" ++ hook_name ++ "` hook for the machine's types");
                     }
+                    if (!@hasDecl(T, "validate") and !noCase(M.Fields))
+                        @compileError(@typeName(T) ++ " has no `validate` hook for the machine's forms");
                     if (!@hasDecl(T, "subject")) for (tables.operations) |o| {
                         if (o.subject) @compileError(@typeName(T) ++ " has no `subject` hook for " ++ o.name);
                     };
@@ -457,6 +506,15 @@ pub fn Runtime(comptime M: type) type {
                             inline else => |of_form, form| self(p).edit(form, of_form),
                         }
                     }
+                    fn validate(a: Allocator, p: *anyopaque, form: M.Form) CheckedForm {
+                        if (comptime noCase(M.Fields)) unreachable;
+                        switch (form) {
+                            inline else => |f| {
+                                const checked: Checked(f) = self(p).validate(a, f);
+                                return @unionInit(CheckedForm, @tagName(f), checked);
+                            },
+                        }
+                    }
                     fn onOpen(p: *anyopaque, frame: Frame) void {
                         if (comptime !@hasDecl(T, "onOpen")) return;
                         switch (frame.params) {
@@ -485,6 +543,7 @@ pub fn Runtime(comptime M: type) type {
                         .viewModel = viewModel,
                         .slice = sliceHook,
                         .edit = editHook,
+                        .validate = validate,
                         .onOpen = onOpen,
                         .onClose = onClose,
                         .onExternal = onExternal,
@@ -564,6 +623,12 @@ pub fn Runtime(comptime M: type) type {
         /// flight changed: it is built again when something reads it.
         live: ?State = null,
         live_arena: ArenaAllocator,
+        /// The form of the top view as `validate` said it last, in
+        /// `form_arena`. Null when it is to be asked again, as `live` is.
+        form: ?Form = null,
+        form_arena: ArenaAllocator,
+        /// How many edits of each form the runtime has applied.
+        edits: [form_names.len]u64 = @splat(0),
         broken_cause: []const u8 = "",
         /// Steps the current message has taken in `resolveTarget`.
         steps: usize = 0,
@@ -579,6 +644,7 @@ pub fn Runtime(comptime M: type) type {
                 .scratch = .init(gpa),
                 .query = .init(gpa),
                 .live_arena = .init(gpa),
+                .form_arena = .init(gpa),
             };
             return rt;
         }
@@ -599,6 +665,7 @@ pub fn Runtime(comptime M: type) type {
             rt.scratch.deinit();
             rt.query.deinit();
             rt.live_arena.deinit();
+            rt.form_arena.deinit();
             const gpa = rt.gpa;
             gpa.destroy(rt);
         }
@@ -758,6 +825,7 @@ pub fn Runtime(comptime M: type) type {
                 .{form},
             ));
             rt.app.vtable.edit(rt.app.ptr, fields);
+            rt.edits[indexOf(form)] += 1;
             rt.changed();
             return rt.guard(rt.snapshot());
         }
@@ -1226,6 +1294,7 @@ pub fn Runtime(comptime M: type) type {
                 .stack = rt.stackViews(a),
                 .@"error" = rt.err,
                 .view_model = view_model,
+                .form = if (rt.topForm()) |f| typed.clone(a, f.*) else null,
                 .actions = rt.available(a),
                 .busy = if (rt.waiting()) |w| w.call.op else null,
                 .running = running,
@@ -1285,29 +1354,34 @@ pub fn Runtime(comptime M: type) type {
         }
 
         /// Why an action of the top view can't run now, or null if it can.
-        fn refusal(rt: *const Self, info: *const m.Accepted, live: *const State) ?RejectedReason {
+        fn refusal(rt: *Self, info: *const m.Accepted, live: *const State) ?RejectedReason {
             if (rt.busy(info)) return .busy;
             const frame = rt.top().?;
             const cx: ViewCx = .{ .state = live, .view = frame.view, .params = frame.params };
             if (!M.conditions.when(sourceOf(info), info.place, cx)) return .not_available;
             if (info.def.valid_form) {
-                const form = viewDef(frame.view).form orelse return .form_not_valid;
-                if (!formValid(live, form)) return .form_not_valid;
+                const form = rt.topForm() orelse return .form_not_valid;
+                if (!form.valid) return .form_not_valid;
             }
             return null;
         }
 
-        /// Whether the live state publishes the form as valid. A form it doesn't publish is not.
-        fn formValid(live: *const State, form: m.Index) bool {
-            const names = comptime @typeInfo(M.Form).@"enum".field_names;
-            if (names.len == 0) return false;
-            const forms = present(live.forms) orelse return false;
-            inline for (names, 0..) |name, i| if (i == form) {
-                const published = present(@field(forms, name)) orelse return false;
-                if (comptime !@hasField(@TypeOf(published), "valid")) return false;
-                return present(published.valid) orelse false;
+        /// The form of the top view as the app core's `validate` says it
+        /// now, or null if the top view has none. Asked once, and again
+        /// after `changed`. Valid until then.
+        fn topForm(rt: *Self) ?*const Form {
+            if (comptime form_names.len == 0) return null;
+            const frame = rt.top() orelse return null;
+            const index = viewDef(frame.view).form orelse return null;
+            const form = toEnum(M.Form, index);
+            if (rt.form) |*held| if (held.form() == form) return held;
+            _ = rt.form_arena.reset(.retain_capacity);
+            const checked = rt.app.vtable.validate(rt.form_arena.allocator(), rt.app.ptr, form);
+            const valid = switch (checked) {
+                inline else => |c| c.valid(),
             };
-            return false;
+            rt.form = .{ .valid = valid, .edits = rt.edits[index], .checked = checked };
+            return &rt.form.?;
         }
 
         /// The rejection of a message sent for an older view stack.
@@ -1357,6 +1431,7 @@ pub fn Runtime(comptime M: type) type {
         /// flight changed: the live state is no longer the one held.
         fn changed(rt: *Self) void {
             rt.live = null;
+            rt.form = null;
         }
 
         fn prepareCall(rt: *Self, a: Allocator, call: *const OpCall) Made {
@@ -1500,11 +1575,6 @@ fn toEnum(comptime E: type, i: usize) E {
     // An enum without values has no table entries to name.
     if (comptime @typeInfo(E).@"enum".field_names.len == 0) unreachable;
     return @fromBackingInt(@intCast(i));
-}
-
-/// `x`, or null if it is a `?T` that is null.
-fn present(x: anytype) ?(if (@typeInfo(@TypeOf(x)) == .optional) @typeInfo(@TypeOf(x)).optional.child else @TypeOf(x)) {
-    return x;
 }
 
 /// Whether every case of the tagged union `U` is `void`.

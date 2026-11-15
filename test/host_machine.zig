@@ -4,17 +4,7 @@
 const std = @import("std");
 const uim = @import("uim");
 
-pub const State = struct {
-    forms: ?Forms = null,
-};
-
-pub const Forms = struct {
-    Rename: ?Form = null,
-};
-
-pub const Form = struct {
-    valid: bool,
-};
+pub const State = struct {};
 
 pub const Model = struct {
     last: []const []const u8,
@@ -53,6 +43,7 @@ pub const machine: uim.Machine = .{
     .errors = &.{ .{ .name = .Cancelled, .do = .stay }, .{ .name = .any, .do = .to(.Err) } },
     .error_data = &.{.{ .name = .@"Clipboard.Busy", .type = Subject }},
     .notifications = &.{ .{ .name = .watcher, .type = Watched }, .{ .name = .appActivated, .type = Nothing } },
+    .forms = &.{.{ .name = .Rename, .type = Nothing }},
     .views = &.{
         .{
             .name = .Home,

@@ -62,6 +62,11 @@ const Core = struct {
         c.external += 1;
     }
 
+    /// No view has the form, so it is never asked for.
+    pub fn validate(_: *Core, _: Allocator, comptime form: g.Form) Rt.Checked(form) {
+        unreachable;
+    }
+
     /// The last three outcomes, and how many there were.
     pub fn viewModel(
         c: *Core,
@@ -247,8 +252,6 @@ fn nText(gpa: Allocator, n: ?i64) []const u8 {
 const Recorder = struct {
     gpa: Allocator,
     io: Io,
-    /// Core thread only.
-    buffer: ?abi.EventBuffer(g) = null,
     mutex: Io.Mutex = .init,
     changed: Io.Condition = .init,
     events: std.ArrayList([]const u8) = .empty,
@@ -269,7 +272,6 @@ const Recorder = struct {
             r.gpa.free(e.payload);
         }
         r.effects.deinit(r.gpa);
-        if (r.buffer) |*b| b.deinit();
         r.* = undefined;
     }
 
@@ -279,8 +281,9 @@ const Recorder = struct {
             r.slice_from_callback = null;
             if (host.slice(r.gpa, .rows, 0, 1, null)) |_| {} else |e| r.slice_error = e;
         }
-        if (r.buffer == null) r.buffer = .init(r.gpa);
-        r.addEvent(r.buffer.?.fill(event) catch @panic("out of memory"));
+        const written = abi.writeEvent(g, r.gpa, event) catch @panic("out of memory");
+        defer abi.releaseEvent(written);
+        r.addEvent(written);
     }
 
     fn addEvent(r: *Recorder, event: *const abi.Event) void {
@@ -517,7 +520,7 @@ test "notify and edit are handled in order" {
     defer f.destroy();
     f.host.notify(.{ .watcher = .{} });
     f.host.notify(.{ .watcher = .{} });
-    f.host.edit(.{ .Rename = {} }, null);
+    f.host.edit(.{ .Rename = .{} }, null);
     _ = try f.recorder.next("\"external\":1");
     _ = try f.recorder.next("\"external\":2");
     const rejected = try f.recorder.next("\"type\":\"rejected\"");
@@ -738,17 +741,21 @@ const Project = struct {
 
 const C = abi.Abi(Project);
 
+/// Describes the event and gives it back.
 fn cEvent(ctx: ?*anyopaque, event: *const abi.Event) callconv(.c) void {
     const r: *Recorder = @ptrCast(@alignCast(ctx.?));
+    defer C.release_event(event);
     r.addEvent(event);
 }
 
-fn cEffect(ctx: ?*anyopaque, id: u64, op_id: u32, payload: abi.Shaped, subject: abi.Shaped) callconv(.c) void {
+fn cEffect(ctx: ?*anyopaque, effect: *const abi.Effect) callconv(.c) void {
     const r: *Recorder = @ptrCast(@alignCast(ctx.?));
-    const about: *const Held(types.Subject) = @ptrCast(@alignCast(subject.?));
+    defer C.release_effect(effect);
+    const about: *const Held(types.Subject) = @ptrCast(@alignCast(effect.subject.?));
     expectEqualStrings("/repo", std.mem.span(about.repo.?)) catch @panic("wrong subject");
-    const request: *const Held(types.N) = @ptrCast(@alignCast(payload.?));
-    r.addEffect(id, g.machine.operations[op_id].name, nText(r.gpa, if (request.has_n != 0) request.n else null));
+    const request: *const Held(types.N) = @ptrCast(@alignCast(effect.payload.?));
+    const n: ?i64 = if (request.has_n != 0) request.n else null;
+    r.addEffect(effect.request_id, g.machine.operations[effect.op_id].name, nText(r.gpa, n));
 }
 
 /// The index of an operation of the machine.
@@ -796,13 +803,14 @@ test "the C ABI: a session through the exported functions" {
     try expectEqual(3, rows.items_len);
     const items: [*]const Held(types.Row) = @ptrCast(@alignCast(rows.items.?));
     try expectEqual(.{ 1, 2, 3 }, .{ items[0].n, items[1].n, items[2].n });
-    C.free(core, rows);
+    try expectEqual(@backingInt(g.List.rows), rows.list);
+    C.release_window(rows);
     try expectEqual(null, C.slice(core, 1, @backingInt(g.List.rows), 1, 3));
     try expectEqual(null, C.slice(core, 3, 99, 1, 3));
     const none = C.slice(core, 3, @backingInt(g.List.rows), 1, 0).?;
     try expectEqual(.{ null, 0 }, .{ none.items, none.items_len });
-    C.free(core, none);
-    C.free(core, null);
+    C.release_window(none);
+    C.release_window(null);
 
     C.send(core, 3, saved, act(.home), null);
     C.notify(core, @backingInt(g.NotificationKind.appActivated), null);
@@ -927,13 +935,37 @@ test "the event structs are laid out as C lays them out" {
     try expectEqual(16 + 2 * word, @offsetOf(abi.Shown, "stack_len"));
     try expectEqual(16 + 3 * word, @offsetOf(abi.Shown, "error"));
     try expectEqual(16 + 4 * word, @offsetOf(abi.Shown, "view_model"));
-    try expectEqual(16 + 5 * word, @offsetOf(abi.Shown, "actions"));
-    try expectEqual(16 + 6 * word, @offsetOf(abi.Shown, "actions_len"));
-    try expectEqual(16 + 7 * word, @offsetOf(abi.Shown, "has_busy"));
-    try expectEqual(20 + 7 * word, @offsetOf(abi.Shown, "busy"));
-    try expectEqual(24 + 7 * word, @offsetOf(abi.Shown, "running"));
-    try expectEqual(24 + 8 * word, @offsetOf(abi.Shown, "running_len"));
-    try expectEqual(24 + 9 * word, @sizeOf(abi.Shown));
+    try expectEqual(16 + 5 * word, @offsetOf(abi.Shown, "form"));
+    try expectEqual(16 + 6 * word, @offsetOf(abi.Shown, "actions"));
+    try expectEqual(16 + 7 * word, @offsetOf(abi.Shown, "actions_len"));
+    try expectEqual(16 + 8 * word, @offsetOf(abi.Shown, "has_busy"));
+    try expectEqual(20 + 8 * word, @offsetOf(abi.Shown, "busy"));
+    try expectEqual(24 + 8 * word, @offsetOf(abi.Shown, "running"));
+    try expectEqual(24 + 9 * word, @offsetOf(abi.Shown, "running_len"));
+    try expectEqual(24 + 10 * word, @sizeOf(abi.Shown));
+
+    try expectEqual(
+        .{ 0, 4, 8, 16, 16 + word, 16 + 2 * word, 16 + 3 * word, 16 + 4 * word },
+        .{
+            @offsetOf(abi.Form, "form_id"),    @offsetOf(abi.Form, "valid"),  @offsetOf(abi.Form, "edits"),
+            @offsetOf(abi.Form, "fields"),     @offsetOf(abi.Form, "errors"), @offsetOf(abi.Form, "hints"),
+            @offsetOf(abi.Form, "fields_len"), @sizeOf(abi.Form),
+        },
+    );
+    try expectEqual(
+        .{ 0, 8, 16, 16 + word, 16 + 2 * word },
+        .{
+            @offsetOf(abi.Effect, "request_id"), @offsetOf(abi.Effect, "op_id"), @offsetOf(abi.Effect, "payload"),
+            @offsetOf(abi.Effect, "subject"),    @sizeOf(abi.Effect),
+        },
+    );
+    try expectEqual(
+        .{ 0, word, 2 * word, 3 * word },
+        .{
+            @offsetOf(abi.Window, "list"),      @offsetOf(abi.Window, "items"),
+            @offsetOf(abi.Window, "items_len"), @sizeOf(abi.Window),
+        },
+    );
 
     try expectEqual(0, @offsetOf(abi.Running, "id"));
     try expectEqual(8, @offsetOf(abi.Running, "op"));
@@ -987,8 +1019,6 @@ fn modelOf(shown: *const abi.Shown) *const Held(types.Model) {
 
 test "a shown event as a struct: strings, arrays, and what can be absent" {
     const gpa = std.testing.allocator;
-    var buffer: abi.EventBuffer(g) = .init(gpa);
-    defer buffer.deinit();
 
     const full: Rt.Shown = .{
         .view = .Err,
@@ -1005,8 +1035,10 @@ test "a shown event as a struct: strings, arrays, and what can be absent" {
             inFlight(9, .@"Op.Push", .detached, null, true, false),
         },
         .revision = 12,
+        .form = null,
     };
-    const event = try buffer.fill(.{ .shown = &full });
+    const event = try abi.writeEvent(g, gpa, .{ .shown = &full });
+    defer abi.releaseEvent(event);
     try expectEqual(abi.EventType.shown, event.type);
     try expectEqual(null, event.rejected);
     try expectEqual(null, event.failed);
@@ -1047,7 +1079,7 @@ test "a shown event as a struct: strings, arrays, and what can be absent" {
     try expectEqual(abi.Mode.detached, third.mode);
     try expectEqual(.{ 1, 0 }, .{ third.cancellable, third.cancelling });
 
-    // The same buffer, now with everything absent or empty.
+    // Now with everything absent or empty.
     const bare: Rt.Shown = .{
         .view = .Home,
         .kind = .menu,
@@ -1059,9 +1091,12 @@ test "a shown event as a struct: strings, arrays, and what can be absent" {
         .busy = null,
         .running = &.{},
         .revision = 13,
+        .form = null,
     };
-    const again = try buffer.fill(.{ .shown = &bare });
-    try expectEqual(event, again);
+    const again = try abi.writeEvent(g, gpa, .{ .shown = &bare });
+    defer abi.releaseEvent(again);
+    try expect(event != again);
+    try expectEqual(null, again.shown.?.form);
     try expectEqual(home, again.shown.?.view_id);
     try expectEqual(abi.Kind.menu, again.shown.?.kind);
     try expectEqual(.{ null, 0 }, .{ modelOf(again.shown.?).last, modelOf(again.shown.?).last_len });
@@ -1071,11 +1106,10 @@ test "a shown event as a struct: strings, arrays, and what can be absent" {
 }
 
 test "rejected, finished and failed events as structs" {
-    var buffer: abi.EventBuffer(g) = .init(std.testing.allocator);
-    defer buffer.deinit();
-
+    const gpa = std.testing.allocator;
     const refused: Rt.Rejected = .{ .message = .{ .send = .save }, .reason = .stale, .detail = "sent for revision 1" };
-    const rejected = try buffer.fill(.{ .rejected = refused });
+    const rejected = try abi.writeEvent(g, gpa, .{ .rejected = refused });
+    defer abi.releaseEvent(rejected);
     try expectEqual(abi.EventType.rejected, rejected.type);
     try expectEqual(abi.MessageKind.send, rejected.rejected.?.message);
     try expectEqual(.{ 1, @backingInt(g.Action.save) }, .{ rejected.rejected.?.has_id, rejected.rejected.?.id });
@@ -1084,11 +1118,13 @@ test "rejected, finished and failed events as structs" {
     try expectEqualStrings("sent for revision 1", std.mem.span(rejected.rejected.?.detail));
     try expectEqual(.{ null, null }, .{ rejected.shown, rejected.failed });
 
-    const finished = try buffer.fill(.finished);
+    const finished = try abi.writeEvent(g, gpa, .finished);
+    defer abi.releaseEvent(finished);
     try expectEqual(abi.EventType.finished, finished.type);
     try expectEqual(.{ null, null, null }, .{ finished.shown, finished.rejected, finished.failed });
 
-    const failed = try buffer.fill(.{ .failed = .{ .reason = .no_view, .cause = "no view is open" } });
+    const failed = try abi.writeEvent(g, gpa, .{ .failed = .{ .reason = .no_view, .cause = "no view is open" } });
+    defer abi.releaseEvent(failed);
     try expectEqual(abi.EventType.failed, failed.type);
     try expectEqual(.no_view, failed.failed.?.reason);
     try expectEqualStrings("no view is open", std.mem.span(failed.failed.?.cause));
@@ -1113,26 +1149,38 @@ const sample_shown: Rt.Shown = .{
         inFlight(1, .@"Op.Save", .blocking, .Tick, false, false),
     },
     .revision = 1,
+    .form = null,
 };
 
-test "building an event allocates nothing once the buffer has grown" {
+/// Gives back the events it is handed, on its own thread.
+fn releaseAll(events: []const *const abi.Event) void {
+    for (events) |event| abi.releaseEvent(event);
+}
+
+test "every event is an allocation of its own, which its release frees whole, on any thread" {
     var counting: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
-    var buffer: abi.EventBuffer(g) = .init(counting.allocator());
-    defer buffer.deinit();
-    const events = [_]Rt.Event{
+    const gpa = counting.allocator();
+    const kinds = [_]Rt.Event{
         .{ .shown = &sample_shown },
         .{ .rejected = .{ .message = .{ .send = .save }, .reason = .stale, .detail = "sent for revision 1" } },
         .finished,
         .{ .failed = .{ .reason = .no_view, .cause = "no view is open" } },
     };
-    // The buffer's memory becomes one piece on the fill after it grew.
-    for (0..2) |_| for (events) |event| {
-        _ = try buffer.fill(event);
-    };
-    try expect(counting.allocations > 0);
-    const grown = .{ counting.alloc_index, counting.resize_index, counting.deallocations };
-    for (0..3) |_| for (events) |event| {
-        _ = try buffer.fill(event);
-    };
-    try expectEqual(grown, .{ counting.alloc_index, counting.resize_index, counting.deallocations });
+    var events: [2 * kinds.len]*const abi.Event = undefined;
+    for (&events, 0..) |*event, i| event.* = try abi.writeEvent(g, gpa, kinds[i % kinds.len]);
+    // Each event keeps what it was written with while the others are written.
+    try expectEqualStrings("because", std.mem.span(events[0].shown.?.@"error".?.cause));
+    try expect(events[0] != events[kinds.len]);
+    try expect(counting.allocated_bytes > counting.freed_bytes);
+    // The first half goes back on another thread, the rest here, in another order.
+    const other = try std.Thread.spawn(.{}, releaseAll, .{events[0..kinds.len]});
+    other.join();
+    var i: usize = events.len;
+    while (i > kinds.len) {
+        i -= 1;
+        abi.releaseEvent(events[i]);
+    }
+    try expectEqual(counting.allocated_bytes, counting.freed_bytes);
+    try expectEqual(counting.allocations, counting.deallocations);
+    abi.releaseEvent(null); // nothing to give back
 }

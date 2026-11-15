@@ -47,7 +47,7 @@ pub fn Compiled(comptime d: def.Machine) type {
         pub const Task = EnumOf(namesOf(d.tasks));
         /// Every action name used in the machine: the global ones first.
         pub const Action = EnumOf(action_names);
-        /// The forms: the fields of the struct of the state's `forms`.
+        /// The forms `forms` declares.
         pub const Form = EnumOf(form_names);
         /// The kinds of `notify`.
         pub const NotificationKind = EnumOf(namesOf(d.notifications));
@@ -91,8 +91,8 @@ pub fn Compiled(comptime d: def.Machine) type {
         pub const Subject = d.subject orelse void;
         /// What an operation's request reports progress with.
         pub const Progress = UnionOf(Operation, namesOf(d.operations), fieldTypes(d.operations, "progress"));
-        /// The fields an edit of a form sends.
-        pub const Fields = UnionOf(Form, form_names, form_fields);
+        /// The fields of a form: what an edit sends, and what the app core holds.
+        pub const Fields = UnionOf(Form, form_names, typesOf(d.forms));
         /// A change from outside, with its data.
         pub const Notification = UnionOf(NotificationKind, namesOf(d.notifications), typesOf(d.notifications));
         /// An item of a list.
@@ -123,6 +123,11 @@ pub fn Compiled(comptime d: def.Machine) type {
         pub fn FieldsOf(comptime form: Form) type {
             return @FieldType(Fields, @tagName(form));
         }
+        /// A text or none for each field of `form`, by the field's name: the
+        /// errors or the hints the app core's `validate` says of them.
+        pub fn NotesOf(comptime form: Form) type {
+            return Notes(FieldsOf(form));
+        }
         pub fn NotificationOf(comptime kind: NotificationKind) type {
             return @FieldType(Notification, @tagName(kind));
         }
@@ -136,7 +141,7 @@ pub fn Compiled(comptime d: def.Machine) type {
         /// What is wrong with the machine (check.zig), or null.
         pub const problem: ?[]const u8 = blk: {
             @setEvalBranchQuota(quota);
-            break :blk check.problem(d, &tables, Context, form_names);
+            break :blk check.problem(d, &tables, Context);
         };
 
         const tables: m.Tables = blk: {
@@ -308,30 +313,7 @@ pub fn Compiled(comptime d: def.Machine) type {
             break :blk out;
         };
 
-        /// The struct of the state's `forms`, or null if the state has none.
-        const Forms: ?type = blk: {
-            if (@typeInfo(State) != .@"struct" or !@hasField(State, "forms")) break :blk null;
-            break :blk Bare(@FieldType(State, "forms"));
-        };
-
-        const form_names: []const []const u8 = blk: {
-            const F = Forms orelse break :blk &.{};
-            var out: []const []const u8 = &.{};
-            for (@typeInfo(F).@"struct".field_names) |name| out = out ++ .{name};
-            break :blk out;
-        };
-
-        /// The type of the fields of each form, `void` for one `forms` doesn't list.
-        const form_fields: []const type = blk: {
-            var out: []const type = &.{};
-            for (form_names) |name| {
-                const T = for (d.forms) |f| {
-                    if (std.mem.eql(u8, @tagName(f.name), name)) break f.type;
-                } else void;
-                out = out ++ .{T};
-            }
-            break :blk out;
-        };
+        const form_names = namesOf(d.forms);
 
         /// The payload types, each once, in the order the actions name them.
         const payload_types: []const type = blk: {
@@ -416,7 +398,7 @@ pub fn Compiled(comptime d: def.Machine) type {
                     .kind = v.kind,
                     .global = v.global,
                     .form = if (v.form) |form| indexOf(form_names, @tagName(form)) orelse @compileError(
-                        "views." ++ @tagName(v.name) ++ ": the form \"" ++ @tagName(form) ++ "\" is not a field of the state's forms",
+                        "views." ++ @tagName(v.name) ++ ": the form \"" ++ @tagName(form) ++ "\" is not one of the machine's forms",
                     ) else null,
                     .lists = &view_lists,
                     .requires = if (v.requires) |r| target(r.otherwise, "views." ++ @tagName(v.name) ++ ".requires") else null,
@@ -602,6 +584,17 @@ pub fn ContextOf(comptime sources: []const type) type {
         a.* = .{ .default_value_ptr = @ptrCast(&none) };
     }
     return @Struct(.auto, null, names, types[0..names.len], &attrs);
+}
+
+/// A struct with a `?[]const u8 = null` field for every field of the
+/// struct `F`, in its order: a text or none per field.
+pub fn Notes(comptime F: type) type {
+    const names = @typeInfo(F).@"struct".field_names;
+    const T = ?[]const u8;
+    const none: T = null;
+    const attrs: [names.len]std.lang.Type.Struct.FieldAttributes = @splat(.{ .default_value_ptr = @ptrCast(&none) });
+    const types: [names.len]type = @splat(T);
+    return @Struct(.auto, null, names, &types, &attrs);
 }
 
 /// `F` without its `?`.

@@ -5,7 +5,7 @@
 //! compile error:
 //!
 //! 1. The parts fit: names are defined once, the conditions the machine
-//!    names exist, forms are those of the state, `then` follows an
+//!    names exist, the fields of a form may each be left out, `then` follows an
 //!    operation, a view can be left, and a `requires` leads to a view.
 //! 2. Every view, route and operation can be reached from `start` or a task.
 //! 3. A detached operation doesn't continue with a blocking or detached one,
@@ -20,17 +20,11 @@ const m = @import("machine.zig");
 /// The errors the runtime and the host raise themselves. They carry no data.
 pub const own_errors = [_][]const u8{ "Internal", "Busy", "Superseded", "Cancelled" };
 
-/// The first problem of the machine `d`, whose tables are `tables`, whose
-/// context is the struct `Context` and whose forms are `form_names`; null if
-/// it has none.
-pub fn problem(
-    comptime d: def.Machine,
-    comptime tables: *const m.Tables,
-    comptime Context: type,
-    comptime form_names: []const []const u8,
-) ?[]const u8 {
+/// The first problem of the machine `d`, whose tables are `tables` and whose
+/// context is the struct `Context`; null if it has none.
+pub fn problem(comptime d: def.Machine, comptime tables: *const m.Tables, comptime Context: type) ?[]const u8 {
     const c: Checker(Context) = .{ .d = d, .t = tables };
-    if (c.parts(form_names)) |p| return p;
+    if (c.parts()) |p| return p;
     if (c.reachability()) |p| return p;
     if (c.detached()) |p| return p;
     return c.params();
@@ -52,7 +46,7 @@ fn Checker(comptime Context: type) type {
 
         // ---- 1. the parts ----
 
-        fn parts(comptime c: Self, comptime form_names: []const []const u8) ?[]const u8 {
+        fn parts(comptime c: Self) ?[]const u8 {
             const d = c.d;
             if (d.views.len == 0) return say("views", "a machine needs a view", .{});
             if (@typeInfo(d.state) != .@"struct") return say("state", "the live state must be a struct", .{});
@@ -75,9 +69,11 @@ fn Checker(comptime Context: type) type {
             for (d.error_data) |e| if (contains(&own_errors, @tagName(e.name)))
                 return say("error_data." ++ @tagName(e.name), "the runtime raises this error itself, without data", .{});
             for (d.forms) |f| {
-                if (!contains(form_names, @tagName(f.name)))
-                    return say("forms." ++ @tagName(f.name), "the form is not a field of the state's forms", .{});
-                if (@typeInfo(f.type) != .@"struct") return say("forms." ++ @tagName(f.name), "the fields of a form are a struct", .{});
+                const at = "forms." ++ @tagName(f.name);
+                if (@typeInfo(f.type) != .@"struct") return say(at, "the fields of a form are a struct", .{});
+                const s = @typeInfo(f.type).@"struct";
+                for (s.field_names, s.field_types) |name, F| if (@typeInfo(F) != .optional)
+                    return say(at ++ "." ++ name, "a field of a form is ?T, so that an edit can leave it out", .{});
             }
 
             if (c.actions("global", d.global, false, true)) |p| return p;

@@ -53,7 +53,10 @@ pub const Machine = struct {
     other_errors: []const Name = &.{},
     /// The type of the data of each kind of `notify`.
     notifications: []const Typed = &.{},
-    /// The type of the fields an edit of each form sends, a struct.
+    /// The forms, each with the type of its fields: a struct whose every
+    /// field is `?T`. An edit sends some of them; the app core holds them
+    /// all. The library holds the rest of a form: whether it is valid, an
+    /// error and a hint per field, and how many edits it has had.
     forms: []const Typed = &.{},
     /// The type of what a request acts on: one for the whole machine. An
     /// operation with `subject = true` names one with each request.
@@ -99,7 +102,7 @@ pub const View = struct {
     kind: Kind,
     /// Also accepts the machine's `global` actions.
     global: bool = false,
-    /// A form id: a field of the struct of the state's `forms`.
+    /// The name of one of the machine's `forms`.
     form: ?Name = null,
     /// The type of the params the view holds, a struct.
     params: ?type = null,

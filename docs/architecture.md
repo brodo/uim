@@ -93,7 +93,8 @@ IO**, such as a periodic sync, is a *task* (§7.1).
 
 **Form edits** go through `edit(form, fields)`, which the runtime checks against the type the
 machine declares for the form's fields and hands to the app core (`App.edit`, §4). They are not
-actions: they change the model and re-validate it, and the shell re-renders.
+actions: they change the model, the runtime asks the app core's `validate` for the form again
+and counts the edit, and the shell renders the form the next `Shown` carries.
 
 ## 3. Executors and routing
 
@@ -126,6 +127,11 @@ reads it, or if it must survive a restart**. Everything else is visual and stays
     type for each view model, so the compiler checks what the app core builds. Each `Shown`
     event also carries `actions`, the available actions, so shells enable controls without
     evaluating any rules.
+- The values of a form
+  - Owner: core. The app core keeps them, presets them and may set them; its `validate` hook
+    returns them with an error and a hint per field. The runtime keeps what `validate` said of
+    the form of the top view, decides from it whether the form is valid, counts its edits and
+    sends it with each `Shown` ([format](ui-machine-format.md), section 8)
 
 ## 5. Testing
 
@@ -158,8 +164,10 @@ reads it, or if it must survive a restart**. Everything else is visual and stays
   - Zig: `test/host_test.zig`
 - C header
   - What: The C struct of every kind of field; the header declares every struct with the layout,
-    and every view and operation with the number, the core uses; a session through the header
-  - Uses: `uim-gen` on a small machine; the header as a C compiler reads it (`translate-c`)
+    and every id with the number, the core uses; a session through the header's typed functions;
+    an event that outlives the core
+  - Uses: `uim-gen` on a small machine; the header as a C compiler reads it (`translate-c`), and a
+    shell in C and one in C++ compiled on it with every warning an error (`test/header/`)
   - Zig: `test/typed_test.zig`
 - Typed executors
   - What: The Zig types of a machine's executors; typed executors through a host
@@ -256,12 +264,12 @@ Many events don't answer a shell call. A background sync finishes, an upload rep
 file watcher reports a change. So the core delivers events through a **callback** instead of
 return values:
 
-- **Where it runs.** The callback runs on the core thread. Each shell copies the event into its
-  own types, because the event is valid only during the callback (§6.5), and immediately hands
-  the copy to its UI thread: `DispatchQueue.main.async` on macOS, `DispatcherQueue.TryEnqueue` in
-  WinUI 3, `GLib.Idle.add` in GTK.
+- **Where it runs.** The callback runs on the core thread. The event is the shell's until it
+  releases it (§6.5), so the shell hands the event itself to its UI thread:
+  `DispatchQueue.main.async` on macOS, `DispatcherQueue.TryEnqueue` in WinUI 3, `GLib.Idle.add`
+  in GTK. The UI thread reads its C structs and releases it when it draws a newer one.
 - **Dropping events.** `Shown` events are complete snapshots, so a shell that falls behind may
-  drop all but the newest. It must not drop shell-effect requests.
+  drop, and release, all but the newest. It must not drop shell-effect requests.
 - **Stale messages.** A shell acts on the last `Shown` it rendered, and the core may be ahead of
   it. Every `Shown` carries a `revision` that changes whenever the view stack changes. The shell
   passes it back with `app_send`, `app_edit` and `app_slice`. A message sent for an older view
@@ -315,9 +323,9 @@ and timers. `abi.exportAll(Project, "app")` exports them under a prefix, here `a
 is compiled into the core, so the shell doesn't pass it.
 
 The shells get the ABI as one C header, which `uim-gen --prefix=app` writes from the machine
-and its Zig types at build time. It declares the functions, the event structs, a constant for every view, operation
-and error, and a struct for every type a value of the ABI uses. These
-are its parts that are the same for every machine:
+and its Zig types at build time. It declares the functions, the event structs, an id type for
+every kind of id, a struct for every type a value of the ABI uses, and typed `static inline`
+functions for the machine at hand. These are its parts that are the same for every machine:
 
 ```c
 typedef struct app_event {
@@ -329,20 +337,33 @@ typedef struct app_event {
 
 typedef struct app_shown {
     uint64_t revision;
-    uint32_t view_id;              // an APP_VIEW_ constant; it says what `params` and `view_model` point to
+    app_view_id view_id;           // which view; app_shown_<View> reads `view_model` as its struct
     app_kind kind;                 // APP_KIND_MAIN, _DIALOG, _FOLDOUT, _POPOVER, _MENU
-    const void *params;
-    const uint32_t *stack;         // the APP_VIEW_ constants of the open views, the top one last
+    const void *params;            // app_params_<View> reads them
+    const app_view_id *stack;      // the open views, the top one last
     size_t stack_len;
     const app_error_info *error;   // {error_id, cause} of the error that led to this view, or NULL
     const void *view_model;
-    const uint32_t *actions;       // the APP_ACTION_ constants of the available actions
+    const app_form *form;          // the form of the top view, or NULL
+    const app_action_id *actions;  // the available actions
     size_t actions_len;
     uint8_t has_busy;              // whether the machine waits for a blocking operation
-    uint32_t busy;                 // its APP_OP_ constant, if `has_busy`
+    app_op_id busy;                // which, if `has_busy`
     const app_running *running;    // {id, op, has_task, task, mode, cancellable, cancelling} each
     size_t running_len;
 } app_shown;
+
+// The form of the top view: app_form_<Form> reads `fields` as its struct; `errors` and `hints`
+// hold one text per field, NULL for none, by the APP_FIELD_<Form>_<field> constants.
+typedef struct app_form {
+    app_form_id form_id;
+    uint8_t valid;
+    uint64_t edits;                // the edits of this form the core has applied
+    const void *fields;
+    const char *const *errors;
+    const char *const *hints;
+    size_t fields_len;
+} app_form;
 
 // `message` is an APP_MESSAGE_ constant: which function was refused. `id` is what it was about:
 // an action, a form, a notification kind, a task or a request. `reason` is an APP_REJECTED_
@@ -351,11 +372,19 @@ typedef struct app_rejected {
     app_message message; uint8_t has_id; uint64_t id;
     app_rejected_reason reason; const char *detail;
 } app_rejected;
-typedef struct app_failed { app_failed_reason reason; const char *cause; } app_failed; // an APP_FAILED_ constant
+typedef struct app_failed { app_failed_reason reason; const char *cause; } app_failed;
+
+// A shell effect to run: app_effect_<Op> reads `payload` as its struct.
+typedef struct app_effect {
+    uint64_t request_id;
+    app_op_id op_id;
+    const void *payload;
+    const void *subject;           // app_effect_subject reads it
+} app_effect;
 
 // The outcome of a shell effect.
 typedef struct app_op_error {
-    uint32_t error_id;             // an APP_ERROR_ constant: selects the error route, says what `data` points to
+    app_error_id error_id;         // selects the error route, says what `data` points to
     const char *cause;             // NULL is the empty string
     const void *data;              // not read for an error without data
 } app_op_error;
@@ -364,14 +393,12 @@ typedef struct app_outcome {
     const void *result;            // if `error` is NULL
 } app_outcome;
 
-// A window of a long list, from app_slice: `items_len` items of the list, one after another.
-typedef struct app_window { const void *items; size_t items_len; } app_window;
+// A window of a long list, from app_slice: `items_len` items of the list `list`, one after
+// another; app_items_<list> reads them.
+typedef struct app_window { app_list_id list; const void *items; size_t items_len; } app_window;
 
 typedef void (*app_event_fn)(void *ctx, const app_event *event);
-typedef void (*app_effect_fn)(void *ctx, uint64_t request_id,       // a shell effect to run, e.g.
-                              uint32_t op_id,                       // APP_OP_Op_CopyToClipboard;
-                              const void *payload,                  // it says what this and
-                              const void *subject);                 // what it acts on (§7.1) point to
+typedef void (*app_effect_fn)(void *ctx, const app_effect *effect);
 
 app_core *app_create(app_event_fn on_event, app_effect_fn on_effect, void *ctx);  // NULL if it fails
 void      app_destroy(app_core *);  // stops every thread; not from inside a callback
@@ -379,129 +406,110 @@ void      app_destroy(app_core *);  // stops every thread; not from inside a cal
 // Messages: queued for the core thread; they return immediately. Outcomes arrive via on_event.
 void app_start (app_core *);
 // `revision` and `view_id` are those of the shown event the user acted on; a stale message is
-// refused (§6.3). `action` is an APP_ACTION_ constant. `view_id` and `action` say what
-// `payload` points to.
-void app_send  (app_core *, uint64_t revision, uint32_t view_id, uint32_t action,
+// refused (§6.3). `view_id` and `action` say what `payload` points to.
+void app_send  (app_core *, uint64_t revision, app_view_id view_id, app_action_id action,
                 const void *payload);
-void app_edit  (app_core *, uint64_t revision, uint32_t form,         // an APP_FORM_ constant; it
-                const void *fields);                                   // says what `fields` points to
-// `op_id` is the one the effect callback was passed; it says what `outcome->result` points to.
-void app_resolve(app_core *, uint64_t request_id, uint32_t op_id, const app_outcome *outcome);
+void app_edit  (app_core *, uint64_t revision, app_form_id form, const void *fields);
+// `op_id` is the one of the effect; it says what `outcome->result` points to.
+void app_resolve(app_core *, uint64_t request_id, app_op_id op_id, const app_outcome *outcome);
 void app_cancel(app_core *, uint64_t request_id);
-void app_notify(app_core *, uint32_t kind, const void *data);        // an APP_NOTIFICATION_ constant;
-                                                                       // it says what `data` points to
+void app_notify(app_core *, app_notification_id kind, const void *data);
 
 // Queries: answered by the core thread from memory (never IO). Call from the UI thread, not from a callback.
-app_window *app_slice(app_core *, uint64_t revision, uint32_t list,     // a window of a long list of
-                      uint32_t offset, uint32_t limit);                 // the view shown at `revision`,
-                                                                        // by its APP_LIST_ constant;
+app_window *app_slice(app_core *, uint64_t revision, app_list_id list,  // a window of a long list of
+                      uint32_t offset, uint32_t limit);                 // the view shown at `revision`;
                                                                         // NULL if the revision is stale
                                                                         // or the view has no such list
-void app_free(app_core *, app_window *);                                // frees what app_slice returned
+
+// What the shell gives back, from any thread, also after app_destroy.
+void app_release_event(const app_event *);
+void app_release_effect(const app_effect *);
+void app_release_window(const app_window *);
 ```
 
 And these come from the machine, here for a view `NoteContextMenu` whose params are a `NoteId`
 and whose view model is a `Menu`, an action `notes.item.select` with the same payload, an
-operation `Op.CopyToClipboard` whose `request` is a `ClipboardText` and whose `subject` is a
-`NoteId`, without a `result`, an error `Sync.Conflict` whose data is a `NoteId`, a list `notes` of
-`NotesView` of `NoteInfo`s, the notification kind `watcher` with a `NotebookStatus` and the form
-`RenameNote` with `RenameFields`:
+operation `Op.CopyToClipboard` whose `request` is a `ClipboardText`, without a `result`, an
+error `Sync.Conflict` whose data is a `NoteId`, a list `notes` of `NotesView` of `NoteInfo`s,
+the notification kind `watcher` with a `NotebookStatus` and the form `RenameNote` with
+`RenameFields`:
 
 ```c
-enum {
+typedef enum app_view_id {
     APP_VIEW_NotesView = 0,          /* params: NULL; view model: app_NotesModel */
     APP_VIEW_NoteContextMenu = 1,    /* params: app_NoteId; view model: app_Menu */
     …
-};
-/* The names of the views by their id, for logging. Every kind of id has such a table. */
-static const char *const app_view_names[] = { "NotesView", "NoteContextMenu", … };
-enum {
-    APP_OP_Op_CopyToClipboard = 0,   /* payload: app_ClipboardText; subject: app_NoteId; result: NULL */
-    …
-};
-enum {
-    APP_ERROR_Internal = 0,          /* data: NULL */
-    APP_ERROR_Sync_Conflict = 4,     /* data: app_NoteId */
-    …
-};
-/* The actions: `action` of app_send, and the `actions` of app_shown. */
-enum {
-    APP_ACTION_notes_item_select = 0,
-    …
-};
-/* The forms: `form` of app_edit, and what its `fields` point to. */
-enum {
-    APP_FORM_RenameNote = 0,         /* fields: app_RenameFields */
-};
-/* The notification kinds: `kind` of app_notify, and what its `data` points to. */
-enum {
-    APP_NOTIFICATION_watcher = 0,    /* data: app_NotebookStatus */
-};
-/* The lists: `list` of app_slice. */
-enum {
-    APP_LIST_notes = 0,
-};
-/* The lists of app_slice, by view, and what their items are:
- *   NotesView "notes": app_NoteInfo */
-/* The payloads of app_send, by view and action, and what they point to:
- *   NotesView "notes.item.select": app_NoteId */
+} app_view_id;
+/* So for app_op_id (APP_OP_Op_CopyToClipboard, …), app_error_id (APP_ERROR_Sync_Conflict, …),
+ * app_action_id (APP_ACTION_notes_item_select, …), app_form_id, app_notification_id,
+ * app_list_id and app_task_id. A kind without ids is a uint32_t. */
+enum { APP_FIELD_RenameNote_title = 0, … };  /* the index of each field in app_form */
 
 typedef struct app_NoteId app_NoteId;
-typedef struct app_ClipboardText app_ClipboardText;
+struct app_NoteId { const char *id; };
+…
 
-struct app_NoteId {
-    const char *id;
-};
-struct app_ClipboardText { const char *text; };
+static inline const app_Menu *app_shown_NoteContextMenu(const app_event *event);  /* NULL for another view */
+static inline const app_NoteId *app_params_NoteContextMenu(const app_event *event);
+static inline const app_RenameFields *app_form_RenameNote(const app_event *event);
+static inline const app_ClipboardText *app_effect_Op_CopyToClipboard(const app_effect *effect);
+static inline const app_NoteInfo *app_items_notes(const app_window *window);
+static inline void app_send_notes_item_select(app_core *, uint64_t revision, app_view_id view_id,
+                                              const app_NoteId *payload);
+static inline void app_edit_RenameNote_title(app_core *, uint64_t revision, const char *value);
+static inline void app_notify_watcher(app_core *, const app_NotebookStatus *data);
+static inline const char *app_view_name(app_view_id id);   /* and one per kind of id, for logging */
 ```
 
 - **Layout.** A string is UTF-8 and ends with a zero byte. An array is a pointer `x` and a count
   `x_len`; the pointer must not be read when the count is 0. What can be absent is a `NULL`
-  pointer. An enum is a `uint32_t`, a flag a `uint8_t` that is 0 or 1.
+  pointer. An enum and an id are C enums, as wide as a `uint32_t`; a flag is a `uint8_t` that
+  is 0 or 1.
 - **Events** are an `app_event`: `shown`, `rejected`, `finished` or `failed`.
-- **Why a message was refused** is the `reason` of `app_rejected`, a `uint32_t` with an
-  `APP_REJECTED_` constant per reason: `NOT_RUNNING`, `ALREADY_STARTED`, `STALE`, `BUSY`,
+- **Why a message was refused** is the `reason` of `app_rejected`, an `app_rejected_reason`
+  with an `APP_REJECTED_` constant per reason: `NOT_RUNNING`, `ALREADY_STARTED`, `STALE`, `BUSY`,
   `NO_SUCH_ACTION`, `NOT_AVAILABLE`, `FORM_NOT_VALID`, `WRONG_PAYLOAD`, `NO_FORM`,
   `UNKNOWN_REQUEST`, `NOT_CANCELLABLE`, `ALREADY_RUNNING` and `UNREADABLE`. A shell drops a
   `STALE` one without a word and treats the others as it sees fit; most are its own bugs. The
   `detail` beside it is text for logs.
 - **Values with a type.** Every value that crosses has a type in the machine (ADR 0017): the
-  params and the view model of a view, the items of its lists, the payload of an action, the
-  payload of an effect (the operation's `request`), its subject and its result, the data of an
-  error whose name the machine's `error_data` declares, the data of a notification and the fields
-  of a form. Each crosses as a `const void *`. What it points to is fixed per view, list, action,
-  operation, error name, notification kind and form, and the header says it next to each
-  `APP_VIEW_`, `APP_OP_`, `APP_ERROR_`, `APP_NOTIFICATION_` and `APP_FORM_` constant and in its
-  lists of the lists and the payloads by view:
+  params and the view model of a view, the fields of its form, the items of its lists, the
+  payload of an action, the payload of an effect (the operation's `request`), its subject and
+  its result, the data of an error whose name the machine's `error_data` declares and the data
+  of a notification. In the structs of the ABI each is a `const void *`:
   - a struct, if the type is a struct with fields
   - a `uint32_t`, the index of the case, if the type is an enum
   - `NULL` without a type, or for a struct without fields, since there is nothing to pass
+
+  A shell doesn't cast one by an id. The header's typed functions read each as its struct, or
+  `NULL` for a value of another view, form, operation or list: `app_shown_<View>`,
+  `app_params_<View>`, `app_form_<Form>`, `app_effect_<Op>`, `app_effect_subject` and
+  `app_items_<list>`. And they pass each as its struct: `app_send_<action>` with the action's
+  payload (an action that takes payloads of several types, or none in some views, has
+  `app_send_<action>_<Type>` per type and `app_send_<action>` without), `app_edit_<Form>_<field>`
+  with one field's value, `app_resolve_<Op>` with a result and `app_notify_<kind>` with the
+  data (ADR 0046). They are `static inline` over the exported functions, which stay public:
+  every machine exports the same symbols.
 - **Ids.** A function names a view, an operation, an action, a form, a notification kind and a
-  list by its id, a `uint32_t` constant of the header: its index in the machine (ADR 0034). An
-  id out of range refuses the message. Events carry ids too: the view, the stack and the
-  actions of a shown event, the operation it is `busy` with, and the operation and the task of
-  a request in flight. For logging, the header has a table of the names of each kind of id:
-  `app_view_names`, `app_op_names`, `app_action_names`, `app_form_names`,
-  `app_notification_names`, `app_list_names` and `app_task_names`. A
-  shell reads `params` and `view_model` by the `view_id` of the event, and an effect's `payload`
-  and `subject` by its `op_id`. The id of the notification kind says what `app_notify`'s data
-  is, the id of the form what `app_edit`'s fields are, and the list and the view shown at the
-  revision what the items of `app_slice` are. It
-  passes the `view_id` back with `app_send`, where it and the action select the payload's
-  type, and the `op_id` back with `app_resolve`, where it selects the result's type. An error's
-  `error_id` is the index of the error among the errors of the machine; it selects the error route
-  and the type of the error's `data`. The `view_id` of
-  `app_send` is not compared with the top view: the revision already refuses a message sent for
-  another view stack, and the runtime a payload of another type than the action's. A request resolved with an unknown `op_id`, without
-  an outcome, with an `error_id` that isn't the one of the error's name, or with a result or data
-  the core can't read fails as `Internal`.
+  list by its id: its index in the machine (ADR 0034). Each kind has a C enum of its own,
+  `app_view_id`, `app_op_id`, `app_error_id`, `app_action_id`, `app_form_id`,
+  `app_notification_id`, `app_list_id` and `app_task_id`, and so do the enums of the machine's
+  types. C++ refuses an id of another kind, Swift imports each as a type of its own, and a C
+  compiler warns on a mix. An id out of range refuses the message. Events carry ids too: the
+  view, the stack and the actions of a shown event, its form, the operation it is `busy` with,
+  and the operation and the task of a request in flight. `app_<kind>_name(id)` names an id, for
+  logging. The `view_id` of `app_send` is not compared with the top view: the revision already
+  refuses a message sent for another view stack, and the runtime a payload of another type than
+  the action's. A request resolved with an unknown `op_id`, without an outcome, with an
+  `error_id` that isn't the one of the error's name, or with a result or data the core can't
+  read fails as `Internal`.
 - **Structs from types.** Every struct a value of the ABI has gets a C struct, built from the
   Zig type:
   - a field is a field of the C struct, in the order of the type; a struct is held by value
   - `[]const u8` is a `const char *`, `bool` a `uint8_t`, `f32` a `float`, `f64` a `double`
   - an int keeps its width: an `i32` is an `int32_t`, a `u64` a `uint64_t`
-  - an enum is a `uint32_t`, the index of the case, with a constant `<PREFIX>_<type>_<case>`
-    for each case
+  - an enum is the C enum `<prefix>_<type>`, the index of the case, with a constant
+    `<PREFIX>_<type>_<case>` for each case
   - `[]const T` is a pointer `x` and a `size_t x_len`; its items are strings, numbers, bools,
     enums or structs
   - `?T` has a `uint8_t has_x` in front of it. With `has_x` 0 the value is absent, and `x` must
@@ -518,13 +526,15 @@ struct app_ClipboardText { const char *text; };
   or case name that can't be part of a C identifier becomes `_`. Two things that need the same
   C name don't compile, and neither does a field of a declared struct that is called as a word
   C reserves.
-- **Memory.** What a callback is passed, and everything that points to, is valid only during the
-  callback; the shell copies what it keeps. What a function is passed, and everything that points
-  to, is copied before the function returns. The window `app_slice` returns, and everything it
-  points to, belongs to the shell until it calls `app_free`.
-- **Out of the core.** The core thread writes each event, and each effect's payload and subject,
-  into an arena it keeps and reuses (`abi.EventBuffer`), so a callback allocates nothing once it
-  has grown. `cabi.write` makes the C struct of a Zig value.
+- **Memory.** An event and an effect a callback is passed, and the window `app_slice` returns,
+  are each one allocation with everything they point to, and belong to the shell until it gives
+  them back with `app_release_event`, `app_release_effect` or `app_release_window`: from any
+  thread, also after `app_destroy`, since they hold nothing of the core. `app_destroy` frees
+  none of them; one never released is a leak, which a test's checking allocator reports. What a
+  function is passed, and everything that points to, is copied before the function returns.
+- **Out of the core.** The core thread writes each event, and each effect, into an arena of its
+  own (`abi.writeEvent`), which the release frees. `cabi.write` makes the C struct of a Zig
+  value.
 - **Into the core.** What a function is passed is copied into the memory of its message before
   the function returns: `cabi.read` makes the Zig value of a C struct. It checks what a C struct
   can hold and its type can't: a string that is `NULL` or not UTF-8, an array that is `NULL`
@@ -537,8 +547,8 @@ struct app_ClipboardText { const char *text; };
   types the machine names (ADR 0017).
 - **Inside the core** a value has one owner (ADR 0030). A request in flight owns one copy of the
   context and the payload of its action, and the job of its executor a copy of its payload and
-  its subject. An open view owns its params; an event points
-  at them, and a view that closes is freed when the next message begins. The items of a window
+  its subject. An open view owns its params; the runtime's `Shown` points at them, and a view
+  that closes is freed when the next message begins. An event of the ABI holds a copy. The items of a window
   are built once, in the memory of the caller of `slice`, and converted once.
 
 Several things stay inside the core and have no ABI functions:

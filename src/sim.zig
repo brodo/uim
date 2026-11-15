@@ -1059,13 +1059,15 @@ pub fn Simulation(comptime M: type) type {
                 }
 
                 if (has_forms) {
-                    const live = sim.liveState();
-                    for (0..depth) |i| {
-                        const frame = sim.rt.frameAt(i);
-                        const form: M.Form = @fromBackingInt(@intCast(viewOf(frame.view).form orelse continue));
-                        if (!published(live, form))
-                            try problems.add("{t} is open, but its form {t} is not published", .{ frame.view, form });
-                    }
+                    const has_form = viewOf(shown.view).form != null;
+                    if (has_form != (shown.form != null))
+                        try problems.add("the event of {t} carries a form that is not the view's", .{shown.view});
+                    if (shown.form) |form| if (!form.valid) for (viewOf(shown.view).accepts) |info| {
+                        const action: M.Action = @fromBackingInt(@intCast(info.def.action));
+                        const invalid = "{t} is available though its form {t} is not valid";
+                        if (info.def.valid_form and contains(shown.actions, action))
+                            try problems.add(invalid, .{ action, form.form() });
+                    };
                 }
 
                 for (shown.running) |running| {
@@ -1235,21 +1237,6 @@ pub fn Simulation(comptime M: type) type {
 
         fn contains(list: []const M.Action, item: M.Action) bool {
             return std.mem.indexOfScalar(M.Action, list, item) != null;
-        }
-
-        /// Does the live state hold the form, under `forms`?
-        fn published(live: Rt.State, form: M.Form) bool {
-            if (!@hasField(Rt.State, "forms")) return false;
-            const Forms = @FieldType(Rt.State, "forms");
-            const forms = if (@typeInfo(Forms) == .optional) live.forms orelse return false else live.forms;
-            switch (form) {
-                inline else => |f| {
-                    const name = @tagName(f);
-                    if (!@hasField(@TypeOf(forms), name)) return false;
-                    const held = @field(forms, name);
-                    return if (@typeInfo(@TypeOf(held)) == .optional) held != null else true;
-                },
-            }
         }
     };
 }

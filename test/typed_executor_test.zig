@@ -115,6 +115,10 @@ const Core = struct {
     ) g.ViewModelOf(view) {
         return .{};
     }
+
+    pub fn validate(_: *Core, _: Allocator, comptime form: g.Form) Rt.Checked(form) {
+        return .{ .fields = .{} };
+    }
 };
 
 /// The views shown, as text, for the test thread: `<view>`, or

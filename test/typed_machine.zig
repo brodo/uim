@@ -5,13 +5,7 @@
 const std = @import("std");
 const uim = @import("uim");
 
-pub const State = struct {
-    forms: ?Forms = null,
-};
-
-pub const Forms = struct {
-    Rename: ?Form = null,
-};
+pub const State = struct {};
 
 pub const Path = struct {
     path: []const u8,
@@ -54,10 +48,6 @@ pub const Pace = enum { fast, slow };
 
 pub const Model = struct {
     last: ?[]const u8 = null,
-};
-
-pub const Form = struct {
-    valid: bool,
 };
 
 pub const Sure = struct {

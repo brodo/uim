@@ -39,7 +39,7 @@ fn World(comptime M: type) type {
         const Failure = union(enum) { op_error: R.OpError, crash };
 
         a: Allocator,
-        live: M.State = .{ .ok = true, .forms = .{} },
+        live: M.State = .{ .ok = true },
         pure: []const M.Operation = &.{},
         /// "Op.A {json}" for a result, "Op.A null" for none, "Op.A Name" for an error.
         applied: std.ArrayList([]const u8) = .empty,
@@ -47,6 +47,13 @@ fn World(comptime M: type) type {
         closed: std.ArrayList(M.View) = .empty,
         /// "F {json}" for the fields of each edit.
         edits: std.ArrayList([]const u8) = .empty,
+        /// The `name` of the form F, as the edits left it.
+        form_name: ?[]const u8 = null,
+        /// What `validate` says of the field `name`.
+        form_error: ?[]const u8 = null,
+        form_hint: ?[]const u8 = null,
+        /// How often `validate` was asked.
+        validated: usize = 0,
         /// What `onProgress` got, as JSON text.
         progress: std.ArrayList([]const u8) = .empty,
         /// Operations the executor ran, with the params of their call.
@@ -143,6 +150,16 @@ fn World(comptime M: type) type {
 
         pub fn edit(w: *Self, comptime form: M.Form, fields: M.FieldsOf(form)) void {
             must(w.edits.append(w.a, must(w.a.print("{t} {s}", .{ form, json(w.a, fields) }))));
+            if (fields.name) |name| w.form_name = must(w.a.dupe(u8, name));
+        }
+
+        pub fn validate(w: *Self, _: Allocator, comptime form: M.Form) R.Checked(form) {
+            w.validated += 1;
+            return .{
+                .fields = .{ .name = w.form_name },
+                .errors = .{ .name = w.form_error },
+                .hints = .{ .name = w.form_hint },
+            };
         }
 
         pub fn onOpen(w: *Self, comptime view: M.View, _: M.ViewParamsOf(view)) void {
@@ -514,7 +531,6 @@ test "params reach the opened view and operations" {
     const ev = try Act.shown(s.hsend(.withParams, .{ .X = .{ .x = "1" } }));
     try expectEqualStrings("squash", ev.params.D.mode.?);
     try expectEqualStrings("1", ev.params.D.x.?);
-    s.world.live.forms.F = .{ .valid = true };
     _ = s.hsend(.submit, .none);
     // the operation takes only what it declares
     const call = s.world.calls.items[s.world.calls.items.len - 1];
@@ -563,13 +579,57 @@ test "the validForm gate" {
     const s = try Act.create();
     defer s.destroy();
     _ = s.hstart();
-    _ = s.hsend(.withParams, .{ .X = .{} });
-    // a form the state doesn't publish counts as invalid
+    s.world.form_error = "Required";
+    const ev = try Act.shown(s.hsend(.withParams, .{ .X = .{} }));
+    try expect(!ev.form.?.valid);
+    try expectEqual(null, std.mem.findScalar(rt_actions.Action, ev.actions, .submit));
     try expectEqual(.form_not_valid, (try Act.rejected(s.hsend(.submit, .none))).reason);
-    s.world.live.forms.F = .{ .valid = false };
-    try expect(!s.rt.isAvailable(.submit));
-    s.world.live.forms.F = .{ .valid = true };
+    // A hint doesn't make a form invalid.
+    s.world.form_error = null;
+    s.world.form_hint = "Will be trimmed";
+    try expect(s.rt.isAvailable(.submit));
     try expectEqual(.Home, (try Act.shown(s.hsend(.submit, .none))).view);
+}
+
+test "the form of the top view comes with the event: its fields, its notes, whether it is valid and its edits" {
+    const s = try Revisions.create();
+    defer s.destroy();
+    const home = try Revisions.shown(s.rt.start());
+    try expectEqual(null, home.form); // Home has no form
+    const home_revision = home.revision;
+    s.world.form_hint = "a hint";
+    const ask = try Revisions.shown(s.send(.open, .none));
+    const ask_revision = ask.revision;
+    const opened = ask.form.?;
+    try expectEqual(.F, opened.form());
+    try expect(opened.valid);
+    try expectEqual(0, opened.edits);
+    try expectEqual(null, opened.checked.F.fields.name);
+    try expectEqualStrings("a hint", opened.checked.F.hints.name.?);
+    s.world.form_error = "Taken";
+    const edited = (try Revisions.shown(s.rt.edit(.{ .F = .{ .name = "x" } }, ask_revision))).form.?;
+    try expectEqual(1, edited.edits);
+    try expectEqualStrings("x", edited.checked.F.fields.name.?);
+    try expectEqualStrings("Taken", edited.checked.F.errors.name.?);
+    try expect(!edited.valid);
+    // A refused edit is not counted.
+    _ = s.rt.edit(.{ .F = .{ .name = "y" } }, home_revision);
+    try expectEqual(2, (try Revisions.shown(s.rt.edit(.{ .F = .{} }, ask_revision))).form.?.edits);
+}
+
+test "validate is asked when a form opens, after an edit and when the model may have changed, once each" {
+    const s = try Revisions.create();
+    defer s.destroy();
+    _ = s.rt.start();
+    try expectEqual(0, s.world.validated); // no form is open
+    const ask = try Revisions.shown(s.send(.open, .none));
+    try expectEqual(1, s.world.validated);
+    _ = s.rt.availableActions(); // the model didn't change
+    try expectEqual(1, s.world.validated);
+    _ = s.rt.edit(.{ .F = .{ .name = "x" } }, ask.revision);
+    try expectEqual(2, s.world.validated);
+    _ = s.notify(.{ .ok = false }); // the facts the rules read may have changed
+    try expectEqual(3, s.world.validated);
 }
 
 test "the call of a submit carries the form of its view, and no other call does" {
@@ -578,7 +638,6 @@ test "the call of a submit carries the form of its view, and no other call does"
     _ = s.hstart();
     _ = s.hsend(.g, .none); // sent in a view without a form
     _ = s.hsend(.withParams, .{ .X = .{} });
-    s.world.live.forms.F = .{ .valid = true };
     _ = s.hsend(.submit, .none);
     try expectStrings(&.{ "Op.A -", "Op.A F" }, s.world.submitted.items);
 }
@@ -1289,6 +1348,7 @@ const Seen = struct {
 
     fn onEvent(ctx: ?*anyopaque, event: *const uim.abi.Event) callconv(.c) void {
         const seen: *Seen = @ptrCast(@alignCast(ctx.?));
+        defer uim.abi.releaseEvent(event);
         if (event.type == .shown) _ = seen.shown.fetchAdd(1, .monotonic);
         if (event.type == .finished) seen.finished.set(seen.io);
     }

@@ -162,24 +162,35 @@ fn shownWith(path: []const u8) Rt.Shown {
         .busy = null,
         .running = &.{},
         .revision = 2,
+        .form = .{ .valid = false, .edits = 3, .checked = .{ .Rename = .{
+            .fields = .{ .name = "a.txt", .keep = true },
+            .errors = .{ .name = "Taken" },
+            .hints = .{ .keep = "It stays" },
+        } } },
     };
 }
 
-test "an event with params as a struct allocates nothing once the buffer has grown" {
-    const shown = shownWith("some/long/path/to/a/file");
-    var counting: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
-    var buffer: abi.EventBuffer(g) = .init(counting.allocator());
-    defer buffer.deinit();
-    // The buffer's memory becomes one piece on the fill after it grew.
-    for (0..2) |_| _ = try buffer.fill(.{ .shown = &shown });
-    const grown = .{ counting.alloc_index, counting.resize_index, counting.deallocations };
-    for (0..3) |_| {
-        const event = try buffer.fill(.{ .shown = &shown });
-        try expectEqual(1, event.shown.?.view_id);
-        const params: *const Held(t.Path) = @ptrCast(@alignCast(event.shown.?.params.?));
-        try expectEqualStrings("some/long/path/to/a/file", std.mem.span(params.path.?));
-    }
-    try expectEqual(grown, .{ counting.alloc_index, counting.resize_index, counting.deallocations });
+test "an event holds copies of its params and its form, and the typed functions read them" {
+    var path = "some/long/path/to/a/file".*;
+    const shown = shownWith(&path);
+    const event = try abi.writeEvent(g, std.testing.allocator, .{ .shown = &shown });
+    defer abi.releaseEvent(event);
+    @memset(&path, 'x');
+    const c: *const h.t_event = @ptrCast(event);
+    try expectEqualStrings("some/long/path/to/a/file", std.mem.span(h.t_params_Detail(c).*.path));
+    try expect(h.t_params_Detail(null) == null);
+    try expect(h.t_shown_Home(c) == null); // the event is one of Detail
+    try expect(h.t_shown_Detail(c) != null);
+    const form: *const h.t_form = c.shown.*.form;
+    try expectEqual(@as(c_uint, h.T_FORM_Rename), form.form_id);
+    try expectEqual(.{ 0, 3, 2 }, .{ form.valid, form.edits, form.fields_len });
+    try expectEqualStrings("Taken", std.mem.span(form.errors[h.T_FIELD_Rename_name]));
+    try expect(form.errors[h.T_FIELD_Rename_keep] == null);
+    try expect(form.hints[h.T_FIELD_Rename_name] == null);
+    try expectEqualStrings("It stays", std.mem.span(form.hints[h.T_FIELD_Rename_keep]));
+    const fields = h.t_form_Rename(c);
+    try expectEqualStrings("a.txt", std.mem.span(fields.*.name));
+    try expectEqual(.{ 1, 1 }, .{ fields.*.has_keep, fields.*.keep });
 }
 
 // ---- the header ----
@@ -206,6 +217,12 @@ test "the header lays out every struct as Zig does" {
     try expectEqual(12, declared);
     try expectSameLayout(abi.Event, h.t_event);
     try expectSameLayout(abi.Shown, h.t_shown);
+    try expectSameLayout(abi.Form, h.t_form);
+    try expectSameLayout(abi.Effect, h.t_effect);
+    try expectSameLayout(abi.Window, h.t_window);
+    // An id and an enum are C enums as wide as the uint32_t the core writes.
+    const ids = .{ h.t_view_id, h.t_op_id, h.t_error_id, h.t_action_id, h.t_form_id, h.t_list_id, h.t_Speed, h.t_kind };
+    inline for (ids) |id| try expectEqual(4, @sizeOf(id));
     try expectSameLayout(abi.ErrorInfo, h.t_error_info);
     try expectSameLayout(abi.Running, h.t_running);
     try expectSameLayout(abi.Rejected, h.t_rejected);
@@ -250,14 +267,17 @@ test "the header numbers views, operations and enums as the machine does" {
     try expectEqual(@backingInt(abi.Mode.concurrent), h.T_MODE_CONCURRENT);
     try expectEqual(@backingInt(g.Error.@"Pick.Conflict"), h.T_ERROR_Pick_Conflict);
     try expectEqual(@backingInt(g.Error.Internal), h.T_ERROR_Internal);
-    try expectEqualStrings("Pick.Odd", std.mem.span(h.t_error_names[h.T_ERROR_Pick_Odd]));
+    try expectEqualStrings("Pick.Odd", std.mem.span(h.t_error_name(h.T_ERROR_Pick_Odd)));
     // The names of the ids, for logging.
-    try expectEqualStrings("Detail", std.mem.span(h.t_view_names[h.T_VIEW_Detail]));
-    try expectEqualStrings("Op.Loose", std.mem.span(h.t_op_names[h.T_OP_Op_Loose]));
-    try expectEqualStrings("pick", std.mem.span(h.t_action_names[h.T_ACTION_pick]));
-    try expectEqualStrings("Rename", std.mem.span(h.t_form_names[h.T_FORM_Rename]));
-    try expectEqualStrings("linked", std.mem.span(h.t_notification_names[h.T_NOTIFICATION_linked]));
-    try expectEqualStrings("items", std.mem.span(h.t_list_names[h.T_LIST_items]));
+    try expectEqualStrings("Detail", std.mem.span(h.t_view_name(h.T_VIEW_Detail)));
+    try expectEqualStrings("Op.Loose", std.mem.span(h.t_op_name(h.T_OP_Op_Loose)));
+    try expectEqualStrings("pick", std.mem.span(h.t_action_name(h.T_ACTION_pick)));
+    try expectEqualStrings("Rename", std.mem.span(h.t_form_name(h.T_FORM_Rename)));
+    try expectEqualStrings("linked", std.mem.span(h.t_notification_name(h.T_NOTIFICATION_linked)));
+    try expectEqualStrings("items", std.mem.span(h.t_list_name(h.T_LIST_items)));
+    try expect(h.t_view_name(99) == null);
+    try expect(h.t_task_name(0) == null); // the machine has no tasks
+    try expectEqual(.{ 0, 1 }, .{ h.T_FIELD_Rename_name, h.T_FIELD_Rename_keep });
     inline for (abi.function_names) |name| try expect(@hasDecl(h, "t_" ++ name));
 }
 
@@ -268,6 +288,8 @@ test "the header numbers views, operations and enums as the machine does" {
 const Core = struct {
     arena: Allocator,
     last: ?[]const u8 = null,
+    /// The fields of the form Rename, as the edits left them.
+    rename: t.RenameFields = .{},
 
     pub fn state(_: *Core, _: Allocator, _: []const Rt.Running) t.State {
         return .{};
@@ -335,6 +357,17 @@ const Core = struct {
 
     pub fn edit(c: *Core, comptime form: g.Form, fields: g.FieldsOf(form)) void {
         c.keep(fields);
+        uim.typed.merge(&c.rename, uim.typed.clone(c.arena, fields));
+    }
+
+    /// A name is required; keeping it gets a hint.
+    pub fn validate(c: *Core, _: Allocator, comptime form: g.Form) Rt.Checked(form) {
+        const blank = c.rename.name == null or c.rename.name.?.len == 0;
+        return .{
+            .fields = c.rename,
+            .errors = .{ .name = if (blank) "Required" else null },
+            .hints = .{ .keep = if (c.rename.keep orelse false) "It stays" else null },
+        };
     }
 };
 
@@ -425,41 +458,36 @@ const Log = struct {
 
     fn onEvent(ctx: ?*anyopaque, event: [*c]const h.t_event) callconv(.c) void {
         const log: *Log = @ptrCast(@alignCast(ctx.?));
+        // The event is the shell's: it is read here and given back.
+        defer h.t_release_event(event);
         var out: Io.Writer.Allocating = .init(log.gpa);
         describeEvent(&out.writer, event) catch @panic("out of memory");
         log.add(&out, null);
     }
 
-    fn onEffect(
-        ctx: ?*anyopaque,
-        request_id: u64,
-        op_id: u32,
-        payload: ?*const anyopaque,
-        subject: ?*const anyopaque,
-    ) callconv(.c) void {
+    fn onEffect(ctx: ?*anyopaque, effect: [*c]const h.t_effect) callconv(.c) void {
         const log: *Log = @ptrCast(@alignCast(ctx.?));
+        defer h.t_release_effect(effect);
         var out: Io.Writer.Allocating = .init(log.gpa);
         const w = &out.writer;
         (blk: {
-            w.print("effect {s} subject=", .{h.t_op_names[op_id]}) catch |e| break :blk e;
-            if (op_id == h.T_OP_Op_Pick) {
-                const path: *const h.t_Path = @ptrCast(@alignCast(subject.?));
+            w.print("effect {s} subject=", .{h.t_op_name(effect.*.op_id)}) catch |e| break :blk e;
+            if (@as(?*const h.t_Path, h.t_effect_subject(effect))) |path| {
                 w.print("(path={s}) ", .{path.path}) catch |e| break :blk e;
-            } else w.writeAll(if (subject == null) "NULL " else "? ") catch |e| break :blk e;
-            switch (op_id) {
-                h.T_OP_Op_Pick => describePick(w, @ptrCast(@alignCast(payload.?))) catch |e| break :blk e,
-                h.T_OP_Op_Loose => {
-                    const loose: *const h.t_Loose = @ptrCast(@alignCast(payload.?));
-                    w.print("value={s}", .{loose.value}) catch |e| break :blk e;
-                    if (loose.has_labels != 0) for (loose.labels[0..loose.labels_len]) |label| {
-                        w.print(" {s}:{s}", .{ label.key, label.value }) catch |e| break :blk e;
-                    };
-                },
-                h.T_OP_Op_Plain => w.writeAll(if (payload == null) "NULL" else "?") catch |e| break :blk e,
-                else => @panic("an operation the machine doesn't have"),
-            }
+            } else w.writeAll("NULL ") catch |e| break :blk e;
+            // The typed functions read the payload of their operation, and nothing for another.
+            if (@as(?*const h.t_Pick, h.t_effect_Op_Pick(effect))) |pick| {
+                describePick(w, pick) catch |e| break :blk e;
+            } else if (@as(?*const h.t_Loose, h.t_effect_Op_Loose(effect))) |loose| {
+                w.print("value={s}", .{loose.value}) catch |e| break :blk e;
+                if (loose.has_labels != 0) for (loose.labels[0..loose.labels_len]) |label| {
+                    w.print(" {s}:{s}", .{ label.key, label.value }) catch |e| break :blk e;
+                };
+            } else if (effect.*.op_id == h.T_OP_Op_Plain) {
+                w.writeAll(if (effect.*.payload == null) "NULL" else "?") catch |e| break :blk e;
+            } else @panic("an operation the machine doesn't have");
         }) catch @panic("out of memory");
-        log.add(&out, request_id);
+        log.add(&out, effect.*.request_id);
     }
 };
 
@@ -468,31 +496,50 @@ fn describeEvent(w: *Io.Writer, event: *const h.t_event) Io.Writer.Error!void {
         h.T_EVENT_SHOWN => {
             const shown: *const h.t_shown = event.shown;
             try w.print("shown {s} revision={d} busy={s} params=", .{
-                h.t_view_names[shown.view_id],
+                h.t_view_name(shown.view_id),
                 shown.revision,
-                if (shown.has_busy != 0) std.mem.span(h.t_op_names[shown.busy]) else "-",
+                if (shown.has_busy != 0) std.mem.span(h.t_op_name(shown.busy)) else "-",
             });
-            switch (shown.view_id) {
-                h.T_VIEW_Detail => {
-                    const params: *const h.t_Path = @ptrCast(@alignCast(shown.params.?));
-                    try w.print("(path={s})", .{params.path});
-                },
-                h.T_VIEW_Home, h.T_VIEW_Err => try w.writeAll(if (shown.params == null) "NULL" else "?"),
-                else => @panic("a view the machine doesn't have"),
-            }
-            if (shown.@"error") |e| try w.print(" error={s}:{s}", .{ h.t_error_names[e.*.error_id], e.*.cause });
-            // Every view's view model is a Model.
-            const model: *const h.t_Model = @ptrCast(@alignCast(shown.view_model.?));
+            if (@as(?*const h.t_Path, h.t_params_Detail(event))) |params| {
+                try w.print("(path={s})", .{params.path});
+            } else try w.writeAll(if (shown.params == null) "NULL" else "?");
+            if (shown.@"error") |e| try w.print(" error={s}:{s}", .{ h.t_error_name(e.*.error_id), e.*.cause });
+            // Every view's view model is a Model; one function reads it per view.
+            const model: *const h.t_Model = h.t_shown_Home(event) orelse h.t_shown_Detail(event) orelse
+                h.t_shown_Err(event) orelse @panic("a view the machine doesn't have");
             try w.print(" model={s}", .{if (model.has_last != 0) std.mem.span(model.last) else "null"});
+            if (@as(?*const h.t_form, shown.form)) |form| {
+                const fields: *const h.t_RenameFields = h.t_form_Rename(event) orelse @panic("not the form Rename");
+                try w.print(" form={s} valid={d} edits={d} name={s} keep={d}", .{
+                    h.t_form_name(form.form_id),
+                    form.valid,
+                    form.edits,
+                    if (fields.has_name != 0) std.mem.span(fields.name) else "-",
+                    fields.keep,
+                });
+                for (0..form.fields_len) |i| {
+                    if (form.errors[i] != null) try w.print(" error[{d}]={s}", .{ i, form.errors[i] });
+                    if (form.hints[i] != null) try w.print(" hint[{d}]={s}", .{ i, form.hints[i] });
+                }
+            }
         },
         h.T_EVENT_REJECTED => {
             const r = event.rejected.*;
             const known = r.has_id != 0;
             try w.writeAll("rejected ");
             switch (r.message) {
-                h.T_MESSAGE_SEND => try w.print("{s}", .{if (known) std.mem.span(h.t_action_names[r.id]) else "send"}),
-                h.T_MESSAGE_EDIT => if (known) try w.print("edit:{s}", .{h.t_form_names[r.id]}) else try w.writeAll("edit"),
-                h.T_MESSAGE_NOTIFY => if (known) try w.print("notify:{s}", .{h.t_notification_names[r.id]}) else try w.writeAll("notify"),
+                h.T_MESSAGE_SEND => if (known)
+                    try w.print("{s}", .{h.t_action_name(@intCast(r.id))})
+                else
+                    try w.writeAll("send"),
+                h.T_MESSAGE_EDIT => if (known)
+                    try w.print("edit:{s}", .{h.t_form_name(@intCast(r.id))})
+                else
+                    try w.writeAll("edit"),
+                h.T_MESSAGE_NOTIFY => if (known)
+                    try w.print("notify:{s}", .{h.t_notification_name(@intCast(r.id))})
+                else
+                    try w.writeAll("notify"),
                 else => try w.print("message {d}", .{r.message}),
             }
             const reason: uim.runtime.RejectedReason = @fromBackingInt(r.reason);
@@ -548,14 +595,18 @@ test "a session through the C header: structs in, structs out" {
     // is copied before the call returns.
     const path = try gpa.dupeSentinel(u8, "docs/a b.md", 0);
     var open: h.t_Path = .{ .path = path.ptr };
-    h.t_send(core, 1, h.T_VIEW_Home, h.T_ACTION_open, &open);
+    h.t_send_open(core, 1, h.T_VIEW_Home, &open);
     @memset(path, 'x');
     gpa.free(path);
     open.path = null;
-    try expectEqualStrings("shown Detail revision=2 busy=- params=(path=docs/a b.md) model=null", try log.next());
+    try expectEqualStrings(
+        "shown Detail revision=2 busy=- params=(path=docs/a b.md) model=null " ++
+            "form=Rename valid=0 edits=0 name=- keep=0 error[0]=Required",
+        try log.next(),
+    );
 
-    // The same action has another payload in this view.
-    h.t_send(core, 2, h.T_VIEW_Detail, h.T_ACTION_pick, &h.t_Sure{ .sure = 1 });
+    // The same action has another payload in this view, and a send of its own for it.
+    h.t_send_pick_Sure(core, 2, h.T_VIEW_Detail, &h.t_Sure{ .sure = 1 });
     try expectEqualStrings("shown Home revision=3 busy=- params=NULL model=null", try log.next());
 
     // Every kind of field, on its way to the shell as the payload of an effect.
@@ -587,7 +638,7 @@ test "a session through the C header: structs in, structs out" {
     pick.has_modes = 1;
     pick.modes = &modes;
     pick.modes_len = modes.len;
-    h.t_send(core, 3, h.T_VIEW_Home, h.T_ACTION_pick, &pick);
+    h.t_send_pick_Pick(core, 3, h.T_VIEW_Home, &pick);
     try expectEqualStrings(
         "effect Op.Pick subject=(path=here) count=3 ratio=0.5 flag=1 mode=2 note=hi items=[a #x #y size=7][b] " ++
             "where=4,here sizes=1,-2, modes=1,0,",
@@ -604,7 +655,7 @@ test "a session through the C header: structs in, structs out" {
         .has_mode = 1,
         .mode = h.T_Pace_slow,
     };
-    h.t_resolve(core, log.request, h.T_OP_Op_Pick, &h.t_outcome{ .@"error" = null, .result = &result });
+    h.t_resolve_Op_Pick(core, log.request, &result);
     try expectEqualStrings(
         "shown Home revision=3 busy=- params=NULL " ++
             "model={\"items\":[{\"name\":\"c\",\"tags\":[\"x\"]}],\"total\":12,\"mode\":\"slow\"}",
@@ -661,16 +712,16 @@ test "a session through the C header: structs in, structs out" {
     // A map, and a result that holds itself.
     const labels = [_]h.t_Label{ .{ .key = "a", .value = "1" }, .{ .key = "b", .value = "2" } };
     const loose: h.t_Loose = .{ .value = "thing", .has_labels = 1, .labels = &labels, .labels_len = labels.len };
-    h.t_send(core, 7, h.T_VIEW_Home, h.T_ACTION_loose, &loose);
+    h.t_send_loose(core, 7, h.T_VIEW_Home, &loose);
     try expectEqualStrings("effect Op.Loose subject=NULL value=thing a:1 b:2", try log.next());
     _ = try log.next();
     const leaves = [_]h.t_Tree{std.mem.zeroes(h.t_Tree)};
     const tree: h.t_Tree = .{ .has_children = 1, .children = &leaves, .children_len = leaves.len };
-    h.t_resolve(core, log.request, h.T_OP_Op_Loose, &h.t_outcome{ .@"error" = null, .result = &tree });
+    h.t_resolve_Op_Loose(core, log.request, &tree);
     try expectEqualStrings("shown Home revision=7 busy=- params=NULL model={\"children\":[{}]}", try log.next());
 
     // No type: nothing to send, and nothing to resolve with.
-    h.t_send(core, 7, h.T_VIEW_Home, h.T_ACTION_plain, null);
+    h.t_send_plain(core, 7, h.T_VIEW_Home);
     try expectEqualStrings("effect Op.Plain subject=NULL NULL", try log.next());
     _ = try log.next();
     h.t_resolve(core, log.request, h.T_OP_Op_Plain, &h.t_outcome{ .@"error" = null, .result = null });
@@ -692,7 +743,7 @@ test "a session through the C header: structs in, structs out" {
     pick.has_modes = 1;
     pick.modes = &modes;
     pick.modes_len = modes.len;
-    h.t_send(core, 7, h.T_VIEW_Home, h.T_ACTION_run, &pick);
+    h.t_send_run(core, 7, h.T_VIEW_Home, &pick);
     try expectEqualStrings("shown Home revision=7 busy=Op.Run params=NULL model=null", try log.next());
     try expectEqualStrings(
         "shown Home revision=7 busy=- params=NULL model={\"count\":2,\"mode\":\"slow\",\"note\":\"run\"," ++
@@ -760,7 +811,7 @@ test "a session through the C header: structs in, structs out" {
         revision += 2;
     }
 
-    h.t_send(core, revision, h.T_VIEW_Home, h.T_ACTION_quit, null);
+    h.t_send_quit(core, revision, h.T_VIEW_Home);
     try expectEqualStrings("finished", try log.next());
 }
 
@@ -775,9 +826,10 @@ test "a view model, the items of a list, a notification and the fields of a form
 
     // A window of items, as structs one after another.
     const window: *h.t_window = h.t_slice(core, 1, h.T_LIST_items, 3, 2);
-    defer h.t_free(core, window);
+    defer h.t_release_window(window);
     try expectEqual(2, window.items_len);
-    const items: [*]const h.t_Item = @ptrCast(@alignCast(window.items.?));
+    try expectEqual(@as(c_uint, h.T_LIST_items), window.list);
+    const items: [*]const h.t_Item = h.t_items_items(window);
     try expectEqualStrings("item3", std.mem.span(items[0].name));
     try expectEqual(0, items[0].has_size);
     try expectEqualStrings("t", std.mem.span(items[0].tags[0]));
@@ -785,12 +837,13 @@ test "a view model, the items of a list, a notification and the fields of a form
     try expectEqual(.{ 1, 4 }, .{ items[1].has_size, items[1].size });
     const empty: *h.t_window = h.t_slice(core, 1, h.T_LIST_items, 0, 0);
     try expectEqual(.{ 0, null }, .{ empty.items_len, empty.items });
-    h.t_free(core, empty);
+    h.t_release_window(empty);
+    h.t_release_window(null);
     try expect(h.t_slice(core, 1, 99, 0, 1) == null);
     try expect(h.t_slice(core, 9, h.T_LIST_items, 0, 1) == null); // stale
 
     // The data of a notification, as the struct of its kind.
-    h.t_notify(core, h.T_NOTIFICATION_moved, &h.t_Path{ .path = "b.txt" });
+    h.t_notify_moved(core, &h.t_Path{ .path = "b.txt" });
     try expectEqualStrings("shown Home revision=1 busy=- params=NULL model={\"path\":\"b.txt\"}", try log.next());
     h.t_notify(core, h.T_NOTIFICATION_moved, &h.t_Path{ .path = null });
     try expectEqualStrings("rejected notify:moved: unreadable: Path.path is NULL", try log.next());
@@ -801,19 +854,70 @@ test "a view model, the items of a list, a notification and the fields of a form
 
     // A struct that holds itself points to the next one, or to nothing.
     const tail: h.t_Chain = .{ .name = "b", .next = null };
-    h.t_notify(core, h.T_NOTIFICATION_linked, &h.t_Chain{ .name = "a", .next = &tail });
+    h.t_notify_linked(core, &h.t_Chain{ .name = "a", .next = &tail });
     try expectEqualStrings(
         "shown Home revision=1 busy=- params=NULL model={\"name\":\"a\",\"next\":{\"name\":\"b\"}}",
         try log.next(),
     );
 
-    // The fields of an edit, as the struct of the form.
-    h.t_send(core, 1, h.T_VIEW_Home, h.T_ACTION_open, &h.t_Path{ .path = "a" });
-    _ = try log.next();
-    h.t_edit(core, 2, h.T_FORM_Rename, &h.t_RenameFields{ .has_name = 1, .name = "c.txt", .has_keep = 0, .keep = 0 });
-    try expectEqualStrings("shown Detail revision=2 busy=- params=(path=a) model={\"name\":\"c.txt\"}", try log.next());
-    h.t_edit(core, 2, h.T_FORM_Rename, &h.t_RenameFields{ .has_name = 0, .name = null, .has_keep = 1, .keep = 1 });
-    try expectEqualStrings("shown Detail revision=2 busy=- params=(path=a) model={\"keep\":true}", try log.next());
+    // The form of the view comes with the event: what the app core holds, whether it is
+    // valid, how many edits it had, and an error and a hint per field.
+    h.t_send_open(core, 1, h.T_VIEW_Home, &h.t_Path{ .path = "a" });
+    try expectEqualStrings(
+        "shown Detail revision=2 busy=- params=(path=a) model={\"name\":\"a\",\"next\":{\"name\":\"b\"}} " ++
+            "form=Rename valid=0 edits=0 name=- keep=0 error[0]=Required",
+        try log.next(),
+    );
+    // An edit of one field, as the struct of the form with that field present.
+    h.t_edit_Rename_name(core, 2, "c.txt");
+    try expectEqualStrings(
+        "shown Detail revision=2 busy=- params=(path=a) model={\"name\":\"c.txt\"} " ++
+            "form=Rename valid=1 edits=1 name=c.txt keep=0",
+        try log.next(),
+    );
+    h.t_edit_Rename_keep(core, 2, 1);
+    try expectEqualStrings(
+        "shown Detail revision=2 busy=- params=(path=a) model={\"keep\":true} " ++
+            "form=Rename valid=1 edits=2 name=c.txt keep=1 hint[1]=It stays",
+        try log.next(),
+    );
+    // A refused edit is not counted.
+    h.t_edit_Rename_keep(core, 1, 0);
+    try expectEqualStrings("rejected edit:Rename: stale: sent for revision 1, now at 2", try log.next());
     h.t_edit(core, 2, 99, null);
     try expectEqualStrings("rejected edit: unreadable: the machine has no such form", try log.next());
+    h.t_edit_Rename_name(core, 2, "");
+    try expectEqualStrings(
+        "shown Detail revision=2 busy=- params=(path=a) model={\"name\":\"\"} " ++
+            "form=Rename valid=0 edits=3 name= keep=1 error[0]=Required hint[1]=It stays",
+        try log.next(),
+    );
+}
+
+/// Keeps the first event it is handed, and gives back the others.
+const Keeper = struct {
+    io: Io,
+    kept: ?*const h.t_event = null,
+    got: Io.Event = .unset,
+
+    fn onEvent(ctx: ?*anyopaque, event: [*c]const h.t_event) callconv(.c) void {
+        const keeper: *Keeper = @ptrCast(@alignCast(ctx.?));
+        if (keeper.kept != null) return h.t_release_event(event);
+        keeper.kept = event;
+        keeper.got.set(keeper.io);
+    }
+};
+
+test "an event the shell keeps outlives the core, until the shell releases it" {
+    var keeper: Keeper = .{ .io = std.testing.io };
+    const core = h.t_create(Keeper.onEvent, null, &keeper).?;
+    h.t_start(core);
+    try keeper.got.waitTimeout(keeper.io, .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } });
+    h.t_destroy(core);
+    // The core is gone; the event holds nothing of it. The checking allocator of the
+    // tests reports an event that is never released.
+    const event = keeper.kept.?;
+    try expect(h.t_shown_Home(event) != null);
+    try expectEqual(@as(u64, 1), event.shown.*.revision);
+    h.t_release_event(event);
 }

@@ -6,15 +6,6 @@ const uim = @import("uim");
 
 pub const State = struct {
     ok: bool,
-    forms: Forms,
-};
-
-pub const Forms = struct {
-    F: ?Form = null,
-};
-
-pub const Form = struct {
-    valid: bool,
 };
 
 pub const FFields = struct {
