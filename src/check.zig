@@ -20,7 +20,8 @@
 //!
 //! `reaching` finds, by following targets the same way, which actions can
 //! lead to each operation. `appCore` says which hook an app core lacks for
-//! a machine, such as `step` for a machine with effects.
+//! a machine, such as `step` for a machine with effects, and which reading
+//! hook takes a pointer it can write through.
 
 const std = @import("std");
 const def = @import("def.zig");
@@ -36,7 +37,9 @@ const step_answers = [_][]const u8{ "done", "fail" };
 /// null: the hooks `Runtime(M).App.of` needs. `state` always; `prepare` if an
 /// operation has a request type; `step` if the machine has effects;
 /// `viewModel` if a view has a view model type; `validate` if it has forms;
-/// and `subject` if an operation has a subject.
+/// and `subject` if an operation has a subject. A reading hook
+/// (`reading_hooks`) whose first parameter is a pointer it can write through
+/// is refused too.
 pub fn appCore(comptime T: type, comptime M: type) ?[]const u8 {
     const name = @typeName(T);
     if (!@hasDecl(T, "state")) return name ++ " has no `state` hook";
@@ -51,8 +54,23 @@ pub fn appCore(comptime T: type, comptime M: type) ?[]const u8 {
     if (!@hasDecl(T, "subject")) for (M.definition.operations) |o| {
         if (o.subject) return name ++ " has no `subject` hook for " ++ @tagName(o.name);
     };
+    for (reading_hooks) |hook| {
+        if (!@hasDecl(T, hook)) continue;
+        const info = @typeInfo(@TypeOf(@field(T, hook)));
+        if (info != .@"fn" or info.@"fn".param_types.len == 0) continue;
+        const First = info.@"fn".param_types[0] orelse continue;
+        const writes = switch (@typeInfo(First)) {
+            .pointer => |p| !p.attrs.@"const",
+            else => false,
+        };
+        if (writes) return name ++ "." ++ hook ++ " must take *const " ++ name ++ ": it only reads";
+    }
     return null;
 }
+
+/// The hooks that only read the model. The runtime calls them on a
+/// `*const` app core, so they take `*const T` or `T` by value.
+const reading_hooks = [_][]const u8{ "state", "viewModel", "validate", "doing", "slice", "subject" };
 
 /// Whether every case of the tagged union `U` is `void`.
 fn allVoid(comptime U: type) bool {

@@ -58,7 +58,7 @@ fn Core(comptime M: type) type {
 
         // ---- the app core ----
 
-        pub fn state(c: *Self, _: Allocator, _: []const Rt.Running) M.State {
+        pub fn state(c: *const Self, _: Allocator, _: []const Rt.Running) M.State {
             return .{ .ok = c.ok };
         }
 
@@ -110,7 +110,7 @@ fn Core(comptime M: type) type {
             if (comptime M.formOf(view) != null) c.forms.close(.F);
         }
 
-        pub fn validate(c: *Self, _: Allocator, comptime form: M.Form) Rt.Checked(form) {
+        pub fn validate(c: *const Self, _: Allocator, comptime form: M.Form) Rt.Checked(form) {
             const fields = c.forms.get(form).?; // the form of the top view is open
             const title = fields.title orelse "";
             return .{ .fields = fields, .errors = .{ .title = if (title.len == 0) "Required" else null } };
@@ -432,11 +432,11 @@ const Tallies = struct {
 
     count: i128 = 0,
 
-    pub fn state(_: *Tallies, _: Allocator, _: []const Rt.Running) U.M.State {
+    pub fn state(_: *const Tallies, _: Allocator, _: []const Rt.Running) U.M.State {
         return .{ .ok = true };
     }
 
-    pub fn viewModel(t: *Tallies, _: Allocator, comptime _: U.M.View, _: void, _: []const Rt.Running) U.Tally {
+    pub fn viewModel(t: *const Tallies, _: Allocator, comptime _: U.M.View, _: void, _: []const Rt.Running) U.Tally {
         return .{ .count = t.count };
     }
 
@@ -508,7 +508,7 @@ const Folders = struct {
         gpa.destroy(f);
     }
 
-    pub fn state(_: *Folders, _: Allocator, _: []const Rt.Running) F.State {
+    pub fn state(_: *const Folders, _: Allocator, _: []const Rt.Running) F.State {
         return .{ .ok = true };
     }
 
@@ -516,7 +516,7 @@ const Folders = struct {
         return .{ .request = if (op == .@"Op.Save") .{ .note = "n", .paths = &.{"a.txt"} } else {} };
     }
 
-    pub fn subject(_: *Folders, _: Allocator, comptime op: F.Operation, call: Rt.Call(op)) F.Subject {
+    pub fn subject(_: *const Folders, _: Allocator, comptime op: F.Operation, call: Rt.Call(op)) F.Subject {
         const target = switch (call.action) {
             inline else => |payload| payload,
         };

@@ -357,7 +357,7 @@ const Core = struct {
     /// The fields of the form Rename while its view is open, as the edits left them.
     forms: uim.FormStore(g),
 
-    pub fn state(_: *Core, _: Allocator, _: []const Rt.Running) t.State {
+    pub fn state(_: *const Core, _: Allocator, _: []const Rt.Running) t.State {
         return .{};
     }
 
@@ -414,19 +414,19 @@ const Core = struct {
     }
 
     /// Op.Pick acts on a path; the other operations have no subject.
-    pub fn subject(_: *Core, _: Allocator, comptime op: g.Operation, _: Rt.Call(op)) g.Subject {
+    pub fn subject(_: *const Core, _: Allocator, comptime op: g.Operation, _: Rt.Call(op)) g.Subject {
         return .{ .path = "here" };
     }
 
     /// What a call is doing: its operation, what it acts on if it has a subject, and its step.
-    pub fn doing(_: *Core, a: Allocator, comptime op: g.Operation, call: Rt.Call(op)) []const u8 {
+    pub fn doing(_: *const Core, a: Allocator, comptime op: g.Operation, call: Rt.Call(op)) []const u8 {
         const step_name = if (call.step) |s| @tagName(std.meta.activeTag(s)) else "waiting";
         const subject_of = call.subject orelse return uim.must(a.print("doing {t}, {s}", .{ op, step_name }));
         return uim.must(a.print("doing {t} for {s}, {s}", .{ op, subject_of.path, step_name }));
     }
 
     pub fn viewModel(
-        c: *Core,
+        c: *const Core,
         _: Allocator,
         comptime view: g.View,
         _: g.ViewParamsOf(view),
@@ -437,7 +437,7 @@ const Core = struct {
 
     /// The items `item<n>` from `offset` on, each with the tag `t`.
     pub fn slice(
-        _: *Core,
+        _: *const Core,
         a: Allocator,
         comptime view: g.View,
         comptime list: g.List,
@@ -472,7 +472,7 @@ const Core = struct {
     }
 
     /// A name is required; keeping it gets a hint.
-    pub fn validate(c: *Core, _: Allocator, comptime form: g.Form) Rt.Checked(form) {
+    pub fn validate(c: *const Core, _: Allocator, comptime form: g.Form) Rt.Checked(form) {
         const rename = c.forms.get(form).?; // asked for the form of the top view, which is open
         const blank = rename.name == null or rename.name.?.len == 0;
         return .{

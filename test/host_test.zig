@@ -26,7 +26,7 @@ const Core = struct {
     progress: i64 = 0,
     external: i64 = 0,
 
-    pub fn state(_: *Core, _: Allocator, _: []const Rt.Running) types.State {
+    pub fn state(_: *const Core, _: Allocator, _: []const Rt.Running) types.State {
         return .{};
     }
 
@@ -39,7 +39,7 @@ const Core = struct {
 
     /// A repository of its own for each operation, so that the calls of one operation run one at a time
     /// and those of two run beside each other.
-    pub fn subject(_: *Core, _: Allocator, comptime op: g.Operation, _: Rt.Call(op)) g.Subject {
+    pub fn subject(_: *const Core, _: Allocator, comptime op: g.Operation, _: Rt.Call(op)) g.Subject {
         return .{ .repo = "/repo/" ++ @tagName(op) };
     }
 
@@ -78,13 +78,13 @@ const Core = struct {
     }
 
     /// No view has the form, so it is never asked for.
-    pub fn validate(_: *Core, _: Allocator, comptime form: g.Form) Rt.Checked(form) {
+    pub fn validate(_: *const Core, _: Allocator, comptime form: g.Form) Rt.Checked(form) {
         unreachable;
     }
 
     /// The last three outcomes, and how many there were.
     pub fn viewModel(
-        c: *Core,
+        c: *const Core,
         a: Allocator,
         comptime view: g.View,
         _: g.ViewParamsOf(view),
@@ -100,7 +100,7 @@ const Core = struct {
     }
 
     pub fn slice(
-        _: *Core,
+        _: *const Core,
         a: Allocator,
         comptime view: g.View,
         comptime list: g.List,

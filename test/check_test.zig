@@ -327,6 +327,44 @@ test "an app core has the hooks its machine needs, and `step` for one with effec
     );
 }
 
+test "a reading hook takes a const app core or one by value, and a hook that changes the model takes `*T`" {
+    const run = comptime home(&.{.{ .name = .run, .do = .to(.@"Op.Run") }});
+    const M = uim.Compiled(machineOf(&.{run}, &.{.{ .name = .@"Op.Run", .then = .stay }}));
+    const Const = struct {
+        pub fn state(_: *const @This()) void {}
+        pub fn viewModel(_: *const @This()) void {}
+        pub fn validate(_: *const @This()) void {}
+        pub fn doing(_: *const @This()) void {}
+        pub fn slice(_: *const @This()) void {}
+        pub fn subject(_: *const @This()) void {}
+        pub fn step(_: *@This()) void {}
+        pub fn onOpen(_: *@This()) void {}
+    };
+    const Copied = struct {
+        pub fn state(_: @This()) void {}
+        pub fn viewModel(_: @This()) void {}
+    };
+    try std.testing.expectEqual(null, comptime uim.check.appCore(Const, M));
+    try std.testing.expectEqual(null, comptime uim.check.appCore(Copied, M));
+    const hooks = .{ "state", "viewModel", "validate", "doing", "slice", "subject" };
+    inline for (hooks) |hook| {
+        const Writes = struct {
+            const Self = @This();
+            pub fn state(_: if (std.mem.eql(u8, hook, "state")) *Self else *const Self) void {}
+            pub fn viewModel(_: if (std.mem.eql(u8, hook, "viewModel")) *Self else *const Self) void {}
+            pub fn validate(_: if (std.mem.eql(u8, hook, "validate")) *Self else *const Self) void {}
+            pub fn doing(_: if (std.mem.eql(u8, hook, "doing")) *Self else *const Self) void {}
+            pub fn slice(_: if (std.mem.eql(u8, hook, "slice")) *Self else *const Self) void {}
+            pub fn subject(_: if (std.mem.eql(u8, hook, "subject")) *Self else *const Self) void {}
+        };
+        const name = @typeName(Writes);
+        try std.testing.expectEqualStrings(
+            name ++ "." ++ hook ++ " must take *const " ++ name ++ ": it only reads",
+            comptime uim.check.appCore(Writes, M).?,
+        );
+    }
+}
+
 test "a text is a constant of UTF-8, and the text of an enum is a function of its value" {
     const fine = struct {
         pub const commit = "Commit";

@@ -371,19 +371,20 @@ pub fn Runtime(comptime M: type) type {
             vtable: *const VTable,
 
             /// The hooks on the runtime's unions. `of` builds them from the
-            /// typed hooks of an implementation.
+            /// typed hooks of an implementation. The reading hooks take the
+            /// implementation as `*const anyopaque`.
             pub const VTable = struct {
-                state: *const fn (Allocator, *anyopaque, []const Running) State,
+                state: *const fn (Allocator, *const anyopaque, []const Running) State,
                 prepare: *const fn (Allocator, *anyopaque, *const OpCall) Made,
-                subject: *const fn (Allocator, *anyopaque, *const OpCall, M.OpRequest) M.Subject,
+                subject: *const fn (Allocator, *const anyopaque, *const OpCall, M.OpRequest) M.Subject,
                 step: *const fn (Allocator, *anyopaque, *const Request, ?Ending) Asked,
                 applyError: *const fn (*anyopaque, *const OpCall, ?*const Request, OpError) void,
                 onProgress: *const fn (*anyopaque, *const Request, M.Progress) void,
-                viewModel: *const fn (Allocator, *anyopaque, Frame, []const Running) M.ViewModel,
-                doing: *const fn (Allocator, *anyopaque, *const Request) []const u8,
-                slice: *const fn (Allocator, *anyopaque, Frame, M.List, usize, usize) ?[]const M.Item,
+                viewModel: *const fn (Allocator, *const anyopaque, Frame, []const Running) M.ViewModel,
+                doing: *const fn (Allocator, *const anyopaque, *const Request) []const u8,
+                slice: *const fn (Allocator, *const anyopaque, Frame, M.List, usize, usize) ?[]const M.Item,
                 edit: *const fn (*anyopaque, M.Fields) void,
-                validate: *const fn (Allocator, *anyopaque, M.Form) CheckedForm,
+                validate: *const fn (Allocator, *const anyopaque, M.Form) CheckedForm,
                 onOpen: *const fn (*anyopaque, Frame) void,
                 onClose: *const fn (*anyopaque, Frame) void,
                 onExternal: *const fn (*anyopaque, M.Notification) void,
@@ -398,7 +399,11 @@ pub fn Runtime(comptime M: type) type {
             /// `M.StepProgress(op)`, `M.ViewParamsOf(view)`, `M.ViewModelOf(view)`,
             /// `M.ItemOf(list)`, `M.FieldsOf(form)` and `M.NotificationOf(kind)`,
             /// each `void` for one without a type. `running` are the calls
-            /// in flight. The implementation declares:
+            /// in flight. The reading hooks, `state`, `viewModel`, `validate`, `doing`, `slice`
+            /// and `subject`, are called on a `*const` implementation and take `*const T` or
+            /// `T`: `of` refuses one that takes a pointer it can write through. What one
+            /// allocates comes from its arena. The other hooks take `*T` and change the model.
+            /// The implementation declares:
             /// - `state(arena, running) State`: the live state the conditions read.
             /// - `prepare(arena, comptime op, call: Call(op)) Prepared(op)`: the request of a
             ///   call, made once from the model, or the error that fails it at once. It may be
@@ -417,7 +422,7 @@ pub fn Runtime(comptime M: type) type {
             ///   shell renders. It may be left out if no view has a view model type.
             /// - `validate(arena, comptime form) Checked(form)`: the fields of the form as the
             ///   app core holds them, with an error and a hint per field. It may be left out if
-            ///   the machine has no forms. It must not change the model.
+            ///   the machine has no forms.
             /// And any of:
             /// - `applyError(comptime op, call: Call(op), err) void`: an error of a call that
             ///   neither `prepare` nor `step` saw: `Busy`, when the slot is taken and the call is
@@ -426,7 +431,7 @@ pub fn Runtime(comptime M: type) type {
             /// - `doing(arena, comptime op, call: Call(op)) []const u8`: what a call in flight
             ///   is doing, in the app's words, asked whenever `running` is built; `call.step`
             ///   is its step. It is the `doing` of the call's entry, which is empty without the
-            ///   hook. It must not change the model.
+            ///   hook.
             /// - `edit(comptime form, fields: M.FieldsOf(form)) void`.
             /// - `onExternal(comptime kind, data: M.NotificationOf(kind)) void`.
             /// - `slice(arena, comptime view, comptime list, params, offset, limit) ?[]const M.ItemOf(list)`:
@@ -439,6 +444,10 @@ pub fn Runtime(comptime M: type) type {
                 if (comptime check.appCore(T, M)) |problem| @compileError(problem);
                 const Wrap = struct {
                     fn self(p: *anyopaque) *T {
+                        return @ptrCast(@alignCast(p));
+                    }
+                    /// The implementation as the reading hooks see it.
+                    fn reader(p: *const anyopaque) *const T {
                         return @ptrCast(@alignCast(p));
                     }
                     fn callOf(comptime op: M.Operation, call: *const OpCall, made: ?*const Request) Call(op) {
@@ -456,8 +465,8 @@ pub fn Runtime(comptime M: type) type {
                             .step = if (made) |r| if (r.effect) |e| stepOf(op, e) else null else null,
                         };
                     }
-                    fn stateHook(a: Allocator, p: *anyopaque, in_flight: []const Running) State {
-                        return self(p).state(a, in_flight);
+                    fn stateHook(a: Allocator, p: *const anyopaque, in_flight: []const Running) State {
+                        return reader(p).state(a, in_flight);
                     }
                     fn prepare(a: Allocator, p: *anyopaque, call: *const OpCall) Made {
                         if (comptime !has_operations) unreachable;
@@ -474,14 +483,19 @@ pub fn Runtime(comptime M: type) type {
                             },
                         }
                     }
-                    fn subject(a: Allocator, p: *anyopaque, call: *const OpCall, request_of: M.OpRequest) M.Subject {
+                    fn subject(
+                        a: Allocator,
+                        p: *const anyopaque,
+                        call: *const OpCall,
+                        request_of: M.OpRequest,
+                    ) M.Subject {
                         if (comptime !has_operations or !@hasDecl(T, "subject")) unreachable;
                         switch (call.op) {
                             inline else => |op| {
                                 if (comptime !tables.operations[@backingInt(op)].subject) unreachable;
                                 var of_op = callOf(op, call, null);
                                 of_op.request = @field(request_of, @tagName(op));
-                                return self(p).subject(a, op, of_op);
+                                return reader(p).subject(a, op, of_op);
                             },
                         }
                     }
@@ -513,25 +527,30 @@ pub fn Runtime(comptime M: type) type {
                             },
                         }
                     }
-                    fn viewModel(a: Allocator, p: *anyopaque, frame: Frame, in_flight: []const Running) M.ViewModel {
+                    fn viewModel(
+                        a: Allocator,
+                        p: *const anyopaque,
+                        frame: Frame,
+                        in_flight: []const Running,
+                    ) M.ViewModel {
                         switch (frame.params) {
                             inline else => |params, view| {
                                 const name = @tagName(view);
                                 if (comptime !@hasDecl(T, "viewModel")) return @unionInit(M.ViewModel, name, {});
-                                const model: M.ViewModelOf(view) = self(p).viewModel(a, view, params, in_flight);
+                                const model: M.ViewModelOf(view) = reader(p).viewModel(a, view, params, in_flight);
                                 return @unionInit(M.ViewModel, name, model);
                             },
                         }
                     }
-                    fn doing(a: Allocator, p: *anyopaque, made: *const Request) []const u8 {
+                    fn doing(a: Allocator, p: *const anyopaque, made: *const Request) []const u8 {
                         if (comptime !has_operations or !@hasDecl(T, "doing")) return "";
                         switch (made.call.op) {
-                            inline else => |op| return self(p).doing(a, op, callOf(op, &made.call, made)),
+                            inline else => |op| return reader(p).doing(a, op, callOf(op, &made.call, made)),
                         }
                     }
                     fn sliceHook(
                         a: Allocator,
-                        p: *anyopaque,
+                        p: *const anyopaque,
                         frame: Frame,
                         list: M.List,
                         offset: usize,
@@ -545,7 +564,7 @@ pub fn Runtime(comptime M: type) type {
                                     const of_view = comptime toEnum(M.List, index);
                                     if (list == of_view) {
                                         const items: []const M.ItemOf(of_view) =
-                                            self(p).slice(a, view, of_view, params, offset, limit) orelse return null;
+                                            reader(p).slice(a, view, of_view, params, offset, limit) orelse return null;
                                         const out = must(a.alloc(M.Item, items.len));
                                         for (out, items) |*item, from|
                                             item.* = @unionInit(M.Item, @tagName(of_view), from);
@@ -562,11 +581,11 @@ pub fn Runtime(comptime M: type) type {
                             inline else => |of_form, form| self(p).edit(form, of_form),
                         }
                     }
-                    fn validate(a: Allocator, p: *anyopaque, form: M.Form) CheckedForm {
+                    fn validate(a: Allocator, p: *const anyopaque, form: M.Form) CheckedForm {
                         if (comptime noCase(M.Fields)) unreachable;
                         switch (form) {
                             inline else => |f| {
-                                const checked: Checked(f) = self(p).validate(a, f);
+                                const checked: Checked(f) = reader(p).validate(a, f);
                                 return @unionInit(CheckedForm, @tagName(f), checked);
                             },
                         }

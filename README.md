@@ -17,12 +17,13 @@ The API of each part is described at the top of its file and on its declarations
   (`M.ActionOf(op)`), the one payload type of an action (`M.PayloadOf(action)`), the form of a
   view (`M.formOf(view)`) and the machine's texts (`M.texts`)
 - `src/check.zig`: The checks Zig's compiler doesn't make, run at compile time, which actions
-  reach each operation, and which hook an app core lacks for a machine (`check.appCore`)
+  reach each operation, and which hook an app core lacks for a machine or takes a pointer it
+  can write through where it only reads (`check.appCore`)
 - `src/machine.zig`: The tables a machine compiles into
 - `src/runtime.zig`: `Runtime(M)`, which runs each operation as a call of steps the app core
   orders, one effect at a time, the calls of one subject one after the other, and
   `App.of(&impl)` for the hooks of an app core, each called with the types of the operation,
-  view, list or form it is for
+  view, list or form it is for, the hooks that only read on a `*const` app core
 - `src/typed.zig`: Copying, comparing and picking values of a machine's types
 - `src/form_store.zig`: `FormStore(M)`, the values of a machine's forms as an app core holds
   them

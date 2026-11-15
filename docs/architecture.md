@@ -797,6 +797,12 @@ It says what the machine does while its call runs, whatever steps the call takes
   ([ADR 0047](../../docs/adr/0047-a-reducer-gets-its-request-and-an-action-has-the-types-of-its-case.md)).
   An action has one payload type in the whole machine, and its case of `call.action` holds it
   ([ADR 0050](../../docs/adr/0050-an-action-has-one-payload-type-and-a-call-carries-it-with-its-action.md)).
+  The reading hooks, `state`, `viewModel`, `validate`, `doing`, `slice` and `subject`, are
+  called on a `*const T` and take `*const T` or `T`; `App.of` refuses one that takes a pointer
+  it can write through, such as `App.viewModel must take *const App: it only reads`. The other
+  hooks take `*T`. `const` is shallow: it rules out a write to the app core's own fields, not
+  one through a pointer the app core holds
+  ([ADR 0062](../../docs/adr/0062-a-hook-that-only-reads-gets-a-const-app-core.md)).
 - **From outside the core** a value arrives as a case of a union: a shell's `resolve`, a
   driver's `progress`. A result of another effect than the one in flight becomes the error
   `Internal`, which `step` is handed; progress data of another effect is `rejected`.

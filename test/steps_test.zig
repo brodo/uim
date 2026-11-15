@@ -30,7 +30,7 @@ const Core = struct {
     /// "Op.Peek 3 Superseded" for each error applyError heard of.
     told: std.ArrayList([]const u8) = .empty,
 
-    pub fn state(_: *Core, _: Allocator, _: []const R.Running) machines.State {
+    pub fn state(_: *const Core, _: Allocator, _: []const R.Running) machines.State {
         return .{ .ok = true };
     }
 
@@ -39,7 +39,7 @@ const Core = struct {
     }
 
     /// The folder the action names.
-    pub fn subject(_: *Core, _: Allocator, comptime op: M.Operation, call: R.Call(op)) M.Subject {
+    pub fn subject(_: *const Core, _: Allocator, comptime op: M.Operation, call: R.Call(op)) M.Subject {
         const target = switch (call.action) {
             inline else => |payload| payload,
         };
@@ -47,7 +47,7 @@ const Core = struct {
     }
 
     /// What a call is doing: its operation and the effect it waits for.
-    pub fn doing(_: *Core, a: Allocator, comptime op: M.Operation, call: R.Call(op)) []const u8 {
+    pub fn doing(_: *const Core, a: Allocator, comptime op: M.Operation, call: R.Call(op)) []const u8 {
         const step_name = if (call.step) |s| @tagName(std.meta.activeTag(s)) else "waiting";
         return must(a.print("{t}: {s}", .{ op, step_name }));
     }

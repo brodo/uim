@@ -53,8 +53,9 @@ fn World(comptime M: type) type {
         /// What `validate` says of the field `name`.
         form_error: ?[]const u8 = null,
         form_hint: ?[]const u8 = null,
-        /// How often `validate` was asked.
-        validated: usize = 0,
+        /// What the hooks saw, the reading hooks included, which write it
+        /// through this pointer.
+        seen: *Spy,
         /// What `onProgress` got, as JSON text.
         progress: std.ArrayList([]const u8) = .empty,
         /// Operations the executor ran, with the params of their call.
@@ -62,10 +63,8 @@ fn World(comptime M: type) type {
         /// The next request for an operation fails like this.
         fail: std.AutoHashMapUnmanaged(M.Operation, Failure) = .empty,
         prepare_fails: ?R.OpError = null,
-        /// `apply` refuses the next result with this error.
+        /// `step` refuses the next result with this error.
         refuse: ?R.OpError = null,
-        /// "hook Op.A {json}" for the request each call that a hook got had, "null" for none.
-        requests: std.ArrayList([]const u8) = .empty,
         /// The data of the last error `applyError` got, as JSON text.
         error_data: []const u8 = "",
         /// Views whose view model names the view.
@@ -78,29 +77,36 @@ fn World(comptime M: type) type {
         n: ?i64 = null,
         /// "Op.A F" for each call `prepare` got, "Op.A -" for one that submits no form.
         submitted: std.ArrayList([]const u8) = .empty,
-        /// How often the live state was built.
-        states: usize = 0,
         /// "action {payload}" of the last call `prepare` got, "-" for one without an action.
         action: []const u8 = "",
-        /// The requests in flight as `state` and `viewModel` saw them last: "id Op.A {progress}".
-        state_running: []const []const u8 = &.{},
-        view_model_running: []const []const u8 = &.{},
-        /// The `doing` of the first request in flight a hook was handed last.
-        doing_seen: []const u8 = "",
 
-        pub fn state(w: *Self, _: Allocator, running: []const R.Running) M.State {
-            w.states += 1;
-            w.state_running = w.runningText(running);
+        pub const Spy = struct {
+            /// How often the live state was built.
+            states: usize = 0,
+            /// How often `validate` was asked.
+            validated: usize = 0,
+            /// The requests in flight as `state` and `viewModel` saw them last: "id Op.A {progress}".
+            state_running: []const []const u8 = &.{},
+            view_model_running: []const []const u8 = &.{},
+            /// The `doing` of the first request in flight a hook was handed last.
+            doing_seen: []const u8 = "",
+            /// "hook Op.A {json}" for the request each call that a hook got had, "null" for none.
+            requests: std.ArrayList([]const u8) = .empty,
+        };
+
+        pub fn state(w: *const Self, _: Allocator, running: []const R.Running) M.State {
+            w.seen.states += 1;
+            w.seen.state_running = w.runningText(running);
             return w.live;
         }
 
-        fn runningText(w: *Self, running: []const R.Running) []const []const u8 {
+        fn runningText(w: *const Self, running: []const R.Running) []const []const u8 {
             const out = must(w.a.alloc([]const u8, running.len));
             for (out, running) |*text, r| {
                 const progress = if (r.progress) |data| caseJson(w.a, data) else "-";
                 text.* = must(w.a.print("{d} {t} {s}", .{ r.id, r.op, progress }));
             }
-            w.doing_seen = if (running.len != 0) must(w.a.dupe(u8, running[0].doing)) else "";
+            w.seen.doing_seen = if (running.len != 0) must(w.a.dupe(u8, running[0].doing)) else "";
             return out;
         }
 
@@ -159,13 +165,13 @@ fn World(comptime M: type) type {
             w.saw("onProgress", op, call.request);
         }
 
-        pub fn subject(w: *Self, _: Allocator, comptime op: M.Operation, call: R.Call(op)) M.Subject {
+        pub fn subject(w: *const Self, _: Allocator, comptime op: M.Operation, call: R.Call(op)) M.Subject {
             w.saw("subject", op, call.request);
             return .{ .repo = w.subject_repo };
         }
 
         /// What a request is doing: its operation, its id and its request, as text.
-        pub fn doing(_: *Self, a: Allocator, comptime op: M.Operation, call: R.Call(op)) []const u8 {
+        pub fn doing(_: *const Self, a: Allocator, comptime op: M.Operation, call: R.Call(op)) []const u8 {
             return must(a.print("doing {t} {d} {s}", .{ op, call.id, json(a, call.request.?) }));
         }
 
@@ -182,26 +188,26 @@ fn World(comptime M: type) type {
             };
         }
 
-        fn saw(w: *Self, hook: []const u8, op: M.Operation, request: anytype) void {
+        fn saw(w: *const Self, hook: []const u8, op: M.Operation, request: anytype) void {
             const text = if (request) |r| json(w.a, r) else "null";
-            must(w.requests.append(w.a, must(w.a.print("{s} {t} {s}", .{ hook, op, text }))));
+            must(w.seen.requests.append(w.a, must(w.a.print("{s} {t} {s}", .{ hook, op, text }))));
         }
 
         pub fn viewModel(
-            w: *Self,
+            w: *const Self,
             _: Allocator,
             comptime view: M.View,
             _: M.ViewParamsOf(view),
             running: []const R.Running,
         ) M.ViewModelOf(view) {
-            w.view_model_running = w.runningText(running);
+            w.seen.view_model_running = w.runningText(running);
             if (M.ViewModelOf(view) == void) return {};
             const named = std.mem.indexOfScalar(M.View, w.named_views, view) != null;
             return .{ .view = if (named) @tagName(view) else null };
         }
 
         pub fn slice(
-            w: *Self,
+            w: *const Self,
             a: Allocator,
             comptime view: M.View,
             comptime list: M.List,
@@ -220,8 +226,8 @@ fn World(comptime M: type) type {
             w.forms.edit(form, fields);
         }
 
-        pub fn validate(w: *Self, _: Allocator, comptime form: M.Form) R.Checked(form) {
-            w.validated += 1;
+        pub fn validate(w: *const Self, _: Allocator, comptime form: M.Form) R.Checked(form) {
+            w.seen.validated += 1;
             return .{
                 .fields = w.forms.get(form) orelse uim.FormStore(M).initial(form),
                 .errors = .{ .name = w.form_error },
@@ -293,6 +299,7 @@ fn Session(comptime M: type) type {
 
         arena: std.heap.ArenaAllocator,
         world: World(M),
+        seen: World(M).Spy,
         rt: *R,
 
         fn create() !*Self {
@@ -301,7 +308,8 @@ fn Session(comptime M: type) type {
             errdefer gpa.destroy(s);
             s.arena = .init(gpa);
             errdefer s.arena.deinit();
-            s.world = .{ .a = s.arena.allocator() };
+            s.seen = .{};
+            s.world = .{ .a = s.arena.allocator(), .seen = &s.seen };
             s.rt = R.create(gpa, R.App.of(&s.world));
             return s;
         }
@@ -707,15 +715,15 @@ test "validate is asked when a form opens, after an edit and when the model may 
     const s = try Revisions.create();
     defer s.destroy();
     _ = s.rt.start();
-    try expectEqual(0, s.world.validated); // no form is open
+    try expectEqual(0, s.seen.validated); // no form is open
     const ask = try Revisions.shown(s.send(.open, {}));
-    try expectEqual(1, s.world.validated);
+    try expectEqual(1, s.seen.validated);
     _ = s.rt.availableActions(); // the model didn't change
-    try expectEqual(1, s.world.validated);
+    try expectEqual(1, s.seen.validated);
     _ = s.rt.edit(.{ .F = .{ .name = "x" } }, ask.revision);
-    try expectEqual(2, s.world.validated);
+    try expectEqual(2, s.seen.validated);
     _ = s.notify(.{ .ok = false }); // the facts the rules read may have changed
-    try expectEqual(3, s.world.validated);
+    try expectEqual(3, s.seen.validated);
 }
 
 test "the call of a submit carries the form of its view, and no other call does" {
@@ -989,7 +997,7 @@ test "a request in flight says what it is doing, in the words of the app core's 
     const ev = try Requests.shown(s.send(.run, {}));
     // The hook is called for the operation of the request, with its call.
     try expectEqualStrings("doing Op.A 1 {}", ev.blocking().?.doing);
-    try expectEqualStrings("doing Op.A 1 {}", s.world.doing_seen); // `viewModel` was handed it too
+    try expectEqualStrings("doing Op.A 1 {}", s.seen.doing_seen); // `viewModel` was handed it too
     const again = try Requests.shown(s.rt.refresh());
     try expectEqualStrings("doing Op.A 1 {}", again.running[0].doing);
     const done = try Requests.shown(s.resolveOk(1, .@"Op.A"));
@@ -1087,21 +1095,21 @@ test "the live state is built once per message, and again when a hook may have c
     defer s.destroy();
     _ = s.rt.start();
     // The actions of a view are checked against one live state.
-    var before = s.world.states;
+    var before = s.seen.states;
     _ = try Requests.shown(s.rt.refresh());
-    try expectEqual(1, s.world.states - before);
+    try expectEqual(1, s.seen.states - before);
     // The `when` of an action reads it too.
     s.world.live.ok = false;
-    before = s.world.states;
+    before = s.seen.states;
     _ = try Requests.rejected(s.send(.guarded, {}));
-    try expectEqual(1, s.world.states - before);
+    try expectEqual(1, s.seen.states - before);
     // A call made changes what is in flight; `step` may change the model.
-    before = s.world.states;
+    before = s.seen.states;
     const id = (try s.requested(s.send(.run, {}))).call.id;
-    try expectEqual(2, s.world.states - before); // for the action, and after `prepare` and `step`
-    before = s.world.states;
+    try expectEqual(2, s.seen.states - before); // for the action, and after `prepare` and `step`
+    before = s.seen.states;
     _ = try Requests.shown(s.resolveOk(id, .@"Op.A"));
-    try expectEqual(1, s.world.states - before); // after `step`
+    try expectEqual(1, s.seen.states - before); // after `step`
 }
 
 test "notify updates the app and shows the view again" {
@@ -1158,13 +1166,13 @@ test "progress and cancel" {
     _ = s.rt.start();
     const req = try s.requested(s.send(.slow, {}));
     const id = req.call.id;
-    try expectStrings(&.{"1 Op.Slow -"}, s.world.state_running);
-    try expectStrings(&.{"1 Op.Slow -"}, s.world.view_model_running);
+    try expectStrings(&.{"1 Op.Slow -"}, s.seen.state_running);
+    try expectStrings(&.{"1 Op.Slow -"}, s.seen.view_model_running);
     try expect((try Tasks.shown(s.rt.progress(id, .{ .Slow = .{ .percent = 5 } }))).running[0].cancellable);
     try expectStrings(&.{"{\"percent\":5}"}, s.world.progress.items);
     // The live state and the view model see the request in flight, with its latest progress.
-    try expectStrings(&.{"1 Op.Slow {\"percent\":5}"}, s.world.state_running);
-    try expectStrings(&.{"1 Op.Slow {\"percent\":5}"}, s.world.view_model_running);
+    try expectStrings(&.{"1 Op.Slow {\"percent\":5}"}, s.seen.state_running);
+    try expectStrings(&.{"1 Op.Slow {\"percent\":5}"}, s.seen.view_model_running);
     // The data of another effect never reaches the app core.
     const r = try Tasks.rejected(s.rt.progress(id, .{ .Bg = {} }));
     try expectEqual(id, r.message.progress);
@@ -1466,7 +1474,7 @@ const BareProject = struct {
     pub const machine = rt_bare;
     const R = uim.Runtime(rt_bare);
 
-    pub fn state(_: *BareProject, _: Allocator, _: []const R.Running) machines.Bare {
+    pub fn state(_: *const BareProject, _: Allocator, _: []const R.Running) machines.Bare {
         return .{};
     }
 
@@ -1592,11 +1600,11 @@ test "the hooks after prepare get the request of their call, and a driver reads 
         "subject Op.Load {\"op\":\"Op.Load\"}",
         "onProgress Op.Load {\"op\":\"Op.Load\"}",
         "step Op.Load {\"op\":\"Op.Load\"}",
-    }, s.world.requests.items);
+    }, s.seen.requests.items);
     // A call that needs no IO has its request too, and is done at its first step.
     s.world.pure = &.{.@"Op.Save"};
     _ = s.send(.save, {});
-    try expectEqualStrings("step Op.Save {\"op\":\"Op.Save\"}", s.world.requests.items[3]);
+    try expectEqualStrings("step Op.Save {\"op\":\"Op.Save\"}", s.seen.requests.items[3]);
 }
 
 test "a refused result goes the way of a failure: the error route, and applyError isn't told" {
@@ -1611,7 +1619,7 @@ test "a refused result goes the way of a failure: the error route, and applyErro
     try expectEqual(.Refused, ev.@"error".?.name);
     try expectEqualStrings("not a result", ev.@"error".?.cause);
     try expectStrings(&.{"Op.Save {}"}, s.world.applied.items);
-    try expectStrings(&.{"step Op.Save {\"op\":\"Op.Save\"}"}, s.world.requests.items);
+    try expectStrings(&.{"step Op.Save {\"op\":\"Op.Save\"}"}, s.seen.requests.items);
 
     // A concurrent call: nothing navigates.
     _ = s.send(.close, {});
@@ -1644,6 +1652,6 @@ test "an operation that would wait for a taken slot fails with Busy before it is
     try expectEqualSlices(ev.stack, &.{ .Home, .Err });
     try expectEqual(.Busy, ev.@"error".?.name);
     try expectStrings(&.{"Op.Save Busy"}, s.world.applied.items); // not Op.Check: its own `prepare` failed
-    try expectStrings(&.{"applyError Op.Save null"}, s.world.requests.items);
+    try expectStrings(&.{"applyError Op.Save null"}, s.seen.requests.items);
     try expectEqual(0, s.rt.takeStarted().len);
 }

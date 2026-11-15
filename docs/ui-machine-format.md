@@ -783,7 +783,10 @@ needs none.
 `App.of` checks the app core against the machine (`uim.check.appCore`): it has the hooks the
 machine needs, such as `step` for a machine with effects and `prepare` for one whose operations
 have a request type. One without is a compile error that names the hook, such as
-``App has no `step` hook for the machine's effects``.
+``App has no `step` hook for the machine's effects``. A reading hook (section 10) takes
+`*const T` or `T` by value; one whose first parameter is a pointer it can write through is a
+compile error that names the hook and what it must take, such as
+`App.viewModel must take *const App: it only reads`.
 
 ## 10. Runtime contract
 
@@ -919,11 +922,14 @@ Calls and steps:
 - `doing(op, call)` says what a call in flight is doing, in the app's words, such as
   "Uploading…": `call.step` is its step. The runtime asks it for every call whenever it builds
   `running`, and the entry carries the text as `doing`. The hook is optional: without it the
-  text is empty. It must not change the model.
+  text is empty.
 - The live state is built once per message, and again after a hook that can change the model
   (`prepare`, `step`, `apply_error`, `on_progress`, `edit`, `on_open`, `on_close`,
   `on_external`) or when the calls in flight change; so is the form of the top view.
-  `state`, `view_model`, `validate`, `doing` and `slice` must not change the model.
+  The reading hooks, `state`, `view_model`, `validate`, `doing`, `slice` and `subject`, change
+  nothing: the runtime calls them on a read-only app core, and what one allocates comes from
+  the arena it is handed. What is worth keeping is kept by a hook that changes the model
+  ([ADR 0062](../../docs/adr/0062-a-hook-that-only-reads-gets-a-const-app-core.md)).
 
 The hooks:
 - `state(running)`

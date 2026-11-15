@@ -90,7 +90,7 @@ const Core = struct {
     last: ?g.Result = null,
     data: ?g.Failure = null,
 
-    pub fn state(_: *Core, _: Allocator, _: []const Rt.Running) t.State {
+    pub fn state(_: *const Core, _: Allocator, _: []const Rt.Running) t.State {
         return .{};
     }
 
@@ -131,12 +131,12 @@ const Core = struct {
     }
 
     /// Op.Pick acts on a path; the other operations have no subject.
-    pub fn subject(_: *Core, _: Allocator, comptime op: g.Operation, _: Rt.Call(op)) g.Subject {
+    pub fn subject(_: *const Core, _: Allocator, comptime op: g.Operation, _: Rt.Call(op)) g.Subject {
         return .{ .path = "here" };
     }
 
     pub fn viewModel(
-        _: *Core,
+        _: *const Core,
         _: Allocator,
         comptime view: g.View,
         _: g.ViewParamsOf(view),
@@ -145,7 +145,7 @@ const Core = struct {
         return .{};
     }
 
-    pub fn validate(_: *Core, _: Allocator, comptime form: g.Form) Rt.Checked(form) {
+    pub fn validate(_: *const Core, _: Allocator, comptime form: g.Form) Rt.Checked(form) {
         return .{ .fields = .{} };
     }
 };
