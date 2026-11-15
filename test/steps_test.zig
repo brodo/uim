@@ -25,8 +25,9 @@ const Core = struct {
     /// "Op.Save Disk.Write" for each step that ended, "Op.Save Disk.Seal Disk.Clash" for one that
     /// failed, "Op.Save first" for the first.
     log: std.ArrayList([]const u8) = .empty,
-    /// "Op.Peek 3 Superseded" for each error applyError heard of, with "kept 1 Cancelled" for a
-    /// call that kept something: how many steps ended, and the error it kept.
+    /// "Op.Peek 3 Superseded" for each error a call failed with, which `step` answered or
+    /// `applyError` heard of, with "kept 1 Cancelled" for a call that kept something: how many
+    /// steps ended, and the error it kept.
     told: std.ArrayList([]const u8) = .empty,
 
     pub fn state(_: *const Core, _: Allocator, _: []const R.Running) machines.State {
@@ -54,6 +55,11 @@ const Core = struct {
     }
 
     pub fn applyError(c: *Core, comptime op: M.Operation, call: R.Call(op), err: R.OpError) void {
+        c.tell(op, call, err);
+    }
+
+    /// The call of `op` failed with `err`: what `step` and `applyError` both do.
+    fn tell(c: *Core, comptime op: M.Operation, call: R.Call(op), err: R.OpError) void {
         const told = must(c.a.print("{t} {d} {t}", .{ op, call.id, err.name }));
         const kept = if (comptime M.KeptOf(op) == void) null else call.kept;
         const left = if (kept) |k| must(c.a.print(" kept {d} {s}", .{
@@ -64,13 +70,19 @@ const Core = struct {
     }
 
     pub fn step(c: *Core, _: Allocator, comptime op: M.Operation, call: R.StepCall(op), last: ?M.Last(op)) M.Next(op) {
+        const next = c.order(op, call, last);
+        if (next == .fail) c.tell(op, call.read(), next.fail);
+        return next;
+    }
+
+    fn order(c: *Core, comptime op: M.Operation, call: R.StepCall(op), last: ?M.Last(op)) M.Next(op) {
         c.note(op, last);
         if (comptime M.KeptOf(op) != void) {
             if (last != null) call.kept.ended += 1;
         }
         switch (op) {
             .@"Op.Save" => {
-                const request = call.request.?;
+                const request = call.request;
                 const l = last orelse return .{ .@"Disk.Clear" = {} };
                 switch (l) {
                     .@"Disk.Clear" => |ended| switch (ended) {
@@ -80,7 +92,8 @@ const Core = struct {
                     .@"Disk.Write" => |ended| switch (ended) {
                         // The step that ended is the call's, with its request.
                         .result => {
-                            std.debug.assert(call.step.?.@"Disk.Write".paths.len == request.paths.len);
+                            const asked = M.requestOf(op, call.step.?);
+                            std.debug.assert(asked.@"Disk.Write".paths.len == request.paths.len);
                             return .{ .@"Disk.Seal" = .{ .note = request.note } };
                         },
                         .failure => |err| return .{ .fail = err },
@@ -352,6 +365,65 @@ test "a failed step is handed to step, which goes on and fails the operation aft
     ev = try shown(s.ok(2, .{ .@"Disk.Scan" = .{ .files = 9 } }));
     try expectEqual(.Internal, ev.@"error".?.name);
     try expectEqualStrings("Op.Save Disk.Clear Internal", s.core.log.items[s.core.log.items.len - 1]);
+    // `step` tells of the errors it answered with as `applyError` does, through `call.read()`.
+    try expectStrings(
+        &.{ "Op.Save 1 Disk.Clash kept 4 Disk.Clash", "Op.Save 2 Internal kept 1 -" },
+        s.core.told.items,
+    );
+}
+
+test "the call of a step has its request, and reads as the call of the other hooks" {
+    const Left = machines.steps.Left;
+    // The request is made before the first step, also the empty one of an operation without a type.
+    try expectEqual(machines.SaveRequest, @FieldType(R.StepCall(.@"Op.Save"), "request"));
+    try expectEqual(void, M.OpRequestOf(.@"Op.Peek"));
+    try expectEqual(void, @FieldType(R.StepCall(.@"Op.Peek"), "request"));
+    try expectEqual(?machines.SaveRequest, @FieldType(R.Call(.@"Op.Save"), "request"));
+    // `read` is the same call, with `kept` a `*const` to the same value and without `keep`.
+    var left: Left = .{ .ended = 2 };
+    const paths: []const []const u8 = &.{"a.txt"};
+    const call: R.StepCall(.@"Op.Save") = .{
+        .action = .{ .save = .{ .path = "a" } },
+        .params = {},
+        .form = null,
+        .view = .Home,
+        .stack = &.{.Home},
+        .task = null,
+        .mode = .blocking,
+        .id = 7,
+        .request = .{ .note = "fix", .paths = paths },
+        .subject = .{ .path = "a" },
+        .step = .{ .@"Disk.Write" = .{ .paths = paths } },
+        .effect = .@"Disk.Write",
+        .kept = &left,
+        .keep = std.testing.allocator,
+    };
+    const read: R.Call(.@"Op.Save") = call.read();
+    try expect(!@hasField(R.Call(.@"Op.Save"), "keep"));
+    try expectEqual(&left, read.kept.?);
+    try expectEqual(2, read.kept.?.ended);
+    try expectEqualStrings("fix", read.request.?.note);
+    try expectEqual(paths.ptr, read.request.?.paths.ptr);
+    try expectEqualStrings("a", read.action.save.path.?);
+    try expectEqualStrings("a", read.subject.?.path);
+    try expectEqual(.{ 7, .blocking, .Home, null, null }, .{ read.id, read.mode, read.view.?, read.form, read.task });
+    try expectEqual(call.stack.ptr, read.stack.ptr);
+    try expectEqual(paths.ptr, read.step.?.@"Disk.Write".paths.ptr);
+    try expectEqual(.@"Disk.Write", read.effect.?);
+}
+
+test "the request of a step is one of all effects, and points where the step does" {
+    const save = M.Operation.@"Op.Save";
+    const paths: []const []const u8 = &.{ "a.txt", "b.txt" };
+    const write = M.requestOf(save, .{ .@"Disk.Write" = .{ .paths = paths } });
+    try expectEqual(M.Effect.@"Disk.Write", std.meta.activeTag(write));
+    try expectEqual(paths.ptr, write.@"Disk.Write".paths.ptr);
+    const note = "fix";
+    const seal = M.requestOf(save, .{ .@"Disk.Seal" = .{ .note = note } });
+    try expectEqual(M.Effect.@"Disk.Seal", std.meta.activeTag(seal));
+    try expectEqual(@as([]const u8, note).ptr, seal.@"Disk.Seal".note.ptr);
+    // An effect without a request type is the case without data.
+    try expectEqual(M.Effect.@"Disk.Scan", std.meta.activeTag(M.requestOf(.@"Op.Pull", .@"Disk.Scan")));
 }
 
 test "cancelling tells the effect in flight, and step says what is left to do" {

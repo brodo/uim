@@ -552,8 +552,8 @@ const Folders = struct {
 
     fn ask(comptime op: F.Operation, call: Rt.StepCall(op), comptime effect: []const u8) F.Next(op) {
         const request: F.RequestOf(@field(F.Effect, effect)) = switch (@field(F.Effect, effect)) {
-            .@"Disk.Write" => .{ .paths = call.request.?.paths },
-            .@"Disk.Seal" => .{ .note = call.request.?.note },
+            .@"Disk.Write" => .{ .paths = call.request.paths },
+            .@"Disk.Seal" => .{ .note = call.request.note },
             else => {},
         };
         return @unionInit(F.Next(op), effect, request);

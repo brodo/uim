@@ -47,7 +47,7 @@ const Core = struct {
     /// failed with its error.
     pub fn step(c: *Core, _: Allocator, comptime op: g.Operation, call: Rt.StepCall(op), last: ?g.Last(op)) g.Next(op) {
         const effect = comptime uim.compile.tagNames(g.EffectOf(op))[0];
-        const l = last orelse return @unionInit(g.Next(op), effect, call.request.?);
+        const l = last orelse return @unionInit(g.Next(op), effect, call.request);
         switch (@field(l, effect)) {
             .result => |result| {
                 const text = if (result.n) |v| c.a.print("{t} ok {d}", .{ op, v }) else c.a.print("{t} ok", .{op});

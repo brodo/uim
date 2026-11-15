@@ -17,7 +17,8 @@
 //!   lists, `StepOf(op)`, one of them with its request, `Last(op)`, the one
 //!   that ended with its result or its error, and `Next(op)`, what the app
 //!   core's `step` answers; `effectOf(op, e)`, a case of `EffectOf(op)` as
-//!   the `Effect` it is; and `KeptOf(op)`, what a call keeps between its steps
+//!   the `Effect` it is; `requestOf(op, step)`, a `StepOf(op)` as the
+//!   `Request` it is; and `KeptOf(op)`, what a call keeps between its steps
 //! - `OpError`, a failed operation or effect
 //! - `ActionOf(op)`, the actions that can reach an operation, each with its
 //!   payload, and `PayloadOf(action)`, the one payload type of an action
@@ -192,6 +193,15 @@ pub fn Compiled(comptime d: def.Machine) type {
             if (comptime listed(op).len == 0) unreachable;
             return switch (effect) {
                 inline else => |tag| @field(Effect, @tagName(tag)),
+            };
+        }
+
+        /// `step`, a step of `op`, as the request of one of all effects. It
+        /// copies nothing the step points to.
+        pub fn requestOf(comptime op: Operation, step: StepOf(op)) Request {
+            if (comptime listed(op).len == 0) unreachable;
+            return switch (step) {
+                inline else => |request, tag| @unionInit(Request, @tagName(tag), request),
             };
         }
 

@@ -171,6 +171,8 @@ pub fn Runtime(comptime M: type) type {
         /// what the call keeps between its steps (`M.KeptOf(op)`), which only
         /// `step` writes, through `StepCall(op)`: null in `prepare` and
         /// `subject`, and in `applyError` for a call that was not prepared.
+        /// A function that `step` and another hook of a call both use takes
+        /// a `Call(op)`, and `step` hands it `call.read()`.
         pub fn Call(comptime op: M.Operation) type {
             return struct {
                 action: M.CallAction(op),
@@ -196,7 +198,9 @@ pub fn Runtime(comptime M: type) type {
         /// `kept`: its memory lives as long as the call, and the runtime
         /// frees it when the call ends, with `done`, with an error, or as a
         /// call a newer one replaced, so what `step` answers with may point
-        /// into it. `request` is the request `prepare` made.
+        /// into it. `request` is the request `prepare` made, which a call has
+        /// before its first step: for an operation without a request type,
+        /// the empty request every such call has.
         pub fn StepCall(comptime op: M.Operation) type {
             return struct {
                 action: M.CallAction(op),
@@ -207,12 +211,24 @@ pub fn Runtime(comptime M: type) type {
                 task: ?M.Task,
                 mode: m.Mode,
                 id: u64,
-                request: ?M.OpRequestOf(op),
+                request: M.OpRequestOf(op),
                 subject: ?M.Subject,
                 step: ?M.StepOf(op),
                 effect: ?M.Effect,
                 kept: *M.KeptOf(op),
                 keep: Allocator,
+
+                /// The call as the other hooks of a call get it: the same
+                /// values, with `kept` as a `*const` to the same value and
+                /// without `keep`. It takes the call by value, as `step` is
+                /// handed it, and what it returns points into nothing of it.
+                pub fn read(call: @This()) Call(op) {
+                    var out: Call(op) = undefined;
+                    inline for (@typeInfo(Call(op)).@"struct".field_names) |name| {
+                        @field(out, name) = @field(call, name);
+                    }
+                    return out;
+                }
             };
         }
 
@@ -500,9 +516,10 @@ pub fn Runtime(comptime M: type) type {
             ///   after that it is the effect that ended, with its result or its error, which
             ///   includes `Cancelled`. It folds that into the model and answers with the request
             ///   of the next effect, with `done`, or with the error that fails the operation.
-            ///   What it found on the way it keeps in `call.kept`, allocated with `call.keep`,
-            ///   for the steps after. It may be left out if the machine has no effects: every
-            ///   call is then done at its first step.
+            ///   It reads `call.request`, which `prepare` made. What it found on the way it keeps
+            ///   in `call.kept`, allocated with `call.keep`, for the steps after; `call.read()` is
+            ///   the call as the other hooks get it, for a function they share. It may be left out
+            ///   if the machine has no effects: every call is then done at its first step.
             /// - `subject(arena, comptime op, call: Call(op)) M.Subject`: what the call acts on,
             ///   asked for an operation with a subject once `call.request` is made. It may be
             ///   left out if there is none.
@@ -562,8 +579,11 @@ pub fn Runtime(comptime M: type) type {
                         const call = callOf(op, &box.request.call, box);
                         var out: StepCall(op) = undefined;
                         inline for (@typeInfo(Call(op)).@"struct".field_names) |name| {
-                            if (comptime !std.mem.eql(u8, name, "kept")) @field(out, name) = @field(call, name);
+                            const own = comptime std.mem.eql(u8, name, "kept") or std.mem.eql(u8, name, "request");
+                            if (comptime !own) @field(out, name) = @field(call, name);
                         }
+                        // `step` is asked for once `prepare` made the request.
+                        out.request = @field(box.request.request, @tagName(op));
                         out.kept = keptOf(op, box);
                         out.keep = box.arena.allocator();
                         return out;

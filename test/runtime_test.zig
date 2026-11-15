@@ -133,16 +133,16 @@ fn World(comptime M: type) type {
                 const pure = std.mem.indexOfScalar(M.Operation, w.pure, op) != null;
                 if (effects.len == 0 or pure) {
                     must(w.applied.append(w.a, must(w.a.print("{t} null", .{op}))));
-                    w.saw("step", op, call.request);
+                    w.saw("step", op, call.read());
                     defer w.refuse = null;
                     return if (w.refuse) |e| .{ .fail = e } else .done;
                 }
                 const effect = @field(M.Effect, effects[0]);
-                const request: M.RequestOf(effect) = if (M.RequestOf(effect) == void) {} else call.request.?;
+                const request: M.RequestOf(effect) = if (M.RequestOf(effect) == void) {} else call.request;
                 return @unionInit(M.Next(op), effects[0], request);
             };
             if (comptime effects.len == 0) unreachable;
-            w.saw("step", op, call.request);
+            w.saw("step", op, call.read());
             switch (l) {
                 inline else => |ended| switch (ended) {
                     .result => |result| {
@@ -162,16 +162,16 @@ fn World(comptime M: type) type {
         pub fn applyError(w: *Self, comptime op: M.Operation, call: R.Call(op), err: R.OpError) void {
             must(w.applied.append(w.a, must(w.a.print("{t} {t}", .{ op, err.name }))));
             w.error_data = if (err.data) |d| caseJson(w.a, d) else "";
-            w.saw("applyError", op, call.request);
+            w.saw("applyError", op, call);
         }
 
         pub fn onProgress(w: *Self, comptime op: M.Operation, call: R.Call(op), data: M.StepProgress(op)) void {
             must(w.progress.append(w.a, caseJson(w.a, data)));
-            w.saw("onProgress", op, call.request);
+            w.saw("onProgress", op, call);
         }
 
         pub fn subject(w: *const Self, _: Allocator, comptime op: M.Operation, call: R.Call(op)) M.Subject {
-            w.saw("subject", op, call.request);
+            w.saw("subject", op, call);
             return .{ .repo = w.subject_repo };
         }
 
@@ -194,8 +194,8 @@ fn World(comptime M: type) type {
             };
         }
 
-        fn saw(w: *const Self, hook: []const u8, op: M.Operation, request: anytype) void {
-            const text = if (request) |r| json(w.a, r) else "null";
+        fn saw(w: *const Self, hook: []const u8, comptime op: M.Operation, call: R.Call(op)) void {
+            const text = if (call.request) |r| json(w.a, r) else "null";
             must(w.seen.requests.append(w.a, must(w.a.print("{s} {t} {s}", .{ hook, op, text }))));
         }
 

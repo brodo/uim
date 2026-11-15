@@ -926,12 +926,17 @@ Calls and steps:
   with `valid_form`; only the first operation the action runs has it), and, once `prepare` made
   it, the request and the subject (`call.request`, `call.subject`). `call.step` is the effect the
   call waits for with its request, and in `step` the one that just ended; `call.effect` is its
-  effect, as one of the machine's effects, which words common to every operation read. Ids
-  grow, so of two calls the one with the greater id is newer.
+  effect, as one of the machine's effects, and the request of one of all effects is made of
+  `call.step` without a copy: words common to every operation read them. Ids grow, so of two
+  calls the one with the greater id is newer.
+- A call takes no step before `prepare` made its request, so in `step` `call.request` is always
+  there: for an operation without a request type, the empty request every such call has.
 - `call.kept` is what the call keeps between its steps, of the operation's `keeps` type. `step`
   reads and writes it, and allocates what it puts there with `call.keep`, whose memory lives as
   long as the call. The other hooks read it; `prepare` and `subject` run before the first step
-  and see none, nor does `apply_error` for a call that was not prepared.
+  and see none, nor does `apply_error` for a call that was not prepared. `step` can hand a
+  function it shares with another hook the call as that hook gets it: the same values, with
+  `call.kept` to read and no `call.keep`.
 - `call.action` is the action that led to the call with its payload, one of those that can
   reach the operation: the checks follow targets from each action as the runtime does (section
   9), and the type of `call.action` is a union of just those, each case holding the payload of

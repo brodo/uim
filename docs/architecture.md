@@ -831,9 +831,19 @@ It says what the machine does while its call runs, whatever steps the call takes
   runtime frees both when the call ends, with `done`, with an error, or as a call a newer one
   replaced. It crosses no C ABI, is no part of `running`, and the simulator makes no value of it
   ([ADR 0063](../../docs/adr/0063-a-call-keeps-a-value-of-the-app-cores-between-its-steps.md)).
+- **The call of a step.** A call takes no step before `prepare` made its request, so
+  `StepCall(op).request` is an `M.OpRequestOf(op)`, the empty request for an operation without a
+  request type; in `Call(op)` it is optional, since `prepare`, `subject` and `applyError` for a
+  call that was not prepared get the call before there is one. `call.read()` of a `StepCall(op)`
+  is the call as a `Call(op)`: the same values, with `kept` as a `*const` and without `keep`. A
+  function that `step` and another hook both use takes a `Call(op)`, and `step` hands it
+  `call.read()`
+  ([ADR 0067](../../docs/adr/0067-the-call-of-a-step-has-its-request-and-reads-as-the-call-of-the-other-hooks.md)).
 - **The effect of a step.** `call.effect` is the effect of `call.step` as an `M.Effect`, null
   where `call.step` is, and `M.effectOf(op, e)` is the `M.Effect` of a case of `M.EffectOf(op)`.
-  Words common to every operation read it without a switch over the effects of one.
+  `M.requestOf(op, step)` is a `M.StepOf(op)` as the `M.Request` of one of all effects, and
+  copies nothing the step points to. Words common to every operation read them without a switch
+  over the effects of one.
 - **From outside the core** a value arrives as a case of a union: a shell's `resolve`, a
   driver's `progress`. A result of another effect than the one in flight becomes the error
   `Internal`, which `step` is handed; progress data of another effect is `rejected`.

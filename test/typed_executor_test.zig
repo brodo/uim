@@ -127,7 +127,7 @@ const Core = struct {
 
     fn ask(comptime op: g.Operation, call: Rt.StepCall(op), comptime name: []const u8) g.Next(op) {
         const R = g.RequestOf(@field(g.Effect, name));
-        return @unionInit(g.Next(op), name, if (R == void) {} else call.request.?);
+        return @unionInit(g.Next(op), name, if (R == void) {} else call.request);
     }
 
     /// Op.Pick acts on a path; the other operations have no subject.

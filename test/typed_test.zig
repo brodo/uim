@@ -450,7 +450,7 @@ const Core = struct {
     /// effect takes one.
     fn ask(comptime op: g.Operation, call: Rt.StepCall(op), comptime name: []const u8) g.Next(op) {
         const R = g.RequestOf(@field(g.Effect, name));
-        return @unionInit(g.Next(op), name, if (R == void) {} else call.request.?);
+        return @unionInit(g.Next(op), name, if (R == void) {} else call.request);
     }
 
     fn keepError(c: *Core, err: Rt.OpError) void {
