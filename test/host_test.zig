@@ -446,7 +446,7 @@ fn runningId(event: []const u8) !u64 {
 test "a blocking request is shown as busy, run by its executor and followed" {
     const f = try Fixture.started(.{});
     defer f.destroy();
-    f.host.send(.save, .none, 1);
+    f.host.send(.save, {}, 1);
     const busy = try f.recorder.next("\"type\":\"shown\"");
     try expectContains(busy, "\"view\":\"Home\"");
     try expectContains(busy, "\"busy\":\"Op.Save\"");
@@ -463,7 +463,7 @@ test "a concurrent request runs beside the user; its payload reaches the executo
     const f = try Fixture.started(.{});
     defer f.destroy();
     f.gate.held.store(true, .release);
-    f.host.send(.load, .{ .N = .{ .n = 7 } }, null);
+    f.host.send(.load, .{ .n = 7 }, null);
     const running = try f.recorder.next("\"op\":\"Op.Load\"");
     try expectContains(running, "\"busy\":null");
     try expectContains(running, "\"mode\":\"concurrent\"");
@@ -475,8 +475,8 @@ test "a request that a newer one replaced is told to stop, and its outcome is dr
     const f = try Fixture.started(.{});
     defer f.destroy();
     f.gate.held.store(true, .release);
-    f.host.send(.load, .{ .N = .{} }, null);
-    f.host.send(.load, .{ .N = .{ .n = 2 } }, null);
+    f.host.send(.load, .{}, null);
+    f.host.send(.load, .{ .n = 2 }, null);
     try f.stopped(1);
     try expectEqual(1, f.gate.told.load(.monotonic));
     f.gate.held.store(false, .release);
@@ -489,7 +489,7 @@ test "cancelling tells the executor, and the error Cancelled is routed" {
     const f = try Fixture.started(.{});
     defer f.destroy();
     f.gate.held.store(true, .release);
-    f.host.send(.push, .none, null);
+    f.host.send(.push, {}, null);
     const running = try f.recorder.next("\"op\":\"Op.Push\"");
     try expectContains(running, "\"cancellable\":true,\"cancelling\":false");
     const id = try runningId(running);
@@ -502,7 +502,7 @@ test "cancelling tells the executor, and the error Cancelled is routed" {
     // Late: the request is gone, so nothing is reported.
     const before = f.recorder.count();
     f.host.cancel(id);
-    f.host.send(.quit, .none, null);
+    f.host.send(.quit, {}, null);
     _ = try f.recorder.next("\"type\":\"finished\"");
     try expectEqual(before + 1, f.recorder.count());
 }
@@ -510,7 +510,7 @@ test "cancelling tells the executor, and the error Cancelled is routed" {
 test "progress from an executor reaches the app core" {
     const f = try Fixture.started(.{});
     defer f.destroy();
-    f.host.send(.push, .none, null);
+    f.host.send(.push, {}, null);
     _ = try f.recorder.next("\"progress\":5");
     _ = try f.recorder.next("\"last\":[\"Op.Push ok\"]");
 }
@@ -532,7 +532,7 @@ test "notify and edit are handled in order" {
 test "an operation without a route is a shell effect, resolved by the shell" {
     const f = try Fixture.started(.{});
     defer f.destroy();
-    f.host.send(.copy, .none, null);
+    f.host.send(.copy, {}, null);
     const effect = try f.recorder.effect(0);
     try expectEqualStrings("Op.Copy", effect.op);
     try expectEqualStrings("{}", effect.payload);
@@ -543,7 +543,7 @@ test "an operation without a route is a shell effect, resolved by the shell" {
     // Late: the effect was resolved already.
     f.host.resolve(effect.id, .{ .result = .{ .@"Op.Copy" = .{} } });
 
-    f.host.send(.copy, .none, null);
+    f.host.send(.copy, {}, null);
     const second = try f.recorder.effect(1);
     f.host.resolve(second.id, .{ .failure = .{ .name = .@"Clipboard.Denied", .cause = "no" } });
     const failed = try f.recorder.next("\"view\":\"Err\"");
@@ -559,19 +559,19 @@ test "an outcome of another operation, or data of another error, fails the effec
         .{ .failure = .{ .name = .@"Clipboard.Denied", .data = .{ .@"Clipboard.Busy" = .{ .repo = "/r" } } } },
     };
     for (outcomes, 0..) |outcome, i| {
-        f.host.send(.copy, .none, null);
+        f.host.send(.copy, {}, null);
         const effect = try f.recorder.effect(i);
         f.host.resolve(effect.id, outcome);
         const failed = try f.recorder.next("\"view\":\"Err\"");
         try expectContains(failed, "\"error\":{\"name\":\"Internal\"");
-        f.host.send(.close, .none, null);
+        f.host.send(.close, {}, null);
     }
 }
 
 test "without a shell, an operation without a route fails as Internal" {
     const f = try Fixture.started(.{ .shell = false });
     defer f.destroy();
-    f.host.send(.copy, .none, null);
+    f.host.send(.copy, {}, null);
     const failed = try f.recorder.next("\"view\":\"Err\"");
     try expectContains(failed, "no executor and no shell runs this operation");
 }
@@ -580,7 +580,7 @@ test "the shell can't resolve a request an executor runs" {
     const f = try Fixture.started(.{});
     defer f.destroy();
     f.gate.held.store(true, .release);
-    f.host.send(.push, .none, null);
+    f.host.send(.push, {}, null);
     const id = try runningId(try f.recorder.next("\"op\":\"Op.Push\""));
     f.host.resolve(id, .{ .result = .{ .@"Op.Push" = .{} } });
     const rejected = try f.recorder.next("\"type\":\"rejected\"");
@@ -592,14 +592,14 @@ test "the shell can't resolve a request an executor runs" {
 test "the host passes on what the runtime refuses" {
     const f = try Fixture.create(.{});
     defer f.destroy();
-    f.host.send(.save, .none, null);
+    f.host.send(.save, {}, null);
     try expectContains(try f.recorder.next("rejected"), "\"action\":\"save\",\"reason\":\"not_running\"");
     f.host.cancel(1);
     try expectContains(try f.recorder.next("rejected"), "\"action\":\"cancel:1\",\"reason\":\"not_running\"");
     f.host.start();
     f.host.start();
     try expectContains(try f.recorder.next("rejected"), "\"action\":\"start\",\"reason\":\"already_started\"");
-    f.host.send(.save, .none, 99);
+    f.host.send(.save, {}, 99);
     try expectContains(try f.recorder.next("rejected"), "\"reason\":\"stale\"");
     // A request the runtime never made is a bug of the caller, unlike a late one.
     f.host.cancel(99);
@@ -610,7 +610,7 @@ test "the host passes on what the runtime refuses" {
     try expectContains(try f.recorder.next("rejected"), "\"action\":\"progress:99\",\"reason\":\"unknown_request\"");
 
     f.gate.held.store(true, .release);
-    f.host.send(.save, .none, null);
+    f.host.send(.save, {}, null);
     const id = try runningId(try f.recorder.next("\"busy\":\"Op.Save\""));
     f.host.cancel(id);
     try expectContains(try f.recorder.next("rejected"), "\"reason\":\"not_cancellable\"");
@@ -621,12 +621,12 @@ test "after quit, actions are rejected and results are dropped" {
     const f = try Fixture.started(.{});
     defer f.destroy();
     f.gate.held.store(true, .release);
-    f.host.send(.load, .{ .N = .{} }, null);
+    f.host.send(.load, .{}, null);
     _ = try f.recorder.next("\"op\":\"Op.Load\"");
-    f.host.send(.quit, .none, null);
+    f.host.send(.quit, {}, null);
     _ = try f.recorder.next("\"type\":\"finished\"");
     try f.stopped(1); // work nobody waits for is told to stop
-    f.host.send(.save, .none, null);
+    f.host.send(.save, {}, null);
     try expectContains(try f.recorder.next("rejected"), "\"reason\":\"not_running\"");
 }
 
@@ -665,8 +665,8 @@ test "a timer starts its task again and again" {
 test "destroy stops requests in flight and frees what is queued" {
     const f = try Fixture.started(.{});
     f.gate.held.store(true, .release);
-    f.host.send(.push, .none, null);
-    f.host.send(.load, .{ .N = .{ .n = 1 } }, null);
+    f.host.send(.push, {}, null);
+    f.host.send(.load, .{ .n = 1 }, null);
     _ = try f.recorder.next("\"op\":\"Op.Load\"");
     for (0..50) |_| f.host.notify(.{ .watcher = .{ .a = &.{ 1, 2, 3 } } });
     f.destroy();
@@ -682,7 +682,7 @@ fn sender(host: *Host, index: usize) void {
         if (i % 3 == index % 3)
             host.notify(.{ .watcher = .{} })
         else
-            host.send(.load, .{ .N = .{ .n = 1 } }, null);
+            host.send(.load, .{ .n = 1 }, null);
     }
 }
 

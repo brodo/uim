@@ -212,7 +212,11 @@ check, `Runtime.is_available(action)`, or read `actions` from the `Shown` event.
 
 **Sending** an action, `send(action, payload)`, works like this:
 1. The action is rejected, and nothing happens, if it isn't available or the payload isn't a
-   value of its type. The result is a `Rejected` event that gives the reason (section 10).
+   value of its type. The result is a `Rejected` event that gives the reason (section 10). In
+   the Zig library a payload of the wrong type doesn't compile: `send` takes the action at
+   compile time and the payload as `M.PayloadOf(action)`, the type the action names, or a
+   union of the types it takes in its views if they differ; only which case fits the view is
+   checked when it is sent. A driver that gets the action at run time uses `sendAny`.
 2. Otherwise the current error is cleared, the action's context is made (section 3.2), and the
    runtime resolves `do` until a view is shown, the session ends, or the machine fails.
 
@@ -451,6 +455,12 @@ An operation's `mode` says what the machine does while its request runs:
 - **Errors before the request** (the app core returns one, or builds the request of another
   operation)
   follow the error route at once in every mode.
+- **`Busy`.** A blocking or detached operation that is reached while the slot is taken, as an
+  error route can reach one, fails with `Busy` before the app core prepares it, so `prepare`
+  never builds a request that is then not made.
+- **A refused result.** The app core's `apply` may refuse a result with an error of the
+  machine. It is a failure of the request: `apply_error` hears of it, and the error route
+  follows in the modes above.
 - **An operation without a request** is applied at once in every mode. Mark it `.concurrent`,
   so it stays available beside a detached operation.
 
@@ -678,6 +688,7 @@ These are the events the runtime produces, in the reference runtime's names:
 The runtime has this API:
 - `start()` begins.
 - `send(action, payload, revision)` delivers a user action.
+- `request(request_id)` returns a request while it is in flight, and nothing after.
 - `edit(form, fields, revision)` reports edited form fields, counts the edit, and shows the top
   view again.
 - `resolve(request_id, result=… | error=…)` reports an effect's outcome.
@@ -729,10 +740,17 @@ compiles the branch of each one.
 Calls and requests:
 - A call carries the id of the request it makes (`call.id`), the form its action submitted
   (`call.form`: the form of the view the action was sent in, for an action with `valid_form`;
-  only the first operation the action runs has it), and, once the request is made, its
-  subject (`call.subject`).
-- Every call that `prepare` built a request for ends in exactly one `apply` or `apply_error`. A
-  concurrent request that a newer one replaced ends with the error `Superseded`.
+  only the first operation the action runs has it), and, once the request is made, the request
+  and its subject (`call.request`, `call.subject`). Ids grow, so of two requests the one with
+  the greater id is newer.
+- `call.action` is the action that led to the call, one of those that can reach the
+  operation: the checks follow targets from each action as the runtime does (section 9), and
+  the type of `call.action` has just those, with none for a call on the way from `start` or of
+  a task if the operation can run so. An app core handles each of them without a default.
+- Every call that `prepare` built a request for ends in one `apply` or `apply_error`, or in an
+  `apply` that refuses the result followed by `apply_error` with the error it refused it with.
+  A concurrent request that a newer one replaced ends with the error `Superseded`.
+  `apply_error` hears of every error of a call but one its own `prepare` returned.
 - `subject(op, call)` says what the request acts on, for example which notebook, for an
   operation with `subject = true`. The runtime passes it on as `request.subject` and doesn't
   read it; its type is the machine's `subject` (section 1). An executor acts on the subject
@@ -751,7 +769,7 @@ The hooks:
 - `subject(op, call)`
 - `edit(form, fields)`
 - `validate(form)`: the fields of the form, with an error and a hint per field
-- `apply(op, call, result)`
+- `apply(op, call, result)`: nothing, or an error that refuses the result
 - `apply_error(op, call, error)`
 - `view_model(view, params, running)`
 - `on_open(view, params)`

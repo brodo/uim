@@ -225,7 +225,7 @@ const Fixture = struct {
     }
 
     /// Sends `action` with `payload` and returns the view shown once the operation is done.
-    fn run(f: *Fixture, action: g.Action, payload: g.Payload) ![]const u8 {
+    fn run(f: *Fixture, comptime action: g.Action, payload: g.PayloadOf(action)) ![]const u8 {
         f.host.send(action, payload, null);
         return f.recorder.next();
     }
@@ -250,7 +250,7 @@ test "a typed executor gets its request as a struct and returns a struct" {
 test "a struct goes through a typed executor unchanged" {
     const f = try Fixture.create();
     defer f.destroy();
-    const pick: g.Payload = .{ .Pick = .{
+    const pick: t.Pick = .{
         .count = 2,
         .ratio = 0.5,
         .flag = false,
@@ -259,7 +259,7 @@ test "a struct goes through a typed executor unchanged" {
         .where = .{ .x = 1, .label = "l" },
         .sizes = &.{ 1, 2 },
         .modes = &.{.b},
-    } };
+    };
     try expectEqualStrings("Home", try f.run(.run, pick));
     const back = f.core.last.?.@"Op.Run";
     try expectEqual(.{ 2, 0.5, false, .fast }, .{ back.count, back.ratio.?, back.flag.?, back.mode.? });
@@ -278,7 +278,7 @@ test "a typed error carries its data struct; an error without declared data has 
         try f.run(.pick, .{ .Pick = .{ .count = 1, .where = .{ .x = -1, .label = "there" } } }),
     );
     try expectEqualStrings("there", f.core.data.?.@"Pick.Conflict".path);
-    try expectEqualStrings("Home", try f.run(.close, .none));
+    try expectEqualStrings("Home", try f.run(.close, {}));
     try expectEqualStrings("Err: Pick.Gone, nothing to pick", try f.run(.pick, .{ .Pick = .{ .count = 1, .flag = true } }));
     try expectEqual(null, f.core.data);
 }
@@ -290,7 +290,7 @@ test "a typed executor takes a map and returns a type that holds itself" {
         .{ .key = "a", .value = "flat" },
         .{ .key = "b", .value = "deep" },
     };
-    try expectEqualStrings("Home", try f.run(.loose, .{ .Loose = .{ .value = "x", .labels = labels } }));
+    try expectEqualStrings("Home", try f.run(.loose, .{ .value = "x", .labels = labels }));
     const tree = f.core.last.?.@"Op.Loose";
     try expectEqual(3, tree.children.?.len);
     try expectEqual(null, tree.children.?[1].children);
@@ -302,6 +302,6 @@ test "a typed executor routed to another operation fails the request as Internal
     defer f.destroy();
     try expectEqualStrings(
         "Err: Internal, the executor of Op.Run was routed to another operation",
-        try f.run(.plain, .none),
+        try f.run(.plain, {}),
     );
 }

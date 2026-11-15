@@ -76,10 +76,11 @@ replays exactly. That makes it useful for bug reports.
 4. The host takes the requests the message started from the runtime (`take_started`) and passes
    each to an executor, chosen by the operation's name.
 5. The host reports the outcome with `resolve(id, result=…)` or `resolve(id, error=OpError(…))`.
-6. The app core's reducer folds the result into the model (`App.apply` / `App.apply_error`).
-   Errors can carry data; a sync conflict, for example, comes with the notes that conflict. After
-   a blocking operation the machine then continues with the operation's `then` or its error
-   route, back to step 2.
+6. The app core's reducer folds the result into the model (`App.apply` / `App.apply_error`),
+   with the request `prepare` made on the call. Errors can carry data; a sync conflict, for
+   example, comes with the notes that conflict. `apply` may refuse a result that it can't take,
+   which then counts as a failure. After a blocking operation the machine then continues with
+   the operation's `then` or its error route, back to step 2.
 
 **One request per operation** keeps the machine simple, and each test step resolves one thing.
 Multi-step IO, such as writing a note, uploading it and reading the notebook again, happens inside
@@ -640,9 +641,12 @@ It says what the machine does while the request runs:
   types that many operations can share.
 - **Checked by the compiler.** A hook of the app core and a typed executor are called for one
   operation, known at compile time, with its types: the app core builds a request of that
-  type, an executor returns a result of it, and a reducer gets that result. The wrong shape,
-  and the request or the result of another operation, don't compile
-  ([ADR 0039](../../docs/adr/0039-a-hook-is-called-with-the-types-of-its-case.md)).
+  type, an executor returns a result of it, and a reducer gets that result with its request.
+  The wrong shape, and the request or the result of another operation, don't compile
+  ([ADR 0039](../../docs/adr/0039-a-hook-is-called-with-the-types-of-its-case.md)). Nor does
+  an action that can't reach the operation, in a hook's switch over `call.action`, or a payload
+  of the wrong type in `send`
+  ([ADR 0047](../../docs/adr/0047-a-reducer-gets-its-request-and-an-action-has-the-types-of-its-case.md)).
 - **From outside the core** a value arrives as a case of a union: a shell's `resolve`, a
   driver's `progress`. A result that is another operation's becomes the error `Internal` and
   isn't applied; progress data of another operation is `rejected`.

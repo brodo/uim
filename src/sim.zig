@@ -734,7 +734,7 @@ pub fn Simulation(comptime M: type) type {
                 const shown = try sim.shownNow() orelse return false;
                 if (!contains(shown.actions, action)) return false;
                 try sim.begin(.{ .send = .{ .action = action, .payload = payload } });
-                const ev = try sim.drive(sim.rt.send(action, payload, shown.revision));
+                const ev = try sim.drive(sim.rt.sendAny(action, payload, shown.revision));
                 const reason = try whyRejected(a, ev);
                 const text = switch (payload) {
                     inline else => |case| try show(a, case),
@@ -773,7 +773,7 @@ pub fn Simulation(comptime M: type) type {
                 if (contains(shown.actions, action) == (kind == .unavailable)) return false;
                 try sim.begin(.{ .misuse = .{ .kind = kind, .action = action, .payload = payload } });
                 const revision = shown.revision - @intFromBool(kind == .stale);
-                const ev = try sim.drive(sim.rt.send(action, payload, revision));
+                const ev = try sim.drive(sim.rt.sendAny(action, payload, revision));
                 const was_rejected = ev == .rejected and ev.rejected.reason == switch (kind) {
                     .stale => RejectedReason.stale,
                     .payload => .wrong_payload,

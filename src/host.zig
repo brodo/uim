@@ -355,8 +355,16 @@ pub fn Host(comptime M: type) type {
             host.draft().post(.start);
         }
 
-        /// Delivers a user action. `revision` is that of the `shown` event the user acted on.
-        pub fn send(host: *Self, action: M.Action, payload: M.Payload, revision: ?u64) void {
+        /// Delivers a user action with the payload of its type, `{}` for an
+        /// action without one (`M.PayloadOf(action)`). `revision` is that of
+        /// the `shown` event the user acted on.
+        pub fn send(host: *Self, comptime action: M.Action, payload: M.PayloadOf(action), revision: ?u64) void {
+            host.sendAny(action, M.payloadOf(action, payload), revision);
+        }
+
+        /// Delivers a user action that arrives at run time: `payload` is any
+        /// case of `M.Payload`, and the runtime rejects one of the wrong type.
+        pub fn sendAny(host: *Self, action: M.Action, payload: M.Payload, revision: ?u64) void {
             const d = host.draft();
             d.post(.{ .send = .{
                 .action = action,
@@ -461,7 +469,7 @@ pub fn Host(comptime M: type) type {
                 .stop => return,
                 .start => host.emit(rt.start()),
                 .refuse => |r| return host.options.onEvent(host.options.ctx, .{ .rejected = r }),
-                .send => |s| host.emit(rt.send(s.action, s.payload, s.revision)),
+                .send => |s| host.emit(rt.sendAny(s.action, s.payload, s.revision)),
                 .edit => |e| host.emit(rt.edit(e.fields, e.revision)),
                 .notify => |n| host.emit(rt.notify(n)),
                 // A message about a request that ended is an ordinary race, and dropped.

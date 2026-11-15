@@ -11,8 +11,10 @@ The API of each part is described at the top of its file and on its declarations
 
 - `src/def.zig`: A machine as its author writes it (`uim.Machine`)
 - `src/compile.zig`: `Compiled(machine)`, the enums, unions and tables the rest runs a machine
-  on, and the type of each case (`M.RequestOf(op)`, `M.ViewModelOf(view)`, …)
-- `src/check.zig`: The checks Zig's compiler doesn't make, run at compile time
+  on, the type of each case (`M.RequestOf(op)`, `M.ViewModelOf(view)`, …), the actions that
+  can reach an operation (`M.ActionOf(op)`) and the payload of an action (`M.PayloadOf(action)`)
+- `src/check.zig`: The checks Zig's compiler doesn't make, run at compile time, and which
+  actions reach each operation
 - `src/machine.zig`: The tables a machine compiles into
 - `src/runtime.zig`: `Runtime(M)`, and `App.of(&impl)` for the hooks of an app core, each
   called with the types of the operation, view, list or form it is for

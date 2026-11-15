@@ -12,6 +12,9 @@
 //!    and its error routes don't close a view.
 //! 4. Every required param is supplied on every way to a view or operation,
 //!    and an action only clears params its view declares.
+//!
+//! `reaching` finds, by following targets the same way, which actions can
+//! lead to each operation.
 
 const std = @import("std");
 const def = @import("def.zig");
@@ -431,6 +434,91 @@ fn reachesExclusive(
     const op = t.operations[n - views - routes];
     if (op.mode != .concurrent) return true;
     return reachesExclusive(t, then_override orelse op.then, null, seen);
+}
+
+/// What can lead to an operation: the actions whose targets reach it, and
+/// whether it can run without one.
+pub const Reach = struct {
+    /// The indices of the actions, each once, in the order of the machine's actions.
+    actions: []const m.Index = &.{},
+    /// It is on the way from `start`, or the operation of a task.
+    without_action: bool = false,
+};
+
+/// What can lead to each operation of `t`, whose views know what they
+/// accept. The targets are followed as the runtime follows them, with the
+/// action behind them: from an action's `do`, with its `then` in place of
+/// the `then` of the first operation on the way; through every case of a
+/// route; from an operation to its `then` and its error routes, its own and
+/// the machine's; up to a view. A task runs its operation and goes no
+/// further.
+pub fn reaching(comptime t: *const m.Tables) []const Reach {
+    @setEvalBranchQuota(100_000_000);
+    const ops = t.operations.len;
+    var actions = 0;
+    for (t.global) |a| actions = @max(actions, a.action + 1);
+    for (t.views) |v| for (v.actions) |a| {
+        actions = @max(actions, a.action + 1);
+    };
+    var by: [ops][actions]bool = @splat(@splat(false));
+    var without: [ops]bool = @splat(false);
+    for (t.views) |v| for (v.accepts) |info| {
+        const reached = operationsReached(t, info.def.do, info.def.then);
+        for (reached, 0..) |yes, op| if (yes) {
+            by[op][info.def.action] = true;
+        };
+    };
+    for (operationsReached(t, t.start, null), 0..) |yes, op| if (yes) {
+        without[op] = true;
+    };
+    for (t.tasks) |task| without[task.operation] = true;
+    var out: [ops]Reach = undefined;
+    for (&out, by, without) |*r, of_op, none| {
+        var list: []const m.Index = &.{};
+        for (of_op, 0..) |yes, action| if (yes) {
+            list = list ++ .{action};
+        };
+        r.* = .{ .actions = list, .without_action = none };
+    }
+    const done = out;
+    return &done;
+}
+
+/// The operations resolving `first` can run, with `then` in place of the
+/// `then` of the first one.
+fn operationsReached(
+    comptime t: *const m.Tables,
+    comptime first: m.Target,
+    comptime then: ?m.Target,
+) [t.operations.len]bool {
+    const views = t.views.len;
+    const routes = t.routes.len;
+    const Step = struct { target: m.Target, then: ?m.Target };
+    var out: [t.operations.len]bool = @splat(false);
+    // A node is seen once with the action's `then` still to replace one, and once without.
+    var seen: [2][views + routes + t.operations.len]bool = @splat(@splat(false));
+    var todo: []const Step = &.{.{ .target = first, .then = then }};
+    while (todo.len != 0) {
+        const step = todo[todo.len - 1];
+        todo = todo[0 .. todo.len - 1];
+        const n = nodeOf(t, step.target) orelse continue;
+        const replacing = @intFromBool(step.then != null);
+        if (seen[replacing][n]) continue;
+        seen[replacing][n] = true;
+        if (n < views) continue;
+        if (n < views + routes) {
+            const r = t.routes[n - views];
+            for (r.cases) |case| todo = todo ++ .{Step{ .target = case, .then = step.then }};
+            todo = todo ++ .{Step{ .target = r.otherwise, .then = step.then }};
+            continue;
+        }
+        const op = t.operations[n - views - routes];
+        out[n - views - routes] = true;
+        todo = todo ++ .{Step{ .target = step.then orelse op.then, .then = null }};
+        for (op.errors) |e| todo = todo ++ .{Step{ .target = e.target, .then = null }};
+        for (t.errors) |e| todo = todo ++ .{Step{ .target = e.target, .then = null }};
+    }
+    return out;
 }
 
 fn contains(comptime names: []const []const u8, comptime name: []const u8) bool {

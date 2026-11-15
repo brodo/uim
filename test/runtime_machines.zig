@@ -607,6 +607,93 @@ pub const quit = struct {
     pub const conditions = struct {};
 };
 
+/// What a reducer gets and does: the request of its call, a call that names
+/// only the actions that can reach its operation, a result it refuses, and
+/// `Busy` before `prepare`.
+pub const reducers = struct {
+    pub const machine: uim.Machine = .{
+        .start = .to(.@"Op.Init"),
+        .state = State,
+        .other_errors = &.{ .Refused, .Boom },
+        .conditions = conditions,
+        .errors = &.{.{ .name = .any, .do = .to(.Err) }},
+        .notifications = &.{.{ .name = .watcher, .type = Watcher }},
+        .forms = &.{.{ .name = .F, .type = FFields }},
+        .subject = Repo,
+        .tasks = &.{.{ .name = .Bg, .op = .@"Op.Load" }},
+        .views = &.{
+            .{
+                .name = .Home,
+                .kind = .main,
+                .actions = &.{
+                    .{ .name = .save, .do = .to(.@"Op.Save") },
+                    .{ .name = .load, .do = .to(.@"Op.Load"), .payload = MaybeN },
+                    .{ .name = .reload, .do = .to(.R) },
+                    .{ .name = .push, .do = .to(.@"Op.Push") },
+                    .{ .name = .retry, .do = .to(.@"Op.Check") },
+                    // Its `then` replaces that of Op.Check, so it never reaches Op.Load.
+                    .{ .name = .check, .do = .to(.@"Op.Check"), .then = .stay },
+                    .{ .name = .pick, .do = .to(.Pick) },
+                },
+            },
+            .{
+                .name = .Pick,
+                .kind = .dialog,
+                .actions = &.{
+                    .{ .name = .pick, .do = .to(.@"Op.Save"), .payload = MaybeN },
+                    .{ .name = .close, .do = .back },
+                },
+            },
+            .{
+                .name = .Err,
+                .kind = .dialog,
+                .actions = &.{
+                    .{ .name = .close, .do = .back },
+                },
+            },
+            .{
+                .name = .Done,
+                .kind = .main,
+                .actions = &.{
+                    .{ .name = .home, .do = .to(.Home) },
+                },
+            },
+        },
+        .routes = &.{
+            .{ .name = .R, .cases = &.{.{ .when = .ok, .do = .to(.@"Op.Load") }}, .otherwise = .stay },
+        },
+        .operations = &.{
+            .{ .name = .@"Op.Init", .then = .to(.Home), .mode = .concurrent },
+            .{ .name = .@"Op.Save", .then = .to(.Done), .request = OpRequest, .result = MaybeN },
+            .{
+                .name = .@"Op.Load",
+                .then = .stay,
+                .mode = .concurrent,
+                .request = OpRequest,
+                .result = MaybeN,
+                .subject = true,
+                .progress = Percent,
+            },
+            .{ .name = .@"Op.Push", .then = .stay, .mode = .detached, .request = OpRequest },
+            // A concurrent operation whose failure leads to a blocking one.
+            .{
+                .name = .@"Op.Check",
+                .then = .to(.@"Op.Load"),
+                .mode = .concurrent,
+                .errors = &.{.{ .name = .any, .do = .to(.@"Op.Save") }},
+            },
+        },
+    };
+
+    pub const M = uim.Compiled(machine);
+
+    pub const conditions = struct {
+        pub fn ok(s: *const State) bool {
+            return s.ok;
+        }
+    };
+};
+
 pub const requests = struct {
     pub const machine: uim.Machine = .{
         .start = .to(.Home),
