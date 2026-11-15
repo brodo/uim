@@ -513,8 +513,8 @@ const Core = struct {
         c.forms.edit(form, fields);
     }
 
-    pub fn onOpen(c: *Core, comptime view: g.View, _: g.ViewParamsOf(view)) void {
-        if (view == .Detail) c.forms.open(.Rename);
+    pub fn onOpen(c: *Core, comptime view: g.View, params: g.ViewParamsOf(view)) void {
+        c.forms.openFor(view, params);
     }
 
     pub fn onClose(c: *Core, comptime view: g.View, _: g.ViewParamsOf(view)) void {

@@ -250,7 +250,8 @@ always a main view. Showing a view changes the stack according to its kind:
   while a second foldout replaces the first
 
 For each view opened or closed the runtime calls the app core's `on_open(view, params)` and
-`on_close(view, params)`. The core uses these to set up and discard per-view state, such as a dialog's form.
+`on_close(view, params)`. The core uses these to set up and discard per-view state, such as a
+dialog's form, which opens with the params of its view (section 7).
 
 ### 3.1 Actions
 
@@ -316,6 +317,9 @@ Params carry context from one view to the next, such as the note a context menu 
   `MoveNoteDialog` holds the `folder` to move into, and `CreateFolderDialog` the `parent` to
   create in. Opened by `folder.new.open` of `MoveNoteDialog`, `CreateFolderDialog` has no
   `parent` and creates the folder at the top level, not inside the one to move into.
+- **Forms.** A param of a view with a form fills the field of its name when the form opens
+  with `uim.FormStore(M).openFor` (section 7), so a dialog's param and the field it fills share
+  a name and a type.
 - **Required params.** Every param that isn't `?T` is supplied on every way that leads to the
   view or operation (section 9). An action that only makes sense with an optional param says so
   in its `when`.
@@ -714,10 +718,18 @@ form is valid, an error and a hint per field, and how many edits of it the runti
    and they are refused if no open view has the form. An edit sends the fields that changed.
    The app core keeps the values: it merges each edit, presets the values when a view opens,
    and may set them in a reducer. `uim.FormStore(M)` holds them for it: a field of the app core
-   with `get`, `set`, `open`, `close` and `edit` per form, each form null while it is not open.
-   `open` sets a form to the `initial` of its fields type, a `pub const initial: @This()`, or to
-   every field null for a type without one; a preset from the model is set after `open`. `edit`
-   merges the fields an edit sends into what the store holds. The store copies what it keeps.
+   with `get`, `set`, `open`, `openFor`, `close` and `edit` per form, each form null while it
+   is not open. `open` sets a form to the `initial` of its fields type, a
+   `pub const initial: @This()`, or to every field null for a type without one. A form opens
+   with the params of its view: `openFor(view, params)`, called from `onOpen`, opens the form
+   of `view` as `open` does and sets each field that has the name of a param of the view to
+   that param. A param of type `T` or `?T` sets a field of type `?T`, and one that is null
+   leaves the field as it starts; a param and a field of one name and other types don't
+   compile, for every view of a machine whose store is made
+   ([ADR 0066](../../docs/adr/0066-a-form-opens-with-the-params-of-its-view.md)). `openFor`
+   does nothing for a view without a form; `open` opens a form no view opens, or one that
+   outlives its view. A preset from the model is set after, with `edit`. `edit` merges the
+   fields an edit sends into what the store holds. The store copies what it keeps.
    The defaults of the fields don't say what a form starts with: each is null, which is what an
    edit that leaves the field alone sends.
 3. **Validating:** the app core's `validate(form)` returns the fields as it holds them, with an
@@ -792,6 +804,12 @@ The C ABI (`uim.abi.Abi`) and the header (`uim-gen`) check one thing more: every
 crosses has a C layout (section 1.2). A type without one is a compile error that names it, such
 as `C has no type for a i128`. A machine that only runs on the runtime or in the simulator
 needs none.
+
+`uim.FormStore(M)` checks one thing more when it is made: a param of a view and the field of
+the view's form of that name have one type, `T` or `?T` for a field of type `?T` (section 7).
+A param of another type is a compile error that names the view, the param and the form, such
+as `views.Edit.params.pinned: the param is a ?u8, but the field of its name in the form Note
+is a ?bool; …`. A machine whose app core keeps no `FormStore` isn't checked for it.
 
 `App.of` checks the app core against the machine (`uim.check.appCore`): it has the hooks the
 machine needs, such as `step` for a machine with effects and `prepare` for one whose operations

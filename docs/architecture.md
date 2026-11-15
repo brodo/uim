@@ -152,7 +152,10 @@ An app with several windows creates a core for each.
     evaluating any rules.
 - The values of a form
   - Owner: core. The app core keeps them in a `uim.FormStore(M)`, which the library builds from
-    the machine's forms, presets them and may set them; its `validate` hook returns them with an
+    the machine's forms. A form opens with the params of its view: `openFor(view, params)` sets
+    each field that has the name of a param
+    ([ADR 0066](../../docs/adr/0066-a-form-opens-with-the-params-of-its-view.md)). The app core
+    presets the rest from its model and may set them; its `validate` hook returns them with an
     error and a hint per field. The runtime keeps what `validate` said of the form of the top
     view, decides from it whether the form is valid, counts the edits it receives and sends it
     with each `Shown` ([format](ui-machine-format.md), section 8)

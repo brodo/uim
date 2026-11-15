@@ -28,7 +28,7 @@ The API of each part is described at the top of its file and on its declarations
   view, list or form it is for, the hooks that only read on a `*const` app core
 - `src/typed.zig`: Copying, comparing and picking values of a machine's types
 - `src/form_store.zig`: `FormStore(M)`, the values of a machine's forms as an app core holds
-  them
+  them, each form opened with the params of its view
 - `src/host.zig`: `Host(M)`, the core thread, with `Executor`s, each written on the types of one
   effect and routed by effect, jobs, a job for tests and timers
 - `src/abi.zig`: `Abi(Project)` and `exportAll`, the C ABI of a core

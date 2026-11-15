@@ -108,8 +108,8 @@ fn Core(comptime M: type) type {
             c.forms.edit(form, fields);
         }
 
-        pub fn onOpen(c: *Self, comptime view: M.View, _: M.ViewParamsOf(view)) void {
-            if (comptime M.formOf(view) != null) c.forms.open(.F);
+        pub fn onOpen(c: *Self, comptime view: M.View, params: M.ViewParamsOf(view)) void {
+            c.forms.openFor(view, params);
         }
 
         pub fn onClose(c: *Self, comptime view: M.View, _: M.ViewParamsOf(view)) void {

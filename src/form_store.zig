@@ -6,9 +6,14 @@
 //!
 //! A form is null while it is not open. `open` sets it to what its fields
 //! type starts with: `pub const initial: @This()` if the type declares one,
-//! else every field null. An app core that presets a form from its model
-//! sets the fields after `open`. `edit` merges the fields an edit sends into
-//! the values held, and does nothing for a form that is not open.
+//! else every field null. `openFor` opens the form of a view with the params
+//! of the view: each param sets the field of its name, and a param that is
+//! null leaves the field as it starts. A param and a field of one name have
+//! one type, `T` or `?T` for a field of type `?T`, or the machine's store
+//! doesn't compile. `open` opens a form no view opens, or one that outlives
+//! its view. An app core that presets a form from its model sets the fields
+//! after, with `edit`. `edit` merges the fields an edit sends into the
+//! values held, and does nothing for a form that is not open.
 //!
 //! Memory: the store copies what it is handed, each form into an arena of
 //! its own, and frees it when the form is closed, set again or the store is
@@ -23,6 +28,7 @@ const typed = @import("typed.zig");
 /// The store of the values of the forms of the compiled machine `M`.
 pub fn FormStore(comptime M: type) type {
     const names = @typeInfo(M.Form).@"enum".field_names;
+    comptime checkParams(M);
     return struct {
         const Self = @This();
 
@@ -75,6 +81,25 @@ pub fn FormStore(comptime M: type) type {
             store.set(form, initial(form));
         }
 
+        /// Opens the form of `view` with what it starts with, and sets each
+        /// field that has the name of a param of the view to that param; a
+        /// param that is null leaves the field as it starts. Nothing happens
+        /// for a view without a form.
+        pub fn openFor(store: *Self, comptime view: M.View, params: M.ViewParamsOf(view)) void {
+            const of_view = comptime M.formOf(view);
+            const form = of_view orelse return;
+            const P = M.ViewParamsOf(view);
+            var values = initial(form);
+            if (P != void) inline for (@typeInfo(P).@"struct".field_names) |name| {
+                if (comptime !@hasField(M.FieldsOf(form), name)) continue;
+                const param = @field(params, name);
+                if (comptime @typeInfo(@TypeOf(param)) == .optional) {
+                    if (param) |value| @field(values, name) = value;
+                } else @field(values, name) = param;
+            };
+            store.set(form, values);
+        }
+
         /// Holds a copy of `values` as those of `form`, which is open from
         /// now on. `values` may point into what the form held before.
         pub fn set(store: *Self, comptime form: M.Form, values: M.FieldsOf(form)) void {
@@ -103,6 +128,34 @@ pub fn FormStore(comptime M: type) type {
     };
 }
 
+/// Refuses a view of `M` with a param and a field of its form of one name
+/// and different types: a field of type `?T` takes a param of type `T` or
+/// `?T`. It runs for every view when the store of `M` is made.
+fn checkParams(comptime M: type) void {
+    @setEvalBranchQuota(100_000);
+    for (@typeInfo(M.View).@"enum".field_names) |view_name| {
+        const view = @field(M.View, view_name);
+        const form = M.formOf(view) orelse continue;
+        const P = M.ViewParamsOf(view);
+        if (P == void) continue;
+        const F = M.FieldsOf(form);
+        const params = @typeInfo(P).@"struct";
+        for (params.field_names, params.field_types) |name, Param| {
+            if (!@hasField(F, name)) continue;
+            const Field = @FieldType(F, name);
+            if (Param == Field or Param == @typeInfo(Field).optional.child) continue;
+            @compileError(std.fmt.comptimePrint(
+                "views.{s}.params.{s}: the param is a {s}, but the field of its name in the form {s} is a {s}; " ++
+                    "a param fills the field of its name in the view's form, so it is a {s} or a {s}",
+                .{
+                    view_name,        name,                                       @typeName(Param), @tagName(form),
+                    @typeName(Field), @typeName(@typeInfo(Field).optional.child), @typeName(Field),
+                },
+            ));
+        }
+    }
+}
+
 const Note = struct {
     title: ?[]const u8 = null,
     tags: ?[]const []const u8 = null,
@@ -115,6 +168,14 @@ const Search = struct {
     query: ?[]const u8 = null,
 };
 
+/// What `Edit` opens with: a `T` and a `?T` for fields of `Note`, and a
+/// param without a field of its name.
+const NoteParams = struct {
+    title: []const u8,
+    pinned: ?bool = null,
+    reason: ?[]const u8 = null,
+};
+
 const compile = @import("compile.zig");
 
 const test_machine = compile.Compiled(.{
@@ -122,8 +183,17 @@ const test_machine = compile.Compiled(.{
     .state = struct {},
     .forms = &.{ .{ .name = .Note, .type = Note }, .{ .name = .Search, .type = Search } },
     .views = &.{
-        .{ .name = .Home, .kind = .main, .form = .Search },
-        .{ .name = .Edit, .kind = .main, .form = .Note },
+        .{
+            .name = .Home,
+            .kind = .main,
+            .form = .Search,
+            .actions = &.{
+                .{ .name = .edit, .do = .to(.Edit), .params = .of(.{ .title = "" }) },
+                .{ .name = .about, .do = .to(.About), .params = .of(.{ .title = "" }) },
+            },
+        },
+        .{ .name = .Edit, .kind = .main, .form = .Note, .params = NoteParams },
+        .{ .name = .About, .kind = .main, .params = NoteParams },
     },
 });
 
@@ -173,4 +243,36 @@ test "an edit sets the fields it sends, and copies what it keeps" {
     // Opening again starts over.
     store.open(.Note);
     try std.testing.expectEqualStrings("", store.get(.Note).?.title.?);
+}
+
+test "a form opens with the params of its view, and keeps copies of them" {
+    const Store = FormStore(test_machine);
+    const gpa = std.testing.allocator;
+    var store: Store = .init(gpa);
+    defer store.deinit();
+    // A `T` and a `?T` param set the fields of their names; `reason` has no field, and `tags`
+    // has no param: it starts as `initial` has it.
+    const title = try gpa.dupe(u8, "draft");
+    const reason = try gpa.dupe(u8, "why");
+    store.openFor(.Edit, .{ .title = title, .pinned = true, .reason = reason });
+    gpa.free(title);
+    gpa.free(reason);
+    var note = store.get(.Note).?;
+    try std.testing.expectEqualStrings("draft", note.title.?);
+    try std.testing.expectEqual(true, note.pinned.?);
+    try std.testing.expectEqual(0, note.tags.?.len);
+    // A param that is null leaves the field as `initial` has it.
+    store.openFor(.Edit, .{ .title = "again" });
+    note = store.get(.Note).?;
+    try std.testing.expectEqualStrings("again", note.title.?);
+    try std.testing.expectEqual(false, note.pinned.?);
+    // A view without params opens its form with what it starts with.
+    store.openFor(.Home, {});
+    try std.testing.expectEqual(null, store.get(.Search).?.query);
+    // A view without a form opens none.
+    store.close(.Note);
+    store.close(.Search);
+    store.openFor(.About, .{ .title = "about" });
+    try std.testing.expectEqual(null, store.get(.Note));
+    try std.testing.expectEqual(null, store.get(.Search));
 }

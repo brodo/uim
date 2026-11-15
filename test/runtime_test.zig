@@ -241,9 +241,9 @@ fn World(comptime M: type) type {
             };
         }
 
-        pub fn onOpen(w: *Self, comptime view: M.View, _: M.ViewParamsOf(view)) void {
+        pub fn onOpen(w: *Self, comptime view: M.View, params: M.ViewParamsOf(view)) void {
             must(w.opened.append(w.a, view));
-            if (comptime M.formOf(view)) |form| w.forms.open(form);
+            w.forms.openFor(view, params);
         }
 
         pub fn onClose(w: *Self, comptime view: M.View, _: M.ViewParamsOf(view)) void {
