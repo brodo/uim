@@ -126,6 +126,15 @@ pub fn write(comptime M: type, prefix: []const u8, w: *Writer) Writer.Error!void
         try w.writeAll("};\n\n");
     }
 
+    if (comptime pointer(d.settings)) |P| try h.fixed(
+        "/* Creates a core and its threads with `settings`. NULL if that fails, or\n" ++
+            " * if the settings are NULL or can't be read. Nothing happens until\n" ++
+            " * $p_start. */\n$p_core *$p_create(const " ++ P ++ " *settings);\n\n",
+    ) else try h.fixed(
+        "/* Creates a core and its threads; `settings` is NULL: the machine names\n" ++
+            " * none. NULL if that fails. Nothing happens until $p_start. */\n" ++
+            "$p_core *$p_create(const void *settings);\n\n",
+    );
     try h.fixed(fixed_functions);
     try typedFunctions(M, h);
 
@@ -837,17 +846,18 @@ const fixed_types =
 ;
 
 const fixed_functions =
-    \\/* Creates a core and its threads. NULL if that fails. `on_effect` may be
-    \\ * NULL. Nothing happens until $p_start. */
-    \\$p_core *$p_create($p_event_fn on_event, $p_effect_fn on_effect, void *ctx);
-    \\
     \\/* Handles the messages queued so far, stops every thread and frees the
     \\ * core. No callback runs after it returns. Not from inside a callback.
     \\ * The events, effects and windows the shell holds stay valid. */
     \\void $p_destroy($p_core *core);
     \\
+    \\/* Passes the callbacks and their context, and begins the session.
+    \\ * `on_effect` may be NULL: a shell effect then fails as Internal. No
+    \\ * function but $p_destroy may be called before it returns. A second
+    \\ * $p_start keeps the callbacks of the first. */
+    \\void $p_start($p_core *core, $p_event_fn on_event, $p_effect_fn on_effect, void *ctx);
+    \\
     \\/* Messages: queued for the core thread; they return at once. */
-    \\void $p_start($p_core *core);
     \\/* `revision` and `view_id` are those of the $p_shown the user acted on.
     \\ * `view_id` and `action` say what `payload` points to; `view_id` is used
     \\ * for nothing else. */

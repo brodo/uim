@@ -6,11 +6,12 @@
 //! view model of a view, the items of its lists, the payload of an action,
 //! the payload of an effect (the operation's `request`), its subject and its
 //! result, the data of an error whose name `error_data` declares, the data of
-//! a notification and the fields of a form. Each crosses as a `Shaped`: a
-//! pointer to the C struct of its type, to a `uint32_t` for a union without
-//! data, or null where the machine names no type. Which one is fixed per
-//! view, list, action, operation, error name, notification kind and form, and
-//! for the subject per machine, which an operation has or has not; the
+//! a notification, the fields of a form and the settings of `create`. Each
+//! crosses as a `Shaped`: a pointer to the C struct of its type, to a
+//! `uint32_t` for a union without data, or null where the machine names no
+//! type. Which one is fixed per view, list, action, operation, error name,
+//! notification kind and form, and for the subject and the settings per
+//! machine, which an operation has or has not; the
 //! header `uim-gen` writes says it, and its typed functions read and pass
 //! each as its struct. A function names each of those by its id, a constant
 //! of that header whose C enum is the kind's: the index of a view, an
@@ -28,11 +29,20 @@
 //!
 //! The project type declares:
 //! - `machine`: the compiled machine, `uim.Compiled(...)`
-//! - `create(gpa, io) !*Project` and `destroy(p) void`
+//! - `create(gpa, io, env, settings) !*Project` and `destroy(p) void`: `env`
+//!   is the core's copy of the environment of the process, a
+//!   `*const std.process.Environ.Map` that lives as long as the project, and
+//!   `settings` the `machine.Settings` the shell created the core with,
+//!   valid during the call
 //! - `app(p) uim.Runtime(machine).App`
 //! - optionally `routes(p) []const uim.Host(machine).Route` and
 //!   `timers(p) []const uim.Host(machine).Timer`
 //! - optionally `allocator() Allocator`; the default is `std.heap.smp_allocator`
+//!
+//! The callbacks come with `start`, after `create`, so their context can be
+//! the object that owns the core. The core's `Io` has a copy of the
+//! environment of the process, taken by `create`: libc's `environ` on a POSIX
+//! system, empty without libc, and the process's on Windows.
 //!
 //! Memory: an event and an effect a callback is passed, and the window
 //! `slice` returns, are each an allocation of its own, with everything they
@@ -53,6 +63,8 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ArenaAllocator = std.heap.ArenaAllocator;
 const Io = std.Io;
+const Environ = std.process.Environ;
+const builtin = @import("builtin");
 const m = @import("machine.zig");
 const cabi = @import("cabi.zig");
 const typed = @import("typed.zig");
@@ -413,37 +425,61 @@ pub fn Abi(comptime Project: type) type {
 
         pub const Core = struct {
             gpa: Allocator,
+            /// A copy of the environment of the process, taken by `create`.
+            env: Environ.Map,
+            /// The same environment, as the `Io` has it.
+            env_block: Environ.Block,
             threaded: Io.Threaded,
             project: *Project,
             runtime: *Rt,
             host: *H,
+            /// Set by `start`, before `started`.
+            callbacks: Callbacks = undefined,
+            started: std.atomic.Value(bool) = .init(false),
+        };
+
+        const Callbacks = struct {
             on_event: EventFn,
             on_effect: ?EffectFn,
             ctx: ?*anyopaque,
         };
 
-        /// Creates a core and its threads. Null if that fails. Nothing happens until `start`.
-        pub fn create(on_event: EventFn, on_effect: ?EffectFn, ctx: ?*anyopaque) callconv(.c) ?*Core {
-            return tryCreate(on_event, on_effect, ctx) catch null;
+        /// Creates a core and its threads with `settings`, a pointer to the
+        /// C struct of the machine's `Settings`; NULL for a machine without
+        /// settings. Null if that fails, or the settings can't be read.
+        /// Nothing happens until `start`.
+        pub fn create(settings: Shaped) callconv(.c) ?*Core {
+            return tryCreate(settings) catch null;
         }
 
-        fn tryCreate(on_event: EventFn, on_effect: ?EffectFn, ctx: ?*anyopaque) !*Core {
+        fn tryCreate(settings: Shaped) !*Core {
             const gpa = if (@hasDecl(Project, "allocator")) Project.allocator() else std.heap.smp_allocator;
+            var arena: ArenaAllocator = .init(gpa);
+            defer arena.deinit();
+            var why: []const u8 = "";
+            const read = try cabi.readValue(M.Settings, arena.allocator(), settings, &why);
+
             const core = try gpa.create(Core);
             errdefer gpa.destroy(core);
             core.* = .{
                 .gpa = gpa,
-                .threaded = .init(gpa, .{}),
+                .env = try processEnviron().createMap(gpa),
+                .env_block = undefined,
+                .threaded = undefined,
                 .project = undefined,
                 .runtime = undefined,
                 .host = undefined,
-                .on_event = on_event,
-                .on_effect = on_effect,
-                .ctx = ctx,
             };
+            errdefer core.env.deinit();
+            core.env_block = if (Environ.Block == Environ.PosixBlock)
+                try core.env.createPosixBlock(gpa, .{})
+            else
+                processEnviron().block;
+            errdefer core.env_block.deinit(gpa);
+            core.threaded = .init(gpa, .{ .environ = .{ .block = core.env_block } });
             errdefer core.threaded.deinit();
             const io = core.threaded.io();
-            core.project = try Project.create(gpa, io);
+            core.project = try Project.create(gpa, io, &core.env, read);
             errdefer core.project.destroy();
             core.runtime = Rt.create(gpa, core.project.app());
             errdefer core.runtime.destroy();
@@ -452,7 +488,7 @@ pub fn Abi(comptime Project: type) type {
                 .timers = if (@hasDecl(Project, "timers")) core.project.timers() else &.{},
                 .ctx = core,
                 .onEvent = onEvent,
-                .onEffect = if (on_effect != null) onEffect else null,
+                .onEffect = onEffect,
             });
             return core;
         }
@@ -467,14 +503,24 @@ pub fn Abi(comptime Project: type) type {
             c.runtime.destroy();
             c.project.destroy();
             c.threaded.deinit();
+            c.env_block.deinit(c.gpa);
+            c.env.deinit();
             c.gpa.destroy(c);
         }
 
-        // ---- messages: queued for the core thread; they return at once ----
-
-        pub fn start(core: *Core) callconv(.c) void {
+        /// Passes the callbacks and their context, and begins the session.
+        /// `on_effect` may be null: a shell effect then fails as `Internal`.
+        /// No function but `destroy` may be called before it returns. A
+        /// second `start` keeps the callbacks of the first.
+        pub fn start(core: *Core, on_event: EventFn, on_effect: ?EffectFn, ctx: ?*anyopaque) callconv(.c) void {
+            if (!core.started.load(.acquire)) {
+                core.callbacks = .{ .on_event = on_event, .on_effect = on_effect, .ctx = ctx };
+                core.started.store(true, .release);
+            }
             core.host.start();
         }
+
+        // ---- messages: queued for the core thread; they return at once ----
 
         /// Queues the message `build` makes in the draft's arena. One it
         /// can't read is queued as refused, as the message `label`.
@@ -682,13 +728,20 @@ pub fn Abi(comptime Project: type) type {
 
         fn onEvent(ctx: ?*anyopaque, event: Rt.Event) void {
             const core: *Core = @ptrCast(@alignCast(ctx.?));
-            core.on_event(core.ctx, writeEvent(M, core.gpa, event) catch oom());
+            if (!core.started.load(.acquire)) return;
+            const cb = core.callbacks;
+            cb.on_event(cb.ctx, writeEvent(M, core.gpa, event) catch oom());
         }
 
         fn onEffect(ctx: ?*anyopaque, request: *const Rt.Request) void {
             if (comptime !has_operations) unreachable;
             const core: *Core = @ptrCast(@alignCast(ctx.?));
-            core.on_effect.?(core.ctx, writeEffect(core.gpa, request) catch oom());
+            const on_effect = if (core.started.load(.acquire)) core.callbacks.on_effect else null;
+            const run = on_effect orelse return core.host.resolve(request.call.id, .{ .failure = .{
+                .name = .Internal,
+                .cause = "no executor and no shell runs this operation",
+            } });
+            run(core.callbacks.ctx, writeEffect(core.gpa, request) catch oom());
         }
 
         /// The effect of `request`, in an allocation of its own.
@@ -705,6 +758,17 @@ pub fn Abi(comptime Project: type) type {
             return &owned.value;
         }
     };
+}
+
+/// The environment of the process: a library has no `main` that is handed
+/// it. On a POSIX system it is libc's `environ`, and empty without libc.
+fn processEnviron() Environ {
+    if (Environ.Block == Environ.GlobalBlock) return .{ .block = if (builtin.os.tag == .windows) .global else .empty };
+    if (comptime !builtin.link_libc) return .empty;
+    const all = std.c.environ;
+    var len: usize = 0;
+    while (all[len] != null) len += 1;
+    return .{ .block = .{ .slice = all[0..len :null] } };
 }
 
 fn oom() noreturn {

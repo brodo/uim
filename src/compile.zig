@@ -91,6 +91,8 @@ pub fn Compiled(comptime d: def.Machine) type {
         /// What a request acts on, for an operation with a subject: one type
         /// for the whole machine, `void` for a machine that names none.
         pub const Subject = d.subject orelse void;
+        /// What a shell creates a core with, `void` for a machine that names none.
+        pub const Settings = d.settings orelse void;
         /// What an operation's request reports progress with.
         pub const Progress = UnionOf(Operation, namesOf(d.operations), fieldTypes(d.operations, "progress"));
         /// The fields of a form: what an edit sends, and what the app core holds.
@@ -240,8 +242,8 @@ pub fn Compiled(comptime d: def.Machine) type {
         /// The types of the values that cross the C ABI, each once: the
         /// params and the view model of a view, the items of its lists, the
         /// payload of an action, the request and the result of an operation,
-        /// the subject, the data of an error and of a notification, and the
-        /// fields of a form. Every one has a C layout, or the machine
+        /// the subject, the data of an error and of a notification, the
+        /// fields of a form and the settings. Every one has a C layout, or the machine
         /// doesn't compile.
         pub const crossing: []const type = blk: {
             @setEvalBranchQuota(quota);
@@ -260,6 +262,7 @@ pub fn Compiled(comptime d: def.Machine) type {
             for (d.error_data) |e| out = with(out, e.type);
             for (d.notifications) |n| out = with(out, n.type);
             for (d.forms) |f| out = with(out, f.type);
+            out = with(out, d.settings);
             for (out) |T| _ = cabi.Held(T);
             break :blk out;
         };

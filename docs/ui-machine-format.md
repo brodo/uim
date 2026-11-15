@@ -58,6 +58,8 @@ pub const M = uim.Compiled(machine);
 - `forms` (optional): The forms, each with the type of its fields, a struct (section 8)
 - `subject` (optional): The type of what a request acts on, one for the whole machine
   (section 5)
+- `settings` (optional): The type of the settings a shell creates a core with, a struct. The C
+  ABI hands them to the project; the runtime never reads them
 
 ### 1.1 Syntax
 
@@ -100,9 +102,9 @@ pub const SyncStatus = enum { idle, busy };
 
 - **Naming types.** Where the machine has a value, it names the type of it: the live state, a
   view's `params`, `view_model` and `lists`, an action's `payload`, an operation's `params`,
-  `request`, `result` and `progress`, the machine's `subject`, and the types of `error_data`,
-  `notifications` and `forms`. The live state, params, view models, payloads and the fields of forms are
-  structs; the others may also be enums.
+  `request`, `result` and `progress`, the machine's `subject` and `settings`, and the types of
+  `error_data`, `notifications` and `forms`. The live state, params, view models, payloads, the
+  fields of forms and the settings are structs; the others may also be enums.
 - **What crosses the C ABI** is a type the ABI can lay out: `[]const u8` (a string), an int of
   8, 16, 32 or 64 bits, `f32` and `f64`, `bool`, an enum, a struct of these, `[]const T` and
   `?T`. A struct that holds itself does so through `?*const T` or a list. An item of a list is

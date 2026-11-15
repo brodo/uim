@@ -53,6 +53,8 @@ fn Checker(comptime Context: type) type {
             const d = c.d;
             if (d.views.len == 0) return say("views", "a machine needs a view", .{});
             if (@typeInfo(d.state) != .@"struct") return say("state", "the live state must be a struct", .{});
+            if (d.settings) |S| if (@typeInfo(S) != .@"struct")
+                return say("settings", "the settings are a struct", .{});
 
             var names: []const []const u8 = &.{};
             for (.{ "views", "routes", "operations" }) |kind| for (@field(d, kind)) |item| {

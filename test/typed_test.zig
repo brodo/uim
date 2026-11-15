@@ -214,7 +214,7 @@ test "the header lays out every struct as Zig does" {
             declared += 1;
         }
     }
-    try expectEqual(12, declared);
+    try expectEqual(13, declared); // with the settings
     try expectSameLayout(abi.Event, h.t_event);
     try expectSameLayout(abi.Shown, h.t_shown);
     try expectSameLayout(abi.Form, h.t_form);
@@ -390,9 +390,15 @@ const Project = struct {
         return std.testing.allocator;
     }
 
-    pub fn create(gpa: Allocator, _: Io) !*Project {
+    pub fn create(gpa: Allocator, _: Io, env: *const std.process.Environ.Map, settings: g.Settings) !*Project {
         const p = try gpa.create(Project);
         p.arena = .init(gpa);
+        // What the shell created the core with, copied: the settings are valid during `create` only.
+        created_with = .{
+            .label = try p.arena.allocator().dupe(u8, settings.label),
+            .limit = settings.limit,
+            .variables = env.count(),
+        };
         p.core = .{ .arena = p.arena.allocator() };
         p.echo = .{};
         p.table = .{.{ .op = .@"Op.Run", .executor = .typed(.@"Op.Run", &p.echo) }};
@@ -413,6 +419,9 @@ const Project = struct {
         return &p.table;
     }
 };
+
+/// What the last project was created with.
+var created_with: ?struct { label: []const u8, limit: ?u32, variables: usize } = null;
 
 comptime {
     abi.exportAll(Project, "t");
@@ -585,10 +594,17 @@ test "a session through the C header: structs in, structs out" {
     const gpa = std.testing.allocator;
     var log: Log = .{ .gpa = gpa, .io = std.testing.io };
     defer log.deinit();
-    const core = h.t_create(Log.onEvent, Log.onEffect, &log).?;
+    const setup: h.t_Setup = .{ .label = "first", .has_limit = 1, .limit = 7 };
+    const core = h.t_create(&setup).?;
     defer h.t_destroy(core);
+    // The settings reach the project, with the environment of the process.
+    try expectEqualStrings("first", created_with.?.label);
+    try expectEqual(7, created_with.?.limit);
+    var env = try std.testing.environ.createMap(gpa);
+    defer env.deinit();
+    try expectEqual(env.count(), created_with.?.variables);
 
-    h.t_start(core);
+    h.t_start(core, Log.onEvent, Log.onEffect, &log);
     try expectEqualStrings("shown Home revision=1 busy=- params=NULL model=null", try log.next());
 
     // A payload as a struct becomes the params of the view, as a struct. It
@@ -819,9 +835,10 @@ test "a view model, the items of a list, a notification and the fields of a form
     const gpa = std.testing.allocator;
     var log: Log = .{ .gpa = gpa, .io = std.testing.io };
     defer log.deinit();
-    const core = h.t_create(Log.onEvent, Log.onEffect, &log).?;
+    const setup: h.t_Setup = .{ .label = "second", .has_limit = 0, .limit = 0 };
+    const core = h.t_create(&setup).?;
     defer h.t_destroy(core);
-    h.t_start(core);
+    h.t_start(core, Log.onEvent, Log.onEffect, &log);
     try expectEqualStrings("shown Home revision=1 busy=- params=NULL model=null", try log.next());
 
     // A window of items, as structs one after another.
@@ -908,10 +925,38 @@ const Keeper = struct {
     }
 };
 
+test "a shell effect fails as Internal when the shell passed no effect callback" {
+    const gpa = std.testing.allocator;
+    var log: Log = .{ .gpa = gpa, .io = std.testing.io };
+    defer log.deinit();
+    const setup: h.t_Setup = .{ .label = "no effects", .has_limit = 0, .limit = 0 };
+    const core = h.t_create(&setup).?;
+    defer h.t_destroy(core);
+    h.t_start(core, Log.onEvent, null, &log);
+    try expectEqualStrings("shown Home revision=1 busy=- params=NULL model=null", try log.next());
+    var pick: h.t_Pick = std.mem.zeroes(h.t_Pick);
+    pick.has_where = 1;
+    pick.where = .{ .x = 1, .has_label = 1, .label = "here" };
+    h.t_send_pick_Pick(core, 1, h.T_VIEW_Home, &pick);
+    try expectEqualStrings("shown Home revision=1 busy=Op.Pick params=NULL model=null", try log.next());
+    try expectEqualStrings(
+        "shown Err revision=2 busy=- params=NULL " ++
+            "error=Internal:no executor and no shell runs this operation model=null",
+        try log.next(),
+    );
+}
+
+test "a core is not created without its settings, or with settings it can't read" {
+    try expectEqual(null, h.t_create(null));
+    const unreadable: h.t_Setup = .{ .label = null, .has_limit = 0, .limit = 0 };
+    try expectEqual(null, h.t_create(&unreadable));
+}
+
 test "an event the shell keeps outlives the core, until the shell releases it" {
     var keeper: Keeper = .{ .io = std.testing.io };
-    const core = h.t_create(Keeper.onEvent, null, &keeper).?;
-    h.t_start(core);
+    const setup: h.t_Setup = .{ .label = "kept", .has_limit = 0, .limit = 0 };
+    const core = h.t_create(&setup).?;
+    h.t_start(core, Keeper.onEvent, null, &keeper);
     try keeper.got.waitTimeout(keeper.io, .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } });
     h.t_destroy(core);
     // The core is gone; the event holds nothing of it. The checking allocator of the

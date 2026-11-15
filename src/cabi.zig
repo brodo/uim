@@ -308,13 +308,20 @@ pub fn readCase(
     if (comptime isEmpty(U)) unreachable else switch (tag) {
         inline else => |t| {
             const F = @FieldType(U, @tagName(t));
-            if (F == void) return @unionInit(U, @tagName(t), {});
-            if (comptime isBare(F)) return @unionInit(U, @tagName(t), .{});
-            const p = ptr orelse return invalid("the " ++ short(F) ++ " is NULL", why);
-            const from: *const Held(F) = @ptrCast(@alignCast(p));
-            return @unionInit(U, @tagName(t), try read(F, arena, from, why));
+            return @unionInit(U, @tagName(t), try readValue(F, arena, ptr, why));
         },
     }
+}
+
+/// The value of type `T` that `ptr` points to, as `writeValue` writes it:
+/// nothing is read for `void` or a struct without fields, and else a null
+/// `ptr` is `error.Invalid`.
+pub fn readValue(comptime T: type, arena: Allocator, ptr: ?*const anyopaque, why: *[]const u8) ReadError!T {
+    if (T == void) return {};
+    if (comptime isBare(T)) return .{};
+    const p = ptr orelse return invalid("the " ++ short(T) ++ " is NULL", why);
+    const from: *const Held(T) = @ptrCast(@alignCast(p));
+    return read(T, arena, from, why);
 }
 
 /// A pointer to the value of `u`'s case as it is held in C, in `arena`.

@@ -19,7 +19,7 @@ The API of each part is described at the top of its file and on its declarations
 - `src/runtime.zig`: `Runtime(M)`, and `App.of(&impl)` for the hooks of an app core, each
   called with the types of the operation, view, list or form it is for
 - `src/typed.zig`: Copying, comparing and picking values of a machine's types
-- `src/host.zig`: `Host(M)`, the core thread, with `Executor`s and timers
+- `src/host.zig`: `Host(M)`, the core thread, with `Executor`s, jobs, a job for tests and timers
 - `src/abi.zig`: `Abi(Project)` and `exportAll`, the C ABI of a core
 - `src/cabi.zig`: The C struct of a type, and the copies between the two
 - `src/header.zig`, `src/gen_main.zig`: `uim-gen`, which writes the C header of a machine's ABI,

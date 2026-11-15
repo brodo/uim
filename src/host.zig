@@ -87,7 +87,7 @@ pub fn Host(comptime M: type) type {
         executors: [M.machine.operations.len]?Executor,
         mailbox: Mailbox(Message) = .{},
         /// Requests an executor is running, by id. Core thread only.
-        jobs: std.AutoArrayHashMapUnmanaged(u64, *Job) = .empty,
+        jobs: std.AutoArrayHashMapUnmanaged(u64, *Work) = .empty,
         /// The executors' and the timers' threads.
         group: Io.Group = .init,
         core: Io.Future(void) = undefined,
@@ -99,8 +99,10 @@ pub fn Host(comptime M: type) type {
         threadlocal var on_core_thread_of: ?*const Self = null;
 
         /// One request on its way through an executor. `run` gets it on a
-        /// worker thread and may use every field but `host`'s internals.
-        /// `payload` and `subject` are the job's copies of the request's.
+        /// worker thread. `payload` and `subject` are the job's copies of the
+        /// request's. It holds nothing of a host: what it tells the outside
+        /// goes to `reporter`, so a test runs an executor on a job of its own
+        /// (`TestJob`).
         pub const Job = struct {
             id: u64,
             op: M.Operation,
@@ -112,14 +114,16 @@ pub fn Host(comptime M: type) type {
             /// Lives as long as the job. The outcome `run` returns is allocated here.
             arena: Allocator,
             io: Io,
-            host: *Self,
-            executor: ?Executor,
+            reporter: Reporter,
             cancelled: std.atomic.Value(bool) = .init(false),
             /// The error `fail` ended the request with.
             failure: ?OpError = null,
-            outcome: Outcome = undefined,
-            done: Message,
-            arena_state: ArenaAllocator,
+
+            /// Takes the progress a job reports, on the thread of its executor.
+            pub const Reporter = struct {
+                ptr: ?*anyopaque,
+                progress: *const fn (ptr: ?*anyopaque, job: *Job, data: M.Progress) void,
+            };
 
             /// The request was cancelled or replaced, or the host is shutting
             /// down. The executor should stop and return; what it returns is
@@ -130,7 +134,7 @@ pub fn Host(comptime M: type) type {
 
             /// Reports progress: the case of the job's operation.
             pub fn progress(job: *Job, data: M.Progress) void {
-                job.host.progress(job.id, data);
+                job.reporter.progress(job.reporter.ptr, job, data);
             }
 
             /// Ends the request with an error: `return job.fail(err, cause)`
@@ -159,9 +163,93 @@ pub fn Host(comptime M: type) type {
                 return .{ .failure = .{ .name = .Internal, .cause = @errorName(err) } };
             }
 
-            fn cancel(job: *Job) void {
+            /// Marks the job as cancelled and tells `executor`, once.
+            fn cancelWith(job: *Job, executor: ?Executor) void {
                 if (job.cancelled.swap(true, .acq_rel)) return;
-                if (job.executor) |e| e.vtable.cancel(e.ptr, job);
+                if (executor) |e| e.vtable.cancel(e.ptr, job);
+            }
+        };
+
+        /// What the host keeps of a job beside it.
+        const Work = struct {
+            job: Job,
+            host: *Self,
+            executor: ?Executor,
+            outcome: Outcome = undefined,
+            done: Message,
+            arena_state: ArenaAllocator,
+
+            fn of(job: *Job) *Work {
+                return @fieldParentPtr("job", job);
+            }
+
+            fn cancel(work: *Work) void {
+                work.job.cancelWith(work.executor);
+            }
+
+            fn reportProgress(ptr: ?*anyopaque, job: *Job, data: M.Progress) void {
+                const host: *Self = @ptrCast(@alignCast(ptr.?));
+                host.progress(job.id, data);
+            }
+        };
+
+        /// A job for a test that runs an executor itself, without a host. It
+        /// keeps the progress the executor reports, and everything is
+        /// allocated in the arena it is created in.
+        pub const TestJob = struct {
+            job: Job,
+            /// What the executor reported, in order.
+            reported: std.ArrayList(M.Progress) = .empty,
+
+            /// A job of `op` with copies of `request` and `subject`.
+            pub fn create(
+                arena: Allocator,
+                io: Io,
+                comptime op: M.Operation,
+                request: M.RequestOf(op),
+                subject: ?M.Subject,
+            ) *TestJob {
+                const tj = must(arena.create(TestJob));
+                tj.* = .{ .job = .{
+                    .id = 1,
+                    .op = op,
+                    .payload = typed.clone(arena, @unionInit(M.Request, @tagName(op), request)),
+                    .subject = typed.clone(arena, subject),
+                    .arena = arena,
+                    .io = io,
+                    .reporter = .{ .ptr = tj, .progress = record },
+                } };
+                return tj;
+            }
+
+            /// Runs `executor` on the job: the result of its operation, or
+            /// `error.OpFailed` with the error in `job.failure`.
+            pub fn run(tj: *TestJob, comptime op: M.Operation, executor: Executor) error{OpFailed}!M.ResultOf(op) {
+                std.debug.assert(tj.job.op == op);
+                switch (executor.run(&tj.job)) {
+                    .result => |result| return @field(result, @tagName(op)),
+                    .failure => |failure| {
+                        tj.job.failure = failure;
+                        return error.OpFailed;
+                    },
+                }
+            }
+
+            /// Marks the job as cancelled and tells `executor`, as a host does.
+            pub fn cancel(tj: *TestJob, executor: ?Executor) void {
+                tj.job.cancelWith(executor);
+            }
+
+            /// The progress reported, each the case of `op`.
+            pub fn progressOf(tj: *const TestJob, comptime op: M.Operation) []const M.ProgressOf(op) {
+                const out = must(tj.job.arena.alloc(M.ProgressOf(op), tj.reported.items.len));
+                for (out, tj.reported.items) |*to, data| to.* = @field(data, @tagName(op));
+                return out;
+            }
+
+            fn record(ptr: ?*anyopaque, job: *Job, data: M.Progress) void {
+                const tj: *TestJob = @ptrCast(@alignCast(ptr.?));
+                must(tj.reported.append(job.arena, typed.clone(job.arena, data)));
             }
         };
 
@@ -177,24 +265,35 @@ pub fn Host(comptime M: type) type {
                 cancel: *const fn (*anyopaque, *Job) void,
             };
 
+            /// Runs the executor on `job`, on the caller's thread.
+            pub fn run(e: Executor, job: *Job) Outcome {
+                return e.vtable.run(e.ptr, job);
+            }
+
             /// Wraps a pointer to an implementation of the operation `op`. It
-            /// declares `run(job: *Job, request: M.RequestOf(op)) !M.ResultOf(op)`,
-            /// `void` for a type the operation doesn't declare, and may
-            /// declare `cancel(job: *Job) void`. An error from `run` is the
-            /// error `Internal` of the operation; `error.Canceled` is the
-            /// error `Cancelled`, and the error of `job.fail` the error it
-            /// was given. Routed to another operation, it fails the request
-            /// as `Internal`.
+            /// declares `run(comptime op: M.Operation, job: *Job, request:
+            /// M.RequestOf(op)) !M.ResultOf(op)`, which may serve many
+            /// operations, or `run(job: *Job, request: M.RequestOf(op))
+            /// !M.ResultOf(op)` for this one; a type is `void` where the
+            /// operation declares none. It may declare `cancel(job: *Job)
+            /// void`. An error from `run` is the error `Internal` of the
+            /// operation; `error.Canceled` is the error `Cancelled`, and the
+            /// error of `job.fail` the error it was given. Routed to another
+            /// operation, it fails the request as `Internal`.
             pub fn typed(comptime op: M.Operation, impl: anytype) Executor {
                 const T = @typeInfo(@TypeOf(impl)).pointer.child;
                 const name = @tagName(op);
+                const many = @typeInfo(@TypeOf(T.run)).@"fn".param_types.len == 4;
                 const Wrap = struct {
                     fn runJob(p: *anyopaque, job: *Job) Outcome {
                         if (job.op != op) return .{ .failure = .{
                             .name = .Internal,
                             .cause = "the executor of " ++ name ++ " was routed to another operation",
                         } };
-                        const result = implOf(T, p).run(job, @field(job.payload, name)) catch |e| return job.failed(e);
+                        const impl_ptr = implOf(T, p);
+                        const request = @field(job.payload, name);
+                        const ran = if (many) impl_ptr.run(op, job, request) else impl_ptr.run(job, request);
+                        const result = ran catch |e| return job.failed(e);
                         return .{ .result = @unionInit(M.Result, name, result) };
                     }
                     const vtable: VTable = .{ .run = runJob, .cancel = cancelOf(T) };
@@ -214,6 +313,17 @@ pub fn Host(comptime M: type) type {
                 }.cancelJob;
             }
         };
+
+        /// A route for each operation of `ops` to `impl`, whose `run` takes the
+        /// operation (`Executor.typed`). An operation listed twice doesn't compile.
+        pub fn routesOf(comptime ops: []const M.Operation, impl: anytype) [ops.len]Route {
+            comptime for (ops, 0..) |op, i| for (ops[0..i]) |earlier| {
+                if (op == earlier) @compileError(@tagName(op) ++ " is listed twice");
+            };
+            var out: [ops.len]Route = undefined;
+            inline for (ops, &out) |op, *route| route.* = .{ .op = op, .executor = .typed(op, impl) };
+            return out;
+        }
 
         /// The executor for an operation.
         pub const Route = struct {
@@ -262,7 +372,7 @@ pub fn Host(comptime M: type) type {
                 start_task: M.Task,
                 /// A message that could not be read: it is rejected as it says.
                 refuse: Rt.Rejected,
-                done: *Job,
+                done: *Work,
                 slice: *Query,
                 stop,
             };
@@ -312,13 +422,13 @@ pub fn Host(comptime M: type) type {
         fn shutDown(host: *Self) void {
             host.mailbox.push(host.io, &host.stop);
             host.core.await(host.io);
-            if (has_operations) for (host.jobs.values()) |job| job.cancel();
+            if (has_operations) for (host.jobs.values()) |work| work.cancel();
             host.group.cancel(host.io);
             while (host.mailbox.take()) |msg| switch (msg.body) {
                 .slice => |q| q.done.set(host.io),
                 else => host.release(msg),
             };
-            if (has_operations) for (host.jobs.values()) |job| host.freeJob(job);
+            if (has_operations) for (host.jobs.values()) |work| host.freeWork(work);
             host.jobs.deinit(host.gpa);
             host.scratch.deinit();
         }
@@ -491,7 +601,7 @@ pub fn Host(comptime M: type) type {
                 .cancel => |id| {
                     if (rt.isLate(id)) return;
                     const event = rt.cancel(id);
-                    if (event == .shown) if (host.jobs.get(id)) |job| job.cancel();
+                    if (event == .shown) if (host.jobs.get(id)) |work| work.cancel();
                     host.emit(event);
                 },
                 .start_task => |task| {
@@ -499,9 +609,9 @@ pub fn Host(comptime M: type) type {
                     const event = rt.startTask(task);
                     if (event != .rejected) host.emit(event);
                 },
-                .done => |job| {
-                    defer host.forget(job);
-                    if (rt.isInFlight(job.id)) host.emit(rt.resolve(job.id, job.outcome));
+                .done => |work| {
+                    defer host.forget(work);
+                    if (rt.isInFlight(work.job.id)) host.emit(rt.resolve(work.job.id, work.outcome));
                 },
                 .slice => |q| {
                     defer q.done.set(host.io);
@@ -509,7 +619,7 @@ pub fn Host(comptime M: type) type {
                 },
             }
             // Work nobody waits for any more is told to stop.
-            if (has_operations) for (host.jobs.values()) |job| if (!rt.isInFlight(job.id)) job.cancel();
+            if (has_operations) for (host.jobs.values()) |work| if (!rt.isInFlight(work.job.id)) work.cancel();
         }
 
         /// Runs the requests the message started and pushes its event.
@@ -535,26 +645,25 @@ pub fn Host(comptime M: type) type {
                 if (host.options.onEffect) |onEffect| return onEffect(host.options.ctx, request);
                 return host.failLater(request, "no executor and no shell runs this operation");
             };
-            const job = host.newJob(request, executor);
-            host.group.concurrent(host.io, work, .{job}) catch {
-                job.outcome = .{ .failure = .{ .name = .Internal, .cause = "no thread to run the executor on" } };
-                host.mailbox.push(host.io, &job.done);
+            const work = host.newWork(request, executor);
+            host.group.concurrent(host.io, runWork, .{work}) catch {
+                work.outcome = .{ .failure = .{ .name = .Internal, .cause = "no thread to run the executor on" } };
+                host.mailbox.push(host.io, &work.done);
             };
         }
 
         /// Fails a request once the current message is handled.
         fn failLater(host: *Self, request: *const Request, cause: []const u8) void {
-            const job = host.newJob(request, null);
-            job.outcome = .{ .failure = .{ .name = .Internal, .cause = cause } };
-            host.mailbox.push(host.io, &job.done);
+            const work = host.newWork(request, null);
+            work.outcome = .{ .failure = .{ .name = .Internal, .cause = cause } };
+            host.mailbox.push(host.io, &work.done);
         }
 
         /// On a worker thread.
-        fn work(job: *Job) void {
-            const executor = job.executor.?;
-            job.outcome = executor.vtable.run(executor.ptr, job);
-            // The core thread may free the job as soon as it is queued.
-            job.host.mailbox.push(job.io, &job.done);
+        fn runWork(work: *Work) void {
+            work.outcome = work.executor.?.run(&work.job);
+            // The core thread may free the work as soon as it is queued.
+            work.host.mailbox.push(work.job.io, &work.done);
         }
 
         /// On a timer's thread.
@@ -568,37 +677,41 @@ pub fn Host(comptime M: type) type {
         /// The job copies the payload and the subject of the request: the
         /// executor reads them on another thread, also once the runtime has
         /// freed a request that ended or that a newer one replaced.
-        fn newJob(host: *Self, request: *const Request, executor: ?Executor) *Job {
-            const job = must(host.gpa.create(Job));
-            job.* = .{
-                .id = request.call.id,
-                .op = request.call.op,
-                .payload = undefined,
-                .subject = undefined,
-                .arena = undefined,
-                .io = host.io,
+        fn newWork(host: *Self, request: *const Request, executor: ?Executor) *Work {
+            const work = must(host.gpa.create(Work));
+            work.* = .{
+                .job = .{
+                    .id = request.call.id,
+                    .op = request.call.op,
+                    .payload = undefined,
+                    .subject = undefined,
+                    .arena = undefined,
+                    .io = host.io,
+                    .reporter = .{ .ptr = host, .progress = Work.reportProgress },
+                },
                 .host = host,
                 .executor = executor,
-                .done = .{ .body = .{ .done = job } },
+                .done = .{ .body = .{ .done = work } },
                 .arena_state = .init(host.gpa),
             };
-            job.arena = job.arena_state.allocator();
-            job.payload = typed.clone(job.arena, request.payload);
-            job.subject = typed.clone(job.arena, request.subject);
-            must(host.jobs.put(host.gpa, job.id, job));
-            return job;
+            const arena = work.arena_state.allocator();
+            work.job.arena = arena;
+            work.job.payload = typed.clone(arena, request.payload);
+            work.job.subject = typed.clone(arena, request.subject);
+            must(host.jobs.put(host.gpa, work.job.id, work));
+            return work;
         }
 
-        fn forget(host: *Self, job: *Job) void {
+        fn forget(host: *Self, work: *Work) void {
             if (comptime !has_operations) unreachable;
-            _ = host.jobs.swapRemove(job.id);
-            host.freeJob(job);
+            _ = host.jobs.swapRemove(work.job.id);
+            host.freeWork(work);
         }
 
-        fn freeJob(host: *Self, job: *Job) void {
+        fn freeWork(host: *Self, work: *Work) void {
             if (comptime !has_operations) unreachable;
-            job.arena_state.deinit();
-            host.gpa.destroy(job);
+            work.arena_state.deinit();
+            host.gpa.destroy(work);
         }
 
         fn release(host: *Self, msg: *Message) void {

@@ -28,10 +28,12 @@ static void on_effect(void *ctx, const t_effect *effect) {
 
 int shell_main(void);
 int shell_main(void) {
-    t_core *core = t_create(on_event, on_effect, NULL);
+    t_Setup setup = {"core", 1, 3};
+    t_core *core = t_create(&setup);
     t_Path path = {"a"};
     t_window *window;
-    t_start(core);
+    /* The callbacks come after the core, so their context can be the core. */
+    t_start(core, on_event, on_effect, core);
     t_send_open(core, 1, T_VIEW_Home, &path);
     t_notify_moved(core, &path);
     window = t_slice(core, 1, T_LIST_items, 0, 10);

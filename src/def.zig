@@ -61,6 +61,9 @@ pub const Machine = struct {
     /// The type of what a request acts on: one for the whole machine. An
     /// operation with `subject = true` names one with each request.
     subject: ?type = null,
+    /// The type of the settings a shell creates a core with, a struct. The
+    /// C ABI hands them to the project's `create`; the runtime never reads them.
+    settings: ?type = null,
 };
 
 /// A name the machine chooses, with the type of its values.

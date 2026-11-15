@@ -46,7 +46,8 @@ The examples are taken from a notes app that syncs with a server, as in the form
 - Executors
   - Generic or per project: per project (some generic: clock, files)
   - Does IO?: **yes**
-  - Zig: `Executor.typed(op, &impl)`, on the types of its operation
+  - Zig: `Executor.typed(op, &impl)` or `Host.routesOf(ops, &impl)`, on the types of each
+    operation
 - Shells
   - Generic or per project: per project and platform
   - Does IO?: UI only
@@ -290,11 +291,12 @@ timers and two callbacks, and it has one function per message of §6.2.
 
 - **The mailbox** is an unbounded queue. A message call copies its data, queues it and returns;
   it never waits for the core thread.
-- **Executors.** A route names the executor of an operation. The host makes a *job* that holds
-  the runtime's request, so the executor reads its payload and its subject without a copy, and
-  runs the executor on a thread of the `Io`. The executor returns the outcome or reports
-  progress through the job. A request that is cancelled, or that a newer one replaced, has its job
-  marked as cancelled, and the executor is told.
+- **Executors.** A route names the executor of an operation. The host makes a *job* with a copy
+  of the request's payload and subject, and runs the executor on a thread of the `Io`. The
+  executor returns the outcome, and reports progress through the job's `Reporter`, which the host
+  implements. A request that is cancelled, or that a newer one replaced, has its job marked as
+  cancelled, and the executor is told. A job holds no host: `Host(M).TestJob` is a job for a
+  test that runs an executor itself, and records the progress it reports (ADR 0048).
 - **Shell effects.** An operation without a route goes to the effect callback. The shell reports
   its outcome with `resolve`.
 - **Timers.** A timer names a task and an interval. The host starts the task at each interval; a
@@ -321,7 +323,12 @@ timers and two callbacks, and it has one function per message of §6.2.
 
 The functions are `abi.Abi(Project)` (`src/abi.zig`), generic over the project's app core, routes
 and timers. `abi.exportAll(Project, "app")` exports them under a prefix, here `app`. The machine
-is compiled into the core, so the shell doesn't pass it.
+is compiled into the core, so the shell doesn't pass it. The shell passes the settings the
+machine names (`Machine.settings`) to `app_create`, and the callbacks to `app_start`, so their
+context can be the object that owns the core. The project's `create` gets the settings and a
+copy of the environment of the process, which the core's `Io` has too: a child process started
+through it inherits it and is found on its `PATH`. On a POSIX system the environment is libc's
+`environ`, so a core that needs it links libc; on macOS libc is always linked (ADR 0048).
 
 The shells get the ABI as one C header, which `uim-gen --prefix=app` writes from the machine
 and its Zig types at build time. It declares the functions, the event structs, an id type for
@@ -401,11 +408,15 @@ typedef struct app_window { app_list_id list; const void *items; size_t items_le
 typedef void (*app_event_fn)(void *ctx, const app_event *event);
 typedef void (*app_effect_fn)(void *ctx, const app_effect *effect);
 
-app_core *app_create(app_event_fn on_event, app_effect_fn on_effect, void *ctx);  // NULL if it fails
+// `settings` is the machine's settings type as its struct, or `const void *` and NULL for a
+// machine without one. NULL if it fails, or the settings are NULL or can't be read.
+app_core *app_create(const app_Settings *settings);
 void      app_destroy(app_core *);  // stops every thread; not from inside a callback
+// Begins the session with the callbacks; `on_effect` may be NULL. Before it returns, nothing
+// but app_destroy may be called.
+void      app_start(app_core *, app_event_fn on_event, app_effect_fn on_effect, void *ctx);
 
 // Messages: queued for the core thread; they return immediately. Outcomes arrive via on_event.
-void app_start (app_core *);
 // `revision` and `view_id` are those of the shown event the user acted on; a stale message is
 // refused (§6.3). `view_id` and `action` say what `payload` points to.
 void app_send  (app_core *, uint64_t revision, app_view_id view_id, app_action_id action,
@@ -476,8 +487,9 @@ static inline const char *app_view_name(app_view_id id);   /* and one per kind o
 - **Values with a type.** Every value that crosses has a type in the machine (ADR 0017): the
   params and the view model of a view, the fields of its form, the items of its lists, the
   payload of an action, the payload of an effect (the operation's `request`), its subject and
-  its result, the data of an error whose name the machine's `error_data` declares and the data
-  of a notification. In the structs of the ABI each is a `const void *`:
+  its result, the data of an error whose name the machine's `error_data` declares, the data
+  of a notification and the settings `app_create` takes. In the structs of the ABI each is a
+  `const void *`:
   - a struct, if the type is a struct with fields
   - a `uint32_t`, the index of the case, if the type is an enum
   - `NULL` without a type, or for a struct without fields, since there is nothing to pass
@@ -657,7 +669,9 @@ It says what the machine does while the request runs:
 - **Across the C ABI.** The same types are the structs a shell gets for an effect's payload and
   subject and passes for its result (§6.5).
 - **Typed executors.** `Executor.typed(op, &impl)` takes the request and returns the result of
-  one operation as their types (ADR 0036).
+  an operation as their types (ADR 0036). An implementation whose `run` takes the operation at
+  compile time serves many, and `Host.routesOf(ops, &impl)` routes each of `ops` to it; an
+  operation that isn't listed is a shell effect (ADR 0048).
 
 ### 7.4 Long lists: pages in the core, windows for the shell
 

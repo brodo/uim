@@ -38,6 +38,12 @@ pub const Where = struct {
 
 pub const Letter = enum { a, b };
 
+/// What a shell creates a core with.
+pub const Setup = struct {
+    label: []const u8,
+    limit: ?u32 = null,
+};
+
 pub const Found = struct {
     items: []const Item,
     total: u64,
@@ -123,6 +129,7 @@ pub const machine: uim.Machine = .{
         },
     },
     .subject = Path,
+    .settings = Setup,
     .operations = &.{
         .{ .name = .@"Op.Pick", .then = .stay, .request = Pick, .result = Found, .subject = true },
         .{ .name = .@"Op.Loose", .then = .stay, .request = Loose, .result = Tree },

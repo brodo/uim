@@ -109,7 +109,7 @@ const Gate = struct {
     stopped: std.atomic.Value(usize) = .init(0),
     told: std.atomic.Value(usize) = .init(0),
 
-    pub fn run(gate: *Gate, job: *Job, request: types.N) !types.N {
+    pub fn run(gate: *Gate, comptime op: g.Operation, job: *Job, request: g.RequestOf(op)) !g.ResultOf(op) {
         _ = gate.runs.fetchAdd(1, .monotonic);
         try expectEqualStrings("/repo", job.subject.?.repo);
         while (gate.held.load(.acquire)) {
@@ -119,7 +119,7 @@ const Gate = struct {
             }
             try gate.io.sleep(.fromMilliseconds(1), .awake);
         }
-        if (job.op == .@"Op.Push") job.progress(.{ .@"Op.Push" = .{ .n = 5 } });
+        if (op == .@"Op.Push") job.progress(.{ .@"Op.Push" = .{ .n = 5 } });
         return .{ .n = request.n };
     }
 
@@ -381,13 +381,10 @@ const Fixture = struct {
         f.recorder = .{ .gpa = gpa, .io = io };
         f.rt = Rt.create(gpa, .of(&f.core));
         errdefer f.rt.destroy();
+        // One gate runs four operations.
+        const routes = Host.routesOf(&.{ .@"Op.Save", .@"Op.Load", .@"Op.Push", .@"Op.Bg" }, &f.gate);
         f.host = try Host.create(gpa, io, f.rt, .{
-            .routes = &.{
-                .{ .op = .@"Op.Save", .executor = .typed(.@"Op.Save", &f.gate) },
-                .{ .op = .@"Op.Load", .executor = .typed(.@"Op.Load", &f.gate) },
-                .{ .op = .@"Op.Push", .executor = .typed(.@"Op.Push", &f.gate) },
-                .{ .op = .@"Op.Bg", .executor = .typed(.@"Op.Bg", &f.gate) },
-            },
+            .routes = &routes,
             .timers = config.timers,
             .ctx = &f.recorder,
             .onEvent = Recorder.onEvent,
@@ -701,6 +698,37 @@ test "messages from many threads are each handled once, one at a time" {
     try expectEqual(loads, f.gate.runs.load(.monotonic));
 }
 
+// ---- an executor without a host ----
+
+test "an executor runs on a test job, which records its progress" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var gate: Gate = .{ .io = std.testing.io };
+    const routes = Host.routesOf(&.{ .@"Op.Save", .@"Op.Push" }, &gate);
+
+    const push = Host.TestJob.create(arena, std.testing.io, .@"Op.Push", .{ .n = 3 }, .{ .repo = "/repo" });
+    try expectEqual(3, (try push.run(.@"Op.Push", routes[1].executor)).n);
+    const reported = push.progressOf(.@"Op.Push");
+    try expectEqual(1, reported.len);
+    try expectEqual(5, reported[0].n);
+
+    // Routed to another operation, the executor fails the job.
+    const save = Host.TestJob.create(arena, std.testing.io, .@"Op.Push", .{ .n = 1 }, .{ .repo = "/repo" });
+    try std.testing.expectError(error.OpFailed, save.run(.@"Op.Push", routes[0].executor));
+    try expectEqual(.Internal, save.job.failure.?.name);
+
+    // A job that is cancelled: the executor is told, and stops.
+    gate.held.store(true, .release);
+    const held = Host.TestJob.create(arena, std.testing.io, .@"Op.Save", .{ .n = 2 }, .{ .repo = "/repo" });
+    held.cancel(routes[0].executor);
+    try std.testing.expectError(error.OpFailed, held.run(.@"Op.Save", routes[0].executor));
+    try expectEqual(.Cancelled, held.job.failure.?.name);
+    try expectEqual(1, gate.told.load(.monotonic));
+    try expectEqual(1, gate.stopped.load(.monotonic));
+    try expectEqual(0, held.reported.items.len);
+}
+
 // ---- the C ABI ----
 
 const Project = struct {
@@ -715,7 +743,7 @@ const Project = struct {
         return std.testing.allocator;
     }
 
-    pub fn create(gpa: Allocator, io: Io) !*Project {
+    pub fn create(gpa: Allocator, io: Io, _: *const std.process.Environ.Map, _: void) !*Project {
         const p = try gpa.create(Project);
         p.arena = .init(gpa);
         p.core = .{ .a = p.arena.allocator() };
@@ -775,10 +803,10 @@ test "the C ABI: a session through the exported functions" {
     const gpa = std.testing.allocator;
     var recorder: Recorder = .{ .gpa = gpa, .io = std.testing.io };
     defer recorder.deinit();
-    const core = C.create(cEvent, cEffect, &recorder).?;
+    const core = C.create(null).?;
     defer C.destroy(core);
 
-    C.start(core);
+    C.start(core, cEvent, cEffect, &recorder);
     try expectEqualStrings(
         "{\"type\":\"shown\",\"view\":\"Home\",\"kind\":\"main\",\"params\":false,\"stack\":[\"Home\"]," ++
             "\"error\":null," ++
