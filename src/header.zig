@@ -221,9 +221,10 @@ const intro =
     \\ * of the ABI: the params and the view model of a view, the fields of its
     \\ * form, the items of its lists, the payload of an action, the payload,
     \\ * the subject and the result of an effect, the data of an error and of a
-    \\ * notification. The `static inline` functions at the end read and pass
-    \\ * each as its struct: $p_shown_<View>, $p_params_<View>, $p_form_<Form>,
-    \\ * $p_effect_<Effect>, $p_items_<list>, $p_send_<action>,
+    \\ * notification, and the progress of a call in flight. The `static inline`
+    \\ * functions at the end read and pass each as its struct: $p_shown_<View>,
+    \\ * $p_params_<View>, $p_form_<Form>, $p_effect_<Effect>,
+    \\ * $p_progress_<Effect>, $p_items_<list>, $p_send_<action>,
     \\ * $p_edit_<Form>_<field>, $p_resolve_<Effect> and $p_notify_<kind>. Each
     \\ * reads NULL for a value of another view, effect, form or list.
     \\ *
@@ -405,6 +406,13 @@ fn typedFunctions(comptime M: type, h: Header) Writer.Error!void {
                 "static inline const " ++ P ++ " *$p_effect_" ++ name ++ "(const $p_effect *effect) {\n" ++
                 "    return effect && effect->effect_id == $P_EFFECT_" ++ name ++
                 "\n        ? (const " ++ P ++ " *)effect->payload : NULL;\n}\n\n",
+        );
+        if (comptime pointer(S, e.progress)) |P| try h.fixed(
+            "/* The latest progress of a call in flight that waits for " ++ @tagName(e.name) ++
+                ", or NULL for one that\n * waits for another effect or reported none. */\n" ++
+                "static inline const " ++ P ++ " *$p_progress_" ++ name ++ "(const $p_running *running) {\n" ++
+                "    return running && running->has_effect && running->effect == $P_EFFECT_" ++ name ++
+                " && running->has_progress\n        ? (const " ++ P ++ " *)running->progress : NULL;\n}\n\n",
         );
     }
     if (comptime pointer(S, d.subject)) |P| try h.fixed(
@@ -609,7 +617,8 @@ fn effectNotes(comptime M: type) []const Id {
     var out: []const Id = &.{};
     for (M.definition.effects) |e| out = out ++ .{Id{
         .name = @tagName(e.name),
-        .note = "payload: " ++ pointee(S, e.request) ++ "; result: " ++ pointee(S, e.result),
+        .note = "payload: " ++ pointee(S, e.request) ++ "; result: " ++ pointee(S, e.result) ++
+            (if (e.progress) |P| "; progress: " ++ pointee(S, P) else ""),
     }};
     return out;
 }
@@ -782,6 +791,7 @@ fn checkNames(comptime M: type, comptime types: Types) void {
     for (d.effects) |e| {
         const of = "the effect " ++ @tagName(e.name);
         if (pointer(S, e.request) != null) lower.add("effect_" ++ ident(@tagName(e.name)), of);
+        if (pointer(S, e.progress) != null) lower.add("progress_" ++ ident(@tagName(e.name)), of);
         lower.add("resolve_" ++ ident(@tagName(e.name)), of);
     }
     if (pointer(S, d.subject) != null) lower.add("effect_subject", "the subject");
@@ -855,6 +865,8 @@ const fixed_types =
     \\    uint8_t cancellable;
     \\    uint8_t cancelling;
     \\    const char *doing; /* what it is doing, in the app's words; "" if the app core says nothing */
+    \\    uint8_t has_progress; /* whether its effect reported progress */
+    \\    const void *progress; /* if `has_progress`: the latest report; $p_progress_<Effect> reads it */
     \\} $p_running;
     \\
     \\/* The form of the top view: whether it is valid, its fields ($p_form_<Form>

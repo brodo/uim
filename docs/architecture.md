@@ -416,8 +416,9 @@ typedef struct app_shown {
     const app_action_id *actions;  // the available actions
     size_t actions_len;
     const app_running *running;    // {id, op, has_task, task, has_effect, effect, mode, cancellable,
-                                   // cancelling, doing} each, a call in flight and the effect it
-                                   // waits for; app_blocking finds the one the machine waits for
+                                   // cancelling, doing, has_progress, progress} each, a call in
+                                   // flight, the effect it waits for and its latest progress;
+                                   // app_blocking finds the one the machine waits for
     size_t running_len;
 } app_shown;
 
@@ -532,6 +533,7 @@ static inline const app_Menu *app_shown_NoteContextMenu(const app_event *event);
 static inline const app_NoteId *app_params_NoteContextMenu(const app_event *event);
 static inline const app_RenameFields *app_form_RenameNote(const app_event *event);
 static inline const app_ClipboardText *app_effect_Clipboard_Copy(const app_effect *effect);
+static inline const app_Percent *app_progress_Notes_Download(const app_running *running);  /* NULL for another effect */
 static inline const app_NoteInfo *app_items_notes(const app_window *window);
 static inline void app_send_notes_item_select(app_core *, uint64_t revision, const app_NoteId *payload);
 static inline void app_edit_RenameNote_title(app_core *, uint64_t revision, const char *value);
@@ -559,8 +561,9 @@ static inline const char *app_SortOrder_text(app_SortOrder value);  /* NULL for 
 - **Values with a type.** Every value that crosses has a type in the machine (ADR 0017): the
   params and the view model of a view, the fields of its form, the items of its lists, the
   payload of an action, the payload of an effect (the effect's `request`), the subject of its
-  call and its result, the data of an error whose name the machine's `error_data` declares, the
-  data of a notification and the settings `app_create` takes. The request of an operation stays
+  call, its result and the data of its latest progress report, the data of an error whose name
+  the machine's `error_data` declares, the data of a notification and the settings
+  `app_create` takes. The request of an operation stays
   in the core. In the structs of the ABI each is a `const void *`:
   - a struct, if the type is a struct with fields
   - a `uint32_t`, the index of the case, if the type is an enum
@@ -569,11 +572,19 @@ static inline const char *app_SortOrder_text(app_SortOrder value);  /* NULL for 
 
   A shell doesn't cast one by an id. The header's typed functions read each as its struct, or
   `NULL` for a value of another view, form, effect or list: `app_shown_<View>`,
-  `app_params_<View>`, `app_form_<Form>`, `app_effect_<Effect>`, `app_effect_subject` and
-  `app_items_<list>`; `app_blocking` finds the entry of a shown event's `running` that the
-  machine waits for, or `NULL`. An entry's `doing` is what the app core's `doing` hook says of
-  the call and its step, a text that is empty without the hook and never `NULL`, and its
-  `effect` is the effect it waits for, if `has_effect`. And they pass each as its struct: one
+  `app_params_<View>`, `app_form_<Form>`, `app_effect_<Effect>`, `app_effect_subject`,
+  `app_progress_<Effect>` and `app_items_<list>`; `app_blocking` finds the entry of a shown
+  event's `running` that the machine waits for, or `NULL`. An entry's `doing` is what the app
+  core's `doing` hook says of the call and its step, a text that is empty without the hook and
+  never `NULL`, and its `effect` is the effect it waits for, if `has_effect`. Its `progress` is
+  the data of the latest progress report of that effect, written into the event, if
+  `has_progress`: 0 for a call that reported nothing and for an effect without a progress type.
+  `app_progress_<Effect>(running)`, one per effect with a progress type that passes something
+  (not a struct without fields), reads it as its struct,
+  and `NULL` for an entry that waits for another effect or has none; `app_running` has one
+  layout for every machine, and its `effect` is the tag
+  ([ADR 0064](../../docs/adr/0064-an-entry-of-running-carries-its-progress-and-its-words-are-built-once.md)).
+  And they pass each as its struct: one
   `app_send_<action>` per action, with the action's payload or without one (ADR 0050),
   `app_edit_<Form>_<field>` with one field's value, `app_resolve_<Effect>` with a result, or
   without one for an effect that has none, and `app_notify_<kind>` with the data (ADR 0046).
@@ -651,8 +662,8 @@ static inline const char *app_SortOrder_text(app_SortOrder value);  /* NULL for 
   newline as `\n` and every other byte, UTF-8 among them, as a three-digit octal escape, which
   can't run into the character after it, as a hex escape can. A text with values in it is
   formatted by the app core and carried by a view model; the header has no template. What
-  a call in flight is doing is the `doing` of its entry in `running`, the same for every
-  view, so a busy overlay reads no view model.
+  a call in flight is doing, and its progress, are in its entry in `running`, the same for
+  every view, so a busy overlay reads no view model.
 - **Memory.** An event and an effect a callback is passed, and the window `app_slice` returns,
   are each one allocation with everything they point to, and belong to the shell until it gives
   them back with `app_release_event`, `app_release_effect` or `app_release_window`: from any
@@ -723,10 +734,11 @@ It says what the machine does while its call runs, whatever steps the call takes
 - **One table.** The runtime keeps the calls in flight, each under its id with its operation,
   task, subject, request, the effect it waits for and that effect's latest progress data, and
   what the call kept between its steps, and hands the list (`running`) to the `state` and
-  `viewModel` hooks. The app core keeps no table of its own: what `step` finds on the way, it
-  keeps on the call (§7.3), and the runtime frees it when the call ends. Each entry also says
-  what the call is doing, in the words of the app core's `doing` hook, and the `shown` event
-  carries the list.
+  `viewModel` hooks, as data without words. The app core keeps no table of its own: what
+  `step` finds on the way, it keeps on the call (§7.3), and the runtime frees it when the call
+  ends. The `shown` event carries the list too, and each of its entries also says what the call
+  is doing, in the words of the app core's `doing` hook, which the runtime asks once per call
+  when it builds the event (ADR 0064).
 - **Tasks.** The machine declares tasks under `tasks`, for example
   `.{ .name = .AutoSync, .op = .@"Op.Sync", .when = .signedIn }`. The host starts them from its timers with
   `start_task(name)`, because time is IO. A task runs its operation as a concurrent call,
@@ -760,8 +772,9 @@ It says what the machine does while its call runs, whatever steps the call takes
 
 - **Progress.** An executor reports progress for the effect a call waits for with
   `progress(id, data)`, the data of that effect. The runtime keeps the latest data of each call's
-  effect in `running`, where view models read it, and the app core's `onProgress` hook hears of
-  each report.
+  effect in `running`, and the app core's `onProgress` hook hears of each report. A shell reads
+  it from the call's entry in the event, the same for every view; a view model may read it from
+  the `running` it is handed, for what only its view shows of a call (ADR 0064).
 - **Cancelling.** Operations marked `cancellable` in the machine can be cancelled with
   `cancel(id)`:
   1. The runtime marks the call as cancelling and returns the top view shown again, whose
@@ -779,8 +792,8 @@ It says what the machine does while its call runs, whatever steps the call takes
   call replaced the one that just finished. An id the runtime never handed out is a bug of the
   driver, and `rejected` as `unknown_request`.
 - **What the shell sees.** `request.cancellable` and `Shown.running`, which lists every
-  call in flight with `cancellable` and `cancelling`. The shell uses them to show Cancel
-  buttons.
+  call in flight with `cancellable`, `cancelling` and its latest progress. The shell uses them
+  to show Cancel buttons and how far a call has come.
 
 ### 7.3 Typed steps
 

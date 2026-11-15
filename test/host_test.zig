@@ -1037,7 +1037,10 @@ test "the event structs are laid out as C lays them out" {
     try expectEqual(33, @offsetOf(abi.Running, "cancelling"));
     const doing = std.mem.alignForward(usize, 34, word);
     try expectEqual(doing, @offsetOf(abi.Running, "doing"));
-    try expectEqual(std.mem.alignForward(usize, doing + word, 8), @sizeOf(abi.Running));
+    try expectEqual(doing + word, @offsetOf(abi.Running, "has_progress"));
+    const progress = std.mem.alignForward(usize, doing + word + 1, word);
+    try expectEqual(progress, @offsetOf(abi.Running, "progress"));
+    try expectEqual(std.mem.alignForward(usize, progress + word, 8), @sizeOf(abi.Running));
 
     try expectEqual(.{ word, 2 * word }, .{ @offsetOf(abi.ErrorInfo, "cause"), @sizeOf(abi.ErrorInfo) });
     try expectEqual(
@@ -1064,10 +1067,11 @@ fn inFlight(
     cancellable: bool,
     cancelling: bool,
     doing: []const u8,
-) Rt.Running {
+    progress: ?g.Progress,
+) Rt.Entry {
     // A call of a task waits for a call of its subject here; the others for their effect.
     const effect: ?g.Effect = if (task != null) null else std.meta.stringToEnum(g.Effect, @tagName(op)[3..]).?;
-    return .{
+    return .of(.{
         .id = id,
         .op = op,
         .mode = mode,
@@ -1076,9 +1080,8 @@ fn inFlight(
         .cancelling = cancelling,
         .subject = null,
         .effect = effect,
-        .progress = null,
-        .doing = doing,
-    };
+        .progress = progress,
+    }, doing);
 }
 
 fn modelOf(shown: *const abi.Shown) *const Held(types.Model) {
@@ -1097,9 +1100,9 @@ test "a shown event as a struct: strings, arrays, and what can be absent" {
         .view_model = .{ .Err = .{ .last = &.{"a\"b"}, .settled = 3, .progress = 0, .external = 0 } },
         .actions = &.{ .close, .save, .quit },
         .running = &.{
-            inFlight(7, .@"Op.Save", .blocking, null, false, false, "Saving\u{2026}"),
-            inFlight(8, .@"Op.Bg", .concurrent, .Tick, true, true, ""),
-            inFlight(9, .@"Op.Push", .detached, null, true, false, "Pushing 2 of 3"),
+            inFlight(7, .@"Op.Save", .blocking, null, false, false, "Saving\u{2026}", null),
+            inFlight(8, .@"Op.Bg", .concurrent, .Tick, true, true, "", null),
+            inFlight(9, .@"Op.Push", .detached, null, true, false, "Pushing 2 of 3", .{ .Push = .{ .n = 2 } }),
         },
         .revision = 12,
         .form = null,
@@ -1136,6 +1139,7 @@ test "a shown event as a struct: strings, arrays, and what can be absent" {
     try expectEqual(abi.Mode.blocking, first.mode);
     try expectEqual(.{ 0, 0 }, .{ first.cancellable, first.cancelling });
     try expectEqualStrings("Saving\u{2026}", std.mem.span(first.doing));
+    try expectEqual(.{ 0, null }, .{ first.has_progress, first.progress }); // it reported none
     const second = shown.running[1];
     try expectEqual(8, second.id);
     try expectEqual(opId("Op.Bg"), second.op);
@@ -1150,6 +1154,10 @@ test "a shown event as a struct: strings, arrays, and what can be absent" {
     try expectEqual(abi.Mode.detached, third.mode);
     try expectEqual(.{ 1, 0 }, .{ third.cancellable, third.cancelling });
     try expectEqualStrings("Pushing 2 of 3", std.mem.span(third.doing));
+    // The data of its latest progress report, as the struct of its effect's progress type.
+    try expectEqual(1, third.has_progress);
+    const step: *const Held(types.Step) = @ptrCast(@alignCast(third.progress.?));
+    try expectEqual(2, step.n);
 
     // Now with everything absent or empty.
     const bare: Rt.Shown = .{
@@ -1216,7 +1224,7 @@ const sample_shown: Rt.Shown = .{
     } },
     .actions = &.{ .save, .load },
     .running = &.{
-        inFlight(1, .@"Op.Save", .blocking, .Tick, false, false, "Saving"),
+        inFlight(1, .@"Op.Save", .blocking, .Tick, false, false, "Saving", null),
     },
     .revision = 1,
     .form = null,

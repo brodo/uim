@@ -88,8 +88,8 @@ fn World(comptime M: type) type {
             /// The requests in flight as `state` and `viewModel` saw them last: "id Op.A {progress}".
             state_running: []const []const u8 = &.{},
             view_model_running: []const []const u8 = &.{},
-            /// The `doing` of the first request in flight a hook was handed last.
-            doing_seen: []const u8 = "",
+            /// How often the `doing` hook was asked.
+            doings: usize = 0,
             /// "hook Op.A {json}" for the request each call that a hook got had, "null" for none.
             requests: std.ArrayList([]const u8) = .empty,
         };
@@ -106,7 +106,6 @@ fn World(comptime M: type) type {
                 const progress = if (r.progress) |data| caseJson(w.a, data) else "-";
                 text.* = must(w.a.print("{d} {t} {s}", .{ r.id, r.op, progress }));
             }
-            w.seen.doing_seen = if (running.len != 0) must(w.a.dupe(u8, running[0].doing)) else "";
             return out;
         }
 
@@ -177,7 +176,8 @@ fn World(comptime M: type) type {
         }
 
         /// What a request is doing: its operation, its id and its request, as text.
-        pub fn doing(_: *const Self, a: Allocator, comptime op: M.Operation, call: R.Call(op)) []const u8 {
+        pub fn doing(w: *const Self, a: Allocator, comptime op: M.Operation, call: R.Call(op)) []const u8 {
+            w.seen.doings += 1;
             return must(a.print("doing {t} {d} {s}", .{ op, call.id, json(a, call.request.?) }));
         }
 
@@ -1001,13 +1001,34 @@ test "a request in flight says what it is doing, in the words of the app core's 
     defer s.destroy();
     _ = s.rt.start();
     const ev = try Requests.shown(s.send(.run, {}));
-    // The hook is called for the operation of the request, with its call.
+    // The hook is called for the operation of the request, with its call, once for the event.
     try expectEqualStrings("doing Op.A 1 {}", ev.blocking().?.doing);
-    try expectEqualStrings("doing Op.A 1 {}", s.seen.doing_seen); // `viewModel` was handed it too
+    try expectEqual(1, s.seen.doings);
+    try expect(s.seen.states != 0); // the live state was built, and asked for no words
     const again = try Requests.shown(s.rt.refresh());
     try expectEqualStrings("doing Op.A 1 {}", again.running[0].doing);
+    try expectEqual(2, s.seen.doings);
     const done = try Requests.shown(s.resolveOk(1, .@"Op.A"));
     try expectEqual(0, done.running.len);
+    try expectEqual(2, s.seen.doings);
+}
+
+test "the reading hooks get the calls in flight as data, without words" {
+    // `state` and `viewModel` take a `Running`, which has no field for words; the event's entry has.
+    try expect(!@hasField(Requests.R.Running, "doing"));
+    try expect(@hasField(Requests.R.Entry, "doing"));
+    const s = try Requests.create();
+    defer s.destroy();
+    _ = s.rt.start();
+    const ev = try Requests.shown(s.send(.run, {}));
+    try expectStrings(&.{"1 Op.A -"}, s.seen.view_model_running);
+    try expectStrings(&.{"1 Op.A -"}, s.seen.state_running);
+    // The entries of the event hold the same data.
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const calls = ev.calls(arena.allocator());
+    try expectEqual(ev.running[0].id, calls[0].id);
+    try expectEqual(ev.running[0].op, calls[0].op);
 }
 
 test "busy while a request is pending" {
@@ -1299,6 +1320,20 @@ test "a detached operation continues at once and keeps other operations out" {
     try expectEqual(0, done.running.len);
     try expectStrings(&.{"Op.Push {}"}, s.world.applied.items);
     try expectEqual(1, count(done.actions, .push));
+}
+
+test "the doing hook is asked once per call in flight for each event" {
+    const s = try Modes.create();
+    defer s.destroy();
+    _ = s.rt.start();
+    _ = s.send(.open, {});
+    _ = s.send(.push, {});
+    const asked = s.seen.doings;
+    const ev = try Modes.shown(s.send(.load, .{ .n = 1 }));
+    try expectEqual(2, ev.running.len);
+    try expectEqual(asked + 2, s.seen.doings);
+    _ = try Modes.shown(s.rt.refresh());
+    try expectEqual(asked + 4, s.seen.doings);
 }
 
 test "a detached failure follows its error route when it arrives" {

@@ -4,9 +4,10 @@
 //!
 //! Every value that crosses has a type in the machine: the params and the
 //! view model of a view, the items of its lists, the payload of an action,
-//! the payload of an effect (the effect's `request`), the subject of its call
-//! and its result, the data of an error whose name `error_data` declares, the
-//! data of a notification, the fields of a form and the settings of `create`.
+//! the payload of an effect (the effect's `request`), the subject of its call,
+//! its result and the data of its latest progress report, the data of an
+//! error whose name `error_data` declares, the data of a notification, the
+//! fields of a form and the settings of `create`.
 //! Each crosses as a `Shaped`: a pointer to the C struct of its type (a
 //! tagged union's among them), to the `uint32_t` of an enum, or null where
 //! the machine names no type. Which one is fixed per view, list, action, effect, error name,
@@ -183,6 +184,13 @@ pub const Running = extern struct {
     /// What it is doing, in the app's words: empty if the app core says
     /// nothing of it, never null.
     doing: [*:0]const u8,
+    /// Whether the effect it waits for reported progress: `progress` is the
+    /// data of the latest report, as the struct of the effect's progress type
+    /// (null for a struct without fields). 0 for a call that reported
+    /// nothing, and for one whose effect has no progress type. `effect` says
+    /// what `progress` points to.
+    has_progress: u8,
+    progress: Shaped,
 };
 
 /// The functions whose message can be refused.
@@ -306,22 +314,27 @@ pub fn writeEvent(comptime M: type, gpa: Allocator, event: rt_mod.Runtime(M).Eve
             const actions = try a.alloc(u32, shown.actions.len);
             for (actions, shown.actions) |*id, action| id.* = @backingInt(action);
             const running = try a.alloc(Running, shown.running.len);
-            for (running, shown.running) |*out, r| out.* = .{
-                .id = r.id,
-                .op = @backingInt(r.op),
-                .has_task = @intFromBool(r.task != null),
-                .task = if (r.task) |task| @backingInt(task) else 0,
-                .has_effect = @intFromBool(r.effect != null),
-                .effect = if (r.effect) |effect| @backingInt(effect) else 0,
-                .mode = switch (r.mode) {
-                    .blocking => .blocking,
-                    .detached => .detached,
-                    .concurrent => .concurrent,
-                },
-                .cancellable = @intFromBool(r.cancellable),
-                .cancelling = @intFromBool(r.cancelling),
-                .doing = try text(a, r.doing),
-            };
+            for (running, shown.running) |*out, r| {
+                const progress = try writeProgress(M, a, r.progress);
+                out.* = .{
+                    .id = r.id,
+                    .op = @backingInt(r.op),
+                    .has_task = @intFromBool(r.task != null),
+                    .task = if (r.task) |task| @backingInt(task) else 0,
+                    .has_effect = @intFromBool(r.effect != null),
+                    .effect = if (r.effect) |effect| @backingInt(effect) else 0,
+                    .mode = switch (r.mode) {
+                        .blocking => .blocking,
+                        .detached => .detached,
+                        .concurrent => .concurrent,
+                    },
+                    .cancellable = @intFromBool(r.cancellable),
+                    .cancelling = @intFromBool(r.cancelling),
+                    .doing = try text(a, r.doing),
+                    .has_progress = @intFromBool(progress.has),
+                    .progress = progress.data,
+                };
+            }
             if (shown.@"error") |e|
                 b.error_info = .{ .error_id = @backingInt(e.name), .cause = try text(a, e.cause) };
             if (shown.form) |*f| b.form = try writeForm(M, a, f);
@@ -376,6 +389,24 @@ pub fn writeEvent(comptime M: type, gpa: Allocator, event: rt_mod.Runtime(M).Eve
         .waiting => unreachable,
     }
     return &b.event;
+}
+
+/// The progress of an entry of `running`, in `a`: whether there is any, and
+/// its data as the struct of its type. A case of `void`, an effect without a
+/// progress type, has none.
+fn writeProgress(
+    comptime M: type,
+    a: Allocator,
+    progress: ?M.Progress,
+) Allocator.Error!struct { has: bool, data: Shaped } {
+    if (comptime cabi.isEmpty(M.Progress)) return .{ .has = false, .data = null };
+    const p = progress orelse return .{ .has = false, .data = null };
+    switch (p) {
+        inline else => |data| {
+            if (@TypeOf(data) == void) return .{ .has = false, .data = null };
+            return .{ .has = true, .data = try cabi.writeValue(a, data) };
+        },
+    }
 }
 
 /// The C struct of the form of a `shown` event, in `a`.

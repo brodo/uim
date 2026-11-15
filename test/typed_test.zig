@@ -195,6 +195,56 @@ test "an event holds copies of its params and its form, and the typed functions 
     try expectEqual(.{ 1, 1 }, .{ fields.*.has_keep, fields.*.keep });
 }
 
+/// An entry of `running` that waits for `effect` and has reported `progress`.
+fn entry(id: u64, op: g.Operation, effect: ?g.Effect, progress: ?g.Progress) Rt.Entry {
+    return .of(.{
+        .id = id,
+        .op = op,
+        .mode = .concurrent,
+        .task = null,
+        .cancellable = false,
+        .cancelling = false,
+        .subject = null,
+        .effect = effect,
+        .progress = progress,
+    }, "");
+}
+
+test "an entry of running carries a copy of its progress, which the typed functions read per effect" {
+    var phase = "copying".*;
+    var shown = shownWith("a");
+    shown.running = &.{
+        entry(1, .@"Op.Run", .@"Fs.Run", .{ .@"Fs.Run" = .{ .done = 3, .phase = &phase } }),
+        entry(2, .@"Op.Pick", .@"Fs.Pick", .{ .@"Fs.Pick" = .very_slow }),
+        entry(3, .@"Op.Run", .@"Fs.Run", null), // it reported nothing yet
+        entry(4, .@"Op.Plain", .@"Fs.Plain", .{ .@"Fs.Plain" = {} }), // an effect without a progress type
+        entry(5, .@"Op.Pick", null, null), // it waits for a call of its subject
+    };
+    const event = try abi.writeEvent(g, std.testing.allocator, .{ .shown = &shown });
+    defer abi.releaseEvent(event);
+    @memset(&phase, 'x');
+    const c: *const h.t_event = @ptrCast(event);
+    const running: [*]const h.t_running = c.shown.*.running;
+    try expectEqual(5, c.shown.*.running_len);
+
+    // A struct, copied into the event.
+    try expectEqual(1, running[0].has_progress);
+    const gauge: *const h.t_Gauge = h.t_progress_Fs_Run(&running[0]);
+    try expectEqual(3, gauge.done);
+    try expectEqualStrings("copying", std.mem.span(gauge.phase));
+    try expect(h.t_progress_Fs_Pick(&running[0]) == null); // the function of another effect
+    // An enum, as its uint32_t.
+    try expectEqual(@as(c_uint, h.T_Speed_very_slow), h.t_progress_Fs_Pick(&running[1]).*);
+    try expect(h.t_progress_Fs_Run(&running[1]) == null);
+    // None: no report, no progress type, no effect, and no entry.
+    try expectEqual(.{ 0, null }, .{ running[2].has_progress, running[2].progress });
+    try expect(h.t_progress_Fs_Run(&running[2]) == null);
+    try expectEqual(.{ 0, null }, .{ running[3].has_progress, running[3].progress });
+    try expect(!@hasDecl(h, "t_progress_Fs_Plain") and !@hasDecl(h, "t_progress_Fs_Loose"));
+    try expect(h.t_progress_Fs_Pick(&running[4]) == null);
+    try expect(h.t_progress_Fs_Run(null) == null);
+}
+
 // ---- the header ----
 
 fn expectSameLayout(comptime Zig: type, comptime C: type) !void {
@@ -221,7 +271,7 @@ test "the header lays out every struct as Zig does" {
     // The settings are `t_settings`, whatever their Zig type is called.
     try expect(!@hasDecl(h, "t_Setup"));
     try expectSameLayout(Held(types.Setup), h.t_settings);
-    try expectEqual(14, declared);
+    try expectEqual(15, declared);
     try expectSameLayout(abi.Event, h.t_event);
     try expectSameLayout(abi.Shown, h.t_shown);
     try expectSameLayout(abi.Form, h.t_form);
@@ -483,9 +533,10 @@ const Core = struct {
     }
 };
 
-/// Runs `Fs.Run`: its result is the request it was handed.
+/// Runs `Fs.Run`: it reports how far it has come, once, and its result is the request it was handed.
 const Echo = struct {
-    pub fn run(_: *Echo, _: *Host.Job, request: t.Pick) !t.Pick {
+    pub fn run(_: *Echo, job: *Host.Job, request: t.Pick) !t.Pick {
+        job.progress(.{ .@"Fs.Run" = .{ .done = 1, .phase = "echoing" } });
         return request;
     }
 };
@@ -639,6 +690,11 @@ fn describeEvent(w: *Io.Writer, event: *const h.t_event) Io.Writer.Error!void {
             // The blocking request, and what the app core says it is doing.
             if (@as(?*const h.t_running, h.t_blocking(event))) |r| {
                 try w.print("{s}({s})", .{ h.t_op_name(r.op), r.doing });
+                // Its progress, read as the struct of its effect's progress type.
+                if (@as(?*const h.t_Gauge, h.t_progress_Fs_Run(r))) |gauge| {
+                    const phase = if (gauge.has_phase != 0) std.mem.span(gauge.phase) else "-";
+                    try w.print("[{d} {s}]", .{ gauge.done, phase });
+                }
             } else try w.writeAll("-");
             try w.writeAll(" params=");
             if (@as(?*const h.t_Path, h.t_params_Detail(event))) |params| {
@@ -946,6 +1002,11 @@ test "a session through the C header: structs in, structs out" {
         "shown Home revision=7 blocking=Op.Run(doing Op.Run, Fs.Run) params=NULL model=null",
         try log.next(),
     );
+    // The progress the executor reports comes with the call's entry in the event.
+    try expectEqualStrings(
+        "shown Home revision=7 blocking=Op.Run(doing Op.Run, Fs.Run)[1 echoing] params=NULL model=null",
+        try log.next(),
+    );
     try expectEqualStrings(
         "shown Home revision=7 blocking=- params=NULL model={\"count\":2,\"mode\":\"slow\",\"note\":\"run\"," ++
             "\"items\":[{\"name\":\"a\",\"tags\":[\"x\",\"y\"],\"size\":7},{\"name\":\"b\",\"tags\":[]}]," ++
@@ -1181,6 +1242,7 @@ test "a tagged union through the C header: a field, the items of a list and a wh
     // An executor gets it as its Zig value.
     h.t_send_run(core, 1, &pick);
     _ = try log.next();
+    _ = try log.next(); // its progress
     try expectEqualStrings(
         "shown Home revision=1 blocking=- params=NULL model={\"count\":1,\"shape\":{\"at\":{\"x\":4}}," ++
             "\"shapes\":[{\"inverse\":{\"label\":\"x\"}},{\"group\":{\"shapes\":[{\"count\":7},{\"none\":{}}," ++

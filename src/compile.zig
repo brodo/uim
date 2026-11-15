@@ -369,8 +369,8 @@ pub fn Compiled(comptime d: def.Machine) type {
 
         /// The types of the values that cross the C ABI, each once: the
         /// params and the view model of a view, the items of its lists, the
-        /// payload of an action, the request and the result of an effect,
-        /// the subject, the data of an error and of a notification, the
+        /// payload of an action, the request, the result and the progress
+        /// data of an effect, the subject, the data of an error and of a notification, the
         /// fields of a form and the settings. The C ABI and the header ask each
         /// for a C layout (`cabi.requireLayouts`); the runtime and the
         /// simulator don't. The request of an operation stays in the core.
@@ -386,6 +386,7 @@ pub fn Compiled(comptime d: def.Machine) type {
             for (d.effects) |e| {
                 out = with(out, e.request);
                 out = with(out, e.result);
+                out = with(out, e.progress);
             }
             out = with(out, d.subject);
             for (d.error_data) |e| out = with(out, e.type);

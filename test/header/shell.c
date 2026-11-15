@@ -17,6 +17,17 @@ static void on_event(void *ctx, const t_event *event) {
     if (t_blocking(event) && t_blocking(event)->has_effect) (void)t_effect_name(t_blocking(event)->effect);
     /* What the blocking request is doing, in the app's words: a text, never NULL. */
     if (t_blocking(event)) (void)t_blocking(event)->doing[0];
+    /* The progress of a call, as the struct of its effect's progress type: NULL for another effect. */
+    if (event->shown) {
+        size_t i;
+        for (i = 0; i < event->shown->running_len; i++) {
+            const t_Gauge *gauge = t_progress_Fs_Run(&event->shown->running[i]);
+            const t_Speed *speed = t_progress_Fs_Pick(&event->shown->running[i]);
+            if (gauge && gauge->has_phase) (void)gauge->phase[0];
+            if (gauge) (void)gauge->done;
+            if (speed) (void)t_Speed_text(*speed);
+        }
+    }
     /* The app's words: a constant, and the text of an enum's case. */
     if (home && home->has_last) (void)t_Speed_text(T_Speed_slow);
     (void)t_Speed_text(T_Speed_fast)[0];

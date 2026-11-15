@@ -275,6 +275,8 @@ pub fn Runtime(comptime M: type) type {
             fail: OpError,
         };
 
+        /// A call in flight, as the reading hooks `state` and `viewModel`
+        /// get it: data, without words.
         pub const Running = struct {
             id: u64,
             op: M.Operation,
@@ -289,10 +291,50 @@ pub fn Runtime(comptime M: type) type {
             /// its subject to end.
             effect: ?M.Effect,
             /// The data of the latest progress report of that effect: its case.
+            /// Null for a call whose effect reported nothing.
             progress: ?M.Progress,
-            /// What it is doing, in the app's words: what the app core's
-            /// `doing` hook says of it, and empty for an app core without one.
+        };
+
+        /// A call in flight, as the `shown` event lists it: the fields of
+        /// its `Running`, and what it is doing, in the app's words.
+        pub const Entry = struct {
+            id: u64,
+            op: M.Operation,
+            mode: m.Mode,
+            task: ?M.Task,
+            cancellable: bool,
+            cancelling: bool,
+            subject: ?M.Subject,
+            effect: ?M.Effect,
+            progress: ?M.Progress,
+            /// What the app core's `doing` hook says of the call, asked once
+            /// when the event is built, and empty for an app core without one.
             doing: []const u8 = "",
+
+            /// The entry of the call `running` is, with the words `doing`.
+            pub fn of(running: Running, doing: []const u8) Entry {
+                var out: Entry = undefined;
+                inline for (@typeInfo(Running).@"struct".field_names) |name| @field(out, name) = @field(running, name);
+                out.doing = doing;
+                return out;
+            }
+
+            /// The call as the reading hooks get it.
+            pub fn data(entry: *const Entry) Running {
+                var out: Running = undefined;
+                inline for (@typeInfo(Running).@"struct".field_names) |name| @field(out, name) = @field(entry, name);
+                return out;
+            }
+
+            comptime {
+                const fields = @typeInfo(Entry).@"struct".field_names;
+                const of_running = @typeInfo(Running).@"struct".field_names;
+                if (fields.len != of_running.len + 1) @compileError("an Entry is a Running and its `doing`");
+                for (of_running) |name| {
+                    if (@FieldType(Entry, name) != @FieldType(Running, name))
+                        @compileError("an Entry has the field " ++ name ++ " of a Running");
+                }
+            }
         };
 
         /// What the app core's `validate` hook says of the form `form`: its
@@ -340,7 +382,8 @@ pub fn Runtime(comptime M: type) type {
 
         /// The top view changed, was shown again, or its data changed. Render
         /// `view_model` and enable exactly `actions`. `running` lists the
-        /// calls in flight; `blocking` finds the one the machine waits for.
+        /// calls in flight, each with its progress and what it is doing, the
+        /// same for every view; `blocking` finds the one the machine waits for.
         /// `revision` changes whenever the view stack changes; the shell
         /// passes it back with `send`, `edit` and `slice`. `params` are those
         /// of the open view, and `error` is the runtime's: neither is a copy.
@@ -354,14 +397,21 @@ pub fn Runtime(comptime M: type) type {
             view_model: M.ViewModel,
             form: ?Form,
             actions: []const M.Action,
-            running: []const Running,
+            running: []const Entry,
             revision: u64,
 
             /// The blocking call the machine waits for, if any: the entry
             /// of `running` whose mode is blocking.
-            pub fn blocking(shown: *const Shown) ?*const Running {
+            pub fn blocking(shown: *const Shown) ?*const Entry {
                 for (shown.running) |*r| if (r.mode == .blocking) return r;
                 return null;
+            }
+
+            /// The calls of `running` as the reading hooks get them, in `a`.
+            pub fn calls(shown: *const Shown, a: Allocator) []const Running {
+                var out: std.ArrayList(Running) = .empty;
+                for (shown.running) |*entry| must(out.append(a, entry.data()));
+                return out.items;
             }
         };
 
@@ -435,7 +485,8 @@ pub fn Runtime(comptime M: type) type {
             /// `M.StepProgress(op)`, `M.ViewParamsOf(view)`, `M.ViewModelOf(view)`,
             /// `M.ItemOf(list)`, `M.FieldsOf(form)` and `M.NotificationOf(kind)`,
             /// each `void` for one without a type. `running` are the calls
-            /// in flight. The reading hooks, `state`, `viewModel`, `validate`, `doing`, `slice`
+            /// in flight, as data with the latest progress of each; what each is doing is the
+            /// event's. The reading hooks, `state`, `viewModel`, `validate`, `doing`, `slice`
             /// and `subject`, are called on a `*const` implementation and take `*const T` or
             /// `T`: `of` refuses one that takes a pointer it can write through. What one
             /// allocates comes from its arena. The other hooks take `*T` and change the model.
@@ -467,9 +518,10 @@ pub fn Runtime(comptime M: type) type {
             ///   what a replaced call kept, which the runtime frees.
             /// - `onProgress(comptime op, call: Call(op), data: M.StepProgress(op)) void`.
             /// - `doing(arena, comptime op, call: Call(op)) []const u8`: what a call in flight
-            ///   is doing, in the app's words, asked whenever `running` is built; `call.step`
-            ///   is its step, `call.effect` its effect and `call.kept` what it kept. It is the
-            ///   `doing` of the call's entry, which is empty without the hook.
+            ///   is doing, in the app's words, asked once per call when a `shown` event is
+            ///   built; `call.step` is its step, `call.effect` its effect and `call.kept` what it
+            ///   kept. It is the `doing` of the call's entry in the event, which is empty without
+            ///   the hook.
             /// - `edit(comptime form, fields: M.FieldsOf(form)) void`.
             /// - `onExternal(comptime kind, data: M.NotificationOf(kind)) void`.
             /// - `slice(arena, comptime view, comptime list, params, offset, limit) ?[]const M.ItemOf(list)`:
@@ -1715,6 +1767,7 @@ pub fn Runtime(comptime M: type) type {
             const frame = rt.top().?;
             const running = rt.runningList(a);
             const view_model = rt.app.vtable.viewModel(a, rt.app.ptr, frame, running);
+            const entries = rt.entriesOf(a, running);
             const shown = must(a.create(Shown));
             shown.* = .{
                 .view = frame.view,
@@ -1725,7 +1778,7 @@ pub fn Runtime(comptime M: type) type {
                 .view_model = view_model,
                 .form = if (rt.topForm()) |f| typed.clone(a, f.*) else null,
                 .actions = rt.available(a),
-                .running = running,
+                .running = entries,
                 .revision = rt.revision,
             };
             return shown;
@@ -1921,14 +1974,27 @@ pub fn Runtime(comptime M: type) type {
             return request_id > 0 and request_id < rt.next_id;
         }
 
+        /// The calls in flight as data, for the reading hooks: the pending
+        /// one first, then those in the background, in their order.
         fn runningList(rt: *Self, a: Allocator) []const Running {
             var out: std.ArrayList(Running) = .empty;
-            if (rt.pending) |p| must(out.append(a, rt.runningOf(a, p)));
-            for (rt.background.values()) |b| must(out.append(a, rt.runningOf(a, b)));
+            if (rt.pending) |p| must(out.append(a, rt.runningOf(p)));
+            for (rt.background.values()) |b| must(out.append(a, rt.runningOf(b)));
             return out.items;
         }
 
-        fn runningOf(rt: *Self, a: Allocator, box: *const Box) Running {
+        /// The entries of the event for `running`, which `runningList`
+        /// made: the `doing` hook is asked once for each call.
+        fn entriesOf(rt: *Self, a: Allocator, running: []const Running) []const Entry {
+            var out: std.ArrayList(Entry) = .empty;
+            if (rt.pending) |p| must(out.append(a, .of(running[out.items.len], rt.app.vtable.doing(a, rt.app.ptr, p))));
+            for (rt.background.values()) |b|
+                must(out.append(a, .of(running[out.items.len], rt.app.vtable.doing(a, rt.app.ptr, b))));
+            std.debug.assert(out.items.len == running.len);
+            return out.items;
+        }
+
+        fn runningOf(rt: *const Self, box: *const Box) Running {
             const r = &box.request;
             return .{
                 .id = r.call.id,
@@ -1940,7 +2006,6 @@ pub fn Runtime(comptime M: type) type {
                 .subject = r.subject,
                 .effect = r.waitsFor(),
                 .progress = box.progress,
-                .doing = rt.app.vtable.doing(a, rt.app.ptr, box),
             };
         }
 

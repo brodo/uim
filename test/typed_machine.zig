@@ -1,7 +1,8 @@
 //! A machine whose types cross the C ABI, for typed_test.zig: every kind of
 //! field, ints of several widths, a list of structs, types that hold
 //! themselves, an enum with a text, a tagged union as a field, as the items of
-//! a list and as a whole value, and the machine's texts.
+//! a list and as a whole value, the machine's texts, and progress as a struct
+//! and as an enum.
 
 const std = @import("std");
 const uim = @import("uim");
@@ -125,6 +126,12 @@ pub const Chain = struct {
 
 pub const Oddity = enum { odd, odder };
 
+/// How far an effect has come: what it reports progress with.
+pub const Gauge = struct {
+    done: u32,
+    phase: ?[]const u8 = null,
+};
+
 /// A label: a key and its value.
 pub const Label = struct { key: []const u8, value: []const u8 };
 
@@ -199,10 +206,10 @@ pub const machine: uim.Machine = .{
         .{ .name = .@"Op.Draw", .then = .stay, .effects = &.{.@"Fs.Draw"} },
     },
     .effects = &.{
-        .{ .name = .@"Fs.Pick", .request = Pick, .result = Found },
+        .{ .name = .@"Fs.Pick", .request = Pick, .result = Found, .progress = Speed },
         .{ .name = .@"Fs.Loose", .request = Loose, .result = Tree },
         .{ .name = .@"Fs.Plain" },
-        .{ .name = .@"Fs.Run", .request = Pick, .result = Pick },
+        .{ .name = .@"Fs.Run", .request = Pick, .result = Pick, .progress = Gauge },
         .{ .name = .@"Fs.Draw", .result = Shape },
     },
 };

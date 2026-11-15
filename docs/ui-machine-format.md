@@ -181,7 +181,7 @@ pub const SortOrder = enum {
 - **A text with values in it** is a function of the app core, and a view model carries its
   result: the header has no template, and a shell substitutes nothing.
 - **What a call in flight is doing** is the `doing` of its entry in the event's `running`,
-  which the app core's `doing` hook words, step by step (section 10).
+  which the app core's `doing` hook words, step by step, once per event (section 10).
 - **The words of a platform**, such as the items of its standard menus or what it calls its
   file manager, stay in its shell.
 
@@ -507,7 +507,9 @@ progress data in from outside: a result of another effect than the one in flight
 `Internal`, which `step` is handed, and such a progress report is `Rejected`.
 
 The effect a call waits for can report `progress(id, data)`. The runtime keeps the latest data
-with the call, where the app core's view models read it. `progress`, `cancel` and `resolve` for
+with the call, and the call's entry in the event's `running` carries it, which is where a shell
+reads it; a view model may read it from the `running` it is handed, for what only its view
+shows of a call. `progress`, `cancel` and `resolve` for
 a call that is no longer in flight are ignored; for an id the runtime never handed out they are
 `Rejected`.
 
@@ -935,11 +937,11 @@ Calls and steps:
 - `running` is the list of the calls in flight, each with its id, operation, task, mode,
   subject, the effect it waits for and that effect's latest progress data. The runtime keeps the
   calls, each with what it kept, which is no part of `running`; `state` and `view_model` are
-  handed `running`, so the app core keeps no table of its own.
+  handed `running`, so the app core keeps no table of its own. It is data: it holds no words.
 - `doing(op, call)` says what a call in flight is doing, in the app's words, such as
-  "Uploading…": `call.step` is its step, `call.effect` its effect. The runtime asks it for every
-  call whenever it builds `running`, and the entry carries the text as `doing`. The hook is
-  optional: without it the text is empty.
+  "Uploading…": `call.step` is its step, `call.effect` its effect. The runtime asks it once for
+  each call when it builds a `Shown` event, and the call's entry in the event carries the text
+  as `doing`. The hook is optional: without it the text is empty.
 - The live state is built once per message, and again after a hook that can change the model
   (`prepare`, `step`, `apply_error`, `on_progress`, `edit`, `on_open`, `on_close`,
   `on_external`) or when the calls in flight change; so is the form of the top view.
@@ -967,8 +969,8 @@ The hooks:
 
 The [Zig library](../README.md) implements this contract in Zig names. Over its C ABI every
 value with a type is the C struct of its type: the params and the view model of a view, the
-items of its lists, the payload of an action, the `request` and `result` of an effect and the
-`subject` of its call, the data of an error that `error_data` declares, the data of a
+items of its lists, the payload of an action, the `request`, `result` and `progress` of an
+effect and the `subject` of its call, the data of an error that `error_data` declares, the data of a
 notification and the fields of a form, and the C header has a typed function for each. An
 enum crosses as the number of its case, and a tagged union as its tag and a pointer per case.
 [architecture.md](architecture.md), section 6.5, says how each type is laid out.
