@@ -512,10 +512,11 @@ progress data in from outside: a result of another effect than the one in flight
 
 The effect a call waits for can report `progress(id, data)`. The runtime keeps the latest data
 with the call, and the call's entry in the event's `running` carries it, which is where a shell
-reads it; a view model may read it from the `running` it is handed, for what only its view
-shows of a call. `progress`, `cancel` and `resolve` for
-a call that is no longer in flight are ignored; for an id the runtime never handed out they are
-`Rejected`.
+reads it, by its effect or by its type: the C header reads it for one effect, and for every
+effect that reports one type ([architecture.md](architecture.md), section 6.5). A view model
+may read it from the `running` it is handed, for what only its view shows of a call.
+`progress`, `cancel` and `resolve` for a call that is no longer in flight are ignored; for an
+id the runtime never handed out they are `Rejected`.
 
 **The calls of one subject run one at a time.** A call whose subject equals that of a call that
 has begun waits for it to end before its first step is asked for, so no other call's effect

@@ -28,6 +28,13 @@ static void on_event(void *ctx, const t_event *event) {
             if (speed) (void)t_Speed_text(*speed);
         }
     }
+    /* The progress of the blocking request by its type, whichever effect reports it: NULL for another type. */
+    {
+        const t_Gauge *gauge = t_progress_as_Gauge(t_blocking(event));
+        const t_Speed *speed = t_progress_as_Speed(t_blocking(event));
+        if (gauge) (void)gauge->done;
+        if (speed) (void)t_Speed_text(*speed);
+    }
     /* The app's words: a constant, and the text of an enum's case. */
     if (home && home->has_last) (void)t_Speed_text(T_Speed_slow);
     (void)t_Speed_text(T_Speed_fast)[0];

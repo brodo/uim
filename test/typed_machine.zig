@@ -2,7 +2,7 @@
 //! field, ints of several widths, a list of structs, types that hold
 //! themselves, an enum with a text, a tagged union as a field, as the items of
 //! a list and as a whole value, the machine's texts, and progress as a struct
-//! and as an enum.
+//! that two effects report and as an enum.
 
 const std = @import("std");
 const uim = @import("uim");
@@ -172,6 +172,7 @@ pub const machine: uim.Machine = .{
                 .{ .name = .run, .do = .to(.@"Op.Run"), .payload = Pick },
                 .{ .name = .draw, .do = .to(.@"Op.Draw") },
                 .{ .name = .quit, .do = .quit },
+                .{ .name = .copy, .do = .to(.@"Op.Copy") },
             },
         },
         .{
@@ -204,6 +205,7 @@ pub const machine: uim.Machine = .{
         .{ .name = .@"Op.Plain", .then = .stay, .effects = &.{.@"Fs.Plain"} },
         .{ .name = .@"Op.Run", .then = .stay, .request = Pick, .effects = &.{.@"Fs.Run"} },
         .{ .name = .@"Op.Draw", .then = .stay, .effects = &.{.@"Fs.Draw"} },
+        .{ .name = .@"Op.Copy", .then = .stay, .effects = &.{.@"Fs.Copy"} },
     },
     .effects = &.{
         .{ .name = .@"Fs.Pick", .request = Pick, .result = Found, .progress = Speed },
@@ -211,6 +213,8 @@ pub const machine: uim.Machine = .{
         .{ .name = .@"Fs.Plain" },
         .{ .name = .@"Fs.Run", .request = Pick, .result = Pick, .progress = Gauge },
         .{ .name = .@"Fs.Draw", .result = Shape },
+        // A second effect that reports Gauge, so one progress type has two effects.
+        .{ .name = .@"Fs.Copy", .progress = Gauge },
     },
 };
 

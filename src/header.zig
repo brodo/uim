@@ -224,9 +224,11 @@ const intro =
     \\ * notification, and the progress of a call in flight. The `static inline`
     \\ * functions at the end read and pass each as its struct: $p_shown_<View>,
     \\ * $p_params_<View>, $p_form_<Form>, $p_effect_<Effect>,
-    \\ * $p_progress_<Effect>, $p_items_<list>, $p_send_<action>,
-    \\ * $p_edit_<Form>_<field>, $p_resolve_<Effect> and $p_notify_<kind>. Each
-    \\ * reads NULL for a value of another view, effect, form or list.
+    \\ * $p_progress_<Effect>, $p_progress_as_<Type>, $p_items_<list>,
+    \\ * $p_send_<action>, $p_edit_<Form>_<field>, $p_resolve_<Effect> and
+    \\ * $p_notify_<kind>. Each reads NULL for a value of another view, effect,
+    \\ * form or list; $p_progress_as_<Type> reads the progress of every effect
+    \\ * that reports the type, and NULL for that of another.
     \\ *
     \\ * An operation runs as a call, whose steps the core orders: each is one
     \\ * effect. A shell effect is a step of the call `request_id`, which the
@@ -415,6 +417,7 @@ fn typedFunctions(comptime M: type, h: Header) Writer.Error!void {
                 " && running->has_progress\n        ? (const " ++ P ++ " *)running->progress : NULL;\n}\n\n",
         );
     }
+    inline for (comptime progressTypes(S, d)) |T| try h.fixed(comptime progressAs(S, d, T));
     if (comptime pointer(S, d.subject)) |P| try h.fixed(
         "/* What the call of an effect acts on, or NULL for an operation without a subject. */\n" ++
             "static inline const " ++ P ++ " *$p_effect_subject(const $p_effect *effect) {\n" ++
@@ -562,6 +565,39 @@ fn pointer(comptime S: type, comptime T: ?type) ?[]const u8 {
         .@"enum", .@"union" => "$p_" ++ cName(S, t),
         else => @compileError("a value of the ABI is a struct, an enum or a union, not a " ++ @typeName(t)),
     };
+}
+
+/// The types that the effects of the machine `d` report progress with and that pass something,
+/// each once, in the order of the first effect that reports it.
+fn progressTypes(comptime S: type, comptime d: anytype) []const type {
+    var out: []const type = &.{};
+    for (d.effects) |e| {
+        const T = e.progress orelse continue;
+        if (pointer(S, T) != null and std.mem.indexOfScalar(type, out, T) == null) out = out ++ .{T};
+    }
+    return out;
+}
+
+/// `$p_progress_as_<Type>`: the progress of an entry of `running` as `T`, for each effect of the
+/// machine `d` that reports `T`.
+fn progressAs(comptime S: type, comptime d: anytype, comptime T: type) []const u8 {
+    const P = pointer(S, T).?;
+    var effects: []const u8 = "";
+    var tests: []const u8 = "";
+    for (d.effects) |e| {
+        if (e.progress != T) continue;
+        const name = @tagName(e.name);
+        effects = effects ++ (if (effects.len == 0) "" else ", ") ++ name;
+        const compare = "running->effect == $P_EFFECT_" ++ ident(name);
+        tests = tests ++ (if (tests.len == 0) "" else "\n            || ") ++ compare;
+    }
+    return "/* The latest progress of a call in flight whose effect reports " ++ cName(S, T) ++ " (" ++ effects ++
+        "),\n * or NULL for one whose effect reports another type or none, that waits for no effect, or that\n" ++
+        " * reported none. */\n" ++
+        "static inline const " ++ P ++ " *$p_progress_as_" ++ cName(S, T) ++ "(const $p_running *running) {\n" ++
+        "    return running && running->has_effect && running->has_progress\n" ++
+        "        && (" ++ tests ++ ")\n" ++
+        "        ? (const " ++ P ++ " *)running->progress : NULL;\n}\n\n";
 }
 
 /// What a `const void *` of `T` points to, for a note.
@@ -794,6 +830,7 @@ fn checkNames(comptime M: type, comptime types: Types) void {
         if (pointer(S, e.progress) != null) lower.add("progress_" ++ ident(@tagName(e.name)), of);
         lower.add("resolve_" ++ ident(@tagName(e.name)), of);
     }
+    for (progressTypes(S, d)) |T| lower.add("progress_as_" ++ cName(S, T), "the progress type " ++ @typeName(T));
     if (pointer(S, d.subject) != null) lower.add("effect_subject", "the subject");
     for (compile.tagNames(M.List)) |list| {
         if (pointer(S, @FieldType(M.Item, list)) != null) lower.add("items_" ++ ident(list), "the list " ++ list);
@@ -866,7 +903,9 @@ const fixed_types =
     \\    uint8_t cancelling;
     \\    const char *doing; /* what it is doing, in the app's words; "" if the app core says nothing */
     \\    uint8_t has_progress; /* whether its effect reported progress */
-    \\    const void *progress; /* if `has_progress`: the latest report; $p_progress_<Effect> reads it */
+    \\    /* if `has_progress`: the latest report; $p_progress_<Effect> reads it by its effect,
+    \\     * $p_progress_as_<Type> by its type */
+    \\    const void *progress;
     \\} $p_running;
     \\
     \\/* The form of the top view: whether it is valid, its fields ($p_form_<Form>

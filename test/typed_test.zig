@@ -245,6 +245,45 @@ test "an entry of running carries a copy of its progress, which the typed functi
     try expect(h.t_progress_Fs_Run(null) == null);
 }
 
+test "the typed functions read the progress of an entry by its type, whichever effect reports it" {
+    var shown = shownWith("a");
+    shown.running = &.{
+        entry(1, .@"Op.Run", .@"Fs.Run", .{ .@"Fs.Run" = .{ .done = 3 } }),
+        entry(2, .@"Op.Copy", .@"Fs.Copy", .{ .@"Fs.Copy" = .{ .done = 5, .phase = "copying" } }),
+        entry(3, .@"Op.Pick", .@"Fs.Pick", .{ .@"Fs.Pick" = .very_slow }), // another progress type
+        entry(4, .@"Op.Plain", .@"Fs.Plain", .{ .@"Fs.Plain" = {} }), // an effect without a progress type
+        entry(5, .@"Op.Copy", .@"Fs.Copy", null), // it reported nothing yet
+        entry(6, .@"Op.Pick", null, null), // it waits for a call of its subject
+    };
+    const event = try abi.writeEvent(g, std.testing.allocator, .{ .shown = &shown });
+    defer abi.releaseEvent(event);
+    const c: *const h.t_event = @ptrCast(event);
+    const running: [*]const h.t_running = c.shown.*.running;
+
+    // A struct two effects report, read from either.
+    const run: *const h.t_Gauge = h.t_progress_as_Gauge(&running[0]);
+    try expectEqual(.{ 3, 0 }, .{ run.done, run.has_phase });
+    const copy: *const h.t_Gauge = h.t_progress_as_Gauge(&running[1]);
+    try expectEqual(5, copy.done);
+    try expectEqualStrings("copying", std.mem.span(copy.phase));
+    // The functions per effect read the same entries, each its own.
+    try expectEqual(run, h.t_progress_Fs_Run(&running[0]));
+    try expectEqual(copy, h.t_progress_Fs_Copy(&running[1]));
+    try expect(h.t_progress_Fs_Run(&running[1]) == null and h.t_progress_Fs_Copy(&running[0]) == null);
+    // An enum one effect reports, as its uint32_t, from the function per effect too.
+    try expectEqual(@as(c_uint, h.T_Speed_very_slow), h.t_progress_as_Speed(&running[2]).*);
+    try expectEqual(h.t_progress_as_Speed(&running[2]), h.t_progress_Fs_Pick(&running[2]));
+    try expect(h.t_progress_as_Speed(&running[0]) == null and h.t_progress_as_Speed(&running[1]) == null);
+    // None: another progress type, no progress type, no report, no effect, and no entry.
+    try expect(h.t_progress_as_Gauge(&running[2]) == null);
+    try expect(h.t_progress_as_Gauge(&running[3]) == null and h.t_progress_as_Speed(&running[3]) == null);
+    try expect(h.t_progress_as_Gauge(&running[4]) == null);
+    try expect(h.t_progress_as_Gauge(&running[5]) == null and h.t_progress_as_Speed(&running[5]) == null);
+    try expect(h.t_progress_as_Gauge(null) == null and h.t_progress_as_Speed(null) == null);
+    // A type no effect reports, and one that passes nothing, have no function.
+    try expect(!@hasDecl(h, "t_progress_as_Path") and !@hasDecl(h, "t_progress_as_void"));
+}
+
 // ---- the header ----
 
 fn expectSameLayout(comptime Zig: type, comptime C: type) !void {
@@ -674,7 +713,9 @@ const Log = struct {
                 if (loose.has_labels != 0) for (loose.labels[0..loose.labels_len]) |label| {
                     w.print(" {s}:{s}", .{ label.key, label.value }) catch |e| break :blk e;
                 };
-            } else if (effect.*.effect_id == h.T_EFFECT_Fs_Plain or effect.*.effect_id == h.T_EFFECT_Fs_Draw) {
+            } else if (effect.*.effect_id == h.T_EFFECT_Fs_Plain or effect.*.effect_id == h.T_EFFECT_Fs_Draw or
+                effect.*.effect_id == h.T_EFFECT_Fs_Copy)
+            {
                 w.writeAll(if (effect.*.payload == null) "NULL" else "?") catch |e| break :blk e;
             } else @panic("an effect the machine doesn't have");
         }) catch @panic("out of memory");
@@ -690,8 +731,8 @@ fn describeEvent(w: *Io.Writer, event: *const h.t_event) Io.Writer.Error!void {
             // The blocking request, and what the app core says it is doing.
             if (@as(?*const h.t_running, h.t_blocking(event))) |r| {
                 try w.print("{s}({s})", .{ h.t_op_name(r.op), r.doing });
-                // Its progress, read as the struct of its effect's progress type.
-                if (@as(?*const h.t_Gauge, h.t_progress_Fs_Run(r))) |gauge| {
+                // Its progress, read as the struct of its type, whichever effect reports it.
+                if (@as(?*const h.t_Gauge, h.t_progress_as_Gauge(r))) |gauge| {
                     const phase = if (gauge.has_phase != 0) std.mem.span(gauge.phase) else "-";
                     try w.print("[{d} {s}]", .{ gauge.done, phase });
                 }
