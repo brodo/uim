@@ -977,6 +977,68 @@ test "a core whose state answers a prefix kept for its values differently the se
     try expect(made > 1);
 }
 
+/// The app core and the world of `machines.prompted`: `Op.Toggle` turns the
+/// switch. The views it is shown are counted in `seen`.
+const Prompted = struct {
+    const P = machines.prompted.M;
+    const S = sim.Simulation(P);
+    const Rt = S.Rt;
+
+    runtime: *Rt,
+    world: S.World,
+    asks: bool = true,
+    seen: *std.EnumSet(P.View),
+
+    pub fn destroy(p: *Prompted) void {
+        p.runtime.destroy();
+        gpa.destroy(p);
+    }
+
+    pub fn state(p: *const Prompted, _: Allocator, _: []const Rt.Running) P.State {
+        return .{ .asks = p.asks };
+    }
+
+    pub fn step(p: *Prompted, _: Allocator, comptime op: P.Operation, _: Rt.StepCall(op), _: ?P.Last(op)) P.Next(op) {
+        p.asks = !p.asks;
+        return .done;
+    }
+
+    pub fn check(p: *Prompted, _: *const S.Simulator, shown: *const Rt.Shown, _: *sim.Problems) !void {
+        p.seen.insert(shown.view);
+    }
+
+    const Make = struct {
+        seen: *std.EnumSet(P.View),
+
+        pub fn make(mk: *const Make) !*Prompted {
+            const p = try gpa.create(Prompted);
+            p.* = .{ .runtime = undefined, .world = .of(p), .seen = mk.seen };
+            p.runtime = Rt.create(gpa, .of(p));
+            return p;
+        }
+    };
+};
+
+test "an exploration sends an action again while a case of the route it leads to was never taken" {
+    const S = Prompted.S;
+    const rounds = 40;
+    const messages = 20;
+    var seen: std.EnumSet(Prompted.P.View) = .empty;
+    const mk: Prompted.Make = .{ .seen = &seen };
+    // `go` leads to both ways of the route: once it was sent, its point is reached, but the
+    // route's `otherwise` was not, so a prefix that ends where `go` is available weighs as if it
+    // was never sent, and `go` comes first there. An exploration that does so only for what was
+    // never sent doesn't open the vault in as many rounds with this seed, and does with 28 seeds
+    // of 1 to 40: the switch must be off while `go` is chosen among seventeen actions.
+    const found = try S.explore(gpa, &mk, 1, .{ .rounds = rounds, .messages = messages });
+    defer found.deinit();
+    try expect(found.violation == null);
+    try expect(found.coverage.has(.{ .case = .{ .route = .@"Go.Route", .case = 0 } }));
+    try expect(found.coverage.has(.{ .otherwise = .@"Go.Route" }));
+    try expect(seen.contains(.Vault));
+    try expectEqual(0, found.coverage.missed.len);
+}
+
 test "an exploration is driven by its seed" {
     const S = Locks.S;
     var seen: std.EnumSet(Locks.L.View) = .empty;

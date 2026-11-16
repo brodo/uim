@@ -441,6 +441,53 @@ pub const lottery = struct {
     };
 };
 
+/// A main view with sixteen actions that stay, one that turns a switch on or
+/// off, and one that opens a menu. The menu's `go` leads to a route that asks
+/// in a dialog while the switch is on, and opens a vault otherwise; its
+/// sixteen other actions close it. The switch starts on, so the first `go`
+/// sent asks.
+pub const prompted = struct {
+    const fillers = .{ .a, .b, .c, .d, .e, .f, .g, .h, .i, .j, .k, .l, .m, .n, .o, .p };
+
+    pub const Switch = struct { asks: bool = true };
+
+    /// `first`, then the sixteen actions that each go `to`.
+    fn among(comptime first: []const uim.def.Action, comptime to: uim.def.Target) []const uim.def.Action {
+        var actions = first;
+        for (fillers) |name| actions = actions ++ [_]uim.def.Action{.{ .name = name, .do = to }};
+        const done = actions;
+        return done;
+    }
+
+    pub const machine: uim.Machine = .{
+        .start = .to(.Home),
+        .state = Switch,
+        .conditions = &.{.{ .name = .asks, .reads = &.{.state(.asks)} }},
+        .holds = conditions,
+        .views = &.{
+            .{ .name = .Home, .kind = .main, .actions = among(&.{
+                .{ .name = .toggle, .do = .to(.@"Op.Toggle") },
+                .{ .name = .menu, .do = .to(.Menu) },
+            }, .stay) },
+            .{ .name = .Menu, .kind = .menu, .actions = among(&.{.{ .name = .go, .do = .to(.@"Go.Route") }}, .back) },
+            .{ .name = .Ask, .kind = .dialog, .actions = &.{.{ .name = .close, .do = .home }} },
+            .{ .name = .Vault, .kind = .dialog, .actions = &.{.{ .name = .close, .do = .home }} },
+        },
+        .routes = &.{
+            .{ .name = .@"Go.Route", .cases = &.{.{ .when = .asks, .do = .to(.Ask) }}, .otherwise = .to(.Vault) },
+        },
+        .operations = &.{.{ .name = .@"Op.Toggle", .then = .stay, .mode = .concurrent }},
+    };
+
+    pub const M = uim.Compiled(machine);
+
+    pub const conditions = struct {
+        pub fn asks(value: bool) bool {
+            return value;
+        }
+    };
+};
+
 /// A dialog whose form opens invalid: each of its four fields must be filled
 /// in. Its `join` needs the form valid and leads to a view nothing else opens.
 /// A second form opens valid.

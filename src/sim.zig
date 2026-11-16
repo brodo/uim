@@ -46,9 +46,11 @@
 //! few values.
 //! Each round replays a prefix on a fresh core, chosen by weight: more with
 //! each such action at its end, the more the more seldom a message ended with
-//! it available. Now and then a round starts from nothing with a new seed for
-//! the world. It goes on with random messages that prefer what was never done:
-//! an action never sent in its view, an edit where such an action waits for a
+//! it available, and with each action that leads to a case of a route that no
+//! round took, as if it was never sent. Now and then a round starts from
+//! nothing with a new seed for the world. It goes on with random messages that
+//! prefer what was never done: an action never sent in its view, or one that
+//! leads to such a case, an edit where an action never sent waits for a
 //! valid form, which may fill the whole form, until a few edits left it
 //! invalid, and an error an effect never ended with. A prefix that replays
 //! differently is a violation. `explore` returns the violation, if any, and a
@@ -421,6 +423,48 @@ pub fn Simulation(comptime M: type) type {
             };
             break :blk out;
         };
+
+        /// For each point, the places in `points` of the cases and the
+        /// `otherwise` of the routes its action leads to before a view is
+        /// shown or an operation is run: none for a point that is no action,
+        /// or whose action goes to no route.
+        const leads_to: [layout.len][]const u32 = blk: {
+            @setEvalBranchQuota(10_000_000);
+            var out: [layout.len][]const u32 = @splat(&.{});
+            for (tables.views, offered, 0..) |v, places, i| for (places, 0..) |k, n| {
+                out[layout.action[i] + n] = routePoints(v.accepts[k].def.do);
+            };
+            break :blk out;
+        };
+
+        /// The places in `points` of the cases and the `otherwise` of the
+        /// routes `target` goes through, each route once.
+        fn routePoints(comptime target: m.Target) []const u32 {
+            comptime {
+                var out: []const u32 = &.{};
+                var todo: []const m.Target = &.{target};
+                var seen: [tables.routes.len]bool = @splat(false);
+                while (todo.len != 0) {
+                    const next = todo[0];
+                    todo = todo[1..];
+                    switch (next) {
+                        .replace => |inner| todo = todo ++ .{inner.*},
+                        .route => |r| if (!seen[r]) {
+                            seen[r] = true;
+                            const route = tables.routes[r];
+                            for (route.cases, 0..) |case, c| {
+                                out = out ++ .{@as(u32, layout.case[r] + c)};
+                                todo = todo ++ .{case};
+                            }
+                            out = out ++ .{@as(u32, layout.otherwise + r)};
+                            todo = todo ++ .{route.otherwise};
+                        },
+                        else => {},
+                    }
+                }
+                return out;
+            }
+        }
 
         // ---- the values the conditions read ----
 
@@ -1280,11 +1324,12 @@ pub fn Simulation(comptime M: type) type {
                 const a = sim.scratch.allocator();
                 const shown = try sim.shownNow() orelse return false;
                 const view = sim.rt.top().?.view;
-                // In an exploration, the actions never sent in this view come first, `quit` among them.
+                // In an exploration, the actions never sent in this view come first, `quit` among them,
+                // and those that lead to a case of a route no round took.
                 var fresh: std.ArrayList(M.Action) = .empty;
                 var actions: std.ArrayList(M.Action) = .empty;
                 for (shown.actions) |action| {
-                    if (sim.explorer) |ex| if (!ex.reached(.{ .action = .{ .view = view, .action = action } })) {
+                    if (sim.explorer) |ex| if (ex.wants(view, action)) {
                         try fresh.append(a, action);
                         continue;
                     };
@@ -2222,8 +2267,19 @@ pub fn Simulation(comptime M: type) type {
 
             /// Did this round or an earlier one reach `p`?
             fn reached(ex: *const Explorer, p: Point) bool {
-                const i = pointIndex(p) orelse return true;
+                return ex.reachedAt(pointIndex(p) orelse return true);
+            }
+
+            /// Did this round or an earlier one reach the point at `i` of `points`?
+            fn reachedAt(ex: *const Explorer, i: usize) bool {
                 return ex.first[@backingInt(Why.reached)][i] != 0 or ex.prefixes()[i] != null;
+            }
+
+            /// Is `action` in `view` one to send: no round sent it there, or
+            /// it leads to a case of a route that no round took (`leadsOn`)?
+            fn wants(ex: *const Explorer, view: M.View, action: M.Action) bool {
+                const i = pointIndex(.{ .action = .{ .view = view, .action = action } }) orelse return false;
+                return !ex.reachedAt(i) or ex.leadsOn(i);
             }
 
             fn took(ptr: *anyopaque, way: Rt.Way) void {
@@ -2263,30 +2319,39 @@ pub fn Simulation(comptime M: type) type {
             /// What each action point adds to the weight of a prefix at whose
             /// end it is available. It counts by how seldom a message ended
             /// with the action available in that view: fully if the action was
-            /// never sent there, and a share of that for each other view that
+            /// never sent there, or leads to a case of a route that no round
+            /// took (`leadsOn`), and a share of that for each other view that
             /// accepts the action and where it was never sent.
             fn worths(ex: *const Explorer, worth: []u64) void {
                 const sent = ex.prefixes();
                 for (points, worth, 0..) |p, *w, i| {
                     w.* = 0;
                     if (p != .action) continue;
-                    const here: u64 = @intFromBool(sent[i] == null);
+                    const here: u64 = @intFromBool(sent[i] == null or ex.leadsOn(i));
+                    const elsewhere: u64 = ex.unsent[action_of[i]] - @intFromBool(sent[i] == null);
                     const rare: u64 = (1 << 24) / (1 + @as(u64, ex.seen[i]));
-                    w.* = rare * (elsewhere_share * here + ex.unsent[action_of[i]] - here) / elsewhere_share;
+                    w.* = rare * (elsewhere_share * here + elsewhere) / elsewhere_share;
                 }
+            }
+
+            /// Does the action point at `i` lead to a case or an `otherwise`
+            /// of a route that no round took (`leads_to`)?
+            fn leadsOn(ex: *const Explorer, i: usize) bool {
+                for (leads_to[i]) |p| if (!ex.reachedAt(p)) return true;
+                return false;
             }
 
             /// The weight of a prefix: the worth of the actions available at
             /// its end, less each time it was chosen and its round reached
             /// nothing new. A prefix kept for nothing any more, or one after
             /// which the session finished, weighs nothing. An action sent in
-            /// every view that accepts it is worth nothing for good, so the
-            /// prefix forgets it.
+            /// every view that accepts it, whose routes took every case, is
+            /// worth nothing for good, so the prefix forgets it.
             fn weight(ex: *const Explorer, e: *Entry, worth: []const u64) u64 {
                 if (e.kept == 0 or e.finished) return 0;
                 var w: u64 = 1024;
                 var left: usize = 0;
-                for (e.available) |i| if (ex.unsent[action_of[i]] != 0) {
+                for (e.available) |i| if (ex.unsent[action_of[i]] != 0 or ex.leadsOn(i)) {
                     e.available[left] = i;
                     left += 1;
                     w += worth[i];
@@ -2390,8 +2455,9 @@ pub fn Simulation(comptime M: type) type {
         /// Explores the machine from the prefixes that reached something new.
         /// Each round makes a fresh core of `maker` (see `simulate`), replays
         /// a prefix chosen by weight, sends `budget.messages` random messages
-        /// after it, preferring the actions never sent in their view, an edit
-        /// where one of them waits for a valid form, which fills the whole
+        /// after it, preferring the actions never sent in their view and those
+        /// that lead to a case of a route no round took, an edit where an
+        /// action never sent waits for a valid form, which fills the whole
         /// form more often than not, until a few edits left it invalid, and
         /// the errors an effect never ended with, and lets every request
         /// finish, with the invariants checked after every message. A message
@@ -2401,9 +2467,10 @@ pub fn Simulation(comptime M: type) type {
         /// in any view while one that accepts it never sent it, makes the
         /// steps up to it a prefix too, until the action is sent there, and
         /// so does one that first ends with a combination of values of an
-        /// input of the conditions (`inputs`). A
-        /// prefix weighs more with each such action at its end, the more the
-        /// more seldom it was available. The first round starts from nothing,
+        /// input of the conditions (`inputs`). A prefix weighs more with each
+        /// such action at its end, and with each that leads to a case of a
+        /// route no round took, the more the more seldom it was available.
+        /// The first round starts from nothing,
         /// and so does one in `budget.starts`, each with a seed for the world
         /// of its own, which its prefixes carry. `seed` drives every choice,
         /// so the same seed and budget give the same rounds and the same

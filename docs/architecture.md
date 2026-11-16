@@ -337,11 +337,15 @@ from where earlier sessions reached something new, and says what no session reac
   message. A prefix is chosen by weight. The simulator counts how many messages ended with each
   action available in each view; an action available at a prefix's end adds more the more
   seldom it was available there, fully if it was never sent in that view and a thirty-second
-  for each other view with a point of it where it never was. A prefix weighs less each time its
-  round reached nothing new, no point and no combination of values, and the points that share a
-  prefix share that record. After it, the actions
-  never sent in their view come first, and an effect that never ended with an error, or never
-  with one an error route names, is held and failed with such an error. Where the top view
+  for each other view with a point of it where it never was. An action that leads to a route,
+  directly or through other routes, counts as never sent while a case or the `otherwise` of
+  such a route was never taken: sending it again may take the way left
+  ([ADR 0095](../../docs/adr/0095-an-action-counts-as-never-sent-while-its-route-has-a-way-not-taken.md)).
+  A prefix weighs less each time its round reached nothing new, no point and no combination of
+  values, and the points that share a prefix share that record. After it, the actions never
+  sent in their view, and those that lead to a way of a route never taken, come first, and an
+  effect that never ended with an error, or never with one an error route names, is held and
+  failed with such an error. Where the top view
   accepts an action that needs a valid form and was never sent there, and its form is not
   valid, an edit of that form comes before them, until four edits of the round left it invalid
   there. An edit of a round sets every field of its form now and then, and more often than not
