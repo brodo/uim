@@ -1888,15 +1888,21 @@ pub fn Simulation(comptime M: type) type {
                 if (has_operations) try sim.turns(problems);
             }
 
-            /// The calls of one subject run one at a time, in the order they
-            /// were made: of those that hold the turn, which have begun or
-            /// were replaced with an effect in flight, no two have one
-            /// subject, and a call waits only behind one of its subject that
-            /// holds the turn or was made before it.
+            /// The writers of one subject run one at a time, in the order
+            /// they were made: of those that hold the turn, which have begun
+            /// or were replaced with an effect in flight, no two have one
+            /// subject, and a writer waits only behind one of its subject
+            /// that holds the turn or was made before it. A call that only
+            /// reads its subject never waits, and is no call another waits for.
             fn turns(sim: *Simulator, problems: *Problems) Err!void {
                 const calls = sim.rt.calls(sim.scratch.allocator());
                 for (calls, 0..) |c, i| {
                     const call = &c.request.call;
+                    if (reads(call.op)) {
+                        const reader = "{t} #{d} waits, but only reads its subject";
+                        if (c.turn == .waiting) try problems.add(reader, .{ call.op, call.id });
+                        continue;
+                    }
                     const subject = c.request.subject orelse {
                         const alone = "{t} #{d} waits, but has no subject";
                         if (c.turn == .waiting) try problems.add(alone, .{ call.op, call.id });
@@ -1904,7 +1910,8 @@ pub fn Simulation(comptime M: type) type {
                     };
                     var behind = false;
                     for (calls, 0..) |other, j| {
-                        if (i == j or !typed.eql(subject, other.request.subject orelse continue)) continue;
+                        if (i == j or reads(other.request.call.op)) continue;
+                        if (!typed.eql(subject, other.request.subject orelse continue)) continue;
                         const holds = c.turn != .waiting and other.turn != .waiting;
                         if (holds and i < j) try problems.add(
                             "{t} #{d} and {t} #{d} hold the turn of one subject at once",
@@ -1917,6 +1924,10 @@ pub fn Simulation(comptime M: type) type {
                         .{ c.request.call.op, c.request.call.id },
                     );
                 }
+            }
+
+            fn reads(op: M.Operation) bool {
+                return tables.operations[@backingInt(op)].reads;
             }
 
             fn violate(sim: *Simulator, comptime fmt: []const u8, args: anytype) Err {

@@ -71,8 +71,8 @@ pub const Machine = struct {
     forms: []const Typed = &.{},
     /// The type of what a call acts on: one for the whole machine. An
     /// operation with `subject = true` names one with each call. The calls
-    /// of one subject run one at a time, so the runtime compares subjects:
-    /// a subject is made of values that can be compared.
+    /// of one subject that write it run one at a time, so the runtime
+    /// compares subjects: a subject is made of values that can be compared.
     subject: ?type = null,
     /// The app's text that never changes, the same on every platform: a
     /// namespace whose public declarations are each a text, such as
@@ -253,6 +253,10 @@ pub const Operation = struct {
     keeps: ?type = null,
     /// The call names what it acts on: a value of the machine's `subject`.
     subject: bool = false,
+    /// A call of it only reads its subject: it neither waits for the turn of
+    /// its subject nor holds it, and starts beside the calls that do. Only
+    /// an operation with a subject reads one.
+    reads: bool = false,
     /// The effects the app core's `step` may ask for in a call of it.
     effects: []const Name = &.{},
 };

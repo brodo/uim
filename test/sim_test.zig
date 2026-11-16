@@ -506,6 +506,7 @@ const Folders = struct {
     /// The effects the world ran, as "Op.Save Disk.Write".
     ran: std.ArrayList([]const u8) = .empty,
     waits: usize = 0,
+    beside: usize = 0,
     arena: std.heap.ArenaAllocator = .init(gpa),
 
     pub fn destroy(f: *Folders) void {
@@ -569,9 +570,19 @@ const Folders = struct {
         };
     }
 
-    /// Counts the calls seen waiting for one of their folder.
+    /// Counts the calls seen waiting for one of their folder, and the readers seen with an effect
+    /// in flight beside a writer of their folder with one.
     pub fn check(f: *Folders, _: *const S.Simulator, shown: *const Rt.Shown, _: *sim.Problems) !void {
-        for (shown.running) |r| f.waits += @intFromBool(r.effect == null);
+        for (shown.running) |r| {
+            f.waits += @intFromBool(r.effect == null);
+            const reads = r.op == .@"Op.Look" or r.op == .@"Op.Survey";
+            if (!reads or r.effect == null) continue;
+            for (shown.running) |w| {
+                const writes = w.op != .@"Op.Look" and w.op != .@"Op.Survey";
+                if (writes and w.effect != null and std.mem.eql(u8, w.subject.?.path, r.subject.?.path))
+                    f.beside += 1;
+            }
+        }
     }
 
     /// Two folders, so that calls of one subject meet.
@@ -596,7 +607,7 @@ const Folders = struct {
     };
 };
 
-test "the simulator holds and fails any step, and the calls of one subject never overlap" {
+test "the simulator holds and fails any step, the writers of one subject never overlap, and readers do" {
     const mk: Folders.Make = .{};
     for (0..30) |seed| if (try Folders.S.simulate(gpa, &mk, seed, 120)) |v| {
         defer v.deinit();
@@ -615,6 +626,17 @@ test "the simulator holds and fails any step, and the calls of one subject never
     for (s.log.items) |line| held = held or std.mem.startsWith(u8, line, "finish Op.Save Disk.Seal");
     try expect(saw_write and held);
     try expect(f.waits != 0);
+    // A reader of a folder runs beside a writer of it, in some session.
+    var beside: usize = 0;
+    for (0..10) |seed| {
+        const g = try mk.make();
+        defer g.destroy();
+        var t: Folders.S.Simulator = .init(gpa, g.runtime, g.world, seed, .{});
+        defer t.deinit();
+        try expect(try t.run(300) == null);
+        beside += g.beside;
+    }
+    try expect(beside != 0);
 }
 
 /// The app core and the world of `machines.locks`. `$.ok` holds, or, in a

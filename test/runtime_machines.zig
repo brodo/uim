@@ -89,8 +89,9 @@ pub const SaveRequest = struct { note: []const u8, paths: []const []const u8 };
 
 /// Operations of several steps on folders: a save clears what was staged,
 /// writes the files, seals them with a note and counts the files; a pull
-/// fetches and counts; a peek counts. The calls of one folder run one at a
-/// time.
+/// fetches and counts; a peek counts. A look and a survey count too, and only
+/// read their folder: a survey blocks the view. The calls of one folder that
+/// write it run one at a time, and those that only read it beside them.
 pub const steps = struct {
     pub const machine: uim.Machine = .{
         .start = .to(.Home),
@@ -106,6 +107,8 @@ pub const steps = struct {
                     .{ .name = .save, .do = .to(.@"Op.Save"), .payload = Target },
                     .{ .name = .pull, .do = .to(.@"Op.Pull"), .payload = Target },
                     .{ .name = .peek, .do = .to(.@"Op.Peek"), .payload = Target },
+                    .{ .name = .look, .do = .to(.@"Op.Look"), .payload = Target },
+                    .{ .name = .survey, .do = .to(.@"Op.Survey"), .payload = Target },
                 },
             },
             .{
@@ -135,6 +138,15 @@ pub const steps = struct {
                 .effects = &.{ .@"Net.Fetch", .@"Disk.Scan" },
             },
             .{ .name = .@"Op.Peek", .then = .stay, .mode = .concurrent, .subject = true, .effects = &.{.@"Disk.Scan"} },
+            .{
+                .name = .@"Op.Look",
+                .then = .stay,
+                .mode = .concurrent,
+                .subject = true,
+                .reads = true,
+                .effects = &.{.@"Disk.Scan"},
+            },
+            .{ .name = .@"Op.Survey", .then = .stay, .subject = true, .reads = true, .effects = &.{.@"Disk.Scan"} },
         },
         .effects = &.{
             .{ .name = .@"Disk.Clear" },

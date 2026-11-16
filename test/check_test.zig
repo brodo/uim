@@ -156,6 +156,12 @@ test "the parts of a machine fit" {
         }),
         "operations.Op.X: it has a subject, but the machine names no subject type",
     );
+    try expectProblem(
+        machineOf(&.{home(&.{.{ .name = .run, .do = .to(.@"Op.X") }})}, &.{
+            .{ .name = .@"Op.X", .then = .stay, .reads = true },
+        }),
+        "operations.Op.X: it reads its subject, but has none: set \"subject\", or leave out \"reads\"",
+    );
     comptime var with_form = home(&.{.{ .name = .submit, .do = .stay, .valid_form = true }});
     with_form.form = .F;
     comptime var fine = machineOf(&.{with_form}, &.{});

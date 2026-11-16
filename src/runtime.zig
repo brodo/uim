@@ -15,9 +15,11 @@
 //! model once, and the app core's `step` orders the steps: it asks for one
 //! effect at a time, is handed how that ended, and answers with the next
 //! effect, `done` or an error. The call keeps its request, the effect it
-//! waits for and what `step` keeps between its steps, so waiting is data. The calls of one subject run one at a
-//! time: a call whose subject equals that of a call that has begun waits for
-//! it to end before its first step is asked for.
+//! waits for and what `step` keeps between its steps, so waiting is data. The
+//! calls of one subject that write it run one at a time: such a call whose
+//! subject equals that of another writer that has begun waits for it to end
+//! before its first step is asked for. A call of an operation that `reads`
+//! its subject takes no turn: it begins at once, beside the others.
 //!
 //! Memory: an `Event` and everything it points to stay valid until the next
 //! call that changes the runtime (every call except `takeStarted` and the
@@ -829,14 +831,15 @@ pub fn Runtime(comptime M: type) type {
             }
         }
 
-        /// Where a call is in its subject's turn.
+        /// Where a call is in its subject's turn. A call that only reads its
+        /// subject never waits, and holds no turn while begun or draining.
         pub const Turn = enum {
             /// It waits for a call of its subject to end; no step was asked for.
             waiting,
             /// It waits for an effect.
             begun,
-            /// A newer call replaced it, and it takes no further step. It holds
-            /// the turn of its subject until the effect in flight ends.
+            /// A newer call replaced it, and it takes no further step. A writer
+            /// holds the turn of its subject until the effect in flight ends.
             draining,
         };
 
@@ -1087,7 +1090,7 @@ pub fn Runtime(comptime M: type) type {
         /// Does the runtime wait for an outcome under this id? It does for a
         /// call in flight that has begun, and for one a newer call replaced
         /// while an effect of it was in flight: its outcome ends that
-        /// effect's hold on the subject.
+        /// effect, and a writer's hold on the subject.
         pub fn awaits(rt: *const Self, request_id: u64) bool {
             if (rt.status != .running) return false;
             if (rt.draining.contains(request_id)) return true;
@@ -1165,9 +1168,9 @@ pub fn Runtime(comptime M: type) type {
         /// Reports how the effect a call waits for ended: the call's `step`
         /// is handed it. A late outcome, of a call that ended, is ignored:
         /// the top view is shown again; one of a call a newer one replaced
-        /// ends that call's hold on its subject. A failure with an error no
-        /// effect ends with (`M.reportable`: `Busy`, `Superseded` and the
-        /// machine's `core_errors`) is `Internal`, and so is a result of
+        /// ends that call, and a writer's hold on its subject. A failure with
+        /// an error no effect ends with (`M.reportable`: `Busy`, `Superseded`
+        /// and the machine's `core_errors`) is `Internal`, and so is a result of
         /// another effect. A call that waits for one of its subject has no
         /// effect to resolve: its outcome is rejected as not available.
         pub fn resolve(rt: *Self, request_id: u64, outcome: Outcome) Event {
@@ -1517,7 +1520,7 @@ pub fn Runtime(comptime M: type) type {
         }
 
         /// The first step of a call that was just made: it begins unless a
-        /// call of its subject holds the turn, and then waits (`going`).
+        /// writer of its subject holds the turn, and then waits (`going`).
         fn firstStep(rt: *Self, box: *Box) Went {
             if (rt.turnTaken(box)) return .going;
             return rt.advance(box, null);
@@ -1562,17 +1565,24 @@ pub fn Runtime(comptime M: type) type {
             }
         }
 
-        /// Does a call of `box`'s subject hold the turn, or wait for it from
-        /// before `box`? A call without a subject waits for none.
+        /// Does a writer of `box`'s subject hold the turn, or wait for it from
+        /// before `box`? A call without a subject waits for none, and one
+        /// that only reads its subject neither waits nor holds the turn.
         fn turnTaken(rt: *Self, box: *const Box) bool {
             const subject = box.request.subject orelse return false;
+            if (reads(&box.request)) return false;
             const id = box.request.call.id;
             for (rt.calls(rt.scratch.allocator())) |h| {
-                if (h.request.call.id == id) continue;
+                if (h.request.call.id == id or reads(h.request)) continue;
                 const before = h.turn != .waiting or h.request.call.id < id;
                 if (before and sameSubject(subject, h.request.subject)) return true;
             }
             return false;
+        }
+
+        /// Does the call only read its subject?
+        fn reads(r: *const Request) bool {
+            return opDef(r.call.op).reads;
         }
 
         fn sameSubject(a: M.Subject, b: ?M.Subject) bool {
@@ -1782,8 +1792,8 @@ pub fn Runtime(comptime M: type) type {
 
         /// The latest call of a concurrent operation wins: each older one of
         /// `op` but a task's ends with `Superseded` and takes no further
-        /// step. One with an effect in flight holds the turn of its subject
-        /// until that effect ends.
+        /// step. One with an effect in flight is kept until that effect ends:
+        /// a writer holds the turn of its subject until then.
         fn replaceCalls(rt: *Self, op: M.Operation, newer: u64) void {
             const a = rt.scratch.allocator();
             var i: usize = 0;

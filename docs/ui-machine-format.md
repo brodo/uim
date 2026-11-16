@@ -67,7 +67,7 @@ pub const M = uim.Compiled(machine);
 - `notifications` (optional): The type of the data of each kind of `notify` (section 7.2)
 - `forms` (optional): The forms, each with the type of its fields, a struct (section 8)
 - `subject` (optional): The type of what a call acts on, one for the whole machine; the calls of
-  one subject run one at a time (section 5)
+  one subject that write it run one at a time (section 5)
 - `settings` (optional): The type of the settings a shell creates a core with, a struct. The C
   ABI hands them to the project; the runtime never reads them
 - `texts` (optional): The namespace of the app's words that never change (section 1.3)
@@ -502,6 +502,8 @@ last step.
   crosses no C ABI and needs no C layout
 - `subject`: `true` means the call names what it acts on (section 10): a value of the
   machine's `subject` type. Without it the call has none
+- `reads`: `true` means a call of it only reads its subject: it takes no turn of its subject
+  (below). Only an operation with a subject reads one
 - `effects`: The names of the effects its `step` may ask for, each once
 
 **The fields of an effect:**
@@ -529,12 +531,25 @@ may read it from the `running` it is handed, for what only its view shows of a c
 `progress`, `cancel` and `resolve` for a call that is no longer in flight are ignored; for an
 id the runtime never handed out they are `Rejected`.
 
-**The calls of one subject run one at a time.** A call whose subject equals that of a call that
-has begun waits for it to end before its first step is asked for, so no other call's effect
-comes between two steps of one call. The calls of a subject begin in the order they were made,
-and a call without a subject waits for none. A concurrent call that a newer one replaced takes
-no further step, but holds the turn of its subject until its effect in flight ends. The runtime
-compares subjects by their values, so a subject is made of values that can be compared.
+**The calls of one subject that write it run one at a time.** A call whose subject equals that of
+a writer that has begun waits for it to end before its first step is asked for, so no other
+writer's effect comes between two steps of one call. The writers of a subject begin in the order
+they were made, and a call without a subject waits for none. A concurrent writer that a newer
+call replaced takes no further step, but holds the turn of its subject until its effect in flight
+ends. The runtime compares subjects by their values, so a subject is made of values that can be
+compared.
+
+**A call that only reads its subject takes no turn.** A call of an operation with `reads = true`
+begins when it is made, beside the writers of its subject and the other readers, and no writer
+waits for it. Its effects may run while a writer of its subject is half done, and its outcome is
+handed to `step` whenever it arrives: what it read may be a state between two steps of a writer.
+The app core makes its readers fit that, by naming what they read so that the answer doesn't
+change, or by dropping or setting right what a half-done state brought; a writer's own steps are
+the place for the latter. Latest wins for a reader as for any concurrent call: the newer one
+begins at once, beside the effect of the one it replaced, which holds nothing. A reader is listed
+in `running` as any call; it leaves the view as it is, blocked while a blocking writer runs, and
+a blocking reader blocks it as any blocking call does
+([ADR 0081](../../docs/adr/0081-a-call-that-only-reads-its-subject-takes-no-turn.md)).
 
 ### 5.1 Tasks
 
@@ -873,7 +888,8 @@ such as `views.Home.actions.open: reaches Item without its required params: id`:
   main view.
 - `valid_form` is used on a view without a form or on a global action, or a field of a form is
   not `?T`.
-- An operation has `subject = true` and the machine names no `subject` type.
+- An operation has `subject = true` and the machine names no `subject` type, or has
+  `reads = true` and no subject.
 - An operation's `keeps` is not a struct, or has a field without a default.
 - An effect is defined twice or called `done` or `fail`; an operation lists an effect the
   machine doesn't have, or one twice; no operation lists an effect.
@@ -985,7 +1001,8 @@ The runtime has this API:
   without an executor in the core is passed to the effect callback, and the shell reports its
   progress and its outcome.
 - `calls()` lists the calls the runtime holds, each with where it is in the turn of its subject:
-  waiting, begun, or replaced with an effect in flight.
+  waiting, begun, or replaced with an effect in flight. A call that only reads its subject is
+  never waiting, and holds no turn.
 - `notify(kind, data)` reports a change from outside, such as a file watcher. A kind the machine
   doesn't declare is refused (section 7.2).
 - `refresh()` shows the top view again.
@@ -1068,9 +1085,9 @@ Calls and steps:
   saw: `Busy`, when the slot is taken and the call is not prepared, and `Superseded`.
 - `subject(op, call)` says what the call acts on, for example which notebook, for an
   operation with `subject = true`. The runtime passes it on as `request.subject` and compares it
-  with the subjects of the other calls, so that those of one subject run one at a time; its type
-  is the machine's `subject` (section 1). An executor acts on the subject and never on whatever
-  is current when the effect reaches it.
+  with the subjects of the other calls, so that the writers of one subject run one at a time;
+  its type is the machine's `subject` (section 1). An executor acts on the subject and never on
+  whatever is current when the effect reaches it.
 - `running` is the list of the calls in flight, each with its id, operation, task, mode,
   subject, the effect it waits for and that effect's latest progress data. The runtime keeps the
   calls, each with what it kept, which is no part of `running`; `state` and `view_model` are

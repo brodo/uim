@@ -1,8 +1,9 @@
 //! Operations of several steps (the machine `steps` of runtime_machines.zig):
 //! the types of the `step` hook are built from the effects each operation
 //! lists, the app core orders the steps, a failed or cancelled step is handed
-//! to it, and the calls of one subject run one at a time. The test acts as
-//! the host and resolves each effect itself.
+//! to it, the calls of one subject that write it run one at a time, and those
+//! that only read it run beside them. The test acts as the host and resolves
+//! each effect itself.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -120,7 +121,7 @@ const Core = struct {
                     .@"Disk.Scan" => |ended| c.counted(op, call, ended),
                 };
             },
-            .@"Op.Peek" => {
+            .@"Op.Peek", .@"Op.Look", .@"Op.Survey" => {
                 const l = last orelse return .{ .@"Disk.Scan" = {} };
                 return switch (l) {
                     .@"Disk.Scan" => |ended| c.counted(op, call, ended),
@@ -513,4 +514,94 @@ test "a call a newer one replaced takes no further step, and holds its subject u
     ev = try shown(s.ok(2, .{ .@"Disk.Scan" = .{ .files = 3 } }));
     try expectEqual(0, ev.running.len);
     try expectEqual(3, s.core.files);
+}
+
+test "a call that only reads its subject begins beside a writer of it, and no writer waits for it" {
+    const s = try Session.create();
+    defer s.destroy();
+    _ = s.rt.send(.pull, .{ .path = "a" }, null);
+    try expectStrings(&.{"1 Net.Fetch"}, s.asked());
+    // The look begins at once, beside the pull.
+    _ = s.rt.send(.look, .{ .path = "a" }, null);
+    try expectStrings(&.{"2 Disk.Scan"}, s.asked());
+    try expectEqual(.begun, s.rt.turnOf(2).?);
+    // A writer waits for the writer before it.
+    _ = s.rt.send(.peek, .{ .path = "a" }, null);
+    try expectEqual(0, s.asked().len);
+    try expectEqual(.waiting, s.rt.turnOf(3).?);
+    // The look ends while the pull runs: its step takes it, and the peek still waits.
+    _ = s.ok(2, .{ .@"Disk.Scan" = .{ .files = 4 } });
+    try expectEqual(4, s.core.files);
+    try expectEqual(0, s.asked().len);
+    try expectEqual(.waiting, s.rt.turnOf(3).?);
+    // Another look begins beside the pull too, and goes on beside the peek once the pull ends.
+    _ = s.rt.send(.look, .{ .path = "a" }, null);
+    try expectStrings(&.{"4 Disk.Scan"}, s.asked());
+    _ = s.ok(1, .{ .@"Net.Fetch" = {} });
+    try expectStrings(&.{"1 Disk.Scan"}, s.asked());
+    _ = s.ok(1, .{ .@"Disk.Scan" = .{ .files = 1 } });
+    try expectStrings(&.{"3 Disk.Scan"}, s.asked());
+    try expectEqual(.begun, s.rt.turnOf(4).?);
+    // A writer made while only a reader of its subject runs begins at once.
+    _ = s.ok(3, .{ .@"Disk.Scan" = .{ .files = 2 } });
+    _ = s.rt.send(.save, .{ .path = "a" }, null);
+    try expectStrings(&.{"5 Disk.Clear"}, s.asked());
+    // What the look read is handed to its step while the save runs.
+    _ = s.ok(4, .{ .@"Disk.Scan" = .{ .files = 9 } });
+    try expectEqual(9, s.core.files);
+    try expectEqual(.begun, s.rt.turnOf(5).?);
+    try expectStrings(
+        &.{ "Op.Pull first", "Op.Look first", "Op.Look Disk.Scan", "Op.Look first", "Op.Pull Net.Fetch" },
+        s.core.log.items[0..5],
+    );
+}
+
+test "readers of one subject run together, and a blocking one blocks the view, not the subject" {
+    const s = try Session.create();
+    defer s.destroy();
+    _ = s.rt.send(.pull, .{ .path = "a" }, null);
+    _ = s.rt.send(.look, .{ .path = "a" }, null);
+    var ev = try shown(s.rt.send(.survey, .{ .path = "a" }, null));
+    try expectStrings(&.{ "1 Net.Fetch", "2 Disk.Scan", "3 Disk.Scan" }, s.asked());
+    try expectEqual(3, ev.running.len);
+    // The survey blocks the view as any blocking call does, and the view shows it.
+    try expectEqual(3, ev.blocking().?.id);
+    try expectEqual(.@"Disk.Scan", ev.blocking().?.effect.?);
+    try expectEqual(.busy, s.rt.send(.look, .{ .path = "a" }, null).rejected.reason);
+    ev = try shown(s.ok(3, .{ .@"Disk.Scan" = .{ .files = 6 } }));
+    try expectEqual(null, ev.blocking());
+    try expectEqual(2, ev.running.len);
+    try expectEqual(6, s.core.files);
+    // A blocking writer made now waits for the pull, and not for the look; the view stays blocked.
+    ev = try shown(s.rt.send(.save, .{ .path = "a" }, null));
+    try expectEqual(0, s.asked().len);
+    try expectEqual(null, ev.blocking().?.effect);
+    _ = s.ok(2, .{ .@"Disk.Scan" = .{ .files = 1 } });
+    try expectEqual(0, s.asked().len);
+    _ = s.ok(1, .{ .@"Net.Fetch" = {} });
+    try expectStrings(&.{"1 Disk.Scan"}, s.asked());
+    _ = s.ok(1, .{ .@"Disk.Scan" = .{ .files = 1 } });
+    try expectStrings(&.{"4 Disk.Clear"}, s.asked());
+}
+
+test "a newer reader replaces an older one, and begins beside its effect in flight" {
+    const s = try Session.create();
+    defer s.destroy();
+    _ = s.rt.send(.look, .{ .path = "a" }, null);
+    try expectStrings(&.{"1 Disk.Scan"}, s.asked());
+    _ = s.rt.send(.look, .{ .path = "a" }, null);
+    try expectStrings(&.{"2 Disk.Scan"}, s.asked());
+    try expectStrings(&.{"Op.Look 1 Superseded"}, s.core.told.items);
+    try expect(!s.rt.isInFlight(1) and s.rt.awaits(1));
+    try expectEqual(.draining, s.rt.turnOf(1).?);
+    // Neither holds the folder: a writer begins at once.
+    _ = s.rt.send(.save, .{ .path = "a" }, null);
+    try expectStrings(&.{"3 Disk.Clear"}, s.asked());
+    // The replaced look's effect ends: no step is handed it.
+    _ = s.ok(1, .{ .@"Disk.Scan" = .{ .files = 7 } });
+    try expectEqual(0, s.core.files);
+    try expect(s.rt.isLate(1));
+    _ = s.ok(2, .{ .@"Disk.Scan" = .{ .files = 3 } });
+    try expectEqual(3, s.core.files);
+    try expectEqual(0, s.asked().len);
 }

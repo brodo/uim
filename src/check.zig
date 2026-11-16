@@ -305,6 +305,12 @@ fn Checker(comptime compiled: Types) type {
                         "it has a subject, but the machine names no subject type",
                         .{},
                     );
+                if (o.reads and !o.subject)
+                    return say(
+                        "operations." ++ @tagName(o.name),
+                        "it reads its subject, but has none: set \"subject\", or leave out \"reads\"",
+                        .{},
+                    );
                 if (o.keeps) |K| {
                     const at = "operations." ++ @tagName(o.name) ++ ".keeps";
                     if (@typeInfo(K) != .@"struct") return say(at, "what a call keeps is a struct", .{});

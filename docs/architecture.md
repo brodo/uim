@@ -213,7 +213,7 @@ An app with several windows creates a core for each.
   - Zig: `test/refused/`
 - Runtime
   - What: Format semantics: the stack, availability, payloads, calls, their steps and resolve,
-    errors, the order of the calls of one subject
+    errors, the order of the calls of one subject, and the readers beside them
   - Uses: A toy `App`; the test acts as the host
   - Zig: `test/runtime_test.zig`, `test/steps_test.zig`
 - App core
@@ -373,8 +373,9 @@ The invariants live in two places:
   - Examples: An available action is never rejected, and is never one whose condition can't
     hold in its view. The machine never fails and no operation ends
     in `Internal`. Every view other than a main view can be left. An effect in flight is held by
-    an executor. No two calls of one subject hold its turn at once, and a call waits only behind
-    one of its subject. Once every executor has answered, nothing is running
+    an executor. No two writers of one subject hold its turn at once, a writer waits only behind
+    a writer of its subject, and a call that only reads its subject never waits. Once every
+    executor has answered, nothing is running
 - The project's own
   - Where: The project's simulation code (the `check` hook of its `World`)
   - Examples: Conflicted notes exist only while signed in. With nothing in flight, the core's
@@ -466,8 +467,9 @@ Messages are handled in arrival order. When results arrive in an awkward order, 
 
 **Concurrency lives only in the executors.** File and network work runs on the threads of the
 host's `Io`, or whatever IO mechanism the executors use, and posts its outcome back to the
-mailbox. Work that must not overlap is ordered by the runtime: the calls of one subject run one
-at a time (§7.1), so the executors hold no lock. Timers belong to the host, not to the runtime:
+mailbox. Work that must not overlap is ordered by the runtime: the calls that write one subject
+run one at a time (§7.1), so the executors hold no lock. A call that only reads its subject runs
+beside them, so its executor takes no lock a writer needs. Timers belong to the host, not to the runtime:
 tests skip them and call `start_task` directly.
 
 ### 6.3 Events are pushed to the shells
@@ -951,13 +953,20 @@ It says what the machine does while its call runs, whatever steps the call takes
   notebook that was open when it was made. An executor acts on the subject, not on whatever is
   current when it runs. The machine names one subject type, and each operation says whether its
   calls have a subject.
-- **The calls of one subject run one at a time.** A call whose subject equals that of a call
-  that has begun waits for it to end before its first step is asked for, so no other call's
-  step comes between two steps of one call. Calls wait in the order they were made, and a call
-  without a subject waits for none. A replaced call whose effect is still in flight holds the
-  turn until that effect ends. The order is the runtime's, and data: an entry of `running`
-  without an effect waits, and `calls()` lists every call with its turn, which the simulator
-  checks. The runtime compares subjects, so a subject is made of values that can be compared.
+- **The calls of one subject that write it run one at a time.** A call whose subject equals that
+  of a writer that has begun waits for it to end before its first step is asked for, so no other
+  writer's step comes between two steps of one call. Writers wait in the order they were made,
+  and a call without a subject waits for none. A replaced writer whose effect is still in flight
+  holds the turn until that effect ends. The order is the runtime's, and data: an entry of
+  `running` without an effect waits, and `calls()` lists every call with its turn, which the
+  simulator checks. The runtime compares subjects, so a subject is made of values that can be
+  compared.
+- **A call that only reads its subject takes no turn.** An operation with `reads` says that its
+  calls change nothing of their subject: one begins when it is made, beside the writers and the
+  other readers, and no writer waits for it. What it reads may be a writer's half-done state, and
+  its outcome reaches `step` whenever it arrives: the app core names what its readers read so
+  that the answer doesn't change, or drops or sets right what a half-done state brought
+  ([ADR 0081](../../docs/adr/0081-a-call-that-only-reads-its-subject-takes-no-turn.md)).
 - **Late outcomes.** The runtime hands every outcome of an effect in flight to `step`. Whether an
   outcome still matters (its subject is no longer current, or newer facts arrived first) is the
   app core's decision, in `step`.

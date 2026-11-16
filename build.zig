@@ -144,6 +144,11 @@ pub fn build(b: *std.Build) void {
                 "form Note is a ?[]const u8; a param fills the field of its name in the view's form, " ++
                 "so it is a []const u8 or a ?[]const u8",
         },
+        .{
+            .name = "reads_without_subject",
+            .@"error" = "error: operations.Op.Look: it reads its subject, but has none: " ++
+                "set \"subject\", or leave out \"reads\"",
+        },
     }) |case| {
         const refused = b.addTest(.{
             .name = case.name,

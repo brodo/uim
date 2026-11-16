@@ -960,6 +960,7 @@ pub fn Compiled(comptime d: def.Machine) type {
                 .mode = o.mode,
                 .cancellable = o.cancellable,
                 .subject = o.subject,
+                .reads = o.reads,
             };
             var tasks: [d.tasks.len]m.Task = undefined;
             for (&tasks, d.tasks) |*out, t| out.* = .{

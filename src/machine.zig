@@ -100,6 +100,8 @@ pub const Operation = struct {
     cancellable: bool = false,
     /// Its request names what it acts on.
     subject: bool = false,
+    /// It only reads its subject, and takes no turn of it.
+    reads: bool = false,
 };
 
 pub const Task = struct {
