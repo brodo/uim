@@ -95,7 +95,6 @@ pub const steps = struct {
     pub const machine: uim.Machine = .{
         .start = .to(.Home),
         .state = State,
-        .conditions = conditions,
         .subject = Folder,
         .other_errors = &.{.@"Disk.Clash"},
         .errors = &.{ .{ .name = .Cancelled, .do = .stay }, .{ .name = .any, .do = .to(.Err) } },
@@ -155,15 +154,20 @@ pub const steps = struct {
         ended: u32 = 0,
         failure: ?M.OpError = null,
     };
-
-    pub const conditions = struct {};
 };
 
 pub const actions = struct {
     pub const machine: uim.Machine = .{
         .start = .to(.Home),
         .state = State,
-        .conditions = conditions,
+        .conditions = &.{
+            .{ .name = .ok, .reads = &.{.state(.ok)} },
+            .{ .name = .notViewIsHome, .reads = &.{.view} },
+            .{ .name = .hasParamsXInModeX, .reads = &.{.params} },
+            .{ .name = .payloadNAbove10, .reads = &.{.payload} },
+            .{ .name = .hasPayloadMode, .reads = &.{.payload} },
+        },
+        .holds = conditions,
         .notifications = &.{.{ .name = .watcher, .type = Watcher }},
         .forms = &.{.{ .name = .F, .type = FFields }},
         .global = &.{
@@ -228,26 +232,26 @@ pub const actions = struct {
     const Payload = M.Payload;
 
     pub const conditions = struct {
-        pub fn ok(s: *const State) bool {
-            return s.ok;
+        pub fn ok(value: bool) bool {
+            return value;
         }
 
-        pub fn notViewIsHome(_: *const State, view: View) bool {
+        pub fn notViewIsHome(view: View) bool {
             return !(view == .Home);
         }
 
-        pub fn hasParamsXInModeX(_: *const State, _: View, params: ModeX) bool {
+        pub fn hasParamsXInModeX(params: ModeX) bool {
             return params.x != null;
         }
 
-        pub fn payloadNAbove10(_: *const State, _: ?View, _: Context, payload: Payload) bool {
+        pub fn payloadNAbove10(payload: Payload) bool {
             return (switch (payload) {
                 .N => |p| p.n > 10,
                 else => false,
             });
         }
 
-        pub fn hasPayloadMode(_: *const State, _: ?View, _: Context, payload: Payload) bool {
+        pub fn hasPayloadMode(payload: Payload) bool {
             return (switch (payload) {
                 .Mode => |p| p.mode != null,
                 else => false,
@@ -260,7 +264,6 @@ pub const bare = struct {
     pub const machine: uim.Machine = .{
         .start = .to(.Home),
         .state = Bare,
-        .conditions = conditions,
         .views = &.{
             .{
                 .name = .Home,
@@ -285,8 +288,6 @@ pub const bare = struct {
     const ViewParams = M.ViewParams;
     const Context = M.Context;
     const Payload = M.Payload;
-
-    pub const conditions = struct {};
 };
 
 pub const error_data = struct {
@@ -294,7 +295,6 @@ pub const error_data = struct {
         .start = .to(.Home),
         .state = State,
         .other_errors = &.{.@"E.Other"},
-        .conditions = conditions,
         .errors = &.{.{ .name = .any, .do = .to(.Err) }},
         .error_data = &.{ .{ .name = .@"E.Conflict", .type = Conflict }, .{ .name = .@"E.Lost", .type = Done } },
         .notifications = &.{.{ .name = .watcher, .type = Watcher }},
@@ -342,8 +342,6 @@ pub const error_data = struct {
     const ViewParams = M.ViewParams;
     const Context = M.Context;
     const Payload = M.Payload;
-
-    pub const conditions = struct {};
 };
 
 pub const error_loop = struct {
@@ -351,7 +349,6 @@ pub const error_loop = struct {
         .start = .to(.Home),
         .state = State,
         .other_errors = &.{.@"E.X"},
-        .conditions = conditions,
         .errors = &.{.{ .name = .any, .do = .to(.@"Op.A") }},
         .notifications = &.{.{ .name = .watcher, .type = Watcher }},
         .forms = &.{.{ .name = .F, .type = FFields }},
@@ -375,15 +372,12 @@ pub const error_loop = struct {
     const ViewParams = M.ViewParams;
     const Context = M.Context;
     const Payload = M.Payload;
-
-    pub const conditions = struct {};
 };
 
 pub const form = struct {
     pub const machine: uim.Machine = .{
         .start = .to(.Home),
         .state = State,
-        .conditions = conditions,
         .notifications = &.{.{ .name = .watcher, .type = Watcher }},
         .forms = &.{.{ .name = .F, .type = FFields }},
         .views = &.{
@@ -403,15 +397,12 @@ pub const form = struct {
     const ViewParams = M.ViewParams;
     const Context = M.Context;
     const Payload = M.Payload;
-
-    pub const conditions = struct {};
 };
 
 pub const lists = struct {
     pub const machine: uim.Machine = .{
         .start = .to(.Home),
         .state = State,
-        .conditions = conditions,
         .notifications = &.{.{ .name = .watcher, .type = Watcher }},
         .forms = &.{.{ .name = .F, .type = FFields }},
         .views = &.{
@@ -439,15 +430,14 @@ pub const lists = struct {
     const ViewParams = M.ViewParams;
     const Context = M.Context;
     const Payload = M.Payload;
-
-    pub const conditions = struct {};
 };
 
 pub const loop = struct {
     pub const machine: uim.Machine = .{
         .start = .to(.Home),
         .state = State,
-        .conditions = conditions,
+        .conditions = &.{.{ .name = .ok, .reads = &.{.state(.ok)} }},
+        .holds = conditions,
         .notifications = &.{.{ .name = .watcher, .type = Watcher }},
         .forms = &.{.{ .name = .F, .type = FFields }},
         .views = &.{
@@ -473,8 +463,8 @@ pub const loop = struct {
     const Payload = M.Payload;
 
     pub const conditions = struct {
-        pub fn ok(s: *const State) bool {
-            return s.ok;
+        pub fn ok(value: bool) bool {
+            return value;
         }
     };
 };
@@ -483,8 +473,9 @@ pub const modes = struct {
     pub const machine: uim.Machine = .{
         .start = .to(.Home),
         .state = State,
+        .conditions = &.{.{ .name = .ok, .reads = &.{.state(.ok)} }},
+        .holds = conditions,
         .other_errors = &.{ .Rejected, .Boom },
-        .conditions = conditions,
         .errors = &.{.{ .name = .any, .do = .to(.Err) }},
         .notifications = &.{.{ .name = .watcher, .type = Watcher }},
         .forms = &.{.{ .name = .F, .type = FFields }},
@@ -544,8 +535,8 @@ pub const modes = struct {
     const Payload = M.Payload;
 
     pub const conditions = struct {
-        pub fn ok(s: *const State) bool {
-            return s.ok;
+        pub fn ok(value: bool) bool {
+            return value;
         }
     };
 };
@@ -555,7 +546,6 @@ pub const navigation = struct {
         .start = .to(.Home),
         .state = State,
         .other_errors = &.{.@"E.Other"},
-        .conditions = conditions,
         .errors = &.{.{ .name = .any, .do = .to(.Err) }},
         .notifications = &.{.{ .name = .watcher, .type = Watcher }},
         .forms = &.{.{ .name = .F, .type = FFields }},
@@ -642,15 +632,14 @@ pub const navigation = struct {
     const ViewParams = M.ViewParams;
     const Context = M.Context;
     const Payload = M.Payload;
-
-    pub const conditions = struct {};
 };
 
 pub const no_ground = struct {
     pub const machine: uim.Machine = .{
         .start = .to(.Home),
         .state = State,
-        .conditions = conditions,
+        .conditions = &.{.{ .name = .ok, .reads = &.{.state(.ok)} }},
+        .holds = conditions,
         .notifications = &.{.{ .name = .watcher, .type = Watcher }},
         .forms = &.{.{ .name = .F, .type = FFields }},
         .views = &.{
@@ -672,8 +661,8 @@ pub const no_ground = struct {
     const Payload = M.Payload;
 
     pub const conditions = struct {
-        pub fn ok(s: *const State) bool {
-            return s.ok;
+        pub fn ok(value: bool) bool {
+            return value;
         }
     };
 };
@@ -682,7 +671,6 @@ pub const quit = struct {
     pub const machine: uim.Machine = .{
         .start = .to(.Home),
         .state = State,
-        .conditions = conditions,
         .notifications = &.{.{ .name = .watcher, .type = Watcher }},
         .forms = &.{.{ .name = .F, .type = FFields }},
         .views = &.{
@@ -701,8 +689,6 @@ pub const quit = struct {
     const ViewParams = M.ViewParams;
     const Context = M.Context;
     const Payload = M.Payload;
-
-    pub const conditions = struct {};
 };
 
 /// What a reducer gets and does: the request of its call, a call that names
@@ -712,8 +698,9 @@ pub const reducers = struct {
     pub const machine: uim.Machine = .{
         .start = .to(.@"Op.Init"),
         .state = State,
+        .conditions = &.{.{ .name = .ok, .reads = &.{.state(.ok)} }},
+        .holds = conditions,
         .other_errors = &.{ .Refused, .Boom },
-        .conditions = conditions,
         .errors = &.{.{ .name = .any, .do = .to(.Err) }},
         .notifications = &.{.{ .name = .watcher, .type = Watcher }},
         .forms = &.{.{ .name = .F, .type = FFields }},
@@ -793,8 +780,8 @@ pub const reducers = struct {
     pub const M = uim.Compiled(machine);
 
     pub const conditions = struct {
-        pub fn ok(s: *const State) bool {
-            return s.ok;
+        pub fn ok(value: bool) bool {
+            return value;
         }
     };
 };
@@ -803,9 +790,10 @@ pub const requests = struct {
     pub const machine: uim.Machine = .{
         .start = .to(.Home),
         .state = State,
+        .conditions = &.{.{ .name = .ok, .reads = &.{.state(.ok)} }},
+        .holds = conditions,
         .other_errors = &.{.@"Git.Boom"},
         .core_errors = &.{.@"Form.Invalid"},
-        .conditions = conditions,
         .errors = &.{.{ .name = .any, .do = .to(.Err) }},
         .notifications = &.{.{ .name = .watcher, .type = Watcher }},
         .forms = &.{.{ .name = .F, .type = FFields }},
@@ -857,8 +845,8 @@ pub const requests = struct {
     const Payload = M.Payload;
 
     pub const conditions = struct {
-        pub fn ok(s: *const State) bool {
-            return s.ok;
+        pub fn ok(value: bool) bool {
+            return value;
         }
     };
 };
@@ -867,7 +855,8 @@ pub const requires = struct {
     pub const machine: uim.Machine = .{
         .start = .to(.Home),
         .state = State,
-        .conditions = conditions,
+        .conditions = &.{.{ .name = .ok, .reads = &.{.state(.ok)} }},
+        .holds = conditions,
         .notifications = &.{.{ .name = .watcher, .type = Watcher }},
         .forms = &.{.{ .name = .F, .type = FFields }},
         .views = &.{
@@ -919,8 +908,8 @@ pub const requires = struct {
     const Payload = M.Payload;
 
     pub const conditions = struct {
-        pub fn ok(s: *const State) bool {
-            return s.ok;
+        pub fn ok(value: bool) bool {
+            return value;
         }
     };
 };
@@ -929,7 +918,6 @@ pub const revisions = struct {
     pub const machine: uim.Machine = .{
         .start = .to(.Home),
         .state = State,
-        .conditions = conditions,
         .notifications = &.{.{ .name = .watcher, .type = Watcher }},
         .forms = &.{.{ .name = .F, .type = FFields }},
         .views = &.{
@@ -970,15 +958,12 @@ pub const revisions = struct {
     const ViewParams = M.ViewParams;
     const Context = M.Context;
     const Payload = M.Payload;
-
-    pub const conditions = struct {};
 };
 
 pub const subjects = struct {
     pub const machine: uim.Machine = .{
         .start = .to(.Home),
         .state = State,
-        .conditions = conditions,
         .notifications = &.{.{ .name = .watcher, .type = Watcher }},
         .forms = &.{.{ .name = .F, .type = FFields }},
         .views = &.{
@@ -1004,15 +989,14 @@ pub const subjects = struct {
     const ViewParams = M.ViewParams;
     const Context = M.Context;
     const Payload = M.Payload;
-
-    pub const conditions = struct {};
 };
 
 pub const tasks = struct {
     pub const machine: uim.Machine = .{
         .start = .to(.Home),
         .state = State,
-        .conditions = conditions,
+        .conditions = &.{.{ .name = .ok, .reads = &.{.state(.ok)} }},
+        .holds = conditions,
         .errors = &.{ .{ .name = .Cancelled, .do = .stay }, .{ .name = .any, .do = .to(.Err) } },
         .notifications = &.{.{ .name = .watcher, .type = Watcher }},
         .forms = &.{.{ .name = .F, .type = FFields }},
@@ -1059,8 +1043,8 @@ pub const tasks = struct {
     const Payload = M.Payload;
 
     pub const conditions = struct {
-        pub fn ok(s: *const State) bool {
-            return s.ok;
+        pub fn ok(value: bool) bool {
+            return value;
         }
     };
 };
@@ -1070,7 +1054,6 @@ pub const unrouted = struct {
         .start = .to(.Home),
         .state = State,
         .other_errors = &.{.Unrouted},
-        .conditions = conditions,
         .notifications = &.{.{ .name = .watcher, .type = Watcher }},
         .forms = &.{.{ .name = .F, .type = FFields }},
         .views = &.{
@@ -1093,15 +1076,12 @@ pub const unrouted = struct {
     const ViewParams = M.ViewParams;
     const Context = M.Context;
     const Payload = M.Payload;
-
-    pub const conditions = struct {};
 };
 
 pub const view_models = struct {
     pub const machine: uim.Machine = .{
         .start = .to(.Home),
         .state = State,
-        .conditions = conditions,
         .notifications = &.{.{ .name = .watcher, .type = Watcher }},
         .forms = &.{.{ .name = .F, .type = FFields }},
         .views = &.{
@@ -1128,6 +1108,4 @@ pub const view_models = struct {
     const ViewParams = M.ViewParams;
     const Context = M.Context;
     const Payload = M.Payload;
-
-    pub const conditions = struct {};
 };

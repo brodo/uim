@@ -26,7 +26,11 @@
 //! - `FieldOf(form)`, the fields of a form as an enum, and
 //!   `labelOf(form, field)`, the label its fields type declares for a field
 //! - `machine`, the tables (machine.zig), with the actions each view accepts
-//! - `conditions`, which calls the condition a place names, and
+//! - `Condition`, the conditions, `Variable`, the variables they read, and
+//!   `ValueOf(variable)`, the type of a variable's value
+//! - `conditions`, which calls the condition a place names with the
+//!   variables it reads, says which condition stands where and what it
+//!   reads, and whether an action's can hold in a view; and
 //!   `actionConstants`, the constant params of an action as a `Context`
 //!
 //! A machine with a mistake doesn't compile: check.zig says what is wrong.
@@ -383,7 +387,14 @@ pub fn Compiled(comptime d: def.Machine) type {
         /// What is wrong with the machine (check.zig), or null.
         pub const problem: ?[]const u8 = blk: {
             @setEvalBranchQuota(quota);
-            if (check.problem(Context, d, &tables)) |p| break :blk p;
+            const types: check.Types = .{
+                .View = View,
+                .ViewParams = ViewParams,
+                .Context = Context,
+                .Payload = Payload,
+                .ErrorInfo = ErrorInfo,
+            };
+            if (check.problem(types, d, &tables)) |p| break :blk p;
             if (check.texts(d, crossing)) |p| break :blk p;
             break :blk check.labels(d);
         };
@@ -439,30 +450,77 @@ pub fn Compiled(comptime d: def.Machine) type {
             return .{};
         }
 
-        /// The machine's conditions, by where they stand. Each function
-        /// takes the place and `cx`, with the fields a condition there may
-        /// read: `state` (a `*const State`) and `view` always; `params` in a
-        /// `when`, a `requires` and a route; `payload` and `error` in a
-        /// route. A place without a condition holds.
+        /// The machine's conditions, in the order of `conditions`.
+        pub const Condition = EnumOf(namesOf(d.conditions));
+
+        /// Every variable a condition reads, each once, in the order the
+        /// conditions read them: `live`, `view`, `params`, `context`,
+        /// `payload` and `error` by those names, a value of the state as
+        /// `state.` and its path, such as `state.sync.status`, and a param as
+        /// `param.` and its name.
+        pub const Variable = EnumOf(variable_names);
+
+        /// The type of the value of the variable `v`: the type of the field
+        /// of the state at its path; `State` for `live`; `View` for `view`,
+        /// which a route holds as a `?View`; the type of the param's field of
+        /// `Context`, a `?T`, for a param, which a view may hold as a `T`;
+        /// `ViewParams`, `Context`, `Payload` and `?ErrorInfo` for the others.
+        pub fn ValueOf(comptime v: Variable) type {
+            const r = variables[@backingInt(v)];
+            return switch (r.of) {
+                .live => State,
+                .state => check.fieldAt(State, @tagName(r.name.?)).?,
+                .view => View,
+                .param => @FieldType(Context, @tagName(r.name.?)),
+                .params => ViewParams,
+                .context => Context,
+                .payload => Payload,
+                .@"error" => ?ErrorInfo,
+            };
+        }
+
+        /// The machine's conditions, by where they stand, and what they read.
+        ///
+        /// `when`, `requires`, `routeCase` and `taskWhen` say whether the
+        /// condition of a place holds, from `cx`, which has the fields the
+        /// place may read: `state` (a `*const State`) and `view` (a `?View`)
+        /// always; `params` (`ViewParams`) in a `when` and a `requires`; and
+        /// `context`, `payload` and `error` in a route. A place without a
+        /// condition holds. A condition that reads a param the top view
+        /// doesn't hold doesn't hold, and its function is not called; nor is
+        /// it for a param that is null where the function takes a `T`, not
+        /// a `?T`. One that reads nothing but the top view is worked out at
+        /// compile time wherever the view is known then.
+        ///
+        /// `reads`, `whenOf`, `requiresOf`, `caseOf` and `taskWhenOf` say
+        /// which condition stands where and which variables it reads,
+        /// `canHold` whether an action's condition can hold in a view at
+        /// all, and `valueOf` the value of a variable of the state.
         pub const conditions = struct {
             /// The `when` of the action at `action` in `view`'s actions, or
             /// in the global actions if `view` is null. `cx.params` is the
             /// `ViewParams` of the top view, which is `view` for one of its
             /// own actions.
             pub fn when(view: ?View, action: usize, cx: anytype) bool {
+                @setEvalBranchQuota(quota);
                 if (view) |v| {
                     inline for (d.views, 0..) |dv, vi| if (@backingInt(v) == vi) {
                         inline for (dv.actions, 0..) |a, ai| if (a.when) |name| {
-                            if (ai == action) return holds(name, .{
-                                cx.state,
-                                v,
-                                paramsOf(@tagName(dv.name), cx.params),
+                            if (ai == action) return holds(name, .own, @as(View, @fromBackingInt(vi)), .{
+                                .state = cx.state,
+                                .params = paramsOf(@tagName(dv.name), cx.params),
                             });
                         };
                     };
                 } else {
                     inline for (d.global, 0..) |a, ai| if (a.when) |name| {
-                        if (ai == action) return holds(name, .{ cx.state, cx.view.?, cx.params });
+                        if (ai == action) switch (cx.view.?) {
+                            inline else => |top| return holds(name, .global, top, .{
+                                .state = cx.state,
+                                .params = paramsOf(@tagName(top), cx.params),
+                                .all = cx.params,
+                            }),
+                        };
                     };
                 }
                 return true;
@@ -470,11 +528,11 @@ pub fn Compiled(comptime d: def.Machine) type {
 
             /// The `requires` of `view`, which is on top.
             pub fn requires(view: View, cx: anytype) bool {
+                @setEvalBranchQuota(quota);
                 inline for (d.views, 0..) |dv, vi| if (dv.requires) |r| {
-                    if (@backingInt(view) == vi) return holds(r.holds, .{
-                        cx.state,
-                        view,
-                        paramsOf(@tagName(dv.name), cx.params),
+                    if (@backingInt(view) == vi) return holds(r.holds, .requires, @as(View, @fromBackingInt(vi)), .{
+                        .state = cx.state,
+                        .params = paramsOf(@tagName(dv.name), cx.params),
                     });
                 };
                 return true;
@@ -482,13 +540,13 @@ pub fn Compiled(comptime d: def.Machine) type {
 
             /// The `when` of the case at `case` in `route`.
             pub fn routeCase(route: Route, case: usize, cx: anytype) bool {
+                @setEvalBranchQuota(quota);
                 if (d.routes.len == 0) {
                     return true;
                 } else {
                     inline for (d.routes, 0..) |r, ri| if (@backingInt(route) == ri) {
                         inline for (r.cases, 0..) |c, ci| {
-                            if (ci == case)
-                                return holds(c.when, .{ cx.state, cx.view, cx.params, cx.payload, cx.@"error" });
+                            if (ci == case) return holds(c.when, .route, null, cx);
                         }
                     };
                     return true;
@@ -497,14 +555,75 @@ pub fn Compiled(comptime d: def.Machine) type {
 
             /// The `when` of `task`.
             pub fn taskWhen(task: Task, cx: anytype) bool {
+                @setEvalBranchQuota(quota);
                 if (d.tasks.len == 0) {
                     return true;
                 } else {
                     inline for (d.tasks, 0..) |t, ti| if (t.when) |name| {
-                        if (@backingInt(task) == ti) return holds(name, .{ cx.state, cx.view.? });
+                        if (@backingInt(task) == ti) return holds(name, .task, null, cx);
                     };
                     return true;
                 }
+            }
+
+            /// Can the `when` of the action at `place` in `source`'s actions,
+            /// or in the global actions if `source` is null, hold where
+            /// `view` accepts the action? Not if it reads a param `view`
+            /// doesn't hold, nor if it reads nothing but the view and doesn't
+            /// hold in `view`. The runtime never makes such an action
+            /// available there, and the simulator has no point for it.
+            pub fn canHold(comptime view: View, comptime source: ?View, comptime place: usize) bool {
+                const a = if (source) |s| d.views[@backingInt(s)].actions[place] else d.global[place];
+                const name = a.when orelse return true;
+                return comptime possible(name, if (source == null) .global else .own, view);
+            }
+
+            /// The variables the condition `c` reads, in the order its function takes them.
+            pub fn reads(comptime c: Condition) []const Variable {
+                const list = d.conditions[@backingInt(c)].reads;
+                var out: [list.len]Variable = undefined;
+                for (&out, list) |*v, r| v.* = @fromBackingInt(indexOfRead(variables, r).?);
+                const done = out;
+                return &done;
+            }
+
+            /// The condition of the `when` of `action` where `view` accepts
+            /// it, its own or a global one; null for an action without one,
+            /// or one `view` doesn't accept.
+            pub fn whenOf(comptime view: View, comptime action: Action) ?Condition {
+                for (machine.views[@backingInt(view)].accepts) |info| if (info.def.action == @backingInt(action)) {
+                    const a = if (info.source) |s| d.views[s].actions[info.place] else d.global[info.place];
+                    return if (a.when) |name| conditionOf(name) else null;
+                };
+                return null;
+            }
+
+            /// The condition of the `requires` of `view`, null for a view without one.
+            pub fn requiresOf(comptime view: View) ?Condition {
+                const r = d.views[@backingInt(view)].requires orelse return null;
+                return conditionOf(r.holds);
+            }
+
+            /// The condition of the case at `case` in `route`.
+            pub fn caseOf(comptime route: Route, comptime case: usize) Condition {
+                return conditionOf(d.routes[@backingInt(route)].cases[case].when);
+            }
+
+            /// The condition of the `when` of `task`, null for a task without one.
+            pub fn taskWhenOf(comptime task: Task) ?Condition {
+                return conditionOf(d.tasks[@backingInt(task)].when orelse return null);
+            }
+
+            /// The value of the variable `v` in `state`: a variable of the
+            /// state, `live` or a value at a path. The others are read where
+            /// a condition stands.
+            pub fn valueOf(comptime v: Variable, state: *const State) ValueOf(v) {
+                const r = variables[@backingInt(v)];
+                return switch (r.of) {
+                    .live => state.*,
+                    .state => stateValue(@tagName(r.name.?), state),
+                    else => @compileError("the variable " ++ @tagName(v) ++ " is not a value of the state"),
+                };
             }
 
             /// The params of the view `name`, which is on top.
@@ -512,26 +631,103 @@ pub fn Compiled(comptime d: def.Machine) type {
                 return @field(params, name);
             }
 
-            /// Calls the condition `name` with as many of `args` as it takes.
-            fn holds(comptime condition: def.Name, args: anytype) bool {
-                const name = @tagName(condition);
-                const f = @field(d.conditions, name);
-                const info = @typeInfo(@TypeOf(f)).@"fn";
-                const n = info.param_types.len;
-                if (n > args.len) @compileError(std.fmt.comptimePrint(
-                    "the condition \"{s}\" takes {d} arguments, but may read only {d} things where it stands",
-                    .{ name, n, args.len },
-                ));
-                if (n == 0) return f();
-                const state = if (info.param_types[0] == State) args[0].* else args[0];
-                return switch (n) {
-                    1 => f(state),
-                    2 => f(state, args[1]),
-                    3 => f(state, args[1], args[2]),
-                    4 => f(state, args[1], args[2], args[3]),
-                    5 => f(state, args[1], args[2], args[3], args[4]),
-                    else => comptime unreachable,
+            /// Where a condition stands: the `when` of a view's own action or
+            /// of a global one, a `requires`, a case of a route, the `when`
+            /// of a task.
+            const Place = enum { own, global, requires, route, task };
+
+            fn conditionOf(comptime name: def.Name) Condition {
+                return @field(Condition, @tagName(name));
+            }
+
+            fn declOf(comptime name: def.Name) def.Condition {
+                return d.conditions[@backingInt(conditionOf(name))];
+            }
+
+            fn function(comptime name: def.Name) @TypeOf(@field(d.holds, @tagName(name))) {
+                return @field(d.holds, @tagName(name));
+            }
+
+            /// The type of the value of `r` at `place`, in `view` where it is known.
+            fn Value(comptime r: def.Read, comptime place: Place, comptime view: ?View) type {
+                return switch (r.of) {
+                    .live => *const State,
+                    .state => check.fieldAt(State, @tagName(r.name.?)).?,
+                    .view => if (place == .route) ?View else View,
+                    .param => if (view) |v|
+                        @FieldType(ViewParamsOf(v), @tagName(r.name.?))
+                    else
+                        @FieldType(Context, @tagName(r.name.?)),
+                    .params => if (place == .global) ViewParams else ViewParamsOf(view.?),
+                    .context => Context,
+                    .payload => Payload,
+                    .@"error" => ?ErrorInfo,
                 };
+            }
+
+            /// The arguments of the function of `name` at `place`: the type
+            /// of each parameter, or that of the value of its variable for
+            /// one of `anytype`.
+            fn Args(comptime name: def.Name, comptime place: Place, comptime view: ?View) type {
+                const c = declOf(name);
+                const types = @typeInfo(@TypeOf(function(name))).@"fn".param_types;
+                var out: [c.reads.len]type = undefined;
+                for (&out, c.reads, types) |*T, r, P| T.* = P orelse Value(r, place, view);
+                return @Tuple(&out);
+            }
+
+            /// Does `c` read nothing but the top view?
+            fn onlyView(comptime c: def.Condition) bool {
+                for (c.reads) |r| if (r.of != .view) return false;
+                return true;
+            }
+
+            /// Can the condition `name` hold at `place` in `view`, by what
+            /// it reads? Not if it reads a param the view doesn't hold; and
+            /// one that reads nothing but the view holds or not for good.
+            fn possible(comptime name: def.Name, comptime place: Place, comptime view: ?View) bool {
+                @setEvalBranchQuota(quota);
+                const top = view orelse return true;
+                const c = declOf(name);
+                for (c.reads) |r| if (r.of == .param) {
+                    const P = ViewParamsOf(top);
+                    if (P == void or !@hasField(P, @tagName(r.name.?))) return false;
+                };
+                if (!onlyView(c)) return true;
+                var args: Args(name, place, view) = undefined;
+                for (0..c.reads.len) |i| args[i] = top;
+                return @call(.auto, function(name), args);
+            }
+
+            /// Calls the function of the condition `name` at `place` with the
+            /// variables it reads, from `cx`, unless it can't hold there.
+            fn holds(comptime name: def.Name, comptime place: Place, comptime view: ?View, cx: anytype) bool {
+                if (problem) |p| @compileError(p);
+                if (comptime !possible(name, place, view)) return false;
+                const c = comptime declOf(name);
+                if (comptime view != null and onlyView(c)) return true;
+                const types = @typeInfo(@TypeOf(function(name))).@"fn".param_types;
+                var args: Args(name, place, view) = undefined;
+                inline for (c.reads, types, 0..) |r, P, i| switch (r.of) {
+                    .live => args[i] = if ((P orelse void) == State) cx.state.* else cx.state,
+                    .state => args[i] = stateValue(@tagName(r.name.?), cx.state),
+                    .view => args[i] = if (view) |v| v else if (place == .task) cx.view.? else cx.view,
+                    .param => {
+                        const value = if (place == .route)
+                            @field(cx.context, @tagName(r.name.?))
+                        else
+                            @field(cx.params, @tagName(r.name.?));
+                        const takes_optional = P == null or @typeInfo(P.?) == .optional;
+                        if (@typeInfo(@TypeOf(value)) == .optional and !takes_optional) {
+                            args[i] = value orelse return false;
+                        } else args[i] = value;
+                    },
+                    .params => args[i] = if (place == .global) cx.all else cx.params,
+                    .context => args[i] = cx.context,
+                    .payload => args[i] = cx.payload,
+                    .@"error" => args[i] = cx.@"error",
+                };
+                return @call(.auto, function(name), args);
             }
         };
 
@@ -568,6 +764,26 @@ pub fn Compiled(comptime d: def.Machine) type {
         };
 
         const form_names = namesOf(d.forms);
+
+        /// What the conditions read, each once, in their order.
+        const variables: []const def.Read = blk: {
+            @setEvalBranchQuota(quota);
+            var out: []const def.Read = &.{};
+            for (d.conditions) |c| for (c.reads) |r| {
+                if (indexOfRead(out, r) == null) out = out ++ .{r};
+            };
+            break :blk out;
+        };
+
+        const variable_names: []const []const u8 = blk: {
+            var out: [variables.len][]const u8 = undefined;
+            for (&out, variables) |*name, r| name.* = switch (r.of) {
+                .state, .param => @tagName(r.of) ++ "." ++ @tagName(r.name.?),
+                else => @tagName(r.of),
+            };
+            const done = out;
+            break :blk &done;
+        };
 
         const effect_names = namesOf(d.effects);
 
@@ -869,6 +1085,23 @@ pub fn shortName(comptime T: type) []const u8 {
 pub fn indexOf(comptime names: []const []const u8, comptime name: []const u8) ?m.Index {
     for (names, 0..) |n, i| if (std.mem.eql(u8, n, name)) return i;
     return null;
+}
+
+/// The place of `r` in `reads`, or null.
+fn indexOfRead(comptime reads: []const def.Read, comptime r: def.Read) ?m.Index {
+    for (reads, 0..) |x, i| {
+        if (x.of != r.of or (x.name == null) != (r.name == null)) continue;
+        if (r.name == null or std.mem.eql(u8, @tagName(x.name.?), @tagName(r.name.?))) return i;
+    }
+    return null;
+}
+
+/// The value at the dotted `path` through the structs from `s`, a pointer
+/// to the first.
+fn stateValue(comptime path: []const u8, s: anytype) check.fieldAt(@TypeOf(s.*), path).? {
+    if (comptime std.mem.indexOfScalar(u8, path, '.')) |dot|
+        return stateValue(path[dot + 1 ..], &@field(s, path[0..dot]));
+    return @field(s, path);
 }
 
 /// The names of the values of the enum `E`, in their order.

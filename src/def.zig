@@ -1,12 +1,14 @@
 //! A UI machine as its author writes it: Zig data of these types
 //! (uim/docs/ui-machine-format.md). The types of the values it describes are
-//! plain Zig types, and its conditions are functions of a namespace it names.
-//! `Compiled` (compile.zig) checks one and builds what the runtime runs.
+//! plain Zig types, and its conditions are a list, each with the variables it
+//! reads, whose functions a namespace it names declares. `Compiled`
+//! (compile.zig) checks one and builds what the runtime runs.
 //!
 //!     pub const machine: uim.Machine = .{
 //!         .start = .to(.@"Op.LoadAppState"),
 //!         .state = State,
-//!         .conditions = conditions,
+//!         .conditions = &.{.{ .name = .hasTrash, .reads = &.{.state(.@"trash.count")} }},
+//!         .holds = conditions,
 //!         .views = &.{
 //!             .{ .name = .NotesView, .kind = .main, .actions = &.{
 //!                 .{ .name = .@"trash.open", .do = .to(.TrashView), .when = .hasTrash },
@@ -28,14 +30,12 @@ pub const Machine = struct {
     start: Target,
     /// The type of the live state, a struct.
     state: type,
-    /// The namespace of the conditions the machine names. A condition is a
-    /// function that returns `bool` and takes what it reads, in this order:
-    /// the state (`*const State` or `State`), the top view (`View`; `?View`
-    /// in a route), the params, and in a route the payload (`Payload`) and
-    /// the error (`?uim.runtime.ErrorInfo`). The params are those of the
-    /// view for one of its actions and its `requires`, `ViewParams` for a
-    /// global action and the `Context` in a route; a task has none.
-    conditions: type = struct {},
+    /// The conditions the machine names, each with the variables it reads.
+    conditions: []const Condition = &.{},
+    /// The namespace of the functions of the conditions: the public function
+    /// of a condition's name, which takes the variables the condition reads,
+    /// in their order, and returns `bool`.
+    holds: type = struct {},
     views: []const View,
     /// Actions offered by every view with `global = true`.
     global: []const Action = &.{},
@@ -133,6 +133,52 @@ pub const View = struct {
     lists: []const Typed = &.{},
     requires: ?Requires = null,
     actions: []const Action = &.{},
+};
+
+/// A condition: a name the machine uses where it asks whether something
+/// holds, and the variables its function reads.
+pub const Condition = struct {
+    name: Name,
+    /// What the function takes, in its order.
+    reads: []const Read = &.{},
+};
+
+/// A variable a condition reads: `.state(.@"sync.status")`, `.view`,
+/// `.param(.path)`, …. What a condition reads, its place must have: a task
+/// has no params, and only a route has the context, the payload and the
+/// error.
+pub const Read = struct {
+    of: Of,
+    /// The path through the state's structs, or the name of the param.
+    name: ?Name = null,
+
+    pub const Of = enum { live, state, view, param, params, context, payload, @"error" };
+
+    /// The live state, whole: `State` or `*const State`.
+    pub const live: Read = .{ .of = .live };
+    /// The top view: `View`, or `?View` in a route, where no view may be open yet.
+    pub const view: Read = .{ .of = .view };
+    /// The params of the top view, whole: the view's params type in one of
+    /// its own actions and its `requires`, `ViewParams` in a global action.
+    pub const params: Read = .{ .of = .params };
+    /// In a route, the action's context: `Context`.
+    pub const context: Read = .{ .of = .context };
+    /// In a route, the action's payload: `Payload`.
+    pub const payload: Read = .{ .of = .payload };
+    /// In a route, the error that led there: `?ErrorInfo`.
+    pub const @"error": Read = .{ .of = .@"error" };
+
+    /// A value of the live state, by its path through the state's structs:
+    /// `.state(.@"sync.status")`.
+    pub fn state(path: Name) Read {
+        return .{ .of = .state, .name = path };
+    }
+
+    /// A param of the top view, by its name; in a route, the field of that
+    /// name of the context.
+    pub fn param(name: Name) Read {
+        return .{ .of = .param, .name = name };
+    }
 };
 
 /// The view is shown only while the condition `holds`.

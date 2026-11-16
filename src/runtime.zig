@@ -878,7 +878,7 @@ pub fn Runtime(comptime M: type) type {
         const RouteCx = struct {
             state: *const State,
             view: ?M.View,
-            params: M.Context,
+            context: M.Context,
             payload: M.Payload,
             @"error": ?ErrorInfo,
         };
@@ -1677,7 +1677,7 @@ pub fn Runtime(comptime M: type) type {
                         const cx: RouteCx = .{
                             .state = rt.liveState(),
                             .view = if (rt.top()) |f| f.view else null,
-                            .params = context,
+                            .context = context,
                             .payload = payload,
                             .@"error" = rt.err,
                         };

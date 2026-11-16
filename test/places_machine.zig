@@ -50,7 +50,17 @@ pub const machine: uim.Machine = .{
     .start = .to(.Home),
     .state = State,
     .other_errors = &.{.@"Sync.Failed"},
-    .conditions = conditions,
+    .conditions = &.{
+        .{ .name = .notBusy, .reads = &.{.state(.@"sync.status")} },
+        .{ .name = .repoOpen, .reads = &.{.live} },
+        .{ .name = .pathIsAbsolute, .reads = &.{.param(.path)} },
+        .{ .name = .onDetailWithPath, .reads = &.{ .view, .params } },
+        .{ .name = .atLeastTwo, .reads = &.{.payload} },
+        .{ .name = .syncFailedWithoutLabel, .reads = &.{ .context, .@"error" } },
+        .{ .name = .autoIsOn, .reads = &.{ .state(.@"sync.labels"), .view } },
+        .{ .name = .always },
+    },
+    .holds = conditions,
     .global = &.{
         .{ .name = .count, .do = .stay, .when = .onDetailWithPath },
     },
@@ -107,29 +117,29 @@ pub const Context = M.Context;
 pub const Payload = M.Payload;
 
 pub const conditions = struct {
-    /// Reads the state, by pointer.
-    pub fn notBusy(s: *const State) bool {
-        return s.sync.status != .busy;
+    /// Reads a value of the state.
+    pub fn notBusy(status: Status) bool {
+        return status != .busy;
     }
 
-    /// Reads the state, by value.
+    /// Reads the live state, whole, by value.
     pub fn repoOpen(s: State) bool {
         const repo = s.repo orelse return false;
         return repo.open;
     }
 
-    /// Reads the params of its view.
-    pub fn pathIsAbsolute(_: *const State, _: View, params: Path) bool {
-        return std.mem.startsWith(u8, params.path, "/");
+    /// Reads a param of its view.
+    pub fn pathIsAbsolute(path: []const u8) bool {
+        return std.mem.startsWith(u8, path, "/");
     }
 
     /// A global action reads the top view and whichever params it holds.
-    pub fn onDetailWithPath(_: *const State, view: View, params: ViewParams) bool {
+    pub fn onDetailWithPath(view: View, params: ViewParams) bool {
         return view == .Detail and params == .Detail and params.Detail.path.len != 0;
     }
 
     /// A route reads the payload of whichever type it is.
-    pub fn atLeastTwo(_: *const State, _: ?View, _: Context, payload: Payload) bool {
+    pub fn atLeastTwo(payload: Payload) bool {
         return switch (payload) {
             .Pick => |pick| pick.count >= 2,
             else => false,
@@ -137,21 +147,15 @@ pub const conditions = struct {
     }
 
     /// A route reads the error and the context.
-    pub fn syncFailedWithoutLabel(
-        _: *const State,
-        _: ?View,
-        context: Context,
-        _: Payload,
-        failed: ?M.ErrorInfo,
-    ) bool {
+    pub fn syncFailedWithoutLabel(context: Context, failed: ?M.ErrorInfo) bool {
         const e = failed orelse return false;
         return e.name == .@"Sync.Failed" and context.label == null;
     }
 
     /// A task reads the state and the top view.
-    pub fn autoIsOn(s: *const State, view: View) bool {
+    pub fn autoIsOn(labels: []const Label, view: View) bool {
         if (view != .Home) return false;
-        for (s.sync.labels) |label| {
+        for (labels) |label| {
             if (std.mem.eql(u8, label.key, "auto")) return std.mem.eql(u8, label.value, "on");
         }
         return false;

@@ -4,8 +4,12 @@
 //! the first one, with where it is and what is wrong; `Compiled` makes it a
 //! compile error:
 //!
+//! 0. The conditions are declared once, each with a function in `holds` that
+//!    returns `bool` and takes a parameter per variable it reads, of the
+//!    variable's type or `?` of it, and each variable is one the machine has.
 //! 1. The parts fit: names are defined once, an action has one payload type,
-//!    the conditions the machine names exist, the fields of a form may each be
+//!    the conditions the machine names exist and read only what their place
+//!    has, as their functions take it there, the fields of a form may each be
 //!    left out, `then` follows an operation, a view can be left, a
 //!    `requires` leads to a view, what a call keeps is a struct whose every
 //!    field has a default, an operation lists only effects the machine has,
@@ -82,10 +86,20 @@ fn allVoid(comptime U: type) bool {
     return true;
 }
 
+/// The types of the compiled machine a condition's variables have.
+pub const Types = struct {
+    View: type,
+    ViewParams: type,
+    Context: type,
+    Payload: type,
+    ErrorInfo: type,
+};
+
 /// The first problem of the machine `d`, whose tables are `tables` and whose
-/// context is the struct `Context`; null if it has none.
-pub fn problem(comptime Context: type, comptime d: def.Machine, comptime tables: *const m.Tables) ?[]const u8 {
-    const c: Checker(Context) = .{ .d = d, .t = tables };
+/// compiled types are `types`; null if it has none.
+pub fn problem(comptime types: Types, comptime d: def.Machine, comptime tables: *const m.Tables) ?[]const u8 {
+    const c: Checker(types) = .{ .d = d, .t = tables };
+    if (c.declarations()) |p| return p;
     if (c.parts()) |p| return p;
     if (c.reachability()) |p| return p;
     if (c.detached()) |p| return p;
@@ -96,15 +110,115 @@ fn say(comptime at: []const u8, comptime fmt: []const u8, comptime args: anytype
     return at ++ ": " ++ std.fmt.comptimePrint(fmt, args);
 }
 
-fn Checker(comptime Context: type) type {
+fn Checker(comptime compiled: Types) type {
     return struct {
         const Self = @This();
+        const Context = compiled.Context;
         const context_names = @typeInfo(Context).@"struct".field_names;
         /// A set of the names of `Context`: bit `i` is its field `i`.
         const Names = @Int(.unsigned, @max(1, context_names.len));
 
         d: def.Machine,
         t: *const m.Tables,
+
+        // ---- 0. the conditions ----
+
+        /// Each condition is declared once, its function is in `holds`,
+        /// returns `bool` and takes a parameter per variable it reads, of
+        /// the variable's type or `?` of it, and each variable is one the
+        /// machine has. What depends on where it stands is checked there
+        /// (`condition`).
+        fn declarations(comptime c: Self) ?[]const u8 {
+            const d = c.d;
+            var names: []const []const u8 = &.{};
+            for (d.conditions) |cond| {
+                const name = @tagName(cond.name);
+                const at = "conditions." ++ name;
+                if (contains(names, name)) return say(at, "the name is already defined", .{});
+                names = names ++ .{name};
+                if (!@hasDecl(d.holds, name)) return say(at, "holds has no function \"{s}\"", .{name});
+                const F = @TypeOf(@field(d.holds, name));
+                const info = switch (@typeInfo(F)) {
+                    .@"fn" => |info| info,
+                    else => return say(at, "holds.{s} is a {s}, not a function", .{ name, @typeName(F) }),
+                };
+                if (info.return_type != bool) {
+                    const R = info.return_type orelse void;
+                    return say(at, "its function returns a {s}, not a bool", .{@typeName(R)});
+                }
+                if (info.param_types.len != cond.reads.len) return say(
+                    at,
+                    "it reads {d} variable{s}, but its function takes {d} parameter{s}",
+                    .{ cond.reads.len, plural(cond.reads.len), info.param_types.len, plural(info.param_types.len) },
+                );
+                for (cond.reads, info.param_types) |r, P| {
+                    if (c.variable(at, r, P)) |p| return p;
+                }
+            }
+            return null;
+        }
+
+        /// The problem of the variable `r` a condition reads into a
+        /// parameter of the type `P`, null for `anytype`, wherever it stands.
+        fn variable(comptime c: Self, comptime at: []const u8, comptime r: def.Read, comptime P: ?type) ?[]const u8 {
+            const State = c.d.state;
+            const V: type = switch (r.of) {
+                .live => {
+                    const T = P orelse return null;
+                    if (T == State or T == *const State) return null;
+                    return say(at, "it reads the live state, but its function takes a {s} there; " ++
+                        "it takes a {s} or a *const {s}", .{ nameOf(T), @typeName(State), @typeName(State) });
+                },
+                .state => fieldAt(State, @tagName(r.name.?)) orelse
+                    return say(at, "the live state has no {s}", .{@tagName(r.name.?)}),
+                .view => compiled.View,
+                .param => if (@hasField(Context, @tagName(r.name.?)))
+                    Bare(@FieldType(Context, @tagName(r.name.?)))
+                else
+                    return say(at, "it reads the param \"{s}\", which no view, operation or payload declares", .{
+                        @tagName(r.name.?),
+                    }),
+                .params => return null, // its type depends on where it stands
+                .context => Context,
+                .payload => compiled.Payload,
+                .@"error" => ?compiled.ErrorInfo,
+            };
+            const T = P orelse return null;
+            if (T == V or (@typeInfo(V) != .optional and T == ?V)) return null;
+            return say(at, "it reads {s}, a {s}, but its function takes a {s} there", .{
+                describe(r),
+                nameOf(V),
+                nameOf(T),
+            });
+        }
+
+        /// The variable `r` in a message.
+        fn describe(comptime r: def.Read) []const u8 {
+            return switch (r.of) {
+                .live => "the live state",
+                .state => "the state " ++ @tagName(r.name.?),
+                .param => "the param " ++ @tagName(r.name.?),
+                else => "the " ++ @tagName(r.of),
+            };
+        }
+
+        /// The name of `T` in a message: the compiled machine's types by
+        /// the names a condition knows them by.
+        fn nameOf(comptime T: type) []const u8 {
+            if (@typeInfo(T) == .optional) return "?" ++ nameOf(@typeInfo(T).optional.child);
+            if (@typeInfo(T) == .pointer and @typeInfo(T).pointer.size == .one) {
+                const p = @typeInfo(T).pointer;
+                return (if (p.attrs.@"const") "*const " else "*") ++ nameOf(p.child);
+            }
+            inline for (.{ "View", "ViewParams", "Context", "Payload", "ErrorInfo" }) |name| {
+                if (T == @field(compiled, name)) return name;
+            }
+            return @typeName(T);
+        }
+
+        fn plural(n: usize) []const u8 {
+            return if (n == 1) "" else "s";
+        }
 
         // ---- 1. the parts ----
 
@@ -126,7 +240,7 @@ fn Checker(comptime Context: type) type {
                 if (contains(names, @tagName(task.name)) or contains(tasks, @tagName(task.name)))
                     return say("tasks." ++ @tagName(task.name), "the name is already defined", .{});
                 tasks = tasks ++ .{@tagName(task.name)};
-                if (c.condition("tasks." ++ @tagName(task.name), task.when)) |p| return p;
+                if (c.condition("tasks." ++ @tagName(task.name), task.when, .task, null)) |p| return p;
             }
             if (unique("error_data", d.error_data)) |p| return p;
             if (unique("notifications", d.notifications)) |p| return p;
@@ -154,7 +268,7 @@ fn Checker(comptime Context: type) type {
                     return say(at ++ "." ++ name, "a field of a form is ?T, so that an edit can leave it out", .{});
             }
 
-            if (c.actions("global", d.global, false, true)) |p| return p;
+            if (c.actions("global", d.global, false, null)) |p| return p;
             if (payloads(d)) |p| return p;
             for (d.views) |v| {
                 const at = "views." ++ @tagName(v.name);
@@ -164,9 +278,10 @@ fn Checker(comptime Context: type) type {
                     if (@typeInfo(S) != .@"struct") return say(at, "{s} must be a struct", .{@typeName(S)});
                 };
                 if (unique(at ++ ".lists", v.lists)) |p| return p;
-                if (c.actions(at, v.actions, v.form != null, false)) |p| return p;
+                const view_params: ?type = v.params orelse void;
+                if (c.actions(at, v.actions, v.form != null, view_params)) |p| return p;
                 if (v.requires) |r| {
-                    if (c.condition(at ++ ".requires", r.holds)) |p| return p;
+                    if (c.condition(at ++ ".requires", r.holds, .requires, view_params)) |p| return p;
                     const leads_to_view = r.otherwise.where == .name and !r.otherwise.replaces and
                         contains(namesOf(d.views), @tagName(r.otherwise.name.?));
                     const leaves = r.otherwise.where == .back or r.otherwise.where == .home;
@@ -179,7 +294,7 @@ fn Checker(comptime Context: type) type {
             }
             for (d.routes) |r| for (r.cases, 0..) |case, i| {
                 const at = std.fmt.comptimePrint("routes.{s}.cases[{d}]", .{ @tagName(r.name), i });
-                if (c.condition(at, case.when)) |p| return p;
+                if (c.condition(at, case.when, .route, null)) |p| return p;
             };
             for (d.operations) |o| {
                 if (o.params) |P| if (@typeInfo(P) != .@"struct")
@@ -237,14 +352,16 @@ fn Checker(comptime Context: type) type {
             comptime at: []const u8,
             comptime list: []const def.Action,
             comptime has_form: bool,
-            comptime global: bool,
+            /// The params type of the view, `void` for none; null for the global actions.
+            comptime Params: ?type,
         ) ?[]const u8 {
+            const global = Params == null;
             var names: []const []const u8 = &.{};
             for (list) |a| {
                 const here = at ++ ".actions." ++ @tagName(a.name);
                 if (contains(names, @tagName(a.name))) return say(here, "the action is already defined", .{});
                 names = names ++ .{@tagName(a.name)};
-                if (c.condition(here, a.when)) |p| return p;
+                if (c.condition(here, a.when, if (global) .global else .own, Params)) |p| return p;
                 if (a.payload) |P| if (@typeInfo(P) != .@"struct") return say(here, "a payload is a struct", .{});
                 if (a.params) |constants| for (constants.names()) |name| {
                     if (@FieldType(constants.Literal, name) == @TypeOf(null))
@@ -295,9 +412,56 @@ fn Checker(comptime Context: type) type {
             return if (T) |P| @typeName(P) else "no payload";
         }
 
-        fn condition(comptime c: Self, comptime at: []const u8, comptime name: ?def.Name) ?[]const u8 {
+        /// Where a condition stands: the `when` of a view's own action, of
+        /// a global action, a `requires`, a case of a route, a task's `when`.
+        const Place = enum { own, global, requires, route, task };
+
+        /// The problem of the condition `name` at `place`, where the params
+        /// of the top view are `Params` for a view's own action and its
+        /// `requires`: a condition the machine declares, which reads only
+        /// what the place has, each as its function takes it there.
+        fn condition(
+            comptime c: Self,
+            comptime at: []const u8,
+            comptime name: ?def.Name,
+            comptime place: Place,
+            comptime Params: ?type,
+        ) ?[]const u8 {
             const n = @tagName(name orelse return null);
-            if (!@hasDecl(c.d.conditions, n)) return say(at, "the conditions have no \"{s}\"", .{n});
+            const cond = for (c.d.conditions) |cond| {
+                if (std.mem.eql(u8, @tagName(cond.name), n)) break cond;
+            } else return say(at, "the conditions have no \"{s}\"", .{n});
+            const types_of = @typeInfo(@TypeOf(@field(c.d.holds, n))).@"fn".param_types;
+            for (cond.reads, types_of) |r, P| {
+                const what = describe(r);
+                switch (r.of) {
+                    .context, .payload, .@"error" => if (place != .route)
+                        return say(at, "the condition \"{s}\" reads {s}, which only a route has", .{ n, what }),
+                    .param, .params => if (place == .task)
+                        return say(at, "the condition \"{s}\" reads {s}, which a task doesn't have", .{ n, what }),
+                    else => {},
+                }
+                const T = P orelse continue;
+                if (r.of == .params) {
+                    if (place == .route) return say(
+                        at,
+                        "the condition \"{s}\" reads the params, which a route doesn't have: it reads the context",
+                        .{n},
+                    );
+                    const V = if (place == .global) compiled.ViewParams else Params orelse void;
+                    if (T != V and T != ?V) return say(
+                        at,
+                        "the condition \"{s}\" reads the params, a {s} here, but its function takes a {s}",
+                        .{ n, nameOf(V), nameOf(T) },
+                    );
+                }
+                if (r.of == .view and place == .route and T != ?compiled.View) return say(
+                    at,
+                    "the condition \"{s}\" reads the view, a ?View in a route, where no view may be open yet, " ++
+                        "but its function takes a {s}",
+                    .{ n, nameOf(T) },
+                );
+            }
             return null;
         }
 
@@ -771,6 +935,21 @@ fn operationsReached(
         for (t.errors) |e| todo = todo ++ .{Step{ .target = e.target, .then = null }};
     }
     return out;
+}
+
+/// The type of the field at the dotted `path` through the structs from `S`,
+/// such as `sync.status`; null if there is none.
+pub fn fieldAt(comptime S: type, comptime path: []const u8) ?type {
+    if (@typeInfo(S) != .@"struct") return null;
+    const dot = std.mem.indexOfScalar(u8, path, '.') orelse path.len;
+    if (!@hasField(S, path[0..dot])) return null;
+    const F = @FieldType(S, path[0..dot]);
+    return if (dot == path.len) F else fieldAt(F, path[dot + 1 ..]);
+}
+
+/// `F` without its `?`.
+fn Bare(comptime F: type) type {
+    return if (@typeInfo(F) == .optional) @typeInfo(F).optional.child else F;
 }
 
 fn contains(comptime names: []const []const u8, comptime name: []const u8) bool {

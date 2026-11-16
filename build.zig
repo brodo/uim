@@ -47,6 +47,16 @@ pub fn build(b: *std.Build) void {
                 "a form that declares labels labels every field",
         },
         .{
+            .name = "condition_of_another_type",
+            .@"error" = "error: conditions.idle: it reads the state sync.status, a " ++
+                "condition_of_another_type.Status, but its function takes a bool there",
+        },
+        .{
+            .name = "condition_reads_what_its_place_lacks",
+            .@"error" = "error: tasks.Sync: the condition \"hasPath\" reads the param path, " ++
+                "which a task doesn't have",
+        },
+        .{
             .name = "no_c_layout",
             .@"error" = "error: no_c_layout.Pick.either: C has no layout for the union no_c_layout.Either: " ++
                 "a union that crosses is a union(enum)",

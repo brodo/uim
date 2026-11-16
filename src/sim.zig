@@ -33,7 +33,8 @@
 //!
 //! A random session (`simulate`) starts at the first view. An exploration
 //! (`explore`) counts the machine's points (`Point`, `points`): a view
-//! shown, an action a view accepts sent there, a case of a route or its
+//! shown, an action a view accepts sent there, where its condition can hold
+//! (`M.conditions.canHold`), a case of a route or its
 //! `otherwise` taken, an effect asked for and ended either way, a call of an
 //! operation ended, an error route taken, a task started, a notification
 //! sent, a form valid. The runtime's `probe` tells it the routes, the error
@@ -191,6 +192,9 @@ pub fn Simulation(comptime M: type) type {
             /// The view was shown.
             view: M.View,
             /// An action the view accepts was sent there while available.
+            /// There is none for an action whose condition can't hold in the
+            /// view: one that reads a param the view doesn't hold, or reads
+            /// nothing but the view and doesn't hold in it.
             action: struct { view: M.View, action: M.Action },
             /// A case of a route was taken, by its place among the route's cases.
             case: struct { route: M.Route, case: m.Index },
@@ -297,13 +301,32 @@ pub fn Simulation(comptime M: type) type {
         };
         const machine_routed = routedErrors(tables.errors);
 
+        /// For each view, the places among the actions it accepts of those
+        /// it offers: those whose condition can hold there
+        /// (`M.conditions.canHold`). An action whose condition reads a param
+        /// the view doesn't hold, or reads nothing but the view and doesn't
+        /// hold in it, is never available there, so it has no point.
+        const offered: [tables.views.len][]const usize = blk: {
+            @setEvalBranchQuota(10_000_000);
+            var out: [tables.views.len][]const usize = undefined;
+            for (tables.views, &out, 0..) |v, *list, i| {
+                var places: []const usize = &.{};
+                for (v.accepts, 0..) |info, k| {
+                    const source: ?M.View = if (info.source) |s| @fromBackingInt(s) else null;
+                    if (M.conditions.canHold(@fromBackingInt(i), source, info.place)) places = places ++ .{k};
+                }
+                list.* = places;
+            }
+            break :blk out;
+        };
+
         const layout: Layout = blk: {
             @setEvalBranchQuota(100_000);
             var l: Layout = undefined;
             var at: usize = tables.views.len;
-            for (tables.views, 0..) |v, i| {
+            for (offered, 0..) |places, i| {
                 l.action[i] = at;
-                at += v.accepts.len;
+                at += places.len;
             }
             for (tables.routes, 0..) |r, i| {
                 l.case[i] = at;
@@ -336,20 +359,20 @@ pub fn Simulation(comptime M: type) type {
         };
 
         /// Every point of the machine, built at compile time from its tables:
-        /// the views, the actions each accepts, the cases and the `otherwise`
-        /// of each route, each effect asked for and ended either way, each
-        /// operation ended and each error route it can take, each of the
-        /// machine's error routes, the tasks, the kinds of notification and
-        /// each form valid.
+        /// the views, the actions each accepts whose condition can hold there
+        /// (`offered`), the cases and the `otherwise` of each route, each
+        /// effect asked for and ended either way, each operation ended and
+        /// each error route it can take, each of the machine's error routes,
+        /// the tasks, the kinds of notification and each form valid.
         pub const points: [layout.len]Point = blk: {
             @setEvalBranchQuota(1_000_000);
             var out: [layout.len]Point = undefined;
-            for (tables.views, 0..) |v, i| {
+            for (tables.views, offered, 0..) |v, places, i| {
                 const view: M.View = @fromBackingInt(i);
                 out[i] = .{ .view = view };
-                for (v.accepts, 0..) |info, k| {
-                    const action: M.Action = @fromBackingInt(info.def.action);
-                    out[layout.action[i] + k] = .{ .action = .{ .view = view, .action = action } };
+                for (places, 0..) |k, n| {
+                    const action: M.Action = @fromBackingInt(v.accepts[k].def.action);
+                    out[layout.action[i] + n] = .{ .action = .{ .view = view, .action = action } };
                 }
             }
             for (tables.routes, 0..) |r, i| {
@@ -385,12 +408,12 @@ pub fn Simulation(comptime M: type) type {
         const no_point = std.math.maxInt(u32);
 
         /// For each view and action, the place of its point in `points`, `no_point` if the view
-        /// doesn't accept the action.
+        /// doesn't accept the action or doesn't offer it.
         const action_points: [tables.views.len][action_count]u32 = blk: {
             @setEvalBranchQuota(1_000_000);
             var out: [tables.views.len][action_count]u32 = @splat(@splat(no_point));
-            for (tables.views, 0..) |v, i| for (v.accepts, 0..) |info, k| {
-                out[i][info.def.action] = layout.action[i] + k;
+            for (tables.views, offered, 0..) |v, places, i| for (places, 0..) |k, n| {
+                out[i][v.accepts[k].def.action] = layout.action[i] + n;
             };
             break :blk out;
         };
@@ -1734,6 +1757,8 @@ pub fn Simulation(comptime M: type) type {
                 var leaves = false;
                 var acts = false;
                 for (shown.actions) |action| {
+                    if (pointIndex(.{ .action = .{ .view = view, .action = action } }) == null)
+                        try problems.add("{t} is available in {t}, where its condition can't hold", .{ action, view });
                     const do = (findAction(view, action) orelse continue).do;
                     acts = acts or do != .quit;
                     const to_main = do == .view and tables.views[do.view].kind == .main;

@@ -683,6 +683,57 @@ test "the points of a machine are built from its tables" {
     try expectEqualStrings(".{ .op_error = .{ .op = .@\"Op.Open\", .@\"error\" = .Sometimes } }", text);
 }
 
+/// The app core and the world of `machines.reads`, which hold nothing.
+const Reads = struct {
+    const R = machines.reads.M;
+    const S = sim.Simulation(R);
+    const Rt = S.Rt;
+
+    runtime: *Rt,
+    world: S.World,
+
+    pub fn destroy(r: *Reads) void {
+        r.runtime.destroy();
+        gpa.destroy(r);
+    }
+
+    pub fn state(_: *const Reads, _: Allocator, _: []const Rt.Running) R.State {
+        return .{ .ok = true };
+    }
+
+    const Make = struct {
+        pub fn make(_: *const Make) !*Reads {
+            const r = try gpa.create(Reads);
+            r.* = .{ .runtime = undefined, .world = .of(r) };
+            r.runtime = Rt.create(gpa, .of(r));
+            return r;
+        }
+    };
+};
+
+test "an action whose condition can't hold in a view has no point there, and is never available there" {
+    const S = Reads.S;
+    const c = Reads.R.conditions;
+    // In Home, `reveal` and `forget` read a path it doesn't hold, and `home` and `stay` read
+    // nothing but the view, and don't hold in it.
+    try expect(!c.canHold(.Home, null, 0) and !c.canHold(.Home, null, 1) and !c.canHold(.Home, null, 2));
+    try expect(!c.canHold(.Home, .Home, 2));
+    // In Maybe the path may be null: `reveal` may hold, as may `forget`, which takes a `?T`.
+    try expect(c.canHold(.Maybe, null, 0) and c.canHold(.Maybe, null, 1) and c.canHold(.Maybe, null, 2));
+    // 3 views; Home offers `open` and `maybe`, File `close`, Maybe its two actions and the three global ones.
+    try expectEqual(11, S.points.len);
+    for (S.points) |p| if (p == .action and p.action.view == .Home) {
+        try expect(p.action.action == .open or p.action.action == .maybe);
+    };
+    // The runtime never makes one available there (an invariant of the simulator), and the
+    // exploration reaches every point.
+    const mk: Reads.Make = .{};
+    const found = try S.explore(gpa, &mk, 1, .{ .rounds = 60, .messages = 20 });
+    defer found.deinit();
+    try expect(found.violation == null);
+    try expectEqual(0, found.coverage.missed.len);
+}
+
 test "an exploration reaches a view that random sessions of as many messages do not" {
     const S = Locks.S;
     const rounds = 60;

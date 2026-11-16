@@ -155,7 +155,7 @@ test "requires, routes and tasks" {
     const RouteCx = struct {
         state: *const t.State,
         view: ?g.View = .Home,
-        params: g.Context = .{},
+        context: g.Context = .{},
         payload: g.Payload,
         @"error": ?g.ErrorInfo = null,
     };
@@ -170,7 +170,7 @@ test "requires, routes and tasks" {
     const labelled: g.Context = .{ .label = "x" };
     try expect(!c.routeCase(.Pick, 1, RouteCx{
         .state = &none,
-        .params = labelled,
+        .context = labelled,
         .payload = .none,
         .@"error" = failed,
     }));
@@ -182,6 +182,56 @@ test "requires, routes and tasks" {
     try expect(!c.taskWhen(.AutoSync, TaskCx{ .state = &none, .view = .Detail }));
     const off: t.State = .{ .sync = .{ .status = .idle, .labels = &.{} } };
     try expect(!c.taskWhen(.AutoSync, TaskCx{ .state = &off, .view = .Home }));
+}
+
+test "the compiled machine says which variables each condition reads, and where each stands" {
+    try expectEqual(8, @typeInfo(g.Condition).@"enum".field_names.len);
+    const variables = [_][]const u8{
+        "state.sync.status", "live", "param.path", "view", "params", "payload", "context", "error", "state.sync.labels",
+    };
+    for (variables, comptime uim.compile.tagNames(g.Variable)) |want, have| try expectEqualStrings(want, have);
+    try expectEqual(t.Status, g.ValueOf(.@"state.sync.status"));
+    try expectEqual([]const t.Label, g.ValueOf(.@"state.sync.labels"));
+    try expectEqual(t.State, g.ValueOf(.live));
+    try expectEqual(?[]const u8, g.ValueOf(.@"param.path"));
+    try expectEqual(g.View, g.ValueOf(.view));
+    try expectEqual(?g.ErrorInfo, g.ValueOf(.@"error"));
+    const reads = comptime c.reads(.autoIsOn);
+    try expectEqual(2, reads.len);
+    try expectEqual(g.Variable.@"state.sync.labels", reads[0]);
+    try expectEqual(g.Variable.view, reads[1]);
+    try expectEqual(0, comptime c.reads(.always).len);
+
+    try expectEqual(g.Condition.notBusy, comptime c.whenOf(.Home, .sync).?);
+    try expectEqual(g.Condition.onDetailWithPath, comptime c.whenOf(.Detail, .count).?); // a global one
+    try expectEqual(null, comptime c.whenOf(.Home, .plain));
+    try expectEqual(null, comptime c.whenOf(.Home, .reveal)); // Home doesn't accept it
+    try expectEqual(g.Condition.repoOpen, comptime c.requiresOf(.Detail).?);
+    try expectEqual(null, comptime c.requiresOf(.Home));
+    try expectEqual(g.Condition.syncFailedWithoutLabel, comptime c.caseOf(.Pick, 1));
+    try expectEqual(g.Condition.autoIsOn, comptime c.taskWhenOf(.AutoSync).?);
+
+    const busy = state(.busy, .{ .open = true });
+    try expectEqual(t.Status.busy, c.valueOf(.@"state.sync.status", &busy));
+    try expect(c.valueOf(.live, &busy).repo.?.open);
+}
+
+test "a condition that reads a param the top view doesn't hold doesn't hold, nor one whose T is null" {
+    const R = @import("sim_machines.zig").reads.M;
+    const r = R.conditions;
+    const s: R.State = .{ .ok = true };
+    const At = struct { state: *const R.State, view: ?R.View, params: R.ViewParams };
+    const home: At = .{ .state = &s, .view = .Home, .params = .{ .Home = {} } };
+    const empty: At = .{ .state = &s, .view = .Maybe, .params = .{ .Maybe = .{} } };
+    const filled: At = .{ .state = &s, .view = .Maybe, .params = .{ .Maybe = .{ .path = "a" } } };
+    // `reveal` takes the path as a `[]const u8`: not in Home, nor where it is null.
+    try expect(!r.when(null, 0, home) and !r.when(null, 0, empty) and r.when(null, 0, filled));
+    // `forget` takes it as a `?[]const u8`, and gets the null.
+    try expect(!r.when(null, 1, home) and r.when(null, 1, empty) and !r.when(null, 1, filled));
+    // `home` and `stay` read nothing but the view: worked out at compile time.
+    try expect(!r.when(null, 2, home) and r.when(null, 2, empty));
+    try expect(!r.when(.Home, 2, home));
+    try expect(comptime !r.canHold(.Home, .Home, 2) and r.canHold(.Maybe, null, 2));
 }
 
 /// The fields of a form whose type labels each of them.

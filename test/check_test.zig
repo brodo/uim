@@ -17,8 +17,8 @@ const MaybeId = struct { id: ?[]const u8 = null };
 const Name = struct { name: ?[]const u8 = null };
 
 const conditions = struct {
-    pub fn ok(s: *const State) bool {
-        return s.ok;
+    pub fn ok(value: bool) bool {
+        return value;
     }
 };
 
@@ -33,7 +33,14 @@ fn home(comptime actions: []const Action) View {
 const item: View = .{ .name = .Item, .kind = .dialog, .params = Id, .actions = &.{close} };
 
 fn machineOf(comptime views: []const View, comptime operations: []const Operation) Machine {
-    return .{ .start = .to(.Home), .state = State, .conditions = conditions, .views = views, .operations = operations };
+    return .{
+        .start = .to(.Home),
+        .state = State,
+        .conditions = &.{.{ .name = .ok, .reads = &.{.state(.ok)} }},
+        .holds = conditions,
+        .views = views,
+        .operations = operations,
+    };
 }
 
 fn expectProblem(comptime machine: Machine, expected: []const u8) !void {
@@ -154,6 +161,153 @@ test "the parts of a machine fit" {
     comptime var fine = machineOf(&.{with_form}, &.{});
     fine.forms = comptime &.{.{ .name = .F, .type = Name }};
     try expectFine(fine);
+}
+
+/// `machine` with the one condition `cond`, whose function `holds` declares.
+fn withCondition(comptime machine: Machine, comptime cond: uim.def.Condition, comptime holds: type) Machine {
+    comptime var out = machine;
+    out.conditions = &.{cond};
+    out.holds = holds;
+    return out;
+}
+
+/// Functions of conditions, each of another form.
+const functions = struct {
+    pub fn ok(value: bool) bool {
+        return value;
+    }
+    pub fn path(p: []const u8) bool {
+        return p.len != 0;
+    }
+    pub fn whole(s: *const State) bool {
+        return s.ok;
+    }
+    pub fn copy(s: State) u8 {
+        return @intFromBool(s.ok);
+    }
+    pub const constant = true;
+};
+
+test "a condition's function takes the variables it reads, each of its type" {
+    const go: Action = comptime .{ .name = .go, .do = .stay, .when = .ok };
+    const base = comptime machineOf(&.{home(&.{go})}, &.{});
+    try expectProblem(
+        withCondition(base, .{ .name = .ok, .reads = &.{ .state(.ok), .live } }, functions),
+        "conditions.ok: it reads 2 variables, but its function takes 1 parameter",
+    );
+    try expectProblem(
+        withCondition(base, .{ .name = .ok, .reads = &.{.live} }, functions),
+        "conditions.ok: it reads the live state, but its function takes a bool there; " ++
+            "it takes a check_test.State or a *const check_test.State",
+    );
+    try expectProblem(
+        withCondition(base, .{ .name = .ok, .reads = &.{.view} }, functions),
+        "conditions.ok: it reads the view, a View, but its function takes a bool there",
+    );
+    try expectProblem(
+        withCondition(base, .{ .name = .ok, .reads = &.{.state(.@"ok.deeper")} }, functions),
+        "conditions.ok: the live state has no ok.deeper",
+    );
+    try expectProblem(
+        withCondition(base, .{ .name = .ok, .reads = &.{.param(.nope)} }, functions),
+        "conditions.ok: it reads the param \"nope\", which no view, operation or payload declares",
+    );
+    try expectProblem(
+        withCondition(base, .{ .name = .ok, .reads = &.{.state(.ok)} }, struct {}),
+        "conditions.ok: holds has no function \"ok\"",
+    );
+    const constant: Action = comptime .{ .name = .go, .do = .stay, .when = .constant };
+    try expectProblem(
+        withCondition(machineOf(&.{home(&.{constant})}, &.{}), .{ .name = .constant }, functions),
+        "conditions.constant: holds.constant is a bool, not a function",
+    );
+    const copy: Action = comptime .{ .name = .go, .do = .stay, .when = .copy };
+    try expectProblem(
+        withCondition(machineOf(&.{home(&.{copy})}, &.{}), .{ .name = .copy, .reads = &.{.live} }, functions),
+        "conditions.copy: its function returns a u8, not a bool",
+    );
+    comptime var twice = base;
+    twice.conditions = comptime &.{ .{ .name = .ok, .reads = &.{.state(.ok)} }, .{ .name = .ok } };
+    try expectProblem(twice, "conditions.ok: the name is already defined");
+    // The live state whole, by pointer; and a param of the type of the view's or `?` of it.
+    const whole: Action = comptime .{ .name = .go, .do = .stay, .when = .whole };
+    const by_pointer = comptime machineOf(&.{home(&.{whole})}, &.{});
+    try expectFine(withCondition(by_pointer, .{ .name = .whole, .reads = &.{.live} }, functions));
+    const reveal: Action = comptime .{ .name = .reveal, .do = .back, .when = .path };
+    const file: View = comptime .{ .name = .Item, .kind = .dialog, .params = Id, .actions = &.{ close, reveal } };
+    const open: Action = comptime .{ .name = .open, .do = .to(.Item), .payload = Id };
+    const with_file = comptime machineOf(&.{ home(&.{open}), file }, &.{});
+    const reads_id: uim.def.Condition = .{ .name = .path, .reads = &.{.param(.id)} };
+    try expectProblem(
+        withCondition(with_file, reads_id, struct {
+            pub fn path(id: u8) bool {
+                return id != 0;
+            }
+        }),
+        "conditions.path: it reads the param id, a []const u8, but its function takes a u8 there",
+    );
+    try expectFine(withCondition(with_file, reads_id, functions));
+}
+
+/// A route whose condition takes the view as a `View`, where it may be null.
+const RoutedView = struct {
+    const machine: Machine = .{
+        .start = .to(.Home),
+        .state = State,
+        .conditions = &.{.{ .name = .notHome, .reads = &.{.view} }},
+        .holds = RoutedView,
+        .views = &.{.{ .name = .Home, .kind = .main, .actions = &.{.{ .name = .pick, .do = .to(.Pick) }} }},
+        .routes = &.{.{ .name = .Pick, .cases = &.{.{ .when = .notHome, .do = .stay }}, .otherwise = .stay }},
+    };
+    const M = uim.Compiled(machine);
+
+    pub fn notHome(view: M.View) bool {
+        return view != .Home;
+    }
+};
+
+test "a condition reads only what its place has" {
+    const Pick = struct { id: []const u8 };
+    const go: Action = comptime .{ .name = .go, .do = .stay, .when = .ok };
+    try expectProblem(
+        withCondition(machineOf(&.{home(&.{go})}, &.{}), .{ .name = .ok, .reads = &.{.payload} }, struct {
+            pub fn ok(_: anytype) bool {
+                return true;
+            }
+        }),
+        "views.Home.actions.go: the condition \"ok\" reads the payload, which only a route has",
+    );
+    comptime var ticking = machineOf(&.{ home(&.{.{ .name = .open, .do = .to(.Item), .payload = Pick }}), item }, &.{
+        .{ .name = .@"Op.X", .then = .stay },
+    });
+    ticking.tasks = comptime &.{.{ .name = .Tick, .op = .@"Op.X", .when = .path }};
+    try expectProblem(
+        withCondition(ticking, .{ .name = .path, .reads = &.{.param(.id)} }, functions),
+        "tasks.Tick: the condition \"path\" reads the param id, which a task doesn't have",
+    );
+    comptime var routed = machineOf(&.{home(&.{.{ .name = .pick, .do = .to(.Pick) }})}, &.{});
+    routed.routes = comptime &.{.{ .name = .Pick, .cases = &.{.{ .when = .ok, .do = .stay }}, .otherwise = .stay }};
+    try expectProblem(
+        withCondition(routed, .{ .name = .ok, .reads = &.{.params} }, functions),
+        "routes.Pick.cases[0]: the condition \"ok\" reads the params, which a route doesn't have: " ++
+            "it reads the context",
+    );
+    try expectProblem(
+        RoutedView.machine,
+        "routes.Pick.cases[0]: the condition \"notHome\" reads the view, a ?View in a route, " ++
+            "where no view may be open yet, but its function takes a View",
+    );
+    // The params of a view's own action are the view's.
+    const reveal: Action = comptime .{ .name = .reveal, .do = .back, .when = .whole };
+    const file: View = comptime .{ .name = .Item, .kind = .dialog, .params = Id, .actions = &.{ close, reveal } };
+    try expectProblem(
+        withCondition(machineOf(&.{ home(&.{.{ .name = .open, .do = .to(.Item), .payload = Pick }}), file }, &.{}), .{
+            .name = .whole,
+            .reads = &.{.params},
+        }, functions),
+        "views.Item.actions.reveal: the condition \"whole\" reads the params, a check_test.Id here, " ++
+            "but its function takes a *const check_test.State",
+    );
 }
 
 test "every required param is supplied on every way to a view or operation" {

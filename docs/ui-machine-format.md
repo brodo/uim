@@ -3,7 +3,8 @@
 A UI machine describes an app's user interface: its views, the actions each view accepts, and
 the routes and operations between them. It is Zig data: a file of the app declares one value of
 the type `uim.Machine`, the types of the values the machine describes as plain Zig types, and
-its conditions as Zig functions. The app core runs the machine; the shells use it to know what
+its conditions as Zig functions of the variables they read. The app core runs the machine; the
+shells use it to know what
 to render and which controls to enable. This document specifies the format.
 
 The examples are taken from a notes app that syncs with a server. They are illustrations; the
@@ -24,7 +25,8 @@ const uim = @import("uim");
 pub const machine: uim.Machine = .{
     .start = .to(.@"Op.LoadAppState"),
     .state = State, // the type of the live state
-    .conditions = conditions, // the namespace of the conditions
+    .conditions = &.{ … }, // each with the variables it reads
+    .holds = conditions, // the namespace of the conditions' functions
     .errors = &.{.{ .name = .any, .do = .to(.ErrorDialog) }},
     .error_data = &.{ … }, // the type of the data of each error name
     .notifications = &.{ … }, // the type of the data of each kind of notify
@@ -46,8 +48,10 @@ pub const M = uim.Compiled(machine);
   operation that loads app state
 - `state` (required): The type of the live state the core publishes, a struct (section 7)
 - `views` (required): The screens, dialogs, foldouts, popovers and menus (section 3)
-- `conditions` (optional): The namespace of the functions the machine names as conditions
+- `conditions` (optional): The conditions the machine names, each with the variables it reads
   (section 6)
+- `holds` (optional): The namespace of the conditions' functions, one per condition, under its
+  name (section 6)
 - `operations` (optional): Work done by the core, in steps (section 5)
 - `effects` (optional): The pieces of IO the steps of the operations ask for, each with its
   types (section 5)
@@ -80,7 +84,8 @@ have, a value of the wrong type and a missing required field are compile errors.
   that isn't a Zig identifier is quoted: `.@"Op.Sync"`. A name that isn't defined is a compile
   error where it is used.
 - **Types** are named as Zig types: `.payload = NoteId` (section 1.2).
-- **Conditions** are functions, named where they are used: `.when = .isOpen` (section 6).
+- **Conditions** are declared in `conditions` with what they read, each a function of `holds`,
+  and named where they are used: `.when = .isOpen` (section 6).
 - **Comments** are Zig comments.
 
 ### 1.2 Types
@@ -265,7 +270,8 @@ dialog's form, which opens with the params of its view (section 7).
 - `name`: Required
 - `do`: Required. The target to go to
 - `when`: The name of a condition (section 6). The action is **available** only while it holds.
-  It may read the live state, the top view and the top view's params
+  It may read the live state, the top view and the top view's params. Where it can't hold, as
+  where it reads a param the view doesn't hold, the action is never available
 - `valid_form`: `true` means the action also needs the form of this view to be valid: no field
   has an error (section 8)
 - `payload`: The type of the action's payload, a struct. Without `payload`, the action takes no
@@ -407,8 +413,8 @@ depends on the state or the settings are routes.
 
 Cases are checked in order, and the first one whose condition holds wins; if none does,
 `otherwise` applies. A route's conditions can read more than an action's `when`: the live
-state, the top view, the action's context, the current action's payload and the current error
-(section 6).
+state, the top view, which may be none yet, the action's context and a param of it, the current
+action's payload and the current error (section 6).
 
 ## 5. Operations and errors
 
@@ -540,7 +546,7 @@ compares subjects by their values, so a subject is made of values that can be co
 - **Starting.** The host starts a task with `start_task(name)`, typically from a timer. The task
   runs its operation as a **concurrent** call (section 5.2), whatever the operation's
   `mode`. It is rejected if its `when` doesn't hold (`when` may read the live state and the top
-  view) or if it's already running.
+  view, and no param) or if it's already running.
 - **Never navigates.** The outcome of each step goes to the app core's `step` only. The
   operation's `then` and `errors` aren't used, and the top view is shown again.
 - **Errors** are the app core's business. It can show them as a notice in the view model, for
@@ -634,46 +640,85 @@ runtime's own and not one of `other_errors`.
 
 ## 6. Conditions
 
-A condition is a Zig function that returns `bool`. The machine names it where it stands, and
-`conditions` names the namespace the functions are in:
+A condition says whether something holds. The machine declares each in `conditions`, with the
+**variables** it reads, and names it where it stands. Its function is the public function of
+its name in the namespace `holds`; it takes exactly those variables, in their order, and
+returns `bool`
+([ADR 0077](../../docs/adr/0077-a-condition-names-the-variables-it-reads.md)):
 
 ```zig
+.conditions = &.{
+    .{ .name = .signedIn, .reads = &.{.state(.@"account.signedIn")} },
+    .{ .name = .canSync, .reads = &.{ .state(.@"account.signedIn"), .state(.@"sync.status") } },
+    .{ .name = .notInTrash, .reads = &.{.view} },
+    .{ .name = .noteIsPinned, .reads = &.{.param(.pinned)} },
+},
+.holds = conditions,
+
 pub const conditions = struct {
-    pub fn signedIn(s: *const State) bool {
-        return s.account.signedIn;
+    pub fn signedIn(value: bool) bool {
+        return value;
     }
 
-    pub fn canSync(s: *const State) bool {
-        return s.account.signedIn and s.sync.status != .busy;
+    pub fn canSync(signed: bool, status: SyncStatus) bool {
+        return signed and status != .busy;
     }
 
-    pub fn notInTrash(_: *const State, view: View) bool {
+    pub fn notInTrash(view: View) bool {
         return view != .TrashView;
+    }
+
+    pub fn noteIsPinned(pinned: bool) bool {
+        return pinned;
     }
 };
 ```
 
-A condition takes what it reads, in this order, and may stop after any of them:
+The variables:
 
-| Argument | Type | Where |
-| -------- | ---- | ----- |
-| the live state | `*const State` or `State` | everywhere |
-| the top view | `View`; `?View` in a route, where no view may be open yet | everywhere |
-| the params | the view's params type in its own action and its `requires`; `ViewParams` in a global action; `Context` in a route | not in a task |
-| the payload | `Payload` | a route |
-| the error | `?ErrorInfo` | a route |
+| Variable | Its value | Where |
+| -------- | --------- | ----- |
+| `.state(.@"a.b")` | the value of the live state at the path through its structs, of the field's type | everywhere |
+| `.live` | the live state, whole: `State` or `*const State` | everywhere |
+| `.view` | the top view: `View`; `?View` in a route, where no view may be open yet | everywhere |
+| `.param(.name)` | a param of the top view, of its type `T` or `?T`; in a route, the field of the context, `?T` | not in a task |
+| `.params` | the params of the top view, whole: the view's params type in its own action and its `requires`, `void` for a view without one; `ViewParams` in a global action | not in a route or a task |
+| `.context` | the action's context: `Context` | a route |
+| `.payload` | the action's payload: `Payload` | a route |
+| `.@"error"` | the error that led there: `?ErrorInfo` | a route |
 
-`View`, `ViewParams`, `Context` and `Payload` are those of the compiled machine,
-`M = uim.Compiled(machine)`. A condition can name them because the machine holds its name, not
-the function.
+`View`, `ViewParams`, `Context`, `Payload` and `ErrorInfo` are those of the compiled machine,
+`M = uim.Compiled(machine)`. A function can name them because the machine names its namespace,
+which Zig reads when the machine is compiled, and holds no function: a machine that held a
+function of `M`'s types would be a value made of itself.
 
-- A view without a params type has `void` params.
-- A global action's condition gets the params of whichever view is on top, as the union
-  `ViewParams`; it switches on the view.
-- A route's condition gets the payload as the union `Payload`, since a route is reached from
+- **A parameter has the type of its variable, or `?` of it.** A `?T` parameter gets the value,
+  or null where the variable may be null. A function that takes `anytype` gets the value as it
+  is.
+- **A param the top view doesn't hold:** the condition doesn't hold there, and its function is
+  not called. A param that is null doesn't hold for a function that takes a `T`; one that takes
+  a `?T` gets the null.
+- **A condition that reads nothing but the top view** is worked out at compile time wherever
+  the view is known then: for the actions of a view, global ones among them, and its `requires`.
+- **An action whose condition can't hold in a view,** by the two rules above, is never
+  available there, and the simulator has no point for it there.
+- A global action's condition reads the params of whichever view is on top as `.params`, the
+  union `ViewParams`; it switches on the view. Or it reads a param by name, which the views that
+  don't hold it rule out.
+- A route's condition reads the payload as the union `Payload`, since a route is reached from
   actions of different payload types; it switches on the type.
-- A name the namespace doesn't declare, a condition that takes more than it may read where it
-  stands, and one that reads what isn't there are compile errors.
+- A condition is declared once. One that `holds` has no function for, a function that returns
+  something else than `bool` or takes another number of parameters or a parameter of another
+  type, a path the state doesn't have, a param no view, operation or payload declares, and a
+  condition that reads what its place doesn't have are compile errors (section 9).
+
+**What the compiled machine says of them.** `M.Condition` is the enum of the conditions and
+`M.Variable` that of every variable a condition reads, named `state.a.b`, `param.name`, `view`
+and so on; `M.ValueOf(variable)` is the type of its value. `M.conditions.reads(condition)` lists
+the variables of a condition in their order; `whenOf(view, action)`, `requiresOf(view)`,
+`caseOf(route, case)` and `taskWhenOf(task)` name the condition that stands where; `canHold(view,
+source, place)` says whether the `when` of an action can hold in a view; and `valueOf(variable,
+state)` reads a variable of the state from a live state.
 
 ## 7. Live state
 
@@ -792,11 +837,22 @@ A machine is checked when the core is compiled. Zig's compiler checks what Zig c
 - The machine has the shape of `uim.Machine`, and a type it names exists.
 - A constant in an action's `params` fits the param of that name, and names a param some view
   or operation declares.
-- A condition reads what its arguments hold.
+- A condition's function reads its parameters as their types say.
 
 `uim.Compiled` checks the rest. The first problem is a compile error that says where it is,
 such as `views.Home.actions.open: reaches Item without its required params: id`:
 
+- A condition is declared twice; `holds` has no function of its name, or one that returns
+  something else than `bool`; its function takes another number of parameters than the
+  variables it reads, or a parameter of another type than its variable or `?` of it; it reads a
+  path the state doesn't have, or a param no view, operation or payload declares (section 6),
+  such as `conditions.idle: it reads the state sync.status, a Status, but its function takes a
+  bool there`.
+- A condition reads what its place doesn't have: the context, the payload or the error outside
+  a route, a param or the params in a task, the params in a route; or, in a route, takes the
+  view as a `View`; or, in the `when` of a view's own action or its `requires`, the params as
+  another type than the view's, such as `tasks.Sync: the condition "hasPath" reads the param
+  path, which a task doesn't have`.
 - A target, a task's `op`, a view's `form` or a condition is not defined.
 - A view, a route or an operation is defined twice, or a task has the name of one of them; an
   action is defined twice in one view.
@@ -836,8 +892,9 @@ such as `views.Home.actions.open: reaches Item without its required params: id`:
   `forms.Note.label: of body: the label is empty; a form that declares labels labels every
   field`.
 
-Reachability is only checked on a machine without the problems before it, detached operations
-after that, params after that, then texts, and labels last.
+The declarations of the conditions are checked first. Reachability is only checked on a machine
+without the problems before it, detached operations after that, params after that, then texts,
+and labels last.
 
 The C ABI (`uim.abi.Abi`) and the header (`uim-gen`) check one thing more: every type that
 crosses has a C layout (section 1.2). A type without one is a compile error that names it, such

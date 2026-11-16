@@ -156,7 +156,6 @@ pub const machine: uim.Machine = .{
     .texts = texts,
     .state = State,
     .other_errors = &.{ .@"Pick.Gone", .@"Pick.Failed" },
-    .conditions = conditions,
     .errors = &.{.{ .name = .any, .do = .to(.Err) }},
     .error_data = &.{ .{ .name = .@"Pick.Conflict", .type = Path }, .{ .name = .@"Pick.Odd", .type = Oddity } },
     .notifications = &.{
@@ -230,5 +229,3 @@ const View = M.View;
 const ViewParams = M.ViewParams;
 const Context = M.Context;
 const Payload = M.Payload;
-
-pub const conditions = struct {};

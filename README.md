@@ -17,7 +17,9 @@ The API of each part is described at the top of its file and on its declarations
   (`M.KeptOf(op)`), the actions that can reach an operation, each with its payload
   (`M.ActionOf(op)`), the one payload type of an action (`M.PayloadOf(action)`), the form of a
   view (`M.formOf(view)`), the fields of a form as an enum (`M.FieldOf(form)`) and the label of
-  each (`M.labelOf(form, field)`), and the machine's texts (`M.texts`)
+  each (`M.labelOf(form, field)`), the conditions and the variables each reads, with their
+  types (`M.Condition`, `M.Variable`, `M.ValueOf(variable)`, `M.conditions.reads(condition)`),
+  and the machine's texts (`M.texts`)
 - `src/check.zig`: The checks Zig's compiler doesn't make, run at compile time, which actions
   reach each operation, and which hook an app core lacks for a machine or takes a pointer it
   can write through where it only reads (`check.appCore`)

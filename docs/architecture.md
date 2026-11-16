@@ -204,7 +204,9 @@ An app with several windows creates a core for each.
   - What: What Zig's compiler, the C ABI, the header, the host and the store of the forms refuse
     to compile: an unknown target, each kind of type without a C layout (named by its path from
     the type that crosses, such as `Pick.where.line`), two things of one C name, an
-    executor whose `run` has the wrong form, a param unlike the field of its name in the form
+    executor whose `run` has the wrong form, a param unlike the field of its name in the form,
+    a condition whose function takes another type than its variable, one that reads what its
+    place doesn't have
   - Uses: A file each with one mistake, whose build must fail with the error `build.zig` names
     beside it (`expect_errors`)
   - Zig: `test/refused/`
@@ -305,8 +307,10 @@ from where earlier sessions reached something new, and says what no session reac
 ([ADR 0069](../../docs/adr/0069-the-simulator-explores-from-the-prefixes-that-reached-something-new.md)):
 
 - **Points.** A point is one thing of the machine's tables that happened: a view was shown, an
-  action a view accepts was sent there while available, a case of a route or its `otherwise`
-  was taken, an effect was asked for or ended with a result or an error, a call of an operation
+  action a view accepts was sent there while available, where its condition can hold (one that
+  reads a param the view doesn't hold, or nothing but the view and doesn't hold in it, can't,
+  [ADR 0077](../../docs/adr/0077-a-condition-names-the-variables-it-reads.md)), a case of a
+  route or its `otherwise` was taken, an effect was asked for or ended with a result or an error, a call of an operation
   ended, an operation took one of its error routes or one of the machine's, a task was started,
   a notification of a kind was sent, a form was valid while its view was the top one: that is
   where an action that needs a valid form is available. `Simulation(M).Point` names one with
@@ -324,8 +328,8 @@ from where earlier sessions reached something new, and says what no session reac
   message. A prefix is chosen by weight. The simulator counts how many messages ended with each
   action available in each view; an action available at a prefix's end adds more the more
   seldom it was available there, fully if it was never sent in that view and a thirty-second
-  for each other view where it never was. A prefix weighs less each time its round reached
-  nothing new, and the points that share a prefix share that record. After it, the actions
+  for each other view with a point of it where it never was. A prefix weighs less each time its
+  round reached nothing new, and the points that share a prefix share that record. After it, the actions
   never sent in their view come first, and an effect that never ended with an error, or never
   with one an error route names, is held and failed with such an error. Where the top view
   accepts an action that needs a valid form and was never sent there, and its form is not
@@ -355,7 +359,8 @@ The invariants live in two places:
 
 - Generic, for every machine
   - Where: The simulator (`Simulator.generic`)
-  - Examples: An available action is never rejected. The machine never fails and no operation ends
+  - Examples: An available action is never rejected, and is never one whose condition can't
+    hold in its view. The machine never fails and no operation ends
     in `Internal`. Every view other than a main view can be left. An effect in flight is held by
     an executor. No two calls of one subject hold its turn at once, and a call waits only behind
     one of its subject. Once every executor has answered, nothing is running

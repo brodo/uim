@@ -54,7 +54,6 @@ pub const busy = struct {
         .state = State,
         .other_errors = &.{.Sometimes},
         .core_errors = &.{.@"Form.Invalid"},
-        .conditions = conditions,
         .errors = &.{.{ .name = .any, .do = .to(.Err) }},
         .error_data = &.{.{ .name = .@"E.Slow", .type = Why }},
         .notifications = &.{.{ .name = .watcher, .type = Watched }},
@@ -130,16 +129,15 @@ pub const busy = struct {
     const ViewParams = M.ViewParams;
     const Context = M.Context;
     const Payload = M.Payload;
-
-    pub const conditions = struct {};
 };
 
 pub const no_way_out = struct {
     pub const machine: uim.Machine = .{
         .start = .to(.Home),
         .state = State,
+        .conditions = &.{.{ .name = .notOk, .reads = &.{.state(.ok)} }},
+        .holds = conditions,
         .other_errors = &.{.Sometimes},
-        .conditions = conditions,
         .errors = &.{.{ .name = .any, .do = .to(.Err) }},
         .notifications = &.{.{ .name = .watcher, .type = Watched }},
         .forms = &.{.{ .name = .F, .type = FFields }},
@@ -182,8 +180,8 @@ pub const no_way_out = struct {
     const Payload = M.Payload;
 
     pub const conditions = struct {
-        pub fn notOk(s: *const State) bool {
-            return !s.ok;
+        pub fn notOk(ok: bool) bool {
+            return !ok;
         }
     };
 };
@@ -193,7 +191,6 @@ pub const plain = struct {
         .start = .to(.Home),
         .state = State,
         .other_errors = &.{.Sometimes},
-        .conditions = conditions,
         .errors = &.{.{ .name = .any, .do = .to(.Err) }},
         .notifications = &.{.{ .name = .watcher, .type = Watched }},
         .forms = &.{.{ .name = .F, .type = FFields }},
@@ -234,8 +231,6 @@ pub const plain = struct {
     const ViewParams = M.ViewParams;
     const Context = M.Context;
     const Payload = M.Payload;
-
-    pub const conditions = struct {};
 };
 
 /// Six doors, each with six actions: one opens the next door, the others go
@@ -262,8 +257,9 @@ pub const locks = struct {
     pub const machine: uim.Machine = .{
         .start = .to(.Door1),
         .state = State,
+        .conditions = &.{.{ .name = .ok, .reads = &.{.state(.ok)} }},
+        .holds = conditions,
         .other_errors = &.{ .Sometimes, .Rarely },
-        .conditions = conditions,
         .errors = &.{.{ .name = .any, .do = .to(.Err) }},
         .views = &.{
             door(.Door1, .main, .c, .to(.Door2)),
@@ -303,8 +299,8 @@ pub const locks = struct {
     pub const M = uim.Compiled(machine);
 
     pub const conditions = struct {
-        pub fn ok(s: *const State) bool {
-            return s.ok;
+        pub fn ok(value: bool) bool {
+            return value;
         }
     };
 };
@@ -339,7 +335,8 @@ pub const lottery = struct {
     pub const machine: uim.Machine = .{
         .start = .to(.Home),
         .state = State,
-        .conditions = conditions,
+        .conditions = &.{.{ .name = .ok, .reads = &.{.state(.ok)} }},
+        .holds = conditions,
         .global = &.{.{ .name = .go, .do = .stay, .when = .ok }},
         .views = &.{
             .{
@@ -393,8 +390,8 @@ pub const lottery = struct {
     pub const M = uim.Compiled(machine);
 
     pub const conditions = struct {
-        pub fn ok(s: *const State) bool {
-            return s.ok;
+        pub fn ok(value: bool) bool {
+            return value;
         }
     };
 };
@@ -482,4 +479,58 @@ pub const unlaid = struct {
     };
 
     pub const M = uim.Compiled(machine);
+};
+
+/// A main view and two dialogs, one that holds a path and one that may, and
+/// conditions that read the path or the view. `reveal` needs a path, `forget`
+/// one that is null, and `home` and `stay` a view other than the main one. In
+/// the main view, which holds no path, none of them can hold; in `File`, which
+/// isn't global, the global ones aren't accepted.
+pub const reads = struct {
+    pub const Path = struct { path: []const u8 };
+    pub const MaybePath = struct { path: ?[]const u8 = null };
+
+    pub const machine: uim.Machine = .{
+        .start = .to(.Home),
+        .state = State,
+        .conditions = &.{
+            .{ .name = .hasPath, .reads = &.{.param(.path)} },
+            .{ .name = .lacksPath, .reads = &.{.param(.path)} },
+            .{ .name = .away, .reads = &.{.view} },
+        },
+        .holds = conditions,
+        .global = &.{
+            .{ .name = .reveal, .do = .stay, .when = .hasPath },
+            .{ .name = .forget, .do = .stay, .when = .lacksPath },
+            .{ .name = .home, .do = .home, .when = .away },
+        },
+        .views = &.{
+            .{ .name = .Home, .kind = .main, .global = true, .actions = &.{
+                .{ .name = .open, .do = .to(.File), .payload = Path },
+                .{ .name = .maybe, .do = .to(.Maybe) },
+                .{ .name = .stay, .do = .stay, .when = .away },
+            } },
+            .{ .name = .File, .kind = .dialog, .params = Path, .actions = &.{.{ .name = .close, .do = .back }} },
+            .{ .name = .Maybe, .kind = .dialog, .global = true, .params = MaybePath, .actions = &.{
+                .{ .name = .close, .do = .back },
+                .{ .name = .fill, .do = .replace(.Maybe), .params = .of(.{ .path = "a" }) },
+            } },
+        },
+    };
+
+    pub const M = uim.Compiled(machine);
+
+    pub const conditions = struct {
+        pub fn hasPath(path: []const u8) bool {
+            return path.len != 0;
+        }
+
+        pub fn lacksPath(path: ?[]const u8) bool {
+            return path == null;
+        }
+
+        pub fn away(view: M.View) bool {
+            return view != .Home;
+        }
+    };
 };
