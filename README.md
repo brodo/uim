@@ -31,7 +31,8 @@ The API of each part is described at the top of its file and on its declarations
   them, each form opened with the params of its view
 - `src/host.zig`: `Host(M)`, the core thread, with `Executor`s, each written on the types of one
   effect and routed by effect, jobs, a job for tests and timers
-- `src/abi.zig`: `Abi(Project)` and `exportAll`, the C ABI of a core
+- `src/abi.zig`: `Abi(Project)` and `exportAll`, the C ABI of a core, which records the
+  session's message log when the shell asks and hands it out as text
 - `src/cabi.zig`: The C struct of a type, a tagged union's among them, and the copies between
   the two
 - `src/header.zig`, `src/gen_main.zig`: `uim-gen`, which writes the C header of a machine's ABI,

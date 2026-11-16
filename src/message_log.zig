@@ -9,7 +9,8 @@
 //! writes the log as JSON, one message per line, and `read` reads that text
 //! back. `replay` hands each message to a fresh runtime, in order, as the
 //! driver did; on a fresh app core made as the recorded one was, it reaches
-//! the same state and shows the same views.
+//! the same state and shows the same views. A shell gets the text of the log
+//! of its core through the C ABI, with `record` and `recorded` (abi.zig).
 //!
 //!     var log: uim.MessageLog(M) = .init(gpa);
 //!     defer log.deinit();

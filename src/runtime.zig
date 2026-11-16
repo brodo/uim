@@ -986,7 +986,8 @@ pub fn Runtime(comptime M: type) type {
         /// C ABI set none.
         probe: ?Probe = null,
         /// Told each message the runtime receives, with its data. A host
-        /// and the C ABI set none; a driver that records a session does.
+        /// sets none; a driver that records a session does, and so does
+        /// the C ABI, which records once the shell asks it to.
         recorder: ?Recorder = null,
 
         pub fn create(gpa: Allocator, app: App) *Self {

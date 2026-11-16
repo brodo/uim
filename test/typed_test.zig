@@ -316,6 +316,7 @@ test "the header lays out every struct as Zig does" {
     try expectSameLayout(abi.Form, h.t_form);
     try expectSameLayout(abi.Effect, h.t_effect);
     try expectSameLayout(abi.Window, h.t_window);
+    try expectSameLayout(abi.Log, h.t_log);
     // An id and an enum are C enums as wide as the uint32_t the core writes.
     const ids = .{
         h.t_view_id, h.t_op_id,   h.t_effect_id, h.t_error_id, h.t_action_id,

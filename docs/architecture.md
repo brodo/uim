@@ -373,11 +373,16 @@ A session's messages are enough to reach its state again, so a bug report carrie
   (`start`, `send`, `edit`, `resolve`, `progress`, `cancel`, `notify`, `start_task`, `refresh`,
   `refuse`). Refused messages are recorded too. Queries (`slice`, `state`, the available
   actions) are not messages: they call only the reading hooks. What a driver drops before the
-  runtime, such as a host's outcome for a call nobody waits for, is not recorded. A host and
-  the C ABI set no recorder; a driver that records sets one before `start`.
+  runtime, such as a host's outcome for a call nobody waits for, is not recorded. A host sets
+  no recorder; a driver that records sets one before `start`.
 - **The log.** `uim.MessageLog(M)` is a recorder that keeps a copy of each input in its arena
-  (`log.recorder()`). A host calls it on its core thread, so the log is read once the host is
-  destroyed.
+  (`log.recorder()`). A host calls it on its core thread, so a driver of a host reads the log
+  once the host is destroyed.
+- **Through the C ABI.** A shell turns recording on with `app_record` before `app_start`, and
+  `app_recorded` hands it the text of the log so far, from any thread, also from inside a
+  callback: the C ABI is the runtime's recorder and adds to its log under a mutex that
+  `app_recorded` takes too (§6.5,
+  [ADR 0074](../../docs/adr/0074-a-shell-turns-recording-on-before-start-and-fetches-the-log-as-text.md)).
 - **The text.** `{f}` writes the log as JSON, one message per line, in the encoding
   `std.json.Stringify` gives the machine's Zig types: a case of a union is an object of one
   field named for it, a name of the machine a string, an absent value `null`:
@@ -400,7 +405,8 @@ A session's messages are enough to reach its state again, so a bug report carrie
 - **Checked.** `test/message_log_test.zig` records sessions the simulator drives with every
   kind of message, writes each log, reads it back and replays it on a fresh core, which
   records the same log again and reaches the same state and view, and whose hooks were handed
-  the same values.
+  the same values. `test/host_test.zig` does the same with a session a shell drives through
+  the C functions.
 
 ## 6. Threads, the core actor and the C ABI
 
@@ -607,6 +613,10 @@ typedef struct app_outcome {
 // another; app_items_<list> reads them.
 typedef struct app_window { app_list_id list; const void *items; size_t items_len; } app_window;
 
+// The log of a session, from app_recorded: JSON text, one message per line (§5.2), that ends
+// with a zero byte `text_len` does not count.
+typedef struct app_log { const char *text; size_t text_len; } app_log;
+
 typedef void (*app_event_fn)(void *ctx, const app_event *event);
 typedef void (*app_effect_fn)(void *ctx, const app_effect *effect);
 
@@ -640,11 +650,18 @@ app_window *app_slice(app_core *, uint64_t revision, app_list_id list,  // a win
                                                                         // NULL if the revision is stale
                                                                         // or the view has no such list
 
+// Recording, for a bug report (§5.2). app_record before app_start keeps every message the core
+// receives; after it, it is ignored. app_recorded returns the log so far, NULL without
+// app_record: from any thread, also from inside a callback.
+void     app_record(app_core *);
+app_log *app_recorded(app_core *);
+
 // What the shell gives back, from any thread, also after app_destroy. What each points to
 // lives as long as it does.
 void app_release_event(const app_event *);
 void app_release_effect(const app_effect *);
 void app_release_window(const app_window *);
+void app_release_log(const app_log *);
 ```
 
 And these come from the machine, here for a view `NoteContextMenu` whose params are a `NoteId`
@@ -820,10 +837,11 @@ static inline const char *app_SortOrder_text(app_SortOrder value);  /* NULL for 
   formatted by the app core and carried by a view model; the header has no template. What
   a call in flight is doing, and its progress, are in its entry in `running`, the same for
   every view, so a busy overlay reads no view model.
-- **Memory.** An event and an effect a callback is passed, and the window `app_slice` returns,
-  are each one allocation with everything they point to, and belong to the shell until it gives
-  them back with `app_release_event`, `app_release_effect` or `app_release_window`: from any
-  thread, also after `app_destroy`, since they hold nothing of the core. `app_destroy` frees
+- **Memory.** An event and an effect a callback is passed, and the window `app_slice` and the
+  log `app_recorded` return, are each one allocation with everything they point to, and belong
+  to the shell until it gives them back with `app_release_event`, `app_release_effect`,
+  `app_release_window` or `app_release_log`: from any thread, also after `app_destroy`, since
+  they hold nothing of the core. `app_destroy` frees
   none of them; one never released is a leak, which a test's checking allocator reports. What a
   function is passed, and everything that points to, is copied before the function returns.
 - **Out of the core.** The core thread writes each event, and each effect, into an arena of its

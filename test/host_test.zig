@@ -1007,6 +1007,104 @@ test "the C ABI: a shell reports the progress of its effect, which reaches the a
     try expectEqual(before + 1, recorder.count());
 }
 
+/// A shell that records its session: its events, and the log it fetches from
+/// inside the callback once the session finished, as a bug report would.
+const Reporting = struct {
+    recorder: Recorder,
+    core: *C.Core = undefined,
+    log: ?*const abi.Log = null,
+
+    fn onEvent(ctx: ?*anyopaque, event: *const abi.Event) callconv(.c) void {
+        const r: *Reporting = @ptrCast(@alignCast(ctx.?));
+        if (event.type == .finished) r.log = C.recorded(r.core);
+        cEvent(&r.recorder, event);
+    }
+
+    fn onEffect(ctx: ?*anyopaque, effect: *const abi.Effect) callconv(.c) void {
+        const r: *Reporting = @ptrCast(@alignCast(ctx.?));
+        cEffect(&r.recorder, effect);
+    }
+};
+
+test "the C ABI: a session it records, read back and replayed on a fresh runtime, reaches the same state" {
+    const gpa = std.testing.allocator;
+    var r: Reporting = .{ .recorder = .{ .gpa = gpa, .io = std.testing.io } };
+    defer r.recorder.deinit();
+    const core = C.create(null).?;
+    defer C.destroy(core);
+    r.core = core;
+    try expectEqual(null, C.recorded(core));
+    C.record(core);
+    C.start(core, Reporting.onEvent, Reporting.onEffect, &r);
+    _ = try r.recorder.next("shown");
+
+    // An executor runs Save; the shell runs Copy and Load.
+    C.send(core, 1, act(.save), null);
+    _ = try r.recorder.next("\"view\":\"Saved\"");
+    C.send(core, 3, act(.home), null);
+    C.notify(core, @backingInt(g.NotificationKind.appActivated), null);
+    _ = try r.recorder.next("\"external\":1");
+    C.send(core, 5, 99, null);
+    _ = try r.recorder.next("rejected");
+    C.send(core, 5, act(.copy), null);
+    const copy = try r.recorder.effect(0);
+    C.resolve(core, copy.id, effectId("Copy"), &.{ .result = &numbered(9) });
+    _ = try r.recorder.next("\"Op.Copy ok 9\"");
+    C.send(core, 5, act(.load), &numbered(2));
+    const load = try r.recorder.effect(1);
+    C.fail(core, load.id, @backingInt(g.Error.@"Clipboard.Denied"), "no");
+    _ = try r.recorder.next("\"Op.Load Clipboard.Denied\"");
+
+    // While the session runs, from the shell's thread.
+    const so_far = C.recorded(core).?;
+    defer C.release_log(so_far);
+    try expectEqual(std.mem.len(so_far.text), so_far.text_len);
+    try expectContains(so_far.text[0..so_far.text_len], "{\"inputs\":[\n{\"start\":{}},\n");
+
+    C.send(core, 5, act(.quit), null);
+    _ = try r.recorder.next("finished");
+    const log = r.log.?;
+    defer C.release_log(log);
+    const text = log.text[0..log.text_len];
+    // The log the session ends with holds what the shell fetched before.
+    try expect(std.mem.startsWith(u8, text, so_far.text[0 .. so_far.text_len - "\n]}\n".len]));
+    try expectContains(text, "{\"refuse\":{\"message\":{\"send\":null},\"reason\":\"unreadable\"");
+    try expectContains(text, "{\"send\":{\"action\":\"quit\",\"payload\":{\"none\":{}},\"revision\":5}}\n]}\n");
+
+    var read = try uim.MessageLog(g).read(gpa, text);
+    defer read.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var fresh: Core = .{ .a = arena.allocator() };
+    const rt = Rt.create(gpa, .of(&fresh));
+    defer rt.destroy();
+    var again: uim.MessageLog(g) = .init(gpa);
+    defer again.deinit();
+    rt.recorder = again.recorder();
+    try expect(read.replay(rt).? == .finished);
+
+    const original = &core.project.core;
+    try expectEqual(original.applied.items.len, fresh.applied.items.len);
+    for (original.applied.items, fresh.applied.items) |a, b| try expectEqualStrings(a, b);
+    try expectEqual(.{ original.external, original.progress }, .{ fresh.external, fresh.progress });
+    try expectEqual(core.runtime.revision, rt.revision);
+    const text_again = try std.fmt.allocPrint(gpa, "{f}", .{again});
+    defer gpa.free(text_again);
+    try expectEqualStrings(text, text_again);
+}
+
+test "the C ABI: recording is turned on before the session starts, or not at all" {
+    var seen: Recorder = .{ .gpa = std.testing.allocator, .io = std.testing.io };
+    defer seen.deinit();
+    const core = C.create(null).?;
+    defer C.destroy(core);
+    C.start(core, cEvent, cEffect, &seen);
+    C.record(core);
+    _ = try seen.next("shown");
+    try expectEqual(null, C.recorded(core));
+    C.release_log(null);
+}
+
 test "the C ABI: destroying a null core does nothing" {
     C.destroy(null);
 }

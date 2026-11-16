@@ -77,6 +77,9 @@ int shell_main(void) {
     int64_t count = 3;
     t_Shape drawn = {};
     t_window *window;
+    t_log *log;
+    /* Recording is turned on before the session starts. */
+    t_record(core);
     /* The callbacks come after the core, so their context can be the core. */
     t_start(core, on_event, on_effect, core);
     t_send_open(core, 1, &path);
@@ -88,6 +91,10 @@ int shell_main(void) {
     window = t_slice(core, 1, T_LIST_items, 0, 10);
     if (t_items_items(window)) (void)t_items_items(window)[0].name;
     t_release_window(window);
+    /* The log of the session so far, as JSON text, for a bug report. */
+    log = t_recorded(core);
+    if (log && log->text_len != 0) (void)log->text[0];
+    t_release_log(log);
     (void)pick_text;
     t_destroy(core);
     return 0;

@@ -206,10 +206,11 @@ const intro =
     \\ * and two callbacks that run on the core thread.
     \\ *
     \\ * Memory: an event and an effect a callback is passed, and a window
-    \\ * $p_slice returns, are each one allocation with everything they point
-    \\ * to, and belong to the shell until it gives them back with
-    \\ * $p_release_event, $p_release_effect or $p_release_window: from any
-    \\ * thread, also after $p_destroy, which frees none of them. What a
+    \\ * $p_slice and a log $p_recorded return, are each one allocation with
+    \\ * everything they point to, and belong to the shell until it gives them
+    \\ * back with $p_release_event, $p_release_effect, $p_release_window or
+    \\ * $p_release_log: from any thread, also after $p_destroy, which frees
+    \\ * none of them. What a
     \\ * function is passed, and everything that points to, is copied before
     \\ * the function returns.
     \\ *
@@ -1055,6 +1056,15 @@ const fixed_types =
     \\    size_t items_len;
     \\} $p_window;
     \\
+    \\/* The log of a session, from $p_recorded: JSON text, one message per
+    \\ * line, which a fresh core replays to the same state. It ends with a
+    \\ * zero byte, which `text_len` does not count. The shell's until
+    \\ * $p_release_log. */
+    \\typedef struct $p_log {
+    \\    const char *text;
+    \\    size_t text_len;
+    \\} $p_log;
+    \\
     \\/* The outcome of a shell effect, for $p_resolve. */
     \\typedef struct $p_outcome {
     \\    const $p_op_error *error; /* NULL if the effect succeeded */
@@ -1110,13 +1120,25 @@ const fixed_functions =
     \\ * such list, or it is called from inside a callback or before $p_start. */
     \\$p_window *$p_slice($p_core *core, uint64_t revision, $p_list_id list, uint32_t offset, uint32_t limit);
     \\
-    \\/* Give back what a callback was passed and what $p_slice returned; from
-    \\ * any thread, also after $p_destroy. NULL is ignored. What an event, an
-    \\ * effect or a window points to lives as long as it: a view that keeps a
-    \\ * row of an event keeps the event. */
+    \\/* Recording, for a bug report: the messages of the session, which a
+    \\ * fresh core replays to the same state. */
+    \\/* Has the core keep every message it receives from here on, refused ones
+    \\ * too. Before $p_start; after it, it is ignored. */
+    \\void $p_record($p_core *core);
+    \\/* The log of the messages the core received so far, the caller's until
+    \\ * $p_release_log. NULL unless $p_record came before $p_start. From any
+    \\ * thread, also from inside a callback, where it holds the message of the
+    \\ * event at hand; a message still queued is not in it. */
+    \\$p_log *$p_recorded($p_core *core);
+    \\
+    \\/* Give back what a callback was passed and what $p_slice and $p_recorded
+    \\ * returned; from any thread, also after $p_destroy. NULL is ignored. What
+    \\ * an event, an effect, a window or a log points to lives as long as it: a
+    \\ * view that keeps a row of an event keeps the event. */
     \\void $p_release_event(const $p_event *event);
     \\void $p_release_effect(const $p_effect *effect);
     \\void $p_release_window(const $p_window *window);
+    \\void $p_release_log(const $p_log *log);
     \\
 ;
 
@@ -1124,7 +1146,7 @@ const fixed_functions =
 const fixed_names = [_][]const u8{
     "core",     "event_type", "kind",   "mode",            "error_info", "running",  "shown",
     "message",  "rejected",   "failed", "failed_reason",   "event",      "op_error", "outcome",
-    "event_fn", "effect_fn",  "window", "rejected_reason", "form",       "effect",
+    "event_fn", "effect_fn",  "window", "rejected_reason", "form",       "effect",   "log",
 } ++ abi.function_names;
 
 const fixed_constants = [_][]const u8{
