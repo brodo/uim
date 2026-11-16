@@ -296,23 +296,30 @@ from where earlier sessions reached something new, and says what no session reac
   rest to its optional `probe`, which a host and the C ABI leave unset.
 - **Prefixes.** The steps up to the message that first reached a point, with their deferral
   decisions, are the point's prefix. A point has one; a shorter one that reaches it later takes
-  its place.
+  its place. An action point no round reached also has a prefix up to the message after which
+  the action was first available in its view, and one up to the message after which it was
+  first available in any view, until the point is reached: a state where a rare action is at
+  hand is kept though nothing new happened in it.
 - **Rounds.** Each round makes a fresh core, replays a prefix and sends `budget.messages` random
   messages after it, then lets every request finish, with the invariants checked after every
-  message. A prefix is chosen by weight: more with each action available at its end that was
-  never sent in that view, less each time its round reached nothing new. After it, the actions
+  message. A prefix is chosen by weight. The simulator counts how many messages ended with each
+  action available in each view; an action available at a prefix's end adds more the more
+  seldom it was available there, fully if it was never sent in that view and a thirty-second
+  for each other view where it never was. A prefix weighs less each time its round reached
+  nothing new, and the points that share a prefix share that record. After it, the actions
   never sent in their view come first, and an effect that never ended with an error, or never
   with one an error route names, is held and failed with such an error. Where the top view
   accepts an action that needs a valid form and was never sent there, and its form is not
-  valid, an edit of that form comes before them. An edit of a round sets every field of its
-  form now and then, and more often than not where it comes first, each from what the world
-  says a user could pick and from its type otherwise; an edit of a random session sets one
-  field. `budget.rounds` bounds the rounds; the
+  valid, an edit of that form comes before them, until four edits of the round left it invalid
+  there. An edit of a round sets every field of its form now and then, and more often than not
+  where it comes first, each from what the world says a user could pick and from its type
+  otherwise; an edit of a random session sets one field. `budget.rounds` bounds the rounds; the
   exploration ends before when every point is reached. The first round starts from nothing,
   and so does one in `budget.starts`, with a new seed for the world: a prefix carries the seed
   of the round it comes from, so the corpus holds worlds of several seeds.
 - **Determinism.** Every step of a prefix applies when it is replayed, and its last message
-  reaches its point again; anything else is a violation, as two runs of a seed that differ are.
+  reaches its point again, or makes its action available again; anything else is a violation,
+  as two runs of a seed that differ are.
   The seed drives the choice of prefixes and every message after them, so one seed and budget
   give the same rounds and the same result. A violation holds the steps of its round, the prefix
   among them, and `shrink` and `replay` take it.

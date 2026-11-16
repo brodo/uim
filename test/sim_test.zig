@@ -941,9 +941,108 @@ test "a world that draws from elsewhere than its seed replays a prefix different
     try expectContains(v.problem, "two runs of the same seed differ");
 }
 
+/// The app core and the world of `machines.lottery`: `$.ok` holds in a world
+/// whose seed is a multiple of `odds`, one in eight. The views it is shown
+/// are counted in `seen`.
+const Lottery = struct {
+    const L = machines.lottery.M;
+    const S = sim.Simulation(L);
+    const Rt = S.Rt;
+    const odds = 8;
+
+    runtime: *Rt,
+    world: S.World,
+    seen: *std.EnumSet(L.View),
+    ok: bool = false,
+
+    pub fn destroy(l: *Lottery) void {
+        l.runtime.destroy();
+        gpa.destroy(l);
+    }
+
+    pub fn state(l: *const Lottery, _: Allocator, _: []const Rt.Running) L.State {
+        return .{ .ok = l.ok };
+    }
+
+    pub fn begin(l: *Lottery, seed: u64) !void {
+        l.ok = seed % odds == 0;
+    }
+
+    pub fn check(l: *Lottery, _: *const S.Simulator, shown: *const Rt.Shown, _: *sim.Problems) !void {
+        l.seen.insert(shown.view);
+    }
+
+    const Make = struct {
+        seen: *std.EnumSet(L.View),
+
+        pub fn make(mk: *const Make) !*Lottery {
+            const l = try gpa.create(Lottery);
+            l.* = .{ .runtime = undefined, .world = .of(l), .seen = mk.seen };
+            l.runtime = Rt.create(gpa, .of(l));
+            return l;
+        }
+    };
+};
+
+test "an exploration reaches what lies behind an action that is seldom available" {
+    const S = Lottery.S;
+    const rounds = 100;
+    const messages = 20;
+    var seen: std.EnumSet(Lottery.L.View) = .empty;
+    const mk: Lottery.Make = .{ .seen = &seen };
+    for (0..rounds) |seed| {
+        const core = try mk.make();
+        defer core.destroy();
+        var s: S.Simulator = .init(gpa, core.runtime, core.world, seed, .{});
+        defer s.deinit();
+        try expect(try s.run(messages) == null);
+    }
+    try expect(!seen.contains(.Vault));
+
+    seen = .empty;
+    const found = try S.explore(gpa, &mk, 1, .{ .rounds = rounds, .messages = messages, .starts = 4 });
+    defer found.deinit();
+    try expect(found.violation == null);
+    const coverage = found.coverage;
+    try expect(coverage.has(.{ .action = .{ .view = .Menu, .action = .go } }));
+    try expect(coverage.has(.{ .view = .Vault }));
+    try expect(seen.contains(.Vault));
+    try expectEqual(0, coverage.missed.len);
+    for (coverage.reached) |r| if (r.point == .view and r.point.view == .Vault) {
+        seen = .empty;
+        try expect(try S.replay(gpa, &mk, r.prefix, 0) == null);
+        try expect(seen.contains(.Vault));
+    };
+}
+
+test "an exploration that weighs what is seldom available is driven by its seed" {
+    const S = Lottery.S;
+    var seen: std.EnumSet(Lottery.L.View) = .empty;
+    const mk: Lottery.Make = .{ .seen = &seen };
+    const budget: S.Budget = .{ .rounds = 120, .messages = 20, .starts = 4 };
+    const first = try S.explore(gpa, &mk, 7, budget);
+    defer first.deinit();
+    const second = try S.explore(gpa, &mk, 7, budget);
+    defer second.deinit();
+    try expect(first.violation == null and second.violation == null);
+    const a = first.coverage;
+    const b = second.coverage;
+    try expectEqual(a.rounds, b.rounds);
+    try expectEqual(a.missed.len, b.missed.len);
+    for (a.missed, b.missed) |x, y| try expectEqual(x, y);
+    try expectEqual(a.reached.len, b.reached.len);
+    for (a.reached, b.reached) |x, y| {
+        try expectEqual(x.point, y.point);
+        try expectEqual(x.prefix.len, y.prefix.len);
+        for (x.prefix, y.prefix) |s, t| try expect(uim.typed.eql(s, t));
+    }
+}
+
 /// The app core and the world of `machines.signup`: every field of a member
 /// must be filled in, the mail with an address, which the world offers; a
-/// note is valid as it is. The views it is shown are counted in `seen`.
+/// note is valid as it is. The views it is shown are counted in `seen`. A
+/// world `without_mail` offers no address, so a member's form is never valid;
+/// `visits` counts the edits of each time the dialog was open.
 const Signup = struct {
     const U = machines.signup.M;
     const S = sim.Simulation(U);
@@ -953,6 +1052,17 @@ const Signup = struct {
     world: S.World,
     forms: uim.FormStore(U) = .init(gpa),
     seen: *std.EnumSet(U.View),
+    without_mail: bool = false,
+    visits: ?*Visits = null,
+
+    /// How often the dialog of a member was open, the edits of its form
+    /// while it was, and the most edits of one time.
+    const Visits = struct {
+        count: usize = 0,
+        edits: usize = 0,
+        now: usize = 0,
+        most: usize = 0,
+    };
 
     pub fn destroy(c: *Signup) void {
         c.forms.deinit();
@@ -966,10 +1076,19 @@ const Signup = struct {
 
     pub fn edit(c: *Signup, comptime form: U.Form, fields: U.FieldsOf(form)) void {
         c.forms.edit(form, fields);
+        if (form == .Member) if (c.visits) |v| {
+            v.edits += 1;
+            v.now += 1;
+            v.most = @max(v.most, v.now);
+        };
     }
 
     pub fn onOpen(c: *Signup, comptime view: U.View, params: U.ViewParamsOf(view)) void {
         c.forms.openFor(view, params);
+        if (view == .Sign) if (c.visits) |v| {
+            v.count += 1;
+            v.now = 0;
+        };
     }
 
     pub fn onClose(c: *Signup, comptime view: U.View, _: U.ViewParamsOf(view)) void {
@@ -989,13 +1108,14 @@ const Signup = struct {
     }
 
     pub fn candidates(
-        _: *Signup,
+        c: *Signup,
         _: Allocator,
         place: S.Place,
         field: []const u8,
         _: *const Rt.Shown,
     ) !?sim.Candidates {
-        if (place == .form and std.mem.eql(u8, field, "mail")) return .{ .bytes = &.{ "a@b.c", "d@e.f" } };
+        if (place == .form and std.mem.eql(u8, field, "mail"))
+            return .{ .bytes = if (c.without_mail) &.{} else &.{ "a@b.c", "d@e.f" } };
         return null;
     }
 
@@ -1005,10 +1125,18 @@ const Signup = struct {
 
     const Make = struct {
         seen: *std.EnumSet(U.View),
+        without_mail: bool = false,
+        visits: ?*Visits = null,
 
         pub fn make(mk: *const Make) !*Signup {
             const c = try gpa.create(Signup);
-            c.* = .{ .runtime = undefined, .world = .of(c), .seen = mk.seen };
+            c.* = .{
+                .runtime = undefined,
+                .world = .of(c),
+                .seen = mk.seen,
+                .without_mail = mk.without_mail,
+                .visits = mk.visits,
+            };
             c.runtime = Rt.create(gpa, .of(c));
             return c;
         }
@@ -1097,4 +1225,24 @@ test "an exploration that fills in forms is driven by its seed" {
         try expectEqual(x.prefix.len, y.prefix.len);
         for (x.prefix, y.prefix) |s, t| try expect(uim.typed.eql(s, t));
     }
+}
+
+test "an edit gives up first place on a form the world has no valid values for" {
+    const S = Signup.S;
+    var seen: std.EnumSet(Signup.U.View) = .empty;
+    var visits: Signup.Visits = .{};
+    const mk: Signup.Make = .{ .seen = &seen, .without_mail = true, .visits = &visits };
+    const messages = 20;
+    const found = try S.explore(gpa, &mk, 1, .{ .rounds = 60, .messages = messages });
+    defer found.deinit();
+    try expect(found.violation == null);
+    const coverage = found.coverage;
+    // The form never turns valid, so `join` is never sent.
+    try expect(!coverage.has(.{ .valid = .Member }));
+    try expect(!coverage.has(.{ .action = .{ .view = .Sign, .action = .join } }));
+    // Each time the dialog is open, a few edits come first; then the round sends other messages.
+    try expect(visits.count > 60);
+    try expect(visits.edits != 0);
+    try expect(visits.most < messages / 2);
+    try expect(coverage.has(.{ .action = .{ .view = .Sign, .action = .cancel } }));
 }

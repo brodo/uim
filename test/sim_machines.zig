@@ -309,6 +309,96 @@ pub const locks = struct {
     };
 };
 
+/// A main view with sixteen actions that are always available, eight of
+/// which open a small dialog, a menu, and a global action `go` that is
+/// available only while `$.ok` holds, which the world decides when it
+/// begins. In the main view `go` does nothing; the menu has a `go` of its
+/// own, which opens the first of three doors in a row, with a vault behind
+/// the last.
+pub const lottery = struct {
+    const Name = uim.def.Name;
+
+    /// A dialog whose `on` goes `to`, and whose five other actions go home.
+    fn door(comptime name: Name, comptime to: Name) uim.def.View {
+        var actions: []const uim.def.Action = &.{.{ .name = .on, .do = .to(to) }};
+        for (.{ .a, .b, .c, .d, .e }) |action|
+            actions = actions ++ [_]uim.def.Action{.{ .name = action, .do = .home }};
+        const done = actions;
+        return .{ .name = name, .kind = .dialog, .actions = done };
+    }
+
+    /// A dialog with two actions that stay and one that goes back.
+    fn nook(comptime name: Name) uim.def.View {
+        return .{ .name = name, .kind = .dialog, .actions = &.{
+            .{ .name = .x, .do = .stay },
+            .{ .name = .y, .do = .stay },
+            .{ .name = .close, .do = .back },
+        } };
+    }
+
+    pub const machine: uim.Machine = .{
+        .start = .to(.Home),
+        .state = State,
+        .conditions = conditions,
+        .global = &.{.{ .name = .go, .do = .stay, .when = .ok }},
+        .views = &.{
+            .{
+                .name = .Home,
+                .kind = .main,
+                .global = true,
+                .actions = &.{
+                    .{ .name = .menu, .do = .to(.Menu) },
+                    .{ .name = .a, .do = .to(.Na) },
+                    .{ .name = .b, .do = .to(.Nb) },
+                    .{ .name = .c, .do = .to(.Nc) },
+                    .{ .name = .d, .do = .to(.Nd) },
+                    .{ .name = .e, .do = .to(.Ne) },
+                    .{ .name = .f, .do = .to(.Nf) },
+                    .{ .name = .g, .do = .to(.Ng) },
+                    .{ .name = .h, .do = .to(.Nh) },
+                    .{ .name = .i, .do = .stay },
+                    .{ .name = .j, .do = .stay },
+                    .{ .name = .k, .do = .stay },
+                    .{ .name = .l, .do = .stay },
+                    .{ .name = .m, .do = .stay },
+                    .{ .name = .n, .do = .stay },
+                    .{ .name = .o, .do = .stay },
+                    .{ .name = .p, .do = .stay },
+                },
+            },
+            nook(.Na),
+            nook(.Nb),
+            nook(.Nc),
+            nook(.Nd),
+            nook(.Ne),
+            nook(.Nf),
+            nook(.Ng),
+            nook(.Nh),
+            .{
+                .name = .Menu,
+                .kind = .dialog,
+                .global = true,
+                .actions = &.{
+                    .{ .name = .go, .do = .to(.Door1), .when = .ok },
+                    .{ .name = .close, .do = .back },
+                },
+            },
+            door(.Door1, .Door2),
+            door(.Door2, .Door3),
+            door(.Door3, .Vault),
+            .{ .name = .Vault, .kind = .dialog, .actions = &.{.{ .name = .close, .do = .home }} },
+        },
+    };
+
+    pub const M = uim.Compiled(machine);
+
+    pub const conditions = struct {
+        pub fn ok(s: *const State) bool {
+            return s.ok;
+        }
+    };
+};
+
 /// A dialog whose form opens invalid: each of its four fields must be filled
 /// in. Its `join` needs the form valid and leads to a view nothing else opens.
 /// A second form opens valid.

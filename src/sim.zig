@@ -38,14 +38,18 @@
 //! operation ended, an error route taken, a task started, a notification
 //! sent, a form valid. The runtime's `probe` tells it the routes, the error
 //! routes and the calls that ended. The steps up to the message that first
-//! reached a point are its prefix. Each round replays a prefix on a fresh
-//! core, chosen by weight, or now and then starts from nothing with a new
-//! seed for the world, and goes on with random messages that prefer what was
-//! never done: an action never sent in its view, an edit where such an action
-//! waits for a valid form, which may fill the whole form, and an error an
-//! effect never ended with. A prefix that replays differently is a
-//! violation. `explore` returns the violation, if any, and a `Coverage`: the
-//! points reached, each with its prefix, and those not reached.
+//! reached a point are its prefix; so are those up to the message after which
+//! an action never sent in a view was first available, there or in any view.
+//! Each round replays a prefix on a fresh core, chosen by weight: more with
+//! each such action at its end, the more the more seldom a message ended with
+//! it available. Now and then a round starts from nothing with a new seed for
+//! the world. It goes on with random messages that prefer what was never done:
+//! an action never sent in its view, an edit where such an action waits for a
+//! valid form, which may fill the whole form, until a few edits left it
+//! invalid, and an error an effect never ended with. A prefix that replays
+//! differently is a violation. `explore` returns the violation, if any, and a
+//! `Coverage`: the points reached, each with its prefix, and those not
+//! reached.
 //!
 //!     const found = try S.explore(gpa, &maker, 1, .{ .rounds = 2000, .messages = 20 });
 //!     defer found.coverage.deinit();
@@ -95,6 +99,10 @@ pub const Options = struct {
     /// How likely an effect stays in flight instead of finishing at once.
     keepsInFlightchance: f64 = 0.4,
 };
+
+/// How many edits of a round may leave the form of a view invalid before an
+/// edit no longer comes first there, for the rest of the round.
+const edit_tries = 4;
 
 /// A form value longer than a field usually takes.
 const long_text = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
@@ -373,14 +381,27 @@ pub fn Simulation(comptime M: type) type {
             return if (e) |i| @fromBackingInt(@intCast(i)) else null;
         }
 
+        const action_count = @typeInfo(M.Action).@"enum".field_names.len;
+        const no_point = std.math.maxInt(u32);
+
+        /// For each view and action, the place of its point in `points`, `no_point` if the view
+        /// doesn't accept the action.
+        const action_points: [tables.views.len][action_count]u32 = blk: {
+            @setEvalBranchQuota(1_000_000);
+            var out: [tables.views.len][action_count]u32 = @splat(@splat(no_point));
+            for (tables.views, 0..) |v, i| for (v.accepts, 0..) |info, k| {
+                out[i][info.def.action] = layout.action[i] + k;
+            };
+            break :blk out;
+        };
+
         /// The place of `p` in `points`, or null if the machine has no such point.
         fn pointIndex(p: Point) ?usize {
             switch (p) {
                 .view => |v| return @backingInt(v),
                 .action => |x| {
-                    for (viewOf(x.view).accepts, 0..) |info, k|
-                        if (info.def.action == @backingInt(x.action)) return layout.action[@backingInt(x.view)] + k;
-                    return null;
+                    const i = action_points[@backingInt(x.view)][@backingInt(x.action)];
+                    return if (i == no_point) null else i;
                 },
                 .case => |x| {
                     if (comptime tables.routes.len == 0) unreachable;
@@ -652,6 +673,9 @@ pub fn Simulation(comptime M: type) type {
             /// The exploration this simulator runs a round of, which it tells
             /// the points it reaches and asks what is left to reach.
             explorer: ?*Explorer = null,
+            /// In a round, how many edits after the prefix left the form of each
+            /// view invalid while the view was the top one.
+            invalid_edits: [tables.views.len]u8 = @splat(0),
 
             /// A simulator for a runtime that has not been started. `rt` and
             /// what `world` points to must outlive it.
@@ -717,17 +741,22 @@ pub fn Simulation(comptime M: type) type {
             /// A round of an exploration: replays `prefix`, or starts the
             /// session if there is none, sends up to `messages` random
             /// messages and lets every request finish. Every step of the
-            /// prefix applies, and its last message reaches the point at
-            /// `target` in `points` again.
-            fn round(sim: *Simulator, prefix: ?[]const Recorded, target: ?usize, messages: usize) Error!?Violation {
-                sim.roundInner(prefix, target, messages) catch |e| switch (e) {
+            /// prefix applies, and its last message does again what `mark`
+            /// says it did first.
+            fn round(
+                sim: *Simulator,
+                prefix: ?[]const Recorded,
+                mark: ?Explorer.Mark,
+                messages: usize,
+            ) Error!?Violation {
+                sim.roundInner(prefix, mark, messages) catch |e| switch (e) {
                     error.Violation => return sim.takeViolation(),
                     else => |other| return other,
                 };
                 return null;
             }
 
-            fn roundInner(sim: *Simulator, prefix: ?[]const Recorded, target: ?usize, messages: usize) Err!void {
+            fn roundInner(sim: *Simulator, prefix: ?[]const Recorded, mark: ?Explorer.Mark, messages: usize) Err!void {
                 const differ = "two runs of the same seed differ at message {d}: ";
                 const steps = prefix orelse {
                     _ = try sim.runStep(sim.firstStep());
@@ -742,8 +771,20 @@ pub fn Simulation(comptime M: type) type {
                         return sim.violate(differ ++ "its step did not apply when replayed", .{n});
                 }
                 sim.replaying = null;
-                if (target) |i| if (sim.explorer.?.first[i] != steps.len)
-                    return sim.violate(differ ++ "replayed, it did not reach {f}", .{ steps.len, points[i] });
+                if (mark) |k| if (sim.explorer.?.firstOf(k) != steps.len) {
+                    const p = points[k.point];
+                    return switch (k.why) {
+                        .reached => sim.violate(differ ++ "replayed, it did not reach {f}", .{ steps.len, p }),
+                        .available => sim.violate(
+                            differ ++ "replayed, it did not make {f} available",
+                            .{ steps.len, p },
+                        ),
+                        .anywhere => sim.violate(
+                            differ ++ "replayed, it did not make the action of {f} available",
+                            .{ steps.len, p },
+                        ),
+                    };
+                };
                 return sim.continueRound(messages);
             }
 
@@ -815,13 +856,15 @@ pub fn Simulation(comptime M: type) type {
             }
 
             /// In an exploration, the form of the view `shown` shows if an edit is what is
-            /// missing there: the form is not valid, and the view accepts an action that
-            /// needs a valid form and was never sent there.
+            /// missing there: the form is not valid, the view accepts an action that needs
+            /// a valid form and was never sent there, and fewer than `edit_tries` edits of
+            /// this round left the form invalid there.
             fn formToFill(sim: *const Simulator, shown: *const Shown) ?M.Form {
                 if (comptime !has_forms) return null;
                 const ex = sim.explorer orelse return null;
                 const form = shown.form orelse return null;
                 if (form.valid or !unsentNeedsForm(ex, shown.view)) return null;
+                if (sim.invalid_edits[@backingInt(shown.view)] >= edit_tries) return null;
                 return form.form();
             }
 
@@ -1333,6 +1376,10 @@ pub fn Simulation(comptime M: type) type {
                 const text = switch (fields) {
                     inline else => |x| try show(a, x),
                 };
+                if (sim.explorer != null and sim.replaying == null and ev == .shown) if (ev.shown.form) |f| {
+                    const at = &sim.invalid_edits[@backingInt(ev.shown.view)];
+                    if (f.form() == form and !f.valid) at.* +|= 1;
+                };
                 try sim.did(try a.print("edit {t} {s}", .{ form, text }), ev, true);
                 if (reason) |why| return sim.violate("an edit of the open form {t} was rejected: {s}", .{ form, why });
                 return true;
@@ -1622,6 +1669,7 @@ pub fn Simulation(comptime M: type) type {
                 if (sim.explorer) |ex| {
                     const top_view: ?M.View = if (sim.finished) null else if (sim.rt.top()) |f| f.view else null;
                     const available = if (top_view == null) &.{} else try a.dupe(M.Action, sim.rt.availableActions());
+                    if (top_view) |view| ex.saw(view, available);
                     while (ex.ends.items.len < sim.steps.items.len) try ex.ends.append(ex.gpa, .{});
                     ex.ends.items[sim.steps.items.len - 1] = .{ .view = top_view, .available = available };
                 }
@@ -1866,30 +1914,49 @@ pub fn Simulation(comptime M: type) type {
             }
         };
 
-        /// An exploration: the corpus of prefixes, at most one per point, and
-        /// what the round that runs reached. The simulator and the runtime's
-        /// probe tell it the points.
+        /// An exploration: the prefixes it keeps, at most one per point and
+        /// reason, how often each action was available where, and what the
+        /// round that runs reached. The simulator and the runtime's probe tell
+        /// it the points.
         const Explorer = struct {
             gpa: Allocator,
             /// Holds the prefixes.
             corpus: ArenaAllocator,
             /// Holds the tables below.
             own: ArenaAllocator,
-            /// The prefix of each point of `points`, null for one no round reached.
-            prefixes: []?[]const Recorded,
-            /// Where each prefix ends.
-            last: []End,
-            /// How often each prefix was chosen and its round reached no new point.
-            fruitless: []u32,
-            /// For each point, the number of the message of this round that first
-            /// reached it, counted from 1; 0 for none.
-            first: []u32,
+            /// The prefixes kept, each once, also one no point has any more.
+            entries: std.ArrayList(Entry) = .empty,
+            /// For each reason and point, the place in `entries` of the prefix
+            /// kept for it, null for none. Those `.reached` are the corpus:
+            /// a point no round reached has none.
+            kept: [why_count][]?u32,
+            /// For each reason and point, the number of the message of this
+            /// round after which it first held, counted from 1; 0 for none.
+            /// Those `.anywhere` are filled from `anywhere` when the round is kept.
+            first: [why_count][]u32,
+            /// For each action, the number of the message of this round after
+            /// which it was first available in the top view; 0 for none.
+            anywhere: []u32,
+            /// For each action, how many views accept it where no round sent it.
+            unsent: []u32,
+            /// For each action point, how often a message ended with the
+            /// action available in the top view, that view.
+            seen: []u32,
             /// Where each message of this round ended; the simulator's record holds the actions.
             ends: std.ArrayList(End) = .empty,
             /// For each effect and error, whether the effect ended with the error.
             tried: []bool,
             /// The number of the message that runs, counted from 1; 0 between messages.
             now: u32 = 0,
+
+            /// Why a prefix is kept for a point: its last message reached the
+            /// point, or, for an action point no round reached, left the action
+            /// available in its view, or in any view.
+            const Why = enum { reached, available, anywhere };
+            const why_count = @typeInfo(Why).@"enum".field_names.len;
+
+            /// A point and why a prefix is kept for it.
+            const Mark = struct { why: Why, point: usize };
 
             /// Where a session is after a message: the top view, null where
             /// the session finished, and the actions available there.
@@ -1898,39 +1965,101 @@ pub fn Simulation(comptime M: type) type {
                 available: []const M.Action = &.{},
             };
 
-            const action_count = @typeInfo(M.Action).@"enum".field_names.len;
+            /// A prefix: its steps, the action points available at its end
+            /// (none where the session finished), what its last message did
+            /// first, how many points it is kept for, and how often a round
+            /// replayed it and reached no new point.
+            const Entry = struct {
+                steps: []const Recorded,
+                available: []u32,
+                finished: bool,
+                mark: Mark,
+                kept: u32 = 0,
+                fruitless: u32 = 0,
+            };
+
+            /// How much more an action counts in the view it is available in
+            /// than in each other view that accepts it.
+            const elsewhere_share = 32;
 
             fn init(gpa: Allocator) Allocator.Error!Explorer {
                 var own: ArenaAllocator = .init(gpa);
                 errdefer own.deinit();
                 const a = own.allocator();
-                const prefixes = try a.alloc(?[]const Recorded, points.len);
-                @memset(prefixes, null);
-                const last = try a.alloc(End, points.len);
-                @memset(last, .{});
-                const fruitless = try a.alloc(u32, points.len);
-                @memset(fruitless, 0);
-                const first = try a.alloc(u32, points.len);
-                @memset(first, 0);
+                var kept: [why_count][]?u32 = undefined;
+                var first: [why_count][]u32 = undefined;
+                for (&kept, &first) |*k, *f| {
+                    k.* = try a.alloc(?u32, points.len);
+                    @memset(k.*, null);
+                    f.* = try a.alloc(u32, points.len);
+                    @memset(f.*, 0);
+                }
+                const anywhere = try a.alloc(u32, action_count);
+                @memset(anywhere, 0);
+                const unsent = try a.alloc(u32, action_count);
+                @memset(unsent, 0);
+                for (points, 0..) |p, i| if (p == .action) {
+                    unsent[action_of[i]] += 1;
+                };
+                const seen = try a.alloc(u32, points.len);
+                @memset(seen, 0);
                 const tried = try a.alloc(bool, effect_count * error_count);
                 @memset(tried, false);
                 return .{
                     .gpa = gpa,
                     .corpus = .init(gpa),
                     .own = own,
-                    .prefixes = prefixes,
-                    .last = last,
-                    .fruitless = fruitless,
+                    .kept = kept,
                     .first = first,
+                    .anywhere = anywhere,
+                    .unsent = unsent,
+                    .seen = seen,
                     .tried = tried,
                 };
             }
 
             fn deinit(ex: *Explorer) void {
                 ex.ends.deinit(ex.gpa);
+                ex.entries.deinit(ex.gpa);
                 ex.corpus.deinit();
                 ex.own.deinit();
             }
+
+            /// The prefix of each point a round reached.
+            fn prefixes(ex: *const Explorer) []const ?u32 {
+                return ex.kept[@backingInt(Why.reached)];
+            }
+
+            /// A message ended with `view` the top one and `available` available there.
+            fn saw(ex: *Explorer, view: M.View, available: []const M.Action) void {
+                if (ex.now == 0) return;
+                const here = ex.first[@backingInt(Why.available)];
+                for (available) |action| {
+                    const i = pointIndex(.{ .action = .{ .view = view, .action = action } }) orelse continue;
+                    ex.seen[i] +|= 1;
+                    if (here[i] == 0) here[i] = ex.now;
+                    const any = &ex.anywhere[@backingInt(action)];
+                    if (any.* == 0) any.* = ex.now;
+                }
+            }
+
+            /// The number of the message of this round after which `mark` first held.
+            fn firstOf(ex: *const Explorer, mark: Mark) u32 {
+                return switch (mark.why) {
+                    .anywhere => ex.anywhere[action_of[mark.point]],
+                    else => ex.first[@backingInt(mark.why)][mark.point],
+                };
+            }
+
+            /// The action of each action point, as its place in `M.Action`; 0 for another point.
+            const action_of: [layout.len]usize = blk: {
+                @setEvalBranchQuota(1_000_000);
+                var out: [layout.len]usize = @splat(0);
+                for (points, 0..) |p, i| if (p == .action) {
+                    out[i] = @backingInt(p.action.action);
+                };
+                break :blk out;
+            };
 
             fn tryIndex(effect: M.Effect, name: M.Error) usize {
                 return @as(usize, @backingInt(effect)) * error_count + @backingInt(name);
@@ -1940,13 +2069,14 @@ pub fn Simulation(comptime M: type) type {
             fn reach(ex: *Explorer, p: Point) void {
                 if (ex.now == 0) return;
                 const i = pointIndex(p) orelse return;
-                if (ex.first[i] == 0) ex.first[i] = ex.now;
+                const first = ex.first[@backingInt(Why.reached)];
+                if (first[i] == 0) first[i] = ex.now;
             }
 
             /// Did this round or an earlier one reach `p`?
             fn reached(ex: *const Explorer, p: Point) bool {
                 const i = pointIndex(p) orelse return true;
-                return ex.first[i] != 0 or ex.prefixes[i] != null;
+                return ex.first[@backingInt(Why.reached)][i] != 0 or ex.prefixes()[i] != null;
             }
 
             fn took(ptr: *anyopaque, way: Rt.Way) void {
@@ -1956,68 +2086,136 @@ pub fn Simulation(comptime M: type) type {
 
             fn count(ex: *const Explorer) usize {
                 var n: usize = 0;
-                for (ex.prefixes) |p| n += @intFromBool(p != null);
+                for (ex.prefixes()) |p| n += @intFromBool(p != null);
                 return n;
             }
 
-            /// The point whose prefix the next round replays, by weight: more
-            /// with each action available at its end that was never sent in that
-            /// view, less each time it was chosen and its round reached nothing
-            /// new. Null to start from nothing, if no prefix can go on.
-            fn choose(ex: *const Explorer, r: std.Random) ?usize {
-                // The actions of each view that were never sent there.
-                var open: [tables.views.len][action_count]bool = @splat(@splat(false));
-                for (tables.views, 0..) |v, i| {
-                    for (v.accepts, 0..) |info, k| open[i][info.def.action] = ex.prefixes[layout.action[i] + k] == null;
-                }
+            /// The prefix the next round replays, by weight (`weight`). Null
+            /// to start from nothing, if no prefix can go on.
+            fn choose(ex: *Explorer, r: std.Random) Allocator.Error!?usize {
+                const gpa = ex.gpa;
+                const worth = try gpa.alloc(u64, points.len);
+                defer gpa.free(worth);
+                ex.worths(worth);
+                const ws = try gpa.alloc(u64, ex.entries.items.len);
+                defer gpa.free(ws);
                 var total: u64 = 0;
-                for (0..points.len) |i| total += ex.weight(i, &open);
+                for (ex.entries.items, ws) |*e, *w| {
+                    w.* = ex.weight(e, worth);
+                    total += w.*;
+                }
                 if (total == 0) return null;
                 var at = r.uintLessThan(u64, total);
-                for (0..points.len) |i| {
-                    const w = ex.weight(i, &open);
+                for (ws, 0..) |w, i| {
                     if (at < w) return i;
                     at -= w;
                 }
                 unreachable;
             }
 
-            fn weight(ex: *const Explorer, i: usize, open: *const [tables.views.len][action_count]bool) u64 {
-                if (ex.prefixes[i] == null) return 0;
-                const view = ex.last[i].view orelse return 0; // the session finished: nothing goes on from it
-                var unsent: u64 = 0;
-                for (ex.last[i].available) |action| unsent += @intFromBool(open[@backingInt(view)][@backingInt(action)]);
-                const base: u64 = 1024 * (1 + 16 * unsent);
-                return @max(1, base / (1 + @as(u64, ex.fruitless[i])));
+            /// What each action point adds to the weight of a prefix at whose
+            /// end it is available. It counts by how seldom a message ended
+            /// with the action available in that view: fully if the action was
+            /// never sent there, and a share of that for each other view that
+            /// accepts the action and where it was never sent.
+            fn worths(ex: *const Explorer, worth: []u64) void {
+                const sent = ex.prefixes();
+                for (points, worth, 0..) |p, *w, i| {
+                    w.* = 0;
+                    if (p != .action) continue;
+                    const here: u64 = @intFromBool(sent[i] == null);
+                    const rare: u64 = (1 << 24) / (1 + @as(u64, ex.seen[i]));
+                    w.* = rare * (elsewhere_share * here + ex.unsent[action_of[i]] - here) / elsewhere_share;
+                }
             }
 
-            /// Keeps the steps up to the message that first reached each point
-            /// this round, as its prefix, where it has none or a longer one.
-            /// The prefix replayed for `chosen` counts as fruitless if no
-            /// point was new.
+            /// The weight of a prefix: the worth of the actions available at
+            /// its end, less each time it was chosen and its round reached
+            /// nothing new. A prefix kept for nothing any more, or one after
+            /// which the session finished, weighs nothing. An action sent in
+            /// every view that accepts it is worth nothing for good, so the
+            /// prefix forgets it.
+            fn weight(ex: *const Explorer, e: *Entry, worth: []const u64) u64 {
+                if (e.kept == 0 or e.finished) return 0;
+                var w: u64 = 1024;
+                var left: usize = 0;
+                for (e.available) |i| if (ex.unsent[action_of[i]] != 0) {
+                    e.available[left] = i;
+                    left += 1;
+                    w += worth[i];
+                };
+                e.available = e.available[0..left];
+                return @max(1, w / (1 + @as(u64, e.fruitless)));
+            }
+
+            /// Keeps the steps up to the message after which each point first
+            /// held this round, as its prefix for that reason, where it has
+            /// none or a longer one. A point reached gives up its prefixes
+            /// for the other reasons. The prefix replayed, `chosen`, counts
+            /// as fruitless if no point was reached that no round reached
+            /// before.
             fn keep(ex: *Explorer, steps: []const Recorded, chosen: ?usize) Allocator.Error!void {
-                const made = try ex.gpa.alloc(?[]const Recorded, steps.len);
+                const made = try ex.gpa.alloc(?u32, steps.len);
                 defer ex.gpa.free(made);
                 @memset(made, null);
+                for (points, ex.first[@backingInt(Why.anywhere)], 0..) |p, *k, i| {
+                    k.* = if (p == .action) ex.anywhere[action_of[i]] else 0;
+                }
                 var new = false;
-                for (ex.first, 0..) |k, i| {
-                    if (k == 0) continue;
-                    if (ex.prefixes[i]) |old| if (old.len <= k) continue;
-                    new = new or ex.prefixes[i] == null;
-                    const prefix = made[k - 1] orelse blk: {
-                        const copy = typed.clone(ex.corpus.allocator(), steps[0..k]);
-                        made[k - 1] = copy;
-                        break :blk copy;
-                    };
-                    ex.prefixes[i] = prefix;
-                    const end: End = if (k - 1 < ex.ends.items.len) ex.ends.items[k - 1] else .{};
-                    const available = try ex.corpus.allocator().dupe(M.Action, end.available);
-                    ex.last[i] = .{ .view = end.view, .available = available };
-                    ex.fruitless[i] = 0;
+                for (std.enums.values(Why)) |why| {
+                    const kept = ex.kept[@backingInt(why)];
+                    for (ex.first[@backingInt(why)], 0..) |k, i| {
+                        if (k == 0) continue;
+                        if (why != .reached and ex.prefixes()[i] != null) continue;
+                        if (kept[i]) |old| if (ex.entries.items[old].steps.len <= k) continue;
+                        if (why == .reached and kept[i] == null) {
+                            new = true;
+                            if (points[i] == .action) ex.unsent[action_of[i]] -= 1;
+                        }
+                        const entry = try ex.entryAt(steps, made, k, .{ .why = why, .point = i });
+                        ex.release(why, i);
+                        kept[i] = entry;
+                        ex.entries.items[entry].kept += 1;
+                        if (why == .reached) for ([_]Why{ .available, .anywhere }) |other| ex.release(other, i);
+                    }
                 }
                 if (!new) if (chosen) |c| {
-                    ex.fruitless[c] += 1;
+                    ex.entries.items[c].fruitless += 1;
                 };
+            }
+
+            /// The point at `i` no longer has its prefix for `why`.
+            fn release(ex: *Explorer, why: Why, i: usize) void {
+                const kept = ex.kept[@backingInt(why)];
+                if (kept[i]) |old| ex.entries.items[old].kept -= 1;
+                kept[i] = null;
+            }
+
+            /// The entry of the first `k` steps of this round, made once, for
+            /// `mark`. An entry marked for another reason than a point reached
+            /// takes the mark of one.
+            fn entryAt(ex: *Explorer, steps: []const Recorded, made: []?u32, k: u32, mark: Mark) Allocator.Error!u32 {
+                if (made[k - 1]) |at| {
+                    const e = &ex.entries.items[at];
+                    if (e.mark.why != .reached) e.mark = mark;
+                    return at;
+                }
+                const a = ex.corpus.allocator();
+                const end: End = if (k - 1 < ex.ends.items.len) ex.ends.items[k - 1] else .{};
+                var available: std.ArrayList(u32) = .empty;
+                if (end.view) |view| for (end.available) |action| {
+                    const i = pointIndex(.{ .action = .{ .view = view, .action = action } }) orelse continue;
+                    try available.append(a, @intCast(i));
+                };
+                try ex.entries.append(ex.gpa, .{
+                    .steps = typed.clone(a, steps[0..k]),
+                    .available = available.items,
+                    .finished = end.view == null,
+                    .mark = mark,
+                });
+                const at: u32 = @intCast(ex.entries.items.len - 1);
+                made[k - 1] = at;
+                return at;
             }
 
             /// The coverage so far. It takes the corpus with it.
@@ -2025,9 +2223,9 @@ pub fn Simulation(comptime M: type) type {
                 const a = ex.corpus.allocator();
                 var reached_: std.ArrayList(Coverage.Reached) = .empty;
                 var missed: std.ArrayList(Point) = .empty;
-                for (points, ex.prefixes) |p, prefix| {
-                    if (prefix) |steps|
-                        try reached_.append(a, .{ .point = p, .prefix = steps })
+                for (points, ex.prefixes()) |p, prefix| {
+                    if (prefix) |e|
+                        try reached_.append(a, .{ .point = p, .prefix = ex.entries.items[e].steps })
                     else
                         try missed.append(a, p);
                 }
@@ -2047,15 +2245,20 @@ pub fn Simulation(comptime M: type) type {
         /// a prefix chosen by weight, sends `budget.messages` random messages
         /// after it, preferring the actions never sent in their view, an edit
         /// where one of them waits for a valid form, which fills the whole
-        /// form more often than not, and the errors an effect never ended
-        /// with, and lets every request finish,
-        /// with the invariants checked after every message. A message that
-        /// reaches a point first, or in fewer steps than its prefix, makes the
-        /// steps up to it the point's prefix. The first round starts from
-        /// nothing, and so does one in `budget.starts`, each with a seed for
-        /// the world of its own, which its prefixes carry. `seed` drives
-        /// every choice, so the same seed and budget give the same rounds and
-        /// the same result.
+        /// form more often than not, until a few edits left it invalid, and
+        /// the errors an effect never ended with, and lets every request
+        /// finish, with the invariants checked after every message. A message
+        /// that reaches a point first, or in fewer steps than its prefix,
+        /// makes the steps up to it the point's prefix. A message after which
+        /// an action is first available, in a view where it was never sent or
+        /// in any view while one that accepts it never sent it, makes the
+        /// steps up to it a prefix too, until the action is sent there. A
+        /// prefix weighs more with each such action at its end, the more the
+        /// more seldom it was available. The first round starts from nothing,
+        /// and so does one in `budget.starts`, each with a seed for the world
+        /// of its own, which its prefixes carry. `seed` drives every choice,
+        /// so the same seed and budget give the same rounds and the same
+        /// result.
         pub fn explore(gpa: Allocator, maker: anytype, seed: u64, budget: Budget) !Explored {
             var ex: Explorer = try .init(gpa);
             defer ex.deinit();
@@ -2067,17 +2270,20 @@ pub fn Simulation(comptime M: type) type {
             while (rounds < budget.rounds and ex.count() < points.len) {
                 rounds += 1;
                 const from_nothing = budget.starts != 0 and (rounds - 1) % budget.starts == 0;
-                const chosen = if (rounds == 1 or from_nothing) null else ex.choose(r);
+                const chosen = if (rounds == 1 or from_nothing) null else try ex.choose(r);
                 const core = try maker.make();
                 defer core.destroy();
                 var sim: Simulator = .init(gpa, core.runtime, core.world, r.int(u64), .{});
                 defer sim.deinit();
                 sim.explorer = &ex;
                 core.runtime.probe = .{ .ptr = &ex, .took = Explorer.took };
-                @memset(ex.first, 0);
+                for (&ex.first) |f| @memset(f, 0);
+                @memset(ex.anywhere, 0);
                 ex.ends.clearRetainingCapacity();
-                const prefix = if (chosen) |i| ex.prefixes[i].? else null;
-                if (try sim.round(prefix, chosen, budget.messages)) |found| {
+                const entry = if (chosen) |i| &ex.entries.items[i] else null;
+                const prefix = if (entry) |e| e.steps else null;
+                const mark = if (entry) |e| e.mark else null;
+                if (try sim.round(prefix, mark, budget.messages)) |found| {
                     violation = found;
                     violation.?.seed = seed;
                     break;
