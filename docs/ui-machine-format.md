@@ -1074,12 +1074,15 @@ Calls and steps:
   each call when it builds a `Shown` event, and the call's entry in the event carries the text
   as `doing`. The hook is optional: without it the text is empty.
 - The live state is built once per message, and again after a hook that can change the model
-  (`prepare`, `step`, `apply_error`, `on_progress`, `edit`, `on_open`, `on_close`,
-  `on_external`) or when the calls in flight change; so is the form of the top view.
-  The reading hooks, `state`, `view_model`, `validate`, `doing`, `slice` and `subject`, change
-  nothing: the runtime calls them on a read-only app core, and what one allocates comes from
-  the arena it is handed. What is worth keeping is kept by a hook that changes the model
-  ([ADR 0062](../../docs/adr/0062-a-hook-that-only-reads-gets-a-const-app-core.md)).
+  (`step`, `apply_error`, `on_progress`, `edit`, `on_open`, `on_close`, `on_external`) or when
+  the calls in flight change; so is the form of the top view.
+  The reading hooks, `state`, `prepare`, `view_model`, `validate`, `doing`, `slice` and
+  `subject`, change nothing: the runtime calls them on a read-only app core, and what one
+  allocates comes from the arena it is handed. What is worth keeping is kept by a hook that
+  changes the model ([ADR 0062](../../docs/adr/0062-a-hook-that-only-reads-gets-a-const-app-core.md)).
+  `prepare` makes the request of a call from the model and the call alone; what a call changes
+  when it starts, its first step changes, which for a call that waits for one of its subject
+  is when its turn comes ([ADR 0079](../../docs/adr/0079-prepare-only-reads-and-a-call-changes-the-model-in-its-first-step.md)).
 
 The hooks:
 - `state(running)`

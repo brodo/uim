@@ -62,7 +62,7 @@ fn Core(comptime M: type) type {
             return .{ .ok = c.ok };
         }
 
-        pub fn prepare(c: *Self, _: Allocator, comptime op: M.Operation, _: Rt.Call(op)) Rt.Prepared(op) {
+        pub fn prepare(c: *const Self, _: Allocator, comptime op: M.Operation, _: Rt.Call(op)) Rt.Prepared(op) {
             if (c.bug == .crashes and op == .@"Op.Run") return .{ .fail = .{ .name = .Internal, .cause = "crashed" } };
             if (c.bug == .dice and dice.random().boolean()) return .{ .fail = .{ .name = .Sometimes } };
             return .{ .request = {} };
@@ -518,7 +518,7 @@ const Folders = struct {
         return .{ .ok = true };
     }
 
-    pub fn prepare(_: *Folders, _: Allocator, comptime op: F.Operation, _: Rt.Call(op)) Rt.Prepared(op) {
+    pub fn prepare(_: *const Folders, _: Allocator, comptime op: F.Operation, _: Rt.Call(op)) Rt.Prepared(op) {
         return .{ .request = if (op == .@"Op.Save") .{ .note = "n", .paths = &.{"a.txt"} } else {} };
     }
 

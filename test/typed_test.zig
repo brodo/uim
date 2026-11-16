@@ -479,7 +479,7 @@ const Core = struct {
         c.last = if (@TypeOf(x) == void) null else uim.must(text(c.arena, x));
     }
 
-    pub fn prepare(_: *Core, _: Allocator, comptime op: g.Operation, call: Rt.Call(op)) Rt.Prepared(op) {
+    pub fn prepare(_: *const Core, _: Allocator, comptime op: g.Operation, call: Rt.Call(op)) Rt.Prepared(op) {
         // The fields of the action's payload, by name.
         var fields: g.Context = .{};
         uim.typed.merge(&fields, call.action);

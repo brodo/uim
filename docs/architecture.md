@@ -93,7 +93,8 @@ the state of a recorded session (§5.2).
    `Shown(view, view_model, actions, …)`.
 3. If the machine reaches an **operation**, the runtime makes a **call** of it, and the app core
    makes the call's **request** from the model once (`App.prepare`): what the call is to do, with
-   every value it needs. No executor gets it; every step of the call reads it. The operation's
+   every value it needs. `prepare` only reads: what the call changes when it starts, its first
+   step changes. No executor gets the request; every step of the call reads it. The operation's
    *mode* says what the machine does meanwhile (§7.1):
    - For a **blocking** operation the machine waits. The runtime returns `Shown` with the
      call in `running` as the entry whose mode is blocking, which `Shown.blocking()` finds,
@@ -1009,12 +1010,15 @@ It says what the machine does while its call runs, whatever steps the call takes
   ([ADR 0047](../../docs/adr/0047-a-reducer-gets-its-request-and-an-action-has-the-types-of-its-case.md)).
   An action has one payload type in the whole machine, and its case of `call.action` holds it
   ([ADR 0050](../../docs/adr/0050-an-action-has-one-payload-type-and-a-call-carries-it-with-its-action.md)).
-  The reading hooks, `state`, `viewModel`, `validate`, `doing`, `slice` and `subject`, are
-  called on a `*const T` and take `*const T` or `T`; `App.of` refuses one that takes a pointer
-  it can write through, such as `App.viewModel must take *const App: it only reads`. The other
-  hooks take `*T`. `const` is shallow: it rules out a write to the app core's own fields, not
-  one through a pointer the app core holds
-  ([ADR 0062](../../docs/adr/0062-a-hook-that-only-reads-gets-a-const-app-core.md)).
+  The reading hooks, `state`, `prepare`, `viewModel`, `validate`, `doing`, `slice` and
+  `subject`, are called on a `*const T` and take `*const T` or `T`; `App.of` refuses one that
+  takes a pointer it can write through, such as `App.viewModel must take *const App: it only
+  reads`. The other hooks take `*T`. `const` is shallow: it rules out a write to the app core's
+  own fields, not one through a pointer the app core holds
+  ([ADR 0062](../../docs/adr/0062-a-hook-that-only-reads-gets-a-const-app-core.md)). So
+  `prepare` is a function of the model and the call: what a call changes when it starts, its
+  first `step` changes, which for a call that waits for one of its subject is when its turn
+  comes ([ADR 0079](../../docs/adr/0079-prepare-only-reads-and-a-call-changes-the-model-in-its-first-step.md)).
 - **What a call keeps.** An operation may name the type of what its calls keep between their
   steps, `keeps`, a struct whose every field has a default; `M.KeptOf(op)` is that type, `void`
   without one. A call starts with `.{}`. `step` gets the call as `StepCall(op)`, whose `kept` is

@@ -34,7 +34,7 @@ const Core = struct {
         return .{ .ok = true };
     }
 
-    pub fn prepare(_: *Core, _: Allocator, comptime op: M.Operation, _: R.Call(op)) R.Prepared(op) {
+    pub fn prepare(_: *const Core, _: Allocator, comptime op: M.Operation, _: R.Call(op)) R.Prepared(op) {
         return .{ .request = if (op == .@"Op.Save") .{ .note = "fix", .paths = &.{ "a.txt", "b.txt" } } else {} };
     }
 

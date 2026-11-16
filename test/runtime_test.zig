@@ -75,12 +75,11 @@ fn World(comptime M: type) type {
         subject_repo: []const u8 = "",
         /// The `n` of a result that has one.
         n: ?i64 = null,
-        /// "Op.A F" for each call `prepare` got, "Op.A -" for one that submits no form.
-        submitted: std.ArrayList([]const u8) = .empty,
-        /// "action {payload}" of the last call `prepare` got, "-" for one without an action.
-        action: []const u8 = "",
-
         pub const Spy = struct {
+            /// "Op.A F" for each call `prepare` got, "Op.A -" for one that submits no form.
+            submitted: std.ArrayList([]const u8) = .empty,
+            /// "action {payload}" of the last call `prepare` got, "-" for one without an action.
+            action: []const u8 = "",
             /// How often the live state was built.
             states: usize = 0,
             /// How often `validate` was asked.
@@ -109,10 +108,10 @@ fn World(comptime M: type) type {
             return out;
         }
 
-        pub fn prepare(w: *Self, _: Allocator, comptime op: M.Operation, call: R.Call(op)) R.Prepared(op) {
+        pub fn prepare(w: *const Self, _: Allocator, comptime op: M.Operation, call: R.Call(op)) R.Prepared(op) {
             const form = if (call.form) |f| @tagName(f) else "-";
-            must(w.submitted.append(w.a, must(w.a.print("{t} {s}", .{ op, form }))));
-            w.action = actionText(w.a, call.action);
+            must(w.seen.submitted.append(w.a, must(w.a.print("{t} {s}", .{ op, form }))));
+            w.seen.action = actionText(w.a, call.action);
             if (w.prepare_fails) |e| return .{ .fail = e };
             return .{ .request = if (M.OpRequestOf(op) == void) {} else .{ .op = @tagName(op) } };
         }
@@ -739,7 +738,7 @@ test "the call of a submit carries the form of its view, and no other call does"
     _ = s.hsend(.g, {}); // sent in a view without a form
     _ = s.hsend(.withParams, .{});
     _ = s.hsend(.submit, {});
-    try expectStrings(&.{ "Op.A -", "Op.A F" }, s.world.submitted.items);
+    try expectStrings(&.{ "Op.A -", "Op.A F" }, s.seen.submitted.items);
 }
 
 test "an action's then overrides the operation's" {
@@ -1618,11 +1617,11 @@ test "an action has one payload type, and a call holds the payload in the case o
     const save = try s.requested(s.send(.pick, .{ .n = 3 }));
     try expectEqual(.@"Op.Save", save.call.op);
     try expectEqual(3, save.call.payload.MaybeN.n.?);
-    try expectEqualStrings("pick {\"n\":3}", s.world.action);
+    try expectEqualStrings("pick {\"n\":3}", s.seen.action);
     _ = s.resolveOk(save.call.id, .@"Op.Save");
     _ = s.send(.home, {});
     _ = try s.requested(s.send(.save, {}));
-    try expectEqualStrings("save", s.world.action);
+    try expectEqualStrings("save", s.seen.action);
 }
 
 test "the hooks after prepare get the request of their call, and a driver reads it by its id" {
@@ -1685,11 +1684,11 @@ test "an operation that would wait for a taken slot fails with Busy before it is
     _ = s.rt.start();
     _ = s.rt.takeStarted();
     _ = try s.requested(s.send(.push, {})); // holds the slot
-    s.world.submitted.clearRetainingCapacity();
+    s.seen.submitted.clearRetainingCapacity();
     // Op.Check fails before its request, and its error route leads to the blocking Op.Save.
     s.world.prepare_fails = .{ .name = .Boom };
     const ev = try Reducers.shown(s.send(.retry, {}));
-    try expectStrings(&.{"Op.Check -"}, s.world.submitted.items); // Op.Save was not prepared
+    try expectStrings(&.{"Op.Check -"}, s.seen.submitted.items); // Op.Save was not prepared
     try expectEqualSlices(ev.stack, &.{ .Home, .Err });
     try expectEqual(.Busy, ev.@"error".?.name);
     try expectStrings(&.{"Op.Save Busy"}, s.world.applied.items); // not Op.Check: its own `prepare` failed

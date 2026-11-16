@@ -94,7 +94,7 @@ const Core = struct {
         return .{};
     }
 
-    pub fn prepare(_: *Core, _: Allocator, comptime op: g.Operation, call: Rt.Call(op)) Rt.Prepared(op) {
+    pub fn prepare(_: *const Core, _: Allocator, comptime op: g.Operation, call: Rt.Call(op)) Rt.Prepared(op) {
         // The fields of the action's payload, by name.
         var fields: g.Context = .{};
         uim.typed.merge(&fields, call.action);

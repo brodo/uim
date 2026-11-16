@@ -481,7 +481,7 @@ pub fn Runtime(comptime M: type) type {
             /// implementation as `*const anyopaque`.
             pub const VTable = struct {
                 state: *const fn (Allocator, *const anyopaque, []const Running) State,
-                prepare: *const fn (Allocator, *anyopaque, *const OpCall) Made,
+                prepare: *const fn (Allocator, *const anyopaque, *const OpCall) Made,
                 subject: *const fn (Allocator, *const anyopaque, *const OpCall, M.OpRequest) M.Subject,
                 step: *const fn (Allocator, *anyopaque, *Box, ?Ending) Asked,
                 applyError: *const fn (*anyopaque, *const OpCall, ?*const Box, OpError) void,
@@ -507,14 +507,15 @@ pub fn Runtime(comptime M: type) type {
             /// `M.ItemOf(list)`, `M.FieldsOf(form)` and `M.NotificationOf(kind)`,
             /// each `void` for one without a type. `running` are the calls
             /// in flight, as data with the latest progress of each; what each is doing is the
-            /// event's. The reading hooks, `state`, `viewModel`, `validate`, `doing`, `slice`
-            /// and `subject`, are called on a `*const` implementation and take `*const T` or
-            /// `T`: `of` refuses one that takes a pointer it can write through. What one
+            /// event's. The reading hooks, `state`, `prepare`, `viewModel`, `validate`, `doing`,
+            /// `slice` and `subject`, are called on a `*const` implementation and take `*const T`
+            /// or `T`: `of` refuses one that takes a pointer it can write through. What one
             /// allocates comes from its arena. The other hooks take `*T` and change the model.
             /// The implementation declares:
             /// - `state(arena, running) State`: the live state the conditions read.
             /// - `prepare(arena, comptime op, call: Call(op)) Prepared(op)`: the request of a
-            ///   call, made once from the model, or the error that fails it at once. It may be
+            ///   call, made once from the model, or the error that fails it at once. It changes
+            ///   nothing: what a call changes when it starts, its first `step` changes. It may be
             ///   left out if no operation has a request type; every call then has an empty one.
             /// - `step(arena, comptime op, call: StepCall(op), last: ?M.Last(op)) M.Next(op)`: the
             ///   reducer, which orders the steps of a call. `last` is null for the first step;
@@ -596,14 +597,14 @@ pub fn Runtime(comptime M: type) type {
                     fn stateHook(a: Allocator, p: *const anyopaque, in_flight: []const Running) State {
                         return reader(p).state(a, in_flight);
                     }
-                    fn prepare(a: Allocator, p: *anyopaque, call: *const OpCall) Made {
+                    fn prepare(a: Allocator, p: *const anyopaque, call: *const OpCall) Made {
                         if (comptime !has_operations) unreachable;
                         switch (call.op) {
                             inline else => |op| {
                                 const name = @tagName(op);
                                 if (comptime !@hasDecl(T, "prepare"))
                                     return .{ .request = @unionInit(M.OpRequest, name, {}) };
-                                const prepared: Prepared(op) = self(p).prepare(a, op, callOf(op, call, null));
+                                const prepared: Prepared(op) = reader(p).prepare(a, op, callOf(op, call, null));
                                 return switch (prepared) {
                                     .request => |made| .{ .request = @unionInit(M.OpRequest, name, made) },
                                     .fail => |err| .{ .fail = err },
@@ -1742,8 +1743,7 @@ pub fn Runtime(comptime M: type) type {
                 .id = rt.next_id,
             };
             const call = &box.request.call;
-            // The slot is taken: the call is not prepared, so the app core changes nothing for a
-            // request that is never made.
+            // The slot is taken: the call is not prepared, and fails with `Busy`.
             if (mode != .concurrent) if (rt.pending) |p| {
                 const cause = print(a, "waiting for {t}", .{p.request.call.op});
                 const busy_now: OpError = .{ .name = .Busy, .cause = cause };
@@ -2035,8 +2035,8 @@ pub fn Runtime(comptime M: type) type {
             rt.form = null;
         }
 
+        /// The request `prepare` makes of `call`. The model stays as it was.
         fn prepareCall(rt: *Self, a: Allocator, call: *const OpCall) Made {
-            defer rt.changed();
             return rt.app.vtable.prepare(a, rt.app.ptr, call);
         }
 

@@ -78,7 +78,7 @@ pub fn appCore(comptime T: type, comptime M: type) ?[]const u8 {
 
 /// The hooks that only read the model. The runtime calls them on a
 /// `*const` app core, so they take `*const T` or `T` by value.
-const reading_hooks = [_][]const u8{ "state", "viewModel", "validate", "doing", "slice", "subject" };
+const reading_hooks = [_][]const u8{ "state", "prepare", "viewModel", "validate", "doing", "slice", "subject" };
 
 /// Whether every case of the tagged union `U` is `void`.
 fn allVoid(comptime U: type) bool {

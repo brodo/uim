@@ -30,7 +30,7 @@ const Core = struct {
         return .{};
     }
 
-    pub fn prepare(_: *Core, _: Allocator, comptime op: g.Operation, call: Rt.Call(op)) Rt.Prepared(op) {
+    pub fn prepare(_: *const Core, _: Allocator, comptime op: g.Operation, call: Rt.Call(op)) Rt.Prepared(op) {
         var fields: g.Context = .{};
         uim.typed.merge(&fields, call.action);
         const n = fields.n;

@@ -501,6 +501,7 @@ test "a reading hook takes a const app core or one by value, and a hook that cha
     const M = uim.Compiled(machineOf(&.{run}, &.{.{ .name = .@"Op.Run", .then = .stay }}));
     const Const = struct {
         pub fn state(_: *const @This()) void {}
+        pub fn prepare(_: *const @This()) void {}
         pub fn viewModel(_: *const @This()) void {}
         pub fn validate(_: *const @This()) void {}
         pub fn doing(_: *const @This()) void {}
@@ -515,11 +516,12 @@ test "a reading hook takes a const app core or one by value, and a hook that cha
     };
     try std.testing.expectEqual(null, comptime uim.check.appCore(Const, M));
     try std.testing.expectEqual(null, comptime uim.check.appCore(Copied, M));
-    const hooks = .{ "state", "viewModel", "validate", "doing", "slice", "subject" };
+    const hooks = .{ "state", "prepare", "viewModel", "validate", "doing", "slice", "subject" };
     inline for (hooks) |hook| {
         const Writes = struct {
             const Self = @This();
             pub fn state(_: if (std.mem.eql(u8, hook, "state")) *Self else *const Self) void {}
+            pub fn prepare(_: if (std.mem.eql(u8, hook, "prepare")) *Self else *const Self) void {}
             pub fn viewModel(_: if (std.mem.eql(u8, hook, "viewModel")) *Self else *const Self) void {}
             pub fn validate(_: if (std.mem.eql(u8, hook, "validate")) *Self else *const Self) void {}
             pub fn doing(_: if (std.mem.eql(u8, hook, "doing")) *Self else *const Self) void {}
