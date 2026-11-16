@@ -768,3 +768,175 @@ test "a core that answers a prefix differently the second time" {
     try expect(short.steps.len != 0);
     try expect(short.steps[0].step == .start);
 }
+
+/// The app core and the world of `machines.locks`, with a world that behaves
+/// by its seed: the gate is open or shut from the start, and the vault opens
+/// or jams by a generator the seed starts. One that is `unseeded` starts its
+/// generator from how many worlds began before it, not from the seed.
+const Seeded = struct {
+    const L = machines.locks.M;
+    const S = sim.Simulation(L);
+    const Rt = S.Rt;
+
+    runtime: *Rt,
+    world: S.World,
+    notes: *Notes,
+    unseeded: bool,
+    /// The vault may open this often; null for as often as it likes.
+    limit: ?u32,
+    prng: std.Random.DefaultPrng = .init(0),
+    ok: bool = true,
+    opened: u32 = 0,
+
+    /// What the worlds of a maker did.
+    const Notes = struct {
+        /// How many began, and how many of them with the gate shut.
+        begun: u64 = 0,
+        shut: u64 = 0,
+        /// How often the vault of the last one opened.
+        opened: u32 = 0,
+    };
+
+    pub fn destroy(l: *Seeded) void {
+        l.runtime.destroy();
+        gpa.destroy(l);
+    }
+
+    pub fn state(l: *const Seeded, _: Allocator, _: []const Rt.Running) L.State {
+        return .{ .ok = l.ok };
+    }
+
+    pub fn step(
+        _: *Seeded,
+        _: Allocator,
+        comptime op: L.Operation,
+        _: Rt.StepCall(op),
+        last: ?L.Last(op),
+    ) L.Next(op) {
+        const l = last orelse return .{ .Open = {} };
+        return switch (l.Open) {
+            .result => .done,
+            .failure => |err| .{ .fail = err },
+        };
+    }
+
+    pub fn begin(l: *Seeded, seed: u64) !void {
+        l.prng = .init(if (l.unseeded) l.notes.begun else seed);
+        l.ok = l.prng.random().boolean();
+        l.notes.begun += 1;
+        l.notes.shut += @intFromBool(!l.ok);
+        l.notes.opened = 0;
+    }
+
+    pub fn execute(l: *Seeded, _: Allocator, comptime effect: L.Effect, job: *S.Job) !L.ResultOf(effect) {
+        if (l.prng.random().boolean()) return job.fail(.Rarely, "the lock jammed");
+        l.opened += 1;
+        l.notes.opened = l.opened;
+    }
+
+    pub fn check(l: *Seeded, _: *const S.Simulator, _: *const Rt.Shown, problems: *sim.Problems) !void {
+        if (l.limit) |limit| if (l.opened > limit) try problems.add("the vault opened more than {d} times", .{limit});
+    }
+
+    const Make = struct {
+        notes: *Notes,
+        unseeded: bool = false,
+        limit: ?u32 = null,
+
+        pub fn make(mk: *const Make) !*Seeded {
+            const l = try gpa.create(Seeded);
+            l.* = .{
+                .runtime = undefined,
+                .world = .of(l),
+                .notes = mk.notes,
+                .unseeded = mk.unseeded,
+                .limit = mk.limit,
+            };
+            l.runtime = Rt.create(gpa, .of(l));
+            return l;
+        }
+    };
+};
+
+test "a world that behaves by its seed takes the same course when the seed runs again" {
+    const S = Seeded.S;
+    var notes: Seeded.Notes = .{};
+    const mk: Seeded.Make = .{ .notes = &notes };
+    for (0..20) |seed| if (try S.simulate(gpa, &mk, seed, 60)) |v| {
+        defer v.deinit();
+        std.debug.print("{f}\n", .{v});
+        return error.TestUnexpectedViolation;
+    };
+    // Each seed ran twice, and the seeds don't agree on how the world starts.
+    try expectEqual(40, notes.begun);
+    try expect(notes.shut != 0 and notes.shut != notes.begun);
+    try expectEqual(0, notes.shut % 2);
+}
+
+test "the prefixes of an exploration carry the seed of their world" {
+    const S = Seeded.S;
+    var notes: Seeded.Notes = .{};
+    const mk: Seeded.Make = .{ .notes = &notes };
+    const found = try S.explore(gpa, &mk, 1, .{ .rounds = 600, .messages = 40, .starts = 4 });
+    defer found.deinit();
+    try expect(found.violation == null);
+    // Rounds started from nothing with more than one seed: the gate was open in some and shut in others.
+    const coverage = found.coverage;
+    try expect(coverage.has(.{ .case = .{ .route = .Gate, .case = 0 } }));
+    try expect(coverage.has(.{ .otherwise = .Gate }));
+    try expect(coverage.has(.{ .result = .Open }));
+    try expect(coverage.has(.{ .failed = .Open }));
+
+    // A prefix replays to its point: the world starts as it did, and draws what it drew.
+    for (coverage.reached) |r| switch (r.point) {
+        .otherwise => {
+            notes = .{};
+            try expect(try S.replay(gpa, &mk, r.prefix, 0) == null);
+            try expectEqual(1, notes.shut);
+        },
+        .result => {
+            notes = .{};
+            try expect(try S.replay(gpa, &mk, r.prefix, 0) == null);
+            try expect(notes.opened != 0);
+        },
+        else => {},
+    };
+}
+
+test "a violation of a world that behaves by its seed violates again when its steps are replayed" {
+    const S = Seeded.S;
+    var notes: Seeded.Notes = .{};
+    const mk: Seeded.Make = .{ .notes = &notes, .limit = 0 };
+    const found = try S.explore(gpa, &mk, 1, .{ .rounds = 600, .messages = 40, .starts = 4 });
+    const v = found.violation orelse {
+        found.deinit();
+        return error.TestExpectedViolation;
+    };
+    found.coverage.deinit();
+    try expectEqualStrings("the vault opened more than 0 times", v.problem);
+    const seed = v.steps[0].step.start;
+
+    const again = (try S.replay(gpa, &mk, v.steps, v.seed)) orelse {
+        v.deinit();
+        return error.TestExpectedViolation;
+    };
+    defer again.deinit();
+    try expectEqualStrings(v.problem, again.problem);
+    try expectEqual(v.steps.len, again.steps.len);
+
+    // The shorter session starts the world with the same seed.
+    const short = try S.shrink(gpa, &mk, v, 400);
+    defer short.deinit();
+    try expectEqualStrings("the vault opened more than 0 times", short.problem);
+    try expectEqual(seed, short.steps[0].step.start);
+}
+
+test "a world that draws from elsewhere than its seed replays a prefix differently" {
+    const S = Seeded.S;
+    var notes: Seeded.Notes = .{};
+    const mk: Seeded.Make = .{ .notes = &notes, .unseeded = true };
+    const found = try S.explore(gpa, &mk, 1, .{ .rounds = 600, .messages = 40, .starts = 4 });
+    defer found.deinit();
+    const v = found.violation orelse return error.TestExpectedViolation;
+    try expectContains(v.problem, "two runs of the same seed differ");
+}

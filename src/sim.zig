@@ -20,7 +20,9 @@
 //! `Violation` therefore names the seed and the messages that led to it, and
 //! running that seed again reproduces it. Each message is also kept as a step
 //! that can be replayed without the seed, so `shrink` can drop the steps that
-//! don't matter and report a short sequence that still violates.
+//! don't matter and report a short sequence that still violates. A world that
+//! behaves randomly gets a seed of its own with the `start` step (`begin`),
+//! which the step keeps, so a replay gives it the same one.
 //!
 //!     const S = uim.sim.Simulation(machine);
 //!     if (try S.simulate(gpa, &maker, 7, 300)) |found| {
@@ -37,7 +39,8 @@
 //! sent. The runtime's `probe` tells it the routes, the error routes and the
 //! calls that ended. The steps up to the message that first reached a point
 //! are its prefix. Each round replays a prefix on a fresh core, chosen by
-//! weight, and goes on with random messages that prefer what was never done;
+//! weight, or now and then starts from nothing with a new seed for the world,
+//! and goes on with random messages that prefer what was never done;
 //! a prefix that replays differently is a violation. `explore` returns the
 //! violation, if any, and a `Coverage`: the points reached, each with its
 //! prefix, and those not reached.
@@ -146,7 +149,9 @@ pub fn Simulation(comptime M: type) type {
 
         /// One message in a form that can be replayed.
         pub const Step = union(enum) {
-            start,
+            /// The session starts. The seed is the world's: its `begin` gets
+            /// it, and a replayed start hands over the recorded one.
+            start: u64,
             send: struct { action: M.Action, payload: M.Payload },
             edit: Maybe(M.Fields, has_forms),
             misuse: struct { kind: Misuse, action: M.Action, payload: M.Payload },
@@ -461,8 +466,8 @@ pub fn Simulation(comptime M: type) type {
         };
 
         /// What the simulator needs to know about a project: its executor,
-        /// the values a user could pick, how the world changes from outside,
-        /// and the project's own invariants. Build one with `World.of(&impl)`.
+        /// the values a user could pick, the seed of what it does at random,
+        /// how the world changes from outside, and the project's own invariants. Build one with `World.of(&impl)`.
         /// These hooks may fail, unlike those of the app core: an error other
         /// than `OutOfMemory` is a violation, except in `execute`, where it
         /// is the error `Internal` of the request.
@@ -473,6 +478,7 @@ pub fn Simulation(comptime M: type) type {
             pub const VTable = struct {
                 execute: *const fn (Allocator, *anyopaque, *const Request) anyerror!Outcome,
                 candidates: *const fn (Allocator, *anyopaque, Place, []const u8, *const Shown) anyerror!?Candidates,
+                begin: *const fn (*anyopaque, u64) anyerror!void,
                 disturb: *const fn (Allocator, *anyopaque, std.Random) anyerror!?M.Notification,
                 fail: *const fn (Allocator, *anyopaque, *const Request, M.Error) anyerror!?OpError,
                 check: *const fn (*anyopaque, *const Simulator, *const Shown, *Problems) anyerror!void,
@@ -498,8 +504,16 @@ pub fn Simulation(comptime M: type) type {
             ///   `path` of a payload. Empty if there are none right now (the action or the edit
             ///   is then skipped); null if the field means nothing special there (the simulator
             ///   then makes a value up from the type). Default: null.
+            /// - `begin(seed) !void`: the session starts, before the runtime does. `seed` is the
+            ///   world's own: a world that behaves randomly seeds its generator with it and
+            ///   draws from that for the state it starts in and in `execute`, and from nothing
+            ///   else, so the steps of a session replay to the same course. `candidates`, and a
+            ///   `fail` that returns null, run while a message is chosen and not when its step
+            ///   is replayed: what they do at random they work out from the seed, without
+            ///   moving a generator on. Default: nothing.
             /// - `disturb(arena, random) !?M.Notification`: changes the world outside the app and
-            ///   returns what to notify the core with. Default: null.
+            ///   returns what to notify the core with. `random` is the step's own, not the
+            ///   world's. Default: null.
             /// - `check(sim, shown, problems) !void`: the project's invariants. `sim.quiet()` is
             ///   true when no request is in flight.
             pub fn of(impl: anytype) World {
@@ -543,6 +557,9 @@ pub fn Simulation(comptime M: type) type {
                     ) anyerror!?Candidates {
                         return if (@hasDecl(T, "candidates")) self(p).candidates(a, place, field, shown) else null;
                     }
+                    fn begin(p: *anyopaque, seed: u64) anyerror!void {
+                        if (@hasDecl(T, "begin")) return self(p).begin(seed);
+                    }
                     fn disturb(a: Allocator, p: *anyopaque, random: std.Random) anyerror!?M.Notification {
                         return if (@hasDecl(T, "disturb")) self(p).disturb(a, random) else null;
                     }
@@ -573,6 +590,7 @@ pub fn Simulation(comptime M: type) type {
                     const vtable: VTable = .{
                         .execute = execute,
                         .candidates = candidates,
+                        .begin = begin,
                         .disturb = disturb,
                         .fail = fail,
                         .check = check,
@@ -678,7 +696,7 @@ pub fn Simulation(comptime M: type) type {
             }
 
             fn runInner(sim: *Simulator, steps: usize) Err!void {
-                _ = try sim.runStep(.start);
+                _ = try sim.runStep(sim.firstStep());
                 try sim.randomMessages(steps);
                 try sim.settle();
             }
@@ -699,7 +717,7 @@ pub fn Simulation(comptime M: type) type {
             fn roundInner(sim: *Simulator, prefix: ?[]const Recorded, target: ?usize, messages: usize) Err!void {
                 const differ = "two runs of the same seed differ at message {d}: ";
                 const steps = prefix orelse {
-                    _ = try sim.runStep(.start);
+                    _ = try sim.runStep(sim.firstStep());
                     return sim.continueRound(messages);
                 };
                 for (steps, 1..) |recorded, n| {
@@ -719,6 +737,11 @@ pub fn Simulation(comptime M: type) type {
             fn continueRound(sim: *Simulator, messages: usize) Err!void {
                 try sim.randomMessages(messages);
                 try sim.settle();
+            }
+
+            /// The start of a session that replays none, with a seed for the world.
+            fn firstStep(sim: *Simulator) Step {
+                return .{ .start = sim.random().int(u64) };
             }
 
             /// No message runs: what happens now is not counted as a point.
@@ -1206,7 +1229,7 @@ pub fn Simulation(comptime M: type) type {
 
             fn runStep(sim: *Simulator, step: Step) Err!bool {
                 return switch (step) {
-                    .start => sim.start(),
+                    .start => |seed| sim.start(seed),
                     .send => |s| sim.send(s.action, s.payload),
                     .edit => |fields| if (has_forms) sim.edit(fields) else false,
                     .misuse => |s| sim.misuse(s.kind, s.action, s.payload),
@@ -1219,8 +1242,9 @@ pub fn Simulation(comptime M: type) type {
                 };
             }
 
-            fn start(sim: *Simulator) Err!bool {
-                try sim.begin(.start);
+            fn start(sim: *Simulator, seed: u64) Err!bool {
+                sim.world.vtable.begin(sim.world.ptr, seed) catch |e| return sim.hookFailed("begin", e);
+                try sim.begin(.{ .start = seed });
                 try sim.did("start", try sim.drive(sim.rt.start()), true);
                 return true;
             }
@@ -1742,6 +1766,9 @@ pub fn Simulation(comptime M: type) type {
             rounds: usize,
             /// How many random messages a round sends after its prefix.
             messages: usize,
+            /// One round in this many starts from nothing, as the first does,
+            /// with a seed for the world of its own; 0 for the first alone.
+            starts: usize = 16,
         };
 
         /// The points an exploration reached, each with its prefix, and those it did not.
@@ -1970,8 +1997,10 @@ pub fn Simulation(comptime M: type) type {
         /// with the invariants checked after every message. A message that
         /// reaches a point first, or in fewer steps than its prefix, makes the
         /// steps up to it the point's prefix. The first round starts from
-        /// nothing. `seed` drives every choice, so the same seed and budget
-        /// give the same rounds and the same result.
+        /// nothing, and so does one in `budget.starts`, each with a seed for
+        /// the world of its own, which its prefixes carry. `seed` drives
+        /// every choice, so the same seed and budget give the same rounds and
+        /// the same result.
         pub fn explore(gpa: Allocator, maker: anytype, seed: u64, budget: Budget) !Explored {
             var ex: Explorer = try .init(gpa);
             defer ex.deinit();
@@ -1982,7 +2011,8 @@ pub fn Simulation(comptime M: type) type {
             errdefer if (violation) |v| v.deinit();
             while (rounds < budget.rounds and ex.count() < points.len) {
                 rounds += 1;
-                const chosen = if (rounds == 1) null else ex.choose(r);
+                const from_nothing = budget.starts != 0 and (rounds - 1) % budget.starts == 0;
+                const chosen = if (rounds == 1 or from_nothing) null else ex.choose(r);
                 const core = try maker.make();
                 defer core.destroy();
                 var sim: Simulator = .init(gpa, core.runtime, core.world, r.int(u64), .{});

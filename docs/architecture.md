@@ -269,6 +269,14 @@ while a context menu is open.
 - **One seed.** Every choice comes from one seeded random generator and the core is
   deterministic, so running a seed again reproduces its violation. Each seed runs twice and both
   runs must take the same course.
+- **A world that behaves at random.** The `start` step holds a seed for the world, drawn from
+  the generator, and the world's optional `begin(seed)` hook gets it before the runtime starts
+  ([ADR 0070](../../docs/adr/0070-the-start-of-a-session-carries-the-seed-of-its-world.md)). The
+  world seeds its own generator with it and draws from that for the state it starts in and in
+  `execute`, and from nothing else. `candidates`, and a `fail` that returns null, run while a
+  message is chosen and not when its step is replayed, so what they do at random they work out
+  from the seed. `disturb` gets the generator of its own step. A replayed `start` hands over
+  the seed it recorded.
 - **Shrinking.** Each message is also kept as a step that can be replayed without the seed. A
   violation is reported with the shortest sequence of steps the simulator finds that still
   violates: it replays the steps with chunks left out, then single ones (`shrink`).
@@ -294,7 +302,9 @@ from where earlier sessions reached something new, and says what no session reac
   never sent in that view, less each time its round reached nothing new. After it, the actions never sent in their
   view come first, and an effect that never ended with an error, or never with one an error
   route names, is held and failed with such an error. `budget.rounds` bounds the rounds; the
-  exploration ends before when every point is reached.
+  exploration ends before when every point is reached. The first round starts from nothing,
+  and so does one in `budget.starts`, with a new seed for the world: a prefix carries the seed
+  of the round it comes from, so the corpus holds worlds of several seeds.
 - **Determinism.** Every step of a prefix applies when it is replayed, and its last message
   reaches its point again; anything else is a violation, as two runs of a seed that differ are.
   The seed drives the choice of prefixes and every message after them, so one seed and budget
