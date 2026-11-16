@@ -5,8 +5,9 @@
 //! struct for every type a value of the ABI has, and typed `static inline`
 //! functions over the exported ones: one that reads each value of an event,
 //! an effect or a window as its struct, and one that sends each action, edits
-//! each field of a form, reads the error and the hint of a field, resolves
-//! each effect, sends each notification and names each id. `uim-gen` is a
+//! each field of a form, reads the error and the hint of a field, reports
+//! the progress of each effect that has a progress type, resolves each
+//! effect, sends each notification and names each id. `uim-gen` is a
 //! program built around `write` for one machine.
 //!
 //! The types are read from the Zig types of the machine (cabi.zig says how
@@ -225,14 +226,15 @@ const intro =
     \\ * functions at the end read and pass each as its struct: $p_shown_<View>,
     \\ * $p_params_<View>, $p_form_<Form>, $p_effect_<Effect>,
     \\ * $p_progress_<Effect>, $p_progress_as_<Type>, $p_items_<list>,
-    \\ * $p_send_<action>, $p_edit_<Form>_<field>, $p_resolve_<Effect> and
-    \\ * $p_notify_<kind>. Each reads NULL for a value of another view, effect,
+    \\ * $p_send_<action>, $p_edit_<Form>_<field>, $p_report_<Effect>,
+    \\ * $p_resolve_<Effect> and $p_notify_<kind>. Each reads NULL for a value of another view, effect,
     \\ * form or list; $p_progress_as_<Type> reads the progress of every effect
     \\ * that reports the type, and NULL for that of another.
     \\ *
     \\ * An operation runs as a call, whose steps the core orders: each is one
-    \\ * effect. A shell effect is a step of the call `request_id`, which the
-    \\ * shell resolves under that id; the next step, if any, comes as an
+    \\ * effect. A shell effect is a step of the call `request_id`, whose
+    \\ * progress the shell reports and which it resolves under that id; the
+    \\ * next step, if any, comes as an
     \\ * effect of its own.
     \\ * $p_<Form>_error and $p_<Form>_hint read the text of a field of a form,
     \\ * named by the enum $p_<Form>_field.
@@ -492,6 +494,16 @@ fn typedFunctions(comptime M: type, h: Header) Writer.Error!void {
                 "static inline void $p_resolve_" ++ name ++ "($p_core *core, uint64_t request_id) {\n" ++
                 "    $p_outcome outcome = {NULL, NULL};\n" ++
                 "    $p_resolve(core, request_id, $P_EFFECT_" ++ name ++ ", &outcome);\n}\n\n",
+        );
+        if (e.progress != null) if (comptime pointer(S, e.progress)) |P| try h.fixed(
+            "/* Reports progress of an effect " ++ @tagName(e.name) ++ " with its progress type. */\n" ++
+                "static inline void $p_report_" ++ name ++
+                "($p_core *core, uint64_t request_id, const " ++ P ++ " *data) {\n" ++
+                "    $p_progress(core, request_id, $P_EFFECT_" ++ name ++ ", data);\n}\n\n",
+        ) else try h.fixed(
+            "/* Reports progress of an effect " ++ @tagName(e.name) ++ ", whose progress type has no fields. */\n" ++
+                "static inline void $p_report_" ++ name ++ "($p_core *core, uint64_t request_id) {\n" ++
+                "    $p_progress(core, request_id, $P_EFFECT_" ++ name ++ ", NULL);\n}\n\n",
         );
     }
     inline for (d.notifications) |n| {
@@ -829,6 +841,7 @@ fn checkNames(comptime M: type, comptime types: Types) void {
         if (pointer(S, e.request) != null) lower.add("effect_" ++ ident(@tagName(e.name)), of);
         if (pointer(S, e.progress) != null) lower.add("progress_" ++ ident(@tagName(e.name)), of);
         lower.add("resolve_" ++ ident(@tagName(e.name)), of);
+        if (e.progress != null) lower.add("report_" ++ ident(@tagName(e.name)), of);
     }
     for (progressTypes(S, d)) |T| lower.add("progress_as_" ++ cName(S, T), "the progress type " ++ @typeName(T));
     if (pointer(S, d.subject) != null) lower.add("effect_subject", "the subject");
@@ -1052,7 +1065,7 @@ const fixed_types =
     \\typedef void (*$p_event_fn)(void *ctx, const $p_event *event);
     \\
     \\/* Receives a shell effect to run, on the core thread. The shell reports
-    \\ * the outcome with $p_resolve. */
+    \\ * progress with $p_progress and the outcome with $p_resolve. */
     \\typedef void (*$p_effect_fn)(void *ctx, const $p_effect *effect);
     \\
     \\
@@ -1077,6 +1090,11 @@ const fixed_functions =
     \\void $p_send($p_core *core, uint64_t revision, $p_action_id action, const void *payload);
     \\/* `form` says what `fields` points to. */
     \\void $p_edit($p_core *core, uint64_t revision, $p_form_id form, const void *fields);
+    \\/* Reports progress of a shell effect, as an executor does. `effect_id` is
+    \\ * the one of the effect, and says what `data` points to: its progress
+    \\ * type. $p_report_<Effect> passes both. Progress for a call that ended is
+    \\ * dropped. */
+    \\void $p_progress($p_core *core, uint64_t request_id, $p_effect_id effect_id, const void *data);
     \\/* `effect_id` is the one of the effect. $p_resolve_<Effect> passes it. */
     \\void $p_resolve($p_core *core, uint64_t request_id, $p_effect_id effect_id, const $p_outcome *outcome);
     \\/* Fails an effect with an error that carries no data, and `cause`, NULL

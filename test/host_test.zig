@@ -960,6 +960,53 @@ test "the C ABI: a session through the exported functions" {
     try expectEqualStrings("{\"type\":\"finished\"}", try recorder.next("finished"));
 }
 
+test "the C ABI: a shell reports the progress of its effect, which reaches the app core" {
+    const gpa = std.testing.allocator;
+    var recorder: Recorder = .{ .gpa = gpa, .io = std.testing.io };
+    defer recorder.deinit();
+    const core = C.create(null).?;
+    defer C.destroy(core);
+    C.start(core, cEvent, cEffect, &recorder);
+    _ = try recorder.next("shown");
+
+    // Push has no route in this project: the shell runs it.
+    C.send(core, 1, act(.push), null);
+    const push = try recorder.effect(0);
+    try expectEqualStrings("Push", push.effect);
+    _ = try recorder.next("\"op\":\"Op.Push\"");
+    C.progress(core, push.id, effectId("Push"), &Held(types.Step){ .n = 5 });
+    _ = try recorder.next("\"progress\":5");
+    C.progress(core, push.id, effectId("Push"), &Held(types.Step){ .n = 2 });
+    _ = try recorder.next("\"progress\":7");
+
+    const refused = [_]struct { u32, abi.Shaped, []const u8 }{
+        .{ 99, null, "\"reason\":\"unreadable\",\"detail\":\"the machine has no such effect\"" },
+        .{ effectId("Push"), null, "\"reason\":\"unreadable\",\"detail\":\"the Step is NULL\"" },
+        // Copy has no progress type: its case is of another effect all the same.
+        .{
+            effectId("Copy"),
+            null,
+            "\"reason\":\"wrong_payload\",\"detail\":\"the data is that of Copy, not of Push\"",
+        },
+    };
+    for (refused) |case| {
+        C.progress(core, push.id, case[0], case[1]);
+        const rejected = try recorder.next("rejected");
+        var buf: [64]u8 = undefined;
+        try expectContains(rejected, try std.fmt.bufPrint(&buf, "\"action\":\"progress:{d}\"", .{push.id}));
+        try expectContains(rejected, case[2]);
+    }
+
+    C.resolve(core, push.id, effectId("Push"), &.{ .result = &numbered(1) });
+    _ = try recorder.next("\"last\":[\"Op.Push ok 1\"]");
+    // Late: the call ended, so its progress is dropped.
+    const before = recorder.count();
+    C.progress(core, push.id, effectId("Push"), &Held(types.Step){ .n = 1 });
+    C.send(core, 1, act(.quit), null);
+    _ = try recorder.next("finished");
+    try expectEqual(before + 1, recorder.count());
+}
+
 test "the C ABI: destroying a null core does nothing" {
     C.destroy(null);
 }

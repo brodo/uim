@@ -380,7 +380,8 @@ The runtime and the app core aren't thread-safe. A single **core thread** owns t
 one message at a time from its **mailbox**:
 
 - `send(action, payload)`, `edit(form, fields)`: Shells, on their UI threads
-- `resolve(id, outcome)` for shell effects: Shells, once a platform effect is done
+- `resolve(id, outcome)`, `progress(id, data)` for shell effects: Shells, once a platform effect
+  is done, and while it runs
 - `resolve(id, outcome)`, `progress(id, data)`: Core executors, on worker threads
 - `start_task(name)`: Timers owned by the host, e.g. every few minutes for `AutoSync`
 - `notify(kind, data)`: A file watcher, or a shell telling the core the app became active again
@@ -439,7 +440,9 @@ timers and two callbacks, and it has one function per message of §6.2.
   `OpError.of(err, cause)` builds the failure, for the job of a host and that of the simulator
   alike (ADR 0057).
 - **Shell effects.** An effect without a route goes to the effect callback. The shell reports
-  its outcome with `resolve`, under the id of the call.
+  its outcome with `resolve`, and its progress with `progress`, under the id of the call. A
+  shell's progress takes the way an executor's does, so it reaches the app core's `on_progress`
+  and the call's entry in `running` alike.
 - **Timers.** A timer names a task and an interval. The host starts the task at each interval; a
   task that can't start then is skipped without an event.
 - **Events.** Each message ends in at most one event for the callback: `shown`, `rejected`,
@@ -571,6 +574,9 @@ void      app_start(app_core *, app_event_fn on_event, app_effect_fn on_effect, 
 // `action` says what `payload` points to: an action has one payload type.
 void app_send  (app_core *, uint64_t revision, app_action_id action, const void *payload);
 void app_edit  (app_core *, uint64_t revision, app_form_id form, const void *fields);
+// Progress of a shell effect; `effect_id` is the one of the effect and says what `data` points to:
+// its progress type.
+void app_progress(app_core *, uint64_t request_id, app_effect_id effect_id, const void *data);
 // `effect_id` is the one of the effect; it says what `outcome->result` points to.
 void app_resolve(app_core *, uint64_t request_id, app_effect_id effect_id, const app_outcome *outcome);
 // Fails a shell effect with an error without data; `cause` may be NULL.
@@ -627,6 +633,7 @@ static inline void app_send_notes_item_select(app_core *, uint64_t revision, con
 static inline void app_edit_RenameNote_title(app_core *, uint64_t revision, const char *value);
 static inline const char *app_RenameNote_error(const app_form *form, app_RenameNote_field field);
 static inline const char *app_RenameNote_hint(const app_form *form, app_RenameNote_field field);
+static inline void app_report_Notes_Download(app_core *, uint64_t request_id, const app_Percent *data);
 static inline void app_resolve_Clipboard_Copy(app_core *, uint64_t request_id);  /* no result */
 static inline void app_notify_watcher(app_core *, const app_NotebookStatus *data);
 static inline const char *app_view_name(app_view_id id);   /* and one per kind of id, for logging */
@@ -682,7 +689,9 @@ static inline const char *app_SortOrder_text(app_SortOrder value);  /* NULL for 
   ([ADR 0068](../../docs/adr/0068-the-header-reads-the-progress-of-a-call-by-its-type-too.md)).
   And they pass each as its struct: one
   `app_send_<action>` per action, with the action's payload or without one (ADR 0050),
-  `app_edit_<Form>_<field>` with one field's value, `app_resolve_<Effect>` with a result, or
+  `app_edit_<Form>_<field>` with one field's value, `app_report_<Effect>` with the progress
+  data, one per effect with a progress type (without data for a struct without fields),
+  `app_resolve_<Effect>` with a result, or
   without one for an effect that has none, and `app_notify_<kind>` with the data (ADR 0046).
   `app_fail` fails an effect
   with an error that carries no data; a shell builds no `app_outcome` but for an error with
@@ -702,7 +711,8 @@ static inline const char *app_SortOrder_text(app_SortOrder value);  /* NULL for 
   type than the action's (ADR 0057). An effect resolved with an unknown `effect_id`, with the id
   of another effect than the one in flight, without an outcome, with an `error_id` that isn't
   the one of the error's name, or with a result or data the core can't read fails as
-  `Internal`.
+  `Internal`. Progress with an unknown `effect_id` or data the core can't read is `rejected` as
+  `unreadable`, and progress of another effect than the one in flight as `wrong_payload`.
 - **Structs from types.** Every struct a value of the ABI has gets a C struct, built from the
   Zig type:
   - a field is a field of the C struct, in the order of the type; a struct is held by value
@@ -866,10 +876,11 @@ It says what the machine does while its call runs, whatever steps the call takes
 
 ### 7.2 Progress and cancelling
 
-- **Progress.** An executor reports progress for the effect a call waits for with
-  `progress(id, data)`, the data of that effect. The runtime keeps the latest data of each call's
-  effect in `running`, and the app core's `onProgress` hook hears of each report. A shell reads
-  it from the call's entry in the event, the same for every view, by its effect or by its type
+- **Progress.** An executor, or the shell that runs an effect (`app_progress`), reports progress
+  for the effect a call waits for with `progress(id, data)`, the data of that effect. The
+  runtime keeps the latest data of each call's effect in `running`, and the app core's
+  `onProgress` hook hears of each report. A shell reads it from the call's entry in the event,
+  the same for every view, by its effect or by its type
   (section 6.5); a view model may read it from the `running` it is handed, for what only its
   view shows of a call (ADR 0064, ADR 0068).
 - **Cancelling.** Operations marked `cancellable` in the machine can be cancelled with

@@ -736,6 +736,7 @@ fn describeEvent(w: *Io.Writer, event: *const h.t_event) Io.Writer.Error!void {
                     const phase = if (gauge.has_phase != 0) std.mem.span(gauge.phase) else "-";
                     try w.print("[{d} {s}]", .{ gauge.done, phase });
                 }
+                if (@as(?*const h.t_Speed, h.t_progress_as_Speed(r))) |speed| try w.print("[speed {d}]", .{speed.*});
             } else try w.writeAll("-");
             try w.writeAll(" params=");
             if (@as(?*const h.t_Path, h.t_params_Detail(event))) |params| {
@@ -778,6 +779,7 @@ fn describeEvent(w: *Io.Writer, event: *const h.t_event) Io.Writer.Error!void {
                     try w.print("notify:{s}", .{h.t_notification_name(@intCast(r.id))})
                 else
                     try w.writeAll("notify"),
+                h.T_MESSAGE_PROGRESS => try w.print("progress:{d}", .{r.id}),
                 else => try w.print("message {d}", .{r.message}),
             }
             const reason: uim.runtime.RejectedReason = @fromBackingInt(r.reason);
@@ -1145,6 +1147,92 @@ test "a session through the C header: structs in, structs out" {
     try expectEqualStrings("finished", try log.next());
 }
 
+test "a shell reports the progress of its effect through the C header, as an executor does" {
+    const gpa = std.testing.allocator;
+    var log: Log = .{ .gpa = gpa, .io = std.testing.io };
+    defer log.deinit();
+    const setup: h.t_settings = .{ .label = "progress", .has_limit = 0, .limit = 0 };
+    const core = h.t_create(&setup).?;
+    defer h.t_destroy(core);
+    h.t_start(core, Log.onEvent, Log.onEffect, &log);
+    try expectEqualStrings("shown Home revision=1 blocking=- params=NULL model=null", try log.next());
+
+    h.t_send_copy(core, 1);
+    try expectEqualStrings("effect Fs.Copy subject=NULL NULL", try log.next());
+    try expectEqualStrings(
+        "shown Home revision=1 blocking=Op.Copy(doing Op.Copy, Fs.Copy) params=NULL model=null",
+        try log.next(),
+    );
+    const copy = log.request;
+    // The progress comes with the call's entry in the event, as the struct of the effect's progress type.
+    // It is copied before the call returns.
+    const phase = try gpa.dupeSentinel(u8, "copying", 0);
+    h.t_report_Fs_Copy(core, copy, &h.t_Gauge{ .done = 2, .has_phase = 1, .phase = phase.ptr });
+    @memset(phase, 'x');
+    gpa.free(phase);
+    try expectEqualStrings(
+        "shown Home revision=1 blocking=Op.Copy(doing Op.Copy, Fs.Copy)[2 copying] params=NULL model=null",
+        try log.next(),
+    );
+    // The latest report replaces the one before.
+    h.t_progress(core, copy, h.T_EFFECT_Fs_Copy, &h.t_Gauge{ .done = 3, .has_phase = 0, .phase = null });
+    try expectEqualStrings(
+        "shown Home revision=1 blocking=Op.Copy(doing Op.Copy, Fs.Copy)[3 -] params=NULL model=null",
+        try log.next(),
+    );
+
+    // What can't be read, and the progress of an effect the call doesn't wait for, refuse the message.
+    const refused = [_]struct { effect: h.t_effect_id, data: ?*const anyopaque, detail: []const u8 }{
+        .{ .effect = 99, .data = null, .detail = "unreadable: the machine has no such effect" },
+        .{ .effect = h.T_EFFECT_Fs_Copy, .data = null, .detail = "unreadable: the Gauge is NULL" },
+        .{
+            .effect = h.T_EFFECT_Fs_Copy,
+            .data = &h.t_Gauge{ .done = 1, .has_phase = 1, .phase = "\xff" },
+            .detail = "unreadable: Gauge.phase is not UTF-8",
+        },
+        .{
+            .effect = h.T_EFFECT_Fs_Pick,
+            .data = &@as(h.t_Speed, h.T_Speed_fast),
+            .detail = "wrong_payload: the data is that of Fs.Pick, not of Fs.Copy",
+        },
+        .{
+            .effect = h.T_EFFECT_Fs_Pick,
+            .data = &@as(h.t_Speed, 7),
+            .detail = "unreadable: Speed is not a case of Speed",
+        },
+    };
+    for (refused) |case| {
+        h.t_progress(core, copy, case.effect, case.data);
+        const line = try log.next();
+        const expected = try gpa.print("rejected progress:{d}: {s}", .{ copy, case.detail });
+        defer gpa.free(expected);
+        try expectEqualStrings(expected, line);
+    }
+
+    h.t_resolve_Fs_Copy(core, copy);
+    try expect(std.mem.startsWith(u8, try log.next(), "shown Home revision=1 blocking=- "));
+    // Progress for a call that ended is an ordinary race, and dropped.
+    h.t_report_Fs_Copy(core, copy, &h.t_Gauge{ .done = 4, .has_phase = 0, .phase = null });
+
+    // A progress type that is an enum is passed as its uint32_t.
+    var pick: h.t_Pick = std.mem.zeroes(h.t_Pick);
+    pick.count = 1;
+    h.t_send_pick(core, 1, &pick);
+    try expect(std.mem.startsWith(u8, try log.next(), "effect Fs.Pick "));
+    _ = try log.next();
+    h.t_report_Fs_Pick(core, log.request, &@as(h.t_Speed, h.T_Speed_very_slow));
+    const reported = try log.next();
+    const speed = try gpa.print("[speed {d}]", .{h.T_Speed_very_slow});
+    defer gpa.free(speed);
+    try expect(std.mem.indexOf(u8, reported, speed) != null);
+    h.t_fail(core, log.request, h.T_ERROR_Pick_Gone, null);
+    try expect(std.mem.startsWith(u8, try log.next(), "shown Err revision=2 "));
+    h.t_send_close(core, 2);
+    _ = try log.next();
+    h.t_send_quit(core, 3);
+    try expectEqualStrings("finished", try log.next());
+}
+
 test "a view model, the items of a list, a notification and the fields of a form as structs" {
     const gpa = std.testing.allocator;
     var log: Log = .{ .gpa = gpa, .io = std.testing.io };
@@ -1402,6 +1490,7 @@ test "a message before start is dropped where it is sent, and nothing arrives fo
     h.t_send(core, 1, 99, null);
     h.t_edit_Rename_name(core, 1, "early");
     h.t_notify_moved(core, &h.t_Path{ .path = "early.txt" });
+    h.t_progress(core, 1, 99, null);
     h.t_resolve(core, 1, h.T_EFFECT_Fs_Pick, null);
     h.t_cancel(core, 1);
     try expect(h.t_slice(core, 1, h.T_LIST_items, 0, 1) == null);

@@ -60,6 +60,9 @@ static void on_effect(void *ctx, const t_effect *effect) {
     }
     if (pick && subject) {
         t_Found found = {0};
+        /* Progress as the struct of the effect's progress type, then the result. */
+        t_Speed speed = T_Speed_fast;
+        t_report_Fs_Pick(core, effect->request_id, &speed);
         found.total = (uint64_t)pick->count;
         t_resolve_Fs_Pick(core, effect->request_id, &found);
     } else if (effect->effect_id == T_EFFECT_Fs_Plain) {

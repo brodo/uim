@@ -76,9 +76,9 @@ const nameOf = host_mod.nameOf;
 /// it calls `release_event`.
 pub const EventFn = *const fn (ctx: ?*anyopaque, event: *const Event) callconv(.c) void;
 
-/// Receives a shell effect to run, on the core thread. The shell reports the
-/// outcome with `resolve`, and the effect is the shell's until it calls
-/// `release_effect`.
+/// Receives a shell effect to run, on the core thread. The shell reports
+/// progress with `progress` and the outcome with `resolve`, and the effect
+/// is the shell's until it calls `release_effect`.
 pub const EffectFn = *const fn (ctx: ?*anyopaque, effect: *const Effect) callconv(.c) void;
 
 /// A value with a type in the machine: a pointer to its C struct, to the
@@ -654,6 +654,32 @@ pub fn Abi(comptime Project: type) type {
             d.post(.{ .resolve = .{ .id = request_id, .outcome = reported } });
         }
 
+        /// Reports progress of the shell effect of the call `request_id`, as
+        /// an executor does with `Job.progress`. `effect_id` is the one the
+        /// effect callback was passed; it says what `data` points to: the
+        /// struct of the effect's progress type, NULL for a type without
+        /// fields. An unknown `effect_id` or data that can't be read refuses
+        /// the message; so does the progress of an effect the call doesn't
+        /// wait for. Progress for a call that ended is dropped.
+        pub fn progress(core: *Core, request_id: u64, effect_id: u32, data: Shaped) callconv(.c) void {
+            if (comptime !has_effects) return;
+            if (!core.started.load(.acquire)) return;
+            post(core, .{ .progress = request_id }, progressBody, .{ request_id, effect_id, data });
+        }
+
+        fn progressBody(
+            a: Allocator,
+            why: *[]const u8,
+            request_id: u64,
+            effect_id: u32,
+            data: Shaped,
+        ) cabi.ReadError!H.Message.Body {
+            if (comptime !has_effects) unreachable;
+            if (effect_id >= count(M.Effect)) return invalid(why, "the machine has no such effect");
+            const effect: M.Effect = @fromBackingInt(@intCast(effect_id));
+            return .{ .progress = .{ .id = request_id, .data = try cabi.readCase(M.Progress, a, effect, data, why) } };
+        }
+
         /// Fails the shell effect of the call `request_id` with the error
         /// `error_id`, one without data, and `cause`, NULL for none. An
         /// unknown `error_id`, an error that carries data, which `resolve`
@@ -822,13 +848,13 @@ fn oom() noreturn {
 
 /// The functions `exportAll` exports, without the prefix.
 pub const function_names = [_][]const u8{
-    "create", "destroy", "start", "send",          "edit",           "resolve",        "fail",
-    "cancel", "notify",  "slice", "release_event", "release_effect", "release_window",
+    "create", "destroy", "start",  "send",  "edit",          "progress",       "resolve",
+    "fail",   "cancel",  "notify", "slice", "release_event", "release_effect", "release_window",
 };
 
 /// Exports the ABI of `Project` as `<prefix>_create`, `<prefix>_destroy`,
-/// `<prefix>_start`, `<prefix>_send`, `<prefix>_edit`, `<prefix>_resolve`,
-/// `<prefix>_fail`, `<prefix>_cancel`, `<prefix>_notify`, `<prefix>_slice`,
+/// `<prefix>_start`, `<prefix>_send`, `<prefix>_edit`, `<prefix>_progress`,
+/// `<prefix>_resolve`, `<prefix>_fail`, `<prefix>_cancel`, `<prefix>_notify`, `<prefix>_slice`,
 /// `<prefix>_release_event`, `<prefix>_release_effect` and
 /// `<prefix>_release_window`.
 pub fn exportAll(comptime Project: type, comptime prefix: []const u8) void {

@@ -510,7 +510,8 @@ an effect the operation doesn't list doesn't compile there. A driver hands a res
 progress data in from outside: a result of another effect than the one in flight is the error
 `Internal`, which `step` is handed, and such a progress report is `Rejected`.
 
-The effect a call waits for can report `progress(id, data)`. The runtime keeps the latest data
+The effect a call waits for can report `progress(id, data)`, from its executor or from the shell
+that runs it. The runtime keeps the latest data
 with the call, and the call's entry in the event's `running` carries it, which is where a shell
 reads it, by its effect or by its type: the C header reads it for one effect, and for every
 effect that reports one type ([architecture.md](architecture.md), section 6.5). A view model
@@ -876,7 +877,8 @@ The runtime has this API:
   newer call already replaced isn't included. Every effect leaves the runtime this way. The
   driver calls it after every message, runs the `effect` of each (id, op, the effect and its
   request, subject, mode, cancellable) and reports back with `resolve`. Over the C ABI an effect
-  without an executor in the core is passed to the effect callback.
+  without an executor in the core is passed to the effect callback, and the shell reports its
+  progress and its outcome.
 - `calls()` lists the calls the runtime holds, each with where it is in the turn of its subject:
   waiting, begun, or replaced with an effect in flight.
 - `notify(kind, data)` reports a change from outside, such as a file watcher. A kind the machine
