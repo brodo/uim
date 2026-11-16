@@ -32,6 +32,57 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&b.addRunArtifact(tests).step);
     }
 
+    // What doesn't compile: each file of test/refused/ holds one mistake, which
+    // Zig's compiler, the C ABI, the header or the host refuses. Its build
+    // passes only if it fails with the error beside it.
+    const Refused = struct { name: []const u8, @"error": []const u8 };
+    for ([_]Refused{
+        .{
+            .name = "unknown_target",
+            .@"error" = "error: views.Home.actions.go: \"Nowhere\" is not a view, a route or an operation",
+        },
+        .{
+            .name = "no_c_layout",
+            .@"error" = "error: C has no layout for the union no_c_layout.Either: " ++
+                "a union that crosses is a union(enum)",
+        },
+        .{
+            .name = "one_c_name",
+            .@"error" = "error: the type one_c_name.files.Item and the type one_c_name.tags.Item " ++
+                "both make the C name <prefix>_Item",
+        },
+        .{
+            .name = "executor_of_many_as_one",
+            .@"error" = "error: Executor.typed(.Save, impl) serves one effect: executor_of_many_as_one.Saver needs " ++
+                "run(job: *Job, request: M.RequestOf(effect)) !M.ResultOf(effect); " ++
+                "one that serves many is routed with routesOf",
+        },
+        .{
+            .name = "executor_of_one_as_many",
+            .@"error" = "error: routesOf serves many effects: executor_of_one_as_many.Saver needs " ++
+                "run(comptime effect: M.Effect, job: *Job, request: M.RequestOf(effect)) !M.ResultOf(effect); " ++
+                "one that serves one is routed with Executor.typed",
+        },
+        .{
+            .name = "param_unlike_field",
+            .@"error" = "error: views.Edit.params.title: the param is a i64, but the field of its name in the " ++
+                "form Note is a ?[]const u8; a param fills the field of its name in the view's form, " ++
+                "so it is a []const u8 or a ?[]const u8",
+        },
+    }) |case| {
+        const refused = b.addTest(.{
+            .name = case.name,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(b.fmt("test/refused/{s}.zig", .{case.name})),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "uim", .module = uim }},
+            }),
+        });
+        refused.expect_errors = .{ .contains = case.@"error" };
+        test_step.dependOn(&refused.step);
+    }
+
     // The library's layers, read from its source, which is copied beside the test.
     const layers_dir = b.addWriteFiles();
     _ = layers_dir.addCopyDirectory(b.path("src"), "src", .{ .include_extensions = &.{".zig"} });

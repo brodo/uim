@@ -194,6 +194,13 @@ An app with several windows creates a core for each.
   - What: What a machine compiles into, and the mistakes that keep one from compiling
   - Uses: Small machines, each with one mistake
   - Zig: `test/compile_test.zig`, `test/check_test.zig`
+- Refusals
+  - What: What Zig's compiler, the C ABI, the header, the host and the store of the forms refuse
+    to compile: an unknown target, a type without a C layout, two things of one C name, an
+    executor whose `run` has the wrong form, a param unlike the field of its name in the form
+  - Uses: A file each with one mistake, whose build must fail with the error `build.zig` names
+    beside it (`expect_errors`)
+  - Zig: `test/refused/`
 - Runtime
   - What: Format semantics: the stack, availability, payloads, calls, their steps and resolve,
     errors, the order of the calls of one subject
