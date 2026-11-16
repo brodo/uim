@@ -20,9 +20,10 @@
 //!   the tag names it (`Union`); a string case is its `const char *`
 //!
 //! Any other type has no C layout: the C ABI and the header refuse it with a
-//! compile error (`requireLayouts`), an untagged, `extern` or `packed` union
-//! among them. A built struct can't name itself, so every pointer of a C
-//! struct to a struct is a `?*const anyopaque` here; the layout is the same.
+//! compile error that names where it is (`requireLayouts`), an untagged,
+//! `extern` or `packed` union among them. A built struct can't name itself,
+//! so every pointer of a C struct to a struct is a `?*const anyopaque` here;
+//! the layout is the same.
 //!
 //! Reading checks what C can get wrong: a string that is NULL or not UTF-8,
 //! an array that is NULL though its count is not 0, an enum or a tag out of
@@ -41,28 +42,108 @@ pub const ReadError = error{
 /// Refuses with a compile error a type of `types` that has no C layout. The
 /// C ABI and the header ask it of every type that crosses (`M.crossing`); a
 /// machine that only runs on the runtime or in the simulator needs none.
+///
+/// The error names where the type is: the path from the type of `types` that
+/// holds it, through the names of fields and cases, with `[]` for the items of
+/// a list, as in `app.Pick.where.line: C has no type for a u7`.
 pub fn requireLayouts(comptime types: []const type) void {
-    for (types) |T| _ = Held(T);
+    comptime {
+        @setEvalBranchQuota(1_000_000);
+        var seen: []const type = &.{};
+        for (types) |Root| {
+            var queue: []const Place = &.{.{ .T = Root, .at = @typeName(Root) }};
+            while (queue.len != 0) {
+                const place = queue[0];
+                queue = queue[1..];
+                if (std.mem.indexOfScalar(type, seen, place.T) != null) continue;
+                seen = seen ++ .{place.T};
+                queue = queue ++ placesIn(place.T, place.at);
+            }
+        }
+        for (types) |T| _ = Held(T);
+    }
 }
+
+/// A type that crosses, and its path from the type that holds it.
+const Place = struct { T: type, at: []const u8 };
+
+/// The places of the types `T` holds, which is at `at`. Refuses `T` with a
+/// compile error that names the place if C has no layout for it.
+fn placesIn(comptime T: type, comptime at: []const u8) []const Place {
+    if (refusal(T)) |why| @compileError(at ++ ": " ++ why);
+    if (T == []const u8) return &.{};
+    var out: []const Place = &.{};
+    switch (@typeInfo(T)) {
+        .@"struct" => |s| for (s.field_names) |name| {
+            const field_at = at ++ "." ++ name;
+            if (fieldRefusal(T, name)) |why| @compileError(field_at ++ ": " ++ why);
+            const F = @FieldType(T, name);
+            out = out ++ .{switch (shapeOf(T, name)) {
+                .plain => Place{ .T = F, .at = field_at },
+                .optional => Place{ .T = @typeInfo(F).optional.child, .at = field_at },
+                .box => Place{ .T = Pointee(T, name), .at = field_at },
+                .list, .optional_list => Place{ .T = Pointee(T, name), .at = field_at ++ "[]" },
+            }};
+        },
+        .@"union" => |u| for (u.field_names) |name| {
+            const case_at = at ++ "." ++ name;
+            if (std.mem.eql(u8, name, "tag")) @compileError(case_at ++ ": " ++ tag_case);
+            if (caseRefusal(T, name)) |why| @compileError(case_at ++ ": " ++ why);
+            switch (caseShapeOf(T, name)) {
+                .none, .text => {},
+                .value, .ref => out = out ++ .{Place{ .T = CaseValue(T, name), .at = case_at }},
+            }
+        },
+        else => {},
+    }
+    return out;
+}
+
+/// Refuses `T`, which C has no layout for, with the compile error of
+/// `requireLayouts`, which names the place in `T` C lacks a layout for.
+fn refused(comptime T: type) noreturn {
+    requireLayouts(&.{T});
+    unreachable;
+}
+
+/// Why C has no layout for a value of `T` itself, not counting its fields and
+/// cases, or null if it has one.
+fn refusal(comptime T: type) ?[]const u8 {
+    if (T == []const u8) return null;
+    return switch (@typeInfo(T)) {
+        .int => |i| switch (i.bits) {
+            8, 16, 32, 64 => null,
+            else => "C has no type for a " ++ @typeName(T),
+        },
+        .float => |f| switch (f.bits) {
+            32, 64 => null,
+            else => "C has no type for a " ++ @typeName(T),
+        },
+        .bool, .@"enum", .@"struct" => null,
+        .@"union" => |u| if (u.tag_type == null or u.layout != .auto)
+            "C has no layout for the union " ++ @typeName(T) ++ ": a union that crosses is a union(enum)"
+        else if (u.field_names.len == 0)
+            "C has no layout for " ++ @typeName(T) ++ ", which has no case"
+        else
+            null,
+        else => "no C type holds a " ++ @typeName(T),
+    };
+}
+
+const tag_case = "a case is a field beside the tag of the C struct, so it can't be called tag";
 
 /// How a value of `T` is held in C: as a field, as an item of an array and
 /// as what a pointer of the ABI points to.
 pub fn Held(comptime T: type) type {
+    if (comptime refusal(T) != null) refused(T);
     if (T == []const u8) return ?[*:0]const u8;
     return switch (@typeInfo(T)) {
-        .int => |i| switch (i.bits) {
-            8, 16, 32, 64 => T,
-            else => @compileError("C has no type for a " ++ @typeName(T)),
-        },
-        .float => |f| switch (f.bits) {
-            32, 64 => T,
-            else => @compileError("C has no type for a " ++ @typeName(T)),
-        },
+        .int, .float => T,
         .bool => u8,
         .@"enum" => u32,
         .@"struct" => C(T),
         .@"union" => Union(T),
-        else => @compileError("no C type holds a " ++ @typeName(T)),
+        else => comptime unreachable, // `refusal` refused it
     };
 }
 
@@ -83,17 +164,28 @@ pub fn caseShapeOf(comptime U: type, comptime name: []const u8) CaseShape {
     const F = @FieldType(U, name);
     if (F == void or isBare(F)) return .none;
     if (F == []const u8) return .text;
-    const at = @typeName(U) ++ "." ++ name;
+    if (comptime caseRefusal(U, name)) |why| @compileError(@typeName(U) ++ "." ++ name ++ ": " ++ why);
     return switch (@typeInfo(F)) {
-        .int, .float, .bool, .@"enum", .@"struct", .@"union" => .value,
+        .pointer => .ref,
+        else => .value,
+    };
+}
+
+/// Why the case `name` of the tagged union `U` has no C layout, not counting
+/// what its value holds, or null if it has one.
+fn caseRefusal(comptime U: type, comptime name: []const u8) ?[]const u8 {
+    const F = @FieldType(U, name);
+    if (F == void or isBare(F) or F == []const u8) return null;
+    return switch (@typeInfo(F)) {
+        .int, .float, .bool, .@"enum", .@"struct", .@"union" => null,
         .pointer => |p| if (p.size == .one and p.attrs.@"const" and
             (@typeInfo(p.child) == .@"struct" or @typeInfo(p.child) == .@"union"))
-            .ref
+            null
         else
-            @compileError(at ++ ": a case is a value, a *const to a struct or a union, or a string, not a " ++
-                @typeName(F) ++ "; a list gets a struct of its own"),
-        .optional => @compileError(at ++ ": a case can't be a ?T; a case without a value is void"),
-        else => @compileError(at ++ ": no C type holds a " ++ @typeName(F)),
+            "a case is a value, a *const to a struct or a union, or a string, not a " ++
+                @typeName(F) ++ "; a list gets a struct of its own",
+        .optional => "a case can't be a ?T; a case without a value is void",
+        else => "no C type holds a " ++ @typeName(F),
     };
 }
 
@@ -109,19 +201,17 @@ pub fn CaseValue(comptime U: type, comptime name: []const u8) type {
 /// value, null unless `tag` names the case. Every field is zero by default.
 pub fn Union(comptime U: type) type {
     @setEvalBranchQuota(1_000_000);
+    if (refusal(U) != null) refused(U);
     const u = @typeInfo(U).@"union";
-    if (u.tag_type == null or u.layout != .auto) @compileError("C has no layout for the union " ++ @typeName(U) ++
-        ": a union that crosses is a union(enum)");
-    if (u.field_names.len == 0) @compileError("C has no layout for " ++ @typeName(U) ++ ", which has no case");
     var names: []const []const u8 = &.{"tag"};
     var types: []const type = &.{u32};
     for (u.field_names) |name| {
-        if (std.mem.eql(u8, name, "tag")) @compileError(@typeName(U) ++
-            ".tag: a case is a field beside the tag of the C struct, so it can't be called tag");
+        if (std.mem.eql(u8, name, "tag") or caseRefusal(U, name) != null) refused(U);
         switch (caseShapeOf(U, name)) {
             .none => continue,
             .text => types = types ++ .{?[*:0]const u8},
             .value => {
+                if (refusal(@FieldType(U, name)) != null) refused(U);
                 _ = Held(@FieldType(U, name));
                 types = types ++ .{?*const anyopaque};
             },
@@ -158,29 +248,41 @@ pub const Shape = enum {
 };
 
 pub fn shapeOf(comptime Owner: type, comptime name: []const u8) Shape {
+    if (comptime fieldRefusal(Owner, name)) |why| @compileError(@typeName(Owner) ++ "." ++ name ++ ": " ++ why);
     const F = @FieldType(Owner, name);
     const optional = @typeInfo(F) == .optional;
     const B = if (optional) @typeInfo(F).optional.child else F;
     if (B == []const u8 or @typeInfo(B) != .pointer) return if (optional) .optional else .plain;
+    return switch (@typeInfo(B).pointer.size) {
+        .one => .box,
+        else => if (optional) .optional_list else .list,
+    };
+}
+
+/// Why the pointer in the field `name` of `Owner` has no C layout, not
+/// counting what it points to, or null if it has one or is no pointer.
+fn fieldRefusal(comptime Owner: type, comptime name: []const u8) ?[]const u8 {
+    const F = @FieldType(Owner, name);
+    const optional = @typeInfo(F) == .optional;
+    const B = if (optional) @typeInfo(F).optional.child else F;
+    if (B == []const u8 or @typeInfo(B) != .pointer) return null;
     const p = @typeInfo(B).pointer;
-    const at = @typeName(Owner) ++ "." ++ name;
-    switch (p.size) {
+    return switch (p.size) {
         .one => {
             const held = @typeInfo(p.child) == .@"struct" or @typeInfo(p.child) == .@"union";
-            if (!optional or !p.attrs.@"const" or !held)
-                @compileError(at ++ ": a pointer must be a ?*const to a struct or a union");
-            return .box;
+            if (!optional or !p.attrs.@"const" or !held) return "a pointer must be a ?*const to a struct or a union";
+            return null;
         },
         .slice => {
-            if (!p.attrs.@"const") @compileError(at ++ ": a list must be a []const");
+            if (!p.attrs.@"const") return "a list must be a []const";
             if (p.child != []const u8) switch (@typeInfo(p.child)) {
                 .int, .float, .bool, .@"enum", .@"struct", .@"union" => {},
-                else => @compileError(at ++ ": no C type holds a list of " ++ @typeName(p.child)),
+                else => return "no C type holds a list of " ++ @typeName(p.child),
             };
-            return if (optional) .optional_list else .list;
+            return null;
         },
-        else => @compileError(at ++ ": no C type holds a " ++ @typeName(B)),
-    }
+        else => "no C type holds a " ++ @typeName(B),
+    };
 }
 
 /// The type of the items of the list, or of what the box points to, in the
@@ -198,7 +300,13 @@ pub fn C(comptime T: type) type {
     var names: []const []const u8 = &.{};
     var types: []const type = &.{};
     for (s.field_names, s.field_types) |name, F| {
+        if (fieldRefusal(T, name) != null) refused(T);
         const shape = shapeOf(T, name);
+        switch (shape) {
+            .plain => if (refusal(F) != null) refused(T),
+            .optional => if (refusal(@typeInfo(F).optional.child) != null) refused(T),
+            .box, .list, .optional_list => {},
+        }
         if (shape == .optional or shape == .optional_list) {
             names = names ++ .{"has_" ++ name};
             types = types ++ .{u8};
