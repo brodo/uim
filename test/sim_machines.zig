@@ -534,3 +534,60 @@ pub const reads = struct {
         }
     };
 };
+
+/// A main view and a dialog, and conditions that read values of the state
+/// beside the view. `peek` needs the flag and the dialog, so no value of the
+/// flag makes it hold in the main view; `pick` needs a mode, which is
+/// optional, and the main view, or the dialog and the mode `c`. `wide`
+/// reads three values of sixteen each beside the view, more combinations
+/// than are tried, so it is taken as able to hold in the main view, where it
+/// never does.
+pub const values = struct {
+    pub const Mode = enum { a, b, c };
+    pub const Sixteen = enum { s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15 };
+    pub const Values = struct {
+        ok: bool = false,
+        mode: ?Mode = null,
+        x: Sixteen = .s0,
+        y: Sixteen = .s0,
+        z: Sixteen = .s0,
+    };
+
+    pub const machine: uim.Machine = .{
+        .start = .to(.Home),
+        .state = Values,
+        .conditions = &.{
+            .{ .name = .okAway, .reads = &.{ .state(.ok), .view } },
+            .{ .name = .modeHere, .reads = &.{ .view, .state(.mode) } },
+            .{ .name = .wideAway, .reads = &.{ .state(.x), .state(.y), .state(.z), .view } },
+        },
+        .holds = conditions,
+        .global = &.{
+            .{ .name = .peek, .do = .stay, .when = .okAway },
+            .{ .name = .pick, .do = .stay, .when = .modeHere },
+            .{ .name = .wide, .do = .stay, .when = .wideAway },
+        },
+        .views = &.{
+            .{ .name = .Home, .kind = .main, .global = true, .actions = &.{
+                .{ .name = .open, .do = .to(.Dialog) },
+            } },
+            .{ .name = .Dialog, .kind = .dialog, .global = true, .actions = &.{.{ .name = .close, .do = .back }} },
+        },
+    };
+
+    pub const M = uim.Compiled(machine);
+
+    pub const conditions = struct {
+        pub fn okAway(ok: bool, view: M.View) bool {
+            return ok and view != .Home;
+        }
+
+        pub fn modeHere(view: M.View, mode: ?Mode) bool {
+            return if (view == .Home) mode != null else mode == .c;
+        }
+
+        pub fn wideAway(x: Sixteen, y: Sixteen, z: Sixteen, view: M.View) bool {
+            return view != .Home and x == y and y == z;
+        }
+    };
+};

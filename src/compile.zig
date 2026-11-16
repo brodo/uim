@@ -490,7 +490,8 @@ pub fn Compiled(comptime d: def.Machine) type {
         /// doesn't hold doesn't hold, and its function is not called; nor is
         /// it for a param that is null where the function takes a `T`, not
         /// a `?T`. One that reads nothing but the top view is worked out at
-        /// compile time wherever the view is known then.
+        /// compile time wherever the view is known then, and so is one that
+        /// holds there for no values of the few-valued variables it reads.
         ///
         /// `reads`, `whenOf`, `requiresOf`, `caseOf` and `taskWhenOf` say
         /// which condition stands where and which variables it reads,
@@ -569,9 +570,11 @@ pub fn Compiled(comptime d: def.Machine) type {
             /// Can the `when` of the action at `place` in `source`'s actions,
             /// or in the global actions if `source` is null, hold where
             /// `view` accepts the action? Not if it reads a param `view`
-            /// doesn't hold, nor if it reads nothing but the view and doesn't
-            /// hold in `view`. The runtime never makes such an action
-            /// available there, and the simulator has no point for it.
+            /// doesn't hold, nor if it holds in `view` for no values of what
+            /// it reads beside the view, where those have few values each
+            /// (`valueCount`) and at most `tried_values` combinations. The
+            /// runtime never makes such an action available there, and the
+            /// simulator has no point for it.
             pub fn canHold(comptime view: View, comptime source: ?View, comptime place: usize) bool {
                 const a = if (source) |s| d.views[@backingInt(s)].actions[place] else d.global[place];
                 const name = a.when orelse return true;
@@ -683,8 +686,11 @@ pub fn Compiled(comptime d: def.Machine) type {
             }
 
             /// Can the condition `name` hold at `place` in `view`, by what
-            /// it reads? Not if it reads a param the view doesn't hold; and
-            /// one that reads nothing but the view holds or not for good.
+            /// it reads? Not if it reads a param the view doesn't hold; nor
+            /// if it holds for no values of what it reads beside the view,
+            /// where each of them has few (`valueCount`) and they have at
+            /// most `tried_values` combinations, each tried. One that reads
+            /// nothing but the view holds or not for good.
             fn possible(comptime name: def.Name, comptime place: Place, comptime view: ?View) bool {
                 @setEvalBranchQuota(quota);
                 const top = view orelse return true;
@@ -693,10 +699,37 @@ pub fn Compiled(comptime d: def.Machine) type {
                     const P = ViewParamsOf(top);
                     if (P == void or !@hasField(P, @tagName(r.name.?))) return false;
                 };
-                if (!onlyView(c)) return true;
-                var args: Args(name, place, view) = undefined;
-                for (0..c.reads.len) |i| args[i] = top;
-                return @call(.auto, function(name), args);
+                const types = @typeInfo(@TypeOf(function(name))).@"fn".param_types;
+                var counts: [c.reads.len]usize = undefined;
+                var total: usize = 1;
+                for (c.reads, types, &counts) |r, P, *n| {
+                    n.* = if (r.of == .view) 1 else valueCount(Tried(r, P, place, top)) orelse return true;
+                    total *= n.*;
+                    if (total > tried_values) return true;
+                }
+                for (0..total) |combination| {
+                    var args: Args(name, place, view) = undefined;
+                    var rest = combination;
+                    for (c.reads, types, counts, 0..) |r, P, n, i| {
+                        args[i] = if (r.of == .view) top else valueAt(Tried(r, P, place, top), rest % n);
+                        rest /= n;
+                    }
+                    if (@call(.auto, function(name), args)) return true;
+                }
+                return false;
+            }
+
+            /// The type whose values `possible` tries for `r` at `place` in
+            /// `view`, where the function takes it as `P`: that of its
+            /// value, or of the value it holds where the value is optional
+            /// and the function takes a `T`, which doesn't hold for null.
+            fn Tried(comptime r: def.Read, comptime P: ?type, comptime place: Place, comptime view: View) type {
+                const V = Value(r, place, view);
+                const takes_optional = P == null or @typeInfo(P.?) == .optional;
+                return switch (@typeInfo(V)) {
+                    .optional => |o| if (takes_optional) V else o.child,
+                    else => V,
+                };
             }
 
             /// Calls the function of the condition `name` at `place` with the
@@ -1068,6 +1101,33 @@ pub fn Notes(comptime F: type) type {
     const attrs: [names.len]std.lang.Type.Struct.FieldAttributes = @splat(.{ .default_value_ptr = @ptrCast(&none) });
     const types: [names.len]type = @splat(T);
     return @Struct(.auto, null, names, &types, &attrs);
+}
+
+/// The most combinations of values a condition is tried with at compile time
+/// in a view (`conditions.canHold`); one whose variables have more is taken
+/// as able to hold.
+pub const tried_values = 1024;
+
+/// How many values `T` has, if it has few enough to try each: a `bool`, an
+/// exhaustive enum, or an optional of one of them. Null for any other type.
+pub fn valueCount(comptime T: type) ?usize {
+    return switch (@typeInfo(T)) {
+        .bool => 2,
+        .@"enum" => |e| if (e.mode == .exhaustive) e.field_names.len else null,
+        .optional => |o| if (valueCount(o.child)) |n| n + 1 else null,
+        else => null,
+    };
+}
+
+/// The value of `T` at `k` among its values (`valueCount`): `false` before
+/// `true`, an enum's in its order, and `null` before the others.
+pub fn valueAt(comptime T: type, k: usize) T {
+    return switch (@typeInfo(T)) {
+        .bool => k == 1,
+        .@"enum" => std.enums.values(T)[k],
+        .optional => |o| if (k == 0) null else valueAt(o.child, k - 1),
+        else => @compileError(@typeName(T) ++ " has too many values to try each"),
+    };
 }
 
 /// `F` without its `?`.

@@ -193,8 +193,8 @@ pub fn Simulation(comptime M: type) type {
             view: M.View,
             /// An action the view accepts was sent there while available.
             /// There is none for an action whose condition can't hold in the
-            /// view: one that reads a param the view doesn't hold, or reads
-            /// nothing but the view and doesn't hold in it.
+            /// view (`M.conditions.canHold`): one that reads a param the view
+            /// doesn't hold, or holds there for no values of what it reads.
             action: struct { view: M.View, action: M.Action },
             /// A case of a route was taken, by its place among the route's cases.
             case: struct { route: M.Route, case: m.Index },
@@ -304,8 +304,8 @@ pub fn Simulation(comptime M: type) type {
         /// For each view, the places among the actions it accepts of those
         /// it offers: those whose condition can hold there
         /// (`M.conditions.canHold`). An action whose condition reads a param
-        /// the view doesn't hold, or reads nothing but the view and doesn't
-        /// hold in it, is never available there, so it has no point.
+        /// the view doesn't hold, or holds there for no values of what it
+        /// reads, is never available there, so it has no point.
         const offered: [tables.views.len][]const usize = blk: {
             @setEvalBranchQuota(10_000_000);
             var out: [tables.views.len][]const usize = undefined;

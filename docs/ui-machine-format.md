@@ -700,7 +700,12 @@ function of `M`'s types would be a value made of itself.
   a `?T` gets the null.
 - **A condition that reads nothing but the top view** is worked out at compile time wherever
   the view is known then: for the actions of a view, global ones among them, and its `requires`.
-- **An action whose condition can't hold in a view,** by the two rules above, is never
+- **A condition that holds for no values of what it reads beside the view** can't hold there.
+  Where the view is known at compile time, the condition is called with every combination of
+  the values of its other variables, if each is a `bool`, an exhaustive enum or an optional of
+  one, and there are at most `uim.compile.tried_values` (1024) combinations. A condition with
+  another variable, or more combinations, is taken as able to hold.
+- **An action whose condition can't hold in a view,** by the rules above, is never
   available there, and the simulator has no point for it there.
 - A global action's condition reads the params of whichever view is on top as `.params`, the
   union `ViewParams`; it switches on the view. Or it reads a param by name, which the views that

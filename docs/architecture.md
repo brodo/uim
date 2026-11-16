@@ -308,9 +308,11 @@ from where earlier sessions reached something new, and says what no session reac
 
 - **Points.** A point is one thing of the machine's tables that happened: a view was shown, an
   action a view accepts was sent there while available, where its condition can hold (one that
-  reads a param the view doesn't hold, or nothing but the view and doesn't hold in it, can't,
+  reads a param the view doesn't hold, or holds there for no values of the few-valued variables
+  it reads beside the view, can't,
   [ADR 0077](../../docs/adr/0077-a-condition-names-the-variables-it-reads.md)), a case of a
-  route or its `otherwise` was taken, an effect was asked for or ended with a result or an error, a call of an operation
+  route or its `otherwise` was taken, an effect was asked for or ended with a result or an
+  error, a call of an operation
   ended, an operation took one of its error routes or one of the machine's, a task was started,
   a notification of a kind was sent, a form was valid while its view was the top one: that is
   where an action that needs a valid form is available. `Simulation(M).Point` names one with

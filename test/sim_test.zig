@@ -734,6 +734,60 @@ test "an action whose condition can't hold in a view has no point there, and is 
     try expectEqual(0, found.coverage.missed.len);
 }
 
+/// The app core and the world of `machines.values`, whose state has the flag, the mode `c`
+/// and three equal values.
+const Values = struct {
+    const V = machines.values.M;
+    const S = sim.Simulation(V);
+    const Rt = S.Rt;
+
+    runtime: *Rt,
+    world: S.World,
+
+    pub fn destroy(v: *Values) void {
+        v.runtime.destroy();
+        gpa.destroy(v);
+    }
+
+    pub fn state(_: *const Values, _: Allocator, _: []const Rt.Running) V.State {
+        return .{ .ok = true, .mode = .c };
+    }
+
+    const Make = struct {
+        pub fn make(_: *const Make) !*Values {
+            const v = try gpa.create(Values);
+            v.* = .{ .runtime = undefined, .world = .of(v) };
+            v.runtime = Rt.create(gpa, .of(v));
+            return v;
+        }
+    };
+};
+
+test "an action whose condition holds in a view for no values of what it reads has no point there" {
+    const S = Values.S;
+    const c = Values.V.conditions;
+    // `peek` holds in Home for neither value of the flag; `pick` holds there for a mode.
+    try expect(comptime !c.canHold(.Home, null, 0) and c.canHold(.Home, null, 1));
+    try expect(c.canHold(.Dialog, null, 0) and c.canHold(.Dialog, null, 1));
+    // `wide` reads 16 * 16 * 16 combinations, more than are tried: it is taken as able to hold.
+    try expect(16 * 16 * 16 > uim.compile.tried_values);
+    try expect(c.canHold(.Home, null, 2) and c.canHold(.Dialog, null, 2));
+    // The runtime agrees: `peek` doesn't hold in Home, whatever the flag.
+    const At = struct { state: *const Values.V.State, view: ?Values.V.View, params: Values.V.ViewParams };
+    const on: Values.V.State = .{ .ok = true };
+    try expect(!c.when(null, 0, At{ .state = &on, .view = .Home, .params = .{ .Home = {} } }));
+    try expect(c.when(null, 0, At{ .state = &on, .view = .Dialog, .params = .{ .Dialog = {} } }));
+    // 2 views; Home offers `open`, `pick` and `wide`, Dialog `close` and the three global ones.
+    try expectEqual(9, S.points.len);
+    const mk: Values.Make = .{};
+    const found = try S.explore(gpa, &mk, 1, .{ .rounds = 60, .messages = 20 });
+    defer found.deinit();
+    try expect(found.violation == null);
+    // Only `wide` in Home, which never holds, is not reached.
+    try expectEqual(1, found.coverage.missed.len);
+    try expect(std.meta.eql(found.coverage.missed[0], S.Point{ .action = .{ .view = .Home, .action = .wide } }));
+}
+
 test "an exploration reaches a view that random sessions of as many messages do not" {
     const S = Locks.S;
     const rounds = 60;
