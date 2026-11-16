@@ -818,6 +818,8 @@ form is valid, an error and a hint per field, and how many edits of it the runti
 6. **Re-checking:** the operation behind a submit validates again as it builds its request, and
    so does one that a confirmation leads to. If that check fails it returns `Form.Invalid`,
    which is routed to `.stay`: the dialog stays open, the input is kept, and the error is shown.
+   Behind a confirmation it is routed to `.back`: the confirmation closes, and the view with the
+   form under it shows the error.
 
 A multi-step flow has one form, and therefore one validity flag, per step.
 
