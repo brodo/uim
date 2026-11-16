@@ -520,7 +520,8 @@ progress data in from outside: a result of another effect than the one in flight
 `Internal`, which `step` is handed, and such a progress report is `Rejected`.
 
 The effect a call waits for can report `progress(id, data)`, from its executor or from the shell
-that runs it. The runtime keeps the latest data
+that runs it; a host refuses a shell's report of an effect an executor runs, as it does its
+`resolve`. The runtime keeps the latest data
 with the call, and the call's entry in the event's `running` carries it, which is where a shell
 reads it, by its effect or by its type: the C header reads it for one effect, and for every
 effect that reports one type ([architecture.md](architecture.md), section 6.5). A view model
@@ -946,8 +947,8 @@ These are the events the runtime produces, in the reference runtime's names:
     is open yet
   - `no_such_action`: the top view has no such action
   - `not_available`: the `when` of the action or the task doesn't hold; a `resolve` for a call
-    that waits for one of its subject and has no effect in flight; from a host, also an effect
-    that is not the shell's to resolve
+    that waits for one of its subject and has no effect in flight; from a host, also a shell's
+    `resolve` or `progress` of an effect an executor runs
   - `form_not_valid`: the action needs a valid form
   - `wrong_payload`: the payload is not a value of the action's type, or the progress data is
     not that of the effect in flight

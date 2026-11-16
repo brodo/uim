@@ -455,7 +455,7 @@ one message at a time from its **mailbox**:
 - `send(action, payload)`, `edit(form, fields)`: Shells, on their UI threads
 - `resolve(id, outcome)`, `progress(id, data)` for shell effects: Shells, once a platform effect
   is done, and while it runs
-- `resolve(id, outcome)`, `progress(id, data)`: Core executors, on worker threads
+- The outcome and the progress of a job: Core executors, on worker threads
 - `start_task(name)`: Timers owned by the host, e.g. every few minutes for `AutoSync`
 - `notify(kind, data)`: A file watcher, or a shell telling the core the app became active again
 - `cancel(id)`: Shells (the user pressed Cancel); the core then tells the executor of the effect
@@ -528,8 +528,9 @@ timers and two callbacks, and it has one function per message of §6.2.
   that on as it is: a message before `start` (the C ABI drops it before it is queued), a second
   `start`, cancelling an operation that
   isn't cancellable, a call id the runtime never handed out. A message the C ABI can't read
-  is `rejected` as `unreadable`, and a shell's `resolve` for a call whose effect an executor
-  runs as `not_available`. A result, a progress report or a cancel for a call that is no longer
+  is `rejected` as `unreadable`, and a shell's `resolve` or `progress` for a call whose effect
+  an executor runs as `not_available`: the host tells a shell's message from what an executor
+  reports through its job. A result, a progress report or a cancel for a call that is no longer
   in flight is an ordinary race, and dropped without an event; the outcome of the effect of a
   replaced call is passed on, since it ends that call's hold on its subject.
 - **Out of memory.** The host and the runtime abort: an app with a UI can't go on without its

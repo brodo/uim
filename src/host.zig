@@ -185,7 +185,8 @@ pub fn Host(comptime M: type) type {
 
             fn reportProgress(ptr: ?*anyopaque, job: *Job, data: M.Progress) void {
                 const host: *Self = @ptrCast(@alignCast(ptr.?));
-                host.progress(job.id, data);
+                const d = host.draft();
+                d.post(.{ .job_progress = .{ .id = job.id, .data = typed.clone(d.arena, data) } });
             }
         };
 
@@ -404,7 +405,10 @@ pub fn Host(comptime M: type) type {
                 send: struct { action: M.Action, payload: M.Payload, revision: ?u64 },
                 edit: struct { fields: M.Fields, revision: ?u64 },
                 resolve: if (has_operations) struct { id: u64, outcome: Outcome } else void,
+                /// The shell's progress of its effect.
                 progress: if (has_operations) struct { id: u64, data: M.Progress } else void,
+                /// An executor's progress of its job.
+                job_progress: if (has_operations) struct { id: u64, data: M.Progress } else void,
                 cancel: u64,
                 notify: M.Notification,
                 start_task: M.Task,
@@ -534,7 +538,8 @@ pub fn Host(comptime M: type) type {
             d.post(.{ .resolve = .{ .id = request_id, .outcome = typed.clone(d.arena, outcome) } });
         }
 
-        /// Reports progress of the effect a call waits for: the case of the effect.
+        /// Reports progress of the shell effect of the call `request_id`: the
+        /// case of the effect. An executor reports its own through its job.
         pub fn progress(host: *Self, request_id: u64, data: M.Progress) void {
             const d = host.draft();
             d.post(.{ .progress = .{ .id = request_id, .data = typed.clone(d.arena, data) } });
@@ -624,16 +629,18 @@ pub fn Host(comptime M: type) type {
                 .progress => |p| {
                     if (comptime !has_operations) unreachable;
                     if (gone(rt, p.id)) return;
+                    if (host.jobs.contains(p.id)) return host.notTheShells(.{ .progress = p.id });
+                    host.emit(rt.progress(p.id, p.data));
+                },
+                .job_progress => |p| {
+                    if (comptime !has_operations) unreachable;
+                    if (gone(rt, p.id)) return;
                     host.emit(rt.progress(p.id, p.data));
                 },
                 .resolve => |r| {
                     if (comptime !has_operations) unreachable;
                     if (rt.isLate(r.id)) return;
-                    if (host.jobs.contains(r.id)) return host.options.onEvent(host.options.ctx, .{ .rejected = .{
-                        .message = .{ .resolve = r.id },
-                        .reason = .not_available,
-                        .detail = "an executor runs the effect of this call",
-                    } });
+                    if (host.jobs.contains(r.id)) return host.notTheShells(.{ .resolve = r.id });
                     host.emit(rt.resolve(r.id, r.outcome));
                 },
                 .cancel => |id| {
@@ -661,6 +668,15 @@ pub fn Host(comptime M: type) type {
             }
             // Work nobody waits for any more is told to stop.
             if (has_effects) for (host.jobs.values()) |work| if (!rt.isInFlight(work.job.id)) work.cancel();
+        }
+
+        /// Refuses a shell's message about a call whose effect an executor runs.
+        fn notTheShells(host: *Self, message: Rt.Message) void {
+            host.options.onEvent(host.options.ctx, .{ .rejected = .{
+                .message = message,
+                .reason = .not_available,
+                .detail = "an executor runs the effect of this call",
+            } });
         }
 
         /// Is the id that of a call that ended, or that a newer one replaced?

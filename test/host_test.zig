@@ -388,11 +388,14 @@ const Fixture = struct {
     core: Core,
     gate: Gate,
     recorder: Recorder,
+    routes: [4]Host.Route,
     rt: *Rt,
     host: *Host,
 
     const Config = struct {
         shell: bool = true,
+        /// The shell runs Push, which has no route then.
+        shell_push: bool = false,
         timers: []const Host.Timer = &.{},
     };
 
@@ -408,10 +411,10 @@ const Fixture = struct {
         f.recorder = .{ .gpa = gpa, .io = io };
         f.rt = Rt.create(gpa, .of(&f.core));
         errdefer f.rt.destroy();
-        // One gate runs four effects; Copy is the shell's.
-        const routes = Host.routesOf(&.{ .Save, .Load, .Push, .Bg }, &f.gate);
+        // One gate runs four effects, Push last; Copy is the shell's.
+        f.routes = Host.routesOf(&.{ .Save, .Load, .Bg, .Push }, &f.gate);
         f.host = try Host.create(gpa, io, f.rt, .{
-            .routes = &routes,
+            .routes = f.routes[0 .. f.routes.len - @intFromBool(config.shell_push)],
             .timers = config.timers,
             .ctx = &f.recorder,
             .onEvent = Recorder.onEvent,
@@ -617,6 +620,39 @@ test "the shell can't resolve an effect an executor runs" {
     const rejected = try f.recorder.next("\"type\":\"rejected\"");
     try expectContains(rejected, "\"reason\":\"not_available\"");
     try expectContains(rejected, "\"detail\":\"an executor runs the effect of this call\"");
+}
+
+test "the shell reports the progress of its effect, which reaches the app core" {
+    const f = try Fixture.started(.{ .shell_push = true });
+    defer f.destroy();
+    f.host.send(.push, {}, null);
+    const effect = try f.recorder.effect(0);
+    try expectEqualStrings("Push", effect.effect);
+    _ = try f.recorder.next("\"op\":\"Op.Push\"");
+    f.host.progress(effect.id, .{ .Push = .{ .n = 3 } });
+    _ = try f.recorder.next("\"progress\":3");
+    f.host.resolve(effect.id, .{ .result = .{ .Push = .{} } });
+    _ = try f.recorder.next("\"last\":[\"Op.Push ok\"]");
+    try expectEqual(0, f.gate.runs.load(.monotonic));
+}
+
+test "the shell can't report progress of an effect an executor runs; the executor's own arrives" {
+    const f = try Fixture.started(.{});
+    defer f.destroy();
+    f.gate.held.store(true, .release);
+    f.host.send(.push, {}, null);
+    const id = try runningId(try f.recorder.next("\"op\":\"Op.Push\""));
+    f.host.progress(id, .{ .Push = .{ .n = 3 } });
+    const rejected = try f.recorder.next("\"type\":\"rejected\"");
+    var buf: [64]u8 = undefined;
+    try expectContains(rejected, try std.fmt.bufPrint(&buf, "\"action\":\"progress:{d}\"", .{id}));
+    try expectContains(rejected, "\"reason\":\"not_available\"");
+    try expectContains(rejected, "\"detail\":\"an executor runs the effect of this call\"");
+    f.gate.held.store(false, .release);
+    // Only the executor's 5 counts.
+    _ = try f.recorder.next("\"progress\":5");
+    const done = try f.recorder.next("\"last\":[\"Op.Push ok\"]");
+    try expectContains(done, "\"progress\":5");
 }
 
 // ---- what a correct caller doesn't send ----
