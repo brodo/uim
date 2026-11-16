@@ -832,7 +832,9 @@ test "an exploration reaches a view that random sessions of as many messages do 
 }
 
 /// The app core and the world of `machines.dial`: `up` turns the dial a step
-/// on when its effect ends with a result, the others turn it back.
+/// on when its effect ends with a result, the others turn it back. A stuck
+/// one turns only in the first core made: a core whose state answers the
+/// same steps differently.
 const Dial = struct {
     const D = machines.dial.M;
     const S = sim.Simulation(D);
@@ -842,6 +844,7 @@ const Dial = struct {
     world: S.World,
     at: machines.dial.Step = .s0,
     opened: *bool,
+    turns: bool = true,
 
     pub fn destroy(d: *Dial) void {
         d.runtime.destroy();
@@ -862,7 +865,11 @@ const Dial = struct {
         const l = last orelse return .{ .Tick = {} };
         switch (l.Tick) {
             .result => {
-                d.at = if (op == .@"Op.Reset") .s0 else @fromBackingInt(@intCast(@min(@backingInt(d.at) + 1, 5)));
+                if (op == .@"Op.Reset") {
+                    d.at = .s0;
+                } else if (d.turns) {
+                    d.at = @fromBackingInt(@intCast(@min(@backingInt(d.at) + 1, 5)));
+                }
                 return .done;
             },
             .failure => |err| return .{ .fail = err },
@@ -875,10 +882,16 @@ const Dial = struct {
 
     const Make = struct {
         opened: *bool,
+        /// For a stuck dial, how many cores were made.
+        made: ?*usize = null,
 
         pub fn make(mk: *const Make) !*Dial {
             const d = try gpa.create(Dial);
             d.* = .{ .runtime = undefined, .world = .of(d), .opened = mk.opened };
+            if (mk.made) |made| {
+                d.turns = made.* == 0;
+                made.* += 1;
+            }
             d.runtime = Rt.create(gpa, .of(d));
             return d;
         }
@@ -910,6 +923,36 @@ test "an exploration goes on from where a message first ended with values a cond
     try expect(opened);
     try expect(found.coverage.has(.{ .action = .{ .view = .Home, .action = .open } }));
     try expect(found.coverage.has(.{ .view = .Vault }));
+}
+
+test "a core whose state answers a prefix kept for its values differently the second time" {
+    const S = Dial.S;
+    var opened = false;
+    var made: usize = 0;
+    const mk: Dial.Make = .{ .opened = &opened, .made = &made };
+    // The first round turns the dial, and keeps a prefix for each step it first ends with,
+    // most where the message reached no point first: in 200 messages two `up`s come in a
+    // row. Replayed in a later core, whose dial doesn't turn, such a prefix sends its
+    // messages again but ends with the dial at the start.
+    const found = try S.explore(gpa, &mk, 1, .{ .rounds = 100, .messages = 200 });
+    const v = found.violation orelse {
+        found.deinit();
+        return error.TestExpectedViolation;
+    };
+    found.coverage.deinit();
+    defer v.deinit();
+    // The violation is the prefix itself, at its last message.
+    var buf: [200]u8 = undefined;
+    const expected = try std.fmt.bufPrint(
+        &buf,
+        "two runs of the same seed differ at message {d}: " ++
+            "replayed, it did not end with the values of state.step it first ended with",
+        .{v.steps.len},
+    );
+    try expectEqualStrings(expected, v.problem);
+    try expect(v.steps.len > 1);
+    try expect(v.steps[0].step == .start);
+    try expect(made > 1);
 }
 
 test "an exploration is driven by its seed" {
