@@ -15,6 +15,8 @@ const Layer = enum {
     c_layout,
     runtime,
     simulator,
+    /// The messages of a session, recorded and replayed.
+    message_log,
     host,
     /// The functions a shell calls, around the host.
     c_abi,
@@ -45,6 +47,7 @@ const files = [_]check.File{
     file("cabi.zig", .c_layout),
     file("runtime.zig", .runtime),
     file("sim.zig", .simulator),
+    file("message_log.zig", .message_log),
     file("host.zig", .host),
     file("abi.zig", .c_abi),
     file("header.zig", .header),
@@ -59,11 +62,14 @@ test "each layer of the library keeps to its imports and its IO" {
         .c_layout = .{ .imports = &.{}, .io = .none },
         .runtime = .{ .imports = &.{.machine}, .io = .none },
         .simulator = .{ .imports = &.{ .machine, .runtime }, .io = .none },
+        .message_log = .{ .imports = &.{ .machine, .runtime }, .io = .none },
         .host = .{ .imports = &.{ .machine, .runtime }, .io = .threads },
         .c_abi = .{ .imports = &.{ .machine, .c_layout, .runtime, .host }, .io = .threads },
         .header = .{ .imports = &.{ .machine, .c_layout, .runtime, .c_abi }, .io = .none },
         .library = .{
-            .imports = &.{ .machine, .c_layout, .runtime, .simulator, .host, .c_abi, .header, .testing },
+            .imports = &.{
+                .machine, .c_layout, .runtime, .simulator, .message_log, .host, .c_abi, .header, .testing,
+            },
             .io = .none,
         },
         .tool = .{ .imports = &.{}, .modules = &.{ "uim", "machine" }, .io = .any, .reads_process = true },

@@ -894,6 +894,12 @@ The runtime has this API:
   view's view model (section 3.4), or nothing if it is stale. A list the view doesn't declare, or
   the app core has no items for, returns nothing too: the shell may ask by a name that is out of
   date. It is a view-model call, so it does no IO and the machine doesn't change state.
+- `recorder`, if a driver sets one, is told each message with its data before the runtime
+  handles it, refused ones too: `start`, `send`, `edit`, `resolve`, `progress`, `cancel`,
+  `notify`, `refresh`, `start_task`, and a message a driver could not read. No query is a
+  message. Handed to a fresh runtime in the same
+  order, on an app core made the same way, the messages reach the same state: a log records
+  and replays a session ([architecture.md](architecture.md), section 5.2).
 
 Every message returns an event; none returns an error.
 

@@ -1,6 +1,7 @@
 //! UI machine library: a machine as its author writes it, what it is compiled
 //! into, and what runs that: the runtime, the host, the C ABI and the
-//! simulator (uim/docs/ui-machine-format.md). `header` writes the C header of
+//! simulator (uim/docs/ui-machine-format.md), and the log that records the
+//! messages of a session and replays them. `header` writes the C header of
 //! a machine's ABI, which `uim-gen` is built around.
 
 pub const def = @import("def.zig");
@@ -11,6 +12,8 @@ pub const cabi = @import("cabi.zig");
 pub const typed = @import("typed.zig");
 pub const runtime = @import("runtime.zig");
 pub const sim = @import("sim.zig");
+/// The messages of a session, recorded and replayed.
+pub const message_log = @import("message_log.zig");
 pub const host = @import("host.zig");
 pub const abi = @import("abi.zig");
 pub const header = @import("header.zig");
@@ -22,6 +25,7 @@ pub const Machine = def.Machine;
 pub const Compiled = compile.Compiled;
 pub const Runtime = runtime.Runtime;
 pub const Host = host.Host;
+pub const MessageLog = message_log.MessageLog;
 /// The values of the forms of a machine, as an app core holds them.
 pub const FormStore = form_store.FormStore;
 /// `result`, or the end of the process if memory ran out: how a hook of an
@@ -37,6 +41,7 @@ test {
     _ = typed;
     _ = runtime;
     _ = sim;
+    _ = message_log;
     _ = host;
     _ = abi;
     _ = header;

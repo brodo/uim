@@ -81,7 +81,8 @@ A test checks these layers from the source (§5,
 
 "Pure" means no IO, no clock and no randomness. Time and ids come in as data. The runtime plus the
 app core is a deterministic function of the messages it receives: the simulator relies on it to
-run a seed again and replay its steps (§5.1).
+run a seed again and replay its steps (§5.1), and a message log on it to bring a fresh core to
+the state of a recorded session (§5.2).
 
 ## 2. The message cycle
 
@@ -217,6 +218,11 @@ An app with several windows creates a core for each.
   - What: Random sessions with invariants checked after every message (§5.1)
   - Uses: The simulator + fakes, driven by a seed
   - Zig: `src/sim.zig` (the simulator), `test/sim_test.zig`
+- Message log
+  - What: A session's messages, recorded, written, read back and replayed on a fresh core,
+    reach the state and the view of the recorded session (§5.2)
+  - Uses: The simulator, a test and a host each drive a session, with a toy `App`
+  - Zig: `src/message_log.zig`, `test/message_log_test.zig`
 - Concurrency and scale
   - What: Operation modes, tasks, progress, cancelling, typed checks, paging
   - Uses: `Host` + fakes that keep an effect in flight
@@ -351,6 +357,45 @@ The invariants live in two places:
   - Where: The project's simulation code (the `check` hook of its `World`)
   - Examples: Conflicted notes exist only while signed in. With nothing in flight, the core's
     notes equal the server's
+
+### 5.2 Recording and replaying a session
+
+A session's messages are enough to reach its state again, so a bug report carries them
+([ADR 0072](../../docs/adr/0072-the-runtime-tells-a-recorder-each-message-and-a-log-replays-them.md)).
+
+- **What is recorded.** The runtime's optional `recorder` is told each message it receives,
+  with its data, before it handles it: a `Runtime(M).Input`, one case per message function
+  (`start`, `send`, `edit`, `resolve`, `progress`, `cancel`, `notify`, `start_task`, `refresh`,
+  `refuse`). Refused messages are recorded too. Queries (`slice`, `state`, the available
+  actions) are not messages: they call only the reading hooks. What a driver drops before the
+  runtime, such as a host's outcome for a call nobody waits for, is not recorded. A host and
+  the C ABI set no recorder; a driver that records sets one before `start`.
+- **The log.** `uim.MessageLog(M)` is a recorder that keeps a copy of each input in its arena
+  (`log.recorder()`). A host calls it on its core thread, so the log is read once the host is
+  destroyed.
+- **The text.** `{f}` writes the log as JSON, one message per line, in the encoding
+  `std.json.Stringify` gives the machine's Zig types: a case of a union is an object of one
+  field named for it, a name of the machine a string, an absent value `null`:
+
+  ```json
+  {"inputs":[
+  {"start":{}},
+  {"send":{"action":"pick","payload":{"Pick":{"path":"a.txt"}},"revision":1}},
+  {"resolve":{"id":1,"outcome":{"failure":{"name":"E.Slow","cause":"","data":{"E.Slow":{"why":"slow"}}}}}}
+  ]}
+  ```
+
+  `MessageLog(M).read(gpa, text)` reads it back on the machine's types; a field with a
+  default may be left out, an unknown one is refused.
+- **Replay.** `log.replay(rt)` hands each message to the function that received it, in order,
+  and takes the effects each asked for, as a driver does, on a fresh runtime whose app core is
+  made as the recorded one was: the same settings and the same model before `start`, which the
+  log does not hold. It runs no effect, since the log holds how each ended, under the call ids
+  the replay hands out again. It returns the event of the last message.
+- **Checked.** `test/message_log_test.zig` records sessions the simulator drives with every
+  kind of message, writes each log, reads it back and replays it on a fresh core, which
+  records the same log again and reaches the same state and view, and whose hooks were handed
+  the same values.
 
 ## 6. Threads, the core actor and the C ABI
 

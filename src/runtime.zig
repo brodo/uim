@@ -7,7 +7,9 @@
 //! `takeStarted`, which the driver calls after every message. A driver that
 //! counts where the machine goes, as the simulator does, sets `probe`, which
 //! is told each case of a route and each error route taken, and each call that
-//! ended without an error.
+//! ended without an error. A driver that records a session sets `recorder`,
+//! which is told each message the runtime receives, with its data
+//! (`message_log.zig` keeps them and replays them).
 //!
 //! An operation runs as a call. `prepare` makes the call's request from the
 //! model once, and the app core's `step` orders the steps: it asks for one
@@ -909,6 +911,32 @@ pub fn Runtime(comptime M: type) type {
             took: *const fn (*anyopaque, Way) void,
         };
 
+        /// A message the runtime received, with its data, as its driver
+        /// passed it: one case per message function. What a `Recorder` is
+        /// told, and what replaying a log hands back to those functions.
+        pub const Input = union(enum) {
+            start,
+            send: struct { action: M.Action, payload: M.Payload, revision: ?u64 },
+            edit: struct { fields: M.Fields, revision: ?u64 },
+            resolve: struct { id: u64, outcome: Outcome },
+            progress: struct { id: u64, data: M.Progress },
+            cancel: u64,
+            notify: M.Notification,
+            start_task: M.Task,
+            refresh,
+            refuse: Rejected,
+        };
+
+        /// What the runtime tells of each message it receives, before it
+        /// handles it, refused ones too: a log records them
+        /// (`message_log.zig`). The data of `input` is the driver's and
+        /// valid only during `heard`, which copies what it keeps and must
+        /// not call the runtime.
+        pub const Recorder = struct {
+            ptr: *anyopaque,
+            heard: *const fn (*anyopaque, Input) void,
+        };
+
         gpa: Allocator,
         app: App,
         /// Holds the cause of the failure, for the runtime's lifetime.
@@ -957,6 +985,9 @@ pub fn Runtime(comptime M: type) type {
         /// takes, and each call that ends without an error. A host and the
         /// C ABI set none.
         probe: ?Probe = null,
+        /// Told each message the runtime receives, with its data. A host
+        /// and the C ABI set none; a driver that records a session does.
+        recorder: ?Recorder = null,
 
         pub fn create(gpa: Allocator, app: App) *Self {
             const rt = must(gpa.create(Self));
@@ -1001,6 +1032,7 @@ pub fn Runtime(comptime M: type) type {
 
         /// Begins the session at the machine's `start`.
         pub fn start(rt: *Self) Event {
+            rt.heard(.start);
             if (rt.status != .new) return reject(.start, .already_started, "the session has already started");
             rt.status = .running;
             rt.begin();
@@ -1114,6 +1146,7 @@ pub fn Runtime(comptime M: type) type {
         /// `payload` is the case of the type the action names as its payload,
         /// or `none` for an action without one; any other case is rejected.
         pub fn sendAny(rt: *Self, action: M.Action, payload: M.Payload, revision: ?u64) Event {
+            rt.heard(.{ .send = .{ .action = action, .payload = payload, .revision = revision } });
             if (rt.gate(.{ .send = action }, false)) |ev| return ev;
             rt.begin();
             return rt.guard(rt.sendInner(action, payload, revision));
@@ -1121,6 +1154,7 @@ pub fn Runtime(comptime M: type) type {
 
         /// Starts a background task (the host calls this, e.g. from a timer).
         pub fn startTask(rt: *Self, task: M.Task) Event {
+            rt.heard(.{ .start_task = task });
             if (rt.gate(.{ .start_task = task }, false)) |ev| return ev;
             rt.begin();
             return rt.guard(rt.startTaskInner(task));
@@ -1135,6 +1169,7 @@ pub fn Runtime(comptime M: type) type {
         /// another effect. A call that waits for one of its subject has no
         /// effect to resolve: its outcome is rejected as not available.
         pub fn resolve(rt: *Self, request_id: u64, outcome: Outcome) Event {
+            rt.heard(.{ .resolve = .{ .id = request_id, .outcome = outcome } });
             const message: Message = .{ .resolve = request_id };
             if (rt.gate(message, true)) |ev| return ev;
             if (!rt.handedOut(request_id)) return unknown(message);
@@ -1145,6 +1180,7 @@ pub fn Runtime(comptime M: type) type {
         /// The effect a call waits for reports progress, with its data.
         /// Returns a fresh `Shown`; data of another effect is rejected.
         pub fn progress(rt: *Self, request_id: u64, data: M.Progress) Event {
+            rt.heard(.{ .progress = .{ .id = request_id, .data = data } });
             const message: Message = .{ .progress = request_id };
             if (rt.gate(message, true)) |ev| return ev;
             if (!rt.handedOut(request_id)) return unknown(message);
@@ -1174,6 +1210,7 @@ pub fn Runtime(comptime M: type) type {
         /// for while it holds is cancelled at once. A call that is no longer
         /// in flight is left alone.
         pub fn cancel(rt: *Self, request_id: u64) Event {
+            rt.heard(.{ .cancel = request_id });
             const message: Message = .{ .cancel = request_id };
             if (rt.gate(message, true)) |ev| return ev;
             if (!rt.handedOut(request_id)) return unknown(message);
@@ -1189,6 +1226,7 @@ pub fn Runtime(comptime M: type) type {
 
         /// Reports a change from outside, such as a file watcher. Returns a fresh `Shown`.
         pub fn notify(rt: *Self, notification: M.Notification) Event {
+            rt.heard(.{ .notify = notification });
             if (rt.gate(.{ .notify = std.meta.activeTag(notification) }, true)) |ev| return ev;
             rt.begin();
             rt.app.vtable.onExternal(rt.app.ptr, notification);
@@ -1198,6 +1236,7 @@ pub fn Runtime(comptime M: type) type {
 
         /// Shows the top view again.
         pub fn refresh(rt: *Self) Event {
+            rt.heard(.refresh);
             // A driver shows the view again for itself: no message names it.
             if (rt.gate(.start, true)) |ev| return ev;
             rt.begin();
@@ -1208,6 +1247,7 @@ pub fn Runtime(comptime M: type) type {
         /// navigates). Rejected if stale or no open view has the form. It
         /// is counted in the form's `edits` either way, while the session runs.
         pub fn edit(rt: *Self, fields: M.Fields, revision: ?u64) Event {
+            rt.heard(.{ .edit = .{ .fields = fields, .revision = revision } });
             const form = std.meta.activeTag(fields);
             const message: Message = .{ .edit = form };
             if (rt.gate(message, true)) |ev| return ev;
@@ -1232,6 +1272,7 @@ pub fn Runtime(comptime M: type) type {
         /// counted in the form's `edits`, as one the runtime refuses is,
         /// while the session runs.
         pub fn refuse(rt: *Self, rejected: Rejected) Event {
+            rt.heard(.{ .refuse = rejected });
             if (rt.status == .running) switch (rejected.message) {
                 .edit => |of| if (of) |form| {
                     rt.edits[indexOf(form)] += 1;
@@ -1292,6 +1333,11 @@ pub fn Runtime(comptime M: type) type {
         }
 
         // ---- message handling ----
+
+        /// Tells the recorder, if one is set, of a message the runtime received.
+        fn heard(rt: *const Self, input: Input) void {
+            if (rt.recorder) |r| r.heard(r.ptr, input);
+        }
 
         /// What a message returns without doing anything, or null while the
         /// session runs. `late` says whether it may arrive after the session
