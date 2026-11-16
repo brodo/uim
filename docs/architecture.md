@@ -289,19 +289,25 @@ from where earlier sessions reached something new, and says what no session reac
   action a view accepts was sent there while available, a case of a route or its `otherwise`
   was taken, an effect was asked for or ended with a result or an error, a call of an operation
   ended, an operation took one of its error routes or one of the machine's, a task was started,
-  a notification of a kind was sent. `Simulation(M).Point` names one with the machine's enums,
-  and `Simulation(M).points` lists them all, built at compile time from the tables. The
-  simulator sees the views, actions and effects; the runtime tells the rest to its optional
-  `probe`, which a host and the C ABI leave unset.
+  a notification of a kind was sent, a form was valid while its view was the top one: that is
+  where an action that needs a valid form is available. `Simulation(M).Point` names one with
+  the machine's enums, and `Simulation(M).points` lists them all, built at compile time from
+  the tables. The simulator sees the views, actions, effects and forms; the runtime tells the
+  rest to its optional `probe`, which a host and the C ABI leave unset.
 - **Prefixes.** The steps up to the message that first reached a point, with their deferral
   decisions, are the point's prefix. A point has one; a shorter one that reaches it later takes
   its place.
 - **Rounds.** Each round makes a fresh core, replays a prefix and sends `budget.messages` random
   messages after it, then lets every request finish, with the invariants checked after every
   message. A prefix is chosen by weight: more with each action available at its end that was
-  never sent in that view, less each time its round reached nothing new. After it, the actions never sent in their
-  view come first, and an effect that never ended with an error, or never with one an error
-  route names, is held and failed with such an error. `budget.rounds` bounds the rounds; the
+  never sent in that view, less each time its round reached nothing new. After it, the actions
+  never sent in their view come first, and an effect that never ended with an error, or never
+  with one an error route names, is held and failed with such an error. Where the top view
+  accepts an action that needs a valid form and was never sent there, and its form is not
+  valid, an edit of that form comes before them. An edit of a round sets every field of its
+  form now and then, and more often than not where it comes first, each from what the world
+  says a user could pick and from its type otherwise; an edit of a random session sets one
+  field. `budget.rounds` bounds the rounds; the
   exploration ends before when every point is reached. The first round starts from nothing,
   and so does one in `budget.starts`, with a new seed for the world: a prefix carries the seed
   of the round it comes from, so the corpus holds worlds of several seeds.

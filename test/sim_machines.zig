@@ -309,6 +309,67 @@ pub const locks = struct {
     };
 };
 
+/// A dialog whose form opens invalid: each of its four fields must be filled
+/// in. Its `join` needs the form valid and leads to a view nothing else opens.
+/// A second form opens valid.
+pub const signup = struct {
+    pub const Member = struct {
+        name: ?[]const u8 = null,
+        mail: ?[]const u8 = null,
+        street: ?[]const u8 = null,
+        city: ?[]const u8 = null,
+    };
+
+    pub const Note = struct {
+        text: ?[]const u8 = null,
+    };
+
+    pub const machine: uim.Machine = .{
+        .start = .to(.Home),
+        .state = State,
+        .forms = &.{
+            .{ .name = .Member, .type = Member },
+            .{ .name = .Note, .type = Note },
+        },
+        .views = &.{
+            .{
+                .name = .Home,
+                .kind = .main,
+                .actions = &.{
+                    .{ .name = .sign, .do = .to(.Sign) },
+                    .{ .name = .note, .do = .to(.Remark) },
+                    .{ .name = .wait, .do = .stay },
+                },
+            },
+            .{
+                .name = .Sign,
+                .kind = .dialog,
+                .form = .Member,
+                .actions = &.{
+                    .{ .name = .join, .do = .to(.Joined), .valid_form = true },
+                    .{ .name = .cancel, .do = .back },
+                },
+            },
+            .{
+                .name = .Remark,
+                .kind = .dialog,
+                .form = .Note,
+                .actions = &.{
+                    .{ .name = .keep, .do = .back, .valid_form = true },
+                    .{ .name = .cancel, .do = .back },
+                },
+            },
+            .{
+                .name = .Joined,
+                .kind = .dialog,
+                .actions = &.{.{ .name = .close, .do = .home }},
+            },
+        },
+    };
+
+    pub const M = uim.Compiled(machine);
+};
+
 /// A machine whose view model and result hold an `i128`, which has no C
 /// layout. It runs on the runtime and in the simulator; only the C ABI and
 /// the header ask for a C layout, and refuse it.

@@ -36,14 +36,16 @@
 //! shown, an action a view accepts sent there, a case of a route or its
 //! `otherwise` taken, an effect asked for and ended either way, a call of an
 //! operation ended, an error route taken, a task started, a notification
-//! sent. The runtime's `probe` tells it the routes, the error routes and the
-//! calls that ended. The steps up to the message that first reached a point
-//! are its prefix. Each round replays a prefix on a fresh core, chosen by
-//! weight, or now and then starts from nothing with a new seed for the world,
-//! and goes on with random messages that prefer what was never done;
-//! a prefix that replays differently is a violation. `explore` returns the
-//! violation, if any, and a `Coverage`: the points reached, each with its
-//! prefix, and those not reached.
+//! sent, a form valid. The runtime's `probe` tells it the routes, the error
+//! routes and the calls that ended. The steps up to the message that first
+//! reached a point are its prefix. Each round replays a prefix on a fresh
+//! core, chosen by weight, or now and then starts from nothing with a new
+//! seed for the world, and goes on with random messages that prefer what was
+//! never done: an action never sent in its view, an edit where such an action
+//! waits for a valid form, which may fill the whole form, and an error an
+//! effect never ended with. A prefix that replays differently is a
+//! violation. `explore` returns the violation, if any, and a `Coverage`: the
+//! points reached, each with its prefix, and those not reached.
 //!
 //!     const found = try S.explore(gpa, &maker, 1, .{ .rounds = 2000, .messages = 20 });
 //!     defer found.coverage.deinit();
@@ -202,6 +204,8 @@ pub fn Simulation(comptime M: type) type {
             task: M.Task,
             /// A notification of the kind was sent.
             notification: M.NotificationKind,
+            /// The form was valid while its view was the top one.
+            valid: M.Form,
 
             /// The point as a Zig literal, the way a test lists it.
             pub fn format(p: Point, w: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -230,6 +234,7 @@ pub fn Simulation(comptime M: type) type {
                         try w.writeAll(".{ .machine_error = null }"),
                     .task => |t| try w.print(".{{ .task = .{f} }}", .{id(t)}),
                     .notification => |k| try w.print(".{{ .notification = .{f} }}", .{id(k)}),
+                    .valid => |f| try w.print(".{{ .valid = .{f} }}", .{id(f)}),
                 }
             }
 
@@ -251,9 +256,11 @@ pub fn Simulation(comptime M: type) type {
             machine_error: usize,
             task: usize,
             notification: usize,
+            valid: usize,
             len: usize,
         };
 
+        const form_count = @typeInfo(M.Form).@"enum".field_names.len;
         const effect_count = @typeInfo(M.Effect).@"enum".field_names.len;
         const error_count = @typeInfo(M.Error).@"enum".field_names.len;
         const notification_count = @typeInfo(M.NotificationKind).@"enum".field_names.len;
@@ -314,6 +321,8 @@ pub fn Simulation(comptime M: type) type {
             at += tables.tasks.len;
             l.notification = at;
             at += notification_count;
+            l.valid = at;
+            at += form_count;
             l.len = at;
             break :blk l;
         };
@@ -322,7 +331,8 @@ pub fn Simulation(comptime M: type) type {
         /// the views, the actions each accepts, the cases and the `otherwise`
         /// of each route, each effect asked for and ended either way, each
         /// operation ended and each error route it can take, each of the
-        /// machine's error routes, the tasks and the kinds of notification.
+        /// machine's error routes, the tasks, the kinds of notification and
+        /// each form valid.
         pub const points: [layout.len]Point = blk: {
             @setEvalBranchQuota(1_000_000);
             var out: [layout.len]Point = undefined;
@@ -354,6 +364,7 @@ pub fn Simulation(comptime M: type) type {
             for (machine_routed, 0..) |e, k| out[layout.machine_error + k] = .{ .machine_error = errorOf(e) };
             for (0..tables.tasks.len) |i| out[layout.task + i] = .{ .task = @fromBackingInt(i) };
             for (0..notification_count) |i| out[layout.notification + i] = .{ .notification = @fromBackingInt(i) };
+            for (0..form_count) |i| out[layout.valid + i] = .{ .valid = @fromBackingInt(i) };
             break :blk out;
         };
 
@@ -394,6 +405,7 @@ pub fn Simulation(comptime M: type) type {
                 },
                 .task => |t| return layout.task + @backingInt(t),
                 .notification => |k| return layout.notification + @backingInt(k),
+                .valid => |f| return layout.valid + @backingInt(f),
             }
         }
 
@@ -502,8 +514,9 @@ pub fn Simulation(comptime M: type) type {
             /// - `candidates(arena, place: Place, field, shown) !?Candidates`: the values a user
             ///   could pick for the field `field` at `place`, e.g. the changed paths for the
             ///   `path` of a payload. Empty if there are none right now (the action or the edit
-            ///   is then skipped); null if the field means nothing special there (the simulator
-            ///   then makes a value up from the type). Default: null.
+            ///   is then skipped, and an edit of a whole form leaves the field out); null if the
+            ///   field means nothing special there (the simulator then makes a value up from the
+            ///   type). Default: null.
             /// - `begin(seed) !void`: the session starts, before the runtime does. `seed` is the
             ///   world's own: a world that behaves randomly seeds its generator with it and
             ///   draws from that for the state it starts in and in `execute`, and from nothing
@@ -801,6 +814,37 @@ pub fn Simulation(comptime M: type) type {
                 return false;
             }
 
+            /// In an exploration, the form of the view `shown` shows if an edit is what is
+            /// missing there: the form is not valid, and the view accepts an action that
+            /// needs a valid form and was never sent there.
+            fn formToFill(sim: *const Simulator, shown: *const Shown) ?M.Form {
+                if (comptime !has_forms) return null;
+                const ex = sim.explorer orelse return null;
+                const form = shown.form orelse return null;
+                if (form.valid or !unsentNeedsForm(ex, shown.view)) return null;
+                return form.form();
+            }
+
+            /// Does `view` accept an action that needs a valid form and was never sent there?
+            fn unsentNeedsForm(ex: *const Explorer, view: M.View) bool {
+                for (viewOf(view).accepts) |info| {
+                    if (!info.def.valid_form) continue;
+                    const action: M.Action = @fromBackingInt(@intCast(info.def.action));
+                    if (!ex.reached(.{ .action = .{ .view = view, .action = action } })) return true;
+                }
+                return false;
+            }
+
+            /// In an exploration, is an edit what is missing in the top view (`formToFill`)?
+            fn editMissing(sim: *Simulator) Err!bool {
+                if (comptime !has_forms) return false;
+                const ex = sim.explorer orelse return false;
+                const view = (sim.rt.top() orelse return false).view;
+                if (!unsentNeedsForm(ex, view)) return false;
+                const shown = try sim.shownNow() orelse return false;
+                return sim.formToFill(shown) != null;
+            }
+
             /// Counts `p` as reached by the message that runs, in an exploration.
             fn reach(sim: *Simulator, p: Point) void {
                 if (sim.explorer) |ex| ex.reach(p);
@@ -880,13 +924,15 @@ pub fn Simulation(comptime M: type) type {
             fn weights(sim: *Simulator) Err![@typeInfo(Choice).@"enum".field_names.len]u32 {
                 const held: u32 = @intFromBool(sim.held.items.len != 0);
                 const in_flight: u32 = @intFromBool((try sim.flying()).len != 0);
-                // In an exploration, what was never done comes first.
-                const unsent: u32 = @intFromBool(try sim.unsentAvailable());
+                // In an exploration, what was never done comes first: an edit where an action
+                // never sent waits for a valid form, before an action that is available.
+                const to_fill: u32 = @intFromBool(try sim.editMissing());
+                const unsent: u32 = @intFromBool(to_fill == 0 and try sim.unsentAvailable());
                 const to_fail: u32 = @intFromBool(sim.heldUnfailed() != null);
                 var out: [@typeInfo(Choice).@"enum".field_names.len]u32 = undefined;
                 for (&out, 0..) |*w, i| w.* = switch (@as(Choice, @fromBackingInt(@intCast(i)))) {
                     .send => 10 + 30 * unsent,
-                    .edit => 4,
+                    .edit => 4 + 120 * to_fill,
                     .misuse => 1,
                     .finish => 6 * held,
                     .fail => 2 * held + 20 * to_fail,
@@ -1112,23 +1158,29 @@ pub fn Simulation(comptime M: type) type {
                     if (M.formOf(sim.rt.frameAt(i).view)) |f| try forms.append(a, f);
                 }
                 if (forms.items.len == 0) return false;
-                switch (sim.choose(M.Form, forms.items)) {
+                // In an exploration, the form an action never sent waits for comes first, and
+                // an edit fills the whole form now and then, there more often than not.
+                const missing = sim.formToFill(shown);
+                const whole = sim.explorer != null and
+                    sim.random().uintLessThan(u8, 4) < @as(u8, if (missing == null) 1 else 3);
+                switch (missing orelse sim.choose(M.Form, forms.items)) {
                     inline else => |form| {
                         const F = @FieldType(M.Fields, @tagName(form));
                         if (F == void) return false;
                         const info = @typeInfo(F).@"struct";
                         if (info.field_names.len == 0) return false;
-                        // One field changes; a field that must be there is sent with it.
-                        const at = sim.random().uintLessThan(usize, info.field_names.len);
+                        // One field changes, or every one; a field that must be there is sent
+                        // with it. Of a whole form, a field with nothing to pick is left out.
+                        const at = if (whole) 0 else sim.random().uintLessThan(usize, info.field_names.len);
                         var fields: F = undefined;
                         inline for (info.field_names, info.field_types, 0..) |name, Field, i| {
                             const optional = @typeInfo(Field) == .optional;
                             const Child = if (optional) @typeInfo(Field).optional.child else Field;
-                            @field(fields, name) = if (optional and i != at)
+                            @field(fields, name) = if (optional and !whole and i != at)
                                 null
                             else
                                 sim.typedText(Child, .{ .form = form }, name, shown) catch |e| switch (e) {
-                                    error.NoValue => return false,
+                                    error.NoValue => if (optional and whole) null else return false,
                                     else => |other| return other,
                                 };
                         }
@@ -1599,6 +1651,7 @@ pub fn Simulation(comptime M: type) type {
                 sim.last_stack.clearRetainingCapacity();
                 try sim.last_stack.appendSlice(sim.gpa, shown.stack);
                 for (shown.stack) |view| sim.reach(.{ .view = view });
+                if (has_forms) if (shown.form) |form| if (form.valid) sim.reach(.{ .valid = form.form() });
             }
 
             fn liveState(sim: *Simulator) Rt.State {
@@ -1992,8 +2045,10 @@ pub fn Simulation(comptime M: type) type {
         /// Explores the machine from the prefixes that reached something new.
         /// Each round makes a fresh core of `maker` (see `simulate`), replays
         /// a prefix chosen by weight, sends `budget.messages` random messages
-        /// after it, preferring the actions never sent in their view and the
-        /// errors an effect never ended with, and lets every request finish,
+        /// after it, preferring the actions never sent in their view, an edit
+        /// where one of them waits for a valid form, which fills the whole
+        /// form more often than not, and the errors an effect never ended
+        /// with, and lets every request finish,
         /// with the invariants checked after every message. A message that
         /// reaches a point first, or in fewer steps than its prefix, makes the
         /// steps up to it the point's prefix. The first round starts from

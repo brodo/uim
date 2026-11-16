@@ -940,3 +940,161 @@ test "a world that draws from elsewhere than its seed replays a prefix different
     const v = found.violation orelse return error.TestExpectedViolation;
     try expectContains(v.problem, "two runs of the same seed differ");
 }
+
+/// The app core and the world of `machines.signup`: every field of a member
+/// must be filled in, the mail with an address, which the world offers; a
+/// note is valid as it is. The views it is shown are counted in `seen`.
+const Signup = struct {
+    const U = machines.signup.M;
+    const S = sim.Simulation(U);
+    const Rt = S.Rt;
+
+    runtime: *Rt,
+    world: S.World,
+    forms: uim.FormStore(U) = .init(gpa),
+    seen: *std.EnumSet(U.View),
+
+    pub fn destroy(c: *Signup) void {
+        c.forms.deinit();
+        c.runtime.destroy();
+        gpa.destroy(c);
+    }
+
+    pub fn state(_: *const Signup, _: Allocator, _: []const Rt.Running) U.State {
+        return .{ .ok = true };
+    }
+
+    pub fn edit(c: *Signup, comptime form: U.Form, fields: U.FieldsOf(form)) void {
+        c.forms.edit(form, fields);
+    }
+
+    pub fn onOpen(c: *Signup, comptime view: U.View, params: U.ViewParamsOf(view)) void {
+        c.forms.openFor(view, params);
+    }
+
+    pub fn onClose(c: *Signup, comptime view: U.View, _: U.ViewParamsOf(view)) void {
+        if (comptime U.formOf(view)) |form| c.forms.close(form);
+    }
+
+    pub fn validate(c: *const Signup, _: Allocator, comptime form: U.Form) Rt.Checked(form) {
+        const fields = c.forms.get(form).?; // the form of the top view is open
+        if (form == .Note) return .{ .fields = fields };
+        var errors: U.NotesOf(form) = .{};
+        inline for (@typeInfo(U.FieldsOf(form)).@"struct".field_names) |name| {
+            const text: []const u8 = @field(fields, name) orelse "";
+            if (text.len == 0) @field(errors, name) = "Required";
+        }
+        if (errors.mail == null and std.mem.indexOfScalar(u8, fields.mail.?, '@') == null) errors.mail = "No address";
+        return .{ .fields = fields, .errors = errors };
+    }
+
+    pub fn candidates(
+        _: *Signup,
+        _: Allocator,
+        place: S.Place,
+        field: []const u8,
+        _: *const Rt.Shown,
+    ) !?sim.Candidates {
+        if (place == .form and std.mem.eql(u8, field, "mail")) return .{ .bytes = &.{ "a@b.c", "d@e.f" } };
+        return null;
+    }
+
+    pub fn check(c: *Signup, _: *const S.Simulator, shown: *const Rt.Shown, _: *sim.Problems) !void {
+        c.seen.insert(shown.view);
+    }
+
+    const Make = struct {
+        seen: *std.EnumSet(U.View),
+
+        pub fn make(mk: *const Make) !*Signup {
+            const c = try gpa.create(Signup);
+            c.* = .{ .runtime = undefined, .world = .of(c), .seen = mk.seen };
+            c.runtime = Rt.create(gpa, .of(c));
+            return c;
+        }
+    };
+};
+
+test "a machine has a point for each form: it was valid" {
+    const S = Signup.S;
+    // 4 views, 8 actions they accept and 2 forms.
+    try expectEqual(14, S.points.len);
+    try expectEqual(S.Point{ .valid = .Member }, S.points[12]);
+    try expectEqual(S.Point{ .valid = .Note }, S.points[13]);
+    const text = try gpa.print("{f}", .{S.Point{ .valid = .Member }});
+    defer gpa.free(text);
+    try expectEqualStrings(".{ .valid = .Member }", text);
+    // A machine without forms has none.
+    for (Locks.S.points) |p| try expect(std.meta.activeTag(p) != .valid);
+}
+
+test "an exploration fills in a form that random sessions of as many messages do not" {
+    const S = Signup.S;
+    const rounds = 30;
+    const messages = 20;
+    var seen: std.EnumSet(Signup.U.View) = .empty;
+    const mk: Signup.Make = .{ .seen = &seen };
+    var opened: usize = 0;
+    for (0..rounds) |seed| {
+        const core = try mk.make();
+        defer core.destroy();
+        var s: S.Simulator = .init(gpa, core.runtime, core.world, seed, .{});
+        defer s.deinit();
+        try expect(try s.run(messages) == null);
+        for (s.log.items) |line| opened += @intFromBool(std.mem.startsWith(u8, line, "send sign"));
+    }
+    // They open the dialog often, and leave it before its form is filled in.
+    try expect(opened > rounds);
+    try expect(!seen.contains(.Joined));
+
+    seen = .empty;
+    const found = try S.explore(gpa, &mk, 1, .{ .rounds = rounds, .messages = messages });
+    defer found.deinit();
+    try expect(found.violation == null);
+    const coverage = found.coverage;
+    try expect(coverage.has(.{ .valid = .Member }));
+    try expect(coverage.has(.{ .action = .{ .view = .Sign, .action = .join } }));
+    try expect(coverage.has(.{ .view = .Joined }));
+    try expect(seen.contains(.Joined));
+    try expectEqual(0, coverage.missed.len);
+
+    for (coverage.reached) |r| switch (r.point) {
+        .valid => |form| {
+            const last = r.prefix[r.prefix.len - 1].step;
+            // A note is valid when its dialog opens; a member's form after an edit, an
+            // ordinary step, which replays.
+            try expect(if (form == .Note) last == .send else last == .edit and last.edit == .Member);
+            // The edit filled the whole form, the mail with an address the world offers.
+            if (form == .Member) {
+                const member = last.edit.Member;
+                try expect(member.name != null and member.street != null and member.city != null);
+                try expect(std.mem.indexOfScalar(u8, member.mail.?, '@') != null);
+            }
+            try expect(try S.replay(gpa, &mk, r.prefix, 0) == null);
+        },
+        else => {},
+    };
+}
+
+test "an exploration that fills in forms is driven by its seed" {
+    const S = Signup.S;
+    var seen: std.EnumSet(Signup.U.View) = .empty;
+    const mk: Signup.Make = .{ .seen = &seen };
+    const budget: S.Budget = .{ .rounds = 6, .messages = 10 };
+    const first = try S.explore(gpa, &mk, 7, budget);
+    defer first.deinit();
+    const second = try S.explore(gpa, &mk, 7, budget);
+    defer second.deinit();
+    try expect(first.violation == null and second.violation == null);
+    const a = first.coverage;
+    const b = second.coverage;
+    try expectEqual(a.rounds, b.rounds);
+    try expectEqual(a.missed.len, b.missed.len);
+    for (a.missed, b.missed) |x, y| try expectEqual(x, y);
+    try expectEqual(a.reached.len, b.reached.len);
+    for (a.reached, b.reached) |x, y| {
+        try expectEqual(x.point, y.point);
+        try expectEqual(x.prefix.len, y.prefix.len);
+        for (x.prefix, y.prefix) |s, t| try expect(uim.typed.eql(s, t));
+    }
+}
