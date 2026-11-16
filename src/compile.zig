@@ -29,9 +29,15 @@
 //! - `Condition`, the conditions, `Variable`, the variables they read, and
 //!   `ValueOf(variable)`, the type of a variable's value
 //! - `conditions`, which calls the condition a place names with the
-//!   variables it reads, says which condition stands where and what it
-//!   reads, and whether an action's can hold in a view; and
-//!   `actionConstants`, the constant params of an action as a `Context`
+//!   variables it reads, says which condition stands where, what it reads
+//!   and what kind each variable is, and whether an action's can hold in a
+//!   view; and `actionConstants`, the constant params of an action as a
+//!   `Context`
+//!
+//! Beside `Compiled`: `valueCount`, `valueAt` and `valueIndex` count and
+//! enumerate the values of a type with few (a `bool`, an exhaustive enum, an
+//! optional of one), which a condition is tried with in a view, up to
+//! `tried_values` combinations.
 //!
 //! A machine with a mistake doesn't compile: check.zig says what is wrong.
 //!
@@ -617,6 +623,11 @@ pub fn Compiled(comptime d: def.Machine) type {
                 return conditionOf(d.tasks[@backingInt(task)].when orelse return null);
             }
 
+            /// What kind of variable `v` is: a value of the state, the view, a param, …
+            pub fn kindOf(comptime v: Variable) def.Read.Of {
+                return variables[@backingInt(v)].of;
+            }
+
             /// The value of the variable `v` in `state`: a variable of the
             /// state, `live` or a value at a path. The others are read where
             /// a condition stands.
@@ -1126,6 +1137,18 @@ pub fn valueAt(comptime T: type, k: usize) T {
         .bool => k == 1,
         .@"enum" => std.enums.values(T)[k],
         .optional => |o| if (k == 0) null else valueAt(o.child, k - 1),
+        else => @compileError(@typeName(T) ++ " has too many values to try each"),
+    };
+}
+
+/// The place of `value` among the values of `T` (`valueAt`).
+pub fn valueIndex(comptime T: type, value: T) usize {
+    return switch (@typeInfo(T)) {
+        .bool => @intFromBool(value),
+        .@"enum" => switch (value) {
+            inline else => |v| comptime std.mem.indexOfScalar(T, std.enums.values(T), v).?,
+        },
+        .optional => |o| if (value) |v| 1 + valueIndex(o.child, v) else 0,
         else => @compileError(@typeName(T) ++ " has too many values to try each"),
     };
 }

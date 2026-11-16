@@ -40,7 +40,10 @@
 //! sent, a form valid. The runtime's `probe` tells it the routes, the error
 //! routes and the calls that ended. The steps up to the message that first
 //! reached a point are its prefix; so are those up to the message after which
-//! an action never sent in a view was first available, there or in any view.
+//! an action never sent in a view was first available, there or in any view,
+//! and those up to the first message that ended with a combination of values
+//! of what a condition reads of the view and of the state, where those have
+//! few values.
 //! Each round replays a prefix on a fresh core, chosen by weight: more with
 //! each such action at its end, the more the more seldom a message ended with
 //! it available. Now and then a round starts from nothing with a new seed for
@@ -62,6 +65,7 @@ const ArenaAllocator = std.heap.ArenaAllocator;
 const m = @import("machine.zig");
 const typed = @import("typed.zig");
 const rt_mod = @import("runtime.zig");
+const compile = @import("compile.zig");
 const RejectedReason = rt_mod.RejectedReason;
 
 /// Errors of the simulator's public functions: it ran out of memory for its
@@ -417,6 +421,89 @@ pub fn Simulation(comptime M: type) type {
             };
             break :blk out;
         };
+
+        // ---- the values the conditions read ----
+
+        /// Does the explorer read `v` at the end of a message? The view, and a
+        /// value of the state with few values (`compile.valueCount`).
+        fn readable(comptime v: M.Variable) bool {
+            return switch (M.conditions.kindOf(v)) {
+                .view => true,
+                .state => compile.valueCount(M.ValueOf(v)) != null,
+                else => false,
+            };
+        }
+
+        /// The inputs of a condition: the variables it reads that the
+        /// explorer reads (`readable`), how many combinations of values they
+        /// have, and where those begin in the explorer's tables.
+        const Input = struct { vars: []const M.Variable, count: usize, at: usize };
+
+        /// The inputs of the conditions, each once. A condition that reads
+        /// no readable variable has none, nor does one whose readable
+        /// variables have more than `compile.tried_values` combinations.
+        const inputs: []const Input = blk: {
+            @setEvalBranchQuota(10_000_000);
+            var out: []const Input = &.{};
+            var at: usize = 0;
+            for (std.enums.values(M.Condition)) |c| {
+                var vars: []const M.Variable = &.{};
+                var count: usize = 1;
+                for (M.conditions.reads(c)) |v| if (readable(v)) {
+                    vars = vars ++ .{v};
+                    count *= compile.valueCount(M.ValueOf(v)).?;
+                };
+                if (vars.len == 0 or count > compile.tried_values) continue;
+                const seen = for (out) |in| {
+                    if (std.mem.eql(M.Variable, in.vars, vars)) break true;
+                } else false;
+                if (seen) continue;
+                out = out ++ .{Input{ .vars = vars, .count = count, .at = at }};
+                at += count;
+            }
+            break :blk out;
+        };
+
+        /// How many combinations of values the inputs have, all together.
+        const input_values: usize = blk: {
+            var n: usize = 0;
+            for (inputs) |in| n += in.count;
+            break :blk n;
+        };
+
+        /// The variables of each input, by their names.
+        const input_names: [inputs.len][]const u8 = blk: {
+            var out: [inputs.len][]const u8 = undefined;
+            for (inputs, &out) |in, *name| {
+                name.* = "";
+                for (in.vars, 0..) |v, i| name.* = name.* ++ (if (i == 0) "" else ", ") ++ @tagName(v);
+            }
+            break :blk out;
+        };
+
+        /// The variables of the input whose combination of values is at `at`
+        /// in the explorer's tables, by their names.
+        fn inputName(at: usize) []const u8 {
+            for (inputs, input_names) |in, name| if (at < in.at + in.count) return name;
+            unreachable;
+        }
+
+        /// The combination of values of each input in `state` with `view`
+        /// on top, as its place in the explorer's tables.
+        fn valuesOf(state: *const M.State, view: M.View, out: *[inputs.len]u32) void {
+            @setEvalBranchQuota(1_000_000);
+            inline for (inputs, 0..) |in, k| {
+                var combination: usize = 0;
+                inline for (in.vars) |v| {
+                    const T = M.ValueOf(v);
+                    const of_view = comptime M.conditions.kindOf(v) == .view;
+                    const value = if (of_view) view else M.conditions.valueOf(v, state);
+                    const count = comptime compile.valueCount(T).?;
+                    combination = combination * count + compile.valueIndex(T, value);
+                }
+                out[k] = @intCast(in.at + combination);
+            }
+        }
 
         /// The place of `p` in `points`, or null if the machine has no such point.
         fn pointIndex(p: Point) ?usize {
@@ -795,16 +882,22 @@ pub fn Simulation(comptime M: type) type {
                 }
                 sim.replaying = null;
                 if (mark) |k| if (sim.explorer.?.firstOf(k) != steps.len) {
-                    const p = points[k.point];
                     return switch (k.why) {
-                        .reached => sim.violate(differ ++ "replayed, it did not reach {f}", .{ steps.len, p }),
+                        .reached => sim.violate(
+                            differ ++ "replayed, it did not reach {f}",
+                            .{ steps.len, points[k.point] },
+                        ),
                         .available => sim.violate(
                             differ ++ "replayed, it did not make {f} available",
-                            .{ steps.len, p },
+                            .{ steps.len, points[k.point] },
                         ),
                         .anywhere => sim.violate(
                             differ ++ "replayed, it did not make the action of {f} available",
-                            .{ steps.len, p },
+                            .{ steps.len, points[k.point] },
+                        ),
+                        .value => sim.violate(
+                            differ ++ "replayed, it did not end with the values of {s} it first ended with",
+                            .{ steps.len, inputName(k.point) },
                         ),
                     };
                 };
@@ -1692,7 +1785,12 @@ pub fn Simulation(comptime M: type) type {
                 if (sim.explorer) |ex| {
                     const top_view: ?M.View = if (sim.finished) null else if (sim.rt.top()) |f| f.view else null;
                     const available = if (top_view == null) &.{} else try a.dupe(M.Action, sim.rt.availableActions());
-                    if (top_view) |view| ex.saw(view, available);
+                    if (top_view) |view| {
+                        ex.saw(view, available);
+                        var values: [inputs.len]u32 = undefined;
+                        valuesOf(sim.rt.state(), view, &values);
+                        ex.sawValues(&values);
+                    }
                     while (ex.ends.items.len < sim.steps.items.len) try ex.ends.append(ex.gpa, .{});
                     ex.ends.items[sim.steps.items.len - 1] = .{ .view = top_view, .available = available };
                 }
@@ -1974,13 +2072,16 @@ pub fn Simulation(comptime M: type) type {
             /// The number of the message that runs, counted from 1; 0 between messages.
             now: u32 = 0,
 
-            /// Why a prefix is kept for a point: its last message reached the
-            /// point, or, for an action point no round reached, left the action
-            /// available in its view, or in any view.
-            const Why = enum { reached, available, anywhere };
+            /// Why a prefix is kept: its last message reached a point, or,
+            /// for an action point no round reached, left the action
+            /// available in its view, or in any view; or it ended with a
+            /// combination of values of an input (`inputs`) that no message
+            /// ended with before.
+            const Why = enum { reached, available, anywhere, value };
             const why_count = @typeInfo(Why).@"enum".field_names.len;
 
-            /// A point and why a prefix is kept for it.
+            /// What a prefix is kept for and why: a point, or for `.value` a
+            /// combination of values, by its place in its table.
             const Mark = struct { why: Why, point: usize };
 
             /// Where a session is after a message: the top view, null where
@@ -1992,8 +2093,8 @@ pub fn Simulation(comptime M: type) type {
 
             /// A prefix: its steps, the action points available at its end
             /// (none where the session finished), what its last message did
-            /// first, how many points it is kept for, and how often a round
-            /// replayed it and reached no new point.
+            /// first, how many points or combinations of values it is kept
+            /// for, and how often a round replayed it and reached nothing new.
             const Entry = struct {
                 steps: []const Recorded,
                 available: []u32,
@@ -2013,10 +2114,11 @@ pub fn Simulation(comptime M: type) type {
                 const a = own.allocator();
                 var kept: [why_count][]?u32 = undefined;
                 var first: [why_count][]u32 = undefined;
-                for (&kept, &first) |*k, *f| {
-                    k.* = try a.alloc(?u32, points.len);
+                for (&kept, &first, 0..) |*k, *f, why| {
+                    const len = if (why == @backingInt(Why.value)) input_values else points.len;
+                    k.* = try a.alloc(?u32, len);
                     @memset(k.*, null);
-                    f.* = try a.alloc(u32, points.len);
+                    f.* = try a.alloc(u32, len);
                     @memset(f.*, 0);
                 }
                 const anywhere = try a.alloc(u32, action_count);
@@ -2066,6 +2168,15 @@ pub fn Simulation(comptime M: type) type {
                     const any = &ex.anywhere[@backingInt(action)];
                     if (any.* == 0) any.* = ex.now;
                 }
+            }
+
+            /// A message ended with the combinations of values `values`, one per input.
+            fn sawValues(ex: *Explorer, values: []const u32) void {
+                if (ex.now == 0) return;
+                const here = ex.first[@backingInt(Why.value)];
+                for (values) |i| if (here[i] == 0) {
+                    here[i] = ex.now;
+                };
             }
 
             /// The number of the message of this round after which `mark` first held.
@@ -2176,9 +2287,10 @@ pub fn Simulation(comptime M: type) type {
             /// Keeps the steps up to the message after which each point first
             /// held this round, as its prefix for that reason, where it has
             /// none or a longer one. A point reached gives up its prefixes
-            /// for the other reasons. The prefix replayed, `chosen`, counts
-            /// as fruitless if no point was reached that no round reached
-            /// before.
+            /// for the other reasons. The same holds for each combination of
+            /// values of an input. The prefix replayed, `chosen`, counts as
+            /// fruitless if no point was reached, and no combination met,
+            /// that no round reached or met before.
             fn keep(ex: *Explorer, steps: []const Recorded, chosen: ?usize) Allocator.Error!void {
                 const made = try ex.gpa.alloc(?u32, steps.len);
                 defer ex.gpa.free(made);
@@ -2191,12 +2303,11 @@ pub fn Simulation(comptime M: type) type {
                     const kept = ex.kept[@backingInt(why)];
                     for (ex.first[@backingInt(why)], 0..) |k, i| {
                         if (k == 0) continue;
-                        if (why != .reached and ex.prefixes()[i] != null) continue;
+                        if (why != .reached and why != .value and ex.prefixes()[i] != null) continue;
                         if (kept[i]) |old| if (ex.entries.items[old].steps.len <= k) continue;
-                        if (why == .reached and kept[i] == null) {
-                            new = true;
-                            if (points[i] == .action) ex.unsent[action_of[i]] -= 1;
-                        }
+                        if (kept[i] == null and (why == .reached or why == .value)) new = true;
+                        if (why == .reached and kept[i] == null and points[i] == .action)
+                            ex.unsent[action_of[i]] -= 1;
                         const entry = try ex.entryAt(steps, made, k, .{ .why = why, .point = i });
                         ex.release(why, i);
                         kept[i] = entry;
@@ -2277,7 +2388,9 @@ pub fn Simulation(comptime M: type) type {
         /// makes the steps up to it the point's prefix. A message after which
         /// an action is first available, in a view where it was never sent or
         /// in any view while one that accepts it never sent it, makes the
-        /// steps up to it a prefix too, until the action is sent there. A
+        /// steps up to it a prefix too, until the action is sent there, and
+        /// so does one that first ends with a combination of values of an
+        /// input of the conditions (`inputs`). A
         /// prefix weighs more with each such action at its end, the more the
         /// more seldom it was available. The first round starts from nothing,
         /// and so does one in `budget.starts`, each with a seed for the world

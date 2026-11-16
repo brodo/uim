@@ -831,6 +831,87 @@ test "an exploration reaches a view that random sessions of as many messages do 
     };
 }
 
+/// The app core and the world of `machines.dial`: `up` turns the dial a step
+/// on when its effect ends with a result, the others turn it back.
+const Dial = struct {
+    const D = machines.dial.M;
+    const S = sim.Simulation(D);
+    const Rt = S.Rt;
+
+    runtime: *Rt,
+    world: S.World,
+    at: machines.dial.Step = .s0,
+    opened: *bool,
+
+    pub fn destroy(d: *Dial) void {
+        d.runtime.destroy();
+        gpa.destroy(d);
+    }
+
+    pub fn state(d: *const Dial, _: Allocator, _: []const Rt.Running) D.State {
+        return .{ .step = d.at };
+    }
+
+    pub fn step(
+        d: *Dial,
+        _: Allocator,
+        comptime op: D.Operation,
+        _: Rt.StepCall(op),
+        last: ?D.Last(op),
+    ) D.Next(op) {
+        const l = last orelse return .{ .Tick = {} };
+        switch (l.Tick) {
+            .result => {
+                d.at = if (op == .@"Op.Reset") .s0 else @fromBackingInt(@intCast(@min(@backingInt(d.at) + 1, 5)));
+                return .done;
+            },
+            .failure => |err| return .{ .fail = err },
+        }
+    }
+
+    pub fn check(d: *Dial, _: *const S.Simulator, shown: *const Rt.Shown, _: *sim.Problems) !void {
+        if (shown.view == .Vault) d.opened.* = true;
+    }
+
+    const Make = struct {
+        opened: *bool,
+
+        pub fn make(mk: *const Make) !*Dial {
+            const d = try gpa.create(Dial);
+            d.* = .{ .runtime = undefined, .world = .of(d), .opened = mk.opened };
+            d.runtime = Rt.create(gpa, .of(d));
+            return d;
+        }
+    };
+};
+
+test "an exploration goes on from where a message first ended with values a condition reads" {
+    const S = Dial.S;
+    const rounds = 200;
+    const messages = 40;
+    var opened = false;
+    const mk: Dial.Make = .{ .opened = &opened };
+    for (0..rounds) |seed| {
+        const core = try mk.make();
+        defer core.destroy();
+        var s: S.Simulator = .init(gpa, core.runtime, core.world, seed, .{});
+        defer s.deinit();
+        try expect(try s.run(messages) == null);
+    }
+    // Five `up`s in a row, among seven actions, are seldom sent.
+    try expect(!opened);
+
+    // A message that first ends with the dial at a step is the end of a prefix, though it
+    // reaches no point: each round can go on a step further. An exploration that keeps only
+    // the prefixes of points doesn't open the vault in as many rounds with this seed.
+    const found = try S.explore(gpa, &mk, 1, .{ .rounds = rounds, .messages = messages });
+    defer found.deinit();
+    try expect(found.violation == null);
+    try expect(opened);
+    try expect(found.coverage.has(.{ .action = .{ .view = .Home, .action = .open } }));
+    try expect(found.coverage.has(.{ .view = .Vault }));
+}
+
 test "an exploration is driven by its seed" {
     const S = Locks.S;
     var seen: std.EnumSet(Locks.L.View) = .empty;

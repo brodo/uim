@@ -305,6 +305,51 @@ pub const locks = struct {
     };
 };
 
+/// A main view whose action `up` turns a dial a step on and whose six others
+/// turn it back to the start, each through an operation, and an action
+/// `open`, which leads to a vault, available only while the dial is at its
+/// last step: five `up`s in a row.
+pub const dial = struct {
+    pub const Step = enum { s0, s1, s2, s3, s4, s5 };
+    pub const Dial = struct { step: Step = .s0 };
+
+    pub const machine: uim.Machine = .{
+        .start = .to(.Home),
+        .state = Dial,
+        .conditions = &.{.{ .name = .atLast, .reads = &.{.state(.step)} }},
+        .holds = conditions,
+        .other_errors = &.{.Sometimes},
+        .errors = &.{.{ .name = .any, .do = .to(.Err) }},
+        .views = &.{
+            .{ .name = .Home, .kind = .main, .actions = &.{
+                .{ .name = .up, .do = .to(.@"Op.Up") },
+                .{ .name = .a, .do = .to(.@"Op.Reset") },
+                .{ .name = .b, .do = .to(.@"Op.Reset") },
+                .{ .name = .c, .do = .to(.@"Op.Reset") },
+                .{ .name = .d, .do = .to(.@"Op.Reset") },
+                .{ .name = .e, .do = .to(.@"Op.Reset") },
+                .{ .name = .f, .do = .to(.@"Op.Reset") },
+                .{ .name = .open, .do = .to(.Vault), .when = .atLast },
+            } },
+            .{ .name = .Vault, .kind = .dialog, .actions = &.{.{ .name = .close, .do = .home }} },
+            .{ .name = .Err, .kind = .dialog, .actions = &.{.{ .name = .close, .do = .back }} },
+        },
+        .operations = &.{
+            .{ .name = .@"Op.Up", .then = .stay, .effects = &.{.Tick} },
+            .{ .name = .@"Op.Reset", .then = .stay, .effects = &.{.Tick} },
+        },
+        .effects = &.{.{ .name = .Tick }},
+    };
+
+    pub const M = uim.Compiled(machine);
+
+    pub const conditions = struct {
+        pub fn atLast(step: Step) bool {
+            return step == .s5;
+        }
+    };
+};
+
 /// A main view with sixteen actions that are always available, eight of
 /// which open a small dialog, a menu, and a global action `go` that is
 /// available only while `$.ok` holds, which the world decides when it
