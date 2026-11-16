@@ -15,7 +15,7 @@ const Layer = enum {
     c_layout,
     runtime,
     simulator,
-    /// The messages of a session, recorded and replayed.
+    /// The log that records the messages of a session and replays them.
     message_log,
     host,
     /// The functions a shell calls, around the host.
@@ -52,27 +52,40 @@ const files = [_]check.File{
     file("abi.zig", .c_abi),
     file("header.zig", .header),
     file("layers.zig", .testing),
-    file("root.zig", .library),
+    .ofModule("uim", "root.zig", .library, @embedFile("src/root.zig")),
     file("gen_main.zig", .tool),
 };
 
-test "each layer of the library keeps to its imports and its IO" {
-    try check.expectNone(&files, .{
-        .machine = .{ .imports = &.{.machine}, .io = .none },
-        .c_layout = .{ .imports = &.{}, .io = .none },
-        .runtime = .{ .imports = &.{.machine}, .io = .none },
-        .simulator = .{ .imports = &.{ .machine, .runtime }, .io = .none },
-        .message_log = .{ .imports = &.{ .machine, .runtime }, .io = .none },
-        .host = .{ .imports = &.{ .machine, .runtime }, .io = .threads },
-        .c_abi = .{ .imports = &.{ .machine, .c_layout, .runtime, .host }, .io = .threads },
-        .header = .{ .imports = &.{ .machine, .c_layout, .runtime, .c_abi }, .io = .none },
-        .library = .{
-            .imports = &.{
-                .machine, .c_layout, .runtime, .simulator, .message_log, .host, .c_abi, .header, .testing,
-            },
-            .io = .none,
+const rules: std.enums.EnumFieldStruct(Layer, check.Rules, null) = .{
+    .machine = .{ .imports = &.{.machine}, .io = .none },
+    .c_layout = .{ .imports = &.{}, .io = .none },
+    .runtime = .{ .imports = &.{.machine}, .io = .none },
+    .simulator = .{ .imports = &.{ .machine, .runtime }, .io = .none },
+    .message_log = .{ .imports = &.{ .machine, .runtime }, .io = .none },
+    .host = .{ .imports = &.{ .machine, .runtime }, .io = .threads },
+    .c_abi = .{ .imports = &.{ .machine, .c_layout, .runtime, .host }, .io = .threads },
+    .header = .{ .imports = &.{ .machine, .c_layout, .runtime, .c_abi }, .io = .none },
+    .library = .{
+        .imports = &.{
+            .machine, .c_layout, .runtime, .simulator, .message_log, .host, .c_abi, .header, .testing,
         },
-        .tool = .{ .imports = &.{}, .modules = &.{ "uim", "machine" }, .io = .any, .reads_process = true },
-        .testing = .{ .imports = &.{}, .io = .any },
-    });
+        .io = .none,
+    },
+    .tool = .{ .imports = &.{}, .modules = &.{ "uim", "machine" }, .io = .any, .reads_process = true },
+    .testing = .{ .imports = &.{}, .io = .any },
+};
+
+test "each layer of the library keeps to its imports and its IO" {
+    try check.expectNone(&files, rules);
+}
+
+test "the types of each layer hold no IO it may not do" {
+    try check.expectTypes(rules.machine, &.{ uim.def, uim.machine, uim.check, uim.compile, uim.typed, uim.form_store });
+    try check.expectTypes(rules.c_layout, &.{uim.cabi});
+    try check.expectTypes(rules.runtime, &.{uim.runtime});
+    try check.expectTypes(rules.simulator, &.{uim.sim});
+    try check.expectTypes(rules.message_log, &.{uim.message_log});
+    try check.expectTypes(rules.host, &.{uim.host});
+    try check.expectTypes(rules.c_abi, &.{uim.abi});
+    try check.expectTypes(rules.header, &.{uim.header});
 }

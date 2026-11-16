@@ -43,8 +43,12 @@ The API of each part is described at the top of its file and on its declarations
   that behaves at random is told its seed when a session starts. It runs
   random sessions (`simulate`) and explorations (`explore`), which replay the prefix of a
   point of the machine and go on from there, and return the points they did not reach
-- `src/layers.zig`: `layers.Layering(Layer)`, which checks from their source that a project's
-  files keep to their layers: their imports, their IO and what they read of the process
+- `src/message_log.zig`: `MessageLog(M)`, the messages of a session recorded through the
+  runtime's `recorder`, written as JSON, read back and replayed on a fresh core
+- `src/layers.zig`: `layers.Layering(Layer)`, which checks that a project's files keep to their
+  layers: from their source, their imports, their IO and what they read of the process, with
+  names followed across files; and from the types, what the public declarations of a layer
+  hold, take and return
 - `test/`: The tests of each part, on machines written in Zig beside them; `test/header/` has a
   shell in C and one in C++ that the tests compile on a header with every warning an error
 

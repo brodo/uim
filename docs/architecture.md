@@ -76,8 +76,9 @@ The examples are taken from a notes app that syncs with a server, as in the form
   - Generic or per project: per project and platform
   - Does IO?: UI only
 
-A test checks these layers from the source (§5,
-[ADR 0059](../../docs/adr/0059-a-test-checks-the-layers-from-the-source.md)).
+A test checks these layers from the source and from the types (§5,
+[ADR 0059](../../docs/adr/0059-a-test-checks-the-layers-from-the-source.md),
+[ADR 0073](../../docs/adr/0073-the-layers-check-follows-names-across-files-and-checks-types.md)).
 
 "Pure" means no IO, no clock and no randomness. Time and ids come in as data. The runtime plus the
 app core is a deterministic function of the messages it receives: the simulator relies on it to
@@ -187,9 +188,12 @@ An app with several windows creates a core for each.
 - Layers
   - What: Each file keeps to its layer: the layers and modules it imports, how much IO it does
     (none, threads and timers, or any), whether it reads the process, and the paths it may not
-    use. A file imported without a layer fails
+    use, followed through aliases, other files and the modules whose root file is listed; and
+    what the public types of each layer hold, take and return. A file imported without a layer
+    fails
   - Uses: `uim.layers.Layering(Layer)` on every file of the library or the project, with its
-    source from `@embedFile`; the build copies `src/` beside the test
+    source from `@embedFile`; the build copies `src/` beside the test. `expectTypes` on the
+    namespaces of each layer, with the same rules
   - Zig: `src/layers.zig`, `test/layers_test.zig`
 - Machine
   - What: What a machine compiles into, and the mistakes that keep one from compiling
