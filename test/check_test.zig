@@ -476,3 +476,63 @@ pub const Bytes = enum {
         return "\xc3";
     }
 };
+
+test "a form that declares labels labels every field, and one that declares none has none" {
+    try expectFine(withForm(Name)); // no labels
+    try expectFine(withForm(Labelled));
+    try expectProblem(
+        withForm(Unlabelled),
+        "forms.Note.label: of body: the label is empty; a form that declares labels labels every field",
+    );
+    try expectProblem(withForm(Cut), "forms.Note.label: of title: the text holds a zero byte, which ends a C string");
+    try expectProblem(
+        withForm(Optional),
+        "forms.Note.label: the label of a field is `pub fn label(field: std.meta.FieldEnum(@This())) []const u8`, " ++
+            "not a " ++ @typeName(@TypeOf(Optional.label)),
+    );
+}
+
+/// A machine whose one view has the form `Note` of the fields type `F`.
+fn withForm(comptime F: type) Machine {
+    comptime var machine = machineOf(&.{.{ .name = .Home, .kind = .main, .form = .Note }}, &.{});
+    machine.forms = &.{.{ .name = .Note, .type = F }};
+    return machine;
+}
+
+/// Fields types with labels, one right and three wrong.
+pub const Labelled = struct {
+    title: ?[]const u8 = null,
+    body: ?[]const u8 = null,
+
+    pub fn label(field: std.meta.FieldEnum(Labelled)) []const u8 {
+        return switch (field) {
+            .title => "Title",
+            .body => "Body",
+        };
+    }
+};
+pub const Unlabelled = struct {
+    title: ?[]const u8 = null,
+    body: ?[]const u8 = null,
+
+    pub fn label(field: std.meta.FieldEnum(Unlabelled)) []const u8 {
+        return switch (field) {
+            .title => "Title",
+            else => "",
+        };
+    }
+};
+pub const Cut = struct {
+    title: ?[]const u8 = null,
+
+    pub fn label(_: std.meta.FieldEnum(Cut)) []const u8 {
+        return "a\x00b";
+    }
+};
+pub const Optional = struct {
+    title: ?[]const u8 = null,
+
+    pub fn label(_: std.meta.FieldEnum(Optional)) ?[]const u8 {
+        return null;
+    }
+};

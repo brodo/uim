@@ -64,7 +64,10 @@ pub const Machine = struct {
     /// The forms, each with the type of its fields: a struct whose every
     /// field is `?T`. An edit sends some of them; the app core holds them
     /// all. The library holds the rest of a form: whether it is valid, an
-    /// error and a hint per field, and how many edits it has had.
+    /// error and a hint per field, and how many edits it has had. A fields
+    /// type may declare `pub fn label(field: std.meta.FieldEnum(@This()))
+    /// []const u8`, a label that is not empty for every field; the header
+    /// has `<prefix>_<Form>_label(field)` for it.
     forms: []const Typed = &.{},
     /// The type of what a call acts on: one for the whole machine. An
     /// operation with `subject = true` names one with each call. The calls

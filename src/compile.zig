@@ -23,6 +23,8 @@
 //! - `ActionOf(op)`, the actions that can reach an operation, each with its
 //!   payload, and `PayloadOf(action)`, the one payload type of an action
 //! - `Subject`, the machine's one type of what a call acts on
+//! - `FieldOf(form)`, the fields of a form as an enum, and
+//!   `labelOf(form, field)`, the label its fields type declares for a field
 //! - `machine`, the tables (machine.zig), with the actions each view accepts
 //! - `conditions`, which calls the condition a place names, and
 //!   `actionConstants`, the constant params of an action as a `Context`
@@ -277,6 +279,18 @@ pub fn Compiled(comptime d: def.Machine) type {
         pub fn NotesOf(comptime form: Form) type {
             return Notes(FieldsOf(form));
         }
+        /// The fields of `form` as an enum, in their order: what `labelOf`
+        /// takes, and the header's `<prefix>_<Form>_field`.
+        pub fn FieldOf(comptime form: Form) type {
+            @setEvalBranchQuota(quota);
+            return std.meta.FieldEnum(FieldsOf(form));
+        }
+        /// The label of `field` of `form`: the `label` its fields type
+        /// declares, or null for a form whose type declares none.
+        pub fn labelOf(comptime form: Form, field: FieldOf(form)) ?[]const u8 {
+            const F = FieldsOf(form);
+            return if (@hasDecl(F, "label")) F.label(field) else null;
+        }
         pub fn NotificationOf(comptime kind: NotificationKind) type {
             return @FieldType(Notification, @tagName(kind));
         }
@@ -369,7 +383,9 @@ pub fn Compiled(comptime d: def.Machine) type {
         /// What is wrong with the machine (check.zig), or null.
         pub const problem: ?[]const u8 = blk: {
             @setEvalBranchQuota(quota);
-            break :blk check.problem(Context, d, &tables) orelse check.texts(d, crossing);
+            if (check.problem(Context, d, &tables)) |p| break :blk p;
+            if (check.texts(d, crossing)) |p| break :blk p;
+            break :blk check.labels(d);
         };
 
         const tables: m.Tables = blk: {

@@ -376,6 +376,29 @@ test "the header has the machine's texts and the text of each case of an enum th
     try expectEqual(null, h.t_Shape_text(99));
 }
 
+test "the header has the label of each field of a form that declares labels" {
+    // The same labels in Zig and in C, and NULL for a value that is no field.
+    try expectEqualStrings("New name", g.labelOf(.Rename, .name).?);
+    try expectEqualStrings("New name", std.mem.span(h.t_Rename_label(h.T_Rename_name)));
+    try expectEqualStrings(g.labelOf(.Rename, .keep).?, std.mem.span(h.t_Rename_label(h.T_Rename_keep)));
+    try expectEqual(null, h.t_Rename_label(7));
+
+    // A form whose fields type declares no label has no labels, in Zig and in the header.
+    const Plain = struct { name: ?[]const u8 = null };
+    const Plain_M = uim.Compiled(.{
+        .start = .to(.Home),
+        .state = struct {},
+        .forms = &.{.{ .name = .Plain, .type = Plain }},
+        .views = &.{.{ .name = .Home, .kind = .main, .form = .Plain }},
+    });
+    try expectEqual(null, Plain_M.labelOf(.Plain, .name));
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try uim.header.write(Plain_M, "p", &out.writer);
+    try expect(std.mem.indexOf(u8, out.written(), "p_Plain_error(") != null);
+    try expect(std.mem.indexOf(u8, out.written(), "p_Plain_label") == null);
+}
+
 test "the header numbers the cases of a union as the machine does, and a case without a value has no field" {
     inline for (@typeInfo(t.Shape).@"union".field_names, 0..) |name, i| {
         try expectEqual(i, @field(h, "T_Shape_" ++ name));

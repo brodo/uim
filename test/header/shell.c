@@ -11,6 +11,8 @@ static void on_event(void *ctx, const t_event *event) {
     if (event->shown && t_Rename_error(event->shown->form, T_Rename_name))
         t_edit_Rename_keep(core, event->shown->revision, 1);
     (void)t_Rename_hint(event->shown ? event->shown->form : NULL, T_Rename_keep);
+    /* The label of a field: a constant of the form, NULL for a value that is no field. */
+    if (rename) (void)t_Rename_label(T_Rename_name)[0];
     (void)t_view_name(event->shown ? event->shown->view_id : T_VIEW_Home);
     if (t_blocking(event)) (void)t_op_name(t_blocking(event)->op);
     /* The effect the call waits for, if it has begun. */

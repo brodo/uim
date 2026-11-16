@@ -42,6 +42,11 @@ pub fn build(b: *std.Build) void {
             .@"error" = "error: views.Home.actions.go: \"Nowhere\" is not a view, a route or an operation",
         },
         .{
+            .name = "field_without_label",
+            .@"error" = "error: forms.Note.label: of body: the label is empty; " ++
+                "a form that declares labels labels every field",
+        },
+        .{
             .name = "no_c_layout",
             .@"error" = "error: no_c_layout.Pick.either: C has no layout for the union no_c_layout.Either: " ++
                 "a union that crosses is a union(enum)",

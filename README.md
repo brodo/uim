@@ -16,7 +16,8 @@ The API of each part is described at the top of its file and on its declarations
   `M.Next(op)`, `M.effectOf(op, e)`, `M.requestOf(op, step)`, …), what a call of it keeps between its steps
   (`M.KeptOf(op)`), the actions that can reach an operation, each with its payload
   (`M.ActionOf(op)`), the one payload type of an action (`M.PayloadOf(action)`), the form of a
-  view (`M.formOf(view)`) and the machine's texts (`M.texts`)
+  view (`M.formOf(view)`), the fields of a form as an enum (`M.FieldOf(form)`) and the label of
+  each (`M.labelOf(form, field)`), and the machine's texts (`M.texts`)
 - `src/check.zig`: The checks Zig's compiler doesn't make, run at compile time, which actions
   reach each operation, and which hook an app core lacks for a machine or takes a pointer it
   can write through where it only reads (`check.appCore`)
@@ -36,8 +37,8 @@ The API of each part is described at the top of its file and on its declarations
 - `src/cabi.zig`: The C struct of a type, a tagged union's among them, and the copies between
   the two
 - `src/header.zig`, `src/gen_main.zig`: `uim-gen`, which writes the C header of a machine's ABI,
-  with its typed inline functions, its texts as string constants and the text of each case of
-  an enum or a union that has one
+  with its typed inline functions, its texts as string constants, the text of each case of
+  an enum or a union that has one and the label of each field of a form that has them
 - `src/sim.zig`: `Simulation(M)`, the simulator, and `World.of(&impl)` for what a project
   tells it: its executor, which answers effects, typed per effect, the data of its errors, the
   values a user could pick where they go, changes from outside and its invariants. A world

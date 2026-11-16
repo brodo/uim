@@ -18,6 +18,9 @@
 //!    is a constant `[]const u8` or string literal, and the `text` of an enum
 //!    among the types that cross is `fn (E) []const u8`; every text is UTF-8
 //!    without a zero byte.
+//! 6. The labels of a form are text (`labels`): the `label` a fields type
+//!    declares is `fn (std.meta.FieldEnum(F)) []const u8`, and it labels
+//!    every field with a text that is not empty.
 //!
 //! `reaching` finds, by following targets the same way, which actions can
 //! lead to each operation. `appCore` says which hook an app core lacks for
@@ -567,6 +570,30 @@ pub fn texts(comptime d: def.Machine, comptime types: []const type) ?[]const u8 
             if (textProblem(Enum.text(@field(Tag, case)))) |p| return say(at, "of {s}: {s}", .{ case, p });
         }
     };
+    return null;
+}
+
+/// The first problem of the labels of the forms of `d`, or null. A form
+/// whose fields type declares `label` labels every field: each label is a
+/// text that is not empty. A form whose type declares none has no labels.
+pub fn labels(comptime d: def.Machine) ?[]const u8 {
+    for (d.forms) |f| {
+        const F = f.type;
+        if (@typeInfo(F) != .@"struct" or !@hasDecl(F, "label")) continue;
+        const at = "forms." ++ @tagName(f.name) ++ ".label";
+        const Field = std.meta.FieldEnum(F);
+        if (@TypeOf(F.label) != fn (Field) []const u8) return say(
+            at,
+            "the label of a field is `pub fn label(field: std.meta.FieldEnum(@This())) []const u8`, not a {s}",
+            .{@typeName(@TypeOf(F.label))},
+        );
+        for (@typeInfo(F).@"struct".field_names) |field| {
+            const label = F.label(@field(Field, field));
+            if (label.len == 0)
+                return say(at, "of {s}: the label is empty; a form that declares labels labels every field", .{field});
+            if (textProblem(label)) |p| return say(at, "of {s}: {s}", .{ field, p });
+        }
+    }
     return null;
 }
 

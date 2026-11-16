@@ -178,6 +178,9 @@ pub const SortOrder = enum {
 - **A case of a tagged union has a text** if the union declares
   `pub fn text(tag: std.meta.Tag(@This())) []const u8`: the text of a case doesn't depend on
   its value. The header has `<p>_<Union>_text(tag)`, which takes the tag.
+- **A field of a form has a label** if the form's fields type declares
+  `pub fn label(field: std.meta.FieldEnum(@This())) []const u8`, the same idiom over the
+  fields of the form (section 8).
 - **A text with values in it** is a function of the app core, and a view model carries its
   result: the header has no template, and a shell substitutes nothing.
 - **What a call in flight is doing** is the `doing` of its entry in the event's `running`,
@@ -752,6 +755,36 @@ form is valid, an error and a hint per field, and how many edits of it the runti
 
 A multi-step flow has one form, and therefore one validity flag, per step.
 
+**Labels.** A form's fields type may declare a label per field, as an enum declares the text of
+its cases (section 1.3):
+
+```zig
+const NoteFields = struct {
+    title: ?[]const u8 = null,
+    pinned: ?bool = null,
+
+    pub fn label(field: std.meta.FieldEnum(NoteFields)) []const u8 {
+        return switch (field) {
+            .title => "Title",
+            .pinned => "Pin to the top",
+        };
+    }
+};
+```
+
+- **Every field or none.** A type that declares `label` labels every field, each with a text
+  that is not empty; one that declares none has no labels. A form whose type has a field
+  without a label doesn't compile (section 9).
+- **Reading.** `M.FieldOf(form)` is the enum of the fields of a form, in their order, and
+  `M.labelOf(form, field)` the label of a field, null for a form without labels, for an app
+  core, a test and the simulator. The header has `<p>_<Form>_label(field)`, which takes the
+  `<p>_<Form>_field` that `_error` and `_hint` take and returns the label, `NULL` for a value
+  that is no field. A label never changes, so no event carries it.
+- **Forms of one fields type** have the same labels, as they start alike.
+- A form has no placeholder per field: a text that depends on the model, such as a suggested
+  name, is a field of a view model
+  ([ADR 0076](../../docs/adr/0076-a-form-labels-its-fields-as-an-enum-words-its-cases.md)).
+
 ## 9. Checks
 
 A machine is checked when the core is compiled. Zig's compiler checks what Zig can say:
@@ -798,9 +831,13 @@ such as `views.Home.actions.open: reaches Item without its required params: id`:
   text is not UTF-8 or holds a zero byte. The `text` of an enum among the types that cross is
   not `fn (E) []const u8`, the `text` of a union is not `fn (std.meta.Tag(U)) []const u8`, or
   a case's text is not UTF-8 or holds a zero byte (section 1.3).
+- The `label` of a form's fields type is not `fn (std.meta.FieldEnum(F)) []const u8`, or the
+  label of a field is empty, is not UTF-8 or holds a zero byte (section 8), such as
+  `forms.Note.label: of body: the label is empty; a form that declares labels labels every
+  field`.
 
 Reachability is only checked on a machine without the problems before it, detached operations
-after that, params after that, and texts last.
+after that, params after that, then texts, and labels last.
 
 The C ABI (`uim.abi.Abi`) and the header (`uim-gen`) check one thing more: every type that
 crosses has a C layout (section 1.2). A type without one is a compile error that names it, such

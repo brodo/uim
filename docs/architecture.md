@@ -181,7 +181,8 @@ An app with several windows creates a core for each.
     presets the rest from its model and may set them; its `validate` hook returns them with an
     error and a hint per field. The runtime keeps what `validate` said of the form of the top
     view, decides from it whether the form is valid, counts the edits it receives and sends it
-    with each `Shown` ([format](ui-machine-format.md), section 8)
+    with each `Shown` ([format](ui-machine-format.md), section 8). The label of a field never
+    changes: the fields type declares it, and no event carries it
 
 ## 5. Testing
 
@@ -700,6 +701,7 @@ static inline void app_send_notes_item_select(app_core *, uint64_t revision, con
 static inline void app_edit_RenameNote_title(app_core *, uint64_t revision, const char *value);
 static inline const char *app_RenameNote_error(const app_form *form, app_RenameNote_field field);
 static inline const char *app_RenameNote_hint(const app_form *form, app_RenameNote_field field);
+static inline const char *app_RenameNote_label(app_RenameNote_field field);  /* NULL for a value that is no field */
 static inline void app_report_Notes_Download(app_core *, uint64_t request_id, const app_Percent *data);
 static inline void app_resolve_Clipboard_Copy(app_core *, uint64_t request_id);  /* no result */
 static inline void app_notify_watcher(app_core *, const app_NotebookStatus *data);
@@ -830,7 +832,10 @@ static inline const char *app_SortOrder_text(app_SortOrder value);  /* NULL for 
   `pub fn text(value: @This()) []const u8` gets `app_<Enum>_text(value)`, which returns the
   text of the case, written when the header is, and `NULL` for a value that is no case; a
   tagged union that declares `pub fn text(tag: std.meta.Tag(@This())) []const u8` gets
-  `app_<Union>_text(tag)`, which takes the tag. A
+  `app_<Union>_text(tag)`, which takes the tag. A form whose fields type declares
+  `pub fn label(field: std.meta.FieldEnum(@This())) []const u8` gets `app_<Form>_label(field)`,
+  which returns the label of the field and `NULL` for a value that is no field
+  ([ADR 0076](../../docs/adr/0076-a-form-labels-its-fields-as-an-enum-words-its-cases.md)). A
   literal holds printable ASCII as it is, escapes `"`, `\` and `?` (no trigraph), writes a
   newline as `\n` and every other byte, UTF-8 among them, as a three-digit octal escape, which
   can't run into the character after it, as a hex escape can. A text with values in it is

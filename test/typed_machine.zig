@@ -1,8 +1,8 @@
 //! A machine whose types cross the C ABI, for typed_test.zig: every kind of
 //! field, ints of several widths, a list of structs, types that hold
 //! themselves, an enum with a text, a tagged union as a field, as the items of
-//! a list and as a whole value, the machine's texts, and progress as a struct
-//! that two effects report and as an enum.
+//! a list and as a whole value, the machine's texts, a form with a label per
+//! field, and progress as a struct that two effects report and as an enum.
 
 const std = @import("std");
 const uim = @import("uim");
@@ -117,6 +117,13 @@ pub const Tree = struct {
 pub const RenameFields = struct {
     name: ?[]const u8 = null,
     keep: ?bool = null,
+
+    pub fn label(field: std.meta.FieldEnum(RenameFields)) []const u8 {
+        return switch (field) {
+            .name => "New name",
+            .keep => "Keep the old one \u{2026}",
+        };
+    }
 };
 
 pub const Chain = struct {

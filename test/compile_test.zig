@@ -183,3 +183,35 @@ test "requires, routes and tasks" {
     const off: t.State = .{ .sync = .{ .status = .idle, .labels = &.{} } };
     try expect(!c.taskWhen(.AutoSync, TaskCx{ .state = &off, .view = .Home }));
 }
+
+/// The fields of a form whose type labels each of them.
+const Note = struct {
+    title: ?[]const u8 = null,
+    pinned: ?bool = null,
+
+    pub fn label(field: std.meta.FieldEnum(Note)) []const u8 {
+        return switch (field) {
+            .title => "Title",
+            .pinned => "Pin to the top",
+        };
+    }
+};
+
+test "a form's fields as an enum, and the label of each field of a form that declares labels" {
+    const F = uim.Compiled(.{
+        .start = .to(.Home),
+        .state = struct {},
+        .forms = &.{
+            .{ .name = .Note, .type = Note },
+            .{ .name = .Plain, .type = struct { title: ?[]const u8 = null } },
+        },
+        .views = &.{.{ .name = .Home, .kind = .main, .form = .Note }},
+    });
+    try expectEqual(null, F.problem);
+    try expectEqual(std.meta.FieldEnum(Note), F.FieldOf(.Note));
+    try expectEqual(1, @backingInt(F.FieldOf(.Note).pinned));
+    try expectEqualStrings("Title", F.labelOf(.Note, .title).?);
+    try expectEqualStrings("Pin to the top", F.labelOf(.Note, .pinned).?);
+    // A form whose type declares no label has none.
+    try expectEqual(null, F.labelOf(.Plain, .title));
+}
