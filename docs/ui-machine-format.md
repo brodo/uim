@@ -903,9 +903,14 @@ without the problems before it, detached operations after that, params after tha
 and labels last.
 
 The C ABI (`uim.abi.Abi`) and the header (`uim-gen`) check one thing more: every type that
-crosses has a C layout (section 1.2). A type without one is a compile error that names it, such
-as `C has no type for a i128`. A machine that only runs on the runtime or in the simulator
-needs none.
+crosses has a C layout (section 1.2). A type without one is a compile error that names where it
+crosses: the place in the machine that first uses the type that holds it, then the path from
+that type through fields and cases, with `[]` for the items of a list, such as
+`views.Home.actions.pick.payload: in app.Pick.where.line: C has no type for a u7`. The place is
+a view's `params`, `view_model` or one of its `lists`, an action's `payload`, an effect's
+`request`, `result` or `progress`, the `subject`, an entry of `error_data` or `notifications`,
+a form, or the `settings`. A machine that only runs on the runtime or in the simulator needs
+none.
 
 `uim.FormStore(M)` checks one thing more when it is made: a param of a view and the field of
 the view's form of that name have one type, `T` or `?T` for a field of type `?T` (section 7).

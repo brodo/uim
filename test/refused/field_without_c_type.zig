@@ -1,4 +1,4 @@
-//! Refused by the header and the C ABI: a payload whose list holds an array, which no C type holds.
+//! Refused by the header and the C ABI: the items of a list of a view hold a list of arrays, which no C type holds.
 
 const std = @import("std");
 const uim = @import("uim");
@@ -9,7 +9,7 @@ const Pick = struct { rows: []const Row };
 const machine: uim.Machine = .{
     .start = .to(.Home),
     .state = struct {},
-    .views = &.{.{ .name = .Home, .kind = .main, .actions = &.{.{ .name = .pick, .do = .back, .payload = Pick }} }},
+    .views = &.{.{ .name = .Home, .kind = .main, .lists = &.{.{ .name = .picks, .type = Pick }} }},
 };
 
 test {

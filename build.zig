@@ -58,59 +58,68 @@ pub fn build(b: *std.Build) void {
         },
         .{
             .name = "no_c_layout",
-            .@"error" = "error: no_c_layout.Pick.either: C has no layout for the union no_c_layout.Either: " ++
-                "a union that crosses is a union(enum)",
+            .@"error" = "error: views.Home.actions.pick.payload: in no_c_layout.Pick.either: " ++
+                "C has no layout for the union no_c_layout.Either: a union that crosses is a union(enum)",
         },
         .{
             .name = "int_of_odd_width",
-            .@"error" = "error: int_of_odd_width.Pick.where.line: C has no type for a u7",
+            .@"error" = "error: views.Home.actions.pick.payload: in int_of_odd_width.Pick.where.line: " ++
+                "C has no type for a u7",
         },
         .{
             .name = "float_of_odd_width",
-            .@"error" = "error: float_of_odd_width.Pick.ratio: C has no type for a f16",
+            .@"error" = "error: notifications.Saved: in float_of_odd_width.Saved.ratio: C has no type for a f16",
         },
         .{
             .name = "field_without_c_type",
-            .@"error" = "error: field_without_c_type.Pick.rows[].cells: no C type holds a [4]u8",
+            .@"error" = "error: views.Home.lists.picks: in field_without_c_type.Pick.rows[].cells: " ++
+                "no C type holds a [4]u8",
         },
         .{
             .name = "union_without_case",
-            .@"error" = "error: union_without_case.Pick.shape: C has no layout for union_without_case.Shape, " ++
-                "which has no case",
+            .@"error" = "error: views.Home.actions.pick.payload: in union_without_case.Pick.shape: " ++
+                "C has no layout for union_without_case.Shape, which has no case",
         },
         .{
             .name = "case_called_tag",
-            .@"error" = "error: case_called_tag.Pick.shape.tag: a case is a field beside the tag of the C struct, " ++
-                "so it can't be called tag",
+            .@"error" = "error: views.Home.actions.pick.payload: in case_called_tag.Pick.shape.tag: " ++
+                "a case is a field beside the tag of the C struct, so it can't be called tag",
         },
         .{
             .name = "case_of_list",
-            .@"error" = "error: case_of_list.Pick.shape.lines: a case is a value, a *const to a struct or a union, " ++
+            .@"error" = "error: views.Home.actions.pick.payload: in case_of_list.Pick.shape.lines: " ++
+                "a case is a value, a *const to a struct or a union, " ++
                 "or a string, not a []const i64; a list gets a struct of its own",
         },
         .{
             .name = "case_of_optional",
-            .@"error" = "error: case_of_optional.Pick.shape.line: a case can't be a ?T; a case without a value is void",
+            .@"error" = "error: views.Home.actions.pick.payload: in case_of_optional.Pick.shape.line: " ++
+                "a case can't be a ?T; a case without a value is void",
         },
         .{
             .name = "case_without_c_type",
-            .@"error" = "error: case_without_c_type.Pick.shape.bytes: no C type holds a [2]u8",
+            .@"error" = "error: views.Home.actions.pick.payload: in case_without_c_type.Pick.shape.bytes: " ++
+                "no C type holds a [2]u8",
         },
         .{
             .name = "pointer_not_boxed",
-            .@"error" = "error: pointer_not_boxed.Pick.count: a pointer must be a ?*const to a struct or a union",
+            .@"error" = "error: views.Home.actions.pick.payload: in pointer_not_boxed.Pick.count: " ++
+                "a pointer must be a ?*const to a struct or a union",
         },
         .{
             .name = "list_not_const",
-            .@"error" = "error: list_not_const.Pick.lines: a list must be a []const",
+            .@"error" = "error: views.Home.actions.pick.payload: in list_not_const.Pick.lines: " ++
+                "a list must be a []const",
         },
         .{
             .name = "list_of_lists",
-            .@"error" = "error: list_of_lists.Pick.rows: no C type holds a list of []const i64",
+            .@"error" = "error: views.Home.actions.pick.payload: in list_of_lists.Pick.rows: " ++
+                "no C type holds a list of []const i64",
         },
         .{
             .name = "pointer_to_many",
-            .@"error" = "error: pointer_to_many.Pick.bytes: no C type holds a [*]const u8",
+            .@"error" = "error: views.Home.actions.pick.payload: in pointer_to_many.Pick.bytes: " ++
+                "no C type holds a [*]const u8",
         },
         .{
             .name = "one_c_name",

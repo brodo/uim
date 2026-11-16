@@ -43,15 +43,26 @@ pub const ReadError = error{
 /// C ABI and the header ask it of every type that crosses (`M.crossing`); a
 /// machine that only runs on the runtime or in the simulator needs none.
 ///
-/// The error names where the type is: the path from the type of `types` that
-/// holds it, through the names of fields and cases, with `[]` for the items of
-/// a list, as in `app.Pick.where.line: C has no type for a u7`.
-pub fn requireLayouts(comptime types: []const type) void {
+/// The error names where the type is: `ats[i]`, where in the machine the type
+/// `types[i]` is found (`M.crossing_at`), then the path from that type, through
+/// the names of fields and cases, with `[]` for the items of a list, as in
+/// `views.Home.actions.pick.payload: in app.Pick.where.line: C has no type for a u7`.
+pub fn requireLayouts(comptime types: []const type, comptime ats: []const []const u8) void {
+    comptime {
+        var ins: [types.len][]const u8 = undefined;
+        for (&ins, ats) |*in, at| in.* = at ++ ": in ";
+        requireIn(types, &ins);
+    }
+}
+
+/// `requireLayouts`, with the errors of a type of `types` starting with the
+/// text of the same index in `ins`.
+fn requireIn(comptime types: []const type, comptime ins: []const []const u8) void {
     comptime {
         @setEvalBranchQuota(1_000_000);
         var seen: []const type = &.{};
-        for (types) |Root| {
-            var queue: []const Place = &.{.{ .T = Root, .at = @typeName(Root) }};
+        for (types, ins) |Root, in| {
+            var queue: []const Place = &.{.{ .T = Root, .at = in ++ @typeName(Root) }};
             while (queue.len != 0) {
                 const place = queue[0];
                 queue = queue[1..];
@@ -64,7 +75,8 @@ pub fn requireLayouts(comptime types: []const type) void {
     }
 }
 
-/// A type that crosses, and its path from the type that holds it.
+/// A type that crosses, and its place: where in the machine the type that
+/// holds it is found, if known, and the path from that type.
 const Place = struct { T: type, at: []const u8 };
 
 /// The places of the types `T` holds, which is at `at`. Refuses `T` with a
@@ -102,7 +114,7 @@ fn placesIn(comptime T: type, comptime at: []const u8) []const Place {
 /// Refuses `T`, which C has no layout for, with the compile error of
 /// `requireLayouts`, which names the place in `T` C lacks a layout for.
 fn refused(comptime T: type) noreturn {
-    requireLayouts(&.{T});
+    requireIn(&.{T}, &.{""});
     unreachable;
 }
 

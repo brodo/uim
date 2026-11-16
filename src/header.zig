@@ -43,7 +43,7 @@ pub fn isPrefix(prefix: []const u8) bool {
 pub fn write(comptime M: type, prefix: []const u8, w: *Writer) Writer.Error!void {
     const S = SettingsOf(M.definition);
     @setEvalBranchQuota(100_000_000);
-    comptime cabi.requireLayouts(M.crossing);
+    comptime cabi.requireLayouts(M.crossing, M.crossing_at);
     const types = comptime typesOf(M);
     comptime checkNames(M, types);
     const d = M.definition;

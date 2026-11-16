@@ -1,14 +1,15 @@
-//! Refused by the header and the C ABI: a payload with a float of a width C has no type for.
+//! Refused by the header and the C ABI: the data of a notification with a float of a width C has no type for.
 
 const std = @import("std");
 const uim = @import("uim");
 
-const Pick = struct { ratio: ?f16 = null };
+const Saved = struct { ratio: ?f16 = null };
 
 const machine: uim.Machine = .{
     .start = .to(.Home),
     .state = struct {},
-    .views = &.{.{ .name = .Home, .kind = .main, .actions = &.{.{ .name = .pick, .do = .back, .payload = Pick }} }},
+    .views = &.{.{ .name = .Home, .kind = .main }},
+    .notifications = &.{.{ .name = .Saved, .type = Saved }},
 };
 
 test {

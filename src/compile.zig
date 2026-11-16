@@ -417,26 +417,43 @@ pub fn Compiled(comptime d: def.Machine) type {
         /// fields of a form and the settings. The C ABI and the header ask each
         /// for a C layout (`cabi.requireLayouts`); the runtime and the
         /// simulator don't. The request of an operation stays in the core.
-        pub const crossing: []const type = blk: {
+        pub const crossing: []const type = crossings.types;
+
+        /// Where in the machine each type of `crossing` is first found, by
+        /// index, named as the machine's other errors name a place:
+        /// `views.Home.params`, `views.Home.view_model`, `views.Home.lists.files`,
+        /// `views.Home.actions.pick.payload`, `global.actions.pick.payload`,
+        /// `effects.Load.request`, `.result` and `.progress`, `subject`,
+        /// `error_data.Failed`, `notifications.Saved`, `forms.Note` and
+        /// `settings`. The errors of `cabi.requireLayouts` start with it.
+        pub const crossing_at: []const []const u8 = crossings.ats;
+
+        const crossings: Crossings = blk: {
             @setEvalBranchQuota(quota);
-            var out: []const type = &.{};
+            var c: Crossings = .{};
             for (d.views) |v| {
-                out = with(out, v.params);
-                out = with(out, v.view_model);
-                for (v.lists) |l| out = with(out, l.type);
+                const at = "views." ++ @tagName(v.name);
+                c = c.with(v.params, at ++ ".params");
+                c = c.with(v.view_model, at ++ ".view_model");
+                for (v.lists) |l| c = c.with(l.type, at ++ ".lists." ++ @tagName(l.name));
             }
-            for (payload_types) |P| out = with(out, P);
+            // The payloads in the order of `payload_types`.
+            for (d.views) |v| for (v.actions) |a| {
+                c = c.with(a.payload, "views." ++ @tagName(v.name) ++ ".actions." ++ @tagName(a.name) ++ ".payload");
+            };
+            for (d.global) |a| c = c.with(a.payload, "global.actions." ++ @tagName(a.name) ++ ".payload");
             for (d.effects) |e| {
-                out = with(out, e.request);
-                out = with(out, e.result);
-                out = with(out, e.progress);
+                const at = "effects." ++ @tagName(e.name);
+                c = c.with(e.request, at ++ ".request");
+                c = c.with(e.result, at ++ ".result");
+                c = c.with(e.progress, at ++ ".progress");
             }
-            out = with(out, d.subject);
-            for (d.error_data) |e| out = with(out, e.type);
-            for (d.notifications) |n| out = with(out, n.type);
-            for (d.forms) |f| out = with(out, f.type);
-            out = with(out, d.settings);
-            break :blk out;
+            c = c.with(d.subject, "subject");
+            for (d.error_data) |e| c = c.with(e.type, "error_data." ++ @tagName(e.name));
+            for (d.notifications) |n| c = c.with(n.type, "notifications." ++ @tagName(n.name));
+            for (d.forms) |f| c = c.with(f.type, "forms." ++ @tagName(f.name));
+            c = c.with(d.settings, "settings");
+            break :blk c;
         };
 
         /// The constant `params` of the action at `action` in `view`'s
@@ -1219,6 +1236,20 @@ fn fieldTypes(comptime field: []const u8, comptime items: anytype) []const type 
 }
 
 /// `list` with `T`, unless it is null or already there.
+/// The types that cross the C ABI, each once, and where in the machine each
+/// is first found, by index (`crossing` and `crossing_at`).
+const Crossings = struct {
+    types: []const type = &.{},
+    ats: []const []const u8 = &.{},
+
+    /// `c` with `T`, found at `at`, unless it holds `T` or `T` is null.
+    fn with(comptime c: Crossings, comptime T: ?type, comptime at: []const u8) Crossings {
+        const t = T orelse return c;
+        if (std.mem.indexOfScalar(type, c.types, t) != null) return c;
+        return .{ .types = c.types ++ .{t}, .ats = c.ats ++ .{at} };
+    }
+};
+
 fn with(comptime list: []const type, comptime T: ?type) []const type {
     const t = T orelse return list;
     if (std.mem.indexOfScalar(type, list, t) != null) return list;
