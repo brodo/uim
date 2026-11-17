@@ -278,7 +278,7 @@ test "the C ABI carries no time: the project's clock gives the host the time of 
     const core = C.create(null).?;
     defer C.destroy(core);
     C.record(core);
-    C.start(core, cEvent, null, null);
+    C.start(core, cEvent, null, null, null);
     C.notify(core, @backingInt(M.NotificationKind.tick), null);
     var waited: usize = 0;
     while (c_events.load(.acquire) < 2) : (waited += 1) {

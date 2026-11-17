@@ -38,6 +38,7 @@ pub const machine: uim.Machine = .{
     .operations = &.{ … },
     .effects = &.{ … },
     .tasks = &.{ … },
+    .sources = &.{ … },
 };
 
 /// The machine as the core runs it.
@@ -56,7 +57,11 @@ pub const M = uim.Compiled(machine);
 - `effects` (optional): The pieces of IO the steps of the operations ask for, each with its
   types (section 5)
 - `routes` (optional): Decision points without side effects (section 4)
-- `tasks` (optional): Background tasks the host starts, e.g. on a timer (section 5.1)
+- `tasks` (optional): Background tasks, which a source starts, or a driver with `start_task`
+  (section 5.1)
+- `sources` (optional): Where the messages come from that arrive without being asked for, such
+  as a watched folder or an interval, each with the kinds it posts and the tasks it starts
+  (section 7.3)
 - `global` (optional): Actions offered by every view marked `.global = true`: the menu bar,
   toolbar and shortcuts
 - `errors` (optional): Default error routing for all operations
@@ -79,8 +84,8 @@ have, a value of the wrong type and a missing required field are compile errors.
 
 - **Lists** are slices of structs with a `name`: `.views = &.{ .{ .name = .NotesView, … } }`.
   The order of a list is the order of its ids on the C ABI.
-- **Names** of views, routes, operations, effects, actions, tasks, errors, forms, lists and
-  conditions are enum literals, where they are defined and where they are used: `.NotesView`. A name
+- **Names** of views, routes, operations, effects, actions, tasks, sources, errors, forms, lists
+  and conditions are enum literals, where they are defined and where they are used: `.NotesView`. A name
   that isn't a Zig identifier is quoted: `.@"Op.Sync"`. A name that isn't defined is a compile
   error where it is used.
 - **Types** are named as Zig types: `.payload = NoteId` (section 1.2).
@@ -120,8 +125,9 @@ pub const Preview = union(enum) {
 
 - **Naming types.** Where the machine has a value, it names the type of it: the live state, a
   view's `params`, `view_model` and `lists`, an action's `payload`, an operation's `params` and
-  `request`, an effect's `request`, `result` and `progress`, the machine's `subject` and
-  `settings`, and the types of `error_data`, `notifications` and `forms`. The live state, params,
+  `request`, an effect's `request`, `result` and `progress`, a source's `request`, the machine's
+  `subject` and `settings`, and the types of `error_data`, `notifications` and `forms`. The live
+  state, params,
   view models, payloads, the fields of forms and the settings are structs; the others may also
   be enums or tagged unions.
 - **What crosses the C ABI** is a type the ABI can lay out: `[]const u8` (a string), an int of
@@ -580,10 +586,12 @@ a blocking reader blocks it as any blocking call does
 },
 ```
 
-- **Starting.** The host starts a task with `start_task(name)`, typically from a timer. The task
-  runs its operation as a **concurrent** call (section 5.2), whatever the operation's
-  `mode`. It is rejected if its `when` doesn't hold (`when` may read the live state and the top
-  view, and no param) or if it's already running.
+- **Starting.** A run of the source that names the task starts it, `post_task(run, name)`, such
+  as an interval each time it is due (section 7.3); a task no source names is started with
+  `start_task(name)`, and one a source names is refused so. The task runs its operation as a
+  **concurrent** call (section 5.2), whatever the operation's `mode`. It is rejected if its
+  `when` doesn't hold (`when` may read the live state and the top view, and no param) or if it's
+  already running.
 - **Never navigates.** The outcome of each step goes to the app core's `step` only. The
   operation's `then` and `errors` aren't used, and the top view is shown again.
 - **Errors** are the app core's business. It can show them as a notice in the view model, for
@@ -718,8 +726,8 @@ The variables:
 | `.state(.@"a.b")` | the value of the live state at the path through its structs, of the field's type | everywhere |
 | `.live` | the live state, whole: `State` or `*const State` | everywhere |
 | `.view` | the top view: `View`; `?View` in a route, where no view may be open yet | everywhere |
-| `.param(.name)` | a param of the top view, of its type `T` or `?T`; in a route, the field of the context, `?T` | not in a task |
-| `.params` | the params of the top view, whole: the view's params type in its own action and its `requires`, `void` for a view without one; `ViewParams` in a global action | not in a route or a task |
+| `.param(.name)` | a param of the top view, of its type `T` or `?T`; in a route, the field of the context, `?T` | not in a task or a source |
+| `.params` | the params of the top view, whole: the view's params type in its own action and its `requires`, `void` for a view without one; `ViewParams` in a global action | not in a route, a task or a source |
 | `.context` | the action's context: `Context` | a route |
 | `.payload` | the action's payload: `Payload` | a route |
 | `.@"error"` | the error that led there: `?ErrorInfo` | a route |
@@ -758,7 +766,8 @@ function of `M`'s types would be a value made of itself.
 `M.Variable` that of every variable a condition reads, named `state.a.b`, `param.name`, `view`
 and so on; `M.ValueOf(variable)` is the type of its value. `M.conditions.reads(condition)` lists
 the variables of a condition in their order; `whenOf(view, action)`, `requiresOf(view)`,
-`caseOf(route, case)` and `taskWhenOf(task)` name the condition that stands where; `canHold(view,
+`caseOf(route, case)`, `taskWhenOf(task)` and `sourceWhenOf(source)` name the condition that
+stands where; `canHold(view,
 source, place)` says whether the `when` of an action can hold in a view; and `valueOf(variable,
 state)` reads a variable of the state from a live state.
 
@@ -783,10 +792,51 @@ section 5.1).
 },
 ```
 
-A change from outside, such as a file watcher, reaches the app core with `notify(kind, data)`.
-`notifications` declares each kind with the type of its data. Over the C ABI a kind that isn't
-declared, or data that can't be read, is `Rejected` and reaches no hook. A kind's name is a
-lowerCamel dotted name, like an action's.
+A change from outside, such as a file watcher, reaches the app core's `onExternal`.
+`notifications` declares each kind with the type of its data. A kind a source posts comes with a
+run of it, `post(run, kind, data)` (section 7.3); one no source posts comes with
+`notify(kind, data)`, and `notify` of a kind a source posts is refused. Over the C ABI a kind
+that isn't declared, or data that can't be read, is `Rejected` and reaches no hook. A kind's
+name is a lowerCamel dotted name, like an action's.
+
+### 7.3 Sources
+
+```zig
+.sources = &.{
+    .{ .name = .@"Notebook.Watch", .posts = &.{.changed}, .when = .notebookOpen, .request = Notebook },
+    .{ .name = .@"Sync.Due", .starts = &.{.AutoSync}, .when = .signedIn, .request = uim.Every },
+    .{ .name = .@"App.Active", .posts = &.{.appActivated} },
+},
+```
+
+Some messages come from outside without being asked for: a file changed, a minute passed, a
+task is due. The machine names where each comes from: a **source**, with the kinds of
+notification it posts, the tasks it starts, an optional condition `when` and an optional type
+of request
+([ADR 0156](../../docs/adr/0156-the-machine-names-its-sources-and-the-host-runs-them.md)).
+
+- **A source is on once per request.** After each message the runtime reads each source's
+  condition, which reads the live state and the top view as a task's does, and, while it holds,
+  the source's requests from the app core's hook `sources(source)`, a list. Each request is a
+  **run** of the source, with an id of its own: a request that is new is turned on, one that is
+  gone is turned off, one given again runs on, and every run of the source is turned off when
+  the condition stops holding. Requests are compared by their values, and one given twice is
+  one run. A source without a type of request is on once while its condition holds, and needs
+  no hook. Every run is off while no view is open, and after the session ended.
+- **The driver hears of each run** turned on and off (`take_sources()`), as it takes the effects
+  a message asked for, and runs it from on to off (architecture.md, section 6.4).
+- **A message of a source names its run.** What a run posts, `post(run, kind, data)`, reaches
+  the app core's `onExternal`, and a task it starts, `post_task(run, task)`, starts as
+  `start_task` would. One of a run that is off is refused as `run_off`, and one of a kind or a
+  task its source doesn't name as `wrong_source`. Each kind is posted by one source at most, and
+  each task started by one.
+- **A run that ends by itself is off**: the driver tells the runtime with `end_run(run,
+  error)`, with the error it ended with, or none, which the app core's `onSourceEnded` is
+  handed. The runtime turns it on again once the request is given anew after a message without
+  it, or the condition holds anew. The end of a run that is off changes nothing.
+- **An interval** is a source whose request is `uim.Every`, a number of milliseconds, that posts
+  one kind without data or starts one task: the library's `uim.host.every` runs it, and the
+  app core's hook sets how long the interval is.
 
 ## 8. Forms
 
@@ -917,6 +967,10 @@ such as `views.Home.actions.open: reaches Item without its required params: id`:
   another type than the view's, such as `tasks.Sync: the condition "hasPath" reads the param
   path, which a task doesn't have`.
 - A target, a task's `op`, a view's `form` or a condition is not defined.
+- A source is defined twice; it posts a kind `notifications` doesn't declare or starts a task
+  the machine doesn't have, or one twice; two sources post one kind, or start one task
+  (section 7.3), such as `sources.Other.posts.tick: the source Clock posts it too; a kind comes
+  from one source`. Its condition reads a param or the params.
 - A view, a route or an operation is defined twice, or a task has the name of one of them; an
   action is defined twice in one view.
 - An action of one name takes different payload types in two places, or a payload in one and
@@ -968,7 +1022,8 @@ that type through fields and cases, with `[]` for the items of a list, such as
 `views.Home.actions.pick.payload: in app.Pick.where.line: C has no type for a u7`. The place is
 a view's `params`, `view_model` or one of its `lists`, an action's `payload`, an effect's
 `request`, `result` or `progress`, the `subject`, an entry of `error_data` or `notifications`,
-a form, or the `settings`. A machine that only runs on the runtime or in the simulator needs
+a form, a source's `request`, or the `settings`. A machine that only runs on the runtime or in
+the simulator needs
 none.
 
 `uim.FormStore(M)` checks one thing more when it is made: a param of a view and the field of
@@ -977,9 +1032,16 @@ A param of another type is a compile error that names the view, the param and th
 as `views.Edit.params.pinned: the param is a ?u8, but the field of its name in the form Note
 is a ?bool; …`. A machine whose app core keeps no `FormStore` isn't checked for it.
 
+A route of a source to `uim.host.every` (`Host(M).sourceRoute`) checks one thing more
+(`uim.check.everySource`): the source's request is `uim.Every`, and it posts one kind, whose
+data is nothing, or starts one task. Another is a compile error, such as `sources.Clock:
+uim.host.every runs a source that posts one kind or starts one task, but it posts 2 and starts
+0`.
+
 `App.of` checks the app core against the machine (`uim.check.appCore`): it has the hooks the
-machine needs, such as `step` for a machine with effects and `prepare` for one whose operations
-have a request type. One without is a compile error that names the hook, such as
+machine needs, such as `step` for a machine with effects, `prepare` for one whose operations
+have a request type and `sources` for one with a source with a type of request. One without is
+a compile error that names the hook, such as
 ``App has no `step` hook for the machine's effects``. A reading hook (section 10) takes
 `*const T` or `T` by value; one whose first parameter is a pointer it can write through is a
 compile error that names the hook and what it must take, such as
@@ -1017,10 +1079,13 @@ These are the events the runtime produces, in the reference runtime's names:
   - `wrong_payload`: the payload is not a value of the action's type, or the progress data is
     not that of the effect in flight
   - `no_form`: no open view has the form of the edit
-  - `unknown_request`: a call id the runtime never handed out
+  - `unknown_request`: a call id or a run id the runtime never handed out
   - `not_cancellable`: `cancel` for an operation that isn't `cancellable`
   - `already_running`: the task runs already
   - `unreadable`: a value the C ABI can't read, or an id the machine doesn't have
+  - `run_off`: a message of a run of a source that is off
+  - `wrong_source`: a message of a run of a kind or a task its source doesn't name, or a
+    `notify` or a `start_task` of one a source names
 - `Finished`: `quit` was reached
 - `Failed(error, cause)`: The machine is broken: an error with no route, a view opened with a param
   of the wrong type, more than 1000 steps through routes and operations in one message (also when
@@ -1051,11 +1116,18 @@ The runtime has this API:
 - `calls()` lists the calls the runtime holds, each with where it is in the turn of its subject:
   waiting, begun, or replaced with an effect in flight. A call that only reads its subject is
   never waiting, and holds no turn.
-- `notify(kind, data)` reports a change from outside, such as a file watcher. A kind the machine
-  doesn't declare is refused (section 7.2).
+- `notify(kind, data)` reports a change from outside of a kind no source posts. A kind the
+  machine doesn't declare is refused (section 7.2).
+- `take_sources()` returns the runs of the sources turned on and off since the last call, in
+  the order they were, each with its id, its source and its request (section 7.3). The driver
+  calls it after every message and runs each run from on to off.
+- `post(run, kind, data)` and `post_task(run, task)` are what a run posts: a notification of a
+  kind its source names, and a task it starts. `end_run(run, error)` says that a run ended by
+  itself, with its error or none.
+- `runs()` lists the runs that are on.
 - `refresh()` shows the top view again.
 - `available_actions()` and `is_available(action)` report what can be done in the top view.
-- `start_task(name)` starts a background task.
+- `start_task(name)` starts a background task no source starts.
 - `progress(request_id, data)` reports progress for the effect a call waits for. Data of another
   effect is refused (section 5).
 - `cancel(request_id)` marks a cancellable call as cancelling and shows the top view again;
@@ -1066,8 +1138,9 @@ The runtime has this API:
   date. It is a view-model call, so it does no IO and the machine doesn't change state.
 - `recorder`, if a driver sets one, is told each message with its data and its time before the
   runtime handles it, refused ones too: `start`, `send`, `edit`, `resolve`, `progress`, `cancel`,
-  `notify`, `refresh`, `start_task`, and a message a driver could not read. No query is a
-  message. Handed to a fresh runtime in the same
+  `notify`, `refresh`, `start_task`, `post`, `post_task`, `end_run`, and a message a driver could
+  not read. No query is a message, and turning a run on or off follows from the messages. Handed
+  to a fresh runtime in the same
   order, on an app core made the same way, the messages reach the same state: a log records
   and replays a session ([architecture.md](architecture.md), section 5.2).
 
@@ -1076,7 +1149,8 @@ Every message returns an event; none returns an error.
 **Outside a session.** A message before `start` is a bug in the caller, and so is an action or
 a task after `quit`: both are `Rejected` as `not_running`. Over the C ABI a message before
 `start` never reaches the runtime: it is dropped where it is sent, and no event answers it. After `quit`, `notify`, `refresh`,
-`edit`, `progress`, `resolve` and `cancel` return `Finished` and call no hook. `slice` returns
+`edit`, `progress`, `resolve`, `cancel`, `post` and `end_run` return `Finished` and call no
+hook, and `post_task` is `Rejected` as `not_running`, as `start_task` is. `slice` returns
 nothing outside a session.
 
 **Stale messages.** `send`, `edit` and `slice` take the `revision` of the `Shown` event the shell
@@ -1089,10 +1163,11 @@ memory runs out, the runtime aborts, so a hook allocates with `uim.must` and ret
 `prepare` and `step` fail their operation by returning an error of the machine, and `slice`
 returns nothing for a list the app core has no items for.
 
-**Typed per case.** A hook that is about an operation, a view, a list, a form or a notification
-kind is called for one of them, known at compile time, with the types the machine names for
-it: the params and the request of that operation and, in `step`, the effects it lists, each
-with its request, result and progress data; the params and the view model of that view, the
+**Typed per case.** A hook that is about an operation, a view, a list, a form, a notification
+kind or a source is called for one of them, known at compile time, with the types the machine
+names for it, the request of a source among them: the params and the request of that
+operation and, in `step`, the effects it lists, each with its request, result and progress
+data; the params and the view model of that view, the
 items of that list, the fields and the errors and hints of that form. The app core never names
 a case of a union, so a request, a result, a view model or an item of another operation,
 effect, view or list doesn't compile. A hook with a `switch` on its operation or view only
@@ -1157,10 +1232,10 @@ Calls and steps:
   as `doing`. The hook is optional: without it the text is empty.
 - The live state is built once per message, and again after a hook that can change the model
   (`step`, `apply_error`, `on_progress`, `edit`, `on_refused`, `on_open`, `on_close`,
-  `on_external`) or when
+  `on_external`, `on_source_ended`) or when
   the calls in flight change; so is the form of the top view.
-  The reading hooks, `state`, `prepare`, `view_model`, `validate`, `doing`, `slice` and
-  `subject`, change nothing: the runtime calls them on a read-only app core, and what one
+  The reading hooks, `state`, `prepare`, `view_model`, `validate`, `doing`, `slice`,
+  `subject` and `sources`, change nothing: the runtime calls them on a read-only app core, and what one
   allocates comes from the arena it is handed. What is worth keeping is kept by a hook that
   changes the model ([ADR 0062](../../docs/adr/0062-a-hook-that-only-reads-gets-a-const-app-core.md)).
   `prepare` makes the request of a call from the model and the call alone; what a call changes
@@ -1186,7 +1261,10 @@ The hooks:
 - `view_model(view, params, running)`
 - `on_open(view, params)`
 - `on_close(view, params)`
-- `on_external(kind, data)`
+- `on_external(kind, data)`: a notification, with `notify` or from a run
+- `sources(source)`: the requests of a source whose condition holds, as a list, each a run
+  (section 7.3); asked after each message for a source with a type of request
+- `on_source_ended(source, request, error)`: a run ended by itself
 - `on_progress(op, call, data)`
 - `doing(op, call)`: a text
 - `slice(view, list, params, offset, limit)`: the items of the window, as a list, or nothing
@@ -1196,6 +1274,7 @@ The [Zig library](../README.md) implements this contract in Zig names. Over its 
 value with a type is the C struct of its type: the params and the view model of a view, the
 items of its lists, the payload of an action, the `request`, `result` and `progress` of an
 effect and the `subject` of its call, the data of an error that `error_data` declares, the data of a
-notification and the fields of a form, and the C header has a typed function for each. An
+notification, the fields of a form and the request of a run of a source, and the C header has a
+typed function for each. An
 enum crosses as the number of its case, and a tagged union as its tag and a pointer per case.
 [architecture.md](architecture.md), section 6.5, says how each type is laid out.

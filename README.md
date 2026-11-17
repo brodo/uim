@@ -9,7 +9,8 @@ The UI machine library. It needs Zig 0.17.1 and has no dependencies.
 
 The API of each part is described at the top of its file and on its declarations:
 
-- `src/def.zig`: A machine as its author writes it (`uim.Machine`)
+- `src/def.zig`: A machine as its author writes it (`uim.Machine`), its sources among it, and
+  an interval (`uim.Every`), the request of a source that `uim.host.every` runs
 - `src/compile.zig`: `Compiled(machine)`, the enums, unions and tables the rest runs a machine
   on, the type of each case (`M.RequestOf(effect)`, `M.OpRequestOf(op)`, `M.ViewModelOf(view)`,
   …), the types of a step of an operation, built from the effects it lists (`M.Last(op)`,
@@ -19,15 +20,19 @@ The API of each part is described at the top of its file and on its declarations
   view (`M.formOf(view)`), the fields of a form as an enum (`M.FieldOf(form)`) and the label of
   each (`M.labelOf(form, field)`), the conditions and the variables each reads, with their
   types (`M.Condition`, `M.Variable`, `M.ValueOf(variable)`, `M.conditions.reads(condition)`),
-  and the machine's texts (`M.texts`)
+  the request of a source (`M.SourceRequestOf(source)`) and the source of a kind or a task
+  (`M.sourceOfKind(kind)`, `M.sourceOfTask(task)`), and the machine's texts (`M.texts`)
 - `src/check.zig`: The checks Zig's compiler doesn't make, run at compile time, which actions
-  reach each operation, and which hook an app core lacks for a machine or takes a pointer it
+  reach each operation, what keeps `uim.host.every` from running a source (`check.everySource`),
+  and which hook an app core lacks for a machine or takes a pointer it
   can write through where it only reads (`check.appCore`)
 - `src/machine.zig`: The tables a machine compiles into
 - `src/runtime.zig`: `Runtime(M)`, which runs each operation as a call of steps the app core
   orders, one effect at a time, each with what it keeps between its steps, the calls of one
   subject one after the other, each message at the time its driver set (`setTime`), which
-  the hooks read as `now`, and
+  the hooks read as `now`, the runs of the sources, turned on and off after each message by
+  their condition and the requests the app core gives (`takeSources`), whose messages name
+  their run, and
   `App.of(&impl)` for the hooks of an app core, each called with the types of the operation,
   view, list or form it is for, the hooks that only read on a `*const` app core, and what
   `validate` says of a form (`Checked(form)`), whose fields are each valid, quiet or in error
@@ -36,11 +41,13 @@ The API of each part is described at the top of its file and on its declarations
 - `src/form_store.zig`: `FormStore(M)`, the values of a machine's forms as an app core holds
   them, each form opened with the params of its view
 - `src/host.zig`: `Host(M)`, the core thread, with `Executor`s, each written on the types of one
-  effect and routed by effect, jobs, a job for tests, timers and a clock that sets the time of
-  each message (`wallClock` reads the system's)
+  effect and routed by effect, jobs, a job for tests, runners of the runs of sources, each on a
+  thread of its own from on to off and routed by source, `every`, the library's runner of an
+  interval, and a clock that sets the time of each message (`wallClock` reads the system's)
 - `src/abi.zig`: `Abi(Project)` and `exportAll`, the C ABI of a core, which records the
-  session's message log when the shell asks and hands it out as text, and gives the host the
-  project's clock
+  session's message log when the shell asks and hands it out as text, gives the host the
+  project's clock, and hands the shell the runs of the sources without a route, for which it
+  posts by the run's id
 - `src/cabi.zig`: The C struct of a type, a tagged union's among them, and the copies between
   the two
 - `src/header.zig`, `src/gen_main.zig`: `uim-gen`, which writes the C header of a machine's ABI,
@@ -48,7 +55,8 @@ The API of each part is described at the top of its file and on its declarations
   an enum or a union that has one and the label of each field of a form that has them
 - `src/sim.zig`: `Simulation(M)`, the simulator, and `World.of(&impl)` for what a project
   tells it: its executor, which answers effects, typed per effect, the data of its errors, the
-  values a user could pick where they go, changes from outside and its invariants. A world
+  values a user could pick where they go, changes from outside, what a run of a source posts
+  and its invariants. A world
   that behaves at random is told its seed when a session starts. It sets the time of each
   step, drawn from the seed, forward and now and then back. It runs
   random sessions (`simulate`) and explorations (`explore`), which replay the prefix of a

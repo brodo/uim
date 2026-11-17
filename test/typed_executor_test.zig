@@ -94,6 +94,11 @@ const Core = struct {
         return .{};
     }
 
+    /// No source is on: these tests are of executors.
+    pub fn sources(_: *const Core, _: Allocator, comptime source: g.Source) []const g.SourceRequestOf(source) {
+        return &.{};
+    }
+
     pub fn prepare(_: *const Core, _: Allocator, comptime op: g.Operation, call: Rt.Call(op)) Rt.Prepared(op) {
         // The fields of the action's payload, by name.
         var fields: g.Context = .{};

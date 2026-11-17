@@ -45,6 +45,11 @@ pub const Machine = struct {
     /// operation lists those it may ask for in its `effects`.
     effects: []const Effect = &.{},
     tasks: []const Task = &.{},
+    /// Where the messages come from that arrive without being asked for:
+    /// each source with the kinds of notification it posts and the tasks it
+    /// starts. A host runs a source by a route of the project, the shell
+    /// one without.
+    sources: []const Source = &.{},
     /// Error routes that apply to every operation, after its own.
     errors: []const ErrorRoute = &.{},
     /// The type of the data of each error name that carries data.
@@ -291,4 +296,39 @@ pub const Task = struct {
     op: Name,
     /// The name of a condition: the task starts only while it holds.
     when: ?Name = null,
+};
+
+/// Where messages come from that arrive without being asked for, such as a
+/// watched folder or an interval. A source is on once per request while its
+/// condition holds: each request is a run of it, which posts the kinds and
+/// starts the tasks the source names, and nothing else.
+pub const Source = struct {
+    name: Name,
+    /// The kinds of notification its runs post: names of `notifications`.
+    /// No other source posts one of them.
+    posts: []const Name = &.{},
+    /// The tasks its runs start. No other source starts one of them.
+    starts: []const Name = &.{},
+    /// The name of a condition: the source is on only while it holds. It
+    /// reads the live state and the top view.
+    when: ?Name = null,
+    /// The type of what a run of it is asked to do: the app core's `sources`
+    /// hook gives a list of them, and each is a run. Without it, the source
+    /// is on once while its condition holds.
+    request: ?type = null,
+};
+
+/// An interval, the request of a source that `uim.host.every` runs: each
+/// time it has passed, the run posts the one kind its source posts, or
+/// starts the one task it starts.
+pub const Every = struct {
+    milliseconds: u64,
+
+    pub fn seconds(n: u64) Every {
+        return .{ .milliseconds = n * 1000 };
+    }
+
+    pub fn minutes(n: u64) Every {
+        return .{ .milliseconds = n * 60 * 1000 };
+    }
 };

@@ -83,6 +83,18 @@ static void on_effect(void *ctx, const t_effect *effect) {
     t_release_effect(effect);
 }
 
+/* A run of a source of the shell's: its request as its struct, and what it posts under its id. */
+static void on_run(void *ctx, const t_run *run) {
+    t_core *core = (t_core *)ctx;
+    const t_Path *folder = t_run_Watch(run);
+    const t_Every *every = t_run_Tick(run);
+    if (run->on && folder) t_post_changed(core, run->run_id, folder);
+    if (run->on && every && every->milliseconds != 0) t_post_task_Refresh(core, run->run_id);
+    if (!run->on) (void)t_source_name(run->source_id);
+    if (folder && folder->path[0] == '\0') t_end_run(core, run->run_id, NULL);
+    t_release_run(run);
+}
+
 int shell_main(void);
 int shell_main(void) {
     t_settings setup = {"core", 1, 3};
@@ -95,7 +107,7 @@ int shell_main(void) {
     /* Recording is turned on before the session starts. */
     t_record(core);
     /* The callbacks come after the core, so their context can be the core. */
-    t_start(core, on_event, on_effect, core);
+    t_start(core, on_event, on_effect, on_run, core);
     t_send_open(core, 1, &path);
     t_notify_moved(core, &path);
     /* A shell that passes a union sets the tag and the pointer of its case. */

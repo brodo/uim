@@ -1,6 +1,6 @@
 //! The host and the C ABI on a small machine: messages from many threads,
 //! events through the callback, executors on worker threads, shell effects,
-//! cancelling, timers and queries.
+//! cancelling, the runs of sources and queries.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -25,9 +25,35 @@ const Core = struct {
     applied: std.ArrayList([]const u8) = .empty,
     progress: i64 = 0,
     external: i64 = 0,
+    /// What the sources are asked to do: the notification `want` sets it.
+    wanted: struct { shell: bool = false, tick: u64 = 0, pulse: u64 = 0, folders: []const types.Subject = &.{} } = .{},
 
-    pub fn state(_: *const Core, _: Allocator, _: []const Rt.Running) types.State {
-        return .{};
+    pub fn state(c: *const Core, _: Allocator, _: []const Rt.Running) types.State {
+        return .{ .shell = c.wanted.shell };
+    }
+
+    /// An interval while one is wanted, and a run per folder.
+    pub fn sources(c: *const Core, a: Allocator, comptime source: g.Source) []const g.SourceRequestOf(source) {
+        return switch (source) {
+            .Ticking, .Pulse => {
+                const ms = if (source == .Ticking) c.wanted.tick else c.wanted.pulse;
+                if (ms == 0) return &.{};
+                return must(a.dupe(uim.Every, &.{.{ .milliseconds = ms }}));
+            },
+            .Folder => c.wanted.folders,
+            .Shell => unreachable, // without a type of request
+        };
+    }
+
+    pub fn onSourceEnded(
+        c: *Core,
+        comptime source: g.Source,
+        request: g.SourceRequestOf(source),
+        err: ?Rt.OpError,
+    ) void {
+        const name = if (err) |e| @tagName(e.name) else "nothing";
+        const at = if (@TypeOf(request) == types.Subject) request.repo else "";
+        must(c.applied.append(c.a, must(c.a.print("ended {t} {s} {s}", .{ source, at, name }))));
     }
 
     pub fn prepare(_: *const Core, _: Allocator, comptime op: g.Operation, call: Rt.Call(op)) Rt.Prepared(op) {
@@ -73,8 +99,18 @@ const Core = struct {
         }
     }
 
-    pub fn onExternal(c: *Core, comptime kind: g.NotificationKind, _: g.NotificationOf(kind)) void {
+    pub fn onExternal(c: *Core, comptime kind: g.NotificationKind, data: g.NotificationOf(kind)) void {
         c.external += 1;
+        switch (kind) {
+            .want => {
+                if (data.shell) |on| c.wanted.shell = on;
+                if (data.tick) |ms| c.wanted.tick = ms;
+                if (data.pulse) |ms| c.wanted.pulse = ms;
+                if (data.folders) |folders| c.wanted.folders = uim.typed.clone(c.a, folders);
+            },
+            .changed, .seen => must(c.applied.append(c.a, must(c.a.print("{t} {d}", .{ kind, data.n })))),
+            else => {},
+        }
     }
 
     /// No view has the form, so it is never asked for.
@@ -142,6 +178,37 @@ const Gate = struct {
 
     pub fn cancel(gate: *Gate, _: *Job) void {
         _ = gate.told.fetchAdd(1, .monotonic);
+    }
+};
+
+/// The runner of the folders: a run posts one change of its folder, then waits until it is off.
+/// The run of "/gone" ends at once with an error.
+const Watcher = struct {
+    io: Io,
+    /// How many runs began, were told they are off, and returned.
+    began: std.atomic.Value(usize) = .init(0),
+    told: std.atomic.Value(usize) = .init(0),
+    returned: std.atomic.Value(usize) = .init(0),
+
+    pub fn run(w: *Watcher, run_of: *Host.Run, folder: types.Subject) !void {
+        _ = w.began.fetchAdd(1, .monotonic);
+        defer _ = w.returned.fetchAdd(1, .monotonic);
+        if (std.mem.eql(u8, folder.repo, "/gone")) return run_of.fail(.@"Git.Failed", "the folder is gone");
+        run_of.post(.changed, .{ .n = @intCast(folder.repo.len) });
+        while (!run_of.isOff()) try w.io.sleep(.fromMilliseconds(1), .awake);
+    }
+
+    pub fn off(w: *Watcher, _: *Host.Run) void {
+        _ = w.told.fetchAdd(1, .monotonic);
+    }
+
+    /// Waits until `counter` is `n`.
+    fn wait(w: *Watcher, counter: *const std.atomic.Value(usize), n: usize) !void {
+        for (0..20_000) |_| {
+            if (counter.load(.monotonic) == n) return;
+            try w.io.sleep(.fromMilliseconds(1), .awake);
+        }
+        return error.Timeout;
     }
 };
 
@@ -242,8 +309,11 @@ fn describe(w: *Io.Writer, event: *const abi.Event) Io.Writer.Error!void {
                     std.fmt.bufPrint(&buf, "notify:{s}", .{nameOf(g.NotificationKind, r.id)}) catch unreachable
                 else
                     "notify",
-                .progress, .resolve, .cancel => std.fmt.bufPrint(&buf, "{t}:{d}", .{ r.message, r.id }) catch
-                    unreachable,
+                .progress, .resolve, .cancel, .post, .post_task, .end_run => std.fmt.bufPrint(
+                    &buf,
+                    "{t}:{d}",
+                    .{ r.message, r.id },
+                ) catch unreachable,
                 .start, .start_task => @tagName(r.message),
             });
             try s.objectField("reason");
@@ -284,6 +354,8 @@ const Recorder = struct {
     /// Events before this one were returned by `next`.
     cursor: usize = 0,
     effects: std.ArrayList(Effect) = .empty,
+    /// The runs of the shell's source turned on and off, in order.
+    runs: std.ArrayList(Rt.Switched) = .empty,
     /// When set, the next event asks for a slice from inside the callback.
     slice_from_callback: ?*Host = null,
     slice_error: ?Host.SliceError = null,
@@ -299,7 +371,25 @@ const Recorder = struct {
             r.gpa.free(e.payload);
         }
         r.effects.deinit(r.gpa);
+        r.runs.deinit(r.gpa);
         r.* = undefined;
+    }
+
+    /// A run of the shell's source: it has no request, so the switch holds nothing to copy.
+    fn onRun(ctx: ?*anyopaque, switched: Rt.Switched) void {
+        const r: *Recorder = @ptrCast(@alignCast(ctx.?));
+        r.mutex.lockUncancelable(r.io);
+        r.runs.append(r.gpa, switched) catch @panic("out of memory");
+        r.mutex.unlock(r.io);
+        r.changed.broadcast(r.io);
+    }
+
+    /// The run number `index` of the shell's source, once it was turned on or off.
+    fn run(r: *Recorder, index: usize) !Rt.Switched {
+        r.mutex.lockUncancelable(r.io);
+        defer r.mutex.unlock(r.io);
+        while (r.runs.items.len <= index) try r.changed.waitTimeout(r.io, &r.mutex, timeout);
+        return r.runs.items[index];
     }
 
     fn onEvent(ctx: ?*anyopaque, event: Rt.Event) void {
@@ -389,6 +479,9 @@ const Fixture = struct {
     gate: Gate,
     recorder: Recorder,
     routes: [4]Host.Route,
+    watcher: Watcher,
+    /// Two intervals of `uim.host.every`, and the folders of `watcher`. Shell is the shell's.
+    source_routes: [3]Host.SourceRoute,
     rt: *Rt,
     host: *Host,
 
@@ -396,7 +489,6 @@ const Fixture = struct {
         shell: bool = true,
         /// The shell runs Push, which has no route then.
         shell_push: bool = false,
-        timers: []const Host.Timer = &.{},
     };
 
     fn create(config: Config) !*Fixture {
@@ -413,18 +505,30 @@ const Fixture = struct {
         errdefer f.rt.destroy();
         // One gate runs four effects, Push last; Copy is the shell's.
         f.routes = Host.routesOf(&.{ .Save, .Load, .Bg, .Push }, &f.gate);
+        f.watcher = .{ .io = io };
+        f.source_routes = .{
+            Host.sourceRoute(.Ticking, uim.host.every),
+            Host.sourceRoute(.Pulse, uim.host.every),
+            Host.sourceRoute(.Folder, &f.watcher),
+        };
         f.host = try Host.create(gpa, io, f.rt, .{
             .routes = f.routes[0 .. f.routes.len - @intFromBool(config.shell_push)],
-            .timers = config.timers,
+            .sources = &f.source_routes,
             .ctx = &f.recorder,
             .onEvent = Recorder.onEvent,
             .onEffect = if (config.shell) Recorder.onEffect else null,
+            .onRun = Recorder.onRun,
         });
         return f;
     }
 
     fn destroy(f: *Fixture) void {
         f.host.destroy();
+        f.free();
+    }
+
+    /// Frees what is left once the host is destroyed.
+    fn free(f: *Fixture) void {
         f.rt.destroy();
         f.recorder.deinit();
         f.arena.deinit();
@@ -719,13 +823,109 @@ test "slice answers from the core thread, and refuses to wait for itself" {
     try expectEqual(error.WouldDeadlock, f.recorder.slice_error.?);
 }
 
-// ---- timers ----
+// ---- sources ----
 
-test "a timer starts its task again and again" {
-    const f = try Fixture.started(.{ .timers = &.{.{ .task = .Tick, .every = .fromMilliseconds(1) }} });
+test "an interval starts its source's task again and again, until it is off" {
+    const f = try Fixture.started(.{});
     defer f.destroy();
+    f.host.notify(.{ .want = .{ .tick = 1 } });
     _ = try f.recorder.next("\"settled\":3");
     try expect(f.gate.runs.load(.monotonic) >= 3);
+    // Off, it starts nothing more: the count stays once the calls in flight ended.
+    f.host.notify(.{ .want = .{ .tick = 0 } });
+    _ = try f.recorder.next("\"external\":2");
+    try std.testing.io.sleep(.fromMilliseconds(20), .awake);
+    const settled = f.gate.runs.load(.monotonic);
+    try std.testing.io.sleep(.fromMilliseconds(20), .awake);
+    try expectEqual(settled, f.gate.runs.load(.monotonic));
+}
+
+test "an interval posts its source's kind without data" {
+    const f = try Fixture.started(.{});
+    defer f.destroy();
+    f.host.notify(.{ .want = .{ .pulse = 1 } });
+    // The notification that turned it on, then three pulses.
+    _ = try f.recorder.next("\"external\":4");
+}
+
+test "a runner runs each run on a thread of its own, from on to off" {
+    const f = try Fixture.started(.{});
+    defer f.destroy();
+    const w = &f.watcher;
+    f.host.notify(.{ .want = .{ .folders = &.{ .{ .repo = "/a" }, .{ .repo = "/bb" } } } });
+    _ = try f.recorder.next("changed 2");
+    try w.wait(&w.began, 2);
+    // A folder no longer given is off: its runner is told, and returns. The other runs on.
+    f.host.notify(.{ .want = .{ .folders = &.{.{ .repo = "/bb" }} } });
+    try w.wait(&w.told, 1);
+    try w.wait(&w.returned, 1);
+    f.host.notify(.{ .want = .{ .folders = &.{.{ .repo = "/bb" }} } });
+    _ = try f.recorder.next("\"external\":5");
+    try expectEqual(2, w.began.load(.monotonic));
+}
+
+test "a run that ends by itself is off, and on again once its request is given anew" {
+    const f = try Fixture.started(.{});
+    defer f.destroy();
+    const w = &f.watcher;
+    f.host.notify(.{ .want = .{ .folders = &.{.{ .repo = "/gone" }} } });
+    _ = try f.recorder.next("ended Folder /gone Git.Failed");
+    // Given again, it stays off.
+    f.host.notify(.{ .want = .{ .folders = &.{.{ .repo = "/gone" }} } });
+    _ = try f.recorder.next("\"external\":2");
+    try expectEqual(1, w.began.load(.monotonic));
+    try expectEqual(0, w.told.load(.monotonic));
+    // After a message without it, it is on again.
+    f.host.notify(.{ .want = .{ .folders = &.{} } });
+    f.host.notify(.{ .want = .{ .folders = &.{.{ .repo = "/gone" }} } });
+    try w.wait(&w.began, 2);
+}
+
+test "destroy turns every run off and waits for its runner" {
+    const f = try Fixture.started(.{});
+    const w = &f.watcher;
+    f.host.notify(.{ .want = .{ .folders = &.{ .{ .repo = "/a" }, .{ .repo = "/b" } }, .pulse = 1 } });
+    try w.wait(&w.began, 2);
+    f.host.destroy();
+    defer f.free();
+    try expectEqual(2, w.returned.load(.monotonic));
+    try expectEqual(2, w.told.load(.monotonic));
+}
+
+test "the shell hears of a run of its source and posts for it" {
+    const f = try Fixture.started(.{});
+    defer f.destroy();
+    f.host.notify(.{ .want = .{ .shell = true } });
+    const on = try f.recorder.run(0);
+    try expect(on == .on);
+    try expectEqual(.Shell, on.on.source);
+    f.host.post(on.on.id, .{ .seen = .{ .n = 4 } });
+    _ = try f.recorder.next("seen 4");
+    // A kind its source doesn't post is refused.
+    f.host.post(on.on.id, .{ .changed = .{ .n = 1 } });
+    _ = try f.recorder.next("\"reason\":\"wrong_source\"");
+    // Off, the shell is told, and what it posts for the run is dropped.
+    f.host.notify(.{ .want = .{ .shell = false } });
+    const off = try f.recorder.run(1);
+    try expectEqual(on.on.id, off.off.id);
+    f.host.post(on.on.id, .{ .seen = .{ .n = 5 } });
+    f.host.notify(.{ .appActivated = .{} });
+    const last = try f.recorder.next("\"external\":4");
+    try expect(std.mem.indexOf(u8, last, "seen 5") == null);
+}
+
+test "a shell's message about a run of a runner is refused, and so is a source's kind without a run" {
+    const f = try Fixture.started(.{});
+    defer f.destroy();
+    f.host.notify(.{ .want = .{ .folders = &.{.{ .repo = "/a" }} } });
+    _ = try f.recorder.next("changed 2");
+    // The run of the folder has the id 1: the first the runtime turned on.
+    f.host.post(1, .{ .changed = .{ .n = 9 } });
+    _ = try f.recorder.next("a runner of the core runs this run");
+    f.host.notify(.{ .changed = .{ .n = 9 } });
+    _ = try f.recorder.next("\"action\":\"notify:changed\",\"reason\":\"wrong_source\"");
+    f.host.startTask(.Tick);
+    _ = try f.recorder.next("\"action\":\"start_task\",\"reason\":\"wrong_source\"");
 }
 
 // ---- shutting down ----
@@ -883,7 +1083,7 @@ test "the C ABI: a session through the exported functions" {
     const core = C.create(null).?;
     defer C.destroy(core);
 
-    C.start(core, cEvent, cEffect, &recorder);
+    C.start(core, cEvent, cEffect, null, &recorder);
     try expectEqualStrings(
         "{\"type\":\"shown\",\"view\":\"Home\",\"kind\":\"main\",\"params\":false,\"stack\":[\"Home\"]," ++
             "\"error\":null," ++
@@ -1002,7 +1202,7 @@ test "the C ABI: a shell reports the progress of its effect, which reaches the a
     defer recorder.deinit();
     const core = C.create(null).?;
     defer C.destroy(core);
-    C.start(core, cEvent, cEffect, &recorder);
+    C.start(core, cEvent, cEffect, null, &recorder);
     _ = try recorder.next("shown");
 
     // Push has no route in this project: the shell runs it.
@@ -1071,7 +1271,7 @@ test "the C ABI: a session it records, read back and replayed on a fresh runtime
     r.core = core;
     try expectEqual(null, C.recorded(core));
     C.record(core);
-    C.start(core, Reporting.onEvent, Reporting.onEffect, &r);
+    C.start(core, Reporting.onEvent, Reporting.onEffect, null, &r);
     _ = try r.recorder.next("shown");
 
     // An executor runs Save; the shell runs Copy and Load.
@@ -1134,7 +1334,7 @@ test "the C ABI: recording is turned on before the session starts, or not at all
     defer seen.deinit();
     const core = C.create(null).?;
     defer C.destroy(core);
-    C.start(core, cEvent, cEffect, &seen);
+    C.start(core, cEvent, cEffect, null, &seen);
     C.record(core);
     _ = try seen.next("shown");
     try expectEqual(null, C.recorded(core));

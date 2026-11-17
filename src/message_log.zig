@@ -296,9 +296,10 @@ pub fn MessageLog(comptime M: type) type {
 
             /// Sets the runtime's time to that of the next message of the
             /// log, hands the message to the runtime, through the function
-            /// that received it, and takes the effects it asked for, as a
-            /// driver does; they are not run, since the log holds how each
-            /// ended. Null once every message is replayed.
+            /// that received it, and takes the effects it asked for and the
+            /// runs of sources it turned on and off, as a driver does; none
+            /// is run, since the log holds how each effect ended and what
+            /// each run posted. Null once every message is replayed.
             pub fn next(r: *Replay) ?Replayed {
                 if (r.index == r.log.inputs.items.len) return null;
                 const input = r.log.inputs.items[r.index];
@@ -314,10 +315,14 @@ pub fn MessageLog(comptime M: type) type {
                     .cancel => |id| rt.cancel(id),
                     .notify => |n| rt.notify(n),
                     .start_task => |t| rt.startTask(t),
+                    .post => |p| rt.post(p.run, p.notification),
+                    .post_task => |p| rt.postTask(p.run, p.task),
+                    .end_run => |e| rt.endRun(e.run, e.@"error"),
                     .refresh => rt.refresh(),
                     .refuse => |o| rt.refuse(o),
                 };
                 _ = rt.takeStarted();
+                _ = rt.takeSources();
                 defer r.index += 1;
                 return .{ .index = r.index, .at = at, .input = input, .event = event };
             }

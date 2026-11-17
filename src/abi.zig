@@ -1,23 +1,25 @@
 //! The C ABI of a core built on `Host`: one opaque core, message calls that
-//! only queue, and two callbacks that run on the core thread. An event is a
-//! C struct.
+//! only queue, and three callbacks that run on the core thread: of events,
+//! of shell effects and of runs of the shell's sources. An event is a C
+//! struct. A shell posts for a run of a source of its own by the run's id.
 //!
 //! Every value that crosses has a type in the machine: the params and the
 //! view model of a view, the items of its lists, the payload of an action,
 //! the payload of an effect (the effect's `request`), the subject of its call,
 //! its result and the data of its latest progress report, the data of an
 //! error whose name `error_data` declares, the data of a notification, the
-//! fields of a form and the settings of `create`.
+//! fields of a form, the request of a run of a source and the settings of
+//! `create`.
 //! Each crosses as a `Shaped`: a pointer to the C struct of its type (a
 //! tagged union's among them), to the `uint32_t` of an enum, or null where
 //! the machine names no type. Which one is fixed per view, list, action, effect, error name,
-//! notification kind and form, and for the subject and the settings per
+//! notification kind, form and source, and for the subject and the settings per
 //! machine, which an operation has or has not; the
 //! header `uim-gen` writes says it, and its typed functions read and pass
 //! each as its struct. A function names each of those by its id, a constant
 //! of that header whose C enum is the kind's: the index of a view, an
-//! operation, an effect, an action, a form, a notification kind, a list or a
-//! task in the machine. An id out of range refuses the message. Events carry ids too; the
+//! operation, an effect, an action, a form, a notification kind, a list, a
+//! task or a source in the machine. An id out of range refuses the message. Events carry ids too; the
 //! header has a function that names each id, for logging. cabi.zig copies
 //! a value between its Zig type and its C struct, once in each direction, and
 //! checks what comes in.
@@ -34,8 +36,10 @@
 //!   is the `machine.Settings` the shell created the core with, valid
 //!   during the call
 //! - `app(p) uim.Runtime(machine).App`
-//! - optionally `routes(p) []const uim.Host(machine).Route` and
-//!   `timers(p) []const uim.Host(machine).Timer`
+//! - optionally `routes(p) []const uim.Host(machine).Route`, the executors
+//!   of the effects, and `sourceRoutes(p) []const
+//!   uim.Host(machine).SourceRoute`, the runners of the sources; an effect
+//!   or a source without one is the shell's
 //! - optionally `allocator() Allocator`; the default is `std.heap.smp_allocator`
 //! - optionally `clock(p, io) i64`: the time, in milliseconds since the Unix
 //!   epoch, UTC, which the host sets the runtime's time from before each
@@ -58,11 +62,12 @@
 //! callback: the runtime tells its recorder on the core thread, which adds to
 //! the log under a mutex that `recorded` takes too.
 //!
-//! Memory: an event and an effect a callback is passed, and the window
+//! Memory: an event, an effect and a run a callback is passed, and the window
 //! `slice` and the log `recorded` return, are each an allocation of its own,
 //! with everything they point to. They belong to the shell, which gives each
-//! back with `release_event`, `release_effect`, `release_window` or
-//! `release_log`, from any thread and also after `destroy`: they hold nothing
+//! back with `release_event`, `release_effect`, `release_run`,
+//! `release_window` or `release_log`, from any thread and also after
+//! `destroy`: they hold nothing
 //! of the core. `destroy` frees none of them. What a function is passed, and
 //! everything that points to, is copied before the function returns. When
 //! memory runs out, the core aborts.
@@ -93,6 +98,12 @@ pub const EventFn = *const fn (ctx: ?*anyopaque, event: *const Event) callconv(.
 /// progress with `progress` and the outcome with `resolve`, and the effect
 /// is the shell's until it calls `release_effect`.
 pub const EffectFn = *const fn (ctx: ?*anyopaque, effect: *const Effect) callconv(.c) void;
+
+/// Receives a run of a source of the shell's that was turned on or off, on
+/// the core thread. The shell runs it from on to off, posts for it with
+/// `post` and `post_task`, and tells of one that ended by itself with
+/// `end_run`. The run is the shell's until it calls `release_run`.
+pub const RunFn = *const fn (ctx: ?*anyopaque, run: *const Run) callconv(.c) void;
 
 /// A value with a type in the machine: a pointer to its C struct, to the
 /// `uint32_t` of an enum, or null without a type.
@@ -176,6 +187,17 @@ pub const Effect = extern struct {
     subject: Shaped,
 };
 
+/// A run of a source of the shell's, turned on or off. `source_id` is the id
+/// of the source, which says what `request` points to: the source's type of
+/// request. A message of the run names `run_id`.
+pub const Run = extern struct {
+    run_id: u64,
+    source_id: u32,
+    /// 1 if the run was turned on, 0 if it was turned off.
+    on: u8,
+    request: Shaped,
+};
+
 pub const ErrorInfo = extern struct {
     /// The id of the error: its value in the machine's `Error` enum.
     error_id: u32,
@@ -219,15 +241,19 @@ pub const MessageKind = enum(u32) {
     resolve = 5,
     cancel = 6,
     start_task = 7,
+    post = 8,
+    post_task = 9,
+    end_run = 10,
 };
 
 /// A message was refused and nothing ran. `message` says which function
 /// sent it, and `id` what it was about: the id of the action of a `send`,
 /// of the form of an `edit`, of the kind of a `notify` and of the task of
-/// a `start_task`, and the request id of a `progress`, a `resolve` and a
-/// `cancel`. `has_id` is 0 for a `start`, and for an id the machine
-/// doesn't have. `reason` says why, and is what a shell compares; `detail`
-/// says more, for logs.
+/// a `start_task`, the request id of a `progress`, a `resolve` and a
+/// `cancel`, and the run id of a `post`, a `post_task` and an `end_run`.
+/// `has_id` is 0 for a `start`, and for an id the machine doesn't have.
+/// `reason` says why, and is what a shell compares; `detail` says more, for
+/// logs.
 pub const Rejected = extern struct {
     message: MessageKind,
     has_id: u8,
@@ -393,6 +419,7 @@ pub fn writeEvent(comptime M: type, gpa: Allocator, event: rt_mod.Runtime(M).Eve
                 .notify => |kind| if (kind) |x| idOf(x) else null,
                 .progress, .resolve, .cancel => |request_id| request_id,
                 .start_task => |task| idOf(task),
+                .post, .post_task, .end_run => |run_id| run_id,
             };
             b.rejected = .{
                 .message = switch (rejected.message) {
@@ -472,6 +499,13 @@ pub fn releaseEffect(effect: ?*const Effect) callconv(.c) void {
     OwnedEffect.release(effect orelse return);
 }
 
+const OwnedRun = Owned(Run);
+
+/// Frees a run the run callback was passed. Any thread may call it.
+pub fn releaseRun(run: ?*const Run) callconv(.c) void {
+    OwnedRun.release(run orelse return);
+}
+
 const OwnedWindow = Owned(Window);
 
 /// Frees a window that `slice` returned. Any thread may call it.
@@ -525,6 +559,7 @@ pub fn Abi(comptime Project: type) type {
         const Callbacks = struct {
             on_event: EventFn,
             on_effect: ?EffectFn,
+            on_run: ?RunFn,
             ctx: ?*anyopaque,
         };
 
@@ -565,10 +600,11 @@ pub fn Abi(comptime Project: type) type {
             core.runtime.recorder = .{ .ptr = core, .heard = heard };
             core.host = try H.create(gpa, io, core.runtime, .{
                 .routes = if (@hasDecl(Project, "routes")) core.project.routes() else &.{},
-                .timers = if (@hasDecl(Project, "timers")) core.project.timers() else &.{},
+                .sources = if (@hasDecl(Project, "sourceRoutes")) core.project.sourceRoutes() else &.{},
                 .ctx = core,
                 .onEvent = onEvent,
                 .onEffect = onEffect,
+                .onRun = onRun,
                 .clock = if (@hasDecl(Project, "clock")) clock else null,
             });
             return core;
@@ -595,14 +631,21 @@ pub fn Abi(comptime Project: type) type {
         }
 
         /// Passes the callbacks and their context, and begins the session.
-        /// `on_effect` may be null: a shell effect then fails as `Internal`.
+        /// `on_effect` may be null: a shell effect then fails as `Internal`;
+        /// and `on_run`: a run of a source of the shell's then posts nothing.
         /// It sets the flag the message functions read before it queues
         /// anything; a message sent before it is dropped. A second `start`
         /// keeps the callbacks of the first. It is not called concurrently
         /// with itself.
-        pub fn start(core: *Core, on_event: EventFn, on_effect: ?EffectFn, ctx: ?*anyopaque) callconv(.c) void {
+        pub fn start(
+            core: *Core,
+            on_event: EventFn,
+            on_effect: ?EffectFn,
+            on_run: ?RunFn,
+            ctx: ?*anyopaque,
+        ) callconv(.c) void {
             if (!core.started.load(.acquire)) {
-                core.callbacks = .{ .on_event = on_event, .on_effect = on_effect, .ctx = ctx };
+                core.callbacks = .{ .on_event = on_event, .on_effect = on_effect, .on_run = on_run, .ctx = ctx };
                 core.started.store(true, .release);
             }
             core.host.start();
@@ -615,7 +658,7 @@ pub fn Abi(comptime Project: type) type {
 
         /// Queues the message `build` makes in the draft's arena. One it
         /// can't read is queued as refused, as the message `label`.
-        fn post(core: *Core, label: Rt.Message, build: anytype, args: anytype) void {
+        fn queue(core: *Core, label: Rt.Message, build: anytype, args: anytype) void {
             const d = core.host.draft();
             var why: []const u8 = "";
             const body = @call(.auto, build, .{ d.arena, &why } ++ args) catch |e| switch (e) {
@@ -640,7 +683,7 @@ pub fn Abi(comptime Project: type) type {
         pub fn send(core: *Core, revision: u64, action: u32, payload: Shaped) callconv(.c) void {
             if (!core.started.load(.acquire)) return;
             const known: ?M.Action = if (action < count(M.Action)) @fromBackingInt(@intCast(action)) else null;
-            post(core, .{ .send = known }, sendBody, .{ revision, action, payload });
+            queue(core, .{ .send = known }, sendBody, .{ revision, action, payload });
         }
 
         fn sendBody(
@@ -677,7 +720,7 @@ pub fn Abi(comptime Project: type) type {
         pub fn edit(core: *Core, revision: u64, form: u32, fields: Shaped) callconv(.c) void {
             if (!core.started.load(.acquire)) return;
             const known: ?M.Form = if (form < count(M.Form)) @fromBackingInt(@intCast(form)) else null;
-            post(core, .{ .edit = known }, editBody, .{ revision, form, fields });
+            queue(core, .{ .edit = known }, editBody, .{ revision, form, fields });
         }
 
         fn editBody(
@@ -715,7 +758,7 @@ pub fn Abi(comptime Project: type) type {
         pub fn progress(core: *Core, request_id: u64, effect_id: u32, data: Shaped) callconv(.c) void {
             if (comptime !has_effects) return;
             if (!core.started.load(.acquire)) return;
-            post(core, .{ .progress = request_id }, progressBody, .{ request_id, effect_id, data });
+            queue(core, .{ .progress = request_id }, progressBody, .{ request_id, effect_id, data });
         }
 
         fn progressBody(
@@ -804,7 +847,7 @@ pub fn Abi(comptime Project: type) type {
             if (!core.started.load(.acquire)) return;
             const known: ?M.NotificationKind =
                 if (kind < count(M.NotificationKind)) @fromBackingInt(@intCast(kind)) else null;
-            post(core, .{ .notify = known }, notifyBody, .{ kind, data });
+            queue(core, .{ .notify = known }, notifyBody, .{ kind, data });
         }
 
         fn notifyBody(a: Allocator, why: *[]const u8, kind_id: u32, data: Shaped) cabi.ReadError!H.Message.Body {
@@ -812,6 +855,58 @@ pub fn Abi(comptime Project: type) type {
                 return invalid(why, "the machine declares no such notification");
             const kind: M.NotificationKind = @fromBackingInt(@intCast(kind_id));
             return .{ .notify = try cabi.readCase(M.Notification, a, kind, data, why) };
+        }
+
+        /// Posts a notification for the shell's run `run_id` of a source.
+        /// `kind` is the id of the notification kind, one the source names,
+        /// and says what `data` points to. One for a run that is off is
+        /// dropped.
+        pub fn post(core: *Core, run_id: u64, kind: u32, data: Shaped) callconv(.c) void {
+            if (!core.started.load(.acquire)) return;
+            queue(core, .{ .post = run_id }, postBody, .{ run_id, kind, data });
+        }
+
+        fn postBody(
+            a: Allocator,
+            why: *[]const u8,
+            run_id: u64,
+            kind_id: u32,
+            data: Shaped,
+        ) cabi.ReadError!H.Message.Body {
+            if (kind_id >= count(M.NotificationKind))
+                return invalid(why, "the machine declares no such notification");
+            const kind: M.NotificationKind = @fromBackingInt(@intCast(kind_id));
+            return .{ .post = .{
+                .run = run_id,
+                .notification = try cabi.readCase(M.Notification, a, kind, data, why),
+                .by_shell = true,
+            } };
+        }
+
+        /// Starts the task `task`, one its source names, for the shell's run
+        /// `run_id` of a source. Nothing is heard of a task that can't start now.
+        pub fn post_task(core: *Core, run_id: u64, task: u32) callconv(.c) void {
+            if (!core.started.load(.acquire)) return;
+            queue(core, .{ .post_task = run_id }, postTaskBody, .{ run_id, task });
+        }
+
+        fn postTaskBody(_: Allocator, why: *[]const u8, run_id: u64, task_id: u32) cabi.ReadError!H.Message.Body {
+            if (task_id >= count(M.Task)) return invalid(why, "the machine has no such task");
+            return .{ .post_task = .{ .run = run_id, .task = @fromBackingInt(@intCast(task_id)), .by_shell = true } };
+        }
+
+        /// The shell's run `run_id` of a source ended by itself, with
+        /// `error`, NULL for none. An error the core can't read ends it with
+        /// `Internal`.
+        pub fn end_run(core: *Core, run_id: u64, err: ?*const OpError) callconv(.c) void {
+            if (!core.started.load(.acquire)) return;
+            const d = core.host.draft();
+            var why: []const u8 = "";
+            const ended: ?Rt.OpError = if (err) |e| failureOf(d.arena, e, &why) catch |x| switch (x) {
+                error.OutOfMemory => oom(),
+                error.Invalid => .{ .name = .Internal, .cause = why },
+            } else null;
+            d.post(.{ .end_run = .{ .run = run_id, .@"error" = ended } });
         }
 
         // ---- queries: answered by the core thread; not from inside a callback ----
@@ -896,6 +991,7 @@ pub fn Abi(comptime Project: type) type {
 
         pub const release_event = releaseEvent;
         pub const release_effect = releaseEffect;
+        pub const release_run = releaseRun;
         pub const release_window = releaseWindow;
         pub const release_log = releaseLog;
 
@@ -917,6 +1013,30 @@ pub fn Abi(comptime Project: type) type {
                 .cause = "no executor and no shell runs this effect",
             } });
             run(core.callbacks.ctx, writeEffect(core.gpa, request) catch oom());
+        }
+
+        fn onRun(ctx: ?*anyopaque, switched: Rt.Switched) void {
+            if (comptime count(M.Source) == 0) unreachable;
+            const core: *Core = @ptrCast(@alignCast(ctx.?));
+            if (!core.started.load(.acquire)) return;
+            const on_run = core.callbacks.on_run orelse return;
+            on_run(core.callbacks.ctx, writeRun(core.gpa, switched) catch oom());
+        }
+
+        /// The run `switched` turned on or off, in an allocation of its own.
+        fn writeRun(gpa: Allocator, switched: Rt.Switched) Allocator.Error!*const Run {
+            const owned = try OwnedRun.create(gpa);
+            errdefer OwnedRun.release(&owned.value);
+            const r = switch (switched) {
+                inline else => |r| r,
+            };
+            owned.value = .{
+                .run_id = r.id,
+                .source_id = @backingInt(r.source),
+                .on = @intFromBool(switched == .on),
+                .request = try cabi.writeCase(owned.allocator(), r.request),
+            };
+            return &owned.value;
         }
 
         /// The effect `request` waits for, in an allocation of its own.
@@ -942,15 +1062,17 @@ fn oom() noreturn {
 
 /// The functions `exportAll` exports, without the prefix.
 pub const function_names = [_][]const u8{
-    "create",         "destroy",        "start",       "send",  "edit",   "progress", "resolve",
-    "fail",           "cancel",         "notify",      "slice", "record", "recorded", "release_event",
-    "release_effect", "release_window", "release_log",
+    "create",      "destroy",        "start",       "send",     "edit",          "progress",
+    "resolve",     "fail",           "cancel",      "notify",   "post",          "post_task",
+    "end_run",     "slice",          "record",      "recorded", "release_event", "release_effect",
+    "release_run", "release_window", "release_log",
 };
 
 /// Exports the ABI of `Project` as `<prefix>_create`, `<prefix>_destroy`,
 /// `<prefix>_start`, `<prefix>_send`, `<prefix>_edit`, `<prefix>_progress`,
-/// `<prefix>_resolve`, `<prefix>_fail`, `<prefix>_cancel`, `<prefix>_notify`, `<prefix>_slice`,
-/// `<prefix>_record`, `<prefix>_recorded`, `<prefix>_release_event`, `<prefix>_release_effect`,
+/// `<prefix>_resolve`, `<prefix>_fail`, `<prefix>_cancel`, `<prefix>_notify`, `<prefix>_post`,
+/// `<prefix>_post_task`, `<prefix>_end_run`, `<prefix>_slice`, `<prefix>_record`,
+/// `<prefix>_recorded`, `<prefix>_release_event`, `<prefix>_release_effect`, `<prefix>_release_run`,
 /// `<prefix>_release_window` and `<prefix>_release_log`.
 pub fn exportAll(comptime Project: type, comptime prefix: []const u8) void {
     const F = Abi(Project);

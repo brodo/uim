@@ -32,18 +32,20 @@ The examples are taken from a notes app that syncs with a server, as in the form
       │ waits for queries                      │ shell effects
       v                                        │
 ┌────────────────────────────────────────────────────────┐     ┌────────────────────┐
-│ host (Host): the core thread and its mailbox, the      │ job │ core executors     │
-│   timers that start tasks; sends an effect with a      ├────>│ (injected, do IO): │
-│   route to its executor, on a thread of the Io, and    │<────┤ files, network,    │
-│   one without to the shell                             │     │ clock; return an   │
+│ host (Host): the core thread and its mailbox; sends an │ job │ core executors     │
+│   effect with a route to its executor, on a thread of  ├────>│ and runners        │
+│   the Io, and one without to the shell; runs a run of  │<────┤ (injected, do IO): │
+│   a source with a route on a thread of its own, and    │ run │ files, network,    │
+│   hands one without to the shell                       │     │ clock; return an   │
 └────────────────────────────────────────────────────────┘     │ outcome, report    │
-      │ one message at a time                  ^ events,       │ progress           │
-      v                                        │ effects       └────────────────────┘
+      │ one message at a time                  ^ events,       │ progress, post     │
+      v                                        │ effects, runs └────────────────────┘
 ┌────────────────────────────────────────────────────────┐
 │ runtime (Runtime(M), generic, pure): the machine, the  │
 │   view stack, availability, routes, error routing,     │
 │   the calls in flight, the order of the calls of one   │
-│   subject; it calls the app core's hooks:              │
+│   subject, the runs of the sources that are on; it     │
+│   calls the app core's hooks:                          │
 │  ┌──────────────────────────────────────────────────┐  │
 │  │ app core (App.of(&impl), per project, pure): the │  │
 │  │   model, the request and the steps of each       │  │
@@ -64,14 +66,16 @@ The examples are taken from a notes app that syncs with a server, as in the form
 - Host / bridge
   - Generic or per project: generic
   - Does IO?: none of the app's own: no files, no network, nothing of the app's data. It owns the
-    core thread and its mailbox, runs the timers of tasks on its `Io`, and calls each executor
-    on a thread of that `Io` (§6.4)
+    core thread and its mailbox, and calls each executor, and the runner of each run of a
+    source, on a thread of its `Io` (§6.4)
   - Zig: `Host` (`src/host.zig`), `abi.Abi` (`src/abi.zig`)
-- Executors
-  - Generic or per project: per project (some generic: clock, files)
+- Executors and runners
+  - Generic or per project: per project (some generic: clock, files; `uim.host.every`, the
+    runner of an interval)
   - Does IO?: **yes**
   - Zig: `Executor.typed(effect, &impl)` for one effect or `Host.routesOf(effects, &impl)` for
-    many, on the types of each effect
+    many, on the types of each effect; `Host.sourceRoute(source, &impl)` for the runs of a
+    source
 - Shells
   - Generic or per project: per project and platform
   - Does IO?: UI only
@@ -134,11 +138,21 @@ logic, so it is in the pure core, where a journey states it and the simulation r
 executor does one piece of IO and decides nothing. Writing a note, uploading it and reading the
 notebook again is three effects of one call.
 
-**Changes from outside the app** are reported with `notify(kind, data)`: a file watcher, or the
-app becoming active again. The machine declares each kind and the type of its data; over the C
-ABI any other kind, and data that can't be read, is refused. The app core folds them in
-(`App.on_external`), and the runtime shows the top view again. **Background work that needs
-IO**, such as a periodic sync, is a *task* (§7.1).
+**Changes from outside the app**, such as a file watcher or the app becoming active again, come
+from a **source** the machine names, with the kinds it posts and the tasks it starts
+([format](ui-machine-format.md), section 7.3,
+[ADR 0156](../../docs/adr/0156-the-machine-names-its-sources-and-the-host-runs-them.md)).
+After each message, and as part of it, the runtime reads each source's condition and the
+requests the app core gives for it (`App.sources`): a source is on once per request, each a
+**run** with an id. It tells its driver of each run it turned on and off (`take_sources`), as
+it hands out the effects a message asked for, and the driver runs it from on to off. A run
+posts with its id, `post(run, kind, data)` and `post_task(run, task)`: the runtime refuses a
+message of a run that is off, and one of a kind or a task its source doesn't name. A kind no
+source posts comes with `notify(kind, data)`. The machine declares each kind and the type of
+its data; over the C ABI any other kind, and data that can't be read, is refused. The app core
+folds them in (`App.on_external`), and the runtime shows the top view again. **Background work
+that needs IO**, such as a periodic sync, is a *task* (§7.1), which a source with an interval
+starts.
 
 **A message arrives at a time**
 ([ADR 0151](../../docs/adr/0151-a-message-carries-the-time-it-arrived.md)). The runtime reads no
@@ -240,9 +254,10 @@ An app with several windows creates a core for each.
   - Zig: `test/refused/`
 - Runtime
   - What: Format semantics: the stack, availability, payloads, calls, their steps and resolve,
-    errors, the order of the calls of one subject, and the readers beside them
+    errors, the order of the calls of one subject, and the readers beside them; the runs of the
+    sources, turned on and off by request and condition, and the messages of a run
   - Uses: A toy `App`; the test acts as the host
-  - Zig: `test/runtime_test.zig`, `test/steps_test.zig`
+  - Zig: `test/runtime_test.zig`, `test/steps_test.zig`, `test/sources_test.zig`
 - App core
   - What: **Journeys**: send an action, check each effect its call asks for, resolve it with a
     prepared result, check the view, view model and state
@@ -269,8 +284,9 @@ An app with several windows creates a core for each.
   - What: Operation modes, tasks, progress, cancelling, typed checks, paging
   - Uses: `Host` + fakes that keep an effect in flight
 - Host
-  - What: The mailbox, the callbacks, executors on worker threads, shell effects, timers and the C
-    ABI; messages from many threads at once
+  - What: The mailbox, the callbacks, executors on worker threads, shell effects, the runs of
+    sources on threads of their own, the shell's runs, `uim.host.every` and the C ABI; messages
+    from many threads at once
   - Uses: `Host` + a toy `App` and executor, on real threads
   - Zig: `test/host_test.zig`
 - C header
@@ -304,9 +320,17 @@ for: a result that arrives after the user opened another notebook, or a menu-bar
 while a context menu is open.
 
 - **Messages.** The simulator picks among user actions with generated payloads, form edits,
-  results and failures of effects in any order, progress, cancelling, tasks, and changes from
-  outside. It also sends what a correct shell wouldn't (an unavailable action, a stale revision,
-  a bad payload) and checks that those are rejected and change nothing.
+  results and failures of effects in any order, progress, cancelling, tasks no source starts,
+  changes from outside of kinds no source posts, and what a run of a source posts. It also sends
+  what a correct shell wouldn't (an unavailable action, a stale revision, a bad payload) and
+  checks that those are rejected and change nothing.
+- **Sources.** The simulator posts only for the runs that are on, which it reads from the
+  runtime. The world is asked what a run posts (`World.post`, with the run's request and a
+  generator of the step's own), and posts nothing for one that is off. A source that
+  `uim.host.every` can run is an interval: it is due when the exploration chooses it, and posts
+  its one kind without data, or starts its one task, without asking the world. A task a run
+  starts that can't start now doesn't, as with a host; any other refusal of a message of a run
+  that is on is a violation.
 - **Steps.** Every effect a call asks for is one the simulator answers at once or holds, so it
   fails any step, holds any in flight, and changes the world between two: a call that stops half
   way is a case it finds.
@@ -356,7 +380,10 @@ from where earlier sessions reached something new, and says what no session reac
   error, a call of an operation
   ended, an operation took one of its error routes or one of the machine's, a task was started,
   a notification of a kind was sent, a form was valid while its view was the top one: that is
-  where an action that needs a valid form is available. `Simulation(M).Point` names one with
+  where an action that needs a valid form is available. A run of a source was turned on, one
+  was turned off, and a source with a type of request had two runs on at once; a source without
+  one is on at most once, and has no such point. The kinds a source posts and the tasks it
+  starts are points as every kind and task are. `Simulation(M).Point` names one with
   the machine's enums, and `Simulation(M).points` lists them all, built at compile time from
   the tables. The simulator sees the views, actions, effects and forms; the runtime tells the
   rest to its optional `probe`, which a host and the C ABI leave unset.
@@ -433,8 +460,10 @@ A session's messages are enough to reach its state again, so a bug report carrie
 - **What is recorded.** The runtime's optional `recorder` is told each message it receives,
   with its data and the time it arrived at (§2), before it handles it: a `Runtime(M).Input`, one
   case per message function
-  (`start`, `send`, `edit`, `resolve`, `progress`, `cancel`, `notify`, `start_task`, `refresh`,
-  `refuse`). Refused messages are recorded too. Queries (`slice`, `state`, the available
+  (`start`, `send`, `edit`, `resolve`, `progress`, `cancel`, `notify`, `start_task`, `post`,
+  `post_task`, `end_run`, `refresh`, `refuse`). Refused messages are recorded too. What a run of
+  a source posted is recorded with its run's id; turning a run on and off follows from the
+  messages, and is not recorded. Queries (`slice`, `state`, the available
   actions) are not messages: they call only the reading hooks. What a driver drops before the
   runtime, such as a host's outcome for a call nobody waits for, is not recorded. A host sets
   no recorder; a driver that records sets one before `start`.
@@ -466,7 +495,8 @@ A session's messages are enough to reach its state again, so a bug report carrie
   as a driver does, on a fresh runtime whose app core is
   made as the recorded one was: the same settings and the same model before `start`, which the
   log does not hold. It runs no effect, since the log holds how each ended, under the call ids
-  the replay hands out again. It returns the event of the last message. `log.replaying(rt)`
+  the replay hands out again, and no source: the runtime turns the same runs on and off under
+  the same ids, and the log holds what each posted. It returns the event of the last message. `log.replaying(rt)`
   replays a message each time its `next()` is called, and returns the message's place in the
   log, its time, the message and the event it led to, valid until the next one, so a driver hears how
   each ended, such as the first one refused, and reads the runtime between two. A `failed`
@@ -493,8 +523,8 @@ returns at once; it never waits.
   carries on with the next effect or the end of the operation. An async design would keep the
   same thing in a suspended function, and chain the steps as code; here `step` says the sequence
   as data.
-- **The runtime never starts work.** It hands out effects; executors, shells and timers do the
-  work.
+- **The runtime never starts work.** It hands out effects and the runs of sources it turned on
+  and off; executors, runners and shells do the work.
 - **No language support needed.** Nothing depends on async in the language, which suits Zig: it
   has no language-level async.
 
@@ -510,8 +540,10 @@ one message at a time from its **mailbox**:
 - `resolve(id, outcome)`, `progress(id, data)` for shell effects: Shells, once a platform effect
   is done, and while it runs
 - The outcome and the progress of a job: Core executors, on worker threads
-- `start_task(name)`: Timers owned by the host, e.g. every few minutes for `AutoSync`
-- `notify(kind, data)`: A file watcher, or a shell telling the core the app became active again
+- `post(run, kind, data)`, `post_task(run, task)`, `end_run(run, error)`: The run of a source,
+  on a thread of its own: a file watcher, or an interval, every few minutes for `AutoSync`; or
+  the shell, for a run of a source of its own, such as the app becoming active again
+- `notify(kind, data)`, `start_task(name)`: A kind no source posts, and a task no source starts
 - `cancel(id)`: Shells (the user pressed Cancel); the core then tells the executor of the effect
   in flight
 
@@ -522,8 +554,9 @@ Messages are handled in arrival order. When results arrive in an awkward order, 
 host's `Io`, or whatever IO mechanism the executors use, and posts its outcome back to the
 mailbox. Work that must not overlap is ordered by the runtime: the calls that write one subject
 run one at a time (§7.1), so the executors hold no lock. A call that only reads its subject runs
-beside them, so its executor takes no lock a writer needs. Timers belong to the host, not to the runtime:
-tests skip them and call `start_task` directly.
+beside them, so its executor takes no lock a writer needs. Which runs of the sources are on is
+the runtime's, and running them the host's: a test reads the runs from the runtime and posts
+for them itself.
 
 ### 6.3 Events are pushed to the shells
 
@@ -551,8 +584,9 @@ return values:
 
 ### 6.4 The host
 
-`Host` (`src/host.zig`) is the core thread. It is built from a runtime, an `Io`, the routes, the
-timers, two callbacks and a clock, and it has one function per message of §6.2.
+`Host` (`src/host.zig`) is the core thread. It is built from a runtime, an `Io`, the routes of
+the effects and of the sources, three callbacks and a clock, and it has one function per message
+of §6.2.
 
 - **The mailbox** is an unbounded queue. A message call copies its data, queues it and returns;
   it never waits for the core thread.
@@ -571,8 +605,26 @@ timers, two callbacks and a clock, and it has one function per message of §6.2.
   its outcome with `resolve`, and its progress with `progress`, under the id of the call. A
   shell's progress takes the way an executor's does, so it reaches the app core's `on_progress`
   and the call's entry in `running` alike.
-- **Timers.** A timer names a task and an interval. The host starts the task at each interval; a
-  task that can't start then is skipped without an event.
+- **Sources.** A route names the runner of a source: `Host(M).sourceRoute(source, &impl)`. The
+  host runs a source as it runs an effect: for each run the runtime turns on, it makes a `Run`
+  with a copy of the run's request and runs the runner on a thread of its own, from on to off.
+  What runs it posts with what it is handed, `run.post(kind, data)` and `run.start(task)`, as a
+  message of the run; reads `run.isOff()`; waits with `run.sleep(duration)`, which ends early
+  once the run is off; and ends the run with an error with `run.fail(err, cause)`. When the
+  runtime turns a run off, the host sets it off and tells the runner (`off`), which wakes what
+  it waits for; a runner that returns while its run is on has ended it by itself, and the host
+  tells the runtime with `end_run`, with the error it returned. A task a run starts that can't
+  start now doesn't, without an event, and a message of a run that is off is an ordinary race,
+  dropped without one
+  ([ADR 0156](../../docs/adr/0156-the-machine-names-its-sources-and-the-host-runs-them.md)).
+- **Intervals.** `uim.host.every` is the library's runner of a source whose request is an
+  interval, `uim.Every`: each time the interval has passed, a run posts the one kind its source
+  posts, without data, or starts the one task its source starts. A route of a source that
+  posts or starts anything else doesn't compile. The app core's `sources` gives the interval,
+  so it says how long it is.
+- **Shell runs.** A run of a source without a route goes to the run callback, on and off. The
+  shell posts for it with `post` and `post_task`, and tells of one that ended by itself with
+  `end_run`, under the run's id; one of a run a runner runs is refused as `not_available`.
 - **The clock.** The option `clock` is a function that returns the time, which the host calls
   on the core thread before each message it hands the runtime, and sets the runtime's time to
   (§2). `uim.host.wallClock` reads the system's through the host's `Io`; a test passes a clock
@@ -597,12 +649,13 @@ timers, two callbacks and a clock, and it has one function per message of §6.2.
   core. No message and no hook of the app core returns `OutOfMemory`; a hook allocates with
   `uim.must`.
 - **Shutting down.** Destroying the host handles the messages queued so far, tells every executor
-  to stop, and waits for them.
+  to stop, turns every run of a runner off, and waits for them.
 
 ### 6.5 C ABI
 
-The functions are `abi.Abi(Project)` (`src/abi.zig`), generic over the project's app core, routes
-and timers. `abi.exportAll(Project, "app")` exports them under a prefix, here `app`. The machine
+The functions are `abi.Abi(Project)` (`src/abi.zig`), generic over the project's app core, the
+routes of its effects (`routes(p)`) and those of its sources (`sourceRoutes(p)`).
+`abi.exportAll(Project, "app")` exports them under a prefix, here `app`. The machine
 is compiled into the core, so the shell doesn't pass it. The shell passes the settings the
 machine names (`Machine.settings`) to `app_create`, and the callbacks to `app_start`, so their
 context can be the object that owns the core. The core reads nothing of the process it runs in
@@ -700,16 +753,27 @@ typedef struct app_window { app_list_id list; const void *items; size_t items_le
 // with a zero byte `text_len` does not count.
 typedef struct app_log { const char *text; size_t text_len; } app_log;
 
+// A run of a source of the shell's, one without a route, turned on (`on` 1) or off (0):
+// app_run_<Source> reads `request` as its struct. Its messages name `run_id`.
+typedef struct app_run {
+    uint64_t run_id;
+    app_source_id source_id;
+    uint8_t on;
+    const void *request;
+} app_run;
+
 typedef void (*app_event_fn)(void *ctx, const app_event *event);
 typedef void (*app_effect_fn)(void *ctx, const app_effect *effect);
+typedef void (*app_run_fn)(void *ctx, const app_run *run);
 
 // `settings` is the struct of the machine's settings type, app_settings whatever it is called
 // in Zig, or `const void *` and NULL for a machine without one; the core copies it. NULL if it
 // fails, or the settings are NULL or can't be read.
 app_core *app_create(const app_settings *settings);
 void      app_destroy(app_core *);  // stops every thread; not from inside a callback
-// Begins the session with the callbacks; `on_effect` may be NULL.
-void      app_start(app_core *, app_event_fn on_event, app_effect_fn on_effect, void *ctx);
+// Begins the session with the callbacks; `on_effect` and `on_run` may be NULL.
+void      app_start(app_core *, app_event_fn on_event, app_effect_fn on_effect, app_run_fn on_run,
+                    void *ctx);
 
 // Messages: queued for the core thread; they return immediately. Outcomes arrive via on_event.
 // Before app_start each returns at once and queues nothing: the message is dropped.
@@ -725,7 +789,12 @@ void app_resolve(app_core *, uint64_t request_id, app_effect_id effect_id, const
 // Fails a shell effect with an error without data; `cause` may be NULL.
 void app_fail(app_core *, uint64_t request_id, app_error_id error_id, const char *cause);
 void app_cancel(app_core *, uint64_t request_id);
-void app_notify(app_core *, app_notification_id kind, const void *data);
+void app_notify(app_core *, app_notification_id kind, const void *data);  // a kind no source posts
+// What the shell's run `run_id` posts: a kind or a task its source names; one of a run that is
+// off is dropped. And that it ended by itself, with an error or NULL.
+void app_post(app_core *, uint64_t run_id, app_notification_id kind, const void *data);
+void app_post_task(app_core *, uint64_t run_id, app_task_id task);
+void app_end_run(app_core *, uint64_t run_id, const app_op_error *error);
 
 // Queries: answered by the core thread from memory (never IO). Call from the UI thread, not from a callback.
 app_window *app_slice(app_core *, uint64_t revision, app_list_id list,  // a window of a long list of
@@ -743,6 +812,7 @@ app_log *app_recorded(app_core *);
 // lives as long as it does.
 void app_release_event(const app_event *);
 void app_release_effect(const app_effect *);
+void app_release_run(const app_run *);
 void app_release_window(const app_window *);
 void app_release_log(const app_log *);
 ```
@@ -751,7 +821,9 @@ And these come from the machine, here for a view `NoteContextMenu` whose params 
 and whose view model is a `Menu`, an action `notes.item.select` with the same payload, an
 effect `Clipboard.Copy` whose `request` is a `ClipboardText`, without a `result`, an error
 `Sync.Conflict` whose data is a `NoteId`, a list `notes` of `NotesView` of `NoteInfo`s, the
-notification kind `watcher` with a `NotebookStatus` and the form `RenameNote` with
+notification kind `watcher` with a `NotebookStatus`, which no source posts, the source
+`Notebook.Watch` with a `Notebook` as its request, which posts the kind `changed`, the source
+`Sync.Due` with an interval, which starts the task `AutoSync`, and the form `RenameNote` with
 `RenameFields`:
 
 ```c
@@ -762,8 +834,8 @@ typedef enum app_view_id {
 } app_view_id;
 /* So for app_op_id (APP_OP_Op_Copy, …), app_effect_id (APP_EFFECT_Clipboard_Copy, …),
  * app_error_id (APP_ERROR_Sync_Conflict, …), app_action_id (APP_ACTION_notes_item_select, …),
- * app_form_id, app_notification_id, app_list_id and app_task_id. A kind without ids is a
- * uint32_t. */
+ * app_form_id, app_notification_id, app_list_id, app_task_id and app_source_id
+ * (APP_SOURCE_Notebook_Watch, …). A kind without ids is a uint32_t. */
 typedef enum app_RenameNote_field {   /* the fields of the form, in the order of its type */
     APP_RenameNote_title = 0, …
 } app_RenameNote_field;
@@ -788,6 +860,9 @@ static inline const char *app_RenameNote_label(app_RenameNote_field field);  /* 
 static inline void app_report_Notes_Download(app_core *, uint64_t request_id, const app_Percent *data);
 static inline void app_resolve_Clipboard_Copy(app_core *, uint64_t request_id);  /* no result */
 static inline void app_notify_watcher(app_core *, const app_NotebookStatus *data);
+static inline const app_Notebook *app_run_Notebook_Watch(const app_run *run);  /* NULL for another source */
+static inline void app_post_changed(app_core *, uint64_t run_id, const app_Notebook *data);
+static inline void app_post_task_AutoSync(app_core *, uint64_t run_id);
 static inline const char *app_view_name(app_view_id id);   /* and one per kind of id, for logging */
 static inline const app_running *app_blocking(const app_event *event);  /* NULL if nothing blocks */
 #define APP_TEXT_trash "Trash"                                   /* one per text of the machine */
@@ -802,16 +877,17 @@ static inline const char *app_SortOrder_text(app_SortOrder value);  /* NULL for 
 - **Why a message was refused** is the `reason` of `app_rejected`, an `app_rejected_reason`
   with an `APP_REJECTED_` constant per reason: `NOT_RUNNING`, `ALREADY_STARTED`, `STALE`, `BUSY`,
   `NO_SUCH_ACTION`, `NOT_AVAILABLE`, `WRONG_PAYLOAD`, `NO_FORM`, `UNKNOWN_REQUEST`,
-  `NOT_CANCELLABLE`, `ALREADY_RUNNING` and `UNREADABLE`. A shell drops a `STALE` one without a
-  word and treats the others as it sees fit; most are its own bugs. The `detail` beside it is
+  `NOT_CANCELLABLE`, `ALREADY_RUNNING`, `UNREADABLE`, `RUN_OFF` and `WRONG_SOURCE`. A shell
+  drops a `STALE` one without a word, as the host drops a `RUN_OFF` one, and treats the others
+  as it sees fit; most are its own bugs. The `detail` beside it is
   text for logs. A submit whose form is not valid is answered with a shown event, whose form
   counts it in `refused` (ADR 0125).
 - **Values with a type.** Every value that crosses has a type in the machine (ADR 0017): the
   params and the view model of a view, the fields of its form, the items of its lists, the
   payload of an action, the payload of an effect (the effect's `request`), the subject of its
   call, its result and the data of its latest progress report, the data of an error whose name
-  the machine's `error_data` declares, the data of a notification and the settings
-  `app_create` takes. The request of an operation stays
+  the machine's `error_data` declares, the data of a notification, the request of a run of a
+  source and the settings `app_create` takes. The request of an operation stays
   in the core. In the structs of the ABI each is a `const void *`:
   - a struct, if the type is a struct with fields
   - a `uint32_t`, the index of the case, if the type is an enum
@@ -819,11 +895,12 @@ static inline const char *app_SortOrder_text(app_SortOrder value);  /* NULL for 
   - `NULL` without a type, or for a struct without fields, since there is nothing to pass
 
   A shell doesn't cast one by an id. The header's typed functions read each as its struct, or
-  `NULL` for a value of another view, form, effect or list: `app_shown_<View>`,
+  `NULL` for a value of another view, form, effect, list or source: `app_shown_<View>`,
   `app_shown_as_<Type>`, `app_params_<View>`, `app_form_<Form>`, `app_effect_<Effect>`,
-  `app_effect_subject`, `app_progress_<Effect>`, `app_progress_as_<Type>` and
-  `app_items_<list>`. `app_shown_as_<Type>(event)`, one per type that a view names as its view
-  model and that passes something, reads the view model of a shown event of any view whose
+  `app_effect_subject`, `app_progress_<Effect>`, `app_progress_as_<Type>`,
+  `app_items_<list>` and `app_run_<Source>`, the request of a run.
+  `app_shown_as_<Type>(event)`, one per type that a view names as its view model and that
+  passes something, reads the view model of a shown event of any view whose
   model is of the type, and `NULL` for one of a view with another model or none: the header
   lists the views, so a shell that draws every view of one type with one piece of code names
   none of them, and a view the machine adds with the type is read without a change to the shell
@@ -852,20 +929,24 @@ static inline const char *app_SortOrder_text(app_SortOrder value);  /* NULL for 
   `app_edit_<Form>_<field>` with one field's value, `app_report_<Effect>` with the progress
   data, one per effect with a progress type (without data for a struct without fields),
   `app_resolve_<Effect>` with a result, or
-  without one for an effect that has none, and `app_notify_<kind>` with the data (ADR 0046).
+  without one for an effect that has none, `app_notify_<kind>` with the data, one per kind no
+  source posts (ADR 0046), `app_post_<kind>` with a run's id and the data, one per kind a source
+  posts, and `app_post_task_<Task>` with a run's id, one per task a source starts.
   `app_fail` fails an effect
   with an error that carries no data; a shell builds no `app_outcome` but for an error with
   data. `app_<Form>_error` and `app_<Form>_hint` read the text of a field, named by the enum
   `app_<Form>_field` (ADR 0053). They are `static inline` over the exported functions, which stay public:
   every machine exports the same symbols.
 - **Ids.** A function names a view, an operation, an effect, an action, a form, a notification
-  kind and a list by its id: its index in the machine (ADR 0034). Each kind has a C enum of its
-  own, `app_view_id`, `app_op_id`, `app_effect_id`, `app_error_id`, `app_action_id`,
-  `app_form_id`, `app_notification_id`, `app_list_id` and `app_task_id`, and so do the enums of
-  the machine's types. C++ refuses an id of another kind, Swift imports each as a type of its
-  own, and a C compiler warns on a mix. An id out of range refuses the message. Events carry ids
-  too: the view, the stack and the actions of a shown event, its form, and the operation, the
-  effect and the task of a call in flight. `app_<kind>_name(id)` names an id, for logging.
+  kind, a list, a task and a source by its id: its index in the machine (ADR 0034). Each kind
+  has a C enum of its own, `app_view_id`, `app_op_id`, `app_effect_id`, `app_error_id`,
+  `app_action_id`, `app_form_id`, `app_notification_id`, `app_list_id`, `app_task_id` and
+  `app_source_id`, and so do the enums of the machine's types. C++ refuses an id of another
+  kind, Swift imports each as a type of its own, and a C compiler warns on a mix. An id out of
+  range refuses the message. Events carry ids too: the view, the stack and the actions of a
+  shown event, its form, and the operation, the effect and the task of a call in flight; and a
+  run its source. `app_<kind>_name(id)` names an id, for logging. A run's id is the runtime's,
+  as a call's is, which `app_post`, `app_post_task` and `app_end_run` take.
   `app_send` names no view: the revision already refuses a message sent for another view stack,
   the action names the one type of its payload, and the runtime refuses a payload of another
   type than the action's (ADR 0057). An effect resolved with an unknown `effect_id`, with the id
@@ -933,10 +1014,11 @@ static inline const char *app_SortOrder_text(app_SortOrder value);  /* NULL for 
   formatted by the app core and carried by a view model; the header has no template. What
   a call in flight is doing, and its progress, are in its entry in `running`, the same for
   every view, so a busy overlay reads no view model.
-- **Memory.** An event and an effect a callback is passed, and the window `app_slice` and the
-  log `app_recorded` return, are each one allocation with everything they point to, and belong
-  to the shell until it gives them back with `app_release_event`, `app_release_effect`,
-  `app_release_window` or `app_release_log`: from any thread, also after `app_destroy`, since
+- **Memory.** An event, an effect and a run a callback is passed, and the window `app_slice`
+  and the log `app_recorded` return, are each one allocation with everything they point to, and
+  belong to the shell until it gives them back with `app_release_event`, `app_release_effect`,
+  `app_release_run`, `app_release_window` or `app_release_log`: from any thread, also after
+  `app_destroy`, since
   they hold nothing of the core. `app_destroy` frees
   none of them; one never released is a leak, which a test's checking allocator reports. What a
   function is passed, and everything that points to, is copied before the function returns.
@@ -958,16 +1040,18 @@ static inline const char *app_SortOrder_text(app_SortOrder value);  /* NULL for 
   types the machine names (ADR 0017).
 - **Inside the core** a value has one owner (ADR 0030). A call in flight owns one copy of the
   context and the payload of its action, its request and the request of the effect it waits
-  for, and the job of an executor a copy of the effect's request and of the call's subject. An open view owns its params; the runtime's `Shown` points at them, and a view
+  for, and the job of an executor a copy of the effect's request and of the call's subject. A
+  run that is on owns its request, and a run of a runner a copy of it, which lives until the
+  runner returns. An open view owns its params; the runtime's `Shown` points at them, and a view
   that closes is freed when the next message begins. An event of the ABI holds a copy. The items of a window
   are built once, in the memory of the caller of `slice`, and converted once.
 
 Several things stay inside the core and have no ABI functions:
 - the core executors, which return outcomes and report progress
-- watchers, which post `notify`
-- the timers, which start tasks
+- the runners of the sources with a route, such as a watcher or `uim.host.every`, which post
+  for their runs
 
-The shells see only the events and the shell effects.
+The shells see only the events, the shell effects and the runs of the sources without a route.
 
 ## 7. Calls beside the user, cancelling, typed steps and long lists
 
@@ -1017,8 +1101,11 @@ It says what the machine does while its call runs, whatever steps the call takes
   it builds the event (ADR 0064). An entry of an event holds no call: an event is data a driver
   copies whole, and it outlives the calls it lists.
 - **Tasks.** The machine declares tasks under `tasks`, for example
-  `.{ .name = .AutoSync, .op = .@"Op.Sync", .when = .signedIn }`. The host starts them from its timers with
-  `start_task(name)`, because time is IO. A task runs its operation as a concurrent call,
+  `.{ .name = .AutoSync, .op = .@"Op.Sync", .when = .signedIn }`. A source starts one, such as
+  an interval, `.{ .name = .@"Sync.Due", .starts = &.{.AutoSync}, .when = .signedIn, .request =
+  uim.Every }`, which the host runs with `uim.host.every`, because time is IO: the run starts
+  the task each time the interval has passed, with `post_task(run, name)`. A task no source
+  starts is started with `start_task(name)`. A task runs its operation as a concurrent call,
   only while its `when` holds, and never twice at once.
 - **No navigation without the user.** The outcome of a concurrent call or a task goes to the
   app core's `step`, and the top view is shown again. Errors become a *notice* in the view
@@ -1049,8 +1136,8 @@ It says what the machine does while its call runs, whatever steps the call takes
 - **Late outcomes.** The runtime hands every outcome of an effect in flight to `step`. Whether an
   outcome still matters (its subject is no longer current, or newer facts arrived first) is the
   app core's decision, in `step`.
-- **Changes from outside** stay `notify`. They need no call and no effect, only "something
-  changed, here is the new data".
+- **Changes from outside** are notifications, from a run of a source or with `notify`. They
+  need no call and no effect, only "something changed, here is the new data".
 
 ### 7.2 Progress and cancelling
 

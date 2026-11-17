@@ -2,8 +2,11 @@
 //! thread are queued in a mailbox and handled in arrival order. Events are
 //! pushed to a callback on the core thread; each effect a call asks for goes
 //! to the executor of that effect on the threads of an `Io`, or to the shell.
-//! A host given a clock sets the runtime's time from it before each message
-//! it hands over (`Options.clock`, `wallClock`).
+//! Each run of a source the runtime turns on goes to the runner of its
+//! source, on a thread of its own until it is off, or to the shell: `every`
+//! is the library's runner of an interval. A host given a clock sets the
+//! runtime's time from it before each message it hands over
+//! (`Options.clock`, `wallClock`).
 //!
 //! Threads: every function of a host except `create` and `destroy` may be
 //! called from any thread, also from inside a callback; `slice` waits for the
@@ -14,7 +17,8 @@
 //! Memory: what a callback is handed is valid only during the callback. What
 //! a message call is handed is copied before the call returns. A job holds a
 //! copy of its effect's request and its call's subject, which its executor
-//! reads on another thread. A window is built in the arena of the caller of
+//! reads on another thread, and a run a copy of its request, which lives
+//! until its runner returns. A window is built in the arena of the caller of
 //! `slice`, who waits for it.
 //!
 //! When memory runs out, the host aborts: an app with a UI can't go on
@@ -26,6 +30,8 @@ const ArenaAllocator = std.heap.ArenaAllocator;
 const Io = std.Io;
 const typed = @import("typed.zig");
 const rt_mod = @import("runtime.zig");
+const def = @import("def.zig");
+const check = @import("check.zig");
 const must = @import("must.zig").must;
 
 /// Messages in arrival order. Queuing never fails and never waits for the
@@ -72,6 +78,22 @@ pub fn wallClock(_: ?*anyopaque, io: Io) i64 {
     return Io.Clock.real.now(io).toMilliseconds();
 }
 
+/// The library's runner of a source whose request is an interval,
+/// `uim.Every`: each time the interval has passed, a run of the source posts
+/// the one kind its source posts, without data, or starts the one task its
+/// source starts, until it is off. An interval of 0 ends the run at once,
+/// with `Internal`. It routes a source with `Host(M).sourceRoute(source,
+/// uim.host.every)`; a source that posts more or less than one kind or task,
+/// one of a kind with data, or one with another type of request doesn't
+/// compile (`check.everySource`).
+pub const every: Every = .{};
+
+/// The type of `every`.
+pub const Every = struct {};
+
+/// What `every`'s runner points to: it holds nothing.
+var every_state: u8 = 0;
+
 /// The host of the compiled machine `M`.
 pub fn Host(comptime M: type) type {
     return struct {
@@ -89,6 +111,7 @@ pub fn Host(comptime M: type) type {
         /// A machine without effects has no value of `M.Effect`, and so no job.
         const has_effects = effect_count != 0;
         const effect_count = @typeInfo(M.Effect).@"enum".field_names.len;
+        const source_count = @typeInfo(M.Source).@"enum".field_names.len;
 
         gpa: Allocator,
         io: Io,
@@ -100,7 +123,12 @@ pub fn Host(comptime M: type) type {
         /// The effects an executor is running, by the id of their call.
         /// A call has one in flight at a time. Core thread only.
         jobs: std.AutoArrayHashMapUnmanaged(u64, *Work) = .empty,
-        /// The executors' and the timers' threads.
+        /// The runner of each source, by its index; null for the shell's.
+        runners: [source_count]?Runner,
+        /// The runs a runner runs, by their id, until their runner returned.
+        /// Core thread only.
+        runs: std.AutoArrayHashMapUnmanaged(u64, *RunWork) = .empty,
+        /// The threads of the executors and of the runs.
         group: Io.Group = .init,
         core: Io.Future(void) = undefined,
         /// Holds what one message needs; reset when the next one starts.
@@ -195,6 +223,45 @@ pub fn Host(comptime M: type) type {
                 const host: *Self = @ptrCast(@alignCast(ptr.?));
                 const d = host.draft();
                 d.post(.{ .job_progress = .{ .id = job.id, .data = typed.clone(d.arena, data) } });
+            }
+        };
+
+        /// What the host keeps of a run beside it, from when it is turned on
+        /// until its runner returned.
+        const RunWork = struct {
+            run: Run,
+            host: *Self,
+            runner: Runner,
+            /// The error the run ended with, if it ended by itself.
+            ended: ?OpError = null,
+            /// Whether the host turned it off; its `off` is called once.
+            turned_off: std.atomic.Value(bool) = .init(false),
+            done: Message,
+            arena_state: ArenaAllocator,
+
+            fn of(run: *Run) *RunWork {
+                return @fieldParentPtr("run", run);
+            }
+
+            /// Sets the run off and tells its runner, once.
+            fn turnOff(work: *RunWork) void {
+                if (work.turned_off.swap(true, .acq_rel)) return;
+                work.run.off.set(work.run.io);
+                work.runner.vtable.off(work.runner.ptr, &work.run);
+            }
+
+            /// On the thread of the runner.
+            fn reportPost(ptr: ?*anyopaque, run: *Run, posted: Run.Posted) void {
+                const host: *Self = @ptrCast(@alignCast(ptr.?));
+                const d = host.draft();
+                switch (posted) {
+                    .notification => |n| d.post(.{ .post = .{
+                        .run = run.id,
+                        .notification = typed.clone(d.arena, n),
+                        .by_shell = false,
+                    } }),
+                    .task => |task| d.post(.{ .post_task = .{ .run = run.id, .task = task, .by_shell = false } }),
+                }
             }
         };
 
@@ -385,16 +452,163 @@ pub fn Host(comptime M: type) type {
             executor: Executor,
         };
 
-        /// Starts a task every so often, for as long as the host lives.
-        pub const Timer = struct {
-            task: M.Task,
-            every: Io.Duration,
+        /// A run of a source, as its runner gets it, on a thread of its own:
+        /// its id, its source and the host's copy of its request, which live
+        /// until the runner returns. What it posts goes to the core thread
+        /// as a message of the run; the runtime refuses one of a kind or a
+        /// task its source doesn't name. It holds nothing of a host: what it
+        /// posts goes to `poster`.
+        pub const Run = struct {
+            id: u64,
+            source: M.Source,
+            /// The request of the run: the case of `source`.
+            request: M.SourceRequest,
+            /// Lives as long as the run.
+            arena: Allocator,
+            io: Io,
+            poster: Poster,
+            /// Set once the run is turned off, or the host is destroyed.
+            off: Io.Event = .unset,
+            /// The error `fail` ended the run with.
+            failure: ?OpError = null,
+
+            /// Takes what a run posts, on the thread of its runner.
+            pub const Poster = struct {
+                ptr: ?*anyopaque,
+                post: *const fn (ptr: ?*anyopaque, run: *Run, posted: Posted) void,
+            };
+
+            /// What a run posts: a notification, or a task to start.
+            pub const Posted = union(enum) {
+                notification: M.Notification,
+                task: M.Task,
+            };
+
+            /// Is the run off? Its runner returns once it is.
+            pub fn isOff(run: *const Run) bool {
+                return run.off.isSet();
+            }
+
+            /// Posts a notification of `kind`, one its source names, with its data.
+            pub fn post(run: *Run, comptime kind: M.NotificationKind, data: M.NotificationOf(kind)) void {
+                run.postAny(@unionInit(M.Notification, @tagName(kind), data));
+            }
+
+            /// Posts a notification: the case of a kind its source names.
+            /// Nothing is posted once the run is off.
+            pub fn postAny(run: *Run, notification: M.Notification) void {
+                if (run.isOff()) return;
+                run.poster.post(run.poster.ptr, run, .{ .notification = notification });
+            }
+
+            /// Starts `task`, one its source names. A task that can't start
+            /// now doesn't. Nothing is started once the run is off.
+            pub fn start(run: *Run, task: M.Task) void {
+                if (run.isOff()) return;
+                run.poster.post(run.poster.ptr, run, .{ .task = task });
+            }
+
+            /// Waits for `duration`, or until the run is off: then `error.Off`.
+            pub fn sleep(run: *Run, duration: Io.Duration) error{Off}!void {
+                const timeout: Io.Timeout = .{ .duration = .{ .raw = duration, .clock = .awake } };
+                run.off.waitTimeout(run.io, timeout) catch |e| switch (e) {
+                    error.Timeout => return,
+                    error.Canceled => return error.Off,
+                };
+                return error.Off;
+            }
+
+            /// Ends the run with an error: `return run.fail(err, cause)`
+            /// from the runner's `run`, with the failure `OpError.of(err,
+            /// cause)`. The cause and what the data points to live in the
+            /// run's arena.
+            pub fn fail(run: *Run, err: anytype, cause: []const u8) error{OpFailed} {
+                run.failure = .of(err, cause);
+                return error.OpFailed;
+            }
+
+            /// The error a runner that returned `err` ended the run with.
+            fn failed(run: *const Run, err: anyerror) OpError {
+                if (err == error.OpFailed) if (run.failure) |f| return f;
+                return .{ .name = .Internal, .cause = @errorName(err) };
+            }
         };
+
+        /// Runs the runs of a source. `run` is called on a thread of its own
+        /// when a run is turned on, and returns once the run is off, or when
+        /// it ends by itself, with the error it ended with or null. `off` is
+        /// called from another thread when the run is turned off, at most
+        /// once, and must not block: it wakes what `run` waits for, if that
+        /// is not `Run.sleep`.
+        pub const Runner = struct {
+            ptr: *anyopaque,
+            vtable: *const VTable,
+
+            pub const VTable = struct {
+                run: *const fn (*anyopaque, *Run) ?OpError,
+                off: *const fn (*anyopaque, *Run) void,
+            };
+        };
+
+        /// The runner of a source.
+        pub const SourceRoute = struct {
+            source: M.Source,
+            runner: Runner,
+        };
+
+        /// The route of `source` to `runner`: `uim.host.every`, or a pointer
+        /// to an implementation that declares `run(run: *Run, request:
+        /// M.SourceRequestOf(source)) !void`, and may declare `off(run: *Run)
+        /// void`. An error from `run` ends the run with `Internal`, and the
+        /// error of `run.fail` with the error it was given. A source that
+        /// `every` can't run doesn't compile.
+        pub fn sourceRoute(comptime source: M.Source, runner: anytype) SourceRoute {
+            if (@TypeOf(runner) == Every) {
+                if (comptime check.everySource(M.definition, @tagName(source))) |problem| @compileError(problem);
+                return .{ .source = source, .runner = .{ .ptr = &every_state, .vtable = &EveryOf(source).vtable } };
+            }
+            const T = @typeInfo(@TypeOf(runner)).pointer.child;
+            const Wrap = struct {
+                fn run(p: *anyopaque, r: *Run) ?OpError {
+                    const impl: *T = @ptrCast(@alignCast(p));
+                    impl.run(r, @field(r.request, @tagName(source))) catch |e| return r.failed(e);
+                    return null;
+                }
+                fn off(p: *anyopaque, r: *Run) void {
+                    const impl: *T = @ptrCast(@alignCast(p));
+                    if (@hasDecl(T, "off")) impl.off(r);
+                }
+                const vtable: Runner.VTable = .{ .run = run, .off = off };
+            };
+            return .{ .source = source, .runner = .{ .ptr = runner, .vtable = &Wrap.vtable } };
+        }
+
+        /// `every` for `source`: what its runs post each time the interval has passed.
+        fn EveryOf(comptime source: M.Source) type {
+            const s = M.definition.sources[@backingInt(source)];
+            return struct {
+                fn run(_: *anyopaque, r: *Run) ?OpError {
+                    const interval: def.Every = @field(r.request, @tagName(source));
+                    if (interval.milliseconds == 0) return .{ .name = .Internal, .cause = "an interval of 0" };
+                    const ms: i64 = @intCast(@min(interval.milliseconds, std.math.maxInt(i64)));
+                    while (true) {
+                        r.sleep(.fromMilliseconds(ms)) catch return null;
+                        if (s.posts.len == 1) {
+                            const kind = @field(M.NotificationKind, @tagName(s.posts[0]));
+                            r.post(kind, typed.blank(M.NotificationOf(kind)));
+                        } else r.start(@field(M.Task, @tagName(s.starts[0])));
+                    }
+                }
+                fn off(_: *anyopaque, _: *Run) void {}
+                const vtable: Runner.VTable = .{ .run = run, .off = off };
+            };
+        }
 
         pub const Options = struct {
             /// The executor of each effect that has one; the others are the shell's.
             routes: []const Route = &.{},
-            timers: []const Timer = &.{},
+            /// The runner of each source that has one; the others are the shell's.
+            sources: []const SourceRoute = &.{},
             /// Passed to the callbacks.
             ctx: ?*anyopaque = null,
             /// Called on the core thread with `shown`, `rejected`, `finished`
@@ -405,6 +619,12 @@ pub fn Host(comptime M: type) type {
             /// of the shell's: its `effect`. The shell reports back with
             /// `resolve`. Without it, a shell effect fails as `Internal`.
             onEffect: ?*const fn (ctx: ?*anyopaque, request: *const Request) void = null,
+            /// Called on the core thread with a run of a source of the
+            /// shell's that the runtime turned on or off. The shell runs it
+            /// from on to off, posts for it with `post` and `postTask`, and
+            /// tells of one that ended by itself with `endRun`. Without it,
+            /// such a run posts nothing.
+            onRun: ?*const fn (ctx: ?*anyopaque, switched: Rt.Switched) void = null,
             /// The time, in milliseconds since the Unix epoch, UTC: called
             /// on the core thread before each message the host hands the
             /// runtime, whose time it sets (`Rt.setTime`). `wallClock` reads
@@ -432,6 +652,13 @@ pub fn Host(comptime M: type) type {
                 cancel: u64,
                 notify: M.Notification,
                 start_task: M.Task,
+                /// What a run posted: a runner's, or the shell's.
+                post: struct { run: u64, notification: M.Notification, by_shell: bool },
+                post_task: struct { run: u64, task: M.Task, by_shell: bool },
+                /// The shell's run ended by itself.
+                end_run: struct { run: u64, @"error": ?OpError },
+                /// A runner returned.
+                run_done: *RunWork,
                 /// A message that could not be read: it is rejected as it says.
                 refuse: Rt.Rejected,
                 done: *Work,
@@ -453,8 +680,8 @@ pub fn Host(comptime M: type) type {
 
         pub const CreateError = Allocator.Error || Io.ConcurrentError;
 
-        /// Starts the core thread and the timers. `runtime` must not have
-        /// been started, and must outlive the host.
+        /// Starts the core thread. `runtime` must not have been started, and
+        /// must outlive the host.
         pub fn create(gpa: Allocator, io: Io, runtime: *Rt, options: Options) CreateError!*Self {
             const host = try gpa.create(Self);
             errdefer gpa.destroy(host);
@@ -464,18 +691,18 @@ pub fn Host(comptime M: type) type {
                 .runtime = runtime,
                 .options = options,
                 .executors = @splat(null),
+                .runners = @splat(null),
                 .scratch = .init(gpa),
             };
             for (options.routes) |route| host.executors[@backingInt(route.effect)] = route.executor;
-            host.core = try io.concurrent(run, .{host});
-            errdefer host.shutDown();
-            for (options.timers) |timer| try host.group.concurrent(io, tick, .{ host, timer.task, timer.every });
+            for (options.sources) |route| host.runners[@backingInt(route.source)] = route.runner;
+            host.core = try io.concurrent(coreThread, .{host});
             return host;
         }
 
         /// Stops the core thread once it has handled the messages queued so
-        /// far, then waits for the executors, which are told to stop. No
-        /// callback runs after it returns.
+        /// far, then turns every run of a runner off and tells every executor
+        /// to stop, and waits for them. No callback runs after it returns.
         pub fn destroy(host: *Self) void {
             host.shutDown();
             host.gpa.destroy(host);
@@ -485,6 +712,7 @@ pub fn Host(comptime M: type) type {
             host.mailbox.push(host.io, &host.stop);
             host.core.await(host.io);
             if (has_effects) for (host.jobs.values()) |work| work.cancel();
+            for (host.runs.values()) |work| work.turnOff();
             host.group.cancel(host.io);
             while (host.mailbox.take()) |msg| switch (msg.body) {
                 .slice => |q| q.done.set(host.io),
@@ -492,6 +720,8 @@ pub fn Host(comptime M: type) type {
             };
             if (has_effects) for (host.jobs.values()) |work| host.freeWork(work);
             host.jobs.deinit(host.gpa);
+            for (host.runs.values()) |work| host.freeRunWork(work);
+            host.runs.deinit(host.gpa);
             host.scratch.deinit();
         }
 
@@ -576,9 +806,31 @@ pub fn Host(comptime M: type) type {
             d.post(.{ .notify = typed.clone(d.arena, notification) });
         }
 
-        /// Starts a background task. Nothing is reported if it can't start now.
+        /// Starts a background task that no source starts. Nothing is
+        /// reported if it can't start now.
         pub fn startTask(host: *Self, task: M.Task) void {
             host.draft().post(.{ .start_task = task });
+        }
+
+        /// Posts a notification for the shell's run `run_id` of a source: a
+        /// kind its source names. One for a run that is off is dropped.
+        pub fn post(host: *Self, run_id: u64, notification: M.Notification) void {
+            const d = host.draft();
+            const copy = typed.clone(d.arena, notification);
+            d.post(.{ .post = .{ .run = run_id, .notification = copy, .by_shell = true } });
+        }
+
+        /// Starts a task for the shell's run `run_id` of a source: one its
+        /// source names. Nothing is reported if it can't start now.
+        pub fn postTask(host: *Self, run_id: u64, task: M.Task) void {
+            host.draft().post(.{ .post_task = .{ .run = run_id, .task = task, .by_shell = true } });
+        }
+
+        /// The shell's run `run_id` of a source ended by itself, with the
+        /// error it ended with or null.
+        pub fn endRun(host: *Self, run_id: u64, err: ?OpError) void {
+            const d = host.draft();
+            d.post(.{ .end_run = .{ .run = run_id, .@"error" = typed.clone(d.arena, err) } });
         }
 
         // ---- queries; they wait for the core thread ----
@@ -621,7 +873,7 @@ pub fn Host(comptime M: type) type {
 
         // ---- the core thread ----
 
-        fn run(host: *Self) void {
+        fn coreThread(host: *Self) void {
             on_core_thread_of = host;
             defer on_core_thread_of = null;
             while (true) {
@@ -645,7 +897,7 @@ pub fn Host(comptime M: type) type {
             switch (msg.body) {
                 .stop => return,
                 .start => host.emit(rt.start()),
-                .refuse => |r| return host.options.onEvent(host.options.ctx, rt.refuse(r)),
+                .refuse => |r| host.emit(rt.refuse(r)),
                 .send => |s| host.emit(rt.sendAny(s.action, s.payload, s.revision)),
                 .edit => |e| host.emit(rt.edit(e.fields, e.revision)),
                 .notify => |n| host.emit(rt.notify(n)),
@@ -673,10 +925,24 @@ pub fn Host(comptime M: type) type {
                     if (event == .shown) if (host.jobs.get(id)) |work| work.cancel();
                     host.emit(event);
                 },
-                .start_task => |task| {
-                    // A task that can't start now is not the shell's business.
-                    const event = rt.startTask(task);
-                    if (event != .rejected) host.emit(event);
+                .start_task => |task| host.emit(rt.startTask(task)),
+                .post => |p| {
+                    if (p.by_shell and host.runs.contains(p.run)) return host.notTheShells(.{ .post = p.run });
+                    host.emit(rt.post(p.run, p.notification));
+                },
+                .post_task => |p| {
+                    if (p.by_shell and host.runs.contains(p.run)) return host.notTheShells(.{ .post_task = p.run });
+                    host.emit(rt.postTask(p.run, p.task));
+                },
+                .end_run => |e| {
+                    if (host.runs.contains(e.run)) return host.notTheShells(.{ .end_run = e.run });
+                    host.emit(rt.endRun(e.run, e.@"error"));
+                },
+                .run_done => |work| {
+                    _ = host.runs.swapRemove(work.run.id);
+                    defer host.freeRunWork(work);
+                    // A run the host turned off is off in the runtime already.
+                    if (!work.turned_off.load(.acquire)) host.emit(rt.endRun(work.run.id, work.ended));
                 },
                 .done => |work| {
                     if (comptime !has_effects) unreachable;
@@ -694,12 +960,16 @@ pub fn Host(comptime M: type) type {
             if (has_effects) for (host.jobs.values()) |work| if (!rt.isInFlight(work.job.id)) work.cancel();
         }
 
-        /// Refuses a shell's message about a call whose effect an executor runs.
+        /// Refuses a shell's message about a call whose effect an executor
+        /// runs, or about a run a runner runs.
         fn notTheShells(host: *Self, message: Rt.Message) void {
             host.options.onEvent(host.options.ctx, .{ .rejected = .{
                 .message = message,
                 .reason = .not_available,
-                .detail = "an executor runs the effect of this call",
+                .detail = switch (message) {
+                    .post, .post_task, .end_run => "a runner of the core runs this run",
+                    else => "an executor runs the effect of this call",
+                },
             } });
         }
 
@@ -709,11 +979,89 @@ pub fn Host(comptime M: type) type {
             return rt.isLate(id) or (rt.awaits(id) and !rt.isInFlight(id));
         }
 
-        /// Runs the effects the message asked for and pushes its event.
+        /// Runs the effects the message asked for, turns the runs of the
+        /// sources on and off as it left them, and pushes its event.
         fn emit(host: *Self, event: Event) void {
             for (host.runtime.takeStarted()) |request| host.dispatch(request);
+            for (host.runtime.takeSources()) |switched| host.switchRun(switched);
             // With no view open yet, there is nothing to show while the machine waits.
-            if (event != .waiting) host.options.onEvent(host.options.ctx, event);
+            if (event != .waiting and !dropped(event)) host.options.onEvent(host.options.ctx, event);
+        }
+
+        /// Is `event` one the shell doesn't hear of? A message of a run that
+        /// is off is an ordinary race, and a task that can't start now is
+        /// not the shell's business.
+        fn dropped(event: Event) bool {
+            const rejected = switch (event) {
+                .rejected => |r| r,
+                else => return false,
+            };
+            if (rejected.reason == .run_off) return true;
+            return switch (rejected.message) {
+                .start_task, .post_task => switch (rejected.reason) {
+                    .not_running, .busy, .not_available, .already_running => true,
+                    else => false,
+                },
+                else => false,
+            };
+        }
+
+        // ---- runs ----
+
+        /// Passes a run the runtime turned on or off on: to the runner of
+        /// its source, or to the shell.
+        fn switchRun(host: *Self, switched: Rt.Switched) void {
+            if (comptime source_count == 0) unreachable;
+            const r = switch (switched) {
+                inline else => |r| r,
+            };
+            const runner = host.runners[@backingInt(r.source)] orelse {
+                if (host.options.onRun) |onRun| onRun(host.options.ctx, switched);
+                return;
+            };
+            switch (switched) {
+                .on => host.startRun(r, runner),
+                .off => if (host.runs.get(r.id)) |work| work.turnOff(),
+            }
+        }
+
+        /// Runs `r` on a thread of its own, with a copy of its request.
+        fn startRun(host: *Self, r: Rt.Run, runner: Runner) void {
+            const work = must(host.gpa.create(RunWork));
+            work.* = .{
+                .run = .{
+                    .id = r.id,
+                    .source = r.source,
+                    .request = undefined,
+                    .arena = undefined,
+                    .io = host.io,
+                    .poster = .{ .ptr = host, .post = RunWork.reportPost },
+                },
+                .host = host,
+                .runner = runner,
+                .done = .{ .body = .{ .run_done = work } },
+                .arena_state = .init(host.gpa),
+            };
+            work.run.arena = work.arena_state.allocator();
+            work.run.request = typed.clone(work.run.arena, r.request);
+            must(host.runs.put(host.gpa, r.id, work));
+            host.group.concurrent(host.io, runSource, .{work}) catch {
+                work.ended = .{ .name = .Internal, .cause = "no thread to run the source on" };
+                host.mailbox.push(host.io, &work.done);
+            };
+        }
+
+        /// On the thread of a run.
+        fn runSource(work: *RunWork) void {
+            work.ended = work.runner.vtable.run(work.runner.ptr, &work.run);
+            // The core thread may free the run as soon as it is queued.
+            work.host.mailbox.push(work.run.io, &work.done);
+        }
+
+        fn freeRunWork(host: *Self, work: *RunWork) void {
+            if (comptime source_count == 0) unreachable;
+            work.arena_state.deinit();
+            host.gpa.destroy(work);
         }
 
         fn answer(host: *Self, q: *const Query) ?Window {
@@ -755,14 +1103,6 @@ pub fn Host(comptime M: type) type {
             work.outcome = work.executor.?.run(&work.job);
             // The core thread may free the work as soon as it is queued.
             work.host.mailbox.push(work.job.io, &work.done);
-        }
-
-        /// On a timer's thread.
-        fn tick(host: *Self, task: M.Task, every: Io.Duration) Io.Cancelable!void {
-            while (true) {
-                try host.io.sleep(every, .awake);
-                host.startTask(task);
-            }
         }
 
         /// The job copies the request of the effect and the subject of the

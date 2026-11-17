@@ -20,7 +20,7 @@ pub fn build(b: *std.Build) void {
         "test/compile_test.zig",        "test/check_test.zig",       "test/runtime_test.zig",
         "test/steps_test.zig",          "test/host_test.zig",        "test/sim_test.zig",
         "test/typed_executor_test.zig", "test/message_log_test.zig", "test/large_test.zig",
-        "test/time_test.zig",
+        "test/time_test.zig",           "test/sources_test.zig",
     }) |path| {
         const tests = b.addTest(.{
             .root_module = b.createModule(.{
@@ -140,6 +140,11 @@ pub fn build(b: *std.Build) void {
                 "one that serves one is routed with Executor.typed",
         },
         .{ .name = "effect_routed_twice", .@"error" = "error: Save is listed twice" },
+        .{
+            .name = "every_of_two_kinds",
+            .@"error" = "error: sources.Clock: uim.host.every runs a source that posts one kind or starts one " ++
+                "task, but it posts 2 and starts 0",
+        },
         .{
             .name = "param_unlike_field",
             .@"error" = "error: views.Edit.params.title: the param is a i64, but the field of its name in the " ++

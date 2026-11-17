@@ -2,14 +2,23 @@
 //! against a project's `App`, on the Zig types of that machine
 //! (ui-machine-format.md, section 10). It is pure: it never does IO, and is
 //! driven with `start`, `send` (or `sendAny`), `edit`, `resolve`, `progress`,
-//! `cancel`, `notify`, `refresh` and `startTask`. Each returns the event a shell sees,
+//! `cancel`, `notify`, `refresh`, `startTask`, and `post`, `postTask` and
+//! `endRun` of a run of a source. Each returns the event a shell sees,
 //! `rejected` for a message it refuses; the effects it asked for come out of
-//! `takeStarted`, which the driver calls after every message. A driver that
+//! `takeStarted`, and the runs of the sources it turned on and off out of
+//! `takeSources`, which the driver calls after every message. A driver that
 //! counts where the machine goes, as the simulator does, sets `probe`, which
-//! is told each case of a route and each error route taken, and each call that
-//! ended without an error. A driver that records a session sets `recorder`,
-//! which is told each message the runtime receives, with its data
-//! (`message_log.zig` keeps them and replays them).
+//! is told each case of a route and each error route taken, each call that
+//! ended without an error, and each run turned on and off. A driver that
+//! records a session sets `recorder`, which is told each message the runtime
+//! receives, with its data (`message_log.zig` keeps them and replays them).
+//!
+//! After each message the runtime turns the runs of the sources on and off:
+//! while a view is open, a source whose condition holds is on once per
+//! request the app core's `sources` gives, once without a type of request,
+//! each request a run with an id of its own. A message of a source names its
+//! run, and one of a run that is off, or of a kind or a task its source
+//! doesn't name, is refused.
 //!
 //! The runtime has a time, which it reads from no clock: the driver sets it
 //! with `setTime`, in milliseconds since the Unix epoch, UTC, and every
@@ -116,6 +125,13 @@ pub const RejectedReason = enum(u32) {
     already_running = 10,
     /// A value of the message could not be read, as it can across the C ABI.
     unreadable = 11,
+    /// The run of a source the message names is off: the runtime turned it
+    /// off, or it ended.
+    run_off = 12,
+    /// The kind or the task is not the message's to name: a run's of one its
+    /// source doesn't name, or a `notify` or a `start_task` of one a source
+    /// names, which comes with a run of it.
+    wrong_source = 13,
 };
 
 /// What `validate` says of a field of a form. Only a valid field lets its
@@ -151,6 +167,8 @@ pub fn Runtime(comptime M: type) type {
         /// A machine without operations has no value of `M.Operation`, and so
         /// none of a call, a request or the box of one.
         const has_operations = M.machine.operations.len != 0;
+        /// A machine without sources has no value of `M.Source`, and so no run.
+        const has_sources = M.machine.sources.len != 0;
 
         /// The live state the conditions read.
         pub const State = M.State;
@@ -362,6 +380,22 @@ pub fn Runtime(comptime M: type) type {
             }
         };
 
+        /// A run of a source: one request of it, on from when the runtime
+        /// turns it on until the runtime turns it off or it ends. Its id is
+        /// what its messages name: `post`, `postTask` and `endRun`.
+        pub const Run = struct {
+            id: u64,
+            source: M.Source,
+            /// The case of `source`: `void` for a source without a type of request.
+            request: M.SourceRequest,
+        };
+
+        /// A run the runtime turned on or off, as `takeSources` hands it out.
+        pub const Switched = union(enum) {
+            on: Run,
+            off: Run,
+        };
+
         /// A call in flight, as the `shown` event lists it: the fields of
         /// its `Running` but the runtime's record of the call, which the
         /// event outlives, and the time, and what it is doing, in the app's words. An
@@ -544,7 +578,8 @@ pub fn Runtime(comptime M: type) type {
         };
 
         /// The message a `Rejected` is about. `progress`, `resolve` and
-        /// `cancel` hold the id of the request. A `send`, an `edit` or a
+        /// `cancel` hold the id of the request, `post`, `post_task` and
+        /// `end_run` that of the run of a source. A `send`, an `edit` or a
         /// `notify` is null if the message named an id the machine doesn't
         /// have, as it can across the C ABI.
         pub const Message = union(enum) {
@@ -556,6 +591,10 @@ pub fn Runtime(comptime M: type) type {
             resolve: u64,
             cancel: u64,
             start_task: M.Task,
+            /// The id of the run.
+            post: u64,
+            post_task: u64,
+            end_run: u64,
         };
 
         pub const Event = union(enum) {
@@ -598,6 +637,8 @@ pub fn Runtime(comptime M: type) type {
                 onOpen: *const fn (*anyopaque, Frame, i64) void,
                 onClose: *const fn (*anyopaque, Frame, i64) void,
                 onExternal: *const fn (*anyopaque, M.Notification, i64) void,
+                sources: *const fn (Allocator, *const anyopaque, M.Source, i64) []const M.SourceRequest,
+                onSourceEnded: *const fn (*anyopaque, M.SourceRequest, ?OpError, i64) void,
             };
 
             /// Wraps a pointer to an implementation. Each hook that is about
@@ -642,6 +683,10 @@ pub fn Runtime(comptime M: type) type {
             ///   app core holds them, with an error and a hint per field and the fields that are
             ///   quiet, not valid with nothing to show yet. It may be left out if the machine has
             ///   no forms.
+            /// - `sources(arena, comptime source) []const M.SourceRequestOf(source)`: the requests
+            ///   of a source whose condition holds, asked after each message for a source with a
+            ///   type of request: each is a run of it. A request given twice is one run. It may be
+            ///   left out if no source has a type of request.
             /// And any of:
             /// - `applyError(comptime op, call: Call(op), err) void`: an error of a call that no
             ///   `step` saw: `Busy`, when the slot is taken and the call is not prepared, the
@@ -659,7 +704,10 @@ pub fn Runtime(comptime M: type) type {
             ///   an action with `valid_form`, because it was not valid. The top view is shown
             ///   again after it, so an app core that shows more of a form after a submit, such
             ///   as the errors of its quiet fields, does so here.
-            /// - `onExternal(comptime kind, data: M.NotificationOf(kind)) void`.
+            /// - `onExternal(comptime kind, data: M.NotificationOf(kind)) void`: a notification,
+            ///   with `notify` or from a run of the source that posts the kind.
+            /// - `onSourceEnded(comptime source, request: M.SourceRequestOf(source), err: ?OpError)
+            ///   void`: a run of the source ended by itself, with the error it ended with or none.
             /// - `slice(arena, comptime view, comptime list, params, offset, limit) ?[]const M.ItemOf(list)`:
             ///   a window of a long list of the view, or null if the app core has none.
             ///   Default: null.
@@ -881,6 +929,37 @@ pub fn Runtime(comptime M: type) type {
                                 self(p).onExternal(kind, data),
                         }
                     }
+                    fn sourcesHook(
+                        a: Allocator,
+                        p: *const anyopaque,
+                        source: M.Source,
+                        now: i64,
+                    ) []const M.SourceRequest {
+                        if (comptime noCase(M.SourceRequest)) unreachable;
+                        switch (source) {
+                            inline else => |s| {
+                                const name = @tagName(s);
+                                if (comptime M.SourceRequestOf(s) == void or !@hasDecl(T, "sources"))
+                                    return &.{@unionInit(M.SourceRequest, name, {})};
+                                const given: []const M.SourceRequestOf(s) = if (comptime takesNow("sources", 2))
+                                    reader(p).sources(a, s, now)
+                                else
+                                    reader(p).sources(a, s);
+                                const out = must(a.alloc(M.SourceRequest, given.len));
+                                for (out, given) |*item, from| item.* = @unionInit(M.SourceRequest, name, from);
+                                return out;
+                            },
+                        }
+                    }
+                    fn onSourceEnded(p: *anyopaque, of_run: M.SourceRequest, err: ?OpError, now: i64) void {
+                        if (comptime noCase(M.SourceRequest) or !@hasDecl(T, "onSourceEnded")) return;
+                        switch (of_run) {
+                            inline else => |of_source, source| if (comptime takesNow("onSourceEnded", 3))
+                                self(p).onSourceEnded(source, of_source, err, now)
+                            else
+                                self(p).onSourceEnded(source, of_source, err),
+                        }
+                    }
                     const vtable: VTable = .{
                         .state = stateHook,
                         .prepare = prepare,
@@ -897,6 +976,8 @@ pub fn Runtime(comptime M: type) type {
                         .onOpen = onOpen,
                         .onClose = onClose,
                         .onExternal = onExternal,
+                        .sources = sourcesHook,
+                        .onSourceEnded = onSourceEnded,
                     };
                 };
                 return .{ .ptr = impl, .vtable = &Wrap.vtable };
@@ -1071,6 +1152,12 @@ pub fn Runtime(comptime M: type) type {
             machine_error: struct { op: M.Operation, route: m.Index },
             /// A call of the operation ended without an error.
             ended: M.Operation,
+            /// A run of the source was turned on.
+            source_on: M.Source,
+            /// A run of the source was turned off.
+            source_off: M.Source,
+            /// The source had two runs on at once, or more.
+            source_twice: M.Source,
         };
 
         /// What the runtime tells of the ways it goes: a simulator counts
@@ -1092,6 +1179,9 @@ pub fn Runtime(comptime M: type) type {
             cancel: u64,
             notify: M.Notification,
             start_task: M.Task,
+            post: struct { run: u64, notification: M.Notification },
+            post_task: struct { run: u64, task: M.Task },
+            end_run: struct { run: u64, @"error": ?OpError },
             refresh,
             refuse: Rejected,
         };
@@ -1153,8 +1243,8 @@ pub fn Runtime(comptime M: type) type {
         /// Steps the current message has taken in `resolveTarget`.
         steps: usize = 0,
         /// Told each case of a route and each error route the machine
-        /// takes, and each call that ends without an error. A host and the
-        /// C ABI set none.
+        /// takes, each call that ends without an error, and each run of a
+        /// source turned on and off. A host and the C ABI set none.
         probe: ?Probe = null,
         /// Told each message the runtime receives, with its data. A host
         /// sets none; a driver that records a session does, and so does
@@ -1163,6 +1253,23 @@ pub fn Runtime(comptime M: type) type {
         /// The time every message arrives at until the driver sets another,
         /// in milliseconds since the Unix epoch, UTC: `setTime`.
         time: i64 = 0,
+        /// The runs of the sources that are on, in the order they were
+        /// turned on.
+        runs: std.ArrayList(*RunBox) = .empty,
+        /// The runs that ended by themselves while the app core still gives
+        /// their request, and their condition holds: off until it gives it anew.
+        ended_runs: std.ArrayList(*RunBox) = .empty,
+        /// The runs turned on and off since the driver last took them, in
+        /// `switched_arena`. A machine without sources has none.
+        switched: std.ArrayList(if (has_sources) Switched else void) = .empty,
+        switched_arena: ArenaAllocator,
+        next_run: u64 = 1,
+
+        /// A run, with the memory of its request.
+        const RunBox = struct {
+            arena: ArenaAllocator,
+            run: Run,
+        };
 
         pub fn create(gpa: Allocator, app: App) *Self {
             const rt = must(gpa.create(Self));
@@ -1176,6 +1283,7 @@ pub fn Runtime(comptime M: type) type {
                 .query = .init(gpa),
                 .live_arena = .init(gpa),
                 .form_arena = .init(gpa),
+                .switched_arena = .init(gpa),
             };
             return rt;
         }
@@ -1199,6 +1307,12 @@ pub fn Runtime(comptime M: type) type {
             rt.query.deinit();
             rt.live_arena.deinit();
             rt.form_arena.deinit();
+            for (rt.runs.items) |box| rt.freeRun(box);
+            rt.runs.deinit(rt.gpa);
+            for (rt.ended_runs.items) |box| rt.freeRun(box);
+            rt.ended_runs.deinit(rt.gpa);
+            rt.switched.deinit(rt.gpa);
+            rt.switched_arena.deinit();
             const gpa = rt.gpa;
             gpa.destroy(rt);
         }
@@ -1217,10 +1331,10 @@ pub fn Runtime(comptime M: type) type {
         /// Begins the session at the machine's `start`.
         pub fn start(rt: *Self) Event {
             rt.heard(.start);
-            if (rt.status != .new) return reject(.start, .already_started, "the session has already started");
+            if (rt.status != .new) return rt.after(reject(.start, .already_started, "the session has already started"));
             rt.status = .running;
             rt.begin();
-            return rt.guard(rt.resolveTarget(tables.start, null, .none, .{}, null, null));
+            return rt.after(rt.guard(rt.resolveTarget(tables.start, null, .none, .{}, null, null)));
         }
 
         /// How many views are open.
@@ -1332,17 +1446,96 @@ pub fn Runtime(comptime M: type) type {
         /// or `none` for an action without one; any other case is rejected.
         pub fn sendAny(rt: *Self, action: M.Action, payload: M.Payload, revision: ?u64) Event {
             rt.heard(.{ .send = .{ .action = action, .payload = payload, .revision = revision } });
-            if (rt.gate(.{ .send = action }, false)) |ev| return ev;
+            if (rt.gate(.{ .send = action }, false)) |ev| return rt.after(ev);
             rt.begin();
-            return rt.guard(rt.sendInner(action, payload, revision));
+            return rt.after(rt.guard(rt.sendInner(action, payload, revision)));
         }
 
-        /// Starts a background task (the host calls this, e.g. from a timer).
+        /// Starts a background task that no source starts. A task a source
+        /// starts comes with a run of it (`postTask`): `start_task` of one is
+        /// refused as `wrong_source`.
         pub fn startTask(rt: *Self, task: M.Task) Event {
             rt.heard(.{ .start_task = task });
-            if (rt.gate(.{ .start_task = task }, false)) |ev| return ev;
+            const message: Message = .{ .start_task = task };
+            if (rt.gate(message, false)) |ev| return rt.after(ev);
             rt.begin();
-            return rt.guard(rt.startTaskInner(task));
+            if (M.sourceOfTask(task)) |source| return rt.after(reject(message, .wrong_source, print(
+                rt.scratch.allocator(),
+                "{t} starts {t}: it comes with a run of it",
+                .{ source, task },
+            )));
+            return rt.after(rt.guard(rt.startTaskInner(task, message)));
+        }
+
+        /// A run of a source starts a task its source names, as `startTask`
+        /// does. A message of a run that is off, or of a task its source
+        /// doesn't name, is refused.
+        pub fn postTask(rt: *Self, run: u64, task: M.Task) Event {
+            rt.heard(.{ .post_task = .{ .run = run, .task = task } });
+            const message: Message = .{ .post_task = run };
+            if (rt.gate(message, false)) |ev| return rt.after(ev);
+            rt.begin();
+            const on = switch (rt.onRun(message, run)) {
+                .on => |on| on,
+                .refused => |ev| return rt.after(ev),
+            };
+            if (!M.sourceStarts(on.source, task)) return rt.after(reject(message, .wrong_source, print(
+                rt.scratch.allocator(),
+                "{t} doesn't start {t}",
+                .{ on.source, task },
+            )));
+            return rt.after(rt.guard(rt.startTaskInner(task, message)));
+        }
+
+        /// A run of a source posts a notification of a kind its source
+        /// names: the app core's `onExternal` hears of it, as of one sent
+        /// with `notify`. A message of a run that is off, or of a kind its
+        /// source doesn't name, is refused. Returns a fresh `Shown`.
+        pub fn post(rt: *Self, run: u64, notification: M.Notification) Event {
+            rt.heard(.{ .post = .{ .run = run, .notification = notification } });
+            const message: Message = .{ .post = run };
+            if (rt.gate(message, true)) |ev| return rt.after(ev);
+            rt.begin();
+            const on = switch (rt.onRun(message, run)) {
+                .on => |on| on,
+                .refused => |ev| return rt.after(ev),
+            };
+            const kind = std.meta.activeTag(notification);
+            if (!M.sourcePosts(on.source, kind)) return rt.after(reject(message, .wrong_source, print(
+                rt.scratch.allocator(),
+                "{t} doesn't post {t}",
+                .{ on.source, kind },
+            )));
+            rt.app.vtable.onExternal(rt.app.ptr, notification, rt.time);
+            rt.changed();
+            return rt.after(rt.guard(rt.snapshot()));
+        }
+
+        /// A run of a source ended by itself, with the error it ended with,
+        /// or null. It is off: the app core's `onSourceEnded` hears of it, and
+        /// the runtime turns it on again once the app core gives its request
+        /// anew after a message without it, or its condition holds anew. The
+        /// driver tells nothing of a run the runtime turned off: one that is
+        /// off already is left alone. An error with data of another name is
+        /// `Internal`.
+        pub fn endRun(rt: *Self, run: u64, err: ?OpError) Event {
+            rt.heard(.{ .end_run = .{ .run = run, .@"error" = err } });
+            const message: Message = .{ .end_run = run };
+            if (rt.gate(message, true)) |ev| return rt.after(ev);
+            rt.begin();
+            const on = switch (rt.onRun(message, run)) {
+                .on => |on| on,
+                .refused => |ev| return rt.after(if (ev.rejected.reason == .run_off) rt.guard(rt.snapshot()) else ev),
+            };
+            const at = for (rt.runs.items, 0..) |box, i| {
+                if (box.run.id == on.id) break i;
+            } else unreachable;
+            const box = rt.runs.orderedRemove(at);
+            must(rt.ended_runs.append(rt.gpa, box));
+            const checked: ?OpError = if (err) |e| rt.checkError(box.run.source, e) else null;
+            rt.app.vtable.onSourceEnded(rt.app.ptr, box.run.request, checked, rt.time);
+            rt.changed();
+            return rt.after(rt.guard(rt.snapshot()));
         }
 
         /// Reports how the effect a call waits for ended: the call's `step`
@@ -1354,6 +1547,10 @@ pub fn Runtime(comptime M: type) type {
         /// another effect. A call that waits for one of its subject has no
         /// effect to resolve: its outcome is rejected as not available.
         pub fn resolve(rt: *Self, request_id: u64, outcome: Outcome) Event {
+            return rt.after(rt.resolveMessage(request_id, outcome));
+        }
+
+        fn resolveMessage(rt: *Self, request_id: u64, outcome: Outcome) Event {
             rt.heard(.{ .resolve = .{ .id = request_id, .outcome = outcome } });
             const message: Message = .{ .resolve = request_id };
             if (rt.gate(message, true)) |ev| return ev;
@@ -1365,6 +1562,10 @@ pub fn Runtime(comptime M: type) type {
         /// The effect a call waits for reports progress, with its data.
         /// Returns a fresh `Shown`; data of another effect is rejected.
         pub fn progress(rt: *Self, request_id: u64, data: M.Progress) Event {
+            return rt.after(rt.progressMessage(request_id, data));
+        }
+
+        fn progressMessage(rt: *Self, request_id: u64, data: M.Progress) Event {
             rt.heard(.{ .progress = .{ .id = request_id, .data = data } });
             const message: Message = .{ .progress = request_id };
             if (rt.gate(message, true)) |ev| return ev;
@@ -1395,6 +1596,10 @@ pub fn Runtime(comptime M: type) type {
         /// for while it holds is cancelled at once. A call that is no longer
         /// in flight is left alone.
         pub fn cancel(rt: *Self, request_id: u64) Event {
+            return rt.after(rt.cancelMessage(request_id));
+        }
+
+        fn cancelMessage(rt: *Self, request_id: u64) Event {
             rt.heard(.{ .cancel = request_id });
             const message: Message = .{ .cancel = request_id };
             if (rt.gate(message, true)) |ev| return ev;
@@ -1409,29 +1614,42 @@ pub fn Runtime(comptime M: type) type {
             return rt.guard(rt.snapshot());
         }
 
-        /// Reports a change from outside, such as a file watcher. Returns a fresh `Shown`.
+        /// Reports a change from outside of a kind no source posts. Returns a
+        /// fresh `Shown`. A kind a source posts comes with a run of it
+        /// (`post`): `notify` of one is refused as `wrong_source`.
         pub fn notify(rt: *Self, notification: M.Notification) Event {
             rt.heard(.{ .notify = notification });
-            if (rt.gate(.{ .notify = std.meta.activeTag(notification) }, true)) |ev| return ev;
+            const kind = std.meta.activeTag(notification);
+            const message: Message = .{ .notify = kind };
+            if (rt.gate(message, true)) |ev| return rt.after(ev);
             rt.begin();
+            if (M.sourceOfKind(kind)) |source| return rt.after(reject(message, .wrong_source, print(
+                rt.scratch.allocator(),
+                "{t} posts {t}: it comes with a run of it",
+                .{ source, kind },
+            )));
             rt.app.vtable.onExternal(rt.app.ptr, notification, rt.time);
             rt.changed();
-            return rt.guard(rt.snapshot());
+            return rt.after(rt.guard(rt.snapshot()));
         }
 
         /// Shows the top view again.
         pub fn refresh(rt: *Self) Event {
             rt.heard(.refresh);
             // A driver shows the view again for itself: no message names it.
-            if (rt.gate(.start, true)) |ev| return ev;
+            if (rt.gate(.start, true)) |ev| return rt.after(ev);
             rt.begin();
-            return rt.guard(rt.snapshot());
+            return rt.after(rt.guard(rt.snapshot()));
         }
 
         /// Reports edited fields of a form (not an action: nothing
         /// navigates). Rejected if stale or no open view has the form. It
         /// is counted in the form's `edits` either way, while the session runs.
         pub fn edit(rt: *Self, fields: M.Fields, revision: ?u64) Event {
+            return rt.after(rt.editMessage(fields, revision));
+        }
+
+        fn editMessage(rt: *Self, fields: M.Fields, revision: ?u64) Event {
             rt.heard(.{ .edit = .{ .fields = fields, .revision = revision } });
             const form = std.meta.activeTag(fields);
             const message: Message = .{ .edit = form };
@@ -1464,7 +1682,7 @@ pub fn Runtime(comptime M: type) type {
                 },
                 else => {},
             };
-            return .{ .rejected = rejected };
+            return rt.after(.{ .rejected = rejected });
         }
 
         /// The items of a window into a long list of the top view's view
@@ -1505,6 +1723,35 @@ pub fn Runtime(comptime M: type) type {
             return out.items;
         }
 
+        /// The runs of the sources the runtime turned on and off since the
+        /// driver last took them, in the order it did. The driver runs a
+        /// source's run from on to off, and tells the runtime what it posts
+        /// with `post` and `postTask`, and that it ended by itself with
+        /// `endRun`. A run that ended so is off without a word. Valid until
+        /// the next message.
+        pub fn takeSources(rt: *Self) []const Switched {
+            if (comptime !has_sources) return &.{};
+            const out = typed.clone(rt.scratch.allocator(), @as([]const Switched, rt.switched.items));
+            rt.switched.clearRetainingCapacity();
+            _ = rt.switched_arena.reset(.retain_capacity);
+            return out;
+        }
+
+        /// The runs of the sources that are on, in the order they were
+        /// turned on, allocated in `a`.
+        pub fn runsOn(rt: *const Self, a: Allocator) []const Run {
+            const out = must(a.alloc(Run, rt.runs.items.len));
+            for (out, rt.runs.items) |*run, box| run.* = box.run;
+            return out;
+        }
+
+        /// The run with the id `id` while it is on, null once it is off.
+        /// Its request is valid until the next message.
+        pub fn runOf(rt: *const Self, id: u64) ?Run {
+            for (rt.runs.items) |box| if (box.run.id == id) return box.run;
+            return null;
+        }
+
         /// The actions available in the top view.
         pub fn availableActions(rt: *Self) []const M.Action {
             _ = rt.query.reset(.retain_capacity);
@@ -1536,6 +1783,116 @@ pub fn Runtime(comptime M: type) type {
                 .finished => if (late) .finished else not_running,
                 .failed => .{ .failed = rt.failed },
             };
+        }
+
+        /// After a message: the runs of the sources follow what it left, and
+        /// its event is returned as it is.
+        fn after(rt: *Self, ev: Event) Event {
+            rt.updateSources();
+            return ev;
+        }
+
+        /// The run `id` while it is on, or what refuses `message` about it:
+        /// an id the runtime never handed out, or a run that is off.
+        fn onRun(rt: *const Self, message: Message, id: u64) union(enum) { on: Run, refused: Event } {
+            if (id == 0 or id >= rt.next_run) return .{ .refused = reject(message, .unknown_request, "no such run") };
+            const on = rt.runOf(id) orelse return .{ .refused = reject(message, .run_off, "the run is off") };
+            return .{ .on = on };
+        }
+
+        /// Turns the runs of the sources on and off as the machine stands
+        /// now. While the session runs and a view is open, a source whose
+        /// condition holds is on once per request the app core gives, once
+        /// without a type of request; every other run is off. A request
+        /// whose run ended by itself stays off while it is given.
+        fn updateSources(rt: *Self) void {
+            if (comptime noCase(M.SourceRequest)) return;
+            const frame = if (rt.status == .running) rt.top() else null;
+            const view = if (frame) |f| f.view else {
+                rt.turn(null, &.{});
+                return;
+            };
+            const cx: StateCx = .{ .state = rt.liveState(), .view = view };
+            for (std.enums.values(M.Source)) |source| {
+                const given: []const M.SourceRequest = if (!M.conditions.sourceWhen(source, cx))
+                    &.{}
+                else
+                    rt.app.vtable.sources(rt.scratch.allocator(), rt.app.ptr, source, rt.time);
+                rt.turn(source, given);
+            }
+        }
+
+        /// Turns the runs of `source`, of every source if null, on and off
+        /// for the requests `given`: a run whose request is not given is
+        /// turned off, and one is turned on for each request given that has
+        /// no run on and didn't end. A request no longer given that ended is
+        /// forgotten.
+        fn turn(rt: *Self, source: ?M.Source, given: []const M.SourceRequest) void {
+            var i: usize = 0;
+            while (i < rt.runs.items.len) {
+                const box = rt.runs.items[i];
+                if (!ofSource(box, source) or containsRequest(given, box.run.request)) {
+                    i += 1;
+                    continue;
+                }
+                _ = rt.runs.orderedRemove(i);
+                rt.switchedTo(.{ .off = box.run });
+                rt.probed(.{ .source_off = box.run.source });
+                rt.freeRun(box);
+            }
+            i = 0;
+            while (i < rt.ended_runs.items.len) {
+                const box = rt.ended_runs.items[i];
+                if (!ofSource(box, source) or containsRequest(given, box.run.request)) {
+                    i += 1;
+                    continue;
+                }
+                _ = rt.ended_runs.orderedRemove(i);
+                rt.freeRun(box);
+            }
+            const which = source orelse return;
+            for (given, 0..) |wanted, k| {
+                if (containsRequest(given[0..k], wanted)) continue; // given twice: one run
+                if (holdsRequest(rt.runs.items, wanted) or holdsRequest(rt.ended_runs.items, wanted)) continue;
+                const box = must(rt.gpa.create(RunBox));
+                box.* = .{ .arena = .init(rt.gpa), .run = undefined };
+                const request_copy = typed.clone(box.arena.allocator(), wanted);
+                box.run = .{ .id = rt.next_run, .source = which, .request = request_copy };
+                rt.next_run += 1;
+                must(rt.runs.append(rt.gpa, box));
+                rt.switchedTo(.{ .on = box.run });
+                rt.probed(.{ .source_on = which });
+            }
+            var on: usize = 0;
+            for (rt.runs.items) |box| on += @intFromBool(box.run.source == which);
+            if (on >= 2) rt.probed(.{ .source_twice = which });
+        }
+
+        /// Keeps `switched` for the driver, which takes it with `takeSources`.
+        fn switchedTo(rt: *Self, switched: Switched) void {
+            must(rt.switched.append(rt.gpa, typed.clone(rt.switched_arena.allocator(), switched)));
+        }
+
+        fn ofSource(box: *const RunBox, source: ?M.Source) bool {
+            return source == null or box.run.source == source.?;
+        }
+
+        /// Is `request` among `requests`? A request is of its source, its case.
+        fn containsRequest(requests: []const M.SourceRequest, one: M.SourceRequest) bool {
+            for (requests) |r| if (typed.eql(r, one)) return true;
+            return false;
+        }
+
+        /// Is there a run of the request `one` among `boxes`?
+        fn holdsRequest(boxes: []const *RunBox, one: M.SourceRequest) bool {
+            for (boxes) |box| if (typed.eql(box.run.request, one)) return true;
+            return false;
+        }
+
+        fn freeRun(rt: *Self, box: *RunBox) void {
+            if (comptime !has_sources) unreachable;
+            box.arena.deinit();
+            rt.gpa.destroy(box);
         }
 
         fn begin(rt: *Self) void {
@@ -1593,9 +1950,9 @@ pub fn Runtime(comptime M: type) type {
             return rt.resolveTarget(info.def.do, action, payload, context, info.def.then, form);
         }
 
-        fn startTaskInner(rt: *Self, task: M.Task) Broken!Event {
+        /// Starts `task`, for `message`: a `start_task`, or a `post_task` of a run.
+        fn startTaskInner(rt: *Self, task: M.Task, message: Message) Broken!Event {
             const a = rt.scratch.allocator();
-            const message: Message = .{ .start_task = task };
             const frame = rt.top() orelse return reject(message, .busy, "no view is open yet");
             for (rt.background.values()) |b| {
                 if (b.request.call.task) |t| if (t == task) return reject(message, .already_running, "");

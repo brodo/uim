@@ -1,9 +1,24 @@
 //! A small machine for host_test.zig: operations in every mode, a task, a
-//! list, notifications and a form no view has.
+//! list, notifications, a form no view has, and sources: two intervals, one
+//! that starts the task and one that posts, a folder per request that a
+//! runner of the test watches, and one of the shell's.
 
 const uim = @import("uim");
 
-pub const State = struct {};
+pub const State = struct {
+    /// The shell's source is on.
+    shell: bool = false,
+};
+
+/// What the sources are asked to do, set by a notification.
+pub const Wanted = struct {
+    shell: ?bool = null,
+    /// The interval of the task, in milliseconds; 0 for none.
+    tick: ?u64 = null,
+    /// The interval of the pulse, in milliseconds; 0 for none.
+    pulse: ?u64 = null,
+    folders: ?[]const Subject = null,
+};
 
 pub const Model = struct {
     last: []const []const u8,
@@ -42,7 +57,26 @@ pub const machine: uim.Machine = .{
     .core_errors = &.{.@"Input.Invalid"},
     .errors = &.{ .{ .name = .Cancelled, .do = .stay }, .{ .name = .any, .do = .to(.Err) } },
     .error_data = &.{.{ .name = .@"Clipboard.Busy", .type = Subject }},
-    .notifications = &.{ .{ .name = .watcher, .type = Watched }, .{ .name = .appActivated, .type = Nothing } },
+    .notifications = &.{
+        .{ .name = .watcher, .type = Watched },
+        .{ .name = .appActivated, .type = Nothing },
+        .{ .name = .want, .type = Wanted },
+        .{ .name = .pulse, .type = Nothing },
+        .{ .name = .changed, .type = Row },
+        .{ .name = .seen, .type = Row },
+    },
+    .conditions = &.{.{ .name = .shellWanted, .reads = &.{.state(.shell)} }},
+    .holds = struct {
+        pub fn shellWanted(on: bool) bool {
+            return on;
+        }
+    },
+    .sources = &.{
+        .{ .name = .Ticking, .starts = &.{.Tick}, .request = uim.Every },
+        .{ .name = .Pulse, .posts = &.{.pulse}, .request = uim.Every },
+        .{ .name = .Folder, .posts = &.{.changed}, .request = Subject },
+        .{ .name = .Shell, .posts = &.{.seen}, .when = .shellWanted },
+    },
     .forms = &.{.{ .name = .Rename, .type = Nothing }},
     .views = &.{
         .{

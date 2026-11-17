@@ -48,15 +48,25 @@ pub const Why = struct {
     again: ?*const Why = null,
 };
 
+/// Takes every kind of message the simulator sends: a task it starts, and
+/// two sources, one of lines, two while `ok` holds and one while it doesn't,
+/// whose runs post what the world says, and an interval that starts a task
+/// while `ok` holds.
 pub const busy = struct {
     pub const machine: uim.Machine = .{
         .start = .to(.Home),
         .state = State,
+        .conditions = &.{.{ .name = .isOk, .reads = &.{.state(.ok)} }},
+        .holds = conditions,
         .other_errors = &.{.Sometimes},
         .core_errors = &.{.@"Form.Invalid"},
         .errors = &.{.{ .name = .any, .do = .to(.Err) }},
         .error_data = &.{.{ .name = .@"E.Slow", .type = Why }},
-        .notifications = &.{.{ .name = .watcher, .type = Watched }},
+        .notifications = &.{ .{ .name = .watcher, .type = Watched }, .{ .name = .seen, .type = At } },
+        .sources = &.{
+            .{ .name = .Lines, .posts = &.{.seen}, .request = At },
+            .{ .name = .Beat, .starts = &.{.Pulse}, .when = .isOk, .request = uim.Every },
+        },
         .forms = &.{.{ .name = .F, .type = FFields }},
         .views = &.{
             .{
@@ -121,6 +131,7 @@ pub const busy = struct {
         },
         .tasks = &.{
             .{ .name = .Tick, .op = .@"Op.Bg" },
+            .{ .name = .Pulse, .op = .@"Op.Bg" },
         },
     };
 
@@ -129,6 +140,17 @@ pub const busy = struct {
     const ViewParams = M.ViewParams;
     const Context = M.Context;
     const Payload = M.Payload;
+
+    pub const conditions = struct {
+        pub fn isOk(ok: bool) bool {
+            return ok;
+        }
+    };
+
+    /// The lines whose runs are on: two while `ok` holds, one while it doesn't.
+    pub fn lines(ok: bool) []const At {
+        return if (ok) &.{ .{ .line = 1 }, .{ .line = 2 } } else &.{.{ .line = 1 }};
+    }
 };
 
 pub const no_way_out = struct {

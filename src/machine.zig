@@ -1,7 +1,7 @@
 //! The tables a UI machine is compiled into: what the runtime, the C ABI and
 //! the simulator index. `Compiled` (compile.zig) builds them at compile time
 //! from a machine as its author writes it (def.zig), with the enums that name
-//! its views, routes, operations, actions, forms and tasks.
+//! its views, routes, operations, actions, forms, tasks and sources.
 //!
 //! The tables hold kinds, targets, modes and error routes, and are complete
 //! at compile time: nothing is built from them when a runtime is created. The
@@ -23,6 +23,7 @@ pub const Tables = struct {
     routes: []const Route,
     operations: []const Operation,
     tasks: []const Task,
+    sources: []const Source,
     /// Actions offered by every view with `global = true`.
     global: []const Action,
 };
@@ -107,6 +108,16 @@ pub const Operation = struct {
 pub const Task = struct {
     name: []const u8,
     operation: Index,
+};
+
+pub const Source = struct {
+    name: []const u8,
+    /// The kinds its runs post: values of the `NotificationKind` enum.
+    posts: []const Index = &.{},
+    /// The tasks its runs start: values of the `Task` enum.
+    starts: []const Index = &.{},
+    /// It has a type of request: it is on once per request the app core gives.
+    requested: bool = false,
 };
 
 pub const ErrorRoute = struct {

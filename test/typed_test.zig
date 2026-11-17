@@ -518,7 +518,16 @@ test "the header numbers views, operations, effects and enums as the machine doe
     try expectEqualStrings("linked", std.mem.span(h.t_notification_name(h.T_NOTIFICATION_linked)));
     try expectEqualStrings("items", std.mem.span(h.t_list_name(h.T_LIST_items)));
     try expect(h.t_view_name(99) == null);
-    try expect(h.t_task_name(0) == null); // the machine has no tasks
+    try expectEqualStrings("Refresh", std.mem.span(h.t_task_name(h.T_TASK_Refresh)));
+    try expectEqualStrings("Tick", std.mem.span(h.t_source_name(h.T_SOURCE_Tick)));
+    try expectEqual(@backingInt(g.Source.Tick), h.T_SOURCE_Tick);
+    try expect(h.t_source_name(2) == null);
+    // A kind a source posts has a function that posts it for a run, and none that notifies it.
+    try expect(@hasDecl(h, "t_post_changed") and !@hasDecl(h, "t_notify_changed"));
+    try expect(@hasDecl(h, "t_notify_moved") and !@hasDecl(h, "t_post_moved"));
+    try expect(@hasDecl(h, "t_post_task_Refresh") and @hasDecl(h, "t_run_Watch") and @hasDecl(h, "t_run_Tick"));
+    try expectEqual(@backingInt(abi.MessageKind.end_run), h.T_MESSAGE_END_RUN);
+    try expectEqual(@backingInt(uim.runtime.RejectedReason.wrong_source), h.T_REJECTED_WRONG_SOURCE);
     try expectEqual(.{ 0, 1 }, .{ h.T_Rename_name, h.T_Rename_keep });
     inline for (abi.function_names) |name| try expect(@hasDecl(h, "t_" ++ name));
 }
@@ -632,6 +641,18 @@ const Core = struct {
 
     pub fn onExternal(c: *Core, comptime kind: g.NotificationKind, data: g.NotificationOf(kind)) void {
         c.keep(data);
+    }
+
+    /// One folder, and an interval of a minute: the shell runs both.
+    pub fn sources(_: *const Core, _: Allocator, comptime source: g.Source) []const g.SourceRequestOf(source) {
+        return switch (source) {
+            .Watch => &.{.{ .path = "a" }},
+            .Tick => &.{.{ .milliseconds = 60_000 }},
+        };
+    }
+
+    pub fn onSourceEnded(c: *Core, comptime source: g.Source, _: g.SourceRequestOf(source), err: ?Rt.OpError) void {
+        c.last = uim.must(c.arena.dupe(u8, if (err) |e| @tagName(e.name) else "ended"));
     }
 
     pub fn edit(c: *Core, comptime form: g.Form, fields: g.FieldsOf(form)) void {
@@ -782,6 +803,26 @@ const Log = struct {
         log.add(&out, null);
     }
 
+    /// A run of a source of the shell's: `run <Source> on|off <id>`, and the path of a folder.
+    fn onRun(ctx: ?*anyopaque, run: [*c]const h.t_run) callconv(.c) void {
+        const log: *Log = @ptrCast(@alignCast(ctx.?));
+        defer h.t_release_run(run);
+        var out: Io.Writer.Allocating = .init(log.gpa);
+        const r: *const h.t_run = run;
+        out.writer.print("run {s} {s} {d}", .{
+            h.t_source_name(r.source_id),
+            if (r.on != 0) "on" else "off",
+            r.run_id,
+        }) catch @panic("out of memory");
+        if (@as(?*const h.t_Path, h.t_run_Watch(run))) |folder| {
+            out.writer.print(" path={s}", .{folder.path}) catch @panic("out of memory");
+        }
+        if (@as(?*const h.t_Every, h.t_run_Tick(run))) |every| {
+            out.writer.print(" every={d}", .{every.milliseconds}) catch @panic("out of memory");
+        }
+        log.add(&out, null);
+    }
+
     fn onEffect(ctx: ?*anyopaque, effect: [*c]const h.t_effect) callconv(.c) void {
         const log: *Log = @ptrCast(@alignCast(ctx.?));
         defer h.t_release_effect(effect);
@@ -866,6 +907,7 @@ fn describeEvent(w: *Io.Writer, event: *const h.t_event) Io.Writer.Error!void {
                 else
                     try w.writeAll("notify"),
                 h.T_MESSAGE_PROGRESS => try w.print("progress:{d}", .{r.id}),
+                h.T_MESSAGE_POST => try w.print("post:{d}", .{r.id}),
                 else => try w.print("message {d}", .{r.message}),
             }
             const reason: uim.runtime.RejectedReason = @fromBackingInt(r.reason);
@@ -958,7 +1000,7 @@ test "a session through the C header: structs in, structs out" {
     // The core's `Io` holds no environment: a child it starts sees none.
     if (created_with.?.child_sees) |seen| try expectEqualStrings("", seen);
 
-    h.t_start(core, Log.onEvent, Log.onEffect, &log);
+    h.t_start(core, Log.onEvent, Log.onEffect, null, &log);
     try expectEqualStrings("shown Home revision=1 blocking=- params=NULL model=null", try log.next());
 
     // A payload as a struct becomes the params of the view, as a struct. It
@@ -1233,6 +1275,46 @@ test "a session through the C header: structs in, structs out" {
     try expectEqualStrings("finished", try log.next());
 }
 
+test "a shell runs the sources without a route: it hears of each run and posts for it by its id" {
+    const gpa = std.testing.allocator;
+    var log: Log = .{ .gpa = gpa, .io = std.testing.io };
+    defer log.deinit();
+    const setup: h.t_settings = .{ .label = "runs", .has_limit = 0, .limit = 0 };
+    const core = h.t_create(&setup).?;
+    defer h.t_destroy(core);
+    h.t_start(core, Log.onEvent, Log.onEffect, Log.onRun, &log);
+    // The runs are turned on with the first view, each with its request as its struct.
+    try expectEqualStrings("run Watch on 1 path=a", try log.next());
+    try expectEqualStrings("run Tick on 2 every=60000", try log.next());
+    try expectEqualStrings("shown Home revision=1 blocking=- params=NULL model=null", try log.next());
+
+    // A kind the folder posts, with its data as a struct.
+    var b: h.t_Path = .{ .path = "b" };
+    h.t_post_changed(core, 1, &b);
+    try expectEqualStrings("shown Home revision=1 blocking=- params=NULL model={\"path\":\"b\"}", try log.next());
+    // The task the interval starts: its effect is the shell's too.
+    h.t_post_task_Refresh(core, 2);
+    try expectEqualStrings("effect Fs.Plain subject=NULL NULL", try log.next());
+    _ = try log.next();
+    h.t_resolve_Fs_Plain(core, log.request);
+    _ = try log.next();
+    // A kind its source doesn't post is refused, under the run's id.
+    h.t_post(core, 1, h.T_NOTIFICATION_moved, &b);
+    try expectEqualStrings("rejected post:1: wrong_source: Watch doesn't post moved", try log.next());
+    // The run ends by itself, with an error.
+    const gone: h.t_op_error = .{ .error_id = h.T_ERROR_Pick_Gone, .cause = "the folder is gone", .data = null };
+    h.t_end_run(core, 1, &gone);
+    try expectEqualStrings("shown Home revision=1 blocking=- params=NULL model=Pick.Gone", try log.next());
+    // It is off: what the shell posts for it is dropped.
+    h.t_post_changed(core, 1, &b);
+    h.t_notify_moved(core, &b);
+    try expectEqualStrings("shown Home revision=1 blocking=- params=NULL model={\"path\":\"b\"}", try log.next());
+    // Quitting turns every run off; the shell is told of those that were on.
+    h.t_send_quit(core, 1);
+    try expectEqualStrings("run Tick off 2 every=60000", try log.next());
+    try expectEqualStrings("finished", try log.next());
+}
+
 test "a shell reports the progress of its effect through the C header, as an executor does" {
     const gpa = std.testing.allocator;
     var log: Log = .{ .gpa = gpa, .io = std.testing.io };
@@ -1240,7 +1322,7 @@ test "a shell reports the progress of its effect through the C header, as an exe
     const setup: h.t_settings = .{ .label = "progress", .has_limit = 0, .limit = 0 };
     const core = h.t_create(&setup).?;
     defer h.t_destroy(core);
-    h.t_start(core, Log.onEvent, Log.onEffect, &log);
+    h.t_start(core, Log.onEvent, Log.onEffect, null, &log);
     try expectEqualStrings("shown Home revision=1 blocking=- params=NULL model=null", try log.next());
 
     h.t_send_copy(core, 1);
@@ -1326,7 +1408,7 @@ test "a view model, the items of a list, a notification and the fields of a form
     const setup: h.t_settings = .{ .label = "second", .has_limit = 0, .limit = 0 };
     const core = h.t_create(&setup).?;
     defer h.t_destroy(core);
-    h.t_start(core, Log.onEvent, Log.onEffect, &log);
+    h.t_start(core, Log.onEvent, Log.onEffect, null, &log);
     try expectEqualStrings("shown Home revision=1 blocking=- params=NULL model=null", try log.next());
 
     // A window of items, as structs one after another.
@@ -1417,7 +1499,7 @@ test "a tagged union through the C header: a field, the items of a list and a wh
     const setup: h.t_settings = .{ .label = "unions", .has_limit = 0, .limit = 0 };
     const core = h.t_create(&setup).?;
     defer h.t_destroy(core);
-    h.t_start(core, Log.onEvent, Log.onEffect, &log);
+    h.t_start(core, Log.onEvent, Log.onEffect, null, &log);
     try expectEqualStrings("shown Home revision=1 blocking=- params=NULL model=null", try log.next());
 
     // A shell sets the tag and the pointer of its case; one that holds itself points to
@@ -1542,7 +1624,7 @@ test "a shell effect fails as Internal when the shell passed no effect callback"
     const setup: h.t_settings = .{ .label = "no effects", .has_limit = 0, .limit = 0 };
     const core = h.t_create(&setup).?;
     defer h.t_destroy(core);
-    h.t_start(core, Log.onEvent, null, &log);
+    h.t_start(core, Log.onEvent, null, null, &log);
     try expectEqualStrings("shown Home revision=1 blocking=- params=NULL model=null", try log.next());
     var pick: h.t_Pick = std.mem.zeroes(h.t_Pick);
     pick.has_where = 1;
@@ -1581,7 +1663,7 @@ test "a message before start is dropped where it is sent, and nothing arrives fo
     h.t_cancel(core, 1);
     try expect(h.t_slice(core, 1, h.T_LIST_items, 0, 1) == null);
 
-    h.t_start(core, Log.onEvent, Log.onEffect, &log);
+    h.t_start(core, Log.onEvent, Log.onEffect, null, &log);
     try expectEqualStrings("shown Home revision=1 blocking=- params=NULL model=null", try log.next());
     // Messages are handled in order: had one of those been queued, its event would come first.
     h.t_notify_moved(core, &h.t_Path{ .path = "late.txt" });
@@ -1598,7 +1680,7 @@ test "an event the shell keeps outlives the core, until the shell releases it" {
     var keeper: Keeper = .{ .io = std.testing.io };
     const setup: h.t_settings = .{ .label = "kept", .has_limit = 0, .limit = 0 };
     const core = h.t_create(&setup).?;
-    h.t_start(core, Keeper.onEvent, null, &keeper);
+    h.t_start(core, Keeper.onEvent, null, null, &keeper);
     try keeper.got.waitTimeout(keeper.io, .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } });
     h.t_destroy(core);
     // The core is gone; the event holds nothing of it. The checking allocator of the

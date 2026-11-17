@@ -13,7 +13,8 @@
 //!    left out, `then` follows an operation, a view can be left, a
 //!    `requires` leads to a view, what a call keeps is a struct whose every
 //!    field has a default, an operation lists only effects the machine has,
-//!    and some operation lists every effect.
+//!    some operation lists every effect, and a source posts kinds the machine
+//!    declares and starts tasks it has, none of them another source's too.
 //! 2. Every view, route and operation can be reached from `start` or a task.
 //! 3. A detached operation doesn't continue with a blocking or detached one,
 //!    and its error routes don't close a view.
@@ -31,7 +32,8 @@
 //! `reaching` finds, by following targets the same way, which actions can
 //! lead to each operation. `appCore` says which hook an app core lacks for
 //! a machine, such as `step` for a machine with effects, and which reading
-//! hook takes a pointer it can write through.
+//! hook takes a pointer it can write through. `everySource` says what keeps
+//! `uim.host.every` from running a source.
 
 const std = @import("std");
 const def = @import("def.zig");
@@ -47,7 +49,8 @@ const step_answers = [_][]const u8{ "done", "fail" };
 /// null: the hooks `Runtime(M).App.of` needs. `state` always; `prepare` if an
 /// operation has a request type; `step` if the machine has effects;
 /// `viewModel` if a view has a view model type; `validate` if it has forms;
-/// and `subject` if an operation has a subject. A reading hook
+/// `subject` if an operation has a subject; and `sources` if a source has a
+/// type of request. A reading hook
 /// (`reading_hooks`) whose first parameter is a pointer it can write through
 /// is refused too.
 pub fn appCore(comptime T: type, comptime M: type) ?[]const u8 {
@@ -63,6 +66,9 @@ pub fn appCore(comptime T: type, comptime M: type) ?[]const u8 {
         return name ++ " has no `validate` hook for the machine's forms";
     if (!@hasDecl(T, "subject")) for (M.definition.operations) |o| {
         if (o.subject) return name ++ " has no `subject` hook for " ++ @tagName(o.name);
+    };
+    if (!@hasDecl(T, "sources")) for (M.definition.sources) |s| {
+        if (s.request != null) return name ++ " has no `sources` hook for the requests of " ++ @tagName(s.name);
     };
     for (reading_hooks) |hook| {
         if (!@hasDecl(T, hook)) continue;
@@ -80,7 +86,40 @@ pub fn appCore(comptime T: type, comptime M: type) ?[]const u8 {
 
 /// The hooks that only read the model. The runtime calls them on a
 /// `*const` app core, so they take `*const T` or `T` by value.
-const reading_hooks = [_][]const u8{ "state", "prepare", "viewModel", "validate", "doing", "slice", "subject" };
+const reading_hooks = [_][]const u8{
+    "state", "prepare", "viewModel", "validate", "doing", "slice", "subject", "sources",
+};
+
+/// What keeps `uim.host.every` from running the source `name` of the
+/// machine `d`, or null: its request is `def.Every`, and it posts one kind,
+/// whose data is nothing, or starts one task, and names nothing else.
+pub fn everySource(comptime d: def.Machine, comptime name: []const u8) ?[]const u8 {
+    const s = for (d.sources) |s| {
+        if (std.mem.eql(u8, @tagName(s.name), name)) break s;
+    } else return say("sources", "the machine has no source {s}", .{name});
+    const at = "sources." ++ name;
+    const every = "uim.host.every runs a source ";
+    if (s.request != def.Every) return say(at, every ++ "whose request is uim.Every, not {s}", .{
+        if (s.request) |R| @typeName(R) else "none",
+    });
+    if (s.posts.len + s.starts.len != 1) return say(
+        at,
+        every ++ "that posts one kind or starts one task, but it posts {d} and starts {d}",
+        .{ s.posts.len, s.starts.len },
+    );
+    if (s.posts.len == 1) {
+        const kind = @tagName(s.posts[0]);
+        const T = for (d.notifications) |n| {
+            if (std.mem.eql(u8, @tagName(n.name), kind)) break n.type;
+        } else return null; // `problem` refuses the kind
+        const nothing = T == void or (@typeInfo(T) == .@"struct" and @typeInfo(T).@"struct".field_names.len == 0);
+        if (!nothing) return say(at, every ++ "that posts a kind without data, but {s} carries a {s}", .{
+            kind,
+            @typeName(T),
+        });
+    }
+    return null;
+}
 
 /// Whether every case of the tagged union `U` is `void`.
 fn allVoid(comptime U: type) bool {
@@ -246,6 +285,7 @@ fn Checker(comptime compiled: Types) type {
             }
             if (unique("error_data", d.error_data)) |p| return p;
             if (unique("notifications", d.notifications)) |p| return p;
+            if (c.sources()) |p| return p;
             if (unique("forms", d.forms)) |p| return p;
             for (d.error_data) |e| if (contains(&own_errors, @tagName(e.name)))
                 return say(
@@ -330,6 +370,49 @@ fn Checker(comptime compiled: Types) type {
                 }
             }
             return effects(d);
+        }
+
+        /// A source is defined once, its condition reads only what a source
+        /// has, it posts kinds the machine declares and starts tasks it has,
+        /// each once, and no kind or task is another source's too.
+        fn sources(comptime c: Self) ?[]const u8 {
+            const d = c.d;
+            var names: []const []const u8 = &.{};
+            // What the sources before posted and started, and which source each is of.
+            var kinds: []const []const u8 = &.{};
+            var kinds_of: []const []const u8 = &.{};
+            var tasks: []const []const u8 = &.{};
+            var tasks_of: []const []const u8 = &.{};
+            for (d.sources) |s| {
+                const name = @tagName(s.name);
+                const at = "sources." ++ name;
+                if (contains(names, name)) return say(at, "the name is already defined", .{});
+                names = names ++ .{name};
+                if (c.condition(at, s.when, .source, null)) |p| return p;
+                for (s.posts) |kind| {
+                    const here = at ++ ".posts." ++ @tagName(kind);
+                    if (!contains(namesOf(d.notifications), @tagName(kind)))
+                        return say(here, "the machine declares no such notification", .{});
+                    if (indexOfName(kinds, @tagName(kind))) |i| return if (std.mem.eql(u8, kinds_of[i], name))
+                        say(here, "the kind is already listed", .{})
+                    else
+                        say(here, "the source {s} posts it too; a kind comes from one source", .{kinds_of[i]});
+                    kinds = kinds ++ .{@tagName(kind)};
+                    kinds_of = kinds_of ++ .{name};
+                }
+                for (s.starts) |task| {
+                    const here = at ++ ".starts." ++ @tagName(task);
+                    if (!contains(namesOf(d.tasks), @tagName(task)))
+                        return say(here, "the machine has no such task", .{});
+                    if (indexOfName(tasks, @tagName(task))) |i| return if (std.mem.eql(u8, tasks_of[i], name))
+                        say(here, "the task is already listed", .{})
+                    else
+                        say(here, "the source {s} starts it too; a task is started by one source", .{tasks_of[i]});
+                    tasks = tasks ++ .{@tagName(task)};
+                    tasks_of = tasks_of ++ .{name};
+                }
+            }
+            return null;
         }
 
         /// An effect is defined once, under a name `step` doesn't answer
@@ -430,8 +513,9 @@ fn Checker(comptime compiled: Types) type {
         }
 
         /// Where a condition stands: the `when` of a view's own action, of
-        /// a global action, a `requires`, a case of a route, a task's `when`.
-        const Place = enum { own, global, requires, route, task };
+        /// a global action, a `requires`, a case of a route, a task's or a
+        /// source's `when`.
+        const Place = enum { own, global, requires, route, task, source };
 
         /// The problem of the condition `name` at `place`, where the params
         /// of the top view are `Params` for a view's own action and its
@@ -454,8 +538,11 @@ fn Checker(comptime compiled: Types) type {
                 switch (r.of) {
                     .context, .payload, .@"error" => if (place != .route)
                         return say(at, "the condition \"{s}\" reads {s}, which only a route has", .{ n, what }),
-                    .param, .params => if (place == .task)
-                        return say(at, "the condition \"{s}\" reads {s}, which a task doesn't have", .{ n, what }),
+                    .param, .params => if (place == .task or place == .source) return say(
+                        at,
+                        "the condition \"{s}\" reads {s}, which a {t} doesn't have",
+                        .{ n, what, place },
+                    ),
                     else => {},
                 }
                 const T = P orelse continue;
@@ -994,8 +1081,12 @@ fn Bare(comptime F: type) type {
 }
 
 fn contains(comptime names: []const []const u8, comptime name: []const u8) bool {
-    for (names) |n| if (std.mem.eql(u8, n, name)) return true;
-    return false;
+    return indexOfName(names, name) != null;
+}
+
+fn indexOfName(comptime names: []const []const u8, comptime name: []const u8) ?usize {
+    for (names, 0..) |n, i| if (std.mem.eql(u8, n, name)) return i;
+    return null;
 }
 
 fn namesOf(comptime items: anytype) []const []const u8 {

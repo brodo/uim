@@ -3,8 +3,11 @@
 //! author writes it (def.zig):
 //!
 //! - `State`, and the enums `View`, `Route`, `Operation`, `Effect`, `Task`,
-//!   `Action`, `Form`, `NotificationKind` and `List`, whose values are the
-//!   indices of the tables
+//!   `Source`, `Action`, `Form`, `NotificationKind` and `List`, whose values
+//!   are the indices of the tables
+//! - `SourceRequest`, the request of a run of each source, and
+//!   `sourceOfKind` and `sourceOfTask`, the source whose runs post a kind or
+//!   start a task
 //! - `Context`, with a `?T` field for every param and payload field name
 //! - `Payload`, a union with a case for every type an action names as its
 //!   payload, and `none`
@@ -71,8 +74,10 @@ pub fn Compiled(comptime d: def.Machine) type {
         pub const Operation = EnumOf(namesOf(d.operations));
         /// The pieces of IO the operations ask for.
         pub const Effect = EnumOf(effect_names);
-        /// Background tasks the host can start.
+        /// Background tasks: a source starts one, or a driver with `start_task`.
         pub const Task = EnumOf(namesOf(d.tasks));
+        /// Where the messages come from that arrive without being asked for.
+        pub const Source = EnumOf(namesOf(d.sources));
         /// Every action name used in the machine: the global ones first.
         pub const Action = EnumOf(action_names);
         /// The forms `forms` declares.
@@ -166,6 +171,8 @@ pub fn Compiled(comptime d: def.Machine) type {
         pub const Fields = UnionOf(Form, form_names, typesOf(d.forms));
         /// A change from outside, with its data.
         pub const Notification = UnionOf(NotificationKind, namesOf(d.notifications), typesOf(d.notifications));
+        /// The request of a run of a source: `void` for a source without a type of request.
+        pub const SourceRequest = UnionOf(Source, namesOf(d.sources), fieldTypes("request", d.sources));
         /// An item of a list.
         pub const Item = UnionOf(List, list_names, list_items);
 
@@ -312,6 +319,42 @@ pub fn Compiled(comptime d: def.Machine) type {
         pub fn NotificationOf(comptime kind: NotificationKind) type {
             return @FieldType(Notification, @tagName(kind));
         }
+        pub fn SourceRequestOf(comptime source: Source) type {
+            return @FieldType(SourceRequest, @tagName(source));
+        }
+
+        /// The source whose runs post the kind `kind`, null for a kind that
+        /// arrives with `notify`.
+        pub fn sourceOfKind(kind: NotificationKind) ?Source {
+            if (comptime d.sources.len == 0 or d.notifications.len == 0) return null;
+            return sourceOf("posts", @backingInt(kind));
+        }
+
+        /// The source whose runs start the task `task`, null for a task that
+        /// starts with `start_task`.
+        pub fn sourceOfTask(task: Task) ?Source {
+            if (comptime d.sources.len == 0 or d.tasks.len == 0) return null;
+            return sourceOf("starts", @backingInt(task));
+        }
+
+        /// Does `source` name the kind `kind` among those it posts?
+        pub fn sourcePosts(source: Source, kind: NotificationKind) bool {
+            const of = sourceOfKind(kind) orelse return false;
+            return of == source;
+        }
+
+        /// Does `source` name the task `task` among those it starts?
+        pub fn sourceStarts(source: Source, task: Task) bool {
+            const of = sourceOfTask(task) orelse return false;
+            return of == source;
+        }
+
+        fn sourceOf(comptime field: []const u8, index: m.Index) ?Source {
+            for (machine.sources, 0..) |s, i| {
+                for (@field(s, field)) |named| if (named == index) return @fromBackingInt(@intCast(i));
+            }
+            return null;
+        }
         pub fn ItemOf(comptime list: List) type {
             return @FieldType(Item, @tagName(list));
         }
@@ -422,7 +465,7 @@ pub fn Compiled(comptime d: def.Machine) type {
         /// params and the view model of a view, the items of its lists, the
         /// payload of an action, the request, the result and the progress
         /// data of an effect, the subject, the data of an error and of a notification, the
-        /// fields of a form and the settings. The C ABI and the header ask each
+        /// fields of a form, the request of a source and the settings. The C ABI and the header ask each
         /// for a C layout (`cabi.requireLayouts`); the runtime and the
         /// simulator don't. The request of an operation stays in the core.
         pub const crossing: []const type = crossings.types;
@@ -432,8 +475,9 @@ pub fn Compiled(comptime d: def.Machine) type {
         /// `views.Home.params`, `views.Home.view_model`, `views.Home.lists.files`,
         /// `views.Home.actions.pick.payload`, `global.actions.pick.payload`,
         /// `effects.Load.request`, `.result` and `.progress`, `subject`,
-        /// `error_data.Failed`, `notifications.Saved`, `forms.Note` and
-        /// `settings`. The errors of `cabi.requireLayouts` start with it.
+        /// `error_data.Failed`, `notifications.Saved`, `forms.Note`,
+        /// `sources.Tick.request` and `settings`. The errors of
+        /// `cabi.requireLayouts` start with it.
         pub const crossing_at: []const []const u8 = crossings.ats;
 
         const crossings: Crossings = blk: {
@@ -460,6 +504,7 @@ pub fn Compiled(comptime d: def.Machine) type {
             for (d.error_data) |e| c = c.with(e.type, "error_data." ++ @tagName(e.name));
             for (d.notifications) |n| c = c.with(n.type, "notifications." ++ @tagName(n.name));
             for (d.forms) |f| c = c.with(f.type, "forms." ++ @tagName(f.name));
+            for (d.sources) |s| c = c.with(s.request, "sources." ++ @tagName(s.name) ++ ".request");
             c = c.with(d.settings, "settings");
             break :blk c;
         };
@@ -529,7 +574,7 @@ pub fn Compiled(comptime d: def.Machine) type {
 
         /// The machine's conditions, by where they stand, and what they read.
         ///
-        /// `when`, `requires`, `routeCase` and `taskWhen` say whether the
+        /// `when`, `requires`, `routeCase`, `taskWhen` and `sourceWhen` say whether the
         /// condition of a place holds, from `cx`, which has the fields the
         /// place may read: `state` (a `*const State`) and `view` (a `?View`)
         /// always; `params` (`ViewParams`) in a `when` and a `requires`; and
@@ -541,7 +586,7 @@ pub fn Compiled(comptime d: def.Machine) type {
         /// compile time wherever the view is known then, and so is one that
         /// holds there for no values of the few-valued variables it reads.
         ///
-        /// `reads`, `whenOf`, `requiresOf`, `caseOf` and `taskWhenOf` say
+        /// `reads`, `whenOf`, `requiresOf`, `caseOf`, `taskWhenOf` and `sourceWhenOf` say
         /// which condition stands where and which variables it reads,
         /// `canHold` whether an action's condition can hold in a view at
         /// all, and `valueOf` the value of a variable of the state.
@@ -615,6 +660,19 @@ pub fn Compiled(comptime d: def.Machine) type {
                 }
             }
 
+            /// The `when` of `source`.
+            pub fn sourceWhen(source: Source, cx: anytype) bool {
+                @setEvalBranchQuota(quota);
+                if (d.sources.len == 0) {
+                    return true;
+                } else {
+                    inline for (d.sources, 0..) |s, si| if (s.when) |name| {
+                        if (@backingInt(source) == si) return holds(name, .source, null, cx);
+                    };
+                    return true;
+                }
+            }
+
             /// Can the `when` of the action at `place` in `source`'s actions,
             /// or in the global actions if `source` is null, hold where
             /// `view` accepts the action? Not if it reads a param `view`
@@ -665,6 +723,11 @@ pub fn Compiled(comptime d: def.Machine) type {
                 return conditionOf(d.tasks[@backingInt(task)].when orelse return null);
             }
 
+            /// The condition of the `when` of `source`, null for a source without one.
+            pub fn sourceWhenOf(comptime source: Source) ?Condition {
+                return conditionOf(d.sources[@backingInt(source)].when orelse return null);
+            }
+
             /// What kind of variable `v` is: a value of the state, the view, a param, …
             pub fn kindOf(comptime v: Variable) def.Read.Of {
                 return variables[@backingInt(v)].of;
@@ -689,8 +752,8 @@ pub fn Compiled(comptime d: def.Machine) type {
 
             /// Where a condition stands: the `when` of a view's own action or
             /// of a global one, a `requires`, a case of a route, the `when`
-            /// of a task.
-            const Place = enum { own, global, requires, route, task };
+            /// of a task or of a source.
+            const Place = enum { own, global, requires, route, task, source };
 
             fn conditionOf(comptime name: def.Name) Condition {
                 return @field(Condition, @tagName(name));
@@ -797,7 +860,10 @@ pub fn Compiled(comptime d: def.Machine) type {
                 inline for (c.reads, types, 0..) |r, P, i| switch (r.of) {
                     .live => args[i] = if ((P orelse void) == State) cx.state.* else cx.state,
                     .state => args[i] = stateValue(@tagName(r.name.?), cx.state),
-                    .view => args[i] = if (view) |v| v else if (place == .task) cx.view.? else cx.view,
+                    .view => args[i] = if (view) |v| v else if (place == .task or place == .source)
+                        cx.view.?
+                    else
+                        cx.view,
                     .param => {
                         const value = if (place == .route)
                             @field(cx.context, @tagName(r.name.?))
@@ -998,9 +1064,17 @@ pub fn Compiled(comptime d: def.Machine) type {
                 .operation = indexOf(namesOf(d.operations), @tagName(t.op)) orelse
                     @compileError("tasks." ++ @tagName(t.name) ++ ": \"" ++ @tagName(t.op) ++ "\" is not an operation"),
             };
+            var sources: [d.sources.len]m.Source = undefined;
+            for (&sources, d.sources) |*out, s| out.* = .{
+                .name = @tagName(s.name),
+                .posts = indicesOf(namesOf(d.notifications), s.posts),
+                .starts = indicesOf(namesOf(d.tasks), s.starts),
+                .requested = s.request != null,
+            };
             const done_routes = routes;
             const done_operations = operations;
             const done_tasks = tasks;
+            const done_sources = sources;
             // What a view accepts is found on the tables without it.
             const base_views = views;
             const base: m.Tables = .{
@@ -1010,6 +1084,7 @@ pub fn Compiled(comptime d: def.Machine) type {
                 .routes = &done_routes,
                 .operations = &done_operations,
                 .tasks = &done_tasks,
+                .sources = &done_sources,
                 .global = actionsOf(d.global, "global"),
             };
             var global: [base.global.len]m.Accepted = undefined;
@@ -1065,6 +1140,16 @@ pub fn Compiled(comptime d: def.Machine) type {
             }
             const done = out;
             return &done;
+        }
+
+        /// The place of each of `named` among `names`. One that is not among them is left
+        /// out, which check.zig refuses.
+        fn indicesOf(comptime names: []const []const u8, comptime named: []const def.Name) []const m.Index {
+            var out: []const m.Index = &.{};
+            for (named) |name| if (indexOf(names, @tagName(name))) |index| {
+                out = out ++ .{index};
+            };
+            return out;
         }
 
         /// Fails the compilation where a constant of `c`, at `at`, names a param that no view and

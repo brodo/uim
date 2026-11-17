@@ -2,8 +2,9 @@
 //! field, ints of several widths, a list of structs, types that hold
 //! themselves, an enum with a text, a tagged union as a field, as the items of
 //! a list and as a whole value, the machine's texts, a form with a label per
-//! field, progress as a struct that two effects report and as an enum, and a
-//! view model type that three views have and one that a fourth has.
+//! field, progress as a struct that two effects report and as an enum, a
+//! view model type that three views have and one that a fourth has, and two
+//! sources of the shell's, one that posts and one that starts a task.
 
 const std = @import("std");
 const uim = @import("uim");
@@ -169,7 +170,14 @@ pub const machine: uim.Machine = .{
         .{ .name = .moved, .type = Path },
         .{ .name = .linked, .type = Chain },
         .{ .name = .drawn, .type = Shape },
+        .{ .name = .changed, .type = Path },
     },
+    // The shell's: a folder it watches per request, and an interval that starts a task.
+    .sources = &.{
+        .{ .name = .Watch, .posts = &.{.changed}, .request = Path },
+        .{ .name = .Tick, .starts = &.{.Refresh}, .request = uim.Every },
+    },
+    .tasks = &.{.{ .name = .Refresh, .op = .@"Op.Plain" }},
     .forms = &.{.{ .name = .Rename, .type = RenameFields }},
     .views = &.{
         .{

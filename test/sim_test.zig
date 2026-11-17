@@ -62,6 +62,12 @@ fn Core(comptime M: type) type {
             return .{ .ok = c.ok };
         }
 
+        /// The lines of `busy`, and an interval of a second.
+        pub fn sources(c: *const Self, _: Allocator, comptime source: M.Source) []const M.SourceRequestOf(source) {
+            if (comptime M.SourceRequestOf(source) == uim.Every) return &.{.{ .milliseconds = 1000 }};
+            return machines.busy.lines(c.ok);
+        }
+
         pub fn prepare(c: *const Self, _: Allocator, comptime op: M.Operation, _: Rt.Call(op)) Rt.Prepared(op) {
             if (c.bug == .crashes and op == .@"Op.Run") return .{ .fail = .{ .name = .Internal, .cause = "crashed" } };
             if (c.bug == .dice and dice.random().boolean()) return .{ .fail = .{ .name = .Sometimes } };
@@ -163,6 +169,18 @@ fn Core(comptime M: type) type {
             return .{ .watcher = .{} };
         }
 
+        /// A run of a line sees its line.
+        pub fn post(
+            _: *Self,
+            _: Allocator,
+            comptime source: M.Source,
+            request: M.SourceRequestOf(source),
+            _: std.Random,
+        ) !?S.Posted {
+            if (comptime M.SourceRequestOf(source) != machines.At) return null;
+            return .{ .notification = @unionInit(M.Notification, "seen", request) };
+        }
+
         pub fn check(c: *Self, _: *const S.Simulator, shown: *const Rt.Shown, problems: *sim.Problems) !void {
             if (c.never_in_dialog and shown.view == .Dlg) try problems.add("a dialog is open", .{});
             if (c.always_ok and !c.ok) try problems.add("ok is off", .{});
@@ -245,6 +263,31 @@ test "every kind of message is sent" {
     try expectEqual(@typeInfo(Busy.Step).@"union".field_names.len, seen.count());
     try expect(core.picked != 0);
     try expect(core.progress != 0);
+}
+
+test "an exploration posts for the runs that are on, and reaches each source turned on, off and on twice" {
+    const mk: Maker(busy) = .{};
+    const found = try Busy.explore(gpa, &mk, 1, .{ .rounds = 200, .messages = 40 });
+    defer found.deinit();
+    if (found.violation) |v| {
+        std.debug.print("{f}\n", .{v});
+        return error.TestUnexpectedViolation;
+    }
+    // The world says what a run of a line posts; the interval starts its task by itself.
+    for ([_]Busy.Point{
+        .{ .source_on = .Lines },
+        .{ .source_off = .Lines },
+        .{ .source_twice = .Lines },
+        .{ .source_on = .Beat },
+        .{ .source_off = .Beat },
+        .{ .notification = .seen },
+        .{ .task = .Pulse },
+    }) |p| {
+        if (!found.coverage.has(p)) std.debug.print("not reached: {f}\n", .{p});
+        try expect(found.coverage.has(p));
+    }
+    // The app core gives one interval: the interval is never on twice.
+    try expect(!found.coverage.has(.{ .source_twice = .Beat }));
 }
 
 test "a union in a payload is a case the simulator chooses, with a value it makes" {

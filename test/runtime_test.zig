@@ -1643,7 +1643,7 @@ test "the host, the C ABI and the simulator run a machine with nothing but views
     inline for (uim.abi.function_names) |name| _ = &@field(C, name);
     var seen: Seen = .{ .io = std.testing.io };
     const core = C.create(null).?;
-    C.start(core, Seen.onEvent, null, &seen);
+    C.start(core, Seen.onEvent, null, null, &seen);
     C.send(core, 1, @backingInt(rt_bare.Action.open), null);
     C.send(core, 2, @backingInt(rt_bare.Action.close), null);
     C.edit(core, 3, 0, null); // it has no form, no notification and no list: each id is out of range

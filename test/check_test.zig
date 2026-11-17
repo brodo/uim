@@ -754,3 +754,110 @@ pub const Optional = struct {
         return null;
     }
 };
+
+// ---- sources ----
+
+const Nothing = struct {};
+
+/// A machine whose task `Tick` runs `Op.Bg`, with the notifications `tick` and `tock`, and `sources`.
+fn withSources(comptime sources: []const uim.def.Source) Machine {
+    comptime var machine = machineOf(&.{home(&.{close_quit})}, &.{.{ .name = .@"Op.Bg", .then = .stay }});
+    machine.tasks = comptime &.{ .{ .name = .Tick, .op = .@"Op.Bg" }, .{ .name = .Tock, .op = .@"Op.Bg" } };
+    machine.notifications = comptime &.{ .{ .name = .tick, .type = Nothing }, .{ .name = .tock, .type = Id } };
+    machine.sources = sources;
+    return machine;
+}
+
+const close_quit: Action = .{ .name = .quit, .do = .quit };
+
+test "a source posts kinds the machine declares and starts tasks it has, none of them another source's" {
+    try expectFine(withSources(&.{
+        .{ .name = .Clock, .posts = &.{.tick}, .starts = &.{.Tick}, .when = .ok, .request = uim.Every },
+        .{ .name = .Other, .posts = &.{.tock}, .starts = &.{.Tock} },
+    }));
+    try expectProblem(
+        withSources(&.{.{ .name = .Clock, .posts = &.{.chime} }}),
+        "sources.Clock.posts.chime: the machine declares no such notification",
+    );
+    try expectProblem(
+        withSources(&.{.{ .name = .Clock, .starts = &.{.Ring} }}),
+        "sources.Clock.starts.Ring: the machine has no such task",
+    );
+    try expectProblem(
+        withSources(&.{ .{ .name = .Clock, .posts = &.{.tick} }, .{ .name = .Other, .posts = &.{.tick} } }),
+        "sources.Other.posts.tick: the source Clock posts it too; a kind comes from one source",
+    );
+    try expectProblem(
+        withSources(&.{ .{ .name = .Clock, .starts = &.{.Tick} }, .{ .name = .Other, .starts = &.{.Tick} } }),
+        "sources.Other.starts.Tick: the source Clock starts it too; a task is started by one source",
+    );
+    try expectProblem(
+        withSources(&.{.{ .name = .Clock, .posts = &.{ .tick, .tick } }}),
+        "sources.Clock.posts.tick: the kind is already listed",
+    );
+    try expectProblem(
+        withSources(&.{ .{ .name = .Clock }, .{ .name = .Clock } }),
+        "sources.Clock: the name is already defined",
+    );
+    try expectProblem(
+        withSources(&.{.{ .name = .Clock, .when = .never }}),
+        "sources.Clock: the conditions have no \"never\"",
+    );
+    comptime var reading = withSources(&.{.{ .name = .Clock, .when = .path }});
+    reading.views = comptime &.{ home(&.{.{ .name = .open, .do = .to(.Item), .payload = Id }}), item };
+    try expectProblem(
+        withCondition(reading, .{ .name = .path, .reads = &.{.param(.id)} }, functions),
+        "sources.Clock: the condition \"path\" reads the param id, which a source doesn't have",
+    );
+}
+
+test "a source with a type of request needs the app core's `sources` hook" {
+    const M = uim.Compiled(withSources(&.{.{ .name = .Clock, .posts = &.{.tick}, .request = uim.Every }}));
+    const Plain = struct {
+        pub fn state() void {}
+    };
+    const Giving = struct {
+        pub fn state() void {}
+        pub fn sources() void {}
+    };
+    try std.testing.expectEqualStrings(
+        @typeName(Plain) ++ " has no `sources` hook for the requests of Clock",
+        comptime uim.check.appCore(Plain, M).?,
+    );
+    try std.testing.expectEqual(null, comptime uim.check.appCore(Giving, M));
+    // One without a type of request is on once while its condition holds: no hook gives its requests.
+    try std.testing.expectEqual(null, comptime uim.check.appCore(Plain, uim.Compiled(withSources(&.{.{
+        .name = .Clock,
+        .posts = &.{.tick},
+    }}))));
+}
+
+test "`uim.host.every` runs a source with an interval that posts one kind without data or starts one task" {
+    const every = uim.check.everySource;
+    try std.testing.expectEqual(null, comptime every(withSources(&.{
+        .{ .name = .Clock, .posts = &.{.tick}, .request = uim.Every },
+    }), "Clock"));
+    try std.testing.expectEqual(null, comptime every(withSources(&.{
+        .{ .name = .Clock, .starts = &.{.Tick}, .request = uim.Every },
+    }), "Clock"));
+    try std.testing.expectEqualStrings(
+        "sources.Clock: uim.host.every runs a source that posts one kind or starts one task, " ++
+            "but it posts 1 and starts 1",
+        comptime every(withSources(&.{
+            .{ .name = .Clock, .posts = &.{.tick}, .starts = &.{.Tick}, .request = uim.Every },
+        }), "Clock").?,
+    );
+    try std.testing.expectEqualStrings(
+        "sources.Clock: uim.host.every runs a source whose request is uim.Every, not check_test.Id",
+        comptime every(withSources(&.{.{ .name = .Clock, .posts = &.{.tick}, .request = Id }}), "Clock").?,
+    );
+    try std.testing.expectEqualStrings(
+        "sources.Clock: uim.host.every runs a source whose request is uim.Every, not none",
+        comptime every(withSources(&.{.{ .name = .Clock, .posts = &.{.tick} }}), "Clock").?,
+    );
+    try std.testing.expectEqualStrings(
+        "sources.Clock: uim.host.every runs a source that posts a kind without data, but tock carries a " ++
+            "check_test.Id",
+        comptime every(withSources(&.{.{ .name = .Clock, .posts = &.{.tock}, .request = uim.Every }}), "Clock").?,
+    );
+}

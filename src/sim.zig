@@ -2,11 +2,13 @@
 //!
 //! A `Simulator` drives a `Runtime(M)` with random messages: user actions
 //! with generated payloads, form edits, results and failures of effects in
-//! any order, progress, cancelling, tasks and changes from outside. It acts
-//! as the host: it runs each effect a call asks for through the project's
-//! `World`, which answers effects, and keeps some of them in flight, so any
-//! step of a call can fail, be held, or have the world change before the
-//! next. After every message it checks invariants:
+//! any order, progress, cancelling, tasks, changes from outside and what the
+//! runs of the sources that are on post. It acts as the host: it runs each
+//! effect a call asks for through the project's `World`, which answers
+//! effects, and keeps some of them in flight, so any step of a call can fail,
+//! be held, or have the world change before the next; the world says what a
+//! run posts, and an interval posts by itself when the simulator says it is
+//! due. After every message it checks invariants:
 //!
 //! - generic ones that hold for every machine (`Simulator.generic`),
 //! - and the project's own, in `World.check`, which may read the live state
@@ -45,7 +47,8 @@
 //! (`M.conditions.canHold`), a case of a route or its
 //! `otherwise` taken, an effect asked for and ended either way, a call of an
 //! operation ended, an error route taken, a task started, a notification
-//! sent, a form valid. The runtime's `probe` tells it the routes, the error
+//! sent, a form valid, a run of a source turned on and off, and a source with
+//! a type of request on twice. The runtime's `probe` tells it the routes, the error
 //! routes and the calls that ended. The steps up to the message that first
 //! reached a point are its prefix; so are those up to the message after which
 //! an action never sent in a view was first available, there or in any view,
@@ -76,6 +79,7 @@ const m = @import("machine.zig");
 const typed = @import("typed.zig");
 const rt_mod = @import("runtime.zig");
 const compile = @import("compile.zig");
+const checks = @import("check.zig");
 const RejectedReason = rt_mod.RejectedReason;
 
 /// Errors of the simulator's public functions: it ran out of memory for its
@@ -122,7 +126,7 @@ const edit_tries = 4;
 /// A form value longer than a field usually takes.
 const long_text = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
 
-const Choice = enum { send, edit, misuse, finish, fail, progress, cancel, task, notify };
+const Choice = enum { send, edit, misuse, finish, fail, progress, cancel, task, notify, post };
 
 /// Mixed into a simulator's seed for the generator of its times.
 const clock_salt: u64 = 0x7469_6d65_7469_6d65;
@@ -175,8 +179,40 @@ pub fn Simulation(comptime M: type) type {
         // value of their types, so no step holds one.
         const has_operations = tables.operations.len != 0;
         const has_effects = @typeInfo(M.Effect).@"enum".field_names.len != 0;
-        const has_tasks = tables.tasks.len != 0;
+        const has_tasks = free_tasks.len != 0;
         const has_forms = @typeInfo(M.Form).@"enum".field_names.len != 0;
+        const has_sources = tables.sources.len != 0;
+
+        /// The tasks no source starts: those a `start_task` starts.
+        const free_tasks: []const M.Task = blk: {
+            var out: []const M.Task = &.{};
+            for (tables.tasks, 0..) |_, i| {
+                const task: M.Task = @fromBackingInt(i);
+                if (M.sourceOfTask(task) == null) out = out ++ .{task};
+            }
+            break :blk out;
+        };
+
+        /// What a run of a source posts: a notification, or a task to start.
+        pub const Posted = union(enum) {
+            notification: M.Notification,
+            task: M.Task,
+        };
+
+        /// What a run of `source` posts each time an interval is due, if
+        /// `uim.host.every` runs it: the one kind it posts, without data, or
+        /// the one task it starts. Null for a source whose runs the world
+        /// says what they post.
+        fn intervalOf(comptime source: M.Source) ?Posted {
+            if (comptime checks.everySource(M.definition, @tagName(source)) != null) return null;
+            const s = M.definition.sources[@backingInt(source)];
+            if (s.posts.len == 1) {
+                const kind = @field(M.NotificationKind, @tagName(s.posts[0]));
+                const nothing = typed.blank(M.NotificationOf(kind));
+                return .{ .notification = @unionInit(M.Notification, @tagName(kind), nothing) };
+            }
+            return .{ .task = @field(M.Task, @tagName(s.starts[0])) };
+        }
 
         /// A held effect, named by the operation of its call and its place
         /// among the effects held for calls of that operation, oldest first.
@@ -205,6 +241,10 @@ pub fn Simulation(comptime M: type) type {
             /// so a replayed change may differ from the recorded one when the
             /// world does.
             notify: u64,
+            /// A run of a source that is on posts: the run at `k` among those
+            /// of `source` that are on, oldest first. The seed drives the
+            /// world's `post`; an interval posts what it posts.
+            post: Maybe(struct { source: M.Source, k: usize, seed: u64 }, has_sources),
         };
 
         /// A step with the decisions made while it ran: for each effect the
@@ -249,6 +289,13 @@ pub fn Simulation(comptime M: type) type {
             notification: M.NotificationKind,
             /// The form was valid while its view was the top one.
             valid: M.Form,
+            /// A run of the source was turned on.
+            source_on: M.Source,
+            /// A run of the source was turned off.
+            source_off: M.Source,
+            /// Two runs of the source were on at once. A source without a
+            /// type of request has no such point: it is on at most once.
+            source_twice: M.Source,
 
             /// The point as a Zig literal, the way a test lists it.
             pub fn format(p: Point, w: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -278,6 +325,9 @@ pub fn Simulation(comptime M: type) type {
                     .task => |t| try w.print(".{{ .task = .{f} }}", .{id(t)}),
                     .notification => |k| try w.print(".{{ .notification = .{f} }}", .{id(k)}),
                     .valid => |f| try w.print(".{{ .valid = .{f} }}", .{id(f)}),
+                    .source_on => |s| try w.print(".{{ .source_on = .{f} }}", .{id(s)}),
+                    .source_off => |s| try w.print(".{{ .source_off = .{f} }}", .{id(s)}),
+                    .source_twice => |s| try w.print(".{{ .source_twice = .{f} }}", .{id(s)}),
                 }
             }
 
@@ -300,7 +350,27 @@ pub fn Simulation(comptime M: type) type {
             task: usize,
             notification: usize,
             valid: usize,
+            source_on: usize,
+            source_off: usize,
+            source_twice: usize,
             len: usize,
+        };
+
+        /// The sources that can be on twice at once, those with a type of
+        /// request: the place of each among them, null for one without.
+        const twice_places: [tables.sources.len]?usize = blk: {
+            var out: [tables.sources.len]?usize = @splat(null);
+            var n: usize = 0;
+            for (tables.sources, &out) |s, *place| if (s.requested) {
+                place.* = n;
+                n += 1;
+            };
+            break :blk out;
+        };
+        const twice_count = blk: {
+            var n: usize = 0;
+            for (tables.sources) |s| n += @intFromBool(s.requested);
+            break :blk n;
         };
 
         const form_count = @typeInfo(M.Form).@"enum".field_names.len;
@@ -385,6 +455,12 @@ pub fn Simulation(comptime M: type) type {
             at += notification_count;
             l.valid = at;
             at += form_count;
+            l.source_on = at;
+            at += tables.sources.len;
+            l.source_off = at;
+            at += tables.sources.len;
+            l.source_twice = at;
+            at += twice_count;
             l.len = at;
             break :blk l;
         };
@@ -394,7 +470,8 @@ pub fn Simulation(comptime M: type) type {
         /// (`offered`), the cases and the `otherwise` of each route, each
         /// effect asked for and ended either way, each operation ended and
         /// each error route it can take, each of the machine's error routes,
-        /// the tasks, the kinds of notification and each form valid.
+        /// the tasks, the kinds of notification, each form valid, each source
+        /// turned on and off, and each with a type of request on twice.
         pub const points: [layout.len]Point = blk: {
             @setEvalBranchQuota(1_000_000);
             var out: [layout.len]Point = undefined;
@@ -427,6 +504,11 @@ pub fn Simulation(comptime M: type) type {
             for (0..tables.tasks.len) |i| out[layout.task + i] = .{ .task = @fromBackingInt(i) };
             for (0..notification_count) |i| out[layout.notification + i] = .{ .notification = @fromBackingInt(i) };
             for (0..form_count) |i| out[layout.valid + i] = .{ .valid = @fromBackingInt(i) };
+            for (0..tables.sources.len) |i| {
+                out[layout.source_on + i] = .{ .source_on = @fromBackingInt(i) };
+                out[layout.source_off + i] = .{ .source_off = @fromBackingInt(i) };
+                if (twice_places[i]) |k| out[layout.source_twice + k] = .{ .source_twice = @fromBackingInt(i) };
+            }
             break :blk out;
         };
 
@@ -606,6 +688,12 @@ pub fn Simulation(comptime M: type) type {
                 .task => |t| return layout.task + @backingInt(t),
                 .notification => |k| return layout.notification + @backingInt(k),
                 .valid => |f| return layout.valid + @backingInt(f),
+                .source_on => |s| return layout.source_on + @backingInt(s),
+                .source_off => |s| return layout.source_off + @backingInt(s),
+                .source_twice => |s| {
+                    if (comptime !has_sources) unreachable;
+                    return layout.source_twice + (twice_places[@backingInt(s)] orelse return null);
+                },
             }
         }
 
@@ -617,6 +705,9 @@ pub fn Simulation(comptime M: type) type {
                 .op_error => |x| .{ .op_error = .{ .op = x.op, .@"error" = ownError(x.op, x.route) } },
                 .machine_error => |x| .{ .machine_error = machineError(x.route) },
                 .ended => |o| .{ .ended = o },
+                .source_on => |s| .{ .source_on = s },
+                .source_off => |s| .{ .source_off = s },
+                .source_twice => |s| .{ .source_twice = s },
             };
         }
 
@@ -679,7 +770,8 @@ pub fn Simulation(comptime M: type) type {
 
         /// What the simulator needs to know about a project: its executor,
         /// the values a user could pick, the seed of what it does at random,
-        /// how the world changes from outside, and the project's own invariants. Build one with `World.of(&impl)`.
+        /// how the world changes from outside, what a run of a source posts, and the project's own
+        /// invariants. Build one with `World.of(&impl)`.
         /// These hooks may fail, unlike those of the app core: an error other
         /// than `OutOfMemory` is a violation, except in `execute`, where it
         /// is the error `Internal` of the request.
@@ -694,6 +786,7 @@ pub fn Simulation(comptime M: type) type {
                 disturb: *const fn (Allocator, *anyopaque, std.Random) anyerror!?M.Notification,
                 fail: *const fn (Allocator, *anyopaque, *const Request, M.Error) anyerror!?OpError,
                 check: *const fn (*anyopaque, *const Simulator, *const Shown, *Problems) anyerror!void,
+                post: *const fn (Allocator, *anyopaque, Rt.Run, std.Random) anyerror!?Posted,
             };
 
             /// Wraps a pointer to an implementation. Each hook about an
@@ -729,6 +822,11 @@ pub fn Simulation(comptime M: type) type {
             ///   world's. Default: null.
             /// - `check(sim, shown, problems) !void`: the project's invariants. `sim.quiet()` is
             ///   true when no request is in flight, and `sim.now()` is the time of the message.
+            /// - `post(arena, comptime source, request: M.SourceRequestOf(source), random)
+            ///   !?Posted`: what a run of the source that is on posts now, a notification of a
+            ///   kind its source names or one of its tasks, or null for nothing. `random` is the
+            ///   step's own. A source `uim.host.every` can run posts its one kind or task without
+            ///   asking. Default: null.
             pub fn of(impl: anytype) World {
                 const T = @typeInfo(@TypeOf(impl)).pointer.child;
                 comptime {
@@ -800,6 +898,12 @@ pub fn Simulation(comptime M: type) type {
                     ) anyerror!void {
                         if (@hasDecl(T, "check")) return self(p).check(sim, shown, problems);
                     }
+                    fn post(a: Allocator, p: *anyopaque, run: Rt.Run, random: std.Random) anyerror!?Posted {
+                        if (comptime !has_sources or !@hasDecl(T, "post")) return null;
+                        switch (run.request) {
+                            inline else => |request, source| return self(p).post(a, source, request, random),
+                        }
+                    }
                     const vtable: VTable = .{
                         .execute = execute,
                         .candidates = candidates,
@@ -807,6 +911,7 @@ pub fn Simulation(comptime M: type) type {
                         .disturb = disturb,
                         .fail = fail,
                         .check = check,
+                        .post = post,
                     };
                 };
                 return .{ .ptr = impl, .vtable = &Wrap.vtable };
@@ -1167,6 +1272,7 @@ pub fn Simulation(comptime M: type) type {
                 const to_fill: u32 = @intFromBool(try sim.editMissing());
                 const unsent: u32 = @intFromBool(to_fill == 0 and try sim.unsentAvailable());
                 const to_fail: u32 = @intFromBool(sim.heldUnfailed() != null);
+                const runs_on: u32 = @intFromBool(has_sources and sim.rt.runs.items.len != 0);
                 var out: [@typeInfo(Choice).@"enum".field_names.len]u32 = undefined;
                 for (&out, 0..) |*w, i| w.* = switch (@as(Choice, @fromBackingInt(@intCast(i)))) {
                     .send => 10 + 30 * unsent,
@@ -1178,6 +1284,7 @@ pub fn Simulation(comptime M: type) type {
                     .cancel => in_flight,
                     .task => @intFromBool(has_tasks),
                     .notify => 2,
+                    .post => runs_on,
                 };
                 return out;
             }
@@ -1206,9 +1313,18 @@ pub fn Simulation(comptime M: type) type {
                     },
                     .task => {
                         if (comptime !has_tasks) return false;
-                        return sim.task(@fromBackingInt(@intCast(r.uintLessThan(m.Index, @intCast(tables.tasks.len)))));
+                        return sim.task(free_tasks[r.uintLessThan(usize, free_tasks.len)]);
                     },
                     .notify => return sim.notify(r.int(u32)),
+                    .post => {
+                        if (comptime !has_sources) return false;
+                        const runs = sim.rt.runsOn(sim.scratch.allocator());
+                        if (runs.len == 0) return false;
+                        const at = r.uintLessThan(usize, runs.len);
+                        var k: usize = 0;
+                        for (runs[0..at]) |before| k += @intFromBool(before.source == runs[at].source);
+                        return sim.post(runs[at].source, k, r.int(u64));
+                    },
                 }
             }
 
@@ -1552,6 +1668,7 @@ pub fn Simulation(comptime M: type) type {
                     .cancel => |ref| sim.cancel(ref),
                     .task => |t| if (has_tasks) sim.task(t) else false,
                     .notify => |seed| sim.notify(seed),
+                    .post => |p| if (has_sources) sim.post(p.source, p.k, p.seed) else false,
                 };
             }
 
@@ -1770,6 +1887,58 @@ pub fn Simulation(comptime M: type) type {
                 return true;
             }
 
+            /// The run at `k` among the runs of `source` that are on posts
+            /// what the world says, or what its interval posts. Nothing for
+            /// a run that is off.
+            fn post(sim: *Simulator, source: M.Source, k: usize, seed: u64) Err!bool {
+                if (comptime !has_sources) unreachable;
+                const a = sim.scratch.allocator();
+                var at: usize = 0;
+                const on = for (sim.rt.runsOn(a)) |of| {
+                    if (of.source != source) continue;
+                    if (at == k) break of;
+                    at += 1;
+                } else return false;
+                const posted: Posted = switch (source) {
+                    inline else => |s| intervalOf(s),
+                } orelse blk: {
+                    var prng: std.Random.DefaultPrng = .init(seed);
+                    const said = sim.world.vtable.post(a, sim.world.ptr, on, prng.random()) catch |e|
+                        return sim.hookFailed("post", e);
+                    break :blk said orelse return false;
+                };
+                try sim.begin(.{ .post = .{ .source = source, .k = k, .seed = seed } });
+                switch (posted) {
+                    .notification => |notification| {
+                        const kind = std.meta.activeTag(notification);
+                        const ev = try sim.drive(sim.rt.post(on.id, notification));
+                        const reason = try whyRejected(a, ev);
+                        if (reason == null) sim.reach(.{ .notification = kind });
+                        try sim.did(try a.print("post {t} #{d} {t}", .{ source, on.id, kind }), ev, true);
+                        if (reason) |why|
+                            return sim.violate("{t} posted {t} for a run that is on, but it was rejected: {s}", .{
+                                source,
+                                kind,
+                                why,
+                            });
+                    },
+                    .task => |started| {
+                        const ev = try sim.drive(sim.rt.postTask(on.id, started));
+                        const refused = ev == .rejected and switch (ev.rejected.reason) {
+                            // A task that can't start now doesn't.
+                            .busy, .not_available, .already_running => false,
+                            else => true,
+                        };
+                        const reason = try whyRejected(a, ev);
+                        if (ev != .rejected) sim.reach(.{ .task = started });
+                        try sim.did(try a.print("post {t} #{d} task {t}", .{ source, on.id, started }), ev, true);
+                        const refusal = "{t} started {t} for a run that is on, but it was rejected: {s}";
+                        if (refused) return sim.violate(refusal, .{ source, started, reason.? });
+                    },
+                }
+                return true;
+            }
+
             // ---- values from types ----
 
             /// What the world says a user could pick for the field `name` at
@@ -1897,6 +2066,9 @@ pub fn Simulation(comptime M: type) type {
 
             /// A message was sent and `ev` is what the runtime made of it.
             fn did(sim: *Simulator, what: []const u8, ev: Event, check_after: bool) Err!void {
+                // The simulator reads the runs that are on from the runtime: what it turned on and off
+                // is taken, as a host takes it, and reaches points through the probe.
+                _ = sim.rt.takeSources();
                 const a = sim.record.allocator();
                 try sim.log.append(a, try a.dupe(u8, what));
                 sim.finished = ev == .finished;

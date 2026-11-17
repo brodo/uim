@@ -51,6 +51,18 @@ const Busy = struct {
         return .{ .ok = c.ok };
     }
 
+    /// The lines of the machine, and an interval of a second.
+    pub fn sources(c: *const Busy, _: Allocator, comptime source: M.Source) []const M.SourceRequestOf(source) {
+        return switch (source) {
+            .Lines => machines.busy.lines(c.ok),
+            .Beat => &.{.{ .milliseconds = 1000 }},
+        };
+    }
+
+    pub fn onSourceEnded(c: *Busy, comptime source: M.Source, _: M.SourceRequestOf(source), err: ?Rt.OpError) void {
+        c.note("{t} ended {s}", .{ source, if (err) |e| @tagName(e.name) else "-" });
+    }
+
     pub fn step(c: *Busy, _: Allocator, comptime op: M.Operation, call: Rt.StepCall(op), last: ?M.Last(op)) M.Next(op) {
         const effects = comptime uim.compile.tagNames(M.EffectOf(op));
         const l = last orelse {
@@ -109,6 +121,20 @@ const Busy = struct {
 
     pub fn disturb(_: *Busy, _: Allocator, _: std.Random) !?M.Notification {
         return .{ .watcher = .{} };
+    }
+
+    /// A run of a line sees its line.
+    pub fn post(
+        _: *Busy,
+        _: Allocator,
+        comptime source: M.Source,
+        request: M.SourceRequestOf(source),
+        _: std.Random,
+    ) !?S.Posted {
+        return switch (source) {
+            .Lines => .{ .notification = .{ .seen = request } },
+            .Beat => null,
+        };
     }
 };
 
@@ -174,9 +200,11 @@ test "a replayed session of every kind of message reaches the state and the view
         try expectSame(original, copy);
     }
     // The simulator sends every kind of message but a refusal, which a driver
-    // sends for a message it could not read.
+    // sends for a message it could not read, and the end of a run, which a
+    // runner tells of (below).
     var all: std.EnumSet(Kind) = .full;
     all.remove(.refuse);
+    all.remove(.end_run);
     try expect(kinds.supersetOf(all));
 }
 
@@ -273,6 +301,53 @@ test "a log holds the messages refused, and the data of each, as JSON" {
     try expectEqual(log.inputs.items.len, count);
     try std.testing.expectEqualSlices(usize, &.{ 0, 7, 9 }, refused.items);
     try expectSame(original, each);
+}
+
+test "a log holds what each run posted, under its id, and how it ended, and a replay runs no source" {
+    const original = Busy.create();
+    defer original.destroy();
+    var log: Busy.Log = .init(gpa);
+    defer log.deinit();
+    const rt = original.runtime;
+    rt.recorder = log.recorder();
+    _ = rt.start();
+    // The two lines, then the interval: `ok` holds.
+    const on = rt.takeSources();
+    try expectEqual(3, on.len);
+    const one = on[0].on.id;
+    const two = on[1].on.id;
+    const beat = on[2].on.id;
+    _ = rt.post(one, .{ .seen = .{ .line = 1 } });
+    _ = rt.postTask(beat, .Pulse);
+    _ = rt.resolve(rt.takeStarted()[0].call.id, .{ .result = .Bg });
+    _ = rt.endRun(two, .{ .name = .Sometimes, .cause = "gone" });
+    // Off: refused, and recorded.
+    try expectEqual(.run_off, rt.post(two, .{ .seen = .{ .line = 2 } }).rejected.reason);
+    rt.recorder = null;
+
+    const text = textOf(log);
+    defer gpa.free(text);
+    for ([_][]const u8{
+        "{\"post\":{\"run\":1,\"notification\":{\"seen\":{\"line\":1}}}},",
+        "{\"post_task\":{\"run\":3,\"task\":\"Pulse\"}},",
+        "{\"end_run\":{\"run\":2,\"error\":{\"name\":\"Sometimes\",\"cause\":\"gone\",\"data\":null}}},",
+        "{\"post\":{\"run\":2,\"notification\":{\"seen\":{\"line\":2}}}}",
+    }) |line| if (std.mem.indexOf(u8, text, line) == null) {
+        std.debug.print("{s}\ndoes not hold\n{s}\n", .{ text, line });
+        return error.TestExpectedLine;
+    };
+    // The replay turns the same runs on and off, under the same ids, and runs none.
+    const copy = try replayed(text);
+    defer copy.destroy();
+    try expectSame(original, copy);
+    try expectEqualStrings("seen;Op.Bg 1 done;Lines ended Sometimes;", copy.trail.items);
+    const a = std.testing.allocator;
+    const runs = copy.runtime.runsOn(a);
+    defer a.free(runs);
+    const runs_original = rt.runsOn(a);
+    defer a.free(runs_original);
+    try expect(uim.typed.eql(runs_original, runs));
+    try expectEqual(2, runs.len);
 }
 
 test "the runtime and the log name what a failed and a rejected event hold" {
