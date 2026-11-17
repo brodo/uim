@@ -19,7 +19,7 @@ pub fn build(b: *std.Build) void {
     for ([_][]const u8{
         "test/compile_test.zig",        "test/check_test.zig",       "test/runtime_test.zig",
         "test/steps_test.zig",          "test/host_test.zig",        "test/sim_test.zig",
-        "test/typed_executor_test.zig", "test/message_log_test.zig",
+        "test/typed_executor_test.zig", "test/message_log_test.zig", "test/large_test.zig",
     }) |path| {
         const tests = b.addTest(.{
             .root_module = b.createModule(.{
@@ -138,6 +138,7 @@ pub fn build(b: *std.Build) void {
                 "run(comptime effect: M.Effect, job: *Job, request: M.RequestOf(effect)) !M.ResultOf(effect); " ++
                 "one that serves one is routed with Executor.typed",
         },
+        .{ .name = "effect_routed_twice", .@"error" = "error: Save is listed twice" },
         .{
             .name = "param_unlike_field",
             .@"error" = "error: views.Edit.params.title: the param is a i64, but the field of its name in the " ++

@@ -17,7 +17,9 @@
 //! 2. Every view, route and operation can be reached from `start` or a task.
 //! 3. A detached operation doesn't continue with a blocking or detached one,
 //!    and its error routes don't close a view.
-//! 4. Every required param is supplied on every way to a view or operation.
+//! 4. Every required param is supplied on every way to a view or operation:
+//!    by the sender, or by a constant of a case or the `otherwise` of a route
+//!    on the way.
 //! 5. The texts are text (`texts`): each declaration of the machine's `texts`
 //!    is a constant `[]const u8` or string literal, and the `text` of an enum
 //!    among the types that cross is `fn (E) []const u8`; every text is UTF-8
@@ -292,10 +294,15 @@ fn Checker(comptime compiled: Types) type {
                     );
                 }
             }
-            for (d.routes) |r| for (r.cases, 0..) |case, i| {
-                const at = std.fmt.comptimePrint("routes.{s}.cases[{d}]", .{ @tagName(r.name), i });
-                if (c.condition(at, case.when, .route, null)) |p| return p;
-            };
+            for (d.routes) |r| {
+                for (r.cases, 0..) |case, i| {
+                    const at = std.fmt.comptimePrint("routes.{s}.cases[{d}]", .{ @tagName(r.name), i });
+                    if (c.condition(at, case.when, .route, null)) |p| return p;
+                    if (case.params) |constants| if (nullConstant(at, constants)) |p| return p;
+                }
+                const at = "routes." ++ @tagName(r.name) ++ ".otherwise";
+                if (r.otherwise_params) |constants| if (nullConstant(at, constants)) |p| return p;
+            }
             for (d.operations) |o| {
                 if (o.params) |P| if (@typeInfo(P) != .@"struct")
                     return say("operations." ++ @tagName(o.name), "{s} must be a struct", .{@typeName(P)});
@@ -369,10 +376,7 @@ fn Checker(comptime compiled: Types) type {
                 names = names ++ .{@tagName(a.name)};
                 if (c.condition(here, a.when, if (global) .global else .own, Params)) |p| return p;
                 if (a.payload) |P| if (@typeInfo(P) != .@"struct") return say(here, "a payload is a struct", .{});
-                if (a.params) |constants| for (constants.names()) |name| {
-                    if (@FieldType(constants.Literal, name) == @TypeOf(null))
-                        return say(here, "the constant \"{s}\" is null; a constant sets a value", .{name});
-                };
+                if (a.params) |constants| if (nullConstant(here, constants)) |p| return p;
                 if (a.valid_form and global) return say(here, "\"valid_form\" is used on a global action", .{});
                 if (a.valid_form and !has_form)
                     return say(here, "\"valid_form\" is used on a view without a form", .{});
@@ -380,6 +384,13 @@ fn Checker(comptime compiled: Types) type {
                 if (a.then != null and !runs_operation)
                     return say(here, "\"then\" needs a \"do\" that is an operation", .{});
             }
+            return null;
+        }
+
+        /// A constant of `constants`, at `at`, that is null: a constant sets a value.
+        fn nullConstant(comptime at: []const u8, comptime constants: def.Constants) ?[]const u8 {
+            for (constants.names()) |name| if (@FieldType(constants.Literal, name) == @TypeOf(null))
+                return say(at, "the constant \"{s}\" is null; a constant sets a value", .{name});
             return null;
         }
 
@@ -649,11 +660,7 @@ fn Checker(comptime compiled: Types) type {
         /// requires `view_required`: those, its constants, and the fields its
         /// payload always has.
         fn supplied(comptime a: def.Action, comptime view_required: Names) Names {
-            var out = view_required;
-            if (a.params) |constants| for (constants.names()) |name| {
-                out |= bit(name);
-            };
-            return out | fields(a.payload, .required);
+            return view_required | constantNames(a.params) | fields(a.payload, .required);
         }
 
         fn walk(
@@ -668,22 +675,28 @@ fn Checker(comptime compiled: Types) type {
         }
 
         /// Follows every way from `first` and checks each view and operation
-        /// on it against what the sender supplies. A way ends at a view.
+        /// on it against what the sender supplies, and the constants of each
+        /// case or `otherwise` of a route the way takes. A way ends at a view.
         fn follow(
             comptime c: Self,
             comptime at: []const u8,
             comptime first: []const m.Target,
-            comptime given: Names,
+            comptime sent: Names,
             comptime required: []const Names,
         ) ?[]const u8 {
-            var seen: [c.nodeCount()]bool = @splat(false);
-            var todo = first;
+            const Way = struct { target: m.Target, given: Names };
+            // What every way that reached a node so far supplies: a way that supplies as much
+            // finds nothing new there.
+            var seen: [c.nodeCount()]?Names = @splat(null);
+            var todo: []const Way = &.{};
+            for (first) |t| todo = todo ++ .{Way{ .target = t, .given = sent }};
             while (todo.len != 0) {
                 const next = todo[todo.len - 1];
                 todo = todo[0 .. todo.len - 1];
-                const n = c.id(next) orelse continue;
-                if (seen[n]) continue;
-                seen[n] = true;
+                const given = next.given;
+                const n = c.id(next.target) orelse continue;
+                if (seen[n]) |before| if (given & before == before) continue;
+                seen[n] = if (seen[n]) |before| before & given else given;
                 const missing = required[n] & ~given;
                 if (missing != 0) {
                     var list: []const u8 = "";
@@ -695,9 +708,31 @@ fn Checker(comptime compiled: Types) type {
                         name[std.mem.indexOfScalar(u8, name, '.').? + 1 ..], list,
                     });
                 }
-                if (n >= c.t.views.len) todo = todo ++ c.successors(n);
+                if (n < c.t.views.len) continue;
+                const routes = c.t.routes.len;
+                if (n < c.t.views.len + routes) {
+                    // Each way out of a route supplies the constants it sets.
+                    const r = c.d.routes[n - c.t.views.len];
+                    const t = c.t.routes[n - c.t.views.len];
+                    for (r.cases, t.cases) |case, to| todo = todo ++ .{Way{
+                        .target = to,
+                        .given = given | constantNames(case.params),
+                    }};
+                    todo = todo ++ .{Way{ .target = t.otherwise, .given = given | constantNames(r.otherwise_params) }};
+                    continue;
+                }
+                for (c.successors(n)) |to| todo = todo ++ .{Way{ .target = to, .given = given }};
             }
             return null;
+        }
+
+        /// The params that `constants` set, none for null.
+        fn constantNames(comptime constants: ?def.Constants) Names {
+            var out: Names = 0;
+            if (constants) |set| for (set.names()) |name| {
+                out |= bit(name);
+            };
+            return out;
         }
     };
 }

@@ -2,7 +2,8 @@
 //! field, ints of several widths, a list of structs, types that hold
 //! themselves, an enum with a text, a tagged union as a field, as the items of
 //! a list and as a whole value, the machine's texts, a form with a label per
-//! field, and progress as a struct that two effects report and as an enum.
+//! field, progress as a struct that two effects report and as an enum, and a
+//! view model type that three views have and one that a fourth has.
 
 const std = @import("std");
 const uim = @import("uim");
@@ -101,6 +102,12 @@ pub const Model = struct {
     last: ?[]const u8 = null,
 };
 
+/// The view model of a view of its own: so not every view's model is a Model.
+pub const Tally = struct {
+    last: ?[]const u8 = null,
+    count: u32 = 0,
+};
+
 pub const Sure = struct {
     sure: bool,
 };
@@ -179,6 +186,7 @@ pub const machine: uim.Machine = .{
                 .{ .name = .draw, .do = .to(.@"Op.Draw") },
                 .{ .name = .quit, .do = .quit },
                 .{ .name = .copy, .do = .to(.@"Op.Copy") },
+                .{ .name = .count, .do = .to(.Count) },
             },
         },
         .{
@@ -196,6 +204,14 @@ pub const machine: uim.Machine = .{
             .name = .Err,
             .kind = .dialog,
             .view_model = Model,
+            .actions = &.{
+                .{ .name = .close, .do = .back },
+            },
+        },
+        .{
+            .name = .Count,
+            .kind = .popover,
+            .view_model = Tally,
             .actions = &.{
                 .{ .name = .close, .do = .back },
             },

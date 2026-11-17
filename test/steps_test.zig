@@ -30,8 +30,29 @@ const Core = struct {
     /// `applyError` heard of, with "kept 1 Cancelled" for a call that kept something: how many
     /// steps ended, and the error it kept.
     told: std.ArrayList([]const u8) = .empty,
+    /// What `state` read of each call in flight, the last time it was asked: "4 Op.Save save b fix
+    /// a.txt,b.txt", its id, its operation, its action with the folder of its payload, and for a
+    /// save the note and the paths of its request. The hook only reads, and writes it through this.
+    made_with: *std.ArrayList([]const u8),
 
-    pub fn state(_: *const Core, _: Allocator, _: []const R.Running) machines.State {
+    pub fn state(c: *const Core, _: Allocator, running: []const R.Running) machines.State {
+        c.made_with.clearRetainingCapacity();
+        for (running) |*r| switch (r.op) {
+            inline else => |op| {
+                const call = r.call(op).?;
+                // As a call of another operation it is none.
+                std.debug.assert(r.call(if (op == .@"Op.Save") .@"Op.Pull" else .@"Op.Save") == null);
+                const action, const target = switch (call.action) {
+                    inline else => |payload, tag| .{ @tagName(tag), payload.path orelse "home" },
+                };
+                const request = if (comptime op == .@"Op.Save") blk: {
+                    const paths = must(std.mem.join(c.a, ",", call.request.?.paths));
+                    break :blk must(c.a.print(" {s} {s}", .{ call.request.?.note, paths }));
+                } else "";
+                const text = must(c.a.print("{d} {t} {s} {s}{s}", .{ call.id, op, action, target, request }));
+                must(c.made_with.append(c.a, text));
+            },
+        };
         return .{ .ok = true };
     }
 
@@ -162,13 +183,15 @@ const Core = struct {
 const Session = struct {
     arena: std.heap.ArenaAllocator,
     core: Core,
+    made_with: std.ArrayList([]const u8) = .empty,
     rt: *R,
 
     fn create() !*Session {
         const gpa = std.testing.allocator;
         const s = try gpa.create(Session);
         s.arena = .init(gpa);
-        s.core = .{ .a = s.arena.allocator() };
+        s.made_with = .empty;
+        s.core = .{ .a = s.arena.allocator(), .made_with = &s.made_with };
         s.rt = R.create(gpa, R.App.of(&s.core));
         _ = s.rt.start();
         return s;
@@ -491,6 +514,38 @@ test "a call whose subject equals that of a begun call waits for it, and one of 
     try expectEqual(.{ 4, .waiting }, .{ order[1].request.call.id, order[1].turn });
     _ = s.ok(3, .{ .@"Disk.Scan" = .{ .files = 1 } });
     try expectStrings(&.{"4 Disk.Clear"}, s.asked());
+}
+
+test "a reading hook reads what a call in flight was made with, also while it waits for its turn" {
+    const s = try Session.create();
+    defer s.destroy();
+    _ = s.rt.send(.pull, .{ .path = "a" }, null);
+    try expectStrings(&.{"1 Net.Fetch"}, s.asked());
+    // The save waits for the pull and has taken no step, yet its action, payload and request are there.
+    const ev = try shown(s.rt.send(.save, .{ .path = "a" }, null));
+    try expectEqual(.waiting, s.rt.turnOf(2).?);
+    try expectStrings(&.{ "2 Op.Save save a fix a.txt,b.txt", "1 Op.Pull pull a" }, s.made_with.items);
+    // The event is data a driver copies: its entries hold no record of the call.
+    try expectEqual(null, ev.running[0].data().call(.@"Op.Save"));
+    // Its turn comes: the first step reads the request it was made with.
+    _ = s.ok(1, .{ .@"Net.Fetch" = {} });
+    _ = s.asked();
+    _ = s.ok(1, .{ .@"Disk.Scan" = .{ .files = 1 } });
+    try expectStrings(&.{"2 Disk.Clear"}, s.asked());
+    try expectStrings(&.{"2 Op.Save save a fix a.txt,b.txt"}, s.made_with.items);
+    // A call a driver builds itself has none.
+    const built: R.Running = .{
+        .id = 9,
+        .op = .@"Op.Save",
+        .mode = .blocking,
+        .task = null,
+        .cancellable = false,
+        .cancelling = false,
+        .subject = null,
+        .effect = null,
+        .progress = null,
+    };
+    try expectEqual(null, built.call(.@"Op.Save"));
 }
 
 test "a call a newer one replaced takes no further step, and holds its subject until its effect ends" {

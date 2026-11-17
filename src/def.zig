@@ -203,7 +203,8 @@ pub const Action = struct {
     params: ?Constants = null,
 };
 
-/// The constant params of an action: a struct literal with a field per param.
+/// The constant params of an action, or of a case or the `otherwise` of a route: a struct
+/// literal with a field per param.
 pub const Constants = struct {
     Literal: type,
     ptr: *const anyopaque,
@@ -227,12 +228,17 @@ pub const Route = struct {
     /// Checked in order; the first whose condition holds wins.
     cases: []const Case,
     otherwise: Target,
+    /// Constants added to the action's context when `otherwise` is taken, as a case's `params`.
+    otherwise_params: ?Constants = null,
 };
 
 pub const Case = struct {
     /// The name of a condition.
     when: Name,
     do: Target,
+    /// Constants added to the action's context when the case is taken: `.of(.{ .format = .pdf })`.
+    /// Each sets its param to a value, for the views and operations the case leads to; none is null.
+    params: ?Constants = null,
 };
 
 pub const Operation = struct {

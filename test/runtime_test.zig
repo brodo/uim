@@ -589,7 +589,7 @@ test "view actions override global ones" {
     try expect(s.rt.isAvailable(.g));
     try expectEqualSlices(
         s.rt.availableActions(),
-        &.{ .g, .typed, .withParams, .constant, .byMode, .override },
+        &.{ .g, .typed, .withParams, .constant, .byMode, .override, .pace, .moded },
     );
 }
 
@@ -628,6 +628,26 @@ test "a route reads the payload, not the action's constants" {
     defer s2.destroy();
     _ = s2.hstart();
     try expectEqual(.Big, (try Act.shown(s2.hsend(.byMode, .{ .mode = "x" }))).view);
+}
+
+test "the way a route takes adds its constants to the context, for the view or operation it leads to" {
+    const s = try Act.create();
+    defer s.destroy();
+    _ = s.hstart();
+    // A case, then the otherwise, each with the param its view requires.
+    try expectEqualStrings("fast", (try Act.shown(s.hsend(.pace, {}))).params.Paced.pace);
+    _ = s.hsend(.close, {});
+    _ = s.hnotify(.{ .ok = false });
+    try expectEqualStrings("slow", (try Act.shown(s.hsend(.pace, {}))).params.Paced.pace);
+    _ = s.hsend(.close, {});
+    // A case's constant wins over the action's; a way without constants leaves the action's.
+    _ = s.hsend(.moded, {});
+    try expectEqualStrings("squash", s.world.calls.items[s.world.calls.items.len - 1].params.@"Op.A".mode.?);
+    _ = s.hnotify(.{ .ok = true });
+    _ = s.hsend(.moded, {});
+    try expectEqualStrings("rebase", s.world.calls.items[s.world.calls.items.len - 1].params.@"Op.A".mode.?);
+    try expectEqualStrings("rebase", rt_actions.routeConstants(.ModeOf, 0).mode.?);
+    try expectEqual(null, rt_actions.routeConstants(.ModeOf, null).mode);
 }
 
 test "params reach the opened view and operations" {
@@ -818,7 +838,9 @@ test "an action's then overrides the operation's" {
 test "the tables hold what each view accepts, complete at compile time" {
     const home = rt_actions.machine.views[@backingInt(rt_actions.View.Home)];
     // The global actions first, the view's own in place of one of the same name, then the rest.
-    const names = [_]rt_actions.Action{ .g, .guarded, .notHere, .typed, .withParams, .constant, .byMode, .override };
+    const names = [_]rt_actions.Action{
+        .g, .guarded, .notHere, .typed, .withParams, .constant, .byMode, .override, .pace, .moded,
+    };
     try expectEqual(names.len, home.accepts.len);
     for (names, home.accepts) |name, accepted| try expectEqual(@backingInt(name), accepted.def.action);
     try expectEqual(.{ null, 0 }, .{ home.accepts[0].source, home.accepts[0].place }); // the global `g`

@@ -40,6 +40,11 @@ pub const ModeX = struct {
     x: ?[]const u8 = null,
 };
 
+/// A param that only the ways of a route set.
+pub const Pace = struct {
+    pace: []const u8,
+};
+
 pub const Row = struct {
     n: ?i64 = null,
 };
@@ -199,7 +204,15 @@ pub const actions = struct {
                     .{ .name = .constant, .do = .to(.ByMode), .params = .of(.{ .mode = "squash" }) },
                     .{ .name = .byMode, .do = .to(.ByMode), .payload = Mode },
                     .{ .name = .override, .do = .to(.@"Op.A"), .then = .to(.D) },
+                    .{ .name = .pace, .do = .to(.PaceOf) },
+                    .{ .name = .moded, .do = .to(.ModeOf), .params = .of(.{ .mode = "squash" }) },
                 },
+            },
+            .{
+                .name = .Paced,
+                .kind = .dialog,
+                .params = Pace,
+                .actions = &.{.{ .name = .close, .do = .back }},
             },
             .{
                 .name = .D,
@@ -230,6 +243,20 @@ pub const actions = struct {
             .{ .name = .ByMode, .cases = &.{
                 .{ .when = .hasPayloadMode, .do = .to(.Big) },
             }, .otherwise = .to(.Small) },
+            // Each way sets the param its view requires.
+            .{
+                .name = .PaceOf,
+                .cases = &.{.{ .when = .ok, .do = .to(.Paced), .params = .of(.{ .pace = "fast" }) }},
+                .otherwise = .to(.Paced),
+                .otherwise_params = .of(.{ .pace = "slow" }),
+            },
+            // The case's constant wins over the action's, and reaches the operation; the otherwise
+            // keeps the action's.
+            .{
+                .name = .ModeOf,
+                .cases = &.{.{ .when = .ok, .do = .to(.@"Op.A"), .params = .of(.{ .mode = "rebase" }) }},
+                .otherwise = .to(.@"Op.A"),
+            },
         },
         .operations = &.{
             .{ .name = .@"Op.A", .then = .back, .params = Mode, .effects = &.{.A} },

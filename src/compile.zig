@@ -32,8 +32,9 @@
 //! - `conditions`, which calls the condition a place names with the
 //!   variables it reads, says which condition stands where, what it reads
 //!   and what kind each variable is, and whether an action's can hold in a
-//!   view; and `actionConstants`, the constant params of an action as a
-//!   `Context`
+//!   view; `actionConstants`, the constant params of an action as a
+//!   `Context`; and `routeConstants`, those of a case or the `otherwise` of a
+//!   route
 //!
 //! Beside `Compiled`: `valueCount`, `valueAt` and `valueIndex` count and
 //! enumerate the values of a type with few (a `bool`, an exhaustive enum, an
@@ -478,6 +479,23 @@ pub fn Compiled(comptime d: def.Machine) type {
                 };
             }
             return .{};
+        }
+
+        /// The constant `params` of the case at `case` of `route`, or of its `otherwise` if
+        /// `case` is null: what the context gains when the runtime takes that way.
+        pub fn routeConstants(route: Route, case: ?usize) Context {
+            if (d.routes.len == 0) {
+                return .{};
+            } else {
+                inline for (d.routes, 0..) |r, ri| if (@backingInt(route) == ri) {
+                    if (case) |taken| {
+                        inline for (r.cases, 0..) |c, ci| if (c.params) |p| {
+                            if (ci == taken) return comptime constantsOf(p);
+                        };
+                    } else if (r.otherwise_params) |p| return comptime constantsOf(p);
+                };
+                return .{};
+            }
         }
 
         /// The machine's conditions, in the order of `conditions`.
@@ -950,6 +968,11 @@ pub fn Compiled(comptime d: def.Machine) type {
             }
             var routes: [d.routes.len]m.Route = undefined;
             for (&routes, d.routes) |*out, r| {
+                for (r.cases, 0..) |c, ci| if (c.params) |constants| {
+                    knownParams(constants, std.fmt.comptimePrint("routes.{s}.cases[{d}]", .{ @tagName(r.name), ci }));
+                };
+                if (r.otherwise_params) |constants|
+                    knownParams(constants, "routes." ++ @tagName(r.name) ++ ".otherwise");
                 var cases: [r.cases.len]m.Target = undefined;
                 for (&cases, r.cases) |*case, c| case.* = target(c.do, "routes." ++ @tagName(r.name));
                 const route_cases = cases;
@@ -1031,11 +1054,7 @@ pub fn Compiled(comptime d: def.Machine) type {
             var out: [list.len]m.Action = undefined;
             for (&out, list) |*action, a| {
                 const here = at ++ ".actions." ++ @tagName(a.name);
-                if (a.params) |c| for (c.names()) |name| {
-                    if (!@hasField(Context, name)) @compileError(
-                        here ++ ": no view and no operation declares the param \"" ++ name ++ "\"",
-                    );
-                };
+                if (a.params) |c| knownParams(c, here);
                 action.* = .{
                     .action = indexOf(action_names, @tagName(a.name)).?,
                     .do = target(a.do, here),
@@ -1046,6 +1065,13 @@ pub fn Compiled(comptime d: def.Machine) type {
             }
             const done = out;
             return &done;
+        }
+
+        /// Fails the compilation where a constant of `c`, at `at`, names a param that no view and
+        /// no operation declares.
+        fn knownParams(comptime c: def.Constants, comptime at: []const u8) void {
+            for (c.names()) |name| if (!@hasField(Context, name))
+                @compileError(at ++ ": no view and no operation declares the param \"" ++ name ++ "\"");
         }
 
         fn errorRoutes(comptime list: []const def.ErrorRoute, comptime at: []const u8) []const m.ErrorRoute {
@@ -1224,9 +1250,12 @@ fn stateValue(comptime path: []const u8, s: anytype) check.fieldAt(@TypeOf(s.*),
 
 /// The names of the values of the enum `E`, in their order.
 pub fn tagNames(comptime E: type) []const []const u8 {
-    var out: []const []const u8 = &.{};
-    for (@typeInfo(E).@"enum".field_names) |name| out = out ++ .{name};
-    return out;
+    const names = @typeInfo(E).@"enum".field_names;
+    @setEvalBranchQuota(1000 + 10 * names.len);
+    var out: [names.len][]const u8 = undefined;
+    for (&out, names) |*name, field| name.* = field;
+    const done = out;
+    return &done;
 }
 
 /// The `name` of each of `items`.

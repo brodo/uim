@@ -315,8 +315,9 @@ Params carry context from one view to the next, such as the note a context menu 
 ```
 
 - **Context.** Each action has a context: the top view's params, plus the action's `params`,
-  plus its payload. Later ones win. The context stays the same while the action is resolved, through routes, operations and their
-  error routes.
+  plus its payload, plus the `params` of each way of a route it takes (section 4). Later ones
+  win. The context stays with the action while it is resolved, through routes, operations and
+  their error routes, and only a way of a route adds to it.
 - **Declaring.** A view or an operation declares the params it holds with `params`, a struct
   like `payload`, here `const NoteTitle = struct { id: []const u8, title: ?[]const u8 = null };`.
 - **Scoping.** A view that opens takes only its declared fields from the context, and an
@@ -417,6 +418,24 @@ Cases are checked in order, and the first one whose condition holds wins; if non
 `otherwise` applies. A route's conditions can read more than an action's `when`: the live
 state, the top view, which may be none yet, the action's context and a param of it, the current
 action's payload and the current error (section 6).
+
+A way of a route can set params, for the view or the operation it leads to and for what
+follows ([ADR 0132](../../docs/adr/0132-a-way-of-a-route-sets-constant-params.md)):
+
+```zig
+.{ .name = .@"Export.Route", .cases = &.{
+    .{ .when = .isPrintable, .do = .to(.ExportDialog), .params = .of(.{ .format = .pdf }) },
+}, .otherwise = .to(.ExportDialog), .otherwise_params = .of(.{ .format = .text }) },
+```
+
+- `params` of a case and `otherwise_params` of the route are constants, as an action's `params`
+  are (section 3.1): each sets its param to a value, never null.
+- The way taken adds them to the action's context (section 3.2), so a view or an operation it
+  leads to takes the ones it declares, and a route after it reads them. Later ones win: a way's
+  constant wins over the action's constant and a field of the payload of the same name.
+- A way sets constants only. A value of the payload enters the context by its name already, and
+  one of the state is the model's, which a view model, a condition and `prepare` read
+  themselves.
 
 ## 5. Operations and errors
 
@@ -879,8 +898,8 @@ const NoteFields = struct {
 A machine is checked when the core is compiled. Zig's compiler checks what Zig can say:
 
 - The machine has the shape of `uim.Machine`, and a type it names exists.
-- A constant in an action's `params` fits the param of that name, and names a param some view
-  or operation declares.
+- A constant in an action's `params`, or in the `params` of a way of a route, fits the param of
+  that name, and names a param some view or operation declares.
 - A condition's function reads its parameters as their types say.
 
 `uim.Compiled` checks the rest. The first problem is a compile error that says where it is,
@@ -924,10 +943,11 @@ such as `views.Home.actions.open: reaches Item without its required params: id`:
 - A view, route or operation can't be reached from `start` or from a task.
 - A detached operation's `then` leads to a blocking or detached operation, or one of its error
   routes closes a view (section 5.2).
-- An action has a constant that is null.
+- An action, a case of a route or its `otherwise` has a constant that is null.
 - A view or operation can be reached without one of its required params. A param counts as
   supplied if the view the action is sent in requires it, if the action sets it in `params`,
-  or if the action's payload requires it. `start`, a task and a `requires` supply none.
+  if the action's payload requires it, or if a way of a route on the way to it sets it. Each
+  way is followed with what it supplies. `start`, a task and a `requires` supply none.
 - `texts` is not a struct, has a field, or declares something that is not a constant text; a
   text is not UTF-8 or holds a zero byte. The `text` of an enum among the types that cross is
   not `fn (E) []const u8`, the `text` of a union is not `fn (std.meta.Tag(U)) []const u8`, or
@@ -1116,8 +1136,16 @@ Calls and steps:
   whatever is current when the effect reaches it.
 - `running` is the list of the calls in flight, each with its id, operation, task, mode,
   subject, the effect it waits for and that effect's latest progress data. The runtime keeps the
-  calls, each with what it kept, which is no part of `running`; `state` and `view_model` are
+  calls, each with what it kept, which is no field of `running`; `state` and `view_model` are
   handed `running`, so the app core keeps no table of its own. It is data: it holds no words.
+  An entry reads what its call was made with, for the operation the app core names: `call(op)`
+  is the call as the other hooks of a call get it, with its action and payload, its params, its
+  request, the step it waits for and what it kept, to read during the hook; null for a call of
+  another operation. A call that waits for one of its subject has all of it but a step, so a
+  view model can say what such a call is about to change
+  ([ADR 0131](../../docs/adr/0131-a-reading-hook-reads-what-a-call-in-flight-was-made-with.md)).
+  The entries of a `Shown` event are data a driver copies, without the call: their `call` is
+  null.
 - `doing(op, call)` says what a call in flight is doing, in the app's words, such as
   "Uploading…": `call.step` is its step, `call.effect` its effect. The runtime asks it once for
   each call when it builds a `Shown` event, and the call's entry in the event carries the text

@@ -4,7 +4,9 @@
 //! notification kind, list and task, an enum of the fields of each form, a
 //! struct for every type a value of the ABI has, and typed `static inline`
 //! functions over the exported ones: one that reads each value of an event,
-//! an effect or a window as its struct, and one that sends each action, edits
+//! an effect or a window as its struct, one per type of a view model and per
+//! type of progress that reads it whichever view or effect has it, and one
+//! that sends each action, edits
 //! each field of a form, reads the error and the hint of a field, reports
 //! the progress of each effect that has a progress type, resolves each
 //! effect, sends each notification and names each id. `uim-gen` is a
@@ -229,12 +231,13 @@ const intro =
     \\ * the subject and the result of an effect, the data of an error and of a
     \\ * notification, and the progress of a call in flight. The `static inline`
     \\ * functions at the end read and pass each as its struct: $p_shown_<View>,
-    \\ * $p_params_<View>, $p_form_<Form>, $p_effect_<Effect>,
+    \\ * $p_shown_as_<Type>, $p_params_<View>, $p_form_<Form>, $p_effect_<Effect>,
     \\ * $p_progress_<Effect>, $p_progress_as_<Type>, $p_items_<list>,
     \\ * $p_send_<action>, $p_edit_<Form>_<field>, $p_report_<Effect>,
     \\ * $p_resolve_<Effect> and $p_notify_<kind>. Each reads NULL for a value of another view, effect,
-    \\ * form or list; $p_progress_as_<Type> reads the progress of every effect
-    \\ * that reports the type, and NULL for that of another.
+    \\ * form or list; $p_shown_as_<Type> reads the view model of every view
+    \\ * whose model is of the type, and $p_progress_as_<Type> the progress of
+    \\ * every effect that reports the type, each NULL for another.
     \\ *
     \\ * An operation runs as a call, whose steps the core orders: each is one
     \\ * effect. A shell effect is a step of the call `request_id`, whose
@@ -392,6 +395,7 @@ fn typedFunctions(comptime M: type, h: Header) Writer.Error!void {
                 "        ? (const " ++ P ++ " *)event->shown->params : NULL;\n}\n\n",
         );
     }
+    inline for (comptime viewModelTypes(S, d)) |T| try h.fixed(comptime shownAs(S, d, T));
     inline for (d.forms) |f| {
         const name = comptime ident(@tagName(f.name));
         if (comptime pointer(S, f.type)) |P| try h.fixed(
@@ -631,6 +635,39 @@ fn progressAs(comptime S: type, comptime d: anytype, comptime T: type) []const u
         "        ? (const " ++ P ++ " *)running->progress : NULL;\n}\n\n";
 }
 
+/// The types that the views of the machine `d` name as their view model and that pass
+/// something, each once, in the order of the first view that names it.
+fn viewModelTypes(comptime S: type, comptime d: anytype) []const type {
+    var out: []const type = &.{};
+    for (d.views) |v| {
+        const T = v.view_model orelse continue;
+        if (pointer(S, T) != null and std.mem.indexOfScalar(type, out, T) == null) out = out ++ .{T};
+    }
+    return out;
+}
+
+/// `$p_shown_as_<Type>`: the view model of a shown event as `T`, for each view of the machine `d`
+/// whose view model is a `T`.
+fn shownAs(comptime S: type, comptime d: anytype, comptime T: type) []const u8 {
+    const P = pointer(S, T).?;
+    var views: []const u8 = "";
+    var tests: []const u8 = "";
+    for (d.views) |v| {
+        if (v.view_model != T) continue;
+        const name = @tagName(v.name);
+        views = views ++ (if (views.len == 0) "" else ", ") ++ name;
+        const compare = "event->shown->view_id == $P_VIEW_" ++ ident(name);
+        tests = tests ++ (if (tests.len == 0) "" else "\n            || ") ++ compare;
+    }
+    return "/* The view model of a shown event whose view's model is a " ++ cName(S, T) ++ " (" ++ views ++
+        "),\n * or NULL for an event of a view with another view model or none, for another event and for\n" ++
+        " * NULL. */\n" ++
+        "static inline const " ++ P ++ " *$p_shown_as_" ++ cName(S, T) ++ "(const $p_event *event) {\n" ++
+        "    return event && event->shown\n" ++
+        "        && (" ++ tests ++ ")\n" ++
+        "        ? (const " ++ P ++ " *)event->shown->view_model : NULL;\n}\n\n";
+}
+
 /// What a `const void *` of `T` points to, for a note.
 fn pointee(comptime S: type, comptime T: ?type) []const u8 {
     const p = pointer(S, T) orelse return "NULL";
@@ -842,6 +879,7 @@ fn checkNames(comptime M: type, comptime types: Types) void {
         if (pointer(S, v.view_model) != null) lower.add("shown_" ++ ident(@tagName(v.name)), of);
         if (pointer(S, v.params) != null) lower.add("params_" ++ ident(@tagName(v.name)), of);
     }
+    for (viewModelTypes(S, d)) |T| lower.add("shown_as_" ++ cName(S, T), "the view model type " ++ @typeName(T));
     for (d.forms) |f| {
         const of = "the form " ++ @tagName(f.name);
         const form = ident(@tagName(f.name));

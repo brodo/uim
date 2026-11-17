@@ -365,6 +365,62 @@ test "every required param is supplied on every way to a view or operation" {
     );
 }
 
+test "a case or the otherwise of a route supplies the params its constants set, on its own way" {
+    const open: Action = comptime .{ .name = .open, .do = .to(.Pick) };
+    // The case supplies `id`, the otherwise doesn't: the way through the otherwise lacks it.
+    comptime var one_way = machineOf(&.{ home(&.{open}), item }, &.{});
+    one_way.routes = comptime &.{.{
+        .name = .Pick,
+        .cases = &.{.{ .when = .ok, .do = .to(.Item), .params = .of(.{ .id = "7" }) }},
+        .otherwise = .to(.Item),
+    }};
+    try expectProblem(one_way, "views.Home.actions.open: reaches Item without its required params: id");
+    // Both ways supply it, the otherwise with constants of its own.
+    comptime var both = one_way;
+    both.routes = comptime &.{.{
+        .name = .Pick,
+        .cases = &.{.{ .when = .ok, .do = .to(.Item), .params = .of(.{ .id = "7" }) }},
+        .otherwise = .to(.Item),
+        .otherwise_params = .of(.{ .id = "8" }),
+    }};
+    try expectFine(both);
+    // Through an operation and its `then`, from a route after the one that set it.
+    comptime var chained = machineOf(&.{ home(&.{open}), item }, &.{
+        .{ .name = .@"Op.X", .then = .to(.Next), .params = Id },
+    });
+    chained.routes = comptime &.{
+        .{ .name = .Pick, .cases = &.{}, .otherwise = .to(.@"Op.X"), .otherwise_params = .of(.{ .id = "7" }) },
+        .{ .name = .Next, .cases = &.{.{ .when = .ok, .do = .to(.Item) }}, .otherwise = .stay },
+    };
+    try expectFine(chained);
+    // A way that reaches a node with less than one before it is followed again: the otherwise is
+    // followed first, and supplies `id`.
+    comptime var twice = machineOf(&.{ home(&.{open}), item }, &.{.{ .name = .@"Op.X", .then = .to(.Item) }});
+    twice.routes = comptime &.{.{
+        .name = .Pick,
+        .cases = &.{.{ .when = .ok, .do = .to(.@"Op.X") }},
+        .otherwise = .to(.@"Op.X"),
+        .otherwise_params = .of(.{ .id = "7" }),
+    }};
+    try expectProblem(twice, "views.Home.actions.open: reaches Item without its required params: id");
+    // A constant of a route's way is never null either.
+    comptime var nulled = both;
+    nulled.routes = comptime &.{.{
+        .name = .Pick,
+        .cases = &.{.{ .when = .ok, .do = .to(.Item), .params = .of(.{ .id = null }) }},
+        .otherwise = .to(.Item),
+        .otherwise_params = .of(.{ .id = "8" }),
+    }};
+    try expectProblem(nulled, "routes.Pick.cases[0]: the constant \"id\" is null; a constant sets a value");
+    nulled.routes = comptime &.{.{
+        .name = .Pick,
+        .cases = &.{.{ .when = .ok, .do = .to(.Item), .params = .of(.{ .id = "7" }) }},
+        .otherwise = .to(.Item),
+        .otherwise_params = .of(.{ .id = null }),
+    }};
+    try expectProblem(nulled, "routes.Pick.otherwise: the constant \"id\" is null; a constant sets a value");
+}
+
 test "a constant is never null" {
     const nulled: View = comptime .{ .name = .Item, .kind = .dialog, .params = Id, .actions = &.{
         close,

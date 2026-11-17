@@ -220,9 +220,9 @@ An app with several windows creates a core for each.
   - What: What Zig's compiler, the C ABI, the header, the host and the store of the forms refuse
     to compile: an unknown target, each kind of type without a C layout (named by its path from
     the type that crosses, such as `Pick.where.line`), two things of one C name, an
-    executor whose `run` has the wrong form, a param unlike the field of its name in the form,
-    a condition whose function takes another type than its variable, one that reads what its
-    place doesn't have
+    executor whose `run` has the wrong form, an effect `routesOf` is given twice, a param
+    unlike the field of its name in the form, a condition whose function takes another type
+    than its variable, one that reads what its place doesn't have
   - Uses: A file each with one mistake, whose build must fail with the error `build.zig` names
     beside it (`expect_errors`)
   - Zig: `test/refused/`
@@ -247,6 +247,12 @@ An app with several windows creates a core for each.
     reach the state and the view of the recorded session (§5.2)
   - Uses: The simulator, a test and a host each drive a session, with a toy `App`
   - Zig: `src/message_log.zig`, `test/message_log_test.zig`
+- A large machine
+  - What: A machine of 200 effects, 64 operations, 60 views and 124 actions compiles, routes
+    every effect, runs a call, writes, reads and replays its log, writes its header and lists
+    its simulation's points, with the compiler's default limit of branches in the test's code
+  - Uses: `test/large_machine.zig`
+  - Zig: `test/large_test.zig`
 - Concurrency and scale
   - What: Operation modes, tasks, progress, cancelling, typed checks, paging
   - Uses: `Host` + fakes that keep an effect in flight
@@ -438,7 +444,12 @@ A session's messages are enough to reach its state again, so a bug report carrie
   and takes the effects each asked for, as a driver does, on a fresh runtime whose app core is
   made as the recorded one was: the same settings and the same model before `start`, which the
   log does not hold. It runs no effect, since the log holds how each ended, under the call ids
-  the replay hands out again. It returns the event of the last message.
+  the replay hands out again. It returns the event of the last message. `log.replaying(rt)`
+  replays a message each time its `next()` is called, and returns the message's place in the
+  log, the message and the event it led to, valid until the next one, so a driver hears how
+  each ended, such as the first one refused, and reads the runtime between two. A `failed`
+  event holds a `Runtime(M).Failed`, beside the `Runtime(M).Rejected` of a `rejected` one
+  ([ADR 0135](../../docs/adr/0135-a-replay-says-how-each-message-ended.md)).
 - **Checked.** `test/message_log_test.zig` records sessions the simulator drives with every
   kind of message, writes each log, reads it back and replays it on a fresh core, which
   records the same log again and reaches the same state and view, and whose hooks were handed
@@ -731,6 +742,7 @@ struct app_NoteId { const char *id; };
 …
 
 static inline const app_Menu *app_shown_NoteContextMenu(const app_event *event);  /* NULL for another view */
+static inline const app_Menu *app_shown_as_Menu(const app_event *event);  /* NULL for a view of another model */
 static inline const app_NoteId *app_params_NoteContextMenu(const app_event *event);
 static inline const app_RenameFields *app_form_RenameNote(const app_event *event);
 static inline const app_ClipboardText *app_effect_Clipboard_Copy(const app_effect *effect);
@@ -777,8 +789,15 @@ static inline const char *app_SortOrder_text(app_SortOrder value);  /* NULL for 
 
   A shell doesn't cast one by an id. The header's typed functions read each as its struct, or
   `NULL` for a value of another view, form, effect or list: `app_shown_<View>`,
-  `app_params_<View>`, `app_form_<Form>`, `app_effect_<Effect>`, `app_effect_subject`,
-  `app_progress_<Effect>`, `app_progress_as_<Type>` and `app_items_<list>`; `app_blocking` finds
+  `app_shown_as_<Type>`, `app_params_<View>`, `app_form_<Form>`, `app_effect_<Effect>`,
+  `app_effect_subject`, `app_progress_<Effect>`, `app_progress_as_<Type>` and
+  `app_items_<list>`. `app_shown_as_<Type>(event)`, one per type that a view names as its view
+  model and that passes something, reads the view model of a shown event of any view whose
+  model is of the type, and `NULL` for one of a view with another model or none: the header
+  lists the views, so a shell that draws every view of one type with one piece of code names
+  none of them, and a view the machine adds with the type is read without a change to the shell
+  ([ADR 0130](../../docs/adr/0130-the-header-reads-a-view-model-by-its-type-too.md)).
+  `app_blocking` finds
   the entry of a shown event's `running` that the machine waits for, or `NULL`. An entry's `doing` is what the app
   core's `doing` hook says of the call and its step, a text that is empty without the hook and
   never `NULL`, and its `effect` is the effect it waits for, if `has_effect`. Its `progress` is
@@ -956,9 +975,16 @@ It says what the machine does while its call runs, whatever steps the call takes
   what the call kept between its steps, and hands the list (`running`) to the `state` and
   `viewModel` hooks, as data without words. The app core keeps no table of its own: what
   `step` finds on the way, it keeps on the call (§7.3), and the runtime frees it when the call
-  ends. The `shown` event carries the list too, and each of its entries also says what the call
-  is doing, in the words of the app core's `doing` hook, which the runtime asks once per call
-  when it builds the event (ADR 0064).
+  ends. A reading hook reads what a call of the list was made with where it names the
+  operation: `running[i].call(op)` is a `?Call(op)`, the call as `doing` gets it, with its
+  action and payload, its params, its request, its step and what it kept, read-only and valid
+  during the hook; null for a call of another operation. A call that waits for its turn was
+  prepared when it was made, so a view model says what it is about to change before it starts
+  ([ADR 0131](../../docs/adr/0131-a-reading-hook-reads-what-a-call-in-flight-was-made-with.md)).
+  The `shown` event carries the list too, and each of its entries also says what the call is
+  doing, in the words of the app core's `doing` hook, which the runtime asks once per call when
+  it builds the event (ADR 0064). An entry of an event holds no call: an event is data a driver
+  copies whole, and it outlives the calls it lists.
 - **Tasks.** The machine declares tasks under `tasks`, for example
   `.{ .name = .AutoSync, .op = .@"Op.Sync", .when = .signedIn }`. The host starts them from its timers with
   `start_task(name)`, because time is IO. A task runs its operation as a concurrent call,
@@ -1087,7 +1113,13 @@ It says what the machine does while its call runs, whatever steps the call takes
   implementation whose `run(comptime effect, job, request)` takes the effect serves many, and
   `Host.routesOf(effects, &impl)` routes each of `effects` to it; an effect that isn't listed is
   the shell's (ADR 0048). The form of `run` is told by the type of its first parameter, and the
-  wrong form for either is a compile error that names the form wanted (ADR 0051).
+  wrong form for either is a compile error that names the form wanted (ADR 0051). An effect
+  listed twice doesn't compile.
+- **The compiler's limit of branches.** Where the library's own work at compile time grows with
+  the machine, the library raises the limit it needs, so a project raises none for it:
+  `routesOf` goes once through its list, and a machine of 200 effects compiles and routes
+  with the default limit in the project's code
+  ([ADR 0134](../../docs/adr/0134-the-library-checks-routes-in-one-pass-and-raises-the-branch-limit-its-own-work-needs.md)).
 
 ### 7.4 Long lists: pages in the core, windows for the shell
 

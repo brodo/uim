@@ -9,8 +9,9 @@
 //! writes the log as JSON, one message per line, and `read` reads that text
 //! back. `replay` hands each message to a fresh runtime, in order, as the
 //! driver did; on a fresh app core made as the recorded one was, it reaches
-//! the same state and shows the same views. A shell gets the text of the log
-//! of its core through the C ABI, with `record` and `recorded` (abi.zig).
+//! the same state and shows the same views. `replaying` does so a message at
+//! a time, and says how each ended. A shell gets the text of the log of its
+//! core through the C ABI, with `record` and `recorded` (abi.zig).
 //!
 //!     var log: uim.MessageLog(M) = .init(gpa);
 //!     defer log.deinit();
@@ -20,7 +21,8 @@
 //!
 //!     var read = try uim.MessageLog(M).read(gpa, text);
 //!     defer read.deinit();
-//!     _ = read.replay(fresh_rt);
+//!     var replay = read.replaying(fresh_rt);
+//!     while (replay.next()) |replayed| if (replayed.event == .rejected) … ;
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -37,6 +39,8 @@ pub const ReadError = std.json.ParseError(std.json.Scanner);
 /// `std.json.Stringify` writes it, in `a`. A type of which there is no value,
 /// such as the enum of the tasks of a machine without tasks, holds none.
 fn valueOf(comptime T: type, a: Allocator, json: std.json.Value) std.json.ParseFromValueError!T {
+    // A union of the machine has a case per view, effect or action: the cases are unrolled here.
+    @setEvalBranchQuota(1_000_000);
     if (comptime impossible(T)) return error.UnexpectedToken;
     switch (@typeInfo(T)) {
         .void => return switch (json) {
@@ -205,30 +209,74 @@ pub fn MessageLog(comptime M: type) type {
             return log;
         }
 
-        /// Hands every message of the log to `rt`, in order, through the
-        /// function that received it, and takes the effects each asked for,
-        /// as a driver does. `rt` is fresh, on an app core made as the
-        /// recorded one was; the effects are not run, since the log holds
-        /// how each ended. Returns the event of the last message, valid as
-        /// the runtime's events are, or null for an empty log.
-        pub fn replay(log: *const Self, rt: *Rt) ?Rt.Event {
-            var last: ?Rt.Event = null;
-            for (log.inputs.items) |input| {
-                last = switch (input) {
+        /// Hands every message of the log to `rt`, in order, as `replaying`
+        /// does. Returns the event of the last message, valid as the
+        /// runtime's events are, or null for an empty log.
+        pub fn replay(log: *const Self, rt: *Rt) ?Event {
+            var replay_of = log.replaying(rt);
+            var last: ?Event = null;
+            while (replay_of.next()) |replayed| last = replayed.event;
+            return last;
+        }
+
+        /// A replay of the log on `rt`, a message each time its `next` is
+        /// called. `rt` is fresh, on an app core made as the recorded one
+        /// was. The log must outlive the replay.
+        pub fn replaying(log: *const Self, rt: *Rt) Replay {
+            return .{ .log = log, .rt = rt };
+        }
+
+        /// The event a message led to.
+        pub const Event = Rt.Event;
+        /// A message the runtime refused: what a `rejected` event says.
+        pub const Rejected = Rt.Rejected;
+        /// The machine is broken: what a `failed` event says.
+        pub const Failed = Rt.Failed;
+
+        /// A message of a log that was replayed, and how it ended.
+        pub const Replayed = struct {
+            /// Its place in the log, from 0.
+            index: usize,
+            /// The message, as the log holds it.
+            input: Input,
+            /// The event it led to, valid as the runtime's events are: until
+            /// the next message.
+            event: Event,
+        };
+
+        /// Hands the messages of a log to a runtime one at a time, so that
+        /// a caller sees how each ended, and may read the runtime between
+        /// two.
+        pub const Replay = struct {
+            log: *const Self,
+            rt: *Rt,
+            /// The place of the next message in the log.
+            index: usize = 0,
+
+            /// Hands the next message of the log to the runtime, through the
+            /// function that received it, and takes the effects it asked
+            /// for, as a driver does; they are not run, since the log holds
+            /// how each ended. Null once every message is replayed.
+            pub fn next(r: *Replay) ?Replayed {
+                if (r.index == r.log.inputs.items.len) return null;
+                const input = r.log.inputs.items[r.index];
+                const rt = r.rt;
+                const event = switch (input) {
                     .start => rt.start(),
                     .send => |s| rt.sendAny(s.action, s.payload, s.revision),
                     .edit => |e| rt.edit(e.fields, e.revision),
-                    .resolve => |r| rt.resolve(r.id, r.outcome),
+                    .resolve => |o| rt.resolve(o.id, o.outcome),
                     .progress => |p| rt.progress(p.id, p.data),
                     .cancel => |id| rt.cancel(id),
                     .notify => |n| rt.notify(n),
                     .start_task => |t| rt.startTask(t),
                     .refresh => rt.refresh(),
-                    .refuse => |r| rt.refuse(r),
+                    .refuse => |o| rt.refuse(o),
                 };
                 _ = rt.takeStarted();
+                defer r.index += 1;
+                return .{ .index = r.index, .input = input, .event = event };
             }
-            return last;
-        }
+        };
     };
 }

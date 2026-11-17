@@ -240,6 +240,49 @@ test "a log holds the messages refused, and the data of each, as JSON" {
     defer copy.destroy();
     try expectSame(original, copy);
     try expect(copy.trail.items.len != 0);
+
+    // Replayed one message at a time, each says how it ended: the three refused, refused again.
+    var read = try Busy.Log.read(gpa, text);
+    defer read.deinit();
+    const each = Busy.create();
+    defer each.destroy();
+    var replay = read.replaying(each.runtime);
+    var refused: std.ArrayList(usize) = .empty;
+    defer refused.deinit(gpa);
+    var count: usize = 0;
+    while (replay.next()) |r| : (count += 1) {
+        try expectEqual(count, r.index);
+        try expect(uim.typed.eql(read.inputs.items[count], r.input));
+        switch (r.event) {
+            .rejected => |rejected| {
+                const reason: uim.runtime.RejectedReason = switch (refused.items.len) {
+                    0 => .not_running,
+                    1 => .unreadable,
+                    else => .stale,
+                };
+                try expectEqual(reason, rejected.reason);
+                try refused.append(gpa, r.index);
+            },
+            .failed => return error.TestUnexpectedFailure,
+            else => {},
+        }
+        // The runtime is read between two messages.
+        try expectEqual(r.index != 0, each.runtime.depth() != 0);
+    }
+    try expectEqual(null, replay.next());
+    try expectEqual(log.inputs.items.len, count);
+    try std.testing.expectEqualSlices(usize, &.{ 0, 7, 9 }, refused.items);
+    try expectSame(original, each);
+}
+
+test "the runtime and the log name what a failed and a rejected event hold" {
+    const M = machines.busy.M;
+    const Rt = uim.Runtime(M);
+    // The name of what a `failed` event holds, on the runtime and on the log.
+    try expect(Rt.Failed == uim.runtime.Failed);
+    try expect(uim.MessageLog(M).Failed == uim.runtime.Failed);
+    try expect(@FieldType(Rt.Event, "failed") == Rt.Failed);
+    try expect(uim.MessageLog(M).Rejected == Rt.Rejected);
 }
 
 test "a log records what a host hands its runtime, and is read once the host is gone" {

@@ -354,10 +354,17 @@ pub fn Host(comptime M: type) type {
         /// of many effects, whose `run(comptime effect, job, request)` takes
         /// the effect; otherwise as `Executor.typed`. An effect listed twice,
         /// and an implementation of the form of one effect, don't compile.
+        /// Its compile-time work is one pass over `effects`, with the quota
+        /// of branches it needs, so a caller raises none.
         pub fn routesOf(comptime effects: []const M.Effect, impl: anytype) [effects.len]Route {
-            comptime for (effects, 0..) |effect, i| for (effects[0..i]) |earlier| {
-                if (effect == earlier) @compileError(@tagName(effect) ++ " is listed twice");
-            };
+            comptime {
+                @setEvalBranchQuota(1000 + 10 * effects.len);
+                var seen: [effect_count]bool = @splat(false);
+                for (effects) |effect| {
+                    if (seen[@backingInt(effect)]) @compileError(@tagName(effect) ++ " is listed twice");
+                    seen[@backingInt(effect)] = true;
+                }
+            }
             var out: [effects.len]Route = undefined;
             inline for (effects, &out) |effect, *route|
                 route.* = .{ .effect = effect, .executor = Executor.ofMany(effect, impl) };

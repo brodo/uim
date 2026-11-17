@@ -37,6 +37,13 @@ static void on_event(void *ctx, const t_event *event) {
         if (gauge) (void)gauge->done;
         if (speed) (void)t_Speed_text(*speed);
     }
+    /* The view model by its type, whichever view it is: NULL for a view with another type. */
+    {
+        const t_Model *model = t_shown_as_Model(event);
+        const t_Tally *tally = t_shown_as_Tally(event);
+        if (model && model->has_last) (void)model->last[0];
+        if (tally) (void)tally->count;
+    }
     /* The app's words: a constant, and the text of an enum's case. */
     if (home && home->has_last) (void)t_Speed_text(T_Speed_slow);
     (void)t_Speed_text(T_Speed_fast)[0];

@@ -78,6 +78,9 @@ pub const Failed = struct {
     };
 };
 
+/// `Failed` by a name that `Runtime(M).Failed` doesn't hide.
+const MachineFailed = Failed;
+
 /// Why a message was refused.
 pub const RejectedReason = enum(u32) {
     /// The message arrived before `start`, or it is an action or a task and
@@ -312,7 +315,8 @@ pub fn Runtime(comptime M: type) type {
         };
 
         /// A call in flight, as the reading hooks `state` and `viewModel`
-        /// get it: data, without words.
+        /// get it: data, without words. `call(op)` reads what the call was
+        /// made with, for a call of `op`.
         pub const Running = struct {
             id: u64,
             op: M.Operation,
@@ -329,10 +333,27 @@ pub fn Runtime(comptime M: type) type {
             /// The data of the latest progress report of that effect: its case.
             /// Null for a call whose effect reported nothing.
             progress: ?M.Progress,
+            /// The runtime's record of the call, which `call` reads; null in
+            /// one a driver builds itself.
+            made: ?*const Box = null,
+
+            /// The call as the other hooks of a call of `op` get it, if it
+            /// is one, while the hook it was handed to runs: its action with
+            /// the payload, its params, the request `prepare` made, its
+            /// subject, the step it waits for and what it kept, all of
+            /// them the call's, read-only. Null for a call of another
+            /// operation, and for one a driver builds itself.
+            pub fn call(running: *const Running, comptime op: M.Operation) ?Call(op) {
+                if (running.op != op) return null;
+                const box = running.made orelse return null;
+                return callFrom(op, &box.request.call, box);
+            }
         };
 
         /// A call in flight, as the `shown` event lists it: the fields of
-        /// its `Running`, and what it is doing, in the app's words.
+        /// its `Running` but the runtime's record of the call, which the
+        /// event outlives, and what it is doing, in the app's words. An
+        /// event is data: a driver copies it whole.
         pub const Entry = struct {
             id: u64,
             op: M.Operation,
@@ -347,26 +368,41 @@ pub fn Runtime(comptime M: type) type {
             /// when the event is built, and empty for an app core without one.
             doing: []const u8 = "",
 
+            /// The fields of a `Running` an entry holds: all but `made`.
+            const shared = blk: {
+                const all = @typeInfo(Running).@"struct".field_names;
+                var out: [all.len - 1][]const u8 = undefined;
+                var i = 0;
+                for (all) |name| if (!std.mem.eql(u8, name, "made")) {
+                    out[i] = name;
+                    i += 1;
+                };
+                const done = out;
+                break :blk done;
+            };
+
             /// The entry of the call `running` is, with the words `doing`.
             pub fn of(running: Running, doing: []const u8) Entry {
                 var out: Entry = undefined;
-                inline for (@typeInfo(Running).@"struct".field_names) |name| @field(out, name) = @field(running, name);
+                inline for (shared) |name| @field(out, name) = @field(running, name);
                 out.doing = doing;
                 return out;
             }
 
-            /// The call as the reading hooks get it.
+            /// The call as the reading hooks get it, without the runtime's
+            /// record of it: its `call` is null.
             pub fn data(entry: *const Entry) Running {
                 var out: Running = undefined;
-                inline for (@typeInfo(Running).@"struct".field_names) |name| @field(out, name) = @field(entry, name);
+                inline for (shared) |name| @field(out, name) = @field(entry, name);
+                out.made = null;
                 return out;
             }
 
             comptime {
                 const fields = @typeInfo(Entry).@"struct".field_names;
-                const of_running = @typeInfo(Running).@"struct".field_names;
-                if (fields.len != of_running.len + 1) @compileError("an Entry is a Running and its `doing`");
-                for (of_running) |name| {
+                if (fields.len != shared.len + 1)
+                    @compileError("an Entry is a Running but its `made`, and its `doing`");
+                for (shared) |name| {
                     if (@FieldType(Entry, name) != @FieldType(Running, name))
                         @compileError("an Entry has the field " ++ name ++ " of a Running");
                 }
@@ -516,8 +552,11 @@ pub fn Runtime(comptime M: type) type {
             waiting,
             rejected: Rejected,
             finished,
-            failed: Failed,
+            failed: Self.Failed,
         };
+
+        /// The machine is broken: what a `failed` event says.
+        pub const Failed = MachineFailed;
 
         /// The project-specific, side-effect-free part of the core. Build one
         /// with `App.of(&impl)`. A hook can't fail: it allocates with `must`,
@@ -621,22 +660,7 @@ pub fn Runtime(comptime M: type) type {
                         return @ptrCast(@alignCast(p));
                     }
                     fn callOf(comptime op: M.Operation, call: *const OpCall, made: ?*const Box) Call(op) {
-                        const made_request: ?*const Request = if (made) |b| &b.request else null;
-                        return .{
-                            .action = M.callAction(op, call.action, call.payload),
-                            .params = @field(call.params, @tagName(op)),
-                            .form = call.form,
-                            .view = call.view,
-                            .stack = call.stack,
-                            .task = call.task,
-                            .mode = call.mode,
-                            .id = call.id,
-                            .request = if (made_request) |r| @field(r.request, @tagName(op)) else null,
-                            .subject = if (made_request) |r| r.subject else null,
-                            .step = if (made_request) |r| if (r.effect) |e| stepOf(op, e) else null else null,
-                            .effect = if (made_request) |r| r.waitsFor() else null,
-                            .kept = if (made) |b| keptOf(op, b) else null,
-                        };
+                        return callFrom(op, call, made);
                     }
                     fn stepCallOf(comptime op: M.Operation, box: *Box) StepCall(op) {
                         const call = callOf(op, &box.request.call, box);
@@ -823,6 +847,27 @@ pub fn Runtime(comptime M: type) type {
         };
 
         // ---- between the runtime's unions and the types of one operation ----
+
+        /// `call`, a call of `op`, as a hook of the app core gets it, with
+        /// what `made`, its box once `prepare` made its request, holds.
+        fn callFrom(comptime op: M.Operation, call: *const OpCall, made: ?*const Box) Call(op) {
+            const made_request: ?*const Request = if (made) |b| &b.request else null;
+            return .{
+                .action = M.callAction(op, call.action, call.payload),
+                .params = @field(call.params, @tagName(op)),
+                .form = call.form,
+                .view = call.view,
+                .stack = call.stack,
+                .task = call.task,
+                .mode = call.mode,
+                .id = call.id,
+                .request = if (made_request) |r| @field(r.request, @tagName(op)) else null,
+                .subject = if (made_request) |r| r.subject else null,
+                .step = if (made_request) |r| if (r.effect) |e| stepOf(op, e) else null else null,
+                .effect = if (made_request) |r| r.waitsFor() else null,
+                .kept = if (made) |b| keptOf(op, b) else null,
+            };
+        }
 
         /// What the call of `box`, a call of `op`, keeps between its steps.
         fn keptOf(comptime op: M.Operation, box: *const Box) *M.KeptOf(op) {
@@ -1011,7 +1056,7 @@ pub fn Runtime(comptime M: type) type {
         /// The views the current message closed. Freed when the next one begins.
         closed: std.ArrayList(*FrameBox) = .empty,
         status: enum { new, running, finished, failed } = .new,
-        failed: Failed = .{ .reason = .internal, .cause = "" },
+        failed: Self.Failed = .{ .reason = .internal, .cause = "" },
         err: ?ErrorInfo = null,
         err_arena: ArenaAllocator,
         /// The blocking or detached call, which holds the slot.
@@ -1713,17 +1758,19 @@ pub fn Runtime(comptime M: type) type {
         /// Goes to `first` and on from there, until a view is shown or the
         /// machine waits. `first_then` and `first_form` are for the first
         /// operation on the way: the `then` that replaces its own, and the
-        /// form the action submitted.
+        /// form the action submitted. A case or the `otherwise` of a route
+        /// adds its constants to `context` for what follows it.
         fn resolveTarget(
             rt: *Self,
             first: m.Target,
             action: ?M.Action,
             payload: M.Payload,
-            context: M.Context,
+            context_in: M.Context,
             first_then: ?m.Target,
             first_form: ?M.Form,
         ) Broken!Event {
             const a = rt.scratch.allocator();
+            var context = context_in;
             var target = first;
             var then_override = first_then;
             var form = first_form;
@@ -1771,6 +1818,8 @@ pub fn Runtime(comptime M: type) type {
                             rt.probed(.{ .otherwise = which });
                             target = route.otherwise;
                         }
+                        // The way taken adds its constants to the context, for where it leads.
+                        typed.merge(&context, M.routeConstants(which, taken));
                         continue;
                     },
                     .operation => |o| {
@@ -2101,7 +2150,7 @@ pub fn Runtime(comptime M: type) type {
 
         // ---- helpers ----
 
-        fn fail(rt: *Self, reason: Failed.Reason, cause: []const u8) Event {
+        fn fail(rt: *Self, reason: Self.Failed.Reason, cause: []const u8) Event {
             rt.failed = .{ .reason = reason, .cause = must(rt.arena.allocator().dupe(u8, cause)) };
             rt.status = .failed;
             return .{ .failed = rt.failed };
@@ -2218,6 +2267,7 @@ pub fn Runtime(comptime M: type) type {
                 .subject = r.subject,
                 .effect = r.waitsFor(),
                 .progress = box.progress,
+                .made = box,
             };
         }
 

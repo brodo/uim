@@ -32,6 +32,9 @@ static void on_event(void *ctx, const t_event *event) {
     /* The progress of the blocking request by its type, whichever effect reports it: NULL for another type. */
     if (const t_Gauge *gauge = t_progress_as_Gauge(t_blocking(event))) (void)gauge->done;
     if (const t_Speed *speed = t_progress_as_Speed(t_blocking(event))) (void)t_Speed_text(*speed);
+    /* The view model by its type, whichever view it is: NULL for a view with another type. */
+    if (const t_Model *model = t_shown_as_Model(event)) (void)model->has_last;
+    if (const t_Tally *tally = t_shown_as_Tally(event)) (void)tally->count;
     /* The app's words: a constant, and the text of an enum's case. */
     if (home && home->has_last) (void)t_Speed_text(T_Speed_slow);
     (void)t_Speed_text(T_Speed_fast)[0];
