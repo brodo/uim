@@ -94,22 +94,35 @@ pub const RejectedReason = enum(u32) {
     /// The `when` of the action or the task doesn't hold, or the request is
     /// not the sender's to resolve.
     not_available = 5,
-    /// The action needs a valid form, and the view's form is not.
-    form_not_valid = 6,
     /// The payload is not the case of the action, or the progress data not
     /// that of the request's operation.
-    wrong_payload = 7,
+    wrong_payload = 6,
     /// No open view has the form of the edit.
-    no_form = 8,
+    no_form = 7,
     /// A request id the runtime never handed out.
-    unknown_request = 9,
+    unknown_request = 8,
     /// The operation of the request can't be cancelled.
-    not_cancellable = 10,
+    not_cancellable = 9,
     /// The task is running already.
-    already_running = 11,
+    already_running = 10,
     /// A value of the message could not be read, as it can across the C ABI.
-    unreadable = 12,
+    unreadable = 11,
 };
+
+/// What `validate` says of a field of a form. Only a valid field lets its
+/// form be valid.
+pub const FieldState = enum {
+    /// Nothing is wrong with it.
+    valid,
+    /// It is not valid, and says nothing yet: it has no error to show.
+    quiet,
+    /// It is not valid, and shows its error.
+    @"error",
+};
+
+/// Why an action of the top view can't run now. A submit whose form is not
+/// valid is the form's to refuse: it is not rejected.
+const Refusal = enum { busy, not_available, form };
 
 /// The app core and the machine disagree where no operation can take the blame.
 const Broken = error{Broken};
@@ -361,19 +374,45 @@ pub fn Runtime(comptime M: type) type {
         };
 
         /// What the app core's `validate` hook says of the form `form`: its
-        /// fields as the app core holds them, and an error and a hint per
-        /// field, null for none. The form is valid when no field has an error.
+        /// fields as the app core holds them, and per field an error and a
+        /// hint, null for none, and whether it is quiet. A field with an
+        /// error is not valid and shows it; one that is quiet and has no
+        /// error is not valid and shows nothing yet; any other is valid
+        /// (`state`). The form is valid when every field is.
         pub fn Checked(comptime form: M.Form) type {
             return struct {
+                const names = @typeInfo(M.FieldsOf(form)).@"struct".field_names;
+
                 fields: M.FieldsOf(form),
                 errors: M.NotesOf(form) = .{},
                 hints: M.NotesOf(form) = .{},
+                quiet: M.FlagsOf(form) = .{},
 
                 pub fn valid(c: Checked(form)) bool {
-                    inline for (@typeInfo(M.NotesOf(form)).@"struct".field_names) |name| {
-                        if (@field(c.errors, name) != null) return false;
+                    inline for (names) |name| {
+                        if (@field(c.errors, name) != null or @field(c.quiet, name)) return false;
                     }
                     return true;
+                }
+
+                /// What the form says of `field`.
+                pub fn state(c: Checked(form), field: M.FieldOf(form)) FieldState {
+                    inline for (names) |name| if (field == @field(M.FieldOf(form), name)) {
+                        if (@field(c.errors, name) != null) return .@"error";
+                        return if (@field(c.quiet, name)) .quiet else .valid;
+                    };
+                    unreachable;
+                }
+
+                /// `field` says nothing of its error yet: a field with an
+                /// error loses it and is quiet, so it stays not valid. A
+                /// field without one stays as it is.
+                pub fn quieten(c: *Checked(form), field: M.FieldOf(form)) void {
+                    inline for (names) |name| if (field == @field(M.FieldOf(form), name)) {
+                        if (@field(c.errors, name) == null) return;
+                        @field(c.errors, name) = null;
+                        @field(c.quiet, name) = true;
+                    };
                 }
             };
         }
@@ -388,18 +427,27 @@ pub fn Runtime(comptime M: type) type {
         };
 
         /// The form of the top view, as a shell renders it: what the app
-        /// core's `validate` said of it, whether it is valid, and how many
+        /// core's `validate` said of it, whether it is valid, how many
         /// edits of it the runtime has received in the session, those it
-        /// refused too. A shell that counts the edits it sends for the form
-        /// knows by `edits` whether the event includes every one of them.
+        /// refused too, and how many submits of it the form refused because
+        /// it was not valid. A shell that counts the edits it sends for the
+        /// form knows by `edits` whether the event includes every one of
+        /// them, and one that keeps `refused` knows a submit was refused.
         pub const Form = struct {
             valid: bool,
             edits: u64,
+            refused: u64,
             checked: CheckedForm,
 
             /// Which form it is.
             pub fn form(f: *const Form) M.Form {
                 return std.meta.activeTag(f.checked);
+            }
+
+            /// What the form says of `field`, if it is the form `of`.
+            pub fn state(f: *const Form, comptime of: M.Form, field: M.FieldOf(of)) ?FieldState {
+                if (f.form() != of) return null;
+                return @field(f.checked, @tagName(of)).state(field);
             }
         };
 
@@ -492,6 +540,7 @@ pub fn Runtime(comptime M: type) type {
                 doing: *const fn (Allocator, *const anyopaque, *const Box) []const u8,
                 slice: *const fn (Allocator, *const anyopaque, Frame, M.List, usize, usize) ?[]const M.Item,
                 edit: *const fn (*anyopaque, M.Fields) void,
+                onRefused: *const fn (*anyopaque, M.Form) void,
                 validate: *const fn (Allocator, *const anyopaque, M.Form) CheckedForm,
                 onOpen: *const fn (*anyopaque, Frame) void,
                 onClose: *const fn (*anyopaque, Frame) void,
@@ -534,13 +583,15 @@ pub fn Runtime(comptime M: type) type {
             /// - `viewModel(arena, comptime view, params, running) M.ViewModelOf(view)`: what the
             ///   shell renders. It may be left out if no view has a view model type.
             /// - `validate(arena, comptime form) Checked(form)`: the fields of the form as the
-            ///   app core holds them, with an error and a hint per field. It may be left out if
-            ///   the machine has no forms.
+            ///   app core holds them, with an error and a hint per field and the fields that are
+            ///   quiet, not valid with nothing to show yet. It may be left out if the machine has
+            ///   no forms.
             /// And any of:
-            /// - `applyError(comptime op, call: Call(op), err) void`: an error of a call that
-            ///   neither `prepare` nor `step` saw: `Busy`, when the slot is taken and the call is
-            ///   not prepared, and `Superseded`, when a newer call replaced it. `call.kept` is
-            ///   what a replaced call kept, which the runtime frees.
+            /// - `applyError(comptime op, call: Call(op), err) void`: an error of a call that no
+            ///   `step` saw: `Busy`, when the slot is taken and the call is not prepared, the
+            ///   error `prepare` failed the call with, which a hook that only reads could not
+            ///   keep, and `Superseded`, when a newer call replaced it. `call.kept` is what a
+            ///   replaced call kept, which the runtime frees.
             /// - `onProgress(comptime op, call: Call(op), data: M.StepProgress(op)) void`.
             /// - `doing(arena, comptime op, call: Call(op)) []const u8`: what a call in flight
             ///   is doing, in the app's words, asked once per call when a `shown` event is
@@ -548,6 +599,10 @@ pub fn Runtime(comptime M: type) type {
             ///   kept. It is the `doing` of the call's entry in the event, which is empty without
             ///   the hook.
             /// - `edit(comptime form, fields: M.FieldsOf(form)) void`.
+            /// - `onRefused(comptime form) void`: the form of the top view refused a submit,
+            ///   an action with `valid_form`, because it was not valid. The top view is shown
+            ///   again after it, so an app core that shows more of a form after a submit, such
+            ///   as the errors of its quiet fields, does so here.
             /// - `onExternal(comptime kind, data: M.NotificationOf(kind)) void`.
             /// - `slice(arena, comptime view, comptime list, params, offset, limit) ?[]const M.ItemOf(list)`:
             ///   a window of a long list of the view, or null if the app core has none.
@@ -712,6 +767,12 @@ pub fn Runtime(comptime M: type) type {
                             inline else => |of_form, form| self(p).edit(form, of_form),
                         }
                     }
+                    fn onRefused(p: *anyopaque, form: M.Form) void {
+                        if (comptime noCase(M.Fields) or !@hasDecl(T, "onRefused")) return;
+                        switch (form) {
+                            inline else => |f| self(p).onRefused(f),
+                        }
+                    }
                     fn validate(a: Allocator, p: *const anyopaque, form: M.Form) CheckedForm {
                         if (comptime noCase(M.Fields)) unreachable;
                         switch (form) {
@@ -750,6 +811,7 @@ pub fn Runtime(comptime M: type) type {
                         .doing = doing,
                         .slice = sliceHook,
                         .edit = editHook,
+                        .onRefused = onRefused,
                         .validate = validate,
                         .onOpen = onOpen,
                         .onClose = onClose,
@@ -982,6 +1044,8 @@ pub fn Runtime(comptime M: type) type {
         form_arena: ArenaAllocator,
         /// How many edits of each form the runtime has received in the session.
         edits: [form_names.len]u64 = @splat(0),
+        /// How many submits each form has refused in the session.
+        refused: [form_names.len]u64 = @splat(0),
         broken_cause: []const u8 = "",
         /// Steps the current message has taken in `resolveTarget`.
         steps: usize = 0,
@@ -1142,7 +1206,8 @@ pub fn Runtime(comptime M: type) type {
         /// Delivers a user action with the payload of its type, `{}` for an
         /// action without one (`M.PayloadOf(action)`). `revision` is that of
         /// the `Shown` event the user acted on; an action sent for an older
-        /// view stack is rejected as stale.
+        /// view stack is rejected as stale. A submit whose form is not valid
+        /// is refused by the form: the top view is shown again.
         pub fn send(rt: *Self, comptime action: M.Action, payload: M.PayloadOf(action), revision: ?u64) Event {
             return rt.sendAny(action, M.payloadOf(action, payload), revision);
         }
@@ -1385,16 +1450,18 @@ pub fn Runtime(comptime M: type) type {
             if (rt.busy(found)) return reject(message, .busy, rt.waitingFor());
             const info = found orelse
                 return reject(message, .no_such_action, print(a, "{t} has no action {t}", .{ frame.view, action }));
-            if (rt.refusal(info, rt.liveState())) |reason| return reject(message, reason, switch (reason) {
-                .busy => rt.waitingFor(),
-                .form_not_valid => print(a, "the form of {t} is not valid", .{frame.view}),
-                else => "not available in the current state",
-            });
+            const refused = rt.refusal(info, rt.liveState());
+            if (refused) |why| switch (why) {
+                .busy => return reject(message, .busy, rt.waitingFor()),
+                .not_available => return reject(message, .not_available, "not available in the current state"),
+                .form => {},
+            };
             if (indexOf(std.meta.activeTag(payload)) != info.def.payload) return reject(message, .wrong_payload, print(
                 a,
                 "{t} takes {t}, not {t}",
                 .{ action, toEnum(std.meta.Tag(M.Payload), info.def.payload), std.meta.activeTag(payload) },
             ));
+            if (refused == .form) return rt.refuseSubmit(frame.view);
 
             rt.err = null;
             // The top view's params, then the action's constants, then the
@@ -1610,7 +1677,8 @@ pub fn Runtime(comptime M: type) type {
 
         /// Follows the error route of `err`, whose name and cause are copied
         /// here, once. The app core hears of it if `tell` is set: for `Busy`,
-        /// which no hook of the call saw.
+        /// which no hook of the call saw, and for the error `prepare` failed
+        /// the call with, which a hook that only reads could not keep.
         fn onError(
             rt: *Self,
             op: M.Operation,
@@ -1760,7 +1828,10 @@ pub fn Runtime(comptime M: type) type {
                 return try rt.onError(op, busy_now, .{ .call = call }, action, payload, context);
             };
             switch (rt.prepareCall(ba, call)) {
-                .fail => |raised| return try rt.onError(op, rt.checkError(op, raised), null, action, payload, context),
+                .fail => |raised| {
+                    const err = rt.checkError(op, raised);
+                    return try rt.onError(op, err, .{ .call = call }, action, payload, context);
+                },
                 .request => |request_of| {
                     rt.fillRequest(box, request_of);
                     if (mode == .concurrent) {
@@ -1962,16 +2033,29 @@ pub fn Runtime(comptime M: type) type {
         }
 
         /// Why an action of the top view can't run now, or null if it can.
-        fn refusal(rt: *Self, info: *const m.Accepted, live: *const State) ?RejectedReason {
+        fn refusal(rt: *Self, info: *const m.Accepted, live: *const State) ?Refusal {
             if (rt.busy(info)) return .busy;
             const frame = rt.top().?;
             const cx: ViewCx = .{ .state = live, .view = frame.view, .params = frame.params };
             if (!M.conditions.when(sourceOf(info), info.place, cx)) return .not_available;
             if (info.def.valid_form) {
-                const form = rt.topForm() orelse return .form_not_valid;
-                if (!form.valid) return .form_not_valid;
+                // The checks allow `valid_form` only in a view with a form.
+                const form = rt.topForm().?;
+                if (!form.valid) return .form;
             }
             return null;
+        }
+
+        /// A submit sent in `view` whose form is not valid: the form refuses
+        /// it. Nothing runs, and the current error stays; the refusal counts
+        /// in the form's `refused`, the app core's `onRefused` hears of it,
+        /// and the top view is shown again with what the app core made of it.
+        fn refuseSubmit(rt: *Self, view: M.View) Broken!Event {
+            const form = M.formOf(view).?;
+            rt.refused[indexOf(form)] += 1;
+            rt.app.vtable.onRefused(rt.app.ptr, form);
+            rt.changed();
+            return rt.snapshot();
         }
 
         /// The form of the top view as the app core's `validate` says it
@@ -1984,6 +2068,7 @@ pub fn Runtime(comptime M: type) type {
             const form = toEnum(M.Form, index);
             if (rt.form) |*held| if (held.form() == form) {
                 held.edits = rt.edits[index];
+                held.refused = rt.refused[index];
                 return held;
             };
             _ = rt.form_arena.reset(.retain_capacity);
@@ -1991,7 +2076,7 @@ pub fn Runtime(comptime M: type) type {
             const valid = switch (checked) {
                 inline else => |c| c.valid(),
             };
-            rt.form = .{ .valid = valid, .edits = rt.edits[index], .checked = checked };
+            rt.form = .{ .valid = valid, .edits = rt.edits[index], .refused = rt.refused[index], .checked = checked };
             return &rt.form.?;
         }
 

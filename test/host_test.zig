@@ -1185,11 +1185,11 @@ test "the event structs are laid out as C lays them out" {
     try expectEqual(16 + 10 * word, @sizeOf(abi.Shown));
 
     try expectEqual(
-        .{ 0, 4, 8, 16, 16 + word, 16 + 2 * word, 16 + 3 * word, 16 + 4 * word },
+        .{ 0, 4, 8, 16, 24, 24 + word, 24 + 2 * word, 24 + 3 * word, 24 + 4 * word },
         .{
-            @offsetOf(abi.Form, "form_id"),    @offsetOf(abi.Form, "valid"),  @offsetOf(abi.Form, "edits"),
-            @offsetOf(abi.Form, "fields"),     @offsetOf(abi.Form, "errors"), @offsetOf(abi.Form, "hints"),
-            @offsetOf(abi.Form, "fields_len"), @sizeOf(abi.Form),
+            @offsetOf(abi.Form, "form_id"), @offsetOf(abi.Form, "valid"),      @offsetOf(abi.Form, "edits"),
+            @offsetOf(abi.Form, "refused"), @offsetOf(abi.Form, "fields"),     @offsetOf(abi.Form, "errors"),
+            @offsetOf(abi.Form, "hints"),   @offsetOf(abi.Form, "fields_len"), @sizeOf(abi.Form),
         },
     );
     try expectEqual(

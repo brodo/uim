@@ -53,6 +53,10 @@ fn World(comptime M: type) type {
         /// What `validate` says of the field `name`.
         form_error: ?[]const u8 = null,
         form_hint: ?[]const u8 = null,
+        /// `name` says nothing of its error until a submit was refused.
+        quiet_until_refused: bool = false,
+        /// The forms whose submit was refused, as `onRefused` heard them.
+        refused: std.ArrayList(M.Form) = .empty,
         /// What the hooks saw, the reading hooks included, which write it
         /// through this pointer.
         seen: *Spy,
@@ -233,11 +237,18 @@ fn World(comptime M: type) type {
 
         pub fn validate(w: *const Self, _: Allocator, comptime form: M.Form) R.Checked(form) {
             w.seen.validated += 1;
-            return .{
+            var out: R.Checked(form) = .{
                 .fields = w.forms.get(form) orelse uim.FormStore(M).initial(form),
                 .errors = .{ .name = w.form_error },
                 .hints = .{ .name = w.form_hint },
             };
+            const heard = std.mem.indexOfScalar(M.Form, w.refused.items, form) != null;
+            if (w.quiet_until_refused and !heard) out.quieten(.name);
+            return out;
+        }
+
+        pub fn onRefused(w: *Self, comptime form: M.Form) void {
+            must(w.refused.append(w.a, form));
         }
 
         pub fn onOpen(w: *Self, comptime view: M.View, params: M.ViewParamsOf(view)) void {
@@ -678,12 +689,68 @@ test "the validForm gate" {
     const ev = try Act.shown(s.hsend(.withParams, .{}));
     try expect(!ev.form.?.valid);
     try expectEqual(null, std.mem.findScalar(rt_actions.Action, ev.actions, .submit));
-    try expectEqual(.form_not_valid, (try Act.rejected(s.hsend(.submit, {}))).reason);
+    // A submit sent all the same is the form's to refuse: nothing runs, and the form counts it.
+    const view, const revision, const prepared = .{ ev.view, ev.revision, s.seen.submitted.items.len };
+    const refused = try Act.shown(s.hsend(.submit, {}));
+    try expectEqual(.{ view, revision, @as(u64, 1) }, .{ refused.view, refused.revision, refused.form.?.refused });
+    try expectEqual(prepared, s.seen.submitted.items.len);
+    try std.testing.expectEqualSlices(rt_actions.Form, &.{.F}, s.world.refused.items);
     // A hint doesn't make a form invalid.
     s.world.form_error = null;
     s.world.form_hint = "Will be trimmed";
     try expect(s.rt.isAvailable(.submit));
     try expectEqual(.Home, (try Act.shown(s.hsend(.submit, {}))).view);
+}
+
+test "a quiet field keeps its form from being valid and shows nothing, until the app core shows it" {
+    const s = try Act.create();
+    defer s.destroy();
+    _ = s.hstart();
+    s.world.form_error = "Required";
+    s.world.quiet_until_refused = true;
+    const opened = (try Act.shown(s.hsend(.withParams, .{}))).form.?;
+    try expect(!opened.valid);
+    try expectEqual(null, opened.checked.F.errors.name);
+    try expectEqual(.quiet, opened.state(.F, .name).?);
+    try expect(!s.rt.isAvailable(.submit));
+    // The submit is refused, the app core hears of it and shows the error from now on.
+    const refused = (try Act.shown(s.hsend(.submit, {}))).form.?;
+    try expectEqual(.@"error", refused.state(.F, .name).?);
+    try expectEqualStrings("Required", refused.checked.F.errors.name.?);
+    try expectEqual(1, refused.refused);
+    // A field with nothing wrong is valid, quiet or not; one with an error shows it, quiet or not.
+    const R = Act.R;
+    var checked: R.Checked(.F) = .{ .fields = .{}, .quiet = .{ .name = true } };
+    try expectEqual(.quiet, checked.state(.name));
+    checked.quiet.name = false;
+    checked.quieten(.name); // it has no error to say nothing of
+    try expectEqual(.valid, checked.state(.name));
+    try expect(checked.valid());
+    checked.errors.name = "Taken";
+    checked.quiet.name = true;
+    try expectEqual(.@"error", checked.state(.name));
+}
+
+test "a submit is checked for being stale, available and of its payload before its form refuses it" {
+    const s = try Act.create();
+    defer s.destroy();
+    _ = s.hstart();
+    s.world.form_error = "Required";
+    const revision = (try Act.shown(s.hsend(.withParams, .{}))).revision;
+    try expectEqual(.stale, (try Act.rejected(s.rt.send(.submit, {}, revision - 1))).reason);
+    try expectEqual(.wrong_payload, (try Act.rejected(s.sendAny(.submit, .{ .X = .{} }))).reason);
+    try expectEqual(0, s.world.refused.items.len);
+    try expectEqual(1, (try Act.shown(s.rt.send(.submit, {}, revision))).form.?.refused);
+}
+
+test "applyError hears of the error prepare failed a call with" {
+    const s = try Requests.create();
+    defer s.destroy();
+    _ = s.rt.start();
+    s.world.prepare_fails = .{ .name = .@"Form.Invalid", .cause = "name: Required" };
+    _ = try Requests.shown(s.send(.check, {}));
+    try expectStrings(&.{"Op.Check Form.Invalid"}, s.world.applied.items);
+    try expectStrings(&.{"applyError Op.Check null"}, s.seen.requests.items);
 }
 
 test "the form of the top view comes with the event: its fields, its notes, whether it is valid and its edits" {
@@ -1691,7 +1758,8 @@ test "an operation that would wait for a taken slot fails with Busy before it is
     try expectStrings(&.{"Op.Check -"}, s.seen.submitted.items); // Op.Save was not prepared
     try expectEqualSlices(ev.stack, &.{ .Home, .Err });
     try expectEqual(.Busy, ev.@"error".?.name);
-    try expectStrings(&.{"Op.Save Busy"}, s.world.applied.items); // not Op.Check: its own `prepare` failed
-    try expectStrings(&.{"applyError Op.Save null"}, s.seen.requests.items);
+    // Each is told: Op.Check of the error its `prepare` failed with, Op.Save of `Busy`.
+    try expectStrings(&.{ "Op.Check Boom", "Op.Save Busy" }, s.world.applied.items);
+    try expectStrings(&.{ "applyError Op.Check null", "applyError Op.Save null" }, s.seen.requests.items);
     try expectEqual(0, s.rt.takeStarted().len);
 }

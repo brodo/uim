@@ -24,7 +24,8 @@
 //!   payload, and `PayloadOf(action)`, the one payload type of an action
 //! - `Subject`, the machine's one type of what a call acts on
 //! - `FieldOf(form)`, the fields of a form as an enum, and
-//!   `labelOf(form, field)`, the label its fields type declares for a field
+//!   `labelOf(form, field)`, the label its fields type declares for a field;
+//!   `NotesOf(form)`, a text per field, and `FlagsOf(form)`, a flag per field
 //! - `machine`, the tables (machine.zig), with the actions each view accepts
 //! - `Condition`, the conditions, `Variable`, the variables they read, and
 //!   `ValueOf(variable)`, the type of a variable's value
@@ -288,6 +289,12 @@ pub fn Compiled(comptime d: def.Machine) type {
         /// errors or the hints the app core's `validate` says of them.
         pub fn NotesOf(comptime form: Form) type {
             return Notes(FieldsOf(form));
+        }
+        /// A flag for each field of `form`, by the field's name: the fields
+        /// the app core's `validate` says are quiet, not valid with nothing
+        /// to show yet.
+        pub fn FlagsOf(comptime form: Form) type {
+            return Flags(FieldsOf(form));
         }
         /// The fields of `form` as an enum, in their order: what `labelOf`
         /// takes, and the header's `<prefix>_<Form>_field`.
@@ -1129,6 +1136,16 @@ pub fn Notes(comptime F: type) type {
     const none: T = null;
     const attrs: [names.len]std.lang.Type.Struct.FieldAttributes = @splat(.{ .default_value_ptr = @ptrCast(&none) });
     const types: [names.len]type = @splat(T);
+    return @Struct(.auto, null, names, &types, &attrs);
+}
+
+/// A struct with a `bool = false` field for every field of the struct `F`,
+/// in its order: a flag per field.
+pub fn Flags(comptime F: type) type {
+    const names = @typeInfo(F).@"struct".field_names;
+    const off = false;
+    const attrs: [names.len]std.lang.Type.Struct.FieldAttributes = @splat(.{ .default_value_ptr = @ptrCast(&off) });
+    const types: [names.len]type = @splat(bool);
     return @Struct(.auto, null, names, &types, &attrs);
 }
 

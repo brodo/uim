@@ -948,11 +948,15 @@ const fixed_types =
     \\ * A shell counts the edits it sends for the form. A text field that has
     \\ * sent more than `edits` counts shows what it holds: the event is the echo
     \\ * of an older keystroke. One with as many shows the fields: what the core
-    \\ * made of the edits, or a value it set. */
+    \\ * made of the edits, or a value it set. A field that is not valid has no
+    \\ * error while it has nothing to show yet; `valid` is 0 all the same.
+    \\ * `refused` counts the submits the form refused while the session runs,
+    \\ * because it was not valid: such a submit is answered with the form. */
     \\typedef struct $p_form {
     \\    $p_form_id form_id;
     \\    uint8_t valid;
     \\    uint64_t edits;
+    \\    uint64_t refused;
     \\    const void *fields;
     \\    const char *const *errors;
     \\    const char *const *hints;
@@ -993,11 +997,13 @@ const fixed_types =
     \\/* Why a message was refused: no session runs; the session has already
     \\ * started; it was sent for an older revision; the machine waits for a
     \\ * request; the view has no such action; the action or the task is not
-    \\ * available now; the view's form is not valid; the payload or the progress
-    \\ * data is of another type; no open view has the form; the core made no
-    \\ * request with this id; the operation can't be cancelled; the task runs
-    \\ * already; or a value could not be read. A stale message is an ordinary
-    \\ * race, which a shell drops; most of the others are bugs of the shell. */
+    \\ * available now; the payload or the progress data is of another type; no
+    \\ * open view has the form; the core made no request with this id; the
+    \\ * operation can't be cancelled; the task runs already; or a value could
+    \\ * not be read. A stale message is an ordinary race, which a shell drops;
+    \\ * most of the others are bugs of the shell. A submit whose form is not
+    \\ * valid is not refused so: the form refuses it, and counts it in
+    \\ * `refused` of $p_form. */
     \\typedef enum $p_rejected_reason {
     \\    $P_REJECTED_NOT_RUNNING = 0,
     \\    $P_REJECTED_ALREADY_STARTED = 1,
@@ -1005,13 +1011,12 @@ const fixed_types =
     \\    $P_REJECTED_BUSY = 3,
     \\    $P_REJECTED_NO_SUCH_ACTION = 4,
     \\    $P_REJECTED_NOT_AVAILABLE = 5,
-    \\    $P_REJECTED_FORM_NOT_VALID = 6,
-    \\    $P_REJECTED_WRONG_PAYLOAD = 7,
-    \\    $P_REJECTED_NO_FORM = 8,
-    \\    $P_REJECTED_UNKNOWN_REQUEST = 9,
-    \\    $P_REJECTED_NOT_CANCELLABLE = 10,
-    \\    $P_REJECTED_ALREADY_RUNNING = 11,
-    \\    $P_REJECTED_UNREADABLE = 12
+    \\    $P_REJECTED_WRONG_PAYLOAD = 6,
+    \\    $P_REJECTED_NO_FORM = 7,
+    \\    $P_REJECTED_UNKNOWN_REQUEST = 8,
+    \\    $P_REJECTED_NOT_CANCELLABLE = 9,
+    \\    $P_REJECTED_ALREADY_RUNNING = 10,
+    \\    $P_REJECTED_UNREADABLE = 11
     \\} $p_rejected_reason;
     \\
     \\/* A message was refused and nothing ran. `message` says which function

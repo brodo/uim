@@ -144,13 +144,16 @@ pub const Shown = extern struct {
 };
 
 /// The form of the top view: whether it is valid, how many edits of it the
-/// core has applied, its fields (the struct of the form's fields type), and
-/// an error and a hint per field, in the order of the fields, null for none.
+/// core has received, how many submits of it were refused because it was not
+/// valid, its fields (the struct of the form's fields type), and an error and
+/// a hint per field, in the order of the fields, null for none. A field that
+/// is not valid and has nothing to show yet has no error.
 pub const Form = extern struct {
     /// The id of the form. It says what `fields` points to.
     form_id: u32,
     valid: u8,
     edits: u64,
+    refused: u64,
     fields: Shaped,
     errors: ?[*]const ?[*:0]const u8,
     hints: ?[*]const ?[*:0]const u8,
@@ -440,6 +443,7 @@ fn writeForm(comptime M: type, a: Allocator, f: *const rt_mod.Runtime(M).Form) A
                 .form_id = @backingInt(form),
                 .valid = @intFromBool(f.valid),
                 .edits = f.edits,
+                .refused = f.refused,
                 .fields = try cabi.writeValue(a, checked.fields),
                 .errors = if (names.len == 0) null else errors.ptr,
                 .hints = if (names.len == 0) null else hints.ptr,

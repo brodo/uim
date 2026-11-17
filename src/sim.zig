@@ -1407,7 +1407,8 @@ pub fn Simulation(comptime M: type) type {
                 return sim.choose([]const u8, &.{ "", "topic", "two words", long_text });
             }
 
-            /// Messages a correct shell would not send. They must be rejected and change nothing.
+            /// Messages a correct shell would not send. They must be rejected and change nothing, but
+            /// for a submit whose form is not valid, which the form refuses.
             fn pickMisuse(sim: *Simulator) Err!bool {
                 const a = sim.scratch.allocator();
                 const shown = try sim.shownNow() orelse return false;
@@ -1554,10 +1555,30 @@ pub fn Simulation(comptime M: type) type {
                 try sim.begin(.{ .misuse = .{ .kind = kind, .action = action, .payload = payload } });
                 const revision = shown.revision - @intFromBool(kind == .stale);
                 const ev = try sim.drive(sim.rt.sendAny(action, payload, revision));
+                if (kind == .unavailable and ev == .shown) {
+                    // A submit whose form is not valid, which nothing else keeps out, is the form's to
+                    // refuse: the top view is shown again, its form counts the submit, and nothing runs.
+                    // What the event says is read before `did` shows the view again.
+                    const same_view = ev.shown.revision == shown.revision;
+                    const after = ev.shown.form;
+                    try sim.did("misuse (unavailable): refused by its form", ev, true);
+                    const submits = findAction(shown.view, action).?.valid_form;
+                    const before = shown.form orelse
+                        return sim.violate("{t} has no form to refuse a submit", .{action});
+                    if (!submits or before.valid)
+                        return sim.violate("{t}, not available, was not rejected", .{action});
+                    const counted = if (after) |f|
+                        f.form() == before.form() and f.refused == before.refused + 1
+                    else
+                        false;
+                    if (!same_view or !counted or sim.rt.waiting() != null)
+                        return sim.violate("a submit the form refused did more than count it: {t}", .{action});
+                    return true;
+                }
                 const was_rejected = ev == .rejected and ev.rejected.reason == switch (kind) {
                     .stale => RejectedReason.stale,
                     .payload => .wrong_payload,
-                    .unavailable => ev.rejected.reason, // busy, not available or the form not valid
+                    .unavailable => ev.rejected.reason, // busy or not available
                 };
                 try sim.did(try a.print("misuse ({t})", .{kind}), ev, false);
                 if (!was_rejected) return sim.violate("a {t} message was not rejected as one", .{kind});

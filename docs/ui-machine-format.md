@@ -272,8 +272,8 @@ dialog's form, which opens with the params of its view (section 7).
 - `when`: The name of a condition (section 6). The action is **available** only while it holds.
   It may read the live state, the top view and the top view's params. Where it can't hold, as
   where it reads a param the view doesn't hold, the action is never available
-- `valid_form`: `true` means the action also needs the form of this view to be valid: no field
-  has an error (section 8)
+- `valid_form`: `true` means the action submits the form of this view and needs it to be
+  valid: every field is (section 8)
 - `payload`: The type of the action's payload, a struct. Without `payload`, the action takes no
   payload. An action of one name takes one payload type, or none, in every view and among the
   global actions (section 9)
@@ -295,7 +295,9 @@ check, `Runtime.is_available(action)`, or read `actions` from the `Shown` event.
 
 **Sending** an action, `send(action, payload)`, works like this:
 1. The action is rejected, and nothing happens, if it isn't available or the payload isn't a
-   value of its type. The result is a `Rejected` event that gives the reason (section 10). In
+   value of its type. The result is a `Rejected` event that gives the reason (section 10). A
+   submit that is not available only because its form is not valid is not rejected: the form
+   refuses it, and the top view is shown again (section 8). In
    the Zig library a payload of the wrong type doesn't compile: `send` takes the action at
    compile time and the payload as `M.PayloadOf(action)`, the one type the action names, `void`
    for none. A driver that gets the action at run time uses `sendAny`, which checks the payload
@@ -779,7 +781,8 @@ lowerCamel dotted name, like an action's.
 
 Form rules live in the app core, which every shell shares, not in the machine. A form has two
 parts: its fields, whose type the machine names, and an envelope the library adds: whether the
-form is valid, an error and a hint per field, and how many edits of it the runtime has received.
+form is valid, the state, the error and the hint of each field, how many edits of it the runtime
+has received, and how many submits of it were refused.
 
 1. **Declaring:** `forms` names each form with the type of its fields, a struct whose every
    field is `?T`, so that an edit can leave it out. A view names one as its `form`. A form is
@@ -804,22 +807,40 @@ form is valid, an error and a hint per field, and how many edits of it the runti
    The defaults of the fields don't say what a form starts with: each is null, which is what an
    edit that leaves the field alone sends.
 3. **Validating:** the app core's `validate(form)` returns the fields as it holds them, with an
-   error and a hint per field (null for none). The runtime asks for the form of the top view
-   when the view opens, after an edit, before an action with `valid_form`, and whenever the
-   model may have changed since: the facts a rule reads, such as the branches that exist, can
-   change while a dialog is open. It keeps the answer until a hook that can change the model
-   runs. A form is valid when no field has an error.
-4. **Showing:** every `Shown` of a view with a form carries the form: what `validate` said,
-   `valid`, and `edits`, the number of edits of that form the runtime has received while the
+   error and a hint per field (null for none) and the fields that are quiet. The runtime asks
+   for the form of the top view when the view opens, after an edit, before an action with
+   `valid_form`, and whenever the model may have changed since: the facts a rule reads, such as
+   the branches that exist, can change while a dialog is open. It keeps the answer until a hook
+   that can change the model runs.
+4. **The state of a field** is one of three, `uim.runtime.FieldState`
+   ([ADR 0124](../../docs/adr/0124-a-field-is-valid-quiet-or-shows-its-error.md)): `valid`;
+   `quiet`, not valid with nothing to show yet; or `error`, not valid with its error to show. A
+   field with an error is in `error`; one without an error that `validate` marks in `quiet` is
+   quiet; any other is valid. A form is valid when every field is. So an app core says that a
+   field is not valid apart from what it shows: a required field that is empty and was never
+   edited is quiet, and its form can't be submitted while its error says nothing yet.
+   `Checked(form).quieten(field)` makes a field with an error quiet; `state(field)` reads it.
+5. **Showing:** every `Shown` of a view with a form carries the form: what `validate` said,
+   `valid`, `edits`, the number of edits of that form the runtime has received while the
    session runs, whatever it made of them: applied, stale, for a form no open view has, or
-   unreadable over the C ABI. A shell counts the edits it sends for a form; a text field that
-   has sent more edits than an event counts is ahead of it, and keeps its text.
-5. **Gating:** the machine only reads `valid`, through `valid_form` on the actions that submit.
-6. **Re-checking:** the operation behind a submit validates again as it builds its request, and
+   unreadable over the C ABI, and `refused`, the submits of it the form refused. A shell shows
+   the error of a field that has one; a quiet field has none. A shell counts the edits it sends
+   for a form; a text field that has sent more edits than an event counts is ahead of it, and
+   keeps its text.
+6. **Gating:** the machine only reads `valid`, through `valid_form` on the actions that submit.
+   Such an action is not available while its form is not valid.
+7. **Refusing** ([ADR 0125](../../docs/adr/0125-a-form-refuses-a-submit-and-the-app-core-hears-of-it.md)):
+   a submit sent while its form is not valid, which nothing else keeps out (it is not stale or
+   busy, its `when` holds and its payload is of its type), is refused by the form, not rejected.
+   Nothing runs and the current error stays; the form's `refused` counts it, the app core's
+   `onRefused(form)` hears of it, and the top view is shown again with what the app core made
+   of it, such as the errors of its quiet fields.
+8. **Re-checking:** the operation behind a submit validates again as it builds its request, and
    so does one that a confirmation leads to. If that check fails it returns `Form.Invalid`,
    which is routed to `.stay`: the dialog stays open, the input is kept, and the error is shown.
    Behind a confirmation it is routed to `.back`: the confirmation closes, and the view with the
-   form under it shows the error.
+   form under it shows the error. `prepare` only reads; the app core hears of the error it
+   returned in `applyError` (section 10).
 
 A multi-step flow has one form, and therefore one validity flag, per step.
 
@@ -962,7 +983,8 @@ These are the events the runtime produces, in the reference runtime's names:
 - `Rejected(message, reason, detail)`: The message was refused and nothing ran. It is the one
   way a message is refused. `message` says which message it was and what it was about.
   `reason` is one of the library's reasons, which a shell and a test compare; `detail` is text
-  that says more, for logs. The reasons:
+  that says more, for logs. A submit whose form is not valid is not one of them: the form
+  refuses it, and the event is `Shown` (section 8). The reasons:
   - `not_running`: a message before `start`, or an action or a task after `quit`
   - `already_started`: a second `start`
   - `stale`: sent for an older view stack (below)
@@ -972,7 +994,6 @@ These are the events the runtime produces, in the reference runtime's names:
   - `not_available`: the `when` of the action or the task doesn't hold; a `resolve` for a call
     that waits for one of its subject and has no effect in flight; from a host, also a shell's
     `resolve` or `progress` of an effect an executor runs
-  - `form_not_valid`: the action needs a valid form
   - `wrong_payload`: the payload is not a value of the action's type, or the progress data is
     not that of the effect in flight
   - `no_form`: no open view has the form of the edit
@@ -1083,8 +1104,11 @@ Calls and steps:
   of the next effect, `done`, or an error that fails the operation. A call ends once, with the
   outcome of its last step. A call that a newer one replaced, which `apply_error` hears of as
   `Superseded`, takes no further step.
-- `apply_error(op, call, error)` hears of an error of a call that neither `prepare` nor `step`
-  saw: `Busy`, when the slot is taken and the call is not prepared, and `Superseded`.
+- `apply_error(op, call, error)` hears of an error of a call that no `step` saw: `Busy`, when
+  the slot is taken and the call is not prepared, the error `prepare` failed the call with,
+  which a hook that only reads can't keep, and `Superseded`.
+- `on_refused(form)` hears of a submit the form of the top view refused because it was not
+  valid (section 8); the top view is shown again after it. The hook is optional.
 - `subject(op, call)` says what the call acts on, for example which notebook, for an
   operation with `subject = true`. The runtime passes it on as `request.subject` and compares it
   with the subjects of the other calls, so that the writers of one subject run one at a time;
@@ -1099,7 +1123,8 @@ Calls and steps:
   each call when it builds a `Shown` event, and the call's entry in the event carries the text
   as `doing`. The hook is optional: without it the text is empty.
 - The live state is built once per message, and again after a hook that can change the model
-  (`step`, `apply_error`, `on_progress`, `edit`, `on_open`, `on_close`, `on_external`) or when
+  (`step`, `apply_error`, `on_progress`, `edit`, `on_refused`, `on_open`, `on_close`,
+  `on_external`) or when
   the calls in flight change; so is the form of the top view.
   The reading hooks, `state`, `prepare`, `view_model`, `validate`, `doing`, `slice` and
   `subject`, change nothing: the runtime calls them on a read-only app core, and what one
@@ -1115,7 +1140,9 @@ The hooks:
 - `step(op, call, last)`: the request of the next effect, `done`, or an error
 - `subject(op, call)`
 - `edit(form, fields)`
-- `validate(form)`: the fields of the form, with an error and a hint per field
+- `validate(form)`: the fields of the form, with an error and a hint per field and the fields
+  that are quiet
+- `on_refused(form)`
 - `apply_error(op, call, error)`
 - `view_model(view, params, running)`
 - `on_open(view, params)`

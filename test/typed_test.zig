@@ -162,10 +162,11 @@ fn shownWith(path: []const u8) Rt.Shown {
         .actions = &.{.close},
         .running = &.{},
         .revision = 2,
-        .form = .{ .valid = false, .edits = 3, .checked = .{ .Rename = .{
+        .form = .{ .valid = false, .edits = 3, .refused = 1, .checked = .{ .Rename = .{
             .fields = .{ .name = "a.txt", .keep = true },
             .errors = .{ .name = "Taken" },
             .hints = .{ .keep = "It stays" },
+            .quiet = .{ .keep = true },
         } } },
     };
 }
@@ -183,9 +184,9 @@ test "an event holds copies of its params and its form, and the typed functions 
     try expect(h.t_shown_Detail(c) != null);
     const form: *const h.t_form = c.shown.*.form;
     try expectEqual(@as(c_uint, h.T_FORM_Rename), form.form_id);
-    try expectEqual(.{ 0, 3, 2 }, .{ form.valid, form.edits, form.fields_len });
+    try expectEqual(.{ 0, 3, 1, 2 }, .{ form.valid, form.edits, form.refused, form.fields_len });
     try expectEqualStrings("Taken", std.mem.span(h.t_Rename_error(form, h.T_Rename_name)));
-    try expect(h.t_Rename_error(form, h.T_Rename_keep) == null);
+    try expect(h.t_Rename_error(form, h.T_Rename_keep) == null); // quiet: not valid, nothing to show
     try expect(h.t_Rename_hint(form, h.T_Rename_name) == null);
     try expectEqualStrings("It stays", std.mem.span(h.t_Rename_hint(form, h.T_Rename_keep)));
     try expect(h.t_Rename_error(null, h.T_Rename_name) == null);

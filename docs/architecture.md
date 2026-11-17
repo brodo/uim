@@ -79,6 +79,9 @@ The examples are taken from a notes app that syncs with a server, as in the form
 A test checks these layers from the source and from the types (§5,
 [ADR 0059](../../docs/adr/0059-a-test-checks-the-layers-from-the-source.md),
 [ADR 0073](../../docs/adr/0073-the-layers-check-follows-names-across-files-and-checks-types.md)).
+"No IO" refuses all of `std.Io` but its `Writer` and `Reader`, its clock with it, and allows
+`std.time`, whose units and calendar read no clock
+([ADR 0127](../../docs/adr/0127-the-layers-check-names-what-does-io-and-std-time-does-none.md)).
 
 "Pure" means no IO, no clock and no randomness. Time and ids come in as data. The runtime plus the
 app core is a deterministic function of the messages it receives: the simulator relies on it to
@@ -140,7 +143,10 @@ IO**, such as a periodic sync, is a *task* (§7.1).
 **Form edits** go through `edit(form, fields)`, which the runtime checks against the type the
 machine declares for the form's fields and hands to the app core (`App.edit`, §4). They are not
 actions: they change the model, the runtime asks the app core's `validate` for the form again
-and counts the edit, and the shell renders the form the next `Shown` carries.
+and counts the edit, and the shell renders the form the next `Shown` carries. A submit sent
+while its form is not valid is refused by the form, not rejected: nothing runs, the app core
+hears of it (`App.onRefused`), and the top view is shown again
+([ADR 0125](../../docs/adr/0125-a-form-refuses-a-submit-and-the-app-core-hears-of-it.md)).
 
 ## 3. Executors and routing
 
@@ -180,9 +186,12 @@ An app with several windows creates a core for each.
     each field that has the name of a param
     ([ADR 0066](../../docs/adr/0066-a-form-opens-with-the-params-of-its-view.md)). The app core
     presets the rest from its model and may set them; its `validate` hook returns them with an
-    error and a hint per field. The runtime keeps what `validate` said of the form of the top
-    view, decides from it whether the form is valid, counts the edits it receives and sends it
-    with each `Shown` ([format](ui-machine-format.md), section 8). The label of a field never
+    error and a hint per field, and the fields that are quiet: not valid, with nothing to show
+    yet ([ADR 0124](../../docs/adr/0124-a-field-is-valid-quiet-or-shows-its-error.md)). The
+    runtime keeps what `validate` said of the form of the top view, decides from it whether the
+    form is valid, counts the edits it receives and the submits the form refused, and sends it
+    with each `Shown` ([format](ui-machine-format.md), section 8). When to say nothing yet, such
+    as before a field is edited, is the app core's to decide. The label of a field never
     changes: the fields type declares it, and no event carries it
 
 ## 5. Testing
@@ -191,11 +200,17 @@ An app with several windows creates a core for each.
   - What: Each file keeps to its layer: the layers and modules it imports, how much IO it does
     (none, threads and timers, or any), whether it reads the process, and the paths it may not
     use, followed through aliases, other files and the modules whose root file is listed; and
-    what the public types of each layer hold, take and return. A file imported without a layer
-    fails
+    what the public types of each layer hold, take and return, a type of `std` or of a module the
+    project names known by its path. A file imported without a layer fails, and so does a file
+    of the source folder that has none
   - Uses: `uim.layers.Layering(Layer)` on every file of the library or the project, with its
-    source from `@embedFile`; the build copies `src/` beside the test. `expectTypes` on the
-    namespaces of each layer, with the same rules
+    source from `@embedFile`, or from `readFolder` for a folder whose files are all of one
+    layer, read when the test runs
+    ([ADR 0128](../../docs/adr/0128-a-folder-of-one-layer-is-read-when-the-check-runs.md));
+    the build copies `src/` beside the test and gives it the copy's path. `expectTypes` on the
+    namespaces of each layer, with the same rules, or `expectTypesKnowing` with the modules whose
+    types it knows by path; a namespace a root imports privately through the copy of its file
+    ([ADR 0129](../../docs/adr/0129-the-check-by-type-knows-the-modules-a-project-names.md))
   - Zig: `src/layers.zig`, `test/layers_test.zig`
 - Machine
   - What: What a machine compiles into, and the mistakes that keep one from compiling
@@ -593,11 +608,13 @@ typedef struct app_shown {
 } app_shown;
 
 // The form of the top view: app_form_<Form> reads `fields` as its struct; `errors` and `hints`
-// hold one text per field, NULL for none, which app_<Form>_error and app_<Form>_hint read.
+// hold one text per field, NULL for none, which app_<Form>_error and app_<Form>_hint read. A
+// field that is not valid with nothing to show yet has no error; `valid` is 0 all the same.
 typedef struct app_form {
     app_form_id form_id;
     uint8_t valid;
     uint64_t edits;                // the edits of this form the core received, refused ones too
+    uint64_t refused;              // the submits of this form it refused, as it was not valid
     const void *fields;
     const char *const *errors;
     const char *const *hints;
@@ -741,10 +758,11 @@ static inline const char *app_SortOrder_text(app_SortOrder value);  /* NULL for 
 - **Events** are an `app_event`: `shown`, `rejected`, `finished` or `failed`.
 - **Why a message was refused** is the `reason` of `app_rejected`, an `app_rejected_reason`
   with an `APP_REJECTED_` constant per reason: `NOT_RUNNING`, `ALREADY_STARTED`, `STALE`, `BUSY`,
-  `NO_SUCH_ACTION`, `NOT_AVAILABLE`, `FORM_NOT_VALID`, `WRONG_PAYLOAD`, `NO_FORM`,
-  `UNKNOWN_REQUEST`, `NOT_CANCELLABLE`, `ALREADY_RUNNING` and `UNREADABLE`. A shell drops a
-  `STALE` one without a word and treats the others as it sees fit; most are its own bugs. The
-  `detail` beside it is text for logs.
+  `NO_SUCH_ACTION`, `NOT_AVAILABLE`, `WRONG_PAYLOAD`, `NO_FORM`, `UNKNOWN_REQUEST`,
+  `NOT_CANCELLABLE`, `ALREADY_RUNNING` and `UNREADABLE`. A shell drops a `STALE` one without a
+  word and treats the others as it sees fit; most are its own bugs. The `detail` beside it is
+  text for logs. A submit whose form is not valid is answered with a shown event, whose form
+  counts it in `refused` (ADR 0125).
 - **Values with a type.** Every value that crosses has a type in the machine (ADR 0017): the
   params and the view model of a view, the fields of its form, the items of its lists, the
   payload of an action, the payload of an effect (the effect's `request`), the subject of its

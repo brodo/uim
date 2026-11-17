@@ -28,7 +28,9 @@ The API of each part is described at the top of its file and on its declarations
   orders, one effect at a time, each with what it keeps between its steps, the calls of one
   subject one after the other, and
   `App.of(&impl)` for the hooks of an app core, each called with the types of the operation,
-  view, list or form it is for, the hooks that only read on a `*const` app core
+  view, list or form it is for, the hooks that only read on a `*const` app core, and what
+  `validate` says of a form (`Checked(form)`), whose fields are each valid, quiet or in error
+  (`FieldState`)
 - `src/typed.zig`: Copying, comparing and picking values of a machine's types
 - `src/form_store.zig`: `FormStore(M)`, the values of a machine's forms as an app core holds
   them, each form opened with the params of its view
