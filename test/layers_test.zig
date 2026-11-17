@@ -3,7 +3,8 @@
 //! simulator on it, do no IO; the host runs threads and timers and no IO of
 //! an app's own; the C ABI sits on the host, and records a session in a
 //! message log when a shell asks it to. The build copies `src/` beside
-//! this file, so `@embedFile` reads it.
+//! this file, so `@embedFile` reads it, and gives the copy's path as
+//! `sources`, so that a test reads its folder and finds a file with no layer.
 
 const std = @import("std");
 const uim = @import("uim");
@@ -78,6 +79,42 @@ const rules: std.enums.EnumFieldStruct(Layer, check.Rules, null) = .{
 
 test "each layer of the library keeps to its imports and its IO" {
     try check.expectNone(&files, rules);
+}
+
+test "every file of the library has its layer" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const sources = @import("layers_paths").sources;
+    const folder = try std.fs.path.join(arena.allocator(), &.{ sources, "src" });
+    const read = try check.readFolder(arena.allocator(), std.testing.io, .cwd(), .{
+        .dir = folder,
+        .path = "src",
+        .layer = .library,
+    });
+    for (read) |found| {
+        for (files) |f| {
+            if (std.mem.eql(u8, found.path["src/".len..], f.path)) break;
+        } else {
+            std.debug.print("{s} has no layer\n", .{found.path});
+            return error.LayerViolated;
+        }
+    }
+    try std.testing.expectEqual(files.len, read.len);
+}
+
+/// A namespace of a project that holds a type of the library's simulator.
+const HoldsSimulator = struct {
+    pub const Settings = struct { sim: uim.sim.Options };
+};
+
+test "a type of the library is known by its path when a project names the module" {
+    const refuses_sim: check.Rules = .{ .imports = &.{}, .io = .none, .refused = &.{"uim.sim"} };
+    const found = comptime check.typeViolationsKnowing(refuses_sim, &.{.{ .name = "uim", .root = uim }}, &.{
+        HoldsSimulator,
+    });
+    try std.testing.expectEqual(1, found.len);
+    try std.testing.expectEqualStrings(@typeName(HoldsSimulator) ++ ".Settings.sim holds uim.sim.Options", found[0]);
+    try std.testing.expectEqual(0, comptime check.typeViolations(refuses_sim, &.{HoldsSimulator}).len);
 }
 
 test "the types of each layer hold no IO it may not do" {

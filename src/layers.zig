@@ -23,9 +23,21 @@
 //! of that file: `b.Dir` is `std.Io.Dir` when `b.zig` has
 //! `pub const Dir = std.Io.Dir;`. A rule names a path and everything under it.
 //!
+//! `readFolder` lists every file of a folder under one layer, read when the
+//! test runs, so that a module of another package or a folder of a project's
+//! own needs no line per file (ADR 0128):
+//!
+//!     const lib = try check.readFolder(arena, std.testing.io, .cwd(), .{
+//!         .dir = sources ++ "/lib",
+//!         .path = "lib",
+//!         .layer = .library,
+//!         .root = .{ .module = "lib", .path = "root.zig" },
+//!     });
+//!
 //! `expectTypes` checks a layer by type besides: what the public declarations
 //! of its namespaces hold, take and return, whatever name the source gives it
-//! (ADR 0072).
+//! (ADR 0073). `expectTypesKnowing` knows the types of other modules than
+//! `std` by their path too (ADR 0129).
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -44,12 +56,13 @@ pub const Io = enum {
     any,
 };
 
-/// What `Io.none` refuses, and what it allows inside it.
+/// What `Io.none` refuses, and what it allows inside it. The clock is `std.Io.Clock`, and
+/// `std.time` holds only units and the calendar of `std.time.epoch` (ADR 0127).
 const pure_refused = [_][]const u8{
-    "std.Io",         "std.Thread", "std.atomic",        "std.fs",
-    "std.process",    "std.os",     "std.posix",         "std.c",
-    "std.time",       "std.net",    "std.crypto.random", "std.debug.print",
-    "std.testing.io", "std.http",
+    "std.Io",      "std.Thread",        "std.atomic",      "std.fs",
+    "std.process", "std.os",            "std.posix",       "std.c",
+    "std.net",     "std.crypto.random", "std.debug.print", "std.testing.io",
+    "std.http",
 };
 const pure_allowed = [_][]const u8{ "std.Io.Writer", "std.Io.Reader", "std.fs.path" };
 
@@ -133,6 +146,57 @@ pub fn Layering(comptime Layer: type) type {
             }
         };
 
+        /// A folder whose files, in it and in the folders under it, are all of one layer.
+        pub const Folder = struct {
+            /// Where the folder is, for `readFolder`: absolute, or relative to the directory
+            /// it is given.
+            dir: []const u8,
+            /// The folder's path, as the paths of the other files name it: its files are
+            /// `path/name.zig`.
+            path: []const u8,
+            layer: Layer,
+            /// The path in the folder of the root file of `module`, if the folder holds one.
+            root: ?struct { module: []const u8, path: []const u8 } = null,
+        };
+
+        /// The `.zig` files of `folder` with their source, read with `io` into `arena`, in the
+        /// order of their paths: a project lists a module or a folder of its own under one
+        /// layer without naming each file, and still has every source to follow (ADR 0128).
+        /// `folder.dir` is relative to `base`, such as `std.Io.Dir.cwd()`.
+        /// `error.NoRootFile` if the folder has no file at the path of `folder.root`.
+        pub fn readFolder(arena: Allocator, io: std.Io, base: std.Io.Dir, folder: Folder) ![]File {
+            var dir = try base.openDir(io, folder.dir, .{ .iterate = true });
+            defer dir.close(io);
+            var walker = try dir.walk(arena);
+            defer walker.deinit();
+            var out: std.ArrayList(File) = .empty;
+            while (try walker.next(io)) |entry| {
+                if (entry.kind != .file or !std.mem.endsWith(u8, entry.basename, ".zig")) continue;
+                const inside = try arena.dupe(u8, entry.path);
+                std.mem.replaceScalar(u8, inside, std.fs.path.sep, '/');
+                const source = try dir.readFileAllocOptions(io, entry.path, arena, .unlimited, .of(u8), 0);
+                const module: ?[]const u8 = if (folder.root) |r|
+                    (if (std.mem.eql(u8, r.path, inside)) r.module else null)
+                else
+                    null;
+                try out.append(arena, .{
+                    .path = try std.mem.concat(arena, u8, &.{ folder.path, "/", inside }),
+                    .layer = folder.layer,
+                    .source = source,
+                    .module = module,
+                });
+            }
+            if (folder.root != null) for (out.items) |f| {
+                if (f.module != null) break;
+            } else return error.NoRootFile;
+            std.mem.sort(File, out.items, {}, struct {
+                fn less(_: void, a: File, b: File) bool {
+                    return std.mem.lessThan(u8, a.path, b.path);
+                }
+            }.less);
+            return out.items;
+        }
+
         pub const Violation = struct {
             path: []const u8,
             line: usize,
@@ -198,11 +262,24 @@ pub fn Layering(comptime Layer: type) type {
         /// its name gives, and is not looked into; a type nested in a
         /// namespace is checked as a namespace too. A generic function, a
         /// body and an `anytype` say nothing, and nor does the function a
-        /// pointer points at.
+        /// pointer points at. A private declaration says nothing either: Zig
+        /// shows a type's public declarations alone, even to its own file.
         pub fn typeViolations(comptime rule: Rules, comptime namespaces: []const type) []const []const u8 {
+            return typeViolationsKnowing(rule, &.{}, namespaces);
+        }
+
+        /// `typeViolations`, where a type of one of `modules` is known by its path too, as
+        /// one of `std` is: a rule that refuses `lib.host` finds a type of `lib.host` by
+        /// type. Unlike one of `std`, a type of a module that the rule doesn't refuse is
+        /// looked into (ADR 0129).
+        pub fn typeViolationsKnowing(
+            comptime rule: Rules,
+            comptime modules: []const Module,
+            comptime namespaces: []const type,
+        ) []const []const u8 {
             comptime {
                 @setEvalBranchQuota(1_000_000);
-                var walk: TypeWalk(rule) = .{};
+                var walk: TypeWalk(rule, modules) = .{};
                 for (namespaces) |namespace| walk.namespace(namespace, @typeName(namespace));
                 return walk.found;
             }
@@ -210,12 +287,21 @@ pub fn Layering(comptime Layer: type) type {
 
         /// Fails the test with what `typeViolations` finds.
         pub fn expectTypes(comptime rule: Rules, comptime namespaces: []const type) !void {
-            const found = comptime typeViolations(rule, namespaces);
+            return expectTypesKnowing(rule, &.{}, namespaces);
+        }
+
+        /// Fails the test with what `typeViolationsKnowing` finds.
+        pub fn expectTypesKnowing(
+            comptime rule: Rules,
+            comptime modules: []const Module,
+            comptime namespaces: []const type,
+        ) !void {
+            const found = comptime typeViolationsKnowing(rule, modules, namespaces);
             inline for (found) |v| std.debug.print("{s}\n", .{v});
             if (found.len != 0) return error.LayerViolated;
         }
 
-        fn TypeWalk(comptime rule: Rules) type {
+        fn TypeWalk(comptime rule: Rules, comptime modules: []const Module) type {
             return struct {
                 seen: []const type = &.{},
                 found: []const []const u8 = &.{},
@@ -245,10 +331,17 @@ pub fn Layering(comptime Layer: type) type {
                 fn value(comptime w: *@This(), comptime T: type, comptime where: []const u8) void {
                     for (w.seen) |s| if (s == T) return;
                     w.seen = w.seen ++ .{T};
-                    if (stdPath(T)) |path| {
+                    if (pathIn(T, "std", std)) |path| {
                         if (rule.refusal(path) != null) w.found = w.found ++ .{where ++ " holds " ++ path};
                         return;
                     }
+                    for (modules) |m| if (pathIn(T, m.name, m.root)) |path| {
+                        if (rule.refusal(path) != null) {
+                            w.found = w.found ++ .{where ++ " holds " ++ path};
+                            return;
+                        }
+                        break;
+                    };
                     switch (@typeInfo(T)) {
                         .pointer => |p| w.value(p.child, where),
                         .optional => |o| w.value(o.child, where),
@@ -350,14 +443,23 @@ pub fn Layering(comptime Layer: type) type {
     };
 }
 
-/// The path of a type of `std`, if `T` is one: the chain of names its type
-/// name gives, when that chain leads to `T`. Null for an instance of a
-/// generic type, which is looked into instead.
-fn stdPath(comptime T: type) ?[]const u8 {
-    const name = @typeName(T);
-    if (std.mem.indexOfAny(u8, name, "()[]*?!") != null) return null;
-    var at: type = std;
-    var parts = std.mem.splitScalar(u8, name, '.');
+/// A module whose types the check by type knows by their path: the name a path gives it,
+/// as a project imports it, and its root namespace.
+pub const Module = struct { name: []const u8, root: type };
+
+/// The path of `T` in the module `name`, whose root namespace is `Root`, if `T` is
+/// one of its types: the chain of names its type name gives, from `Root`, when that
+/// chain leads to `T`. A type name is relative to its module, and may begin with
+/// the name of the module's root. Null for an instance of a generic type, which is
+/// looked into instead.
+fn pathIn(comptime T: type, comptime name: []const u8, comptime Root: type) ?[]const u8 {
+    if (T == Root) return name;
+    const full = @typeName(T);
+    if (std.mem.indexOfAny(u8, full, "()[]*?!") != null) return null;
+    const root_name = @typeName(Root);
+    const rest = if (std.mem.startsWith(u8, full, root_name ++ ".")) full[root_name.len + 1 ..] else full;
+    var at: type = Root;
+    var parts = std.mem.splitScalar(u8, rest, '.');
     while (parts.next()) |part| {
         switch (@typeInfo(at)) {
             .@"struct", .@"union", .@"enum", .@"opaque" => {},
@@ -368,7 +470,7 @@ fn stdPath(comptime T: type) ?[]const u8 {
         if (@TypeOf(decl) != type) return null;
         at = decl;
     }
-    return if (at == T) "std." ++ name else null;
+    return if (at == T) name ++ "." ++ rest else null;
 }
 
 /// How a path names the file at `path`: as the import of it.
@@ -621,7 +723,7 @@ test "a pure file that does IO, through a name or an alias, breaks its layer" {
             \\const std = @import("std");
             \\const Io = std.Io;
             \\const Dir = Io.Dir;
-            \\fn f() void { _ = std.Thread.spawn; _ = Dir; _ = @import("std").time.Instant; }
+            \\fn f() void { _ = std.Thread.spawn; _ = Dir; _ = @import("std").Io.Clock.now; }
             \\extern fn getpid() c_int;
         ),
     }, &.{
@@ -629,9 +731,22 @@ test "a pure file that does IO, through a name or an alias, breaks its layer" {
         "a.zig:3: a.zig uses std.Io.Dir, which its layer pure may not",
         "a.zig:4: a.zig uses std.Thread.spawn, which its layer pure may not",
         "a.zig:4: a.zig uses std.Io.Dir, which its layer pure may not",
-        "a.zig:4: a.zig uses std.time.Instant, which its layer pure may not",
+        "a.zig:4: a.zig uses std.Io.Clock.now, which its layer pure may not",
         "a.zig:5: a.zig calls foreign code, which its layer pure may not",
     });
+}
+
+test "the units of std.time and the calendar of std.time.epoch are pure" {
+    try expectViolations(&.{
+        .of("a.zig", .pure,
+            \\const std = @import("std");
+            \\const epoch = std.time.epoch;
+            \\fn f(secs: u64) epoch.YearAndDay {
+            \\    _ = std.time.s_per_day;
+            \\    return (epoch.EpochSeconds{ .secs = secs }).getEpochDay().calculateYearDay();
+            \\}
+        ),
+    }, &.{});
 }
 
 test "an alias with a type, an alias of an import's member and @field are followed" {
@@ -640,15 +755,15 @@ test "an alias with a type, an alias of an import's member and @field are follow
             \\const io_mod = @import("std").Io;
             \\const Files: type = io_mod.File;
             \\const s = @import("std");
-            \\const Clock = @field(s, "time");
-            \\fn f() void { _ = Files.Reader; _ = Clock.Instant; _ = @field(s.process, "Child"); }
+            \\const Threads = @field(s, "Thread");
+            \\fn f() void { _ = Files.Reader; _ = Threads.Mutex; _ = @field(s.process, "Child"); }
         ),
     }, &.{
         "a.zig:1: a.zig uses std.Io, which its layer pure may not",
         "a.zig:2: a.zig uses std.Io.File, which its layer pure may not",
-        "a.zig:4: a.zig uses std.time, which its layer pure may not",
+        "a.zig:4: a.zig uses std.Thread, which its layer pure may not",
         "a.zig:5: a.zig uses std.Io.File.Reader, which its layer pure may not",
-        "a.zig:5: a.zig uses std.time.Instant, which its layer pure may not",
+        "a.zig:5: a.zig uses std.Thread.Mutex, which its layer pure may not",
         "a.zig:5: a.zig uses std.process.Child, which its layer pure may not",
     });
 }
@@ -797,4 +912,81 @@ test "a type is checked against the rules of its layer" {
     try std.testing.expectEqual(expected.len, found.len);
     inline for (expected, found) |e, f| try std.testing.expectEqualStrings(e, f);
     try Check.expectTypes(test_rules.io, &.{TypesWithIo});
+}
+
+/// A module, as a project imports it: its root namespace.
+const Lib = struct {
+    pub const host = struct {
+        pub const Host = struct { jobs: u32 };
+        pub const Job = struct { dir: std.Io.Dir };
+    };
+    pub const Machine = struct { name: []const u8, host: ?*host.Host };
+};
+
+/// Types that hold what a rule refuses of `Lib`, and a type of its own of the same name.
+const UsesLib = struct {
+    pub const Model = struct {
+        machine: Lib.Machine,
+        hosts: []const Lib.host.Host,
+    };
+    pub const host = struct {
+        pub const Host = struct { id: u8 };
+    };
+    pub const mine: host.Host = .{ .id = 1 };
+};
+
+test "a type of a module the check knows is known by its path, and looked into" {
+    const name = @typeName(UsesLib);
+    const lib: []const Module = &.{.{ .name = "lib", .root = Lib }};
+    const found = comptime Check.typeViolationsKnowing(test_rules.pure, lib, &.{UsesLib});
+    const expected = [_][]const u8{
+        name ++ ".Model.machine.host holds lib.host.Host",
+    };
+    try std.testing.expectEqual(expected.len, found.len);
+    inline for (expected, found) |e, f| try std.testing.expectEqualStrings(e, f);
+    // Not known, a type of the module is looked into, as one of the project.
+    try std.testing.expectEqual(0, comptime Check.typeViolations(test_rules.pure, &.{UsesLib}).len);
+    // The rules of threads refuse nothing of `lib`, so the walk looks into `lib.host.Job`.
+    const job = comptime Check.typeViolationsKnowing(test_rules.threads, lib, &.{Lib.host});
+    try std.testing.expectEqual(1, job.len);
+    try std.testing.expectEqualStrings(@typeName(Lib.host) ++ ".Job.dir holds std.Io.Dir", job[0]);
+}
+
+test "a folder's files are of its layer, and its module's names are followed" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "lib/sub");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "lib/root.zig",
+        .data = "pub const sub = @import(\"sub/deep.zig\"); pub const Io = @import(\"std\").Io;",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "lib/sub/deep.zig", .data = "pub const Dir = @import(\"std\").Io.Dir;" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "lib/notes.txt", .data = "not a source" });
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const lib = try Check.readFolder(arena.allocator(), io, tmp.dir, .{
+        .dir = "lib",
+        .path = "vendor/lib",
+        .layer = .io,
+        .root = .{ .module = "lib", .path = "root.zig" },
+    });
+    try std.testing.expectEqual(2, lib.len);
+    try std.testing.expectEqualStrings("vendor/lib/root.zig", lib[0].path);
+    try std.testing.expectEqualStrings("lib", lib[0].module.?);
+    try std.testing.expectEqualStrings("vendor/lib/sub/deep.zig", lib[1].path);
+    try std.testing.expectEqual(null, lib[1].module);
+    try expectViolations(&.{
+        .of("p.zig", .pure, "const lib = @import(\"lib\"); const D = lib.sub.Dir;"),
+        lib[0],
+        lib[1],
+    }, &.{
+        "p.zig:1: p.zig uses std.Io.Dir, which its layer pure may not",
+    });
+    try std.testing.expectError(error.NoRootFile, Check.readFolder(arena.allocator(), io, tmp.dir, .{
+        .dir = "lib",
+        .path = "lib",
+        .layer = .io,
+        .root = .{ .module = "lib", .path = "main.zig" },
+    }));
 }

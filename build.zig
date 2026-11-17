@@ -163,15 +163,21 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&refused.step);
     }
 
-    // The library's layers, read from its source, which is copied beside the test.
+    // The library's layers, read from its source, which is copied beside the test. The test
+    // reads the copy's folder too, by the path `sources` gives it.
     const layers_dir = b.addWriteFiles();
     _ = layers_dir.addCopyDirectory(b.path("src"), "src", .{ .include_extensions = &.{".zig"} });
+    const layers_paths = b.addOptions();
+    layers_paths.addOptionPathDirectory("sources", layers_dir.getDirectory());
     const layers_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = layers_dir.addCopyFile(b.path("test/layers_test.zig"), "layers_test.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "uim", .module = uim }},
+            .imports = &.{
+                .{ .name = "uim", .module = uim },
+                .{ .name = "layers_paths", .module = layers_paths.createModule() },
+            },
         }),
     });
     test_step.dependOn(&b.addRunArtifact(layers_tests).step);
