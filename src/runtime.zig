@@ -20,11 +20,9 @@
 //! run, and one of a run that is off, or of a kind or a task its source
 //! doesn't name, is refused.
 //!
-//! The runtime has a time, which it reads from no clock: the driver sets it
-//! with `setTime`, in milliseconds since the Unix epoch, UTC, and every
-//! message after it arrives at that time, until the driver sets another. It
-//! starts at 0 and may go back. A hook reads it as `now`, which does not
-//! change within a message.
+//! The runtime has no time, and a message carries none: what an app core
+//! knows of the time is in its model, posted by a source as any fact from
+//! outside (`uim.Instant`, `uim.host.every`).
 //!
 //! An operation runs as a call. `prepare` makes the call's request from the
 //! model once, and the app core's `step` orders the steps: it asks for one
@@ -219,8 +217,7 @@ pub fn Runtime(comptime M: type) type {
         /// `step` writes, through `StepCall(op)`: null in `prepare` and
         /// `subject`, and in `applyError` for a call that was not prepared.
         /// A function that `step` and another hook of a call both use takes
-        /// a `Call(op)`, and `step` hands it `call.read()`. `now` is the
-        /// time of the message being handled (`setTime`).
+        /// a `Call(op)`, and `step` hands it `call.read()`.
         pub fn Call(comptime op: M.Operation) type {
             return struct {
                 action: M.CallAction(op),
@@ -236,7 +233,6 @@ pub fn Runtime(comptime M: type) type {
                 step: ?M.StepOf(op),
                 effect: ?M.Effect,
                 kept: ?*const M.KeptOf(op),
-                now: i64 = 0,
             };
         }
 
@@ -266,7 +262,6 @@ pub fn Runtime(comptime M: type) type {
                 effect: ?M.Effect,
                 kept: *M.KeptOf(op),
                 keep: Allocator,
-                now: i64 = 0,
 
                 /// The call as the other hooks of a call get it: the same
                 /// values, with `kept` as a `*const` to the same value and
@@ -363,9 +358,6 @@ pub fn Runtime(comptime M: type) type {
             /// The runtime's record of the call, which `call` reads; null in
             /// one a driver builds itself.
             made: ?*const Box = null,
-            /// The time of the message the hook it was handed to runs in,
-            /// which `call` hands on as its `now`.
-            now: i64 = 0,
 
             /// The call as the other hooks of a call of `op` get it, if it
             /// is one, while the hook it was handed to runs: its action with
@@ -376,7 +368,7 @@ pub fn Runtime(comptime M: type) type {
             pub fn call(running: *const Running, comptime op: M.Operation) ?Call(op) {
                 if (running.op != op) return null;
                 const box = running.made orelse return null;
-                return callFrom(op, &box.request.call, box, running.now);
+                return callFrom(op, &box.request.call, box);
             }
         };
 
@@ -398,7 +390,7 @@ pub fn Runtime(comptime M: type) type {
 
         /// A call in flight, as the `shown` event lists it: the fields of
         /// its `Running` but the runtime's record of the call, which the
-        /// event outlives, and the time, and what it is doing, in the app's words. An
+        /// event outlives, and what it is doing, in the app's words. An
         /// event is data: a driver copies it whole.
         pub const Entry = struct {
             id: u64,
@@ -414,12 +406,12 @@ pub fn Runtime(comptime M: type) type {
             /// when the event is built, and empty for an app core without one.
             doing: []const u8 = "",
 
-            /// The fields of a `Running` an entry holds: all but `made` and `now`.
+            /// The fields of a `Running` an entry holds: all but `made`.
             const shared = blk: {
                 const all = @typeInfo(Running).@"struct".field_names;
-                var out: [all.len - 2][]const u8 = undefined;
+                var out: [all.len - 1][]const u8 = undefined;
                 var i = 0;
-                for (all) |name| if (!std.mem.eql(u8, name, "made") and !std.mem.eql(u8, name, "now")) {
+                for (all) |name| if (!std.mem.eql(u8, name, "made")) {
                     out[i] = name;
                     i += 1;
                 };
@@ -436,19 +428,18 @@ pub fn Runtime(comptime M: type) type {
             }
 
             /// The call as the reading hooks get it, without the runtime's
-            /// record of it: its `call` is null, and its `now` 0.
+            /// record of it: its `call` is null.
             pub fn data(entry: *const Entry) Running {
                 var out: Running = undefined;
                 inline for (shared) |name| @field(out, name) = @field(entry, name);
                 out.made = null;
-                out.now = 0;
                 return out;
             }
 
             comptime {
                 const fields = @typeInfo(Entry).@"struct".field_names;
                 if (fields.len != shared.len + 1)
-                    @compileError("an Entry is a Running but its `made` and its `now`, and its `doing`");
+                    @compileError("an Entry is a Running but its `made`, and its `doing`");
                 for (shared) |name| {
                     if (@FieldType(Entry, name) != @FieldType(Running, name))
                         @compileError("an Entry has the field " ++ name ++ " of a Running");
@@ -619,26 +610,25 @@ pub fn Runtime(comptime M: type) type {
 
             /// The hooks on the runtime's unions. `of` builds them from the
             /// typed hooks of an implementation. The reading hooks take the
-            /// implementation as `*const anyopaque`. Each takes the time of
-            /// the message last.
+            /// implementation as `*const anyopaque`.
             pub const VTable = struct {
-                state: *const fn (Allocator, *const anyopaque, []const Running, i64) State,
-                prepare: *const fn (Allocator, *const anyopaque, *const OpCall, i64) Made,
-                subject: *const fn (Allocator, *const anyopaque, *const OpCall, M.OpRequest, i64) M.Subject,
-                step: *const fn (Allocator, *anyopaque, *Box, ?Ending, i64) Asked,
-                applyError: *const fn (*anyopaque, *const OpCall, ?*const Box, OpError, i64) void,
-                onProgress: *const fn (*anyopaque, *const Box, M.Progress, i64) void,
-                viewModel: *const fn (Allocator, *const anyopaque, Frame, []const Running, i64) M.ViewModel,
-                doing: *const fn (Allocator, *const anyopaque, *const Box, i64) []const u8,
-                slice: *const fn (Allocator, *const anyopaque, Frame, M.List, usize, usize, i64) ?[]const M.Item,
-                edit: *const fn (*anyopaque, M.Fields, i64) void,
-                onRefused: *const fn (*anyopaque, M.Form, i64) void,
-                validate: *const fn (Allocator, *const anyopaque, M.Form, i64) CheckedForm,
-                onOpen: *const fn (*anyopaque, Frame, i64) void,
-                onClose: *const fn (*anyopaque, Frame, i64) void,
-                onExternal: *const fn (*anyopaque, M.Notification, i64) void,
-                sources: *const fn (Allocator, *const anyopaque, M.Source, i64) []const M.SourceRequest,
-                onSourceEnded: *const fn (*anyopaque, M.SourceRequest, ?OpError, i64) void,
+                state: *const fn (Allocator, *const anyopaque, []const Running) State,
+                prepare: *const fn (Allocator, *const anyopaque, *const OpCall) Made,
+                subject: *const fn (Allocator, *const anyopaque, *const OpCall, M.OpRequest) M.Subject,
+                step: *const fn (Allocator, *anyopaque, *Box, ?Ending) Asked,
+                applyError: *const fn (*anyopaque, *const OpCall, ?*const Box, OpError) void,
+                onProgress: *const fn (*anyopaque, *const Box, M.Progress) void,
+                viewModel: *const fn (Allocator, *const anyopaque, Frame, []const Running) M.ViewModel,
+                doing: *const fn (Allocator, *const anyopaque, *const Box) []const u8,
+                slice: *const fn (Allocator, *const anyopaque, Frame, M.List, usize, usize) ?[]const M.Item,
+                edit: *const fn (*anyopaque, M.Fields) void,
+                onRefused: *const fn (*anyopaque, M.Form) void,
+                validate: *const fn (Allocator, *const anyopaque, M.Form) CheckedForm,
+                onOpen: *const fn (*anyopaque, Frame) void,
+                onClose: *const fn (*anyopaque, Frame) void,
+                onExternal: *const fn (*anyopaque, M.Notification) void,
+                sources: *const fn (Allocator, *const anyopaque, M.Source) []const M.SourceRequest,
+                onSourceEnded: *const fn (*anyopaque, M.SourceRequest, ?OpError) void,
             };
 
             /// Wraps a pointer to an implementation. Each hook that is about
@@ -656,9 +646,6 @@ pub fn Runtime(comptime M: type) type {
             /// `slice` and `subject`, are called on a `*const` implementation and take `*const T`
             /// or `T`: `of` refuses one that takes a pointer it can write through. What one
             /// allocates comes from its arena. The other hooks take `*T` and change the model.
-            /// Every hook may read the time of the message being handled (`setTime`), which does
-            /// not change within a message: a hook handed a call reads it as `call.now`, and any
-            /// other may take it as one more parameter, `now: i64`, after those listed here.
             /// The implementation declares:
             /// - `state(arena, running) State`: the live state the conditions read.
             /// - `prepare(arena, comptime op, call: Call(op)) Prepared(op)`: the request of a
@@ -724,20 +711,11 @@ pub fn Runtime(comptime M: type) type {
                     fn reader(p: *const anyopaque) *const T {
                         return @ptrCast(@alignCast(p));
                     }
-                    /// Does the hook `name`, listed with `listed` parameters
-                    /// beside the implementation, take the time after them?
-                    fn takesNow(comptime name: []const u8, comptime listed: usize) bool {
-                        const params = @typeInfo(@TypeOf(@field(T, name))).@"fn".param_types;
-                        if (params.len != listed + 2) return false;
-                        if (params[listed + 1]) |P| if (P != i64)
-                            @compileError(@typeName(T) ++ "." ++ name ++ " takes the time as an i64");
-                        return true;
+                    fn callOf(comptime op: M.Operation, call: *const OpCall, made: ?*const Box) Call(op) {
+                        return callFrom(op, call, made);
                     }
-                    fn callOf(comptime op: M.Operation, call: *const OpCall, made: ?*const Box, now: i64) Call(op) {
-                        return callFrom(op, call, made, now);
-                    }
-                    fn stepCallOf(comptime op: M.Operation, box: *Box, now: i64) StepCall(op) {
-                        const call = callOf(op, &box.request.call, box, now);
+                    fn stepCallOf(comptime op: M.Operation, box: *Box) StepCall(op) {
+                        const call = callOf(op, &box.request.call, box);
                         var out: StepCall(op) = undefined;
                         inline for (@typeInfo(Call(op)).@"struct".field_names) |name| {
                             const own = comptime std.mem.eql(u8, name, "kept") or std.mem.eql(u8, name, "request");
@@ -749,18 +727,17 @@ pub fn Runtime(comptime M: type) type {
                         out.keep = box.arena.allocator();
                         return out;
                     }
-                    fn stateHook(a: Allocator, p: *const anyopaque, in_flight: []const Running, now: i64) State {
-                        if (comptime takesNow("state", 2)) return reader(p).state(a, in_flight, now);
+                    fn stateHook(a: Allocator, p: *const anyopaque, in_flight: []const Running) State {
                         return reader(p).state(a, in_flight);
                     }
-                    fn prepare(a: Allocator, p: *const anyopaque, call: *const OpCall, now: i64) Made {
+                    fn prepare(a: Allocator, p: *const anyopaque, call: *const OpCall) Made {
                         if (comptime !has_operations) unreachable;
                         switch (call.op) {
                             inline else => |op| {
                                 const name = @tagName(op);
                                 if (comptime !@hasDecl(T, "prepare"))
                                     return .{ .request = @unionInit(M.OpRequest, name, {}) };
-                                const prepared: Prepared(op) = reader(p).prepare(a, op, callOf(op, call, null, now));
+                                const prepared: Prepared(op) = reader(p).prepare(a, op, callOf(op, call, null));
                                 return switch (prepared) {
                                     .request => |made| .{ .request = @unionInit(M.OpRequest, name, made) },
                                     .fail => |err| .{ .fail = err },
@@ -773,19 +750,18 @@ pub fn Runtime(comptime M: type) type {
                         p: *const anyopaque,
                         call: *const OpCall,
                         request_of: M.OpRequest,
-                        now: i64,
                     ) M.Subject {
                         if (comptime !has_operations or !@hasDecl(T, "subject")) unreachable;
                         switch (call.op) {
                             inline else => |op| {
                                 if (comptime !tables.operations[@backingInt(op)].subject) unreachable;
-                                var of_op = callOf(op, call, null, now);
+                                var of_op = callOf(op, call, null);
                                 of_op.request = @field(request_of, @tagName(op));
                                 return reader(p).subject(a, op, of_op);
                             },
                         }
                     }
-                    fn step(a: Allocator, p: *anyopaque, made: *Box, last: ?Ending, now: i64) Asked {
+                    fn step(a: Allocator, p: *anyopaque, made: *Box, last: ?Ending) Asked {
                         if (comptime !has_operations) unreachable;
                         if (comptime !@hasDecl(T, "step")) return .done;
                         // The step types of every operation are built in this one function.
@@ -793,23 +769,23 @@ pub fn Runtime(comptime M: type) type {
                         switch (made.request.call.op) {
                             inline else => |op| {
                                 const of_op: ?M.Last(op) = if (last) |l| lastOf(op, l) else null;
-                                const next: M.Next(op) = self(p).step(a, op, stepCallOf(op, made, now), of_op);
+                                const next: M.Next(op) = self(p).step(a, op, stepCallOf(op, made), of_op);
                                 return askedOf(op, next);
                             },
                         }
                     }
-                    fn applyError(p: *anyopaque, call: *const OpCall, made: ?*const Box, err: OpError, now: i64) void {
+                    fn applyError(p: *anyopaque, call: *const OpCall, made: ?*const Box, err: OpError) void {
                         if (comptime !has_operations or !@hasDecl(T, "applyError")) return;
                         switch (call.op) {
-                            inline else => |op| self(p).applyError(op, callOf(op, call, made, now), err),
+                            inline else => |op| self(p).applyError(op, callOf(op, call, made), err),
                         }
                     }
-                    fn onProgress(p: *anyopaque, made: *const Box, data: M.Progress, now: i64) void {
+                    fn onProgress(p: *anyopaque, made: *const Box, data: M.Progress) void {
                         if (comptime !has_operations or !@hasDecl(T, "onProgress")) return;
                         switch (made.request.call.op) {
                             inline else => |op| {
                                 const of_op = progressOf(op, data);
-                                self(p).onProgress(op, callOf(op, &made.request.call, made, now), of_op);
+                                self(p).onProgress(op, callOf(op, &made.request.call, made), of_op);
                             },
                         }
                     }
@@ -818,27 +794,20 @@ pub fn Runtime(comptime M: type) type {
                         p: *const anyopaque,
                         frame: Frame,
                         in_flight: []const Running,
-                        now: i64,
                     ) M.ViewModel {
                         switch (frame.params) {
                             inline else => |params, view| {
                                 const name = @tagName(view);
                                 if (comptime !@hasDecl(T, "viewModel")) return @unionInit(M.ViewModel, name, {});
-                                const model: M.ViewModelOf(view) = if (comptime takesNow("viewModel", 4))
-                                    reader(p).viewModel(a, view, params, in_flight, now)
-                                else
-                                    reader(p).viewModel(a, view, params, in_flight);
+                                const model: M.ViewModelOf(view) = reader(p).viewModel(a, view, params, in_flight);
                                 return @unionInit(M.ViewModel, name, model);
                             },
                         }
                     }
-                    fn doing(a: Allocator, p: *const anyopaque, made: *const Box, now: i64) []const u8 {
+                    fn doing(a: Allocator, p: *const anyopaque, made: *const Box) []const u8 {
                         if (comptime !has_operations or !@hasDecl(T, "doing")) return "";
                         switch (made.request.call.op) {
-                            inline else => |op| {
-                                const call = callOf(op, &made.request.call, made, now);
-                                return reader(p).doing(a, op, call);
-                            },
+                            inline else => |op| return reader(p).doing(a, op, callOf(op, &made.request.call, made)),
                         }
                     }
                     fn sliceHook(
@@ -848,7 +817,6 @@ pub fn Runtime(comptime M: type) type {
                         list: M.List,
                         offset: usize,
                         limit: usize,
-                        now: i64,
                     ) ?[]const M.Item {
                         if (comptime !@hasDecl(T, "slice")) return null;
                         switch (frame.params) {
@@ -857,11 +825,8 @@ pub fn Runtime(comptime M: type) type {
                                 inline for (comptime tables.views[@backingInt(view)].lists) |index| {
                                     const of_view = comptime toEnum(M.List, index);
                                     if (list == of_view) {
-                                        const sliced: ?[]const M.ItemOf(of_view) = if (comptime takesNow("slice", 6))
-                                            reader(p).slice(a, view, of_view, params, offset, limit, now)
-                                        else
-                                            reader(p).slice(a, view, of_view, params, offset, limit);
-                                        const items = sliced orelse return null;
+                                        const items: []const M.ItemOf(of_view) =
+                                            reader(p).slice(a, view, of_view, params, offset, limit) orelse return null;
                                         const out = must(a.alloc(M.Item, items.len));
                                         for (out, items) |*item, from|
                                             item.* = @unionInit(M.Item, @tagName(of_view), from);
@@ -872,92 +837,63 @@ pub fn Runtime(comptime M: type) type {
                             },
                         }
                     }
-                    fn editHook(p: *anyopaque, fields: M.Fields, now: i64) void {
+                    fn editHook(p: *anyopaque, fields: M.Fields) void {
                         if (comptime noCase(M.Fields) or !@hasDecl(T, "edit")) return;
                         switch (fields) {
-                            inline else => |of_form, form| if (comptime takesNow("edit", 2))
-                                self(p).edit(form, of_form, now)
-                            else
-                                self(p).edit(form, of_form),
+                            inline else => |of_form, form| self(p).edit(form, of_form),
                         }
                     }
-                    fn onRefused(p: *anyopaque, form: M.Form, now: i64) void {
+                    fn onRefused(p: *anyopaque, form: M.Form) void {
                         if (comptime noCase(M.Fields) or !@hasDecl(T, "onRefused")) return;
                         switch (form) {
-                            inline else => |f| if (comptime takesNow("onRefused", 1))
-                                self(p).onRefused(f, now)
-                            else
-                                self(p).onRefused(f),
+                            inline else => |f| self(p).onRefused(f),
                         }
                     }
-                    fn validate(a: Allocator, p: *const anyopaque, form: M.Form, now: i64) CheckedForm {
+                    fn validate(a: Allocator, p: *const anyopaque, form: M.Form) CheckedForm {
                         if (comptime noCase(M.Fields)) unreachable;
                         switch (form) {
                             inline else => |f| {
-                                const checked: Checked(f) = if (comptime takesNow("validate", 2))
-                                    reader(p).validate(a, f, now)
-                                else
-                                    reader(p).validate(a, f);
+                                const checked: Checked(f) = reader(p).validate(a, f);
                                 return @unionInit(CheckedForm, @tagName(f), checked);
                             },
                         }
                     }
-                    fn onOpen(p: *anyopaque, frame: Frame, now: i64) void {
+                    fn onOpen(p: *anyopaque, frame: Frame) void {
                         if (comptime !@hasDecl(T, "onOpen")) return;
                         switch (frame.params) {
-                            inline else => |params, view| if (comptime takesNow("onOpen", 2))
-                                self(p).onOpen(view, params, now)
-                            else
-                                self(p).onOpen(view, params),
+                            inline else => |params, view| self(p).onOpen(view, params),
                         }
                     }
-                    fn onClose(p: *anyopaque, frame: Frame, now: i64) void {
+                    fn onClose(p: *anyopaque, frame: Frame) void {
                         if (comptime !@hasDecl(T, "onClose")) return;
                         switch (frame.params) {
-                            inline else => |params, view| if (comptime takesNow("onClose", 2))
-                                self(p).onClose(view, params, now)
-                            else
-                                self(p).onClose(view, params),
+                            inline else => |params, view| self(p).onClose(view, params),
                         }
                     }
-                    fn onExternal(p: *anyopaque, notification: M.Notification, now: i64) void {
+                    fn onExternal(p: *anyopaque, notification: M.Notification) void {
                         if (comptime noCase(M.Notification) or !@hasDecl(T, "onExternal")) return;
                         switch (notification) {
-                            inline else => |data, kind| if (comptime takesNow("onExternal", 2))
-                                self(p).onExternal(kind, data, now)
-                            else
-                                self(p).onExternal(kind, data),
+                            inline else => |data, kind| self(p).onExternal(kind, data),
                         }
                     }
-                    fn sourcesHook(
-                        a: Allocator,
-                        p: *const anyopaque,
-                        source: M.Source,
-                        now: i64,
-                    ) []const M.SourceRequest {
+                    fn sourcesHook(a: Allocator, p: *const anyopaque, source: M.Source) []const M.SourceRequest {
                         if (comptime noCase(M.SourceRequest)) unreachable;
                         switch (source) {
                             inline else => |s| {
                                 const name = @tagName(s);
                                 if (comptime M.SourceRequestOf(s) == void or !@hasDecl(T, "sources"))
                                     return &.{@unionInit(M.SourceRequest, name, {})};
-                                const given: []const M.SourceRequestOf(s) = if (comptime takesNow("sources", 2))
-                                    reader(p).sources(a, s, now)
-                                else
-                                    reader(p).sources(a, s);
+                                const given: []const M.SourceRequestOf(s) = reader(p).sources(a, s);
                                 const out = must(a.alloc(M.SourceRequest, given.len));
                                 for (out, given) |*item, from| item.* = @unionInit(M.SourceRequest, name, from);
                                 return out;
                             },
                         }
                     }
-                    fn onSourceEnded(p: *anyopaque, of_run: M.SourceRequest, err: ?OpError, now: i64) void {
+                    fn onSourceEnded(p: *anyopaque, of_run: M.SourceRequest, err: ?OpError) void {
                         if (comptime noCase(M.SourceRequest) or !@hasDecl(T, "onSourceEnded")) return;
                         switch (of_run) {
-                            inline else => |of_source, source| if (comptime takesNow("onSourceEnded", 3))
-                                self(p).onSourceEnded(source, of_source, err, now)
-                            else
-                                self(p).onSourceEnded(source, of_source, err),
+                            inline else => |of_source, source| self(p).onSourceEnded(source, of_source, err),
                         }
                     }
                     const vtable: VTable = .{
@@ -987,8 +923,8 @@ pub fn Runtime(comptime M: type) type {
         // ---- between the runtime's unions and the types of one operation ----
 
         /// `call`, a call of `op`, as a hook of the app core gets it, with
-        /// what `made`, its box once `prepare` made its request, holds, at the time `now`.
-        fn callFrom(comptime op: M.Operation, call: *const OpCall, made: ?*const Box, now: i64) Call(op) {
+        /// what `made`, its box once `prepare` made its request, holds.
+        fn callFrom(comptime op: M.Operation, call: *const OpCall, made: ?*const Box) Call(op) {
             const made_request: ?*const Request = if (made) |b| &b.request else null;
             return .{
                 .action = M.callAction(op, call.action, call.payload),
@@ -1004,7 +940,6 @@ pub fn Runtime(comptime M: type) type {
                 .step = if (made_request) |r| if (r.effect) |e| stepOf(op, e) else null else null,
                 .effect = if (made_request) |r| r.waitsFor() else null,
                 .kept = if (made) |b| keptOf(op, b) else null,
-                .now = now,
             };
         }
 
@@ -1187,13 +1122,13 @@ pub fn Runtime(comptime M: type) type {
         };
 
         /// What the runtime tells of each message it receives, before it
-        /// handles it, refused ones too, with the time it arrived at
-        /// (`setTime`): a log records them (`message_log.zig`). The data of
-        /// `input` is the driver's and valid only during `heard`, which
-        /// copies what it keeps and must not call the runtime.
+        /// handles it, refused ones too: a log records them
+        /// (`message_log.zig`). The data of `input` is the driver's and
+        /// valid only during `heard`, which copies what it keeps and must
+        /// not call the runtime.
         pub const Recorder = struct {
             ptr: *anyopaque,
-            heard: *const fn (ptr: *anyopaque, at: i64, input: Input) void,
+            heard: *const fn (ptr: *anyopaque, input: Input) void,
         };
 
         gpa: Allocator,
@@ -1250,9 +1185,6 @@ pub fn Runtime(comptime M: type) type {
         /// sets none; a driver that records a session does, and so does
         /// the C ABI, which records once the shell asks it to.
         recorder: ?Recorder = null,
-        /// The time every message arrives at until the driver sets another,
-        /// in milliseconds since the Unix epoch, UTC: `setTime`.
-        time: i64 = 0,
         /// The runs of the sources that are on, in the order they were
         /// turned on.
         runs: std.ArrayList(*RunBox) = .empty,
@@ -1318,15 +1250,6 @@ pub fn Runtime(comptime M: type) type {
         }
 
         // ---- public API ----
-
-        /// Sets the time, in milliseconds since the Unix epoch, UTC: every
-        /// message the runtime receives after it arrives at `at`, until the
-        /// driver sets another. It starts at 0, and may go back. The hooks
-        /// read it as `now` (`App.of`); a query after it reads it too.
-        pub fn setTime(rt: *Self, at: i64) void {
-            rt.time = at;
-            rt.changed();
-        }
 
         /// Begins the session at the machine's `start`.
         pub fn start(rt: *Self) Event {
@@ -1506,7 +1429,7 @@ pub fn Runtime(comptime M: type) type {
                 "{t} doesn't post {t}",
                 .{ on.source, kind },
             )));
-            rt.app.vtable.onExternal(rt.app.ptr, notification, rt.time);
+            rt.app.vtable.onExternal(rt.app.ptr, notification);
             rt.changed();
             return rt.after(rt.guard(rt.snapshot()));
         }
@@ -1533,7 +1456,7 @@ pub fn Runtime(comptime M: type) type {
             const box = rt.runs.orderedRemove(at);
             must(rt.ended_runs.append(rt.gpa, box));
             const checked: ?OpError = if (err) |e| rt.checkError(box.run.source, e) else null;
-            rt.app.vtable.onSourceEnded(rt.app.ptr, box.run.request, checked, rt.time);
+            rt.app.vtable.onSourceEnded(rt.app.ptr, box.run.request, checked);
             rt.changed();
             return rt.after(rt.guard(rt.snapshot()));
         }
@@ -1582,7 +1505,7 @@ pub fn Runtime(comptime M: type) type {
                 ));
                 _ = box.progress_arena.reset(.retain_capacity);
                 box.progress = typed.clone(box.progress_arena.allocator(), data);
-                rt.app.vtable.onProgress(rt.app.ptr, box, data, rt.time);
+                rt.app.vtable.onProgress(rt.app.ptr, box, data);
                 rt.changed();
             }
             return rt.guard(rt.snapshot());
@@ -1628,7 +1551,7 @@ pub fn Runtime(comptime M: type) type {
                 "{t} posts {t}: it comes with a run of it",
                 .{ source, kind },
             )));
-            rt.app.vtable.onExternal(rt.app.ptr, notification, rt.time);
+            rt.app.vtable.onExternal(rt.app.ptr, notification);
             rt.changed();
             return rt.after(rt.guard(rt.snapshot()));
         }
@@ -1665,7 +1588,7 @@ pub fn Runtime(comptime M: type) type {
                 "no open view has the form {t}",
                 .{form},
             ));
-            rt.app.vtable.edit(rt.app.ptr, fields, rt.time);
+            rt.app.vtable.edit(rt.app.ptr, fields);
             rt.changed();
             return rt.guard(rt.snapshot());
         }
@@ -1703,7 +1626,7 @@ pub fn Runtime(comptime M: type) type {
             for (viewDef(frame.view).lists) |l| {
                 if (l == indexOf(list)) break;
             } else return null;
-            return rt.app.vtable.slice(arena, rt.app.ptr, frame, list, offset, limit, rt.time);
+            return rt.app.vtable.slice(arena, rt.app.ptr, frame, list, offset, limit);
         }
 
         /// The calls that asked for an effect since the last call and still
@@ -1768,7 +1691,7 @@ pub fn Runtime(comptime M: type) type {
 
         /// Tells the recorder, if one is set, of a message the runtime received.
         fn heard(rt: *const Self, input: Input) void {
-            if (rt.recorder) |r| r.heard(r.ptr, rt.time, input);
+            if (rt.recorder) |r| r.heard(r.ptr, input);
         }
 
         /// What a message returns without doing anything, or null while the
@@ -1817,7 +1740,7 @@ pub fn Runtime(comptime M: type) type {
                 const given: []const M.SourceRequest = if (!M.conditions.sourceWhen(source, cx))
                     &.{}
                 else
-                    rt.app.vtable.sources(rt.scratch.allocator(), rt.app.ptr, source, rt.time);
+                    rt.app.vtable.sources(rt.scratch.allocator(), rt.app.ptr, source);
                 rt.turn(source, given);
             }
         }
@@ -2036,7 +1959,7 @@ pub fn Runtime(comptime M: type) type {
         /// waits for it: the driver takes it with `takeStarted`.
         fn advance(rt: *Self, box: *Box, last: ?Ending) Went {
             const a = rt.scratch.allocator();
-            const asked = rt.app.vtable.step(a, rt.app.ptr, box, last, rt.time);
+            const asked = rt.app.vtable.step(a, rt.app.ptr, box, last);
             rt.changed();
             switch (asked) {
                 .effect => |request_of| {
@@ -2164,7 +2087,7 @@ pub fn Runtime(comptime M: type) type {
             _ = rt.err_arena.reset(.retain_capacity);
             rt.err = .{ .name = err.name, .cause = must(rt.err_arena.allocator().dupe(u8, err.cause)) };
             if (tell) |t| {
-                rt.app.vtable.applyError(rt.app.ptr, t.call, t.made, err, rt.time);
+                rt.app.vtable.applyError(rt.app.ptr, t.call, t.made, err);
                 rt.changed();
             }
             const id = indexOf(err.name);
@@ -2354,7 +2277,7 @@ pub fn Runtime(comptime M: type) type {
                 _ = rt.cancelling.remove(old.request.call.id);
                 const cause = print(a, "call {d} replaced it", .{newer});
                 const superseded: OpError = .{ .name = .Superseded, .cause = cause };
-                rt.app.vtable.applyError(rt.app.ptr, &old.request.call, old, superseded, rt.time);
+                rt.app.vtable.applyError(rt.app.ptr, &old.request.call, old, superseded);
                 if (old.turn == .begun) {
                     old.turn = .draining;
                     must(rt.draining.put(rt.gpa, old.request.call.id, old));
@@ -2394,7 +2317,7 @@ pub fn Runtime(comptime M: type) type {
             fb.frame = .{ .view = view, .params = typed.clone(fb.arena.allocator(), params) };
             must(rt.stack.append(rt.gpa, fb));
             rt.revision += 1;
-            rt.app.vtable.onOpen(rt.app.ptr, fb.frame, rt.time);
+            rt.app.vtable.onOpen(rt.app.ptr, fb.frame);
             rt.changed();
         }
 
@@ -2404,7 +2327,7 @@ pub fn Runtime(comptime M: type) type {
             const fb = rt.stack.pop().?;
             must(rt.closed.append(rt.gpa, fb));
             rt.revision += 1;
-            rt.app.vtable.onClose(rt.app.ptr, fb.frame, rt.time);
+            rt.app.vtable.onClose(rt.app.ptr, fb.frame);
             rt.changed();
         }
 
@@ -2440,7 +2363,7 @@ pub fn Runtime(comptime M: type) type {
             const a = rt.shown_arena.allocator();
             const frame = rt.top().?;
             const running = rt.runningList(a);
-            const view_model = rt.app.vtable.viewModel(a, rt.app.ptr, frame, running, rt.time);
+            const view_model = rt.app.vtable.viewModel(a, rt.app.ptr, frame, running);
             const entries = rt.entriesOf(a, running);
             const shown = must(a.create(Shown));
             shown.* = .{
@@ -2529,7 +2452,7 @@ pub fn Runtime(comptime M: type) type {
         fn refuseSubmit(rt: *Self, view: M.View) Broken!Event {
             const form = M.formOf(view).?;
             rt.refused[indexOf(form)] += 1;
-            rt.app.vtable.onRefused(rt.app.ptr, form, rt.time);
+            rt.app.vtable.onRefused(rt.app.ptr, form);
             rt.changed();
             return rt.snapshot();
         }
@@ -2548,7 +2471,7 @@ pub fn Runtime(comptime M: type) type {
                 return held;
             };
             _ = rt.form_arena.reset(.retain_capacity);
-            const checked = rt.app.vtable.validate(rt.form_arena.allocator(), rt.app.ptr, form, rt.time);
+            const checked = rt.app.vtable.validate(rt.form_arena.allocator(), rt.app.ptr, form);
             const valid = switch (checked) {
                 inline else => |c| c.valid(),
             };
@@ -2594,7 +2517,7 @@ pub fn Runtime(comptime M: type) type {
             if (rt.live == null) {
                 _ = rt.live_arena.reset(.retain_capacity);
                 const a = rt.live_arena.allocator();
-                rt.live = rt.app.vtable.state(a, rt.app.ptr, rt.runningList(a), rt.time);
+                rt.live = rt.app.vtable.state(a, rt.app.ptr, rt.runningList(a));
             }
             return &rt.live.?;
         }
@@ -2608,7 +2531,7 @@ pub fn Runtime(comptime M: type) type {
 
         /// The request `prepare` makes of `call`. The model stays as it was.
         fn prepareCall(rt: *Self, a: Allocator, call: *const OpCall) Made {
-            return rt.app.vtable.prepare(a, rt.app.ptr, call, rt.time);
+            return rt.app.vtable.prepare(a, rt.app.ptr, call);
         }
 
         /// The error `Internal` if a driver resolved an effect with the result of another.
@@ -2676,9 +2599,9 @@ pub fn Runtime(comptime M: type) type {
         fn entriesOf(rt: *Self, a: Allocator, running: []const Running) []const Entry {
             var out: std.ArrayList(Entry) = .empty;
             const doing = rt.app.vtable.doing;
-            if (rt.pending) |p| must(out.append(a, .of(running[out.items.len], doing(a, rt.app.ptr, p, rt.time))));
+            if (rt.pending) |p| must(out.append(a, .of(running[out.items.len], doing(a, rt.app.ptr, p))));
             for (rt.background.values()) |b|
-                must(out.append(a, .of(running[out.items.len], doing(a, rt.app.ptr, b, rt.time))));
+                must(out.append(a, .of(running[out.items.len], doing(a, rt.app.ptr, b))));
             std.debug.assert(out.items.len == running.len);
             return out.items;
         }
@@ -2696,7 +2619,6 @@ pub fn Runtime(comptime M: type) type {
                 .effect = r.waitsFor(),
                 .progress = box.progress,
                 .made = box,
-                .now = rt.time,
             };
         }
 
@@ -2727,7 +2649,7 @@ pub fn Runtime(comptime M: type) type {
             box.request.cancellable = def.cancellable;
             box.request.effect = null;
             box.request.subject = if (def.subject)
-                rt.app.vtable.subject(box.arena.allocator(), rt.app.ptr, call, request_of, rt.time)
+                rt.app.vtable.subject(box.arena.allocator(), rt.app.ptr, call, request_of)
             else
                 null;
             makeKept(box);

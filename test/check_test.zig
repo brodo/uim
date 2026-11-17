@@ -759,11 +759,15 @@ pub const Optional = struct {
 
 const Nothing = struct {};
 
-/// A machine whose task `Tick` runs `Op.Bg`, with the notifications `tick` and `tock`, and `sources`.
+/// A machine whose task `Tick` runs `Op.Bg`, with the notifications `tick`, `tock` and `time`, and `sources`.
 fn withSources(comptime sources: []const uim.def.Source) Machine {
     comptime var machine = machineOf(&.{home(&.{close_quit})}, &.{.{ .name = .@"Op.Bg", .then = .stay }});
     machine.tasks = comptime &.{ .{ .name = .Tick, .op = .@"Op.Bg" }, .{ .name = .Tock, .op = .@"Op.Bg" } };
-    machine.notifications = comptime &.{ .{ .name = .tick, .type = Nothing }, .{ .name = .tock, .type = Id } };
+    machine.notifications = comptime &.{
+        .{ .name = .tick, .type = Nothing },
+        .{ .name = .tock, .type = Id },
+        .{ .name = .time, .type = uim.Instant },
+    };
     machine.sources = sources;
     return machine;
 }
@@ -832,10 +836,13 @@ test "a source with a type of request needs the app core's `sources` hook" {
     }}))));
 }
 
-test "`uim.host.every` runs a source with an interval that posts one kind without data or starts one task" {
+test "`uim.host.every` runs a source with an interval that posts one kind of nothing or a time, or starts one task" {
     const every = uim.check.everySource;
     try std.testing.expectEqual(null, comptime every(withSources(&.{
         .{ .name = .Clock, .posts = &.{.tick}, .request = uim.Every },
+    }), "Clock"));
+    try std.testing.expectEqual(null, comptime every(withSources(&.{
+        .{ .name = .Clock, .posts = &.{.time}, .request = uim.Every },
     }), "Clock"));
     try std.testing.expectEqual(null, comptime every(withSources(&.{
         .{ .name = .Clock, .starts = &.{.Tick}, .request = uim.Every },
@@ -856,8 +863,8 @@ test "`uim.host.every` runs a source with an interval that posts one kind withou
         comptime every(withSources(&.{.{ .name = .Clock, .posts = &.{.tick} }}), "Clock").?,
     );
     try std.testing.expectEqualStrings(
-        "sources.Clock: uim.host.every runs a source that posts a kind without data, but tock carries a " ++
-            "check_test.Id",
+        "sources.Clock: uim.host.every runs a source that posts a kind that carries nothing or a uim.Instant, " ++
+            "but tock carries a check_test.Id",
         comptime every(withSources(&.{.{ .name = .Clock, .posts = &.{.tock}, .request = uim.Every }}), "Clock").?,
     );
 }

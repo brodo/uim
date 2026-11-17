@@ -24,6 +24,9 @@ pub const layers = @import("layers.zig");
 pub const Machine = def.Machine;
 /// An interval: the request of a source that `host.every` runs.
 pub const Every = def.Every;
+/// A time, in milliseconds since the Unix epoch, UTC: what an interval
+/// posts whose kind carries one.
+pub const Instant = def.Instant;
 pub const Compiled = compile.Compiled;
 pub const Runtime = runtime.Runtime;
 pub const Host = host.Host;

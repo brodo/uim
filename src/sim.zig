@@ -7,8 +7,11 @@
 //! effect a call asks for through the project's `World`, which answers
 //! effects, and keeps some of them in flight, so any step of a call can fail,
 //! be held, or have the world change before the next; the world says what a
-//! run posts, and an interval posts by itself when the simulator says it is
-//! due. After every message it checks invariants:
+//! run posts, also what an interval posts whose kind carries a time
+//! (`uim.Instant`), so the time is the world's: the simulator has none of its
+//! own. An interval whose kind carries nothing, or that starts a task, posts
+//! by itself when the simulator says it is due. After every message it
+//! checks invariants:
 //!
 //! - generic ones that hold for every machine (`Simulator.generic`),
 //! - and the project's own, in `World.check`, which may read the live state
@@ -18,19 +21,11 @@
 //! value of the type of its action, the fields of an edit one of the type of
 //! its form. A tagged union is a case it chooses, with a value of the case.
 //!
-//! It sets the runtime's time before each step: the first of a session at a
-//! date between 2001 and 2040, and each after it moved from the time before
-//! by a drawn amount, mostly forward and now and then back, as a wall clock
-//! that is set jumps. An invariant reads it as `sim.now()`. The times come
-//! from a generator of their own, seeded from the simulator's seed, so they
-//! leave every other choice of a seed as it is.
-//!
 //! Everything is driven by one seed, and the core is deterministic. A
 //! `Violation` therefore names the seed and the messages that led to it, and
 //! running that seed again reproduces it. Each message is also kept as a step
-//! that can be replayed without the seed, with its time, so `shrink` can drop
-//! the steps that don't matter and report a short sequence that still
-//! violates, each step it keeps at its time. A world that
+//! that can be replayed without the seed, so `shrink` can drop the steps that
+//! don't matter and report a short sequence that still violates. A world that
 //! behaves randomly gets a seed of its own with the `start` step (`begin`),
 //! which the step keeps, so a replay gives it the same one.
 //!
@@ -80,6 +75,7 @@ const typed = @import("typed.zig");
 const rt_mod = @import("runtime.zig");
 const compile = @import("compile.zig");
 const checks = @import("check.zig");
+const Instant = @import("def.zig").Instant;
 const RejectedReason = rt_mod.RejectedReason;
 
 /// Errors of the simulator's public functions: it ran out of memory for its
@@ -127,21 +123,6 @@ const edit_tries = 4;
 const long_text = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
 
 const Choice = enum { send, edit, misuse, finish, fail, progress, cancel, task, notify, post };
-
-/// Mixed into a simulator's seed for the generator of its times.
-const clock_salt: u64 = 0x7469_6d65_7469_6d65;
-
-/// The time of the first message of a session lies between these, in
-/// milliseconds since the Unix epoch: 2001-01-01 and 2040-01-01.
-const first_time: [2]i64 = .{ 978_307_200_000, 2_208_988_800_000 };
-
-/// Between two messages the time moves by up to one of these, in
-/// milliseconds: a second, a minute, an hour, a day, 30 days or 365 days…
-const time_steps = [_]i64{ 1_000, 60_000, 3_600_000, 86_400_000, 2_592_000_000, 31_536_000_000 };
-/// … each chosen as often as these say.
-const time_step_weights = [_]u8{ 8, 8, 6, 4, 2, 1 };
-/// One move in this many goes back.
-const time_back = 12;
 
 /// `x` as JSON text without what is absent, for the log.
 fn show(a: Allocator, x: anytype) Allocator.Error![]const u8 {
@@ -202,12 +183,14 @@ pub fn Simulation(comptime M: type) type {
         /// What a run of `source` posts each time an interval is due, if
         /// `uim.host.every` runs it: the one kind it posts, without data, or
         /// the one task it starts. Null for a source whose runs the world
-        /// says what they post.
+        /// says what they post, which an interval whose kind carries a time
+        /// is: the time is the world's.
         fn intervalOf(comptime source: M.Source) ?Posted {
             if (comptime checks.everySource(M.definition, @tagName(source)) != null) return null;
             const s = M.definition.sources[@backingInt(source)];
             if (s.posts.len == 1) {
                 const kind = @field(M.NotificationKind, @tagName(s.posts[0]));
+                if (comptime M.NotificationOf(kind) == Instant) return null;
                 const nothing = typed.blank(M.NotificationOf(kind));
                 return .{ .notification = @unionInit(M.Notification, @tagName(kind), nothing) };
             }
@@ -248,12 +231,10 @@ pub fn Simulation(comptime M: type) type {
         };
 
         /// A step with the decisions made while it ran: for each effect the
-        /// runtime handed out, whether it stayed in flight; and the time its
-        /// messages arrived at, which a replay sets again.
+        /// runtime handed out, whether it stayed in flight.
         pub const Recorded = struct {
             step: Step,
             defers: []const bool = &.{},
-            at: i64 = 0,
         };
 
         // ---- points ----
@@ -821,12 +802,14 @@ pub fn Simulation(comptime M: type) type {
             ///   returns what to notify the core with. `random` is the step's own, not the
             ///   world's. Default: null.
             /// - `check(sim, shown, problems) !void`: the project's invariants. `sim.quiet()` is
-            ///   true when no request is in flight, and `sim.now()` is the time of the message.
+            ///   true when no request is in flight.
             /// - `post(arena, comptime source, request: M.SourceRequestOf(source), random)
             ///   !?Posted`: what a run of the source that is on posts now, a notification of a
             ///   kind its source names or one of its tasks, or null for nothing. `random` is the
-            ///   step's own. A source `uim.host.every` can run posts its one kind or task without
-            ///   asking. Default: null.
+            ///   step's own. A source `uim.host.every` runs posts its one kind or task without
+            ///   asking, but for a kind that carries a time, a `uim.Instant`: the world says
+            ///   what that run posts, and so gives the time, which it keeps for its fakes to
+            ///   stamp with. Default: null.
             pub fn of(impl: anytype) World {
                 const T = @typeInfo(@TypeOf(impl)).pointer.child;
                 comptime {
@@ -933,12 +916,6 @@ pub fn Simulation(comptime M: type) type {
             seed: u64,
             options: Options,
             prng: std.Random.DefaultPrng,
-            /// Draws the time of each step, apart from `prng`, so that the
-            /// times leave the choices of a seed as they are.
-            clock: std.Random.DefaultPrng,
-            /// The time of the step a replay runs, which it sets instead of
-            /// drawing one.
-            replay_at: ?i64 = null,
             /// Holds the log, the steps and the trace. A violation takes it over.
             record: ArenaAllocator,
             /// Holds the values of the message being chosen and run.
@@ -977,7 +954,6 @@ pub fn Simulation(comptime M: type) type {
                     .seed = seed,
                     .options = options,
                     .prng = .init(seed),
-                    .clock = .init(seed ^ clock_salt),
                     .record = .init(gpa),
                     .scratch = .init(gpa),
                 };
@@ -1058,7 +1034,6 @@ pub fn Simulation(comptime M: type) type {
                     if (sim.finished) return sim.violate(differ ++ "the session finished before it", .{n});
                     _ = sim.scratch.reset(.retain_capacity);
                     sim.replaying = recorded.defers;
-                    sim.replay_at = recorded.at;
                     if (!try sim.runStep(recorded.step))
                         return sim.violate(differ ++ "its step did not apply when replayed", .{n});
                 }
@@ -1230,9 +1205,7 @@ pub fn Simulation(comptime M: type) type {
                     if (sim.finished) break;
                     _ = sim.scratch.reset(.retain_capacity);
                     sim.replaying = recorded.defers;
-                    sim.replay_at = recorded.at;
                     _ = try sim.runStep(recorded.step);
-                    sim.replay_at = null; // a step that did not apply set no time
                 }
                 sim.replaying = &.{}; // settling defers nothing
                 try sim.settle();
@@ -1370,33 +1343,12 @@ pub fn Simulation(comptime M: type) type {
                 return null;
             }
 
-            /// A step is about to run: set the time of its messages, keep it,
-            /// and collect its deferral decisions.
+            /// A step is about to run: keep it, and collect its deferral decisions.
             fn begin(sim: *Simulator, step: Step) Allocator.Error!void {
                 const a = sim.record.allocator();
                 sim.defers = .empty;
-                const at = sim.replay_at orelse sim.nextTime();
-                sim.replay_at = null;
-                sim.rt.setTime(at);
-                try sim.steps.append(a, .{ .step = typed.clone(a, step), .at = at });
+                try sim.steps.append(a, .{ .step = typed.clone(a, step) });
                 if (sim.explorer) |ex| ex.now = @intCast(sim.steps.items.len);
-            }
-
-            /// The time of the next step, from `clock`: for the first of a
-            /// session one in `first_time`, and for each after it the
-            /// time before moved by up to one of `time_steps`, back in one
-            /// move of `time_back`, as a wall clock that is set jumps.
-            fn nextTime(sim: *Simulator) i64 {
-                const r = sim.clock.random();
-                if (sim.steps.items.len == 0) return r.intRangeAtMost(i64, first_time[0], first_time[1]);
-                const by = r.intRangeAtMost(i64, 0, time_steps[r.weightedIndex(u8, &time_step_weights)]);
-                return if (r.uintLessThan(u8, time_back) == 0) sim.rt.time - by else sim.rt.time + by;
-            }
-
-            /// The time of the message the runtime handles now: what an
-            /// invariant reads it as.
-            pub fn now(sim: *const Simulator) i64 {
-                return sim.rt.time;
             }
 
             /// Whether the effect that was just handed out stays in flight.
@@ -1726,9 +1678,6 @@ pub fn Simulation(comptime M: type) type {
                 if (findAction(sim.rt.top().?.view, action) == null) return false;
                 if (contains(shown.actions, action) == (kind == .unavailable)) return false;
                 try sim.begin(.{ .misuse = .{ .kind = kind, .action = action, .payload = payload } });
-                // What a rejected message leaves shown: the view at the time of the step.
-                const at_time = try sim.shownAgain() orelse
-                    return sim.violate("nothing was shown again at the time of a misuse", .{});
                 const revision = shown.revision - @intFromBool(kind == .stale);
                 const ev = try sim.drive(sim.rt.sendAny(action, payload, revision));
                 if (kind == .unavailable and ev == .shown) {
@@ -1759,7 +1708,7 @@ pub fn Simulation(comptime M: type) type {
                 try sim.did(try a.print("misuse ({t})", .{kind}), ev, false);
                 if (!was_rejected) return sim.violate("a {t} message was not rejected as one", .{kind});
                 const after = try sim.shownNow();
-                if (after == null or !typed.eql(after.?.*, at_time.*))
+                if (after == null or !typed.eql(after.?.*, shown.*))
                     return sim.violate("a rejected {t} message changed what is shown", .{kind});
                 try sim.check(after);
                 return true;
@@ -2103,20 +2052,6 @@ pub fn Simulation(comptime M: type) type {
                 switch (sim.rt.refresh()) {
                     .shown => |s| {
                         try sim.remember(s);
-                        const copy = try sim.scratch.allocator().create(Shown);
-                        copy.* = typed.clone(sim.scratch.allocator(), s.*);
-                        return copy;
-                    },
-                    .failed => |f| return sim.violate("the machine failed: {t} — {s}", .{ f.reason, f.cause }),
-                    else => return null,
-                }
-            }
-
-            /// What is shown now, copied, as `shownNow` reads it, without
-            /// counting what it shows as reached.
-            fn shownAgain(sim: *Simulator) Err!?*const Shown {
-                switch (sim.rt.refresh()) {
-                    .shown => |s| {
                         const copy = try sim.scratch.allocator().create(Shown);
                         copy.* = typed.clone(sim.scratch.allocator(), s.*);
                         return copy;

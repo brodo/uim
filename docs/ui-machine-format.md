@@ -835,8 +835,35 @@ of request
   handed. The runtime turns it on again once the request is given anew after a message without
   it, or the condition holds anew. The end of a run that is off changes nothing.
 - **An interval** is a source whose request is `uim.Every`, a number of milliseconds, that posts
-  one kind without data or starts one task: the library's `uim.host.every` runs it, and the
-  app core's hook sets how long the interval is.
+  one kind or starts one task: the library's `uim.host.every` runs it, and the app core's hook
+  sets how long the interval is. With `at_once` (`uim.Every.minutes(1).atOnce()`) a run posts as
+  it is turned on, and after each interval; without it, after each interval only. The kind
+  carries nothing or a time, `uim.Instant`; a source of an interval whose kind carries anything
+  else is refused (section 9), and one that starts a task posts no time.
+- **The time is posted by an interval**
+  ([ADR 0158](../../docs/adr/0158-a-source-posts-the-time-and-a-message-carries-none.md)). A
+  message carries no time and no hook is handed one: an app core that words something by the
+  time keeps the time in its model, set by the kind of an interval that carries a
+  `uim.Instant`, milliseconds since the Unix epoch, UTC, which the host reads from its clock as
+  the run posts. An app core that needs the time from its first view asks for it at once. A text
+  worded by the time is as old as the last time posted, at most the interval; the time of one
+  event, closer than that, is the result of an effect. A wall clock is set and jumps, so a time
+  posted may be before the one the model has: an app core takes a negative difference of two
+  times as none.
+
+  ```zig
+  .notifications = &.{.{ .name = .tick, .type = uim.Instant }},
+  .sources = &.{.{ .name = .Clock, .posts = &.{.tick}, .when = .signedIn, .request = uim.Every }},
+
+  pub fn sources(app: *const App, _: Allocator, comptime source: M.Source) []const uim.Every {
+      return &.{uim.Every.minutes(1).atOnce()};
+  }
+  pub fn onExternal(app: *App, comptime kind: M.NotificationKind, data: M.NotificationOf(kind)) void {
+      switch (kind) {
+          .tick => app.now = data.milliseconds,
+      }
+  }
+  ```
 
 ## 8. Forms
 
@@ -1034,9 +1061,10 @@ is a ?bool; …`. A machine whose app core keeps no `FormStore` isn't checked fo
 
 A route of a source to `uim.host.every` (`Host(M).sourceRoute`) checks one thing more
 (`uim.check.everySource`): the source's request is `uim.Every`, and it posts one kind, whose
-data is nothing, or starts one task. Another is a compile error, such as `sources.Clock:
-uim.host.every runs a source that posts one kind or starts one task, but it posts 2 and starts
-0`.
+data is nothing or a `uim.Instant`, or starts one task. Another is a compile error, such as
+`sources.Clock: uim.host.every runs a source that posts one kind or starts one task, but it
+posts 2 and starts 0`, or `sources.Clock: uim.host.every runs a source that posts a kind that
+carries nothing or a uim.Instant, but tick carries a Count`.
 
 `App.of` checks the app core against the machine (`uim.check.appCore`): it has the hooks the
 machine needs, such as `step` for a machine with effects, `prepare` for one whose operations
@@ -1093,12 +1121,8 @@ These are the events the runtime produces, in the reference runtime's names:
   with no view below it to go back to. Every later
   message returns the same event
 
-The runtime has this API:
-- `set_time(at)` sets the time every message after it arrives at, until it is set again, in
-  milliseconds since the Unix epoch, UTC. It starts at 0 and may go back. The runtime reads no
-  clock; its driver sets it, and the app core's hooks read it as `now`, the same throughout a
-  message
-  ([ADR 0151](../../docs/adr/0151-a-message-carries-the-time-it-arrived.md)).
+The runtime has this API. A message carries no time: the time reaches the app core as the data
+of a notification an interval posts (section 7.3).
 - `start()` begins.
 - `send(action, payload, revision)` delivers a user action.
 - `request(request_id)` returns a call while it is in flight, and nothing after.
@@ -1241,12 +1265,9 @@ Calls and steps:
   `prepare` makes the request of a call from the model and the call alone; what a call changes
   when it starts, its first step changes, which for a call that waits for one of its subject
   is when its turn comes ([ADR 0079](../../docs/adr/0079-prepare-only-reads-and-a-call-changes-the-model-in-its-first-step.md)).
-- Every hook may read the time of the message it is called in, which `set_time` set, as `now`:
-  a hook handed a call reads `call.now`, and an entry of `running` hands it on with `call(op)`;
-  any other hook may take it as one more parameter, `now`, after those listed below, and one
-  that doesn't is called without it. Within a message it does not change. It may go back
-  between two messages: an app core takes a negative difference of two times as none
-  ([ADR 0151](../../docs/adr/0151-a-message-carries-the-time-it-arrived.md)).
+- No hook is handed a time. A hook that words something by the time reads the time the model
+  keeps, which an interval posted (section 7.3,
+  [ADR 0158](../../docs/adr/0158-a-source-posts-the-time-and-a-message-carries-none.md)).
 
 The hooks:
 - `state(running)`

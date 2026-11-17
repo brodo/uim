@@ -320,9 +320,11 @@ pub const Source = struct {
 
 /// An interval, the request of a source that `uim.host.every` runs: each
 /// time it has passed, the run posts the one kind its source posts, or
-/// starts the one task it starts.
+/// starts the one task it starts. With `at_once`, a run also posts, or
+/// starts, as it is turned on.
 pub const Every = struct {
     milliseconds: u64,
+    at_once: bool = false,
 
     pub fn seconds(n: u64) Every {
         return .{ .milliseconds = n * 1000 };
@@ -331,4 +333,19 @@ pub const Every = struct {
     pub fn minutes(n: u64) Every {
         return .{ .milliseconds = n * 60 * 1000 };
     }
+
+    /// The interval, posting also as a run is turned on.
+    pub fn atOnce(interval: Every) Every {
+        var out = interval;
+        out.at_once = true;
+        return out;
+    }
+};
+
+/// A time: milliseconds since the Unix epoch, UTC. A source run by
+/// `uim.host.every` whose kind carries one posts the time its host's clock
+/// read as it posted; it is the one data such a kind carries besides
+/// nothing. It is not monotonic: a wall clock is set, and jumps.
+pub const Instant = struct {
+    milliseconds: i64,
 };

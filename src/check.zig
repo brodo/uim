@@ -92,7 +92,8 @@ const reading_hooks = [_][]const u8{
 
 /// What keeps `uim.host.every` from running the source `name` of the
 /// machine `d`, or null: its request is `def.Every`, and it posts one kind,
-/// whose data is nothing, or starts one task, and names nothing else.
+/// whose data is nothing or a `def.Instant`, or starts one task, and names
+/// nothing else.
 pub fn everySource(comptime d: def.Machine, comptime name: []const u8) ?[]const u8 {
     const s = for (d.sources) |s| {
         if (std.mem.eql(u8, @tagName(s.name), name)) break s;
@@ -113,7 +114,8 @@ pub fn everySource(comptime d: def.Machine, comptime name: []const u8) ?[]const 
             if (std.mem.eql(u8, @tagName(n.name), kind)) break n.type;
         } else return null; // `problem` refuses the kind
         const nothing = T == void or (@typeInfo(T) == .@"struct" and @typeInfo(T).@"struct".field_names.len == 0);
-        if (!nothing) return say(at, every ++ "that posts a kind without data, but {s} carries a {s}", .{
+        if (!nothing and T != def.Instant) return say(at, every ++ "that posts a kind that carries nothing or a " ++
+            "uim.Instant, but {s} carries a {s}", .{
             kind,
             @typeName(T),
         });

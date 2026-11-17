@@ -29,8 +29,7 @@ The API of each part is described at the top of its file and on its declarations
 - `src/machine.zig`: The tables a machine compiles into
 - `src/runtime.zig`: `Runtime(M)`, which runs each operation as a call of steps the app core
   orders, one effect at a time, each with what it keeps between its steps, the calls of one
-  subject one after the other, each message at the time its driver set (`setTime`), which
-  the hooks read as `now`, the runs of the sources, turned on and off after each message by
+  subject one after the other, the runs of the sources, turned on and off after each message by
   their condition and the requests the app core gives (`takeSources`), whose messages name
   their run, and
   `App.of(&impl)` for the hooks of an app core, each called with the types of the operation,
@@ -42,12 +41,13 @@ The API of each part is described at the top of its file and on its declarations
   them, each form opened with the params of its view
 - `src/host.zig`: `Host(M)`, the core thread, with `Executor`s, each written on the types of one
   effect and routed by effect, jobs, a job for tests, runners of the runs of sources, each on a
-  thread of its own from on to off and routed by source, `every`, the library's runner of an
-  interval, and a clock that sets the time of each message (`wallClock` reads the system's)
+  thread of its own from on to off and routed by source, and `every`, the library's runner of an
+  interval (`uim.Every`), at once if its request says so, which is where an app core gets the
+  time: a kind it posts that carries a `uim.Instant` carries the time of the clock of the
+  host's `Io` as it posts
 - `src/abi.zig`: `Abi(Project)` and `exportAll`, the C ABI of a core, which records the
-  session's message log when the shell asks and hands it out as text, gives the host the
-  project's clock, and hands the shell the runs of the sources without a route, for which it
-  posts by the run's id
+  session's message log when the shell asks and hands it out as text, and hands the shell the
+  runs of the sources without a route, for which it posts by the run's id
 - `src/cabi.zig`: The C struct of a type, a tagged union's among them, and the copies between
   the two
 - `src/header.zig`, `src/gen_main.zig`: `uim-gen`, which writes the C header of a machine's ABI,
@@ -57,13 +57,13 @@ The API of each part is described at the top of its file and on its declarations
   tells it: its executor, which answers effects, typed per effect, the data of its errors, the
   values a user could pick where they go, changes from outside, what a run of a source posts
   and its invariants. A world
-  that behaves at random is told its seed when a session starts. It sets the time of each
-  step, drawn from the seed, forward and now and then back. It runs
+  that behaves at random is told its seed when a session starts. The time is the world's: it
+  says what a run of an interval posts whose kind carries a `uim.Instant`. It runs
   random sessions (`simulate`) and explorations (`explore`), which replay the prefix of a
   point of the machine and go on from there, and return the points they did not reach
 - `src/message_log.zig`: `MessageLog(M)`, the messages of a session recorded through the
-  runtime's `recorder`, each with its time, written as JSON, read back and replayed on a fresh
-  core at those times
+  runtime's `recorder`, written as JSON, read back and replayed on a fresh core, the times a
+  source posted among them
 - `src/layers.zig`: `layers.Layering(Layer)`, which checks that a project's files keep to their
   layers: from their source, their imports, their IO and what they read of the process, with
   names followed across files; and from the types, what the public declarations of a layer

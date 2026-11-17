@@ -154,17 +154,19 @@ folds them in (`App.on_external`), and the runtime shows the top view again. **B
 that needs IO**, such as a periodic sync, is a *task* (§7.1), which a source with an interval
 starts.
 
-**A message arrives at a time**
-([ADR 0151](../../docs/adr/0151-a-message-carries-the-time-it-arrived.md)). The runtime reads no
-clock: it has a time, which its driver sets with `rt.setTime(at)`, in milliseconds since the
-Unix epoch, UTC, and every message after it arrives at that time until the driver sets another.
-It starts at 0. A hook reads it as `now`, the same throughout a message: a hook handed a call
-has it as `call.now`, and any other may take it as one more parameter, `now: i64`, after those
-it is listed with (`state`, `viewModel`, `validate`, `slice`, `edit`, `onRefused`, `onOpen`,
-`onClose`, `onExternal`), so an app core words how long ago something was against it. A host
-sets it from a clock (§6.4), a test and a replay set it themselves, and the simulator draws it
-(§5.1). The time is a wall clock's: it jumps, and may go back, so an app core takes a negative
-difference of two times as none.
+**The time is posted by a source**
+([ADR 0158](../../docs/adr/0158-a-source-posts-the-time-and-a-message-carries-none.md)). A
+message carries no time, the runtime has none, and no hook is handed one. The time is a fact
+from outside, which an app core keeps in its model as what it knows of anything outside: a
+source run by `uim.host.every` whose one kind carries a `uim.Instant`, milliseconds since the
+Unix epoch, UTC, posts the time the host's clock read as it posted (§6.4), every interval, and
+at once as its run is turned on if its request says so (`at_once`). An app core that needs the
+time from its first view asks for it at once, and words a time after the one it has as it words
+the present. A text worded by the time is as old as the last time posted, at most the interval;
+the time of one event, closer than that, is the result of an effect, asked of an executor as
+anything else. The time is a wall clock's: it jumps, and may go back, so an app core takes a
+negative difference of two times as none. A test posts the time for the run, a replay posts
+what the log holds (§5.2), and in an exploration the world gives it (§5.1).
 
 **Form edits** go through `edit(form, fields)`, which the runtime checks against the type the
 machine declares for the form's fields and hands to the app core (`App.edit`, §4). They are not
@@ -328,19 +330,17 @@ while a context menu is open.
   runtime. The world is asked what a run posts (`World.post`, with the run's request and a
   generator of the step's own), and posts nothing for one that is off. A source that
   `uim.host.every` can run is an interval: it is due when the exploration chooses it, and posts
-  its one kind without data, or starts its one task, without asking the world. A task a run
+  its one kind that carries nothing, or starts its one task, without asking the world; for a
+  kind that carries a time, the world is asked (**Time**). A task a run
   starts that can't start now doesn't, as with a host; any other refusal of a message of a run
   that is on is a violation.
+- **Time.** The simulator has no time of its own. The world is asked what a run of an interval
+  posts whose kind carries a time, a `uim.Instant`, as it is asked for any source, so the time
+  is the world's: it moves it as a wall clock moves, forward and now and then back, keeps it
+  for its fakes to stamp with, and an invariant reads it from the world or from the model.
 - **Steps.** Every effect a call asks for is one the simulator answers at once or holds, so it
   fails any step, holds any in flight, and changes the world between two: a call that stops half
   way is a case it finds.
-- **Time.** The simulator sets the runtime's time before each step: the first of a session at
-  a date between 2001 and 2040, and each after it moved from the one before by up to a second,
-  a minute, an hour, a day, 30 days or a year, and in one move of twelve back, as a wall clock
-  that is set jumps. The times come from a generator of their own, seeded from the simulator's
-  seed, so they leave every other choice of a seed as it is. A step keeps its time, which a
-  replay and `shrink` set again, and an invariant reads it as `sim.now()`. A rejected misuse
-  is checked against the view shown again at the time of its step.
 - **Payloads.** Values are made from each action's payload type, and the fields of an edit from
   the type of its form. For names that mean something in the project, such as a note's id, the
   project says what a user could pick right now. It is told where the value goes: the payload
@@ -458,18 +458,18 @@ A session's messages are enough to reach its state again, so a bug report carrie
 ([ADR 0072](../../docs/adr/0072-the-runtime-tells-a-recorder-each-message-and-a-log-replays-them.md)).
 
 - **What is recorded.** The runtime's optional `recorder` is told each message it receives,
-  with its data and the time it arrived at (§2), before it handles it: a `Runtime(M).Input`, one
-  case per message function
+  with its data, before it handles it: a `Runtime(M).Input`, one case per message function
   (`start`, `send`, `edit`, `resolve`, `progress`, `cancel`, `notify`, `start_task`, `post`,
   `post_task`, `end_run`, `refresh`, `refuse`). Refused messages are recorded too. What a run of
   a source posted is recorded with its run's id; turning a run on and off follows from the
-  messages, and is not recorded. Queries (`slice`, `state`, the available
+  messages, and is not recorded. The time an app core read is in the log as what was posted:
+  the data of the notification of an interval. Queries (`slice`, `state`, the available
   actions) are not messages: they call only the reading hooks. What a driver drops before the
   runtime, such as a host's outcome for a call nobody waits for, is not recorded. A host sets
   no recorder; a driver that records sets one before `start`.
 - **The log.** `uim.MessageLog(M)` is a recorder that keeps a copy of each input in its arena
-  (`log.recorder()`), in `inputs`, and its time in `times`. A host calls it on its core
-  thread, so a driver of a host reads the log once the host is destroyed.
+  (`log.recorder()`), in `inputs`. A host calls it on its core thread, so a driver of a host
+  reads the log once the host is destroyed.
 - **Through the C ABI.** A shell turns recording on with `app_record` before `app_start`, and
   `app_recorded` hands it the text of the log so far, from any thread, also from inside a
   callback: the C ABI is the runtime's recorder and adds to its log under a mutex that
@@ -477,28 +477,29 @@ A session's messages are enough to reach its state again, so a bug report carrie
   [ADR 0074](../../docs/adr/0074-a-shell-turns-recording-on-before-start-and-fetches-the-log-as-text.md)).
 - **The text.** `{f}` writes the log as JSON, one message per line, in the encoding
   `std.json.Stringify` gives the machine's Zig types: a case of a union is an object of one
-  field named for it, a name of the machine a string, an absent value `null`. A message's time
-  comes first in its object as `"at"`, left out where it is 0:
+  field named for it, a name of the machine a string, an absent value `null`:
 
   ```json
   {"inputs":[
-  {"at":1767225600000,"start":{}},
-  {"at":1767225603500,"send":{"action":"pick","payload":{"Pick":{"path":"a.txt"}},"revision":1}},
-  {"at":1767225604100,"resolve":{"id":1,"outcome":{"failure":{"name":"E.Slow","cause":"","data":{"E.Slow":{"why":"slow"}}}}}}
+  {"start":{}},
+  {"post":{"run":1,"notification":{"tick":{"milliseconds":1767225600000}}}},
+  {"send":{"action":"pick","payload":{"Pick":{"path":"a.txt"}},"revision":1}},
+  {"resolve":{"id":1,"outcome":{"failure":{"name":"E.Slow","cause":"","data":{"E.Slow":{"why":"slow"}}}}}}
   ]}
   ```
 
   `MessageLog(M).read(gpa, text)` reads it back on the machine's types; a field with a
-  default may be left out, an unknown one is refused, and a message without `"at"` arrived at 0.
+  default may be left out, and an unknown one is refused, as is a line with any member beside
+  the one of its message.
 - **Replay.** `log.replay(rt)` hands each message to the function that received it, in order,
-  each at its time, which it sets on the runtime first, and takes the effects each asked for,
-  as a driver does, on a fresh runtime whose app core is
+  and takes the effects each asked for, as a driver does, on a fresh runtime whose app core is
   made as the recorded one was: the same settings and the same model before `start`, which the
   log does not hold. It runs no effect, since the log holds how each ended, under the call ids
   the replay hands out again, and no source: the runtime turns the same runs on and off under
-  the same ids, and the log holds what each posted. It returns the event of the last message. `log.replaying(rt)`
+  the same ids, and the log holds what each posted, the time among it, so a replay words what
+  the session worded. It returns the event of the last message. `log.replaying(rt)`
   replays a message each time its `next()` is called, and returns the message's place in the
-  log, its time, the message and the event it led to, valid until the next one, so a driver hears how
+  log, the message and the event it led to, valid until the next one, so a driver hears how
   each ended, such as the first one refused, and reads the runtime between two. A `failed`
   event holds a `Runtime(M).Failed`, beside the `Runtime(M).Rejected` of a `rejected` one
   ([ADR 0135](../../docs/adr/0135-a-replay-says-how-each-message-ended.md)).
@@ -506,8 +507,8 @@ A session's messages are enough to reach its state again, so a bug report carrie
   kind of message, writes each log, reads it back and replays it on a fresh core, which
   records the same log again and reaches the same state and view, and whose hooks were handed
   the same values. `test/host_test.zig` does the same with a session a shell drives through
-  the C functions. `test/time_test.zig` writes a log with times, reads it back and replays
-  each message at its time, and replays a log without times at 0.
+  the C functions. `test/time_test.zig` replays a log whose session worded a time a source
+  posted, which words it again, and reads no line with a member beside its message.
 
 ## 6. Threads, the core actor and the C ABI
 
@@ -585,8 +586,8 @@ return values:
 ### 6.4 The host
 
 `Host` (`src/host.zig`) is the core thread. It is built from a runtime, an `Io`, the routes of
-the effects and of the sources, three callbacks and a clock, and it has one function per message
-of §6.2.
+the effects and of the sources, and three callbacks, and it has one function per message of
+§6.2.
 
 - **The mailbox** is an unbounded queue. A message call copies its data, queues it and returns;
   it never waits for the core thread.
@@ -619,17 +620,17 @@ of §6.2.
   ([ADR 0156](../../docs/adr/0156-the-machine-names-its-sources-and-the-host-runs-them.md)).
 - **Intervals.** `uim.host.every` is the library's runner of a source whose request is an
   interval, `uim.Every`: each time the interval has passed, a run posts the one kind its source
-  posts, without data, or starts the one task its source starts. A route of a source that
-  posts or starts anything else doesn't compile. The app core's `sources` gives the interval,
-  so it says how long it is.
+  posts, or starts the one task its source starts; with `at_once`, it does so also as it is
+  turned on. A kind that carries a `uim.Instant` carries the time: the run reads the real clock
+  of the host's `Io` as it posts. The host reads no clock but there, and the runtime none: the
+  host is where the IO is. Any other kind carries nothing. A route of a source that posts a
+  kind that carries anything else, or posts or starts anything else, doesn't compile. The app
+  core's `sources` gives the interval, so it says how long it is and whether it posts at once.
+  A test of a host that needs a time of its own routes the source to a runner of its own, which
+  posts that time.
 - **Shell runs.** A run of a source without a route goes to the run callback, on and off. The
   shell posts for it with `post` and `post_task`, and tells of one that ended by itself with
   `end_run`, under the run's id; one of a run a runner runs is refused as `not_available`.
-- **The clock.** The option `clock` is a function that returns the time, which the host calls
-  on the core thread before each message it hands the runtime, and sets the runtime's time to
-  (§2). `uim.host.wallClock` reads the system's through the host's `Io`; a test passes a clock
-  of its own. A host without one leaves the runtime's time as it is, 0 unless its driver set
-  it. The runtime itself reads no clock: the host is where the IO is.
 - **Events.** Each message ends in at most one event for the callback: `shown`, `rejected`,
   `finished` or `failed`. While the machine waits for a blocking call, the event is a `shown`
   whose `running` holds that call with its mode, blocking.
@@ -665,10 +666,8 @@ holds no environment on any platform, so a child process started through it gets
 `environ_map` the project passes, and a project names its program by a path
 ([ADR 0056](../../docs/adr/0056-a-core-has-no-environment-and-its-settings-name-what-it-uses.md)).
 Until `app_start` every message function returns at once and queues nothing:
-a message sent before it is dropped, and no event answers it. The functions carry no time: a
-project that declares `clock(p, io) i64` gives the host its clock (§6.4), and one without has a
-runtime whose time stays 0
-([ADR 0151](../../docs/adr/0151-a-message-carries-the-time-it-arrived.md)).
+a message sent before it is dropped, and no event answers it. The functions carry no time: the
+time comes from a source routed to `uim.host.every` (§2, §6.4).
 
 The shells get the ABI as one C header, which `uim-gen --prefix=app` writes from the machine
 and its Zig types at build time. It declares the functions, the event structs, an id type for

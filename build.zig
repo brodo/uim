@@ -146,6 +146,11 @@ pub fn build(b: *std.Build) void {
                 "task, but it posts 2 and starts 0",
         },
         .{
+            .name = "every_of_a_kind_with_data",
+            .@"error" = "error: sources.Clock: uim.host.every runs a source that posts a kind that carries " ++
+                "nothing or a uim.Instant, but tick carries a every_of_a_kind_with_data.Count",
+        },
+        .{
             .name = "param_unlike_field",
             .@"error" = "error: views.Edit.params.title: the param is a i64, but the field of its name in the " ++
                 "form Note is a ?[]const u8; a param fills the field of its name in the view's form, " ++

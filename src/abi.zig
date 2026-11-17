@@ -41,11 +41,6 @@
 //!   uim.Host(machine).SourceRoute`, the runners of the sources; an effect
 //!   or a source without one is the shell's
 //! - optionally `allocator() Allocator`; the default is `std.heap.smp_allocator`
-//! - optionally `clock(p, io) i64`: the time, in milliseconds since the Unix
-//!   epoch, UTC, which the host sets the runtime's time from before each
-//!   message (`uim.host.wallClock(null, io)` is the system's). Without it the
-//!   time stays 0. The C functions carry no time: a shell sends its messages
-//!   as they are.
 //!
 //! The callbacks come with `start`, after `create`, so their context can be
 //! the object that owns the core. A message function called before `start`
@@ -605,15 +600,8 @@ pub fn Abi(comptime Project: type) type {
                 .onEvent = onEvent,
                 .onEffect = onEffect,
                 .onRun = onRun,
-                .clock = if (@hasDecl(Project, "clock")) clock else null,
             });
             return core;
-        }
-
-        /// The project's clock, which the host reads before each message.
-        fn clock(ctx: ?*anyopaque, io: Io) i64 {
-            const core: *Core = @ptrCast(@alignCast(ctx.?));
-            return core.project.clock(io);
         }
 
         /// Handles the messages queued so far, stops every thread and frees
@@ -980,13 +968,13 @@ pub fn Abi(comptime Project: type) type {
         }
 
         /// The runtime's recorder, on the core thread.
-        fn heard(ptr: *anyopaque, at: i64, input: Rt.Input) void {
+        fn heard(ptr: *anyopaque, input: Rt.Input) void {
             const core: *Core = @ptrCast(@alignCast(ptr));
             if (!core.recording.load(.acquire)) return;
             const io = core.threaded.io();
             core.messages_mutex.lockUncancelable(io);
             defer core.messages_mutex.unlock(io);
-            core.messages.add(at, input);
+            core.messages.add(input);
         }
 
         pub const release_event = releaseEvent;

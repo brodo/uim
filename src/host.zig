@@ -4,9 +4,9 @@
 //! to the executor of that effect on the threads of an `Io`, or to the shell.
 //! Each run of a source the runtime turns on goes to the runner of its
 //! source, on a thread of its own until it is off, or to the shell: `every`
-//! is the library's runner of an interval. A host given a clock sets the
-//! runtime's time from it before each message it hands over
-//! (`Options.clock`, `wallClock`).
+//! is the library's runner of an interval, and where an app core gets the
+//! time: a run of one whose kind carries a `uim.Instant` reads the clock of
+//! the host's `Io` as it posts. The host reads no other clock.
 //!
 //! Threads: every function of a host except `create` and `destroy` may be
 //! called from any thread, also from inside a callback; `slice` waits for the
@@ -72,19 +72,16 @@ fn Mailbox(comptime Message: type) type {
     };
 }
 
-/// The system's real time, in milliseconds since the Unix epoch, UTC, read
-/// through `io`: a clock for a host's options (`Host(M).Options.clock`).
-pub fn wallClock(_: ?*anyopaque, io: Io) i64 {
-    return Io.Clock.real.now(io).toMilliseconds();
-}
-
 /// The library's runner of a source whose request is an interval,
 /// `uim.Every`: each time the interval has passed, a run of the source posts
-/// the one kind its source posts, without data, or starts the one task its
-/// source starts, until it is off. An interval of 0 ends the run at once,
-/// with `Internal`. It routes a source with `Host(M).sourceRoute(source,
-/// uim.host.every)`; a source that posts more or less than one kind or task,
-/// one of a kind with data, or one with another type of request doesn't
+/// the one kind its source posts, or starts the one task its source starts,
+/// until it is off; with `at_once`, also as it is turned on. A kind that
+/// carries a `uim.Instant` carries the real time of the clock of the host's
+/// `Io`, read as the run posts; any other carries nothing. An interval of 0
+/// ends the run at once, with `Internal`. It routes a source with
+/// `Host(M).sourceRoute(source, uim.host.every)`; a source that posts more
+/// or less than one kind or task, one of a kind that carries anything but
+/// nothing or a `uim.Instant`, or one with another type of request doesn't
 /// compile (`check.everySource`).
 pub const every: Every = .{};
 
@@ -591,13 +588,21 @@ pub fn Host(comptime M: type) type {
                     const interval: def.Every = @field(r.request, @tagName(source));
                     if (interval.milliseconds == 0) return .{ .name = .Internal, .cause = "an interval of 0" };
                     const ms: i64 = @intCast(@min(interval.milliseconds, std.math.maxInt(i64)));
+                    if (interval.at_once) due(r);
                     while (true) {
                         r.sleep(.fromMilliseconds(ms)) catch return null;
-                        if (s.posts.len == 1) {
-                            const kind = @field(M.NotificationKind, @tagName(s.posts[0]));
-                            r.post(kind, typed.blank(M.NotificationOf(kind)));
-                        } else r.start(@field(M.Task, @tagName(s.starts[0])));
+                        due(r);
                     }
+                }
+                /// Posts the one kind, with the time if it carries one, or starts the one task.
+                fn due(r: *Run) void {
+                    if (s.posts.len == 1) {
+                        const kind = @field(M.NotificationKind, @tagName(s.posts[0]));
+                        const T = M.NotificationOf(kind);
+                        if (comptime T == def.Instant) {
+                            r.post(kind, .{ .milliseconds = Io.Clock.real.now(r.io).toMilliseconds() });
+                        } else r.post(kind, typed.blank(T));
+                    } else r.start(@field(M.Task, @tagName(s.starts[0])));
                 }
                 fn off(_: *anyopaque, _: *Run) void {}
                 const vtable: Runner.VTable = .{ .run = run, .off = off };
@@ -625,11 +630,6 @@ pub fn Host(comptime M: type) type {
             /// tells of one that ended by itself with `endRun`. Without it,
             /// such a run posts nothing.
             onRun: ?*const fn (ctx: ?*anyopaque, switched: Rt.Switched) void = null,
-            /// The time, in milliseconds since the Unix epoch, UTC: called
-            /// on the core thread before each message the host hands the
-            /// runtime, whose time it sets (`Rt.setTime`). `wallClock` reads
-            /// the system's. Without it, the runtime's time stays as it is.
-            clock: ?*const fn (ctx: ?*anyopaque, io: Io) i64 = null,
         };
 
         pub const Message = struct {
@@ -890,10 +890,6 @@ pub fn Host(comptime M: type) type {
 
         fn handle(host: *Self, msg: *Message) void {
             const rt = host.runtime;
-            if (host.options.clock) |clock| switch (msg.body) {
-                .stop, .slice => {},
-                else => rt.setTime(clock(host.options.ctx, host.io)),
-            };
             switch (msg.body) {
                 .stop => return,
                 .start => host.emit(rt.start()),
