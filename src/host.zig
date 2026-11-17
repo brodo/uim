@@ -2,6 +2,8 @@
 //! thread are queued in a mailbox and handled in arrival order. Events are
 //! pushed to a callback on the core thread; each effect a call asks for goes
 //! to the executor of that effect on the threads of an `Io`, or to the shell.
+//! A host given a clock sets the runtime's time from it before each message
+//! it hands over (`Options.clock`, `wallClock`).
 //!
 //! Threads: every function of a host except `create` and `destroy` may be
 //! called from any thread, also from inside a callback; `slice` waits for the
@@ -62,6 +64,12 @@ fn Mailbox(comptime Message: type) type {
             return msg;
         }
     };
+}
+
+/// The system's real time, in milliseconds since the Unix epoch, UTC, read
+/// through `io`: a clock for a host's options (`Host(M).Options.clock`).
+pub fn wallClock(_: ?*anyopaque, io: Io) i64 {
+    return Io.Clock.real.now(io).toMilliseconds();
 }
 
 /// The host of the compiled machine `M`.
@@ -397,6 +405,11 @@ pub fn Host(comptime M: type) type {
             /// of the shell's: its `effect`. The shell reports back with
             /// `resolve`. Without it, a shell effect fails as `Internal`.
             onEffect: ?*const fn (ctx: ?*anyopaque, request: *const Request) void = null,
+            /// The time, in milliseconds since the Unix epoch, UTC: called
+            /// on the core thread before each message the host hands the
+            /// runtime, whose time it sets (`Rt.setTime`). `wallClock` reads
+            /// the system's. Without it, the runtime's time stays as it is.
+            clock: ?*const fn (ctx: ?*anyopaque, io: Io) i64 = null,
         };
 
         pub const Message = struct {
@@ -625,6 +638,10 @@ pub fn Host(comptime M: type) type {
 
         fn handle(host: *Self, msg: *Message) void {
             const rt = host.runtime;
+            if (host.options.clock) |clock| switch (msg.body) {
+                .stop, .slice => {},
+                else => rt.setTime(clock(host.options.ctx, host.io)),
+            };
             switch (msg.body) {
                 .stop => return,
                 .start => host.emit(rt.start()),

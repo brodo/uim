@@ -5,10 +5,11 @@
 //!
 //! `MessageLog(M)` is the runtime's `Recorder`: set on a runtime before its
 //! session starts, it keeps a copy of every message the runtime receives,
-//! with its data, refused ones too, whichever driver sends it. `format`
-//! writes the log as JSON, one message per line, and `read` reads that text
-//! back. `replay` hands each message to a fresh runtime, in order, as the
-//! driver did; on a fresh app core made as the recorded one was, it reaches
+//! with its data and the time it arrived at, refused ones too, whichever
+//! driver sends it. `format` writes the log as JSON, one message per line,
+//! and `read` reads that text back. `replay` hands each message to a fresh
+//! runtime, in order, at its time, as the driver did; on a fresh app core
+//! made as the recorded one was, it reaches
 //! the same state and shows the same views. `replaying` does so a message at
 //! a time, and says how each ended. A shell gets the text of the log of its
 //! core through the C ABI, with `record` and `recorded` (abi.zig).
@@ -152,6 +153,9 @@ pub fn MessageLog(comptime M: type) type {
         /// Holds the messages and everything they point to.
         arena: ArenaAllocator,
         inputs: std.ArrayList(Input) = .empty,
+        /// The time each message of `inputs` arrived at, in milliseconds
+        /// since the Unix epoch, UTC: the runtime's (`setTime`).
+        times: std.ArrayList(i64) = .empty,
 
         pub fn init(gpa: Allocator) Self {
             return .{ .arena = .init(gpa) };
@@ -170,32 +174,50 @@ pub fn MessageLog(comptime M: type) type {
             return .{ .ptr = log, .heard = heard };
         }
 
-        fn heard(ptr: *anyopaque, input: Input) void {
+        fn heard(ptr: *anyopaque, at: i64, input: Input) void {
             const log: *Self = @ptrCast(@alignCast(ptr));
-            log.add(input);
+            log.add(at, input);
         }
 
-        /// Appends a copy of `input`.
-        pub fn add(log: *Self, input: Input) void {
+        /// Appends a copy of `input`, which arrived at the time `at`.
+        pub fn add(log: *Self, at: i64, input: Input) void {
             const a = log.arena.allocator();
             must(log.inputs.append(a, typed.clone(a, input)));
+            must(log.times.append(a, at));
         }
 
         /// Writes the log as JSON: an object whose `inputs` holds one
-        /// message per line, each an object of one field named for its
-        /// case, as `{"send":{"action":"open","payload":{"none":{}},"revision":1}}`.
-        /// A name of the machine is a string, an absent value `null`.
+        /// message per line, each an object with a field named for its
+        /// case, as `{"send":{"action":"open","payload":{"none":{}},"revision":1}}`,
+        /// and before it the time it arrived at, `"at"`, unless that is 0:
+        /// `{"at":1767225600000,"refresh":{}}`. A name of the machine is a
+        /// string, an absent value `null`.
         pub fn format(log: Self, w: *std.Io.Writer) std.Io.Writer.Error!void {
             try w.writeAll("{\"inputs\":[");
-            for (log.inputs.items, 0..) |input, i| {
+            for (log.inputs.items, log.times.items, 0..) |input, at, i| {
                 try w.writeAll(if (i == 0) "\n" else ",\n");
-                try std.json.Stringify.value(input, .{}, w);
+                var json: std.json.Stringify = .{ .writer = w };
+                try json.beginObject();
+                if (at != 0) {
+                    try json.objectField("at");
+                    try json.write(at);
+                }
+                switch (input) {
+                    inline else => |data, case| {
+                        try json.objectField(@tagName(case));
+                        if (@TypeOf(data) == void) {
+                            try json.beginObject();
+                            try json.endObject();
+                        } else try json.write(data);
+                    },
+                }
+                try json.endObject();
             }
             try w.writeAll("\n]}\n");
         }
 
-        /// The log `text` holds, as `format` writes it. Nothing of it points
-        /// into `text`.
+        /// The log `text` holds, as `format` writes it. A message without
+        /// `"at"` arrived at 0. Nothing of it points into `text`.
         pub fn read(gpa: Allocator, text: []const u8) ReadError!Self {
             var log: Self = .init(gpa);
             errdefer log.deinit();
@@ -203,9 +225,26 @@ pub fn MessageLog(comptime M: type) type {
             var scratch: ArenaAllocator = .init(gpa);
             defer scratch.deinit();
             const options: std.json.ParseOptions = .{ .allocate = .alloc_always, .parse_numbers = false };
-            const doc = try std.json.parseFromSliceLeaky(std.json.Value, scratch.allocator(), text, options);
-            const inputs = try valueOf(struct { inputs: []const Input }, a, doc);
-            try log.inputs.appendSlice(a, inputs.inputs);
+            var doc = try std.json.parseFromSliceLeaky(std.json.Value, scratch.allocator(), text, options);
+            const top = switch (doc) {
+                .object => |*object| object,
+                else => return error.UnexpectedToken,
+            };
+            for (top.keys()) |key| if (!std.mem.eql(u8, key, "inputs")) return error.UnknownField;
+            const inputs = top.getPtr("inputs") orelse return error.MissingField;
+            const lines = switch (inputs.*) {
+                .array => |array| array.items,
+                else => return error.UnexpectedToken,
+            };
+            for (lines) |*line| {
+                const at: i64 = switch (line.*) {
+                    .object => |*object| if (object.fetchOrderedRemove("at")) |kv| try valueOf(i64, a, kv.value) else 0,
+                    else => 0,
+                };
+                const input = try valueOf(Input, a, line.*);
+                try log.inputs.append(a, input);
+                try log.times.append(a, at);
+            }
             return log;
         }
 
@@ -237,6 +276,8 @@ pub fn MessageLog(comptime M: type) type {
         pub const Replayed = struct {
             /// Its place in the log, from 0.
             index: usize,
+            /// The time it arrived at, which the replay set before it.
+            at: i64,
             /// The message, as the log holds it.
             input: Input,
             /// The event it led to, valid as the runtime's events are: until
@@ -253,14 +294,17 @@ pub fn MessageLog(comptime M: type) type {
             /// The place of the next message in the log.
             index: usize = 0,
 
-            /// Hands the next message of the log to the runtime, through the
-            /// function that received it, and takes the effects it asked
-            /// for, as a driver does; they are not run, since the log holds
-            /// how each ended. Null once every message is replayed.
+            /// Sets the runtime's time to that of the next message of the
+            /// log, hands the message to the runtime, through the function
+            /// that received it, and takes the effects it asked for, as a
+            /// driver does; they are not run, since the log holds how each
+            /// ended. Null once every message is replayed.
             pub fn next(r: *Replay) ?Replayed {
                 if (r.index == r.log.inputs.items.len) return null;
                 const input = r.log.inputs.items[r.index];
+                const at = r.log.times.items[r.index];
                 const rt = r.rt;
+                rt.setTime(at);
                 const event = switch (input) {
                     .start => rt.start(),
                     .send => |s| rt.sendAny(s.action, s.payload, s.revision),
@@ -275,7 +319,7 @@ pub fn MessageLog(comptime M: type) type {
                 };
                 _ = rt.takeStarted();
                 defer r.index += 1;
-                return .{ .index = r.index, .input = input, .event = event };
+                return .{ .index = r.index, .at = at, .input = input, .event = event };
             }
         };
     };

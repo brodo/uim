@@ -26,7 +26,8 @@ The API of each part is described at the top of its file and on its declarations
 - `src/machine.zig`: The tables a machine compiles into
 - `src/runtime.zig`: `Runtime(M)`, which runs each operation as a call of steps the app core
   orders, one effect at a time, each with what it keeps between its steps, the calls of one
-  subject one after the other, and
+  subject one after the other, each message at the time its driver set (`setTime`), which
+  the hooks read as `now`, and
   `App.of(&impl)` for the hooks of an app core, each called with the types of the operation,
   view, list or form it is for, the hooks that only read on a `*const` app core, and what
   `validate` says of a form (`Checked(form)`), whose fields are each valid, quiet or in error
@@ -35,9 +36,11 @@ The API of each part is described at the top of its file and on its declarations
 - `src/form_store.zig`: `FormStore(M)`, the values of a machine's forms as an app core holds
   them, each form opened with the params of its view
 - `src/host.zig`: `Host(M)`, the core thread, with `Executor`s, each written on the types of one
-  effect and routed by effect, jobs, a job for tests and timers
+  effect and routed by effect, jobs, a job for tests, timers and a clock that sets the time of
+  each message (`wallClock` reads the system's)
 - `src/abi.zig`: `Abi(Project)` and `exportAll`, the C ABI of a core, which records the
-  session's message log when the shell asks and hands it out as text
+  session's message log when the shell asks and hands it out as text, and gives the host the
+  project's clock
 - `src/cabi.zig`: The C struct of a type, a tagged union's among them, and the copies between
   the two
 - `src/header.zig`, `src/gen_main.zig`: `uim-gen`, which writes the C header of a machine's ABI,
@@ -46,11 +49,13 @@ The API of each part is described at the top of its file and on its declarations
 - `src/sim.zig`: `Simulation(M)`, the simulator, and `World.of(&impl)` for what a project
   tells it: its executor, which answers effects, typed per effect, the data of its errors, the
   values a user could pick where they go, changes from outside and its invariants. A world
-  that behaves at random is told its seed when a session starts. It runs
+  that behaves at random is told its seed when a session starts. It sets the time of each
+  step, drawn from the seed, forward and now and then back. It runs
   random sessions (`simulate`) and explorations (`explore`), which replay the prefix of a
   point of the machine and go on from there, and return the points they did not reach
 - `src/message_log.zig`: `MessageLog(M)`, the messages of a session recorded through the
-  runtime's `recorder`, written as JSON, read back and replayed on a fresh core
+  runtime's `recorder`, each with its time, written as JSON, read back and replayed on a fresh
+  core at those times
 - `src/layers.zig`: `layers.Layering(Layer)`, which checks that a project's files keep to their
   layers: from their source, their imports, their IO and what they read of the process, with
   names followed across files; and from the types, what the public declarations of a layer

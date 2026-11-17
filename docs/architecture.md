@@ -140,6 +140,18 @@ ABI any other kind, and data that can't be read, is refused. The app core folds 
 (`App.on_external`), and the runtime shows the top view again. **Background work that needs
 IO**, such as a periodic sync, is a *task* (§7.1).
 
+**A message arrives at a time**
+([ADR 0151](../../docs/adr/0151-a-message-carries-the-time-it-arrived.md)). The runtime reads no
+clock: it has a time, which its driver sets with `rt.setTime(at)`, in milliseconds since the
+Unix epoch, UTC, and every message after it arrives at that time until the driver sets another.
+It starts at 0. A hook reads it as `now`, the same throughout a message: a hook handed a call
+has it as `call.now`, and any other may take it as one more parameter, `now: i64`, after those
+it is listed with (`state`, `viewModel`, `validate`, `slice`, `edit`, `onRefused`, `onOpen`,
+`onClose`, `onExternal`), so an app core words how long ago something was against it. A host
+sets it from a clock (§6.4), a test and a replay set it themselves, and the simulator draws it
+(§5.1). The time is a wall clock's: it jumps, and may go back, so an app core takes a negative
+difference of two times as none.
+
 **Form edits** go through `edit(form, fields)`, which the runtime checks against the type the
 machine declares for the form's fields and hands to the app core (`App.edit`, §4). They are not
 actions: they change the model, the runtime asks the app core's `validate` for the form again
@@ -298,6 +310,13 @@ while a context menu is open.
 - **Steps.** Every effect a call asks for is one the simulator answers at once or holds, so it
   fails any step, holds any in flight, and changes the world between two: a call that stops half
   way is a case it finds.
+- **Time.** The simulator sets the runtime's time before each step: the first of a session at
+  a date between 2001 and 2040, and each after it moved from the one before by up to a second,
+  a minute, an hour, a day, 30 days or a year, and in one move of twelve back, as a wall clock
+  that is set jumps. The times come from a generator of their own, seeded from the simulator's
+  seed, so they leave every other choice of a seed as it is. A step keeps its time, which a
+  replay and `shrink` set again, and an invariant reads it as `sim.now()`. A rejected misuse
+  is checked against the view shown again at the time of its step.
 - **Payloads.** Values are made from each action's payload type, and the fields of an edit from
   the type of its form. For names that mean something in the project, such as a note's id, the
   project says what a user could pick right now. It is told where the value goes: the payload
@@ -412,15 +431,16 @@ A session's messages are enough to reach its state again, so a bug report carrie
 ([ADR 0072](../../docs/adr/0072-the-runtime-tells-a-recorder-each-message-and-a-log-replays-them.md)).
 
 - **What is recorded.** The runtime's optional `recorder` is told each message it receives,
-  with its data, before it handles it: a `Runtime(M).Input`, one case per message function
+  with its data and the time it arrived at (§2), before it handles it: a `Runtime(M).Input`, one
+  case per message function
   (`start`, `send`, `edit`, `resolve`, `progress`, `cancel`, `notify`, `start_task`, `refresh`,
   `refuse`). Refused messages are recorded too. Queries (`slice`, `state`, the available
   actions) are not messages: they call only the reading hooks. What a driver drops before the
   runtime, such as a host's outcome for a call nobody waits for, is not recorded. A host sets
   no recorder; a driver that records sets one before `start`.
 - **The log.** `uim.MessageLog(M)` is a recorder that keeps a copy of each input in its arena
-  (`log.recorder()`). A host calls it on its core thread, so a driver of a host reads the log
-  once the host is destroyed.
+  (`log.recorder()`), in `inputs`, and its time in `times`. A host calls it on its core
+  thread, so a driver of a host reads the log once the host is destroyed.
 - **Through the C ABI.** A shell turns recording on with `app_record` before `app_start`, and
   `app_recorded` hands it the text of the log so far, from any thread, also from inside a
   callback: the C ABI is the runtime's recorder and adds to its log under a mutex that
@@ -428,25 +448,27 @@ A session's messages are enough to reach its state again, so a bug report carrie
   [ADR 0074](../../docs/adr/0074-a-shell-turns-recording-on-before-start-and-fetches-the-log-as-text.md)).
 - **The text.** `{f}` writes the log as JSON, one message per line, in the encoding
   `std.json.Stringify` gives the machine's Zig types: a case of a union is an object of one
-  field named for it, a name of the machine a string, an absent value `null`:
+  field named for it, a name of the machine a string, an absent value `null`. A message's time
+  comes first in its object as `"at"`, left out where it is 0:
 
   ```json
   {"inputs":[
-  {"start":{}},
-  {"send":{"action":"pick","payload":{"Pick":{"path":"a.txt"}},"revision":1}},
-  {"resolve":{"id":1,"outcome":{"failure":{"name":"E.Slow","cause":"","data":{"E.Slow":{"why":"slow"}}}}}}
+  {"at":1767225600000,"start":{}},
+  {"at":1767225603500,"send":{"action":"pick","payload":{"Pick":{"path":"a.txt"}},"revision":1}},
+  {"at":1767225604100,"resolve":{"id":1,"outcome":{"failure":{"name":"E.Slow","cause":"","data":{"E.Slow":{"why":"slow"}}}}}}
   ]}
   ```
 
   `MessageLog(M).read(gpa, text)` reads it back on the machine's types; a field with a
-  default may be left out, an unknown one is refused.
+  default may be left out, an unknown one is refused, and a message without `"at"` arrived at 0.
 - **Replay.** `log.replay(rt)` hands each message to the function that received it, in order,
-  and takes the effects each asked for, as a driver does, on a fresh runtime whose app core is
+  each at its time, which it sets on the runtime first, and takes the effects each asked for,
+  as a driver does, on a fresh runtime whose app core is
   made as the recorded one was: the same settings and the same model before `start`, which the
   log does not hold. It runs no effect, since the log holds how each ended, under the call ids
   the replay hands out again. It returns the event of the last message. `log.replaying(rt)`
   replays a message each time its `next()` is called, and returns the message's place in the
-  log, the message and the event it led to, valid until the next one, so a driver hears how
+  log, its time, the message and the event it led to, valid until the next one, so a driver hears how
   each ended, such as the first one refused, and reads the runtime between two. A `failed`
   event holds a `Runtime(M).Failed`, beside the `Runtime(M).Rejected` of a `rejected` one
   ([ADR 0135](../../docs/adr/0135-a-replay-says-how-each-message-ended.md)).
@@ -454,7 +476,8 @@ A session's messages are enough to reach its state again, so a bug report carrie
   kind of message, writes each log, reads it back and replays it on a fresh core, which
   records the same log again and reaches the same state and view, and whose hooks were handed
   the same values. `test/host_test.zig` does the same with a session a shell drives through
-  the C functions.
+  the C functions. `test/time_test.zig` writes a log with times, reads it back and replays
+  each message at its time, and replays a log without times at 0.
 
 ## 6. Threads, the core actor and the C ABI
 
@@ -529,7 +552,7 @@ return values:
 ### 6.4 The host
 
 `Host` (`src/host.zig`) is the core thread. It is built from a runtime, an `Io`, the routes, the
-timers and two callbacks, and it has one function per message of §6.2.
+timers, two callbacks and a clock, and it has one function per message of §6.2.
 
 - **The mailbox** is an unbounded queue. A message call copies its data, queues it and returns;
   it never waits for the core thread.
@@ -550,6 +573,11 @@ timers and two callbacks, and it has one function per message of §6.2.
   and the call's entry in `running` alike.
 - **Timers.** A timer names a task and an interval. The host starts the task at each interval; a
   task that can't start then is skipped without an event.
+- **The clock.** The option `clock` is a function that returns the time, which the host calls
+  on the core thread before each message it hands the runtime, and sets the runtime's time to
+  (§2). `uim.host.wallClock` reads the system's through the host's `Io`; a test passes a clock
+  of its own. A host without one leaves the runtime's time as it is, 0 unless its driver set
+  it. The runtime itself reads no clock: the host is where the IO is.
 - **Events.** Each message ends in at most one event for the callback: `shown`, `rejected`,
   `finished` or `failed`. While the machine waits for a blocking call, the event is a `shown`
   whose `running` holds that call with its mode, blocking.
@@ -584,7 +612,10 @@ holds no environment on any platform, so a child process started through it gets
 `environ_map` the project passes, and a project names its program by a path
 ([ADR 0056](../../docs/adr/0056-a-core-has-no-environment-and-its-settings-name-what-it-uses.md)).
 Until `app_start` every message function returns at once and queues nothing:
-a message sent before it is dropped, and no event answers it.
+a message sent before it is dropped, and no event answers it. The functions carry no time: a
+project that declares `clock(p, io) i64` gives the host its clock (§6.4), and one without has a
+runtime whose time stays 0
+([ADR 0151](../../docs/adr/0151-a-message-carries-the-time-it-arrived.md)).
 
 The shells get the ABI as one C header, which `uim-gen --prefix=app` writes from the machine
 and its Zig types at build time. It declares the functions, the event structs, an id type for

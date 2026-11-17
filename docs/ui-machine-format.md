@@ -1029,6 +1029,11 @@ These are the events the runtime produces, in the reference runtime's names:
   message returns the same event
 
 The runtime has this API:
+- `set_time(at)` sets the time every message after it arrives at, until it is set again, in
+  milliseconds since the Unix epoch, UTC. It starts at 0 and may go back. The runtime reads no
+  clock; its driver sets it, and the app core's hooks read it as `now`, the same throughout a
+  message
+  ([ADR 0151](../../docs/adr/0151-a-message-carries-the-time-it-arrived.md)).
 - `start()` begins.
 - `send(action, payload, revision)` delivers a user action.
 - `request(request_id)` returns a call while it is in flight, and nothing after.
@@ -1059,8 +1064,8 @@ The runtime has this API:
   view's view model (section 3.4), or nothing if it is stale. A list the view doesn't declare, or
   the app core has no items for, returns nothing too: the shell may ask by a name that is out of
   date. It is a view-model call, so it does no IO and the machine doesn't change state.
-- `recorder`, if a driver sets one, is told each message with its data before the runtime
-  handles it, refused ones too: `start`, `send`, `edit`, `resolve`, `progress`, `cancel`,
+- `recorder`, if a driver sets one, is told each message with its data and its time before the
+  runtime handles it, refused ones too: `start`, `send`, `edit`, `resolve`, `progress`, `cancel`,
   `notify`, `refresh`, `start_task`, and a message a driver could not read. No query is a
   message. Handed to a fresh runtime in the same
   order, on an app core made the same way, the messages reach the same state: a log records
@@ -1161,6 +1166,12 @@ Calls and steps:
   `prepare` makes the request of a call from the model and the call alone; what a call changes
   when it starts, its first step changes, which for a call that waits for one of its subject
   is when its turn comes ([ADR 0079](../../docs/adr/0079-prepare-only-reads-and-a-call-changes-the-model-in-its-first-step.md)).
+- Every hook may read the time of the message it is called in, which `set_time` set, as `now`:
+  a hook handed a call reads `call.now`, and an entry of `running` hands it on with `call(op)`;
+  any other hook may take it as one more parameter, `now`, after those listed below, and one
+  that doesn't is called without it. Within a message it does not change. It may go back
+  between two messages: an app core takes a negative difference of two times as none
+  ([ADR 0151](../../docs/adr/0151-a-message-carries-the-time-it-arrived.md)).
 
 The hooks:
 - `state(running)`
