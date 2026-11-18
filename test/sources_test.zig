@@ -171,8 +171,8 @@ test "the compiled machine names its sources, what each posts and starts, and th
     try expect(M.conditions.sourceWhen(.Watch, .{ .state = &open, .view = @as(?M.View, .Home) }));
     try expect(M.conditions.sourceWhen(.Bell, .{ .state = &State{ .open = false }, .view = @as(?M.View, .Home) }));
     // The request of a source crosses the C ABI, named by its place.
-    const every_at = comptime for (M.crossing, M.crossing_at) |T, place| {
-        if (T == uim.Every) break place;
+    const every_at = comptime for (M.crossing) |c| {
+        if (c.T == uim.Every) break c.at;
     } else unreachable;
     try expectEqualStrings("sources.Due.request", every_at);
 }

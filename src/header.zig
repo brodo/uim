@@ -47,7 +47,7 @@ pub fn isPrefix(prefix: []const u8) bool {
 pub fn write(comptime M: type, prefix: []const u8, w: *Writer) Writer.Error!void {
     const S = SettingsOf(M.definition);
     @setEvalBranchQuota(100_000_000);
-    comptime cabi.requireLayouts(M.crossing, M.crossing_at);
+    comptime cabi.requireLayouts(M.crossing);
     const types = comptime typesOf(M);
     comptime checkNames(M, types);
     const d = M.definition;
@@ -845,7 +845,7 @@ fn typesOf(comptime M: type) Types {
     @setEvalBranchQuota(10_000_000);
     var types: Types = .{ .enums = &.{}, .structs = &.{} };
     var seen: []const type = &.{};
-    for (M.crossing) |T| visit(T, &types, &seen);
+    for (M.crossing) |c| visit(c.T, &types, &seen);
     return types;
 }
 

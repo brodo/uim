@@ -39,19 +39,23 @@ pub const ReadError = error{
     Invalid,
 };
 
-/// Refuses with a compile error a type of `types` that has no C layout. The
+/// Refuses with a compile error a type of `crossing` that has no C layout. The
 /// C ABI and the header ask it of every type that crosses (`M.crossing`); a
 /// machine that only runs on the runtime or in the simulator needs none.
 ///
-/// The error names where the type is: `ats[i]`, where in the machine the type
-/// `types[i]` is found (`M.crossing_at`), then the path from that type, through
+/// Each of `crossing` has a type, `T`, and where in the machine it is found,
+/// `at`. The error names that place, then the path from the type, through
 /// the names of fields and cases, with `[]` for the items of a list, as in
 /// `views.Home.actions.pick.payload: in app.Pick.where.line: C has no type for a u7`.
-pub fn requireLayouts(comptime types: []const type, comptime ats: []const []const u8) void {
+pub fn requireLayouts(comptime crossing: anytype) void {
     comptime {
-        var ins: [types.len][]const u8 = undefined;
-        for (&ins, ats) |*in, at| in.* = at ++ ": in ";
-        requireIn(types, &ins);
+        var types: [crossing.len]type = undefined;
+        var ins: [crossing.len][]const u8 = undefined;
+        for (&types, &ins, crossing) |*T, *in, c| {
+            T.* = c.T;
+            in.* = c.at ++ ": in ";
+        }
+        requireIn(&types, &ins);
     }
 }
 

@@ -457,7 +457,7 @@ pub fn Compiled(comptime d: def.Machine) type {
                 .ErrorInfo = ErrorInfo,
             };
             if (check.problem(types, d, &tables)) |p| break :blk p;
-            if (check.texts(d, crossing)) |p| break :blk p;
+            if (check.texts(d, crossings.types())) |p| break :blk p;
             break :blk check.labels(d);
         };
 
@@ -473,17 +473,21 @@ pub fn Compiled(comptime d: def.Machine) type {
         /// fields of a form, the request of a source and the settings. The C ABI and the header ask each
         /// for a C layout (`cabi.requireLayouts`); the runtime and the
         /// simulator don't. The request of an operation stays in the core.
-        pub const crossing: []const type = crossings.types;
-
-        /// Where in the machine each type of `crossing` is first found, by
-        /// index, named as the machine's other errors name a place:
-        /// `views.Home.params`, `views.Home.view_model`, `views.Home.lists.files`,
+        ///
+        /// Each has where in the machine it is first found, named as the
+        /// machine's other errors name a place: `views.Home.params`,
+        /// `views.Home.view_model`, `views.Home.lists.files`,
         /// `views.Home.actions.pick.payload`, `global.actions.pick.payload`,
         /// `effects.Load.request`, `.result` and `.progress`, `subject`,
         /// `error_data.Failed`, `notifications.Saved`, `forms.Note`,
         /// `sources.Tick.request` and `settings`. The errors of
         /// `cabi.requireLayouts` start with it.
-        pub const crossing_at: []const []const u8 = crossings.ats;
+        pub const crossing: []const Crossing = crossings.list;
+
+        /// Whether a value of `T` crosses the C ABI as one of `crossing`.
+        pub fn crosses(comptime T: type) bool {
+            return crossings.has(T);
+        }
 
         const crossings: Crossings = blk: {
             @setEvalBranchQuota(quota);
@@ -1373,17 +1377,34 @@ fn fieldTypes(comptime field: []const u8, comptime items: anytype) []const type 
 }
 
 /// `list` with `T`, unless it is null or already there.
-/// The types that cross the C ABI, each once, and where in the machine each
-/// is first found, by index (`crossing` and `crossing_at`).
+/// A type that crosses the C ABI, and where in the machine it is first found.
+pub const Crossing = struct {
+    T: type,
+    at: []const u8,
+};
+
+/// The types that cross the C ABI, each once (`crossing`).
 const Crossings = struct {
-    types: []const type = &.{},
-    ats: []const []const u8 = &.{},
+    list: []const Crossing = &.{},
+
+    fn has(comptime c: Crossings, comptime T: type) bool {
+        for (c.list) |crossing| if (crossing.T == T) return true;
+        return false;
+    }
+
+    /// The types alone, in the order of the list.
+    fn types(comptime c: Crossings) []const type {
+        var out: [c.list.len]type = undefined;
+        for (&out, c.list) |*T, crossing| T.* = crossing.T;
+        const done = out;
+        return &done;
+    }
 
     /// `c` with `T`, found at `at`, unless it holds `T` or `T` is null.
     fn with(comptime c: Crossings, comptime T: ?type, comptime at: []const u8) Crossings {
         const t = T orelse return c;
-        if (std.mem.indexOfScalar(type, c.types, t) != null) return c;
-        return .{ .types = c.types ++ .{t}, .ats = c.ats ++ .{at} };
+        if (c.has(t)) return c;
+        return .{ .list = c.list ++ .{Crossing{ .T = t, .at = at }} };
     }
 };
 

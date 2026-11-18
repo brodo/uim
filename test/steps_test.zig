@@ -270,8 +270,8 @@ test "the types of a step are built from the effects an operation lists" {
     try expectEqual(machines.Count, M.ResultOf(.@"Disk.Scan"));
     try expectEqual(machines.Percent, M.ProgressOf(.@"Net.Fetch"));
     // The request of an operation stays in the core: the effects' types cross.
-    try expect(comptime std.mem.indexOfScalar(type, M.crossing, machines.SaveRequest) == null);
-    try expect(comptime std.mem.indexOfScalar(type, M.crossing, machines.Paths) != null);
+    try expect(!comptime M.crosses(machines.SaveRequest));
+    try expect(comptime M.crosses(machines.Paths));
 }
 
 test "an operation names what its calls keep, which only step writes" {
@@ -283,7 +283,7 @@ test "an operation names what its calls keep, which only step writes" {
     try expectEqual(?*const Left, @FieldType(R.Call(.@"Op.Save"), "kept"));
     try expectEqual(?*const void, @FieldType(R.Call(.@"Op.Peek"), "kept"));
     // It stays in the core.
-    try expect(comptime std.mem.indexOfScalar(type, M.crossing, Left) == null);
+    try expect(!comptime M.crosses(Left));
     // A case of the effects of one operation is the machine's `Effect` it names.
     try expectEqual(M.Effect.@"Disk.Scan", M.effectOf(.@"Op.Pull", .@"Disk.Scan"));
     try expectEqual(M.Effect.@"Disk.Seal", M.effectOf(.@"Op.Save", .@"Disk.Seal"));

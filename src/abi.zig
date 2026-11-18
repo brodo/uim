@@ -519,7 +519,7 @@ fn text(a: Allocator, s: []const u8) Allocator.Error![*:0]const u8 {
 pub fn Abi(comptime Project: type) type {
     return struct {
         const M = blk: {
-            cabi.requireLayouts(Project.machine.crossing, Project.machine.crossing_at);
+            cabi.requireLayouts(Project.machine.crossing);
             break :blk Project.machine;
         };
         const Rt = rt_mod.Runtime(M);
