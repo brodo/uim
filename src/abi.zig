@@ -130,22 +130,29 @@ pub const Event = extern struct {
     failed: ?*const Failed = null,
 };
 
-/// The top view changed, was shown again, or its data changed. The shell
-/// renders `view_model` and enables exactly `actions`, and passes `revision`
-/// back with `send`, `edit` and `slice`.
-pub const Shown = extern struct {
-    revision: u64,
+/// An open view of a shown event: which view, its kind, its params and its
+/// view model.
+pub const OpenView = extern struct {
     /// The index of the view in the machine. It says what `params` and
     /// `view_model` point to.
     view_id: u32,
     kind: Kind,
     params: Shaped,
-    /// The ids of the open views, the top one last.
-    stack: [*]const u32,
-    stack_len: usize,
-    /// The error that led to this view, or null.
-    @"error": ?*const ErrorInfo,
     view_model: Shaped,
+};
+
+/// A view opened or closed, was shown again, or the data of an open view
+/// changed. The shell renders each open view of `stack` from its entry and
+/// enables exactly `actions`, and passes `revision` back with `send`, `edit`
+/// and `slice`.
+pub const Shown = extern struct {
+    revision: u64,
+    /// The open views, the bottom one first and the top one last; never
+    /// empty.
+    stack: [*]const OpenView,
+    stack_len: usize,
+    /// The error that led to the top view, or null.
+    @"error": ?*const ErrorInfo,
     /// The form of the top view, or null if it has none.
     form: ?*const Form,
     /// The ids of the actions that are available.
@@ -155,6 +162,22 @@ pub const Shown = extern struct {
     /// the one the machine waits for.
     running: [*]const Running,
     running_len: usize,
+
+    /// The top view: the last entry of `stack`.
+    pub fn top(shown: *const Shown) *const OpenView {
+        return &shown.stack[shown.stack_len - 1];
+    }
+
+    /// The entry of the view `view_id`, wherever it is in the stack: the
+    /// one nearest the top if it is open more than once.
+    pub fn find(shown: *const Shown, view_id: u32) ?*const OpenView {
+        var i = shown.stack_len;
+        while (i > 0) {
+            i -= 1;
+            if (shown.stack[i].view_id == view_id) return &shown.stack[i];
+        }
+        return null;
+    }
 
     /// The blocking call the machine waits for, if any.
     pub fn blocking(shown: *const Shown) ?*const Running {
@@ -357,8 +380,19 @@ pub fn writeEvent(comptime M: type, gpa: Allocator, event: rt_mod.Runtime(M).Eve
     const b = &owned.value;
     switch (event) {
         .shown => |shown| {
-            const stack = try a.alloc(u32, shown.stack.len);
-            for (stack, shown.stack) |*id, view| id.* = @backingInt(view);
+            const stack = try a.alloc(OpenView, shown.stack.len);
+            for (stack, shown.stack) |*out, open| out.* = .{
+                .view_id = @backingInt(open.view),
+                .kind = switch (open.kind) {
+                    .main => .main,
+                    .dialog => .dialog,
+                    .foldout => .foldout,
+                    .popover => .popover,
+                    .menu => .menu,
+                },
+                .params = try cabi.writeCase(a, open.params),
+                .view_model = try cabi.writeCase(a, open.view_model),
+            };
             const actions = try a.alloc(u32, shown.actions.len);
             for (actions, shown.actions) |*id, action| id.* = @backingInt(action);
             const running = try a.alloc(Running, shown.running.len);
@@ -388,19 +422,9 @@ pub fn writeEvent(comptime M: type, gpa: Allocator, event: rt_mod.Runtime(M).Eve
             if (shown.form) |*f| b.form = try writeForm(M, a, f);
             b.shown = .{
                 .revision = shown.revision,
-                .view_id = @backingInt(shown.view),
-                .kind = switch (shown.kind) {
-                    .main => .main,
-                    .dialog => .dialog,
-                    .foldout => .foldout,
-                    .popover => .popover,
-                    .menu => .menu,
-                },
-                .params = try cabi.writeCase(a, shown.params),
                 .stack = stack.ptr,
-                .stack_len = shown.stack.len,
+                .stack_len = stack.len,
                 .@"error" = if (shown.@"error" != null) &b.error_info else null,
-                .view_model = try cabi.writeCase(a, shown.view_model),
                 .form = if (shown.form != null) &b.form else null,
                 .actions = actions.ptr,
                 .actions_len = shown.actions.len,
@@ -925,7 +949,8 @@ pub fn Abi(comptime Project: type) type {
 
         /// A window of a long list, the caller's until it calls
         /// `release_window`. `list` is the id of the list. It says what the
-        /// items are. Null if the revision is stale, the view has no such
+        /// items are; the list is that of the open view nearest the top that
+        /// has it. Null if the revision is stale, no open view has such a
         /// list, it is called from inside a callback or before `start`.
         pub fn slice(core: *Core, revision: u64, list: u32, offset: u32, limit: u32) callconv(.c) ?*Window {
             if (!core.started.load(.acquire)) return null;

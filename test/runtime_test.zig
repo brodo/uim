@@ -91,6 +91,8 @@ fn World(comptime M: type) type {
             /// The requests in flight as `state` and `viewModel` saw them last: "id Op.A {progress}".
             state_running: []const []const u8 = &.{},
             view_model_running: []const []const u8 = &.{},
+            /// The views `viewModel` was asked for, in order.
+            modeled: std.ArrayList(M.View) = .empty,
             /// How often the `doing` hook was asked.
             doings: usize = 0,
             /// "hook Op.A {json}" for the request each call that a hook got had, "null" for none.
@@ -210,9 +212,12 @@ fn World(comptime M: type) type {
             running: []const R.Running,
         ) M.ViewModelOf(view) {
             w.seen.view_model_running = w.runningText(running);
+            must(w.seen.modeled.append(w.a, view));
             if (M.ViewModelOf(view) == void) return {};
-            const named = std.mem.indexOfScalar(M.View, w.named_views, view) != null;
-            return .{ .view = if (named) @tagName(view) else null };
+            if (std.mem.indexOfScalar(M.View, w.named_views, view) == null) return .{};
+            // The model says what the live state holds, so a message that changes it changes the model.
+            const x = w.live.x orelse return .{ .view = @tagName(view) };
+            return .{ .view = must(w.a.print("{t} x={d}", .{ view, x })) };
         }
 
         pub fn slice(
@@ -486,9 +491,9 @@ test "dialogs stack and back pops one" {
     _ = s.hsend(.open, {});
     _ = s.hsend(.inner, {});
     try s.stackIs(&.{ .Home, .Dlg, .Dlg2 });
-    try expectEqual(.Dlg, (try Nav.shown(s.hsend(.close, {}))).view);
+    try expectEqual(.Dlg, (try Nav.shown(s.hsend(.close, {}))).top().view);
     _ = s.hsend(.inner, {});
-    try expectEqual(.Home, (try Nav.shown(s.hsend(.home, {}))).view);
+    try expectEqual(.Home, (try Nav.shown(s.hsend(.home, {}))).top().view);
     try s.stackIs(&.{.Home});
 }
 
@@ -532,8 +537,8 @@ test "error routes, and the error is cleared on the next action" {
     _ = s.hsend(.open, {});
     try s.world.fail.put(s.world.a, .@"Op.Fails", .{ .op_error = .{ .name = .@"E.Other", .cause = "boom" } });
     const ev = try Nav.shown(s.hsend(.fail, {}));
-    try expectEqual(.Err, ev.view);
-    try expectEqualSlices(ev.stack, &.{ .Home, .Dlg, .Err });
+    try expectEqual(.Err, ev.top().view);
+    try expectStack(ev, &.{ .Home, .Dlg, .Err });
     try expectEqual(.@"E.Other", ev.@"error".?.name);
     try expectEqualStrings("boom", ev.@"error".?.cause);
     try expect((try Nav.shown(s.hsend(.close, {}))).@"error" == null);
@@ -545,12 +550,12 @@ test "replace and stay" {
     _ = s.hstart();
     _ = s.hsend(.open, {});
     try s.world.fail.put(s.world.a, .@"Op.Fails", .{ .op_error = .{ .name = .@"E.Swap" } });
-    try expectEqualSlices((try Nav.shown(s.hsend(.fail, {}))).stack, &.{ .Home, .Swap });
+    try expectStack((try Nav.shown(s.hsend(.fail, {}))), &.{ .Home, .Swap });
     _ = s.hsend(.close, {});
     _ = s.hsend(.open, {});
     try s.world.fail.put(s.world.a, .@"Op.Fails", .{ .op_error = .{ .name = .@"E.Stay", .cause = "try again" } });
     const ev = try Nav.shown(s.hsend(.fail, {}));
-    try expectEqual(.Dlg, ev.view);
+    try expectEqual(.Dlg, ev.top().view);
     try expectEqual(.@"E.Stay", ev.@"error".?.name);
     try expectEqual(2, count(s.world.opened.items, .Dlg)); // stay does not reopen the dialog
 }
@@ -562,13 +567,23 @@ test "an executor crash becomes the error Internal" {
     _ = s.hsend(.open, {});
     try s.world.fail.put(s.world.a, .@"Op.Fails", .crash);
     const ev = try Nav.shown(s.hsend(.fail, {}));
-    try expectEqual(.Err, ev.view);
+    try expectEqual(.Err, ev.top().view);
     try expectEqual(.Internal, ev.@"error".?.name);
 }
 
 /// Compares two slices of the same type, such as a stack of views with the expected one.
 fn expectEqualSlices(actual: anytype, expected: @TypeOf(actual)) !void {
     try std.testing.expectEqualSlices(std.meta.Elem(@TypeOf(actual)), expected, actual);
+}
+
+/// Expects the views of the stack of `shown`, the bottom one first.
+fn expectStack(shown: anytype, expected: []const @TypeOf(shown.top().view)) !void {
+    const View = @TypeOf(shown.top().view);
+    const gpa = std.testing.allocator;
+    var views: std.ArrayList(View) = .empty;
+    defer views.deinit(gpa);
+    for (shown.stack) |open| try views.append(gpa, open.view);
+    try std.testing.expectEqualSlices(View, expected, views.items);
 }
 
 // ---- actions ----
@@ -582,7 +597,7 @@ test "when follows the live state and the view" {
     try expect(s.rt.isAvailable(.guarded));
     s.world.live.ok = false;
     try expectEqual(.not_available, (try Act.rejected(s.hsend(.guarded, {}))).reason);
-    try expectEqual(.Home, (try Act.shown(s.rt.refresh())).view);
+    try expectEqual(.Home, (try Act.shown(s.rt.refresh())).top().view);
     try expectEqual(0, s.world.calls.items.len);
     try expect(!s.rt.isAvailable(.notHere));
 }
@@ -619,22 +634,22 @@ test "the payload is the case of the action's type, and routes can read it" {
     try expectEqualStrings("typed takes N, not X", other_type.detail); // the text is for logs
     try expectEqual(.wrong_payload, (try Act.rejected(s.hsendAny(.guarded, .{ .N = .{ .n = 7 } }))).reason);
     try expectEqual(0, s.world.calls.items.len);
-    try expectEqual(.Small, (try Act.shown(s.hsend(.typed, .{ .n = 7 }))).view);
+    try expectEqual(.Small, (try Act.shown(s.hsend(.typed, .{ .n = 7 }))).top().view);
     const s2 = try Act.create();
     defer s2.destroy();
     _ = s2.hstart();
-    try expectEqual(.Big, (try Act.shown(s2.hsend(.typed, .{ .n = 70 }))).view);
+    try expectEqual(.Big, (try Act.shown(s2.hsend(.typed, .{ .n = 70 }))).top().view);
 }
 
 test "a route reads the payload, not the action's constants" {
     const s = try Act.create();
     defer s.destroy();
     _ = s.hstart();
-    try expectEqual(.Small, (try Act.shown(s.hsend(.constant, {}))).view);
+    try expectEqual(.Small, (try Act.shown(s.hsend(.constant, {}))).top().view);
     const s2 = try Act.create();
     defer s2.destroy();
     _ = s2.hstart();
-    try expectEqual(.Big, (try Act.shown(s2.hsend(.byMode, .{ .mode = "x" }))).view);
+    try expectEqual(.Big, (try Act.shown(s2.hsend(.byMode, .{ .mode = "x" }))).top().view);
 }
 
 test "the way a route takes adds its constants to the context, for the view or operation it leads to" {
@@ -642,10 +657,10 @@ test "the way a route takes adds its constants to the context, for the view or o
     defer s.destroy();
     _ = s.hstart();
     // A case, then the otherwise, each with the param its view requires.
-    try expectEqualStrings("fast", (try Act.shown(s.hsend(.pace, {}))).params.Paced.pace);
+    try expectEqualStrings("fast", (try Act.shown(s.hsend(.pace, {}))).top().params.Paced.pace);
     _ = s.hsend(.close, {});
     _ = s.hnotify(.{ .ok = false });
-    try expectEqualStrings("slow", (try Act.shown(s.hsend(.pace, {}))).params.Paced.pace);
+    try expectEqualStrings("slow", (try Act.shown(s.hsend(.pace, {}))).top().params.Paced.pace);
     _ = s.hsend(.close, {});
     // A case's constant wins over the action's; a way without constants leaves the action's.
     _ = s.hsend(.moded, {});
@@ -662,8 +677,8 @@ test "params reach the opened view and operations" {
     defer s.destroy();
     _ = s.hstart();
     const ev = try Act.shown(s.hsend(.withParams, .{ .x = "1" }));
-    try expectEqualStrings("squash", ev.params.D.mode.?);
-    try expectEqualStrings("1", ev.params.D.x.?);
+    try expectEqualStrings("squash", ev.top().params.D.mode.?);
+    try expectEqualStrings("1", ev.top().params.D.x.?);
     _ = s.hsend(.submit, {});
     // the operation takes only what it declares
     const call = s.world.calls.items[s.world.calls.items.len - 1];
@@ -676,7 +691,7 @@ test "a view holds only the params it declares" {
     _ = s.hstart();
     _ = s.hsend(.withParams, .{ .x = "1" });
     try expect(s.rt.isAvailable(.onX)); // when may read the top view's params
-    try expectEqual({}, (try Act.shown(s.hsend(.onX, {}))).params.Home); // Home declares none
+    try expectEqual({}, (try Act.shown(s.hsend(.onX, {}))).top().params.Home); // Home declares none
     _ = s.hsend(.withParams, .{});
     try expectEqualStrings("squash", s.rt.top().?.params.D.mode.?);
     try expectEqual(null, s.rt.top().?.params.D.x);
@@ -688,10 +703,10 @@ test "an action hands its view's params on, and its constants win over them" {
     defer s.destroy();
     _ = s.hstart();
     _ = s.hsend(.withParams, .{ .x = "1" });
-    const again = (try Act.shown(s.hsend(.again, {}))).params.D;
+    const again = (try Act.shown(s.hsend(.again, {}))).top().params.D;
     try expectEqualStrings("squash", again.mode.?);
     try expectEqualStrings("1", again.x.?);
-    const fixup = (try Act.shown(s.hsend(.fixup, {}))).params.D;
+    const fixup = (try Act.shown(s.hsend(.fixup, {}))).top().params.D;
     try expectEqualStrings("fixup", fixup.mode.?);
     try expectEqualStrings("1", fixup.x.?);
 }
@@ -703,8 +718,8 @@ test "Shown points at the open view's params, and a closed view's last until the
     _ = s.hsend(.withParams, .{ .x = "1" });
     const closed = s.rt.top().?.params.D.x.?;
     const again = try Act.shown(s.hsend(.again, {})); // closes D and opens it from its own params
-    try expectEqual(s.rt.top().?.params.D.x.?.ptr, again.params.D.x.?.ptr);
-    try expect(closed.ptr != again.params.D.x.?.ptr);
+    try expectEqual(s.rt.top().?.params.D.x.?.ptr, again.top().params.D.x.?.ptr);
+    try expect(closed.ptr != again.top().params.D.x.?.ptr);
     try expectEqualStrings("1", closed);
 }
 
@@ -717,16 +732,17 @@ test "the validForm gate" {
     try expect(!ev.form.?.valid);
     try expectEqual(null, std.mem.findScalar(rt_actions.Action, ev.actions, .submit));
     // A submit sent all the same is the form's to refuse: nothing runs, and the form counts it.
-    const view, const revision, const prepared = .{ ev.view, ev.revision, s.seen.submitted.items.len };
+    const view, const revision, const prepared = .{ ev.top().view, ev.revision, s.seen.submitted.items.len };
     const refused = try Act.shown(s.hsend(.submit, {}));
-    try expectEqual(.{ view, revision, @as(u64, 1) }, .{ refused.view, refused.revision, refused.form.?.refused });
+    const after = .{ refused.top().view, refused.revision, refused.form.?.refused };
+    try expectEqual(.{ view, revision, @as(u64, 1) }, after);
     try expectEqual(prepared, s.seen.submitted.items.len);
     try std.testing.expectEqualSlices(rt_actions.Form, &.{.F}, s.world.refused.items);
     // A hint doesn't make a form invalid.
     s.world.form_error = null;
     s.world.form_hint = "Will be trimmed";
     try expect(s.rt.isAvailable(.submit));
-    try expectEqual(.Home, (try Act.shown(s.hsend(.submit, {}))).view);
+    try expectEqual(.Home, (try Act.shown(s.hsend(.submit, {}))).top().view);
 }
 
 test "a quiet field keeps its form from being valid and shows nothing, until the app core shows it" {
@@ -839,7 +855,7 @@ test "an action's then overrides the operation's" {
     const s = try Act.create();
     defer s.destroy();
     _ = s.hstart();
-    try expectEqual(.D, (try Act.shown(s.hsend(.override, {}))).view);
+    try expectEqual(.D, (try Act.shown(s.hsend(.override, {}))).top().view);
 }
 
 test "the tables hold what each view accepts, complete at compile time" {
@@ -882,11 +898,11 @@ test "a view is left when its ground is gone" {
     const s = try Req.create();
     defer s.destroy();
     _ = s.hstart();
-    try expectEqual(.Extra, (try Req.shown(s.hsend(.extra, {}))).view);
+    try expectEqual(.Extra, (try Req.shown(s.hsend(.extra, {}))).top().view);
     const revision = s.rt.revision;
     const ev = try Req.shown(s.hnotify(.{ .ok = false }));
-    try expectEqualSlices(ev.stack, &.{.Home});
-    try expectEqualSlices(@as([]const @TypeOf(ev.view), s.world.closed.items), &.{ .Home, .Extra });
+    try expectStack(ev, &.{.Home});
+    try expectEqualSlices(@as([]const @TypeOf(ev.top().view), s.world.closed.items), &.{ .Home, .Extra });
     try expect(ev.revision > revision); // what the shell sent for Extra is now stale
 }
 
@@ -895,8 +911,8 @@ test "a view that may not open is passed over" {
     defer s.destroy();
     _ = s.hstart();
     s.world.live.ok = false;
-    try expectEqualSlices((try Req.shown(s.hsend(.extra, {}))).stack, &.{.Home});
-    try expectEqualSlices((try Req.shown(s.hsend(.ask, {}))).stack, &.{.Home}); // the dialog went back at once
+    try expectStack((try Req.shown(s.hsend(.extra, {}))), &.{.Home});
+    try expectStack((try Req.shown(s.hsend(.ask, {}))), &.{.Home}); // the dialog went back at once
 }
 
 test "requires goes back or home" {
@@ -904,12 +920,12 @@ test "requires goes back or home" {
     defer s.destroy();
     _ = s.hstart();
     _ = s.hsend(.ask, {});
-    try expectEqualSlices((try Req.shown(s.hsend(.more, {}))).stack, &.{ .Home, .Ask, .More });
+    try expectStack((try Req.shown(s.hsend(.more, {}))), &.{ .Home, .Ask, .More });
     // home closes every dialog
-    try expectEqualSlices((try Req.shown(s.hnotify(.{ .ok = false }))).stack, &.{.Home});
+    try expectStack((try Req.shown(s.hnotify(.{ .ok = false }))), &.{.Home});
     s.world.live.ok = true;
     _ = s.hsend(.ask, {});
-    try expectEqualSlices((try Req.shown(s.hnotify(.{ .ok = false }))).stack, &.{.Home});
+    try expectStack((try Req.shown(s.hnotify(.{ .ok = false }))), &.{.Home});
 }
 
 test "only the top view is checked, then the next one on top" {
@@ -920,7 +936,7 @@ test "only the top view is checked, then the next one on top" {
     _ = s.hsend(.ask, {});
     s.world.live.ok = false;
     // Ask goes back, then Extra is on top and leaves too
-    try expectEqualSlices((try Req.shown(s.rt.refresh())).stack, &.{.Home});
+    try expectStack((try Req.shown(s.rt.refresh())), &.{.Home});
 }
 
 test "nothing moves while a blocking request is awaited" {
@@ -929,8 +945,8 @@ test "nothing moves while a blocking request is awaited" {
     _ = s.hstart();
     _ = s.hsend(.extra, {});
     const id = (try s.requested(s.send(.run, {}))).call.id;
-    try expectEqualSlices((try Req.shown(s.notify(.{ .ok = false }))).stack, &.{.Extra});
-    try expectEqualSlices((try Req.shown(s.resolveOk(id, .@"Op.Slow"))).stack, &.{.Home});
+    try expectStack((try Req.shown(s.notify(.{ .ok = false }))), &.{.Extra});
+    try expectStack((try Req.shown(s.resolveOk(id, .@"Op.Slow"))), &.{.Home});
 }
 
 // ---- failures ----
@@ -995,13 +1011,61 @@ test "slice returns the items of the list" {
     try expect(s.rt.slice(s.arena.allocator(), .rows, 0, 2, 99) == null); // stale
 }
 
+test "slice reads a list of a view under the top one, which a shell draws from its entry" {
+    const s = try Lists.create();
+    defer s.destroy();
+    _ = s.rt.start();
+    s.world.rows = &.{ 1, 2 };
+    const dialog = try Lists.shown(s.send(.open, {}));
+    try expectStack(dialog, &.{ .Home, .Dlg });
+    const revision = dialog.revision;
+    const under = (s.rt.slice(s.arena.allocator(), .rows, 0, 2, revision)).?; // Home's, under Dlg
+    try expectEqual(2, under[1].rows.n.?);
+    try expect(s.rt.slice(s.arena.allocator(), .others, 0, 1, revision) == null); // Dlg's: the app core has none
+    _ = s.send(.close, {});
+    try expect(s.rt.slice(s.arena.allocator(), .rows, 0, 2, revision) == null); // stale
+}
+
 test "a view model is that of its view, and nothing for a view without a type" {
     const Models = Session(rt_view_models);
     const s = try Models.create();
     defer s.destroy();
     s.world.named_views = &.{.Home};
-    try expectEqualStrings("Home", (try Models.shown(s.rt.start())).view_model.Home.view.?);
-    try expectEqual({}, (try Models.shown(s.send(.open, {}))).view_model.Bare); // no type: nothing to render
+    try expectEqualStrings("Home", (try Models.shown(s.rt.start())).top().view_model.Home.view.?);
+    try expectEqual({}, (try Models.shown(s.send(.open, {}))).top().view_model.Bare); // no type: nothing to render
+}
+
+test "a shown event has an entry with the view model of each open view, which follows the model under the top" {
+    const Models = Session(rt_view_models);
+    const s = try Models.create();
+    defer s.destroy();
+    s.world.named_views = &.{ .Home, .Pop };
+    _ = s.rt.start();
+    const popped = try Models.shown(s.send(.pop, {}));
+    try expectStack(popped, &.{ .Home, .Pop });
+    try expectEqual(.{ .main, .popover }, .{ popped.stack[0].kind, popped.stack[1].kind });
+    try expectEqual(&popped.stack[1], popped.top());
+    try expectEqualStrings("Home", popped.modelOf(.Home).?.view.?);
+
+    // The model changes while the popover is open: the main view under it shows what it says now.
+    s.seen.modeled.clearRetainingCapacity();
+    const changed = try Models.shown(s.notify(.{ .x = 3 }));
+    try expectEqualStrings("Home x=3", changed.stack[0].view_model.Home.view.?);
+    try expectEqualStrings("Home x=3", changed.modelOf(.Home).?.view.?);
+    try expectEqualStrings("Pop x=3", changed.top().view_model.Pop.view.?);
+    try expectEqual(null, changed.modelOf(.Bare)); // not open
+    try expectEqual(null, changed.stack[0].modelOf(.Pop));
+    // A message costs a view model for each open view, the bottom one first.
+    try std.testing.expectEqualSlices(rt_view_models.View, &.{ .Home, .Pop }, s.seen.modeled.items);
+    // The actions are the top view's.
+    try expectEqualSlices(changed.actions, &.{.close});
+
+    // Under a dialog without a model, as under the popover.
+    _ = s.send(.close, {});
+    try expectStack(try Models.shown(s.send(.open, {})), &.{ .Home, .Bare });
+    const under_dialog = try Models.shown(s.notify(.{ .x = 4 }));
+    try expectStack(under_dialog, &.{ .Home, .Bare });
+    try expectEqualStrings("Home x=4", under_dialog.stack[0].view_model.Home.view.?);
 }
 
 test "a request carries its subject if its operation has one" {
@@ -1049,7 +1113,7 @@ test "nothing happens before start or after quit" {
     try expectEqual(.not_running, (try Form.rejected(s.rt.refresh())).reason);
     try expectEqual(.not_running, (try Form.rejected(s.notify(.{ .ok = false }))).reason);
     try expectEqual(.not_running, (try Form.rejected(s.rt.edit(.{ .F = .{} }, null))).reason);
-    try expectEqual(.Home, (try Form.shown(s.hstart())).view); // the session can still start
+    try expectEqual(.Home, (try Form.shown(s.hstart())).top().view); // the session can still start
     try expect(s.hsend(.q, {}) == .finished);
     try expect(s.notify(.{ .ok = false }) == .finished);
     try expect(s.rt.edit(.{ .F = .{} }, null) == .finished);
@@ -1072,7 +1136,7 @@ test "an operation of one effect asks for it, and resolve continues" {
     try expectEqual({}, r.effect.?.A);
     try expectEqual(.run, r.call.action.?);
     try expectEqual(0, s.world.applied.items.len); // nothing applied before the result arrives
-    try expectEqual(.Done, (try Requests.shown(s.resolveOk(1, .@"Op.A"))).view);
+    try expectEqual(.Done, (try Requests.shown(s.resolveOk(1, .@"Op.A"))).top().view);
     try expectStrings(&.{"Op.A {}"}, s.world.applied.items);
 }
 
@@ -1146,7 +1210,7 @@ test "an error outcome reaches applyError and routes" {
     _ = s.rt.start();
     _ = s.send(.run, {});
     const ev = try Requests.shown(s.rt.resolve(1, 1, .{ .failure = .{ .name = .@"Git.Boom", .cause = "bad" } }));
-    try expectEqual(.Err, ev.view);
+    try expectEqual(.Err, ev.top().view);
     try expectEqual(.@"Git.Boom", ev.@"error".?.name);
     try expectEqualStrings("bad", ev.@"error".?.cause);
     try expectStrings(&.{"Op.A Git.Boom"}, s.world.applied.items);
@@ -1157,7 +1221,7 @@ test "a pure operation runs without a request" {
     defer s.destroy();
     s.world.pure = &.{.@"Op.P"};
     _ = s.rt.start();
-    try expectEqual(.Done, (try Requests.shown(s.send(.pure, {}))).view);
+    try expectEqual(.Done, (try Requests.shown(s.send(.pure, {}))).top().view);
     try expectStrings(&.{"Op.P null"}, s.world.applied.items);
 }
 
@@ -1167,7 +1231,7 @@ test "prepare can fail early, without a request" {
     _ = s.rt.start();
     s.world.prepare_fails = .{ .name = .@"Form.Invalid", .cause = "name taken" };
     const ev = try Requests.shown(s.send(.check, {}));
-    try expectEqual(.Home, ev.view);
+    try expectEqual(.Home, ev.top().view);
     try expectEqual(.@"Form.Invalid", ev.@"error".?.name);
 }
 
@@ -1178,7 +1242,7 @@ test "a request resolved with an error only the core raises is the error Interna
         _ = s.rt.start();
         const id = (try s.requested(s.send(.run, {}))).call.id;
         const ev = try Requests.shown(s.rt.resolve(id, 1, .{ .failure = .{ .name = raised, .cause = "reported" } }));
-        try expectEqual(.Err, ev.view);
+        try expectEqual(.Err, ev.top().view);
         try expectEqual(.Internal, ev.@"error".?.name);
         const cause = "A ended with " ++ @tagName(raised) ++ ", which only the core raises";
         try expectContains(ev.@"error".?.cause, cause);
@@ -1195,7 +1259,7 @@ test "an effect resolved with the result of another effect is the error Internal
     _ = s.rt.start();
     const id = (try s.requested(s.send(.run, {}))).call.id;
     const ev = try Requests.shown(s.resolveOk(id, .@"Op.Check"));
-    try expectEqual(.Err, ev.view);
+    try expectEqual(.Err, ev.top().view);
     try expectEqual(.Internal, ev.@"error".?.name);
     try expectContains(ev.@"error".?.cause, "A result is that of Check");
     try expectEqualStrings("Op.A Internal", s.world.applied.items[s.world.applied.items.len - 1]);
@@ -1208,7 +1272,7 @@ test "Shown carries the view model and the available actions" {
     s.world.live.ok = false;
     s.world.named_views = &.{.Home};
     const ev = try Requests.shown(s.rt.refresh());
-    try expectEqualStrings("Home", ev.view_model.Home.view.?);
+    try expectEqualStrings("Home", ev.top().view_model.Home.view.?);
     try expectEqualSlices(ev.actions, &.{ .run, .pure, .check });
 }
 
@@ -1260,11 +1324,11 @@ test "a task never navigates and runs beside a blocking request" {
     try expect(bg.background() and !fg.background());
     try expectEqual(.Tick, bg.call.task.?);
     const ev = try Tasks.shown(s.resolveOk(bg.call.id, .@"Op.Bg"));
-    try expectEqual(.Home, ev.view);
+    try expectEqual(.Home, ev.top().view);
     try expectEqual(.@"Op.Slow", ev.blocking().?.op);
     try expectEqual(1, ev.running.len);
     try expectEqual(.@"Op.Slow", ev.running[0].op);
-    try expectEqual(.Elsewhere, (try Tasks.shown(s.resolveOk(fg_id, .@"Op.Slow"))).view);
+    try expectEqual(.Elsewhere, (try Tasks.shown(s.resolveOk(fg_id, .@"Op.Slow"))).top().view);
 }
 
 test "a task's when, and one at a time" {
@@ -1303,7 +1367,7 @@ test "progress and cancel" {
     try expect((try Tasks.shown(s.rt.cancel(id))).running[0].cancelling);
     try expect((try Tasks.shown(s.rt.refresh())).running[0].cancelling);
     const ev = try Tasks.shown(s.resolveErr(id, .Cancelled));
-    try expectEqual(.Home, ev.view);
+    try expectEqual(.Home, ev.top().view);
     try expectEqual(.Cancelled, ev.@"error".?.name);
     const run = (try s.requested(s.send(.run, {}))).call.id;
     const refused = try Tasks.rejected(s.rt.cancel(run));
@@ -1319,9 +1383,9 @@ test "late messages about a finished request are ignored" {
     _ = s.rt.start();
     const id = (try s.requested(s.send(.slow, {}))).call.id;
     _ = s.resolveOk(id, .@"Op.Slow");
-    try expectEqual(.Elsewhere, (try Tasks.shown(s.rt.progress(id, 1, .{ .Slow = .{ .percent = 1 } }))).view);
+    try expectEqual(.Elsewhere, (try Tasks.shown(s.rt.progress(id, 1, .{ .Slow = .{ .percent = 1 } }))).top().view);
     try expectEqual(0, (try Tasks.shown(s.rt.cancel(id))).running.len);
-    try expectEqual(.Elsewhere, (try Tasks.shown(s.resolveOk(id, .@"Op.Slow"))).view);
+    try expectEqual(.Elsewhere, (try Tasks.shown(s.resolveOk(id, .@"Op.Slow"))).top().view);
     try expectStrings(&.{"Op.Slow {}"}, s.world.applied.items); // applied once
     try expectEqual(0, s.world.progress.items.len);
     // never made
@@ -1334,7 +1398,7 @@ test "typed request and result" {
     _ = s.rt.start();
     const r = try s.requested(s.send(.run, {}));
     try expectEqualStrings("Op.A", r.effect.?.A.op);
-    try expectEqual(.Elsewhere, (try Tasks.shown(s.resolveOk(r.call.id, .@"Op.A"))).view);
+    try expectEqual(.Elsewhere, (try Tasks.shown(s.resolveOk(r.call.id, .@"Op.A"))).top().view);
     try expectStrings(&.{"Op.A {\"done\":\"Op.A\"}"}, s.world.applied.items);
 }
 
@@ -1360,7 +1424,7 @@ test "a second click does not confirm the next dialog" {
     const ask = (try Revisions.shown(s.sendAt(.open, home))).revision;
     const first = (try s.requested(s.sendAt(.submit, ask))).call.id;
     const sure = try Revisions.shown(s.resolveOk(first, .@"Op.A"));
-    try expectEqual(.Sure, sure.view);
+    try expectEqual(.Sure, sure.top().view);
     const sure_revision = sure.revision;
     const late = try Revisions.rejected(s.sendAt(.submit, ask)); // the double click, meant for Ask
     try expectEqual(.stale, late.reason);
@@ -1374,7 +1438,7 @@ test "edits reach the app core unless stale or the form is gone" {
     defer s.destroy();
     const home = (try Revisions.shown(s.rt.start())).revision;
     const ask = (try Revisions.shown(s.send(.open, {}))).revision;
-    try expectEqual(.Ask, (try Revisions.shown(s.rt.edit(.{ .F = .{ .name = "x" } }, ask))).view);
+    try expectEqual(.Ask, (try Revisions.shown(s.rt.edit(.{ .F = .{ .name = "x" } }, ask))).top().view);
     try expectEqual(.stale, (try Revisions.rejected(s.rt.edit(.{ .F = .{ .name = "y" } }, home))).reason);
     _ = s.send(.cancel, {});
     const gone = try Revisions.rejected(s.rt.edit(.{ .F = .{ .name = "z" } }, null));
@@ -1395,7 +1459,7 @@ test "a detached operation continues at once and keeps other operations out" {
     _ = s.rt.start();
     _ = s.send(.open, {});
     const ev = try Modes.shown(s.send(.push, {}));
-    try expectEqual(.Home, ev.view); // its `then` (back) ran at once
+    try expectEqual(.Home, ev.top().view); // its `then` (back) ran at once
     try expect(ev.blocking() == null);
     try expectEqual(1, ev.running.len);
     try expectEqual(.detached, ev.running[0].mode);
@@ -1409,9 +1473,9 @@ test "a detached operation continues at once and keeps other operations out" {
     const maybe = try Modes.rejected(s.send(.maybeSave, {}));
     try expectEqual(.busy, maybe.reason);
     try expectEqualStrings("waiting for Op.Push", maybe.detail);
-    try expectEqual(.Dlg, (try Modes.shown(s.send(.open, {}))).view); // navigation goes on
+    try expectEqual(.Dlg, (try Modes.shown(s.send(.open, {}))).top().view); // navigation goes on
     const done = try Modes.shown(s.resolveOk(push, .@"Op.Push"));
-    try expectEqual(.Dlg, done.view); // success never navigates
+    try expectEqual(.Dlg, done.top().view); // success never navigates
     try expectEqual(0, done.running.len);
     try expectStrings(&.{"Op.Push {}"}, s.world.applied.items);
     try expectEqual(1, count(done.actions, .push));
@@ -1440,7 +1504,7 @@ test "a detached failure follows its error route when it arrives" {
     const push = (s.rt.takeStarted())[0].call.id;
     _ = s.send(.open, {});
     const ev = try Modes.shown(s.resolveErr(push, .Rejected));
-    try expectEqualSlices(ev.stack, &.{ .Home, .Dlg, .Err });
+    try expectStack(ev, &.{ .Home, .Dlg, .Err });
     try expectEqual(.Rejected, ev.@"error".?.name);
 }
 
@@ -1458,7 +1522,7 @@ test "the latest concurrent request wins, and its outcome never navigates" {
     const second = started[0].call.id;
     try expectEqual(second, ev.running[0].id);
     s.world.n = 1;
-    try expectEqual(.Home, (try Modes.shown(s.resolveOk(1, .@"Op.Load"))).view); // late: ignored
+    try expectEqual(.Home, (try Modes.shown(s.resolveOk(1, .@"Op.Load"))).top().view); // late: ignored
     try expectStrings(&.{"Op.Load Superseded"}, s.world.applied.items); // the app core was told
     s.world.n = 2;
     _ = s.resolveOk(second, .@"Op.Load");
@@ -1466,7 +1530,7 @@ test "the latest concurrent request wins, and its outcome never navigates" {
     _ = s.send(.load, .{});
     const third = (s.rt.takeStarted())[0].call.id;
     const failed_ev = try Modes.shown(s.resolveErr(third, .Boom));
-    try expectEqual(.Home, failed_ev.view);
+    try expectEqual(.Home, failed_ev.top().view);
     try expect(failed_ev.@"error" == null);
     try expectEqualStrings("Op.Load Boom", s.world.applied.items[2]);
 }
@@ -1481,7 +1545,7 @@ test "a concurrent operation runs beside a blocking one, but not the other way r
     // blocking stops every action
     try expectEqual(.busy, (try Modes.rejected(s.send(.load, .{}))).reason);
     try expectEqual(.@"Op.Save", (try Modes.shown(s.resolveOk(load, .@"Op.Load"))).blocking().?.op);
-    try expectEqual(.Other, (try Modes.shown(s.resolveOk(save, .@"Op.Save"))).view);
+    try expectEqual(.Other, (try Modes.shown(s.resolveOk(save, .@"Op.Save"))).top().view);
 }
 
 test "a concurrent operation can continue with a blocking one" {
@@ -1513,7 +1577,7 @@ test "the host runs requests the machine doesn't wait for" {
     _ = s.hsend(.open, {});
     try s.world.fail.put(s.world.a, .@"Op.Push", .{ .op_error = .{ .name = .Rejected } });
     const ev = try Modes.shown(s.hsend(.push, {}));
-    try expectEqualSlices(ev.stack, &.{ .Home, .Err });
+    try expectStack(ev, &.{ .Home, .Err });
     try expectEqual(.Rejected, ev.@"error".?.name);
     try expectEqual(1, s.world.calls.items.len);
     try expectEqual(.@"Op.Push", s.world.calls.items[0].op);
@@ -1533,7 +1597,7 @@ test "an error with declared data carries the data of its name" {
         .data = .{ .@"E.Conflict" = .{ .files = &.{"a.txt"} } },
     };
     var ev = try ErrorData.shown(s.rt.resolve(id, 1, .{ .failure = conflict }));
-    try expectEqual(.Conflicts, ev.view);
+    try expectEqual(.Conflicts, ev.top().view);
     try expectEqualStrings("{\"files\":[\"a.txt\"]}", s.world.error_data);
     _ = s.send(.close, {});
 
@@ -1541,7 +1605,7 @@ test "an error with declared data carries the data of its name" {
     id = (try s.requested(s.send(.go, {}))).call.id;
     const wrong: ErrorData.R.OpError = .{ .name = .@"E.Conflict", .data = .{ .@"E.Lost" = .{ .done = "x" } } };
     ev = try ErrorData.shown(s.rt.resolve(id, 1, .{ .failure = wrong }));
-    try expectEqual(.Err, ev.view);
+    try expectEqual(.Err, ev.top().view);
     try expectEqual(.Internal, ev.@"error".?.name);
     try expectContains(ev.@"error".?.cause, "Go E.Conflict: its data is that of E.Lost");
     try expectEqualStrings("Op.Go Internal", s.world.applied.items[1]);
@@ -1593,7 +1657,7 @@ test "the data of an error from prepare or from a task is checked too" {
     _ = s.rt.start();
     s.world.prepare_fails = .{ .name = .@"E.Conflict" };
     const ev = try ErrorData.shown(s.send(.go, {}));
-    try expectEqual(.Err, ev.view);
+    try expectEqual(.Err, ev.top().view);
     try expectEqual(.Internal, ev.@"error".?.name);
     _ = s.send(.close, {});
 
@@ -1707,7 +1771,7 @@ test "an action has one payload type, and a call holds the payload in the case o
     defer s.destroy();
     _ = s.rt.start();
     _ = s.rt.takeStarted();
-    try expectEqual(.Pick, (try Reducers.shown(s.send(.choose, {}))).view);
+    try expectEqual(.Pick, (try Reducers.shown(s.send(.choose, {}))).top().view);
     // A payload that arrives at run time is checked against its action.
     try expectEqual(.wrong_payload, (try Reducers.rejected(s.sendAny(.pick, .none))).reason);
     const save = try s.requested(s.send(.pick, .{ .n = 3 }));
@@ -1751,7 +1815,7 @@ test "a refused result goes the way of a failure: the error route, and applyErro
     const save = (try s.requested(s.send(.save, {}))).call.id;
     s.world.refuse = .{ .name = .Refused, .cause = "not a result" };
     const ev = try Reducers.shown(s.resolveOk(save, .@"Op.Save"));
-    try expectEqualSlices(ev.stack, &.{ .Home, .Err }); // not its `then`
+    try expectStack(ev, &.{ .Home, .Err }); // not its `then`
     try expectEqual(.Refused, ev.@"error".?.name);
     try expectEqualStrings("not a result", ev.@"error".?.cause);
     try expectStrings(&.{"Op.Save {}"}, s.world.applied.items);
@@ -1762,14 +1826,14 @@ test "a refused result goes the way of a failure: the error route, and applyErro
     const load = (try s.requested(s.send(.load, .{}))).call.id;
     s.world.refuse = .{ .name = .Refused };
     const after = try Reducers.shown(s.resolveOk(load, .@"Op.Load"));
-    try expectEqualSlices(after.stack, &.{.Home});
+    try expectStack(after, &.{.Home});
     try expectEqual(null, after.@"error");
     try expectStrings(&.{"Op.Load {}"}, s.world.applied.items[1..]);
 
     // A call that needs no IO fails at its first step.
     s.world.pure = &.{.@"Op.Save"};
     s.world.refuse = .{ .name = .Refused };
-    try expectEqualSlices((try Reducers.shown(s.send(.save, {}))).stack, &.{ .Home, .Err });
+    try expectStack((try Reducers.shown(s.send(.save, {}))), &.{ .Home, .Err });
     try expectStrings(&.{"Op.Save null"}, s.world.applied.items[2..]);
     try expectEqual(0, s.rt.takeStarted().len);
 }
@@ -1785,7 +1849,7 @@ test "an operation that would wait for a taken slot fails with Busy before it is
     s.world.prepare_fails = .{ .name = .Boom };
     const ev = try Reducers.shown(s.send(.retry, {}));
     try expectStrings(&.{"Op.Check -"}, s.seen.submitted.items); // Op.Save was not prepared
-    try expectEqualSlices(ev.stack, &.{ .Home, .Err });
+    try expectStack(ev, &.{ .Home, .Err });
     try expectEqual(.Busy, ev.@"error".?.name);
     // Each is told: Op.Check of the error its `prepare` failed with, Op.Save of `Busy`.
     try expectStrings(&.{ "Op.Check Boom", "Op.Save Busy" }, s.world.applied.items);

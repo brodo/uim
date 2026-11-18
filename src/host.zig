@@ -845,7 +845,7 @@ pub fn Host(comptime M: type) type {
 
         pub const SliceError = error{WouldDeadlock};
 
-        /// A window into a long list of the top view's view model.
+        /// A window into a long list of the view model of an open view.
         pub const Window = struct {
             /// The view whose list it is.
             view: M.View,
@@ -853,9 +853,9 @@ pub fn Host(comptime M: type) type {
             items: []const M.Item,
         };
 
-        /// A window into a long list of the top view's view model, allocated
-        /// in `arena`. Null if the request is stale, the view has no such
-        /// list or no session runs. `error.WouldDeadlock` inside a callback.
+        /// A window into a long list of the view model of the open view
+        /// nearest the top that declares it, allocated in `arena`. Null if the
+        /// request is stale, no open view has such a list or no session runs. `error.WouldDeadlock` inside a callback.
         pub fn slice(
             host: *Self,
             arena: Allocator,
@@ -1075,7 +1075,7 @@ pub fn Host(comptime M: type) type {
             const rt = host.runtime;
             // The caller waits, so its arena is this thread's to use.
             const items = rt.slice(q.arena, q.list, q.offset, q.limit, q.revision) orelse return null;
-            return .{ .items = items, .view = rt.top().?.view };
+            return .{ .items = items, .view = rt.openWithList(q.list).?.view };
         }
 
         // ---- effects ----

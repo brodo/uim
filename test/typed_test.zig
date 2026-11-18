@@ -151,14 +151,20 @@ test "a struct built in C is read as its value, or refused" {
     try expectEqualStrings("Pick.note is NULL", why);
 }
 
-fn shownWith(path: []const u8) Rt.Shown {
+/// Home, whose model says "home", under Detail, whose params hold `path`. `stack` holds the two.
+fn shownWith(stack: *[2]Rt.OpenView, path: []const u8) Rt.Shown {
+    stack.* = .{
+        .{ .view = .Home, .kind = .main, .params = .{ .Home = {} }, .view_model = .{ .Home = .{ .last = "home" } } },
+        .{
+            .view = .Detail,
+            .kind = .dialog,
+            .params = .{ .Detail = .{ .path = path } },
+            .view_model = .{ .Detail = .{} },
+        },
+    };
     return .{
-        .view = .Detail,
-        .kind = .dialog,
-        .params = .{ .Detail = .{ .path = path } },
-        .stack = &.{ .Home, .Detail },
+        .stack = stack,
         .@"error" = null,
-        .view_model = .{ .Detail = .{} },
         .actions = &.{.close},
         .running = &.{},
         .revision = 2,
@@ -173,18 +179,32 @@ fn shownWith(path: []const u8) Rt.Shown {
 
 test "an event holds copies of its params and its form, and the typed functions read them" {
     var path = "some/long/path/to/a/file".*;
-    const shown = shownWith(&path);
+    var stack: [2]Rt.OpenView = undefined;
+    const shown = shownWith(&stack, &path);
     const event = try abi.writeEvent(g, std.testing.allocator, .{ .shown = &shown });
     defer abi.releaseEvent(event);
     @memset(&path, 'x');
     const c: *const h.t_event = @ptrCast(event);
     try expectEqualStrings("some/long/path/to/a/file", std.mem.span(h.t_params_Detail(c).*.path));
     try expect(h.t_params_Detail(null) == null);
-    try expect(h.t_shown_Home(c) == null); // the event is one of Detail
-    try expect(h.t_shown_Detail(c) != null);
-    // By the type of its view model, whichever view it is: Detail's is a Model, not a Tally.
+    // The entries, bottom first: each with its ids, its params and its model.
+    try expectEqual(2, c.shown.*.stack_len);
+    const top: *const h.t_open_view = h.t_top(c);
+    try expectEqual(&c.shown.*.stack[1], top);
+    try expectEqual(.{ @as(c_uint, h.T_VIEW_Detail), @as(c_uint, h.T_KIND_DIALOG) }, .{ top.view_id, top.kind });
+    try expectEqual(h.t_view_params_Detail(top), h.t_params_Detail(c));
+    try expectEqual(h.t_model_Detail(top), h.t_shown_Detail(c));
+    try expect(h.t_model_Home(top) == null and h.t_view_params_Detail(&c.shown.*.stack[0]) == null);
+    // Home is under Detail, and its model is read by its name wherever it is in the stack.
+    const home: *const h.t_Model = h.t_shown_Home(c);
+    try expectEqual(home, h.t_model_Home(h.t_find_view(c, h.T_VIEW_Home)));
+    try expectEqualStrings("home", std.mem.span(home.last));
+    try expect(h.t_find_view(c, h.T_VIEW_Count) == null and h.t_shown_Count(c) == null); // not open
+    try expect(h.t_top(null) == null and h.t_find_view(null, h.T_VIEW_Home) == null);
+    // By the type of its view model, whichever view it is: the top one's is a Model, not a Tally.
     try expectEqual(h.t_shown_Detail(c), h.t_shown_as_Model(c));
-    try expect(h.t_shown_as_Tally(c) == null);
+    try expectEqual(h.t_model_as_Model(top), h.t_shown_as_Model(c));
+    try expect(h.t_shown_as_Tally(c) == null and h.t_model_as_Tally(top) == null);
     const form: *const h.t_form = c.shown.*.form;
     try expectEqual(@as(c_uint, h.T_FORM_Rename), form.form_id);
     try expectEqual(.{ 0, 3, 1, 2 }, .{ form.valid, form.edits, form.refused, form.fields_len });
@@ -200,29 +220,33 @@ test "an event holds copies of its params and its form, and the typed functions 
 }
 
 test "the typed functions read the view model of an event by its type, whichever view it is" {
-    var shown = shownWith("a");
+    var stack: [2]Rt.OpenView = undefined;
+    var shown = shownWith(&stack, "a");
     shown.form = null;
+    const home: Rt.OpenView = stack[0];
     const views = [_]Rt.Shown{
         shown,
         .{
-            .view = .Err,
-            .kind = .dialog,
-            .params = .{ .Err = {} },
-            .stack = &.{ .Home, .Err },
+            .stack = &.{
+                home,
+                .{ .view = .Err, .kind = .dialog, .params = .{ .Err = {} }, .view_model = .{
+                    .Err = .{ .last = "failed" },
+                } },
+            },
             .@"error" = null,
-            .view_model = .{ .Err = .{ .last = "failed" } },
             .form = null,
             .actions = &.{.close},
             .running = &.{},
             .revision = 3,
         },
         .{
-            .view = .Count,
-            .kind = .popover,
-            .params = .{ .Count = {} },
-            .stack = &.{ .Home, .Count },
+            .stack = &.{
+                home,
+                .{ .view = .Count, .kind = .popover, .params = .{ .Count = {} }, .view_model = .{
+                    .Count = .{ .last = "counted", .count = 7 },
+                } },
+            },
             .@"error" = null,
-            .view_model = .{ .Count = .{ .last = "counted", .count = 7 } },
             .form = null,
             .actions = &.{.close},
             .running = &.{},
@@ -240,9 +264,15 @@ test "the typed functions read the view model of an event by its type, whichever
     const err: *const h.t_Model = h.t_shown_as_Model(events[1]);
     try expectEqual(h.t_shown_Err(events[1]), err);
     try expectEqualStrings("failed", std.mem.span(err.last));
-    try expect(h.t_shown_as_Model(events[2]) == null); // Count's model is a Tally
+    // Count's model is a Tally: the Model nearest the top is that of Home, under it.
+    const under: *const h.t_Model = h.t_shown_as_Model(events[2]);
+    try expectEqual(h.t_shown_Home(events[2]), under);
+    try expectEqual(h.t_model_as_Model(&events[2].shown.*.stack[0]), under);
+    try expectEqualStrings("home", std.mem.span(under.last));
+    try expect(h.t_model_as_Model(h.t_top(events[2])) == null);
     // A type one view has.
     const tally: *const h.t_Tally = h.t_shown_as_Tally(events[2]);
+    try expectEqual(h.t_model_as_Tally(h.t_top(events[2])), tally);
     try expectEqual(7, tally.count);
     try expectEqualStrings("counted", std.mem.span(tally.last));
     try expect(h.t_shown_as_Tally(events[0]) == null and h.t_shown_as_Tally(events[1]) == null);
@@ -275,7 +305,8 @@ fn entry(id: u64, op: g.Operation, effect: ?g.Effect, progress: ?g.Progress) Rt.
 
 test "an entry of running carries a copy of its progress, which the typed functions read per effect" {
     var phase = "copying".*;
-    var shown = shownWith("a");
+    var stack: [2]Rt.OpenView = undefined;
+    var shown = shownWith(&stack, "a");
     shown.running = &.{
         entry(1, .@"Op.Run", .@"Fs.Run", .{ .@"Fs.Run" = .{ .done = 3, .phase = &phase } }),
         entry(2, .@"Op.Pick", .@"Fs.Pick", .{ .@"Fs.Pick" = .very_slow }),
@@ -309,7 +340,8 @@ test "an entry of running carries a copy of its progress, which the typed functi
 }
 
 test "the typed functions read the progress of an entry by its type, whichever effect reports it" {
-    var shown = shownWith("a");
+    var stack: [2]Rt.OpenView = undefined;
+    var shown = shownWith(&stack, "a");
     shown.running = &.{
         entry(1, .@"Op.Run", .@"Fs.Run", .{ .@"Fs.Run" = .{ .done = 3 } }),
         entry(2, .@"Op.Copy", .@"Fs.Copy", .{ .@"Fs.Copy" = .{ .done = 5, .phase = "copying" } }),
@@ -376,6 +408,7 @@ test "the header lays out every struct as Zig does" {
     try expectEqual(16, declared);
     try expectSameLayout(abi.Event, h.t_event);
     try expectSameLayout(abi.Shown, h.t_shown);
+    try expectSameLayout(abi.OpenView, h.t_open_view);
     try expectSameLayout(abi.Form, h.t_form);
     try expectSameLayout(abi.Effect, h.t_effect);
     try expectSameLayout(abi.Window, h.t_window);
@@ -858,7 +891,8 @@ fn describeEvent(w: *Io.Writer, event: *const h.t_event) Io.Writer.Error!void {
     switch (event.type) {
         h.T_EVENT_SHOWN => {
             const shown: *const h.t_shown = event.shown;
-            try w.print("shown {s} revision={d} blocking=", .{ h.t_view_name(shown.view_id), shown.revision });
+            const top: *const h.t_open_view = h.t_top(event);
+            try w.print("shown {s} revision={d} blocking=", .{ h.t_view_name(top.view_id), shown.revision });
             // The blocking request, and what the app core says it is doing.
             if (@as(?*const h.t_running, h.t_blocking(event))) |r| {
                 try w.print("{s}({s})", .{ h.t_op_name(r.op), r.doing });
@@ -872,7 +906,7 @@ fn describeEvent(w: *Io.Writer, event: *const h.t_event) Io.Writer.Error!void {
             try w.writeAll(" params=");
             if (@as(?*const h.t_Path, h.t_params_Detail(event))) |params| {
                 try w.print("(path={s})", .{params.path});
-            } else try w.writeAll(if (shown.params == null) "NULL" else "?");
+            } else try w.writeAll(if (top.params == null) "NULL" else "?");
             if (shown.@"error") |e| try w.print(" error={s}:{s}", .{ h.t_error_name(e.*.error_id), e.*.cause });
             // The view model by its type, which names no view: every view the session opens has a Model.
             const model: *const h.t_Model = h.t_shown_as_Model(event) orelse @panic("a view without a Model");

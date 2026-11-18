@@ -13,7 +13,18 @@ static void on_event(void *ctx, const t_event *event) {
     (void)t_Rename_hint(event->shown ? event->shown->form : NULL, T_Rename_keep);
     /* The label of a field: a constant of the form, NULL for a value that is no field. */
     if (rename) (void)t_Rename_label(T_Rename_name)[0];
-    (void)t_view_name(event->shown ? event->shown->view_id : T_VIEW_Home);
+    (void)t_view_name(t_top(event) ? t_top(event)->view_id : T_VIEW_Home);
+    /* Each open view from its entry, the bottom one first: by its view, and by the type of its model. */
+    if (event->shown) {
+        for (size_t i = 0; i < event->shown->stack_len; i++) {
+            const t_open_view *open = &event->shown->stack[i];
+            const t_Model *model = t_model_as_Model(open);
+            if (t_model_Home(open) && model && model->has_last) (void)model->last[0];
+            if (const t_Path *path = t_view_params_Detail(open)) (void)path->path[0];
+            if (open->kind == T_KIND_POPOVER) (void)t_model_as_Tally(open);
+        }
+    }
+    if (t_find_view(event, T_VIEW_Detail)) (void)t_params_Detail(event);
     if (t_blocking(event)) (void)t_op_name(t_blocking(event)->op);
     /* The effect the call waits for, if it has begun. */
     if (t_blocking(event) && t_blocking(event)->has_effect) (void)t_effect_name(t_blocking(event)->effect);

@@ -76,7 +76,7 @@ pub fn write(comptime M: type, prefix: []const u8, w: *Writer) Writer.Error!void
     const forms = comptime noted(S, compile.tagNames(M.Form), caseTypes(M.Fields), "fields");
     const kinds = comptime noted(S, compile.tagNames(M.NotificationKind), caseTypes(M.Notification), "data");
     const lists = comptime noted(S, compile.tagNames(M.List), caseTypes(M.Item), "items");
-    try h.ids("view", "The views: `view_id` of $p_shown.", comptime viewNotes(d));
+    try h.ids("view", "The views: `view_id` of $p_open_view.", comptime viewNotes(d));
     try h.ids("op", "The operations: `op` of $p_running.", comptime opNotes(M));
     try h.ids("effect", "The effects: `effect_id` of $p_effect, and `effect` of $p_running.", comptime effectNotes(M));
     try h.ids("error", "The errors: `error_id` of $p_error_info and $p_op_error.", comptime errorNotes(M));
@@ -237,14 +237,19 @@ const intro =
     \\ * notification, the progress of a call in flight and the request of a run
     \\ * of a source. The `static inline`
     \\ * functions at the end read and pass each as its struct: $p_shown_<View>,
-    \\ * $p_shown_as_<Type>, $p_params_<View>, $p_form_<Form>, $p_effect_<Effect>,
+    \\ * $p_shown_as_<Type>, $p_params_<View>, $p_model_<View>, $p_model_as_<Type>,
+    \\ * $p_view_params_<View>, $p_form_<Form>, $p_effect_<Effect>,
     \\ * $p_progress_<Effect>, $p_progress_as_<Type>, $p_items_<list>, $p_run_<Source>,
     \\ * $p_send_<action>, $p_edit_<Form>_<field>, $p_report_<Effect>,
     \\ * $p_resolve_<Effect>, $p_notify_<kind>, $p_post_<kind> and $p_post_task_<Task>.
     \\ * Each reads NULL for a value of another view, effect,
-    \\ * form, list or source; $p_shown_as_<Type> reads the view model of every view
-    \\ * whose model is of the type, and $p_progress_as_<Type> the progress of
-    \\ * every effect that reports the type, each NULL for another.
+    \\ * form, list or source; $p_shown_as_<Type> and $p_model_as_<Type> read the
+    \\ * view model of every view whose model is of the type, and
+    \\ * $p_progress_as_<Type> the progress of every effect that reports the type,
+    \\ * each NULL for another. $p_shown_<View>, $p_params_<View> and
+    \\ * $p_shown_as_<Type> read a shown event, and find the entry of the view
+    \\ * wherever it is in the stack; $p_model_<View>, $p_view_params_<View> and
+    \\ * $p_model_as_<Type> read one entry, an open view.
     \\ *
     \\ * An operation runs as a call, whose steps the core orders: each is one
     \\ * effect. A shell effect is the step `step` of the call `request_id`, 1
@@ -375,6 +380,24 @@ fn typedFunctions(comptime M: type, h: Header) Writer.Error!void {
         \\    return NULL;
         \\}
         \\
+        \\/* The top view of a shown event: the last entry of its stack, which takes
+        \\ * the input, or NULL for another event. */
+        \\static inline const $p_open_view *$p_top(const $p_event *event) {
+        \\    if (!event || !event->shown || event->shown->stack_len == 0) return NULL;
+        \\    return &event->shown->stack[event->shown->stack_len - 1];
+        \\}
+        \\
+        \\/* The entry of the view `view` in a shown event, wherever it is in the
+        \\ * stack: the one nearest the top if it is open more than once, or NULL if
+        \\ * it is not open and for another event. */
+        \\static inline const $p_open_view *$p_find_view(const $p_event *event, $p_view_id view) {
+        \\    if (!event || !event->shown) return NULL;
+        \\    for (size_t i = event->shown->stack_len; i > 0; i--) {
+        \\        if (event->shown->stack[i - 1].view_id == view) return &event->shown->stack[i - 1];
+        \\    }
+        \\    return NULL;
+        \\}
+        \\
         \\
     );
     inline for (comptime textEnums(typesOf(M).enums ++ typesOf(M).structs)) |E| {
@@ -395,16 +418,24 @@ fn typedFunctions(comptime M: type, h: Header) Writer.Error!void {
     inline for (d.views) |v| {
         const name = comptime ident(@tagName(v.name));
         if (comptime pointer(S, v.view_model)) |P| try h.fixed(
-            "/* The view model of a shown event of " ++ @tagName(v.name) ++ ", or NULL for another event. */\n" ++
+            "/* The view model of an open view, if it is " ++ @tagName(v.name) ++ ", or NULL. */\n" ++
+                "static inline const " ++ P ++ " *$p_model_" ++ name ++ "(const $p_open_view *open) {\n" ++
+                "    return open && open->view_id == $P_VIEW_" ++ name ++ " ? (const " ++ P ++
+                " *)open->view_model : NULL;\n}\n\n" ++
+                "/* The view model of " ++ @tagName(v.name) ++ " in a shown event, wherever it is in the stack,\n" ++
+                " * or NULL if it is not open and for another event. */\n" ++
                 "static inline const " ++ P ++ " *$p_shown_" ++ name ++ "(const $p_event *event) {\n" ++
-                "    return event && event->shown && event->shown->view_id == $P_VIEW_" ++ name ++ "\n" ++
-                "        ? (const " ++ P ++ " *)event->shown->view_model : NULL;\n}\n\n",
+                "    return $p_model_" ++ name ++ "($p_find_view(event, $P_VIEW_" ++ name ++ "));\n}\n\n",
         );
         if (comptime pointer(S, v.params)) |P| try h.fixed(
-            "/* The params of a shown event of " ++ @tagName(v.name) ++ ", or NULL for another event. */\n" ++
+            "/* The params of an open view, if it is " ++ @tagName(v.name) ++ ", or NULL. */\n" ++
+                "static inline const " ++ P ++ " *$p_view_params_" ++ name ++ "(const $p_open_view *open) {\n" ++
+                "    return open && open->view_id == $P_VIEW_" ++ name ++ " ? (const " ++ P ++
+                " *)open->params : NULL;\n}\n\n" ++
+                "/* The params of " ++ @tagName(v.name) ++ " in a shown event, wherever it is in the stack,\n" ++
+                " * or NULL if it is not open and for another event. */\n" ++
                 "static inline const " ++ P ++ " *$p_params_" ++ name ++ "(const $p_event *event) {\n" ++
-                "    return event && event->shown && event->shown->view_id == $P_VIEW_" ++ name ++ "\n" ++
-                "        ? (const " ++ P ++ " *)event->shown->params : NULL;\n}\n\n",
+                "    return $p_view_params_" ++ name ++ "($p_find_view(event, $P_VIEW_" ++ name ++ "));\n}\n\n",
         );
     }
     inline for (comptime viewModelTypes(S, d)) |T| try h.fixed(comptime shownAs(S, d, T));
@@ -708,16 +739,25 @@ fn shownAs(comptime S: type, comptime d: anytype, comptime T: type) []const u8 {
         if (v.view_model != T) continue;
         const name = @tagName(v.name);
         views = views ++ (if (views.len == 0) "" else ", ") ++ name;
-        const compare = "event->shown->view_id == $P_VIEW_" ++ ident(name);
+        const compare = "open->view_id == $P_VIEW_" ++ ident(name);
         tests = tests ++ (if (tests.len == 0) "" else "\n            || ") ++ compare;
     }
-    return "/* The view model of a shown event whose view's model is a " ++ cName(S, T) ++ " (" ++ views ++
-        "),\n * or NULL for an event of a view with another view model or none, for another event and for\n" ++
-        " * NULL. */\n" ++
-        "static inline const " ++ P ++ " *$p_shown_as_" ++ cName(S, T) ++ "(const $p_event *event) {\n" ++
-        "    return event && event->shown\n" ++
+    const of = cName(S, T);
+    return "/* The view model of an open view whose model is a " ++ of ++ " (" ++ views ++
+        "),\n * or NULL for a view with another view model or none, and for NULL. */\n" ++
+        "static inline const " ++ P ++ " *$p_model_as_" ++ of ++ "(const $p_open_view *open) {\n" ++
+        "    return open\n" ++
         "        && (" ++ tests ++ ")\n" ++
-        "        ? (const " ++ P ++ " *)event->shown->view_model : NULL;\n}\n\n";
+        "        ? (const " ++ P ++ " *)open->view_model : NULL;\n}\n\n" ++
+        "/* The view model of the open view nearest the top of a shown event whose model is a " ++ of ++
+        ",\n * wherever it is in the stack, or NULL if none is open and for another event. */\n" ++
+        "static inline const " ++ P ++ " *$p_shown_as_" ++ of ++ "(const $p_event *event) {\n" ++
+        "    if (!event || !event->shown) return NULL;\n" ++
+        "    for (size_t i = event->shown->stack_len; i > 0; i--) {\n" ++
+        "        const " ++ P ++ " *model = $p_model_as_" ++ of ++ "(&event->shown->stack[i - 1]);\n" ++
+        "        if (model) return model;\n" ++
+        "    }\n" ++
+        "    return NULL;\n}\n\n";
 }
 
 /// What a `const void *` of `T` points to, for a note.
@@ -943,10 +983,19 @@ fn checkNames(comptime M: type, comptime types: Types) void {
     // The typed functions.
     for (d.views) |v| {
         const of = "the view " ++ @tagName(v.name);
-        if (pointer(S, v.view_model) != null) lower.add("shown_" ++ ident(@tagName(v.name)), of);
-        if (pointer(S, v.params) != null) lower.add("params_" ++ ident(@tagName(v.name)), of);
+        if (pointer(S, v.view_model) != null) {
+            lower.add("shown_" ++ ident(@tagName(v.name)), of);
+            lower.add("model_" ++ ident(@tagName(v.name)), of);
+        }
+        if (pointer(S, v.params) != null) {
+            lower.add("params_" ++ ident(@tagName(v.name)), of);
+            lower.add("view_params_" ++ ident(@tagName(v.name)), of);
+        }
     }
-    for (viewModelTypes(S, d)) |T| lower.add("shown_as_" ++ cName(S, T), "the view model type " ++ @typeName(T));
+    for (viewModelTypes(S, d)) |T| {
+        lower.add("shown_as_" ++ cName(S, T), "the view model type " ++ @typeName(T));
+        lower.add("model_as_" ++ cName(S, T), "the view model type " ++ @typeName(T));
+    }
     for (d.forms) |f| {
         const of = "the form " ++ @tagName(f.name);
         const form = ident(@tagName(f.name));
@@ -1076,18 +1125,28 @@ const fixed_types =
     \\    size_t fields_len; /* the length of `errors` and `hints` */
     \\} $p_form;
     \\
-    \\/* The top view changed, was shown again, or its data changed. Render
-    \\ * the view model ($p_shown_<View> reads it), enable exactly `actions`,
-    \\ * and pass `revision` back with each message. */
-    \\typedef struct $p_shown {
-    \\    uint64_t revision;
+    \\/* An open view of a shown event: which view, its kind, its params and its
+    \\ * view model, which $p_model_<View>, $p_model_as_<Type> and
+    \\ * $p_view_params_<View> read. */
+    \\typedef struct $p_open_view {
     \\    $p_view_id view_id;
     \\    $p_kind kind;
     \\    const void *params;
-    \\    const $p_view_id *stack; /* the open views, the top one last */
-    \\    size_t stack_len;
-    \\    const $p_error_info *error; /* the error that led to this view, or NULL */
     \\    const void *view_model;
+    \\} $p_open_view;
+    \\
+    \\/* A view opened or closed, was shown again, or the data of an open view
+    \\ * changed. `stack` holds an entry for each open view, the bottom one
+    \\ * first and the top one last, and is never empty: draw each from its
+    \\ * entry ($p_top gives the top one, $p_shown_<View> and $p_shown_as_<Type>
+    \\ * read a view model wherever it is in the stack), enable exactly
+    \\ * `actions`, those of the top view and the global ones, and pass
+    \\ * `revision` back with each message. */
+    \\typedef struct $p_shown {
+    \\    uint64_t revision;
+    \\    const $p_open_view *stack; /* the open views, the top one last */
+    \\    size_t stack_len;
+    \\    const $p_error_info *error; /* the error that led to the top view, or NULL */
     \\    const $p_form *form; /* the form of the top view, or NULL */
     \\    const $p_action_id *actions; /* the available actions */
     \\    size_t actions_len;
@@ -1296,9 +1355,10 @@ const fixed_functions =
     \\void $p_end_run($p_core *core, uint64_t run_id, const $p_op_error *error);
     \\
     \\/* Queries: answered by the core thread; not from inside a callback. */
-    \\/* A window of a long list of the view shown at `revision`, the caller's
-    \\ * until $p_release_window. NULL if the revision is stale, the view has no
-    \\ * such list, or it is called from inside a callback or before $p_start. */
+    \\/* A window of a long list of the views shown at `revision`, that of the open
+    \\ * view nearest the top that has it, the caller's until $p_release_window.
+    \\ * NULL if the revision is stale, no open view has such a list, or it is
+    \\ * called from inside a callback or before $p_start. */
     \\$p_window *$p_slice($p_core *core, uint64_t revision, $p_list_id list, uint32_t offset, uint32_t limit);
     \\
     \\/* Recording, for a bug report: the log of the session, lines of JSON
@@ -1324,10 +1384,10 @@ const fixed_functions =
 
 /// The names `fixed_types` and `fixed_functions` declare, without the prefix.
 const fixed_names = [_][]const u8{
-    "core",     "event_type", "kind",   "mode",            "error_info", "running",  "shown",
-    "message",  "rejected",   "failed", "failed_reason",   "event",      "op_error", "outcome",
-    "event_fn", "effect_fn",  "window", "rejected_reason", "form",       "effect",   "line_fn",
-    "run",      "run_fn",
+    "core",     "event_type", "kind",      "mode",            "error_info", "running",   "shown",
+    "message",  "rejected",   "failed",    "failed_reason",   "event",      "op_error",  "outcome",
+    "event_fn", "effect_fn",  "window",    "rejected_reason", "form",       "effect",    "line_fn",
+    "run",      "run_fn",     "open_view", "blocking",        "top",        "find_view",
 } ++ abi.function_names;
 
 const fixed_constants = [_][]const u8{

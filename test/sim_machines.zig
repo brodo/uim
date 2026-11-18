@@ -14,6 +14,11 @@ pub const FFields = struct {
 
 pub const Watched = struct {};
 
+/// What a view shows of the state.
+pub const Shows = struct {
+    ok: bool,
+};
+
 pub const Pick = struct {
     path: []const u8,
     deep: ?bool = null,
@@ -220,6 +225,7 @@ pub const plain = struct {
             .{
                 .name = .Home,
                 .kind = .main,
+                .view_model = Shows,
                 .actions = &.{
                     .{ .name = .open, .do = .to(.Dlg) },
                     .{ .name = .flip, .do = .to(.@"Op.Flip") },

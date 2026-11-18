@@ -60,7 +60,7 @@ test "a call of an operation that lists 200 effects runs through the runtime" {
     const rt = Rt.create(std.testing.allocator, .of(&core));
     defer rt.destroy();
     const shown = rt.start().shown;
-    try expectEqual(.Home, shown.view);
+    try expectEqual(.Home, shown.top().view);
     _ = rt.send(.r0, {}, shown.revision);
     const started = rt.takeStarted();
     try expectEqual(1, started.len);

@@ -19,7 +19,8 @@
 //!
 //! - generic ones that hold for every machine (`Simulator.generic`),
 //! - and the project's own, in `World.check`, which may read the live state
-//!   and compare the core with the fake world.
+//!   and compare the core with the fake world: the view model of every open
+//!   view, a view under another too.
 //!
 //! The values it sends are made from the machine's types: a payload is a
 //! value of the type of its action, the fields of an edit one of the type of
@@ -874,8 +875,10 @@ pub fn Simulation(comptime M: type) type {
             ///   change, with a notification or none, is a step, which a replay makes again, and
             ///   the invariants are checked after it. `random` is the step's own, not the
             ///   world's. Default: `.unchanged`.
-            /// - `check(sim, shown, problems) !void`: the project's invariants. `sim.quiet()` is
-            ///   true when no request is in flight.
+            /// - `check(sim, shown, problems) !void`: the project's invariants. `shown.stack` has
+            ///   an entry with the view model of each open view, so an invariant holds a view
+            ///   under another to the world as it holds the top one. `sim.quiet()` is true when
+            ///   no request is in flight.
             /// - `post(arena, comptime source, request: M.SourceRequestOf(source), random)
             ///   !?Posted`: what a run of the source that is on posts now, a notification of a
             ///   kind its source names or one of its tasks, or null for nothing. `random` is the
@@ -1250,8 +1253,9 @@ pub fn Simulation(comptime M: type) type {
                 if (comptime !has_forms) return null;
                 const ex = sim.explorer orelse return null;
                 const form = shown.form orelse return null;
-                if (form.valid or !unsentNeedsForm(ex, shown.view)) return null;
-                if (sim.invalid_edits[@backingInt(shown.view)] >= edit_tries) return null;
+                const view = shown.top().view;
+                if (form.valid or !unsentNeedsForm(ex, view)) return null;
+                if (sim.invalid_edits[@backingInt(view)] >= edit_tries) return null;
                 return form.form();
             }
 
@@ -1863,10 +1867,11 @@ pub fn Simulation(comptime M: type) type {
                 const text = switch (payload) {
                     inline else => |case| try show(a, case),
                 };
-                if (reason == null) sim.reach(.{ .action = .{ .view = shown.view, .action = action } });
+                const view = shown.top().view;
+                if (reason == null) sim.reach(.{ .action = .{ .view = view, .action = action } });
                 try sim.did(try a.print("send {t} {s}", .{ action, text }), ev, true);
                 if (reason) |why|
-                    return sim.violate("{t} was available in {t} but rejected: {s}", .{ action, shown.view, why });
+                    return sim.violate("{t} was available in {t} but rejected: {s}", .{ action, view, why });
                 return true;
             }
 
@@ -1886,7 +1891,7 @@ pub fn Simulation(comptime M: type) type {
                     inline else => |x| try show(a, x),
                 };
                 if (sim.explorer != null and sim.replaying == null and ev == .shown) if (ev.shown.form) |f| {
-                    const at = &sim.invalid_edits[@backingInt(ev.shown.view)];
+                    const at = &sim.invalid_edits[@backingInt(ev.shown.top().view)];
                     if (f.form() == form and !f.valid) at.* +|= 1;
                 };
                 try sim.did(try a.print("edit {t} {s}", .{ form, text }), ev, true);
@@ -1909,7 +1914,7 @@ pub fn Simulation(comptime M: type) type {
                     const same_view = ev.shown.revision == shown.revision;
                     const after = ev.shown.form;
                     try sim.did("misuse (unavailable): refused by its form", ev, true);
-                    const submits = findAction(shown.view, action).?.valid_form;
+                    const submits = findAction(shown.top().view, action).?.valid_form;
                     const before = shown.form orelse
                         return sim.violate("{t} has no form to refuse a submit", .{action});
                     if (!submits or before.valid)
@@ -2357,8 +2362,10 @@ pub fn Simulation(comptime M: type) type {
             /// Keeps the stack of `shown`, which the trace of a later rejection names.
             fn remember(sim: *Simulator, shown: *const Shown) Allocator.Error!void {
                 sim.last_stack.clearRetainingCapacity();
-                try sim.last_stack.appendSlice(sim.gpa, shown.stack);
-                for (shown.stack) |view| sim.reach(.{ .view = view });
+                for (shown.stack) |*open| {
+                    try sim.last_stack.append(sim.gpa, open.view);
+                    sim.reach(.{ .view = open.view });
+                }
                 if (has_forms) if (shown.form) |form| if (form.valid) sim.reach(.{ .valid = form.form() });
             }
 
@@ -2386,6 +2393,14 @@ pub fn Simulation(comptime M: type) type {
                 if (!one_main)
                     try problems.add("the stack must be one main view with others on top, but has {d} views", .{depth});
 
+                var entries = shown.stack.len == depth;
+                if (entries) for (shown.stack, 0..) |*open, i| {
+                    const frame = sim.rt.frameAt(i);
+                    entries = entries and open.view == frame.view and open.kind == viewOf(frame.view).kind and
+                        std.meta.activeTag(open.view_model) == frame.view and typed.eql(open.params, frame.params);
+                };
+                if (!entries) try problems.add("Shown.stack is not the open views, each with its params", .{});
+
                 const available = sim.rt.availableActions();
                 if (!std.mem.eql(M.Action, available, shown.actions))
                     try problems.add("Shown.actions differs from availableActions()", .{});
@@ -2403,16 +2418,16 @@ pub fn Simulation(comptime M: type) type {
                 }
                 if (shown.blocking()) |request| {
                     if (acts) try problems.add("actions are available while the machine waits for {t}", .{request.op});
-                } else if (shown.kind != .main and !leaves) {
+                } else if (shown.top().kind != .main and !leaves) {
                     const stuck = "{t} cannot be left: no available action goes back, home or to a main view";
-                    try problems.add(stuck, .{shown.view});
+                    try problems.add(stuck, .{view});
                 }
 
                 if (has_forms) {
-                    const has_form = viewOf(shown.view).form != null;
+                    const has_form = viewOf(view).form != null;
                     if (has_form != (shown.form != null))
-                        try problems.add("the event of {t} carries a form that is not the view's", .{shown.view});
-                    if (shown.form) |form| if (!form.valid) for (viewOf(shown.view).accepts) |info| {
+                        try problems.add("the event of {t} carries a form that is not the view's", .{view});
+                    if (shown.form) |form| if (!form.valid) for (viewOf(view).accepts) |info| {
                         const action: M.Action = @fromBackingInt(@intCast(info.def.action));
                         const invalid = "{t} is available though its form {t} is not valid";
                         if (info.def.valid_form and contains(shown.actions, action))

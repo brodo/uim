@@ -40,7 +40,8 @@ The API of each part is described at the top of its file and on its declarations
   `App.of(&impl)` for the hooks of an app core, each called with the types of the operation,
   view, list or form it is for, the hooks that only read on a `*const` app core, and what
   `validate` says of a form (`Checked(form)`), whose fields are each valid, quiet or in error
-  (`FieldState`)
+  (`FieldState`), and the `Shown` event, with an entry for each open view (`OpenView`), each
+  with the view model the app core built for it with that event
 - `src/typed.zig`: Copying, comparing, hashing and picking values of a machine's types
 - `src/form_store.zig`: `FormStore(M)`, the values of a machine's forms as an app core holds
   them, each form opened with the params of its view
@@ -58,13 +59,14 @@ The API of each part is described at the top of its file and on its declarations
 - `src/cabi.zig`: The C struct of a type, a tagged union's among them, and the copies between
   the two
 - `src/header.zig`, `src/gen_main.zig`: `uim-gen`, which writes the C header of a machine's ABI,
-  with its typed inline functions, its texts as string constants, the text of each case of
+  with its typed inline functions, which read a view model of a shown event by its view or its
+  type wherever the view is in the stack, or of one open view, its texts as string constants, the text of each case of
   an enum or a union that has one and the label of each field of a form that has them
 - `src/sim.zig`: `Simulation(M)`, the simulator, and `World.of(&impl)` for what a project
   tells it: its executor, which answers effects, typed per effect, the data of the errors an
   executor fails with, the values a user could pick where they go, changes from outside, with
   a notification for the core or none, what a run of a source posts
-  and its invariants. A world
+  and its invariants, which see the view model of every open view. A world
   that behaves at random is told its seed when a session starts. The time is the world's: it
   says what a run of an interval posts whose kind carries a `uim.Instant`. It reports now and
   then for a step a call has left, which must be refused as stale. It runs

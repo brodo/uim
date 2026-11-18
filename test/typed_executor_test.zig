@@ -186,9 +186,9 @@ const Recorder = struct {
         // The core is busy: the view comes again when the operation is done.
         if (shown.blocking() != null) return;
         const text = if (shown.@"error") |e|
-            r.gpa.print("{t}: {t}, {s}", .{ shown.view, e.name, e.cause })
+            r.gpa.print("{t}: {t}, {s}", .{ shown.top().view, e.name, e.cause })
         else
-            r.gpa.print("{t}", .{shown.view});
+            r.gpa.print("{t}", .{shown.top().view});
         r.mutex.lockUncancelable(r.io);
         r.shown.append(r.gpa, text catch @panic("out of memory")) catch @panic("out of memory");
         r.mutex.unlock(r.io);

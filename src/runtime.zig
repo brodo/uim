@@ -536,25 +536,73 @@ pub fn Runtime(comptime M: type) type {
             }
         };
 
-        /// The top view changed, was shown again, or its data changed. Render
-        /// `view_model` and enable exactly `actions`. `running` lists the
-        /// calls in flight, each with its progress and what it is doing, the
-        /// same for every view; `blocking` finds the one the machine waits for.
-        /// `revision` changes whenever the view stack changes; the shell
-        /// passes it back with `send`, `edit` and `slice`. `params` are those
-        /// of the open view, and `error` is the runtime's: neither is a copy.
-        /// `form` is the form of the top view, if it has one.
-        pub const Shown = struct {
+        /// An open view as a `Shown` event has it: which view, its kind, its
+        /// params and its view model, which the app core built for this
+        /// event. `params` are the runtime's, not a copy.
+        pub const OpenView = struct {
             view: M.View,
             kind: m.Kind,
             params: M.ViewParams,
-            stack: []const M.View,
-            @"error": ?ErrorInfo,
             view_model: M.ViewModel,
+
+            /// The view model, if the view is `of`.
+            pub fn modelOf(open: *const OpenView, comptime of: M.View) ?M.ViewModelOf(of) {
+                if (open.view != of) return null;
+                return @field(open.view_model, @tagName(of));
+            }
+
+            /// The params, if the view is `of`.
+            pub fn paramsOf(open: *const OpenView, comptime of: M.View) ?M.ViewParamsOf(of) {
+                if (open.view != of) return null;
+                return @field(open.params, @tagName(of));
+            }
+        };
+
+        /// A view opened or closed, was shown again, or the data of an open
+        /// view changed. `stack` is the open views, the bottom one first and
+        /// the top one last, never empty: render each from its entry, and
+        /// enable exactly `actions`, those of the top view and the global
+        /// ones. `running` lists the calls in flight, each with its progress
+        /// and what it is doing, the same for every view; `blocking` finds
+        /// the one the machine waits for. `revision` changes whenever the
+        /// view stack changes; the shell passes it back with `send`, `edit`
+        /// and `slice`. `error` is the runtime's, not a copy. `form` is the
+        /// form of the top view, if it has one.
+        pub const Shown = struct {
+            stack: []const OpenView,
+            @"error": ?ErrorInfo,
             form: ?Form,
             actions: []const M.Action,
             running: []const Entry,
             revision: u64,
+
+            /// The top view: the last entry of `stack`, which takes the input.
+            pub fn top(shown: *const Shown) *const OpenView {
+                return &shown.stack[shown.stack.len - 1];
+            }
+
+            /// The entry of `view`, wherever it is in the stack: the one
+            /// nearest the top if it is open more than once.
+            pub fn find(shown: *const Shown, view: M.View) ?*const OpenView {
+                var i = shown.stack.len;
+                while (i > 0) {
+                    i -= 1;
+                    if (shown.stack[i].view == view) return &shown.stack[i];
+                }
+                return null;
+            }
+
+            /// The view model of `view`, wherever it is in the stack, as
+            /// `find` finds its entry.
+            pub fn modelOf(shown: *const Shown, comptime view: M.View) ?M.ViewModelOf(view) {
+                return (shown.find(view) orelse return null).modelOf(view);
+            }
+
+            /// The params of `view`, wherever it is in the stack, as `find`
+            /// finds its entry.
+            pub fn paramsOf(shown: *const Shown, comptime view: M.View) ?M.ViewParamsOf(view) {
+                return (shown.find(view) orelse return null).paramsOf(view);
+            }
 
             /// The blocking call the machine waits for, if any: the entry
             /// of `running` whose mode is blocking.
@@ -676,7 +724,9 @@ pub fn Runtime(comptime M: type) type {
             ///   asked for an operation with a subject once `call.request` is made. It may be
             ///   left out if there is none.
             /// - `viewModel(arena, comptime view, params, running) M.ViewModelOf(view)`: what the
-            ///   shell renders. It may be left out if no view has a view model type.
+            ///   shell renders of an open view, asked for each open view, with its own params,
+            ///   whenever a `Shown` event is built. It may be left out if no view has a view
+            ///   model type.
             /// - `validate(arena, comptime form) Checked(form)`: the fields of the form as the
             ///   app core holds them, with an error and a hint per field and the fields that are
             ///   quiet, not valid with nothing to show yet. It may be left out if the machine has
@@ -1599,7 +1649,7 @@ pub fn Runtime(comptime M: type) type {
             return rt.after(rt.guard(rt.snapshot()));
         }
 
-        /// Shows the top view again.
+        /// Shows the open views again.
         pub fn refresh(rt: *Self) Event {
             rt.heard(.refresh);
             // A driver shows the view again for itself: no message names it.
@@ -1651,10 +1701,12 @@ pub fn Runtime(comptime M: type) type {
             return rt.after(.{ .rejected = rejected });
         }
 
-        /// The items of a window into a long list of the top view's view
-        /// model, allocated in `arena`, where the `slice` hook builds them.
-        /// Null if the request is stale, or if the top view declares no such
-        /// list or the app core has none.
+        /// The items of a window into a long list of the view model of an
+        /// open view, allocated in `arena`, where the `slice` hook builds
+        /// them with that view's params. A shell draws a view under another
+        /// from its entry too, so the list is that of the open view nearest
+        /// the top that declares it. Null if the request is stale, or if no
+        /// open view declares such a list or the app core has none.
         pub fn slice(
             rt: *Self,
             arena: Allocator,
@@ -1665,11 +1717,20 @@ pub fn Runtime(comptime M: type) type {
         ) ?[]const M.Item {
             if (revision != null and revision.? != rt.revision) return null;
             if (rt.status != .running) return null;
-            const frame = rt.top() orelse return null;
-            for (viewDef(frame.view).lists) |l| {
-                if (l == indexOf(list)) break;
-            } else return null;
+            const frame = rt.openWithList(list) orelse return null;
             return rt.app.vtable.slice(arena, rt.app.ptr, frame, list, offset, limit);
+        }
+
+        /// The open view nearest the top that declares `list`, whose list
+        /// `slice` reads, if any.
+        pub fn openWithList(rt: *const Self, list: M.List) ?Frame {
+            var i = rt.stack.items.len;
+            while (i > 0) {
+                i -= 1;
+                const open = rt.stack.items[i].frame;
+                if (std.mem.indexOfScalar(m.Index, viewDef(open.view).lists, indexOf(list)) != null) return open;
+            }
+            return null;
         }
 
         /// The calls that asked for an effect since the last call and still
@@ -2424,18 +2485,20 @@ pub fn Runtime(comptime M: type) type {
             try rt.leaveViewsThatLostTheirGround();
             _ = rt.shown_arena.reset(.retain_capacity);
             const a = rt.shown_arena.allocator();
-            const frame = rt.top().?;
             const running = rt.runningList(a);
-            const view_model = rt.app.vtable.viewModel(a, rt.app.ptr, frame, running);
+            // Every open view shows what the model says now: its view model is built with each event.
+            const stack = must(a.alloc(OpenView, rt.stack.items.len));
+            for (stack, rt.stack.items) |*open, fb| open.* = .{
+                .view = fb.frame.view,
+                .kind = viewDef(fb.frame.view).kind,
+                .params = fb.frame.params,
+                .view_model = rt.app.vtable.viewModel(a, rt.app.ptr, fb.frame, running),
+            };
             const entries = rt.entriesOf(a, running);
             const shown = must(a.create(Shown));
             shown.* = .{
-                .view = frame.view,
-                .kind = viewDef(frame.view).kind,
-                .params = frame.params,
-                .stack = rt.stackViews(a),
+                .stack = stack,
                 .@"error" = rt.err,
-                .view_model = view_model,
                 .form = if (rt.topForm()) |f| typed.clone(a, f.*) else null,
                 .actions = rt.available(a),
                 .running = entries,

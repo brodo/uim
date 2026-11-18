@@ -229,15 +229,16 @@ fn describe(w: *Io.Writer, event: *const abi.Event) Io.Writer.Error!void {
     switch (event.type) {
         .shown => {
             const shown = event.shown.?;
+            const top = shown.top();
             try s.objectField("view");
-            try s.write(g.machine.views[shown.view_id].name);
+            try s.write(g.machine.views[top.view_id].name);
             try s.objectField("kind");
-            try s.write(@tagName(shown.kind));
+            try s.write(@tagName(top.kind));
             try s.objectField("params");
-            try s.write(shown.params != null);
+            try s.write(top.params != null);
             try s.objectField("stack");
             try s.beginArray();
-            for (shown.stack[0..shown.stack_len]) |id| try s.write(g.machine.views[id].name);
+            for (shown.stack[0..shown.stack_len]) |open| try s.write(g.machine.views[open.view_id].name);
             try s.endArray();
             try s.objectField("error");
             if (shown.@"error") |e| {
@@ -249,7 +250,7 @@ fn describe(w: *Io.Writer, event: *const abi.Event) Io.Writer.Error!void {
                 try s.endObject();
             } else try s.write(null);
             try s.objectField("viewModel");
-            const model: *const Held(types.Model) = @ptrCast(@alignCast(shown.view_model.?));
+            const model: *const Held(types.Model) = @ptrCast(@alignCast(top.view_model.?));
             try s.beginObject();
             try s.objectField("last");
             try s.beginArray();
@@ -1425,19 +1426,23 @@ test "the event structs are laid out as C lays them out" {
     try expectEqual(4 * word, @sizeOf(abi.Event));
 
     try expectEqual(0, @offsetOf(abi.Shown, "revision"));
-    try expectEqual(8, @offsetOf(abi.Shown, "view_id"));
-    try expectEqual(12, @offsetOf(abi.Shown, "kind"));
-    try expectEqual(16, @offsetOf(abi.Shown, "params"));
-    try expectEqual(16 + word, @offsetOf(abi.Shown, "stack"));
-    try expectEqual(16 + 2 * word, @offsetOf(abi.Shown, "stack_len"));
-    try expectEqual(16 + 3 * word, @offsetOf(abi.Shown, "error"));
-    try expectEqual(16 + 4 * word, @offsetOf(abi.Shown, "view_model"));
-    try expectEqual(16 + 5 * word, @offsetOf(abi.Shown, "form"));
-    try expectEqual(16 + 6 * word, @offsetOf(abi.Shown, "actions"));
-    try expectEqual(16 + 7 * word, @offsetOf(abi.Shown, "actions_len"));
-    try expectEqual(16 + 8 * word, @offsetOf(abi.Shown, "running"));
-    try expectEqual(16 + 9 * word, @offsetOf(abi.Shown, "running_len"));
-    try expectEqual(16 + 10 * word, @sizeOf(abi.Shown));
+    try expectEqual(8, @offsetOf(abi.Shown, "stack"));
+    try expectEqual(8 + word, @offsetOf(abi.Shown, "stack_len"));
+    try expectEqual(8 + 2 * word, @offsetOf(abi.Shown, "error"));
+    try expectEqual(8 + 3 * word, @offsetOf(abi.Shown, "form"));
+    try expectEqual(8 + 4 * word, @offsetOf(abi.Shown, "actions"));
+    try expectEqual(8 + 5 * word, @offsetOf(abi.Shown, "actions_len"));
+    try expectEqual(8 + 6 * word, @offsetOf(abi.Shown, "running"));
+    try expectEqual(8 + 7 * word, @offsetOf(abi.Shown, "running_len"));
+    try expectEqual(8 + 8 * word, @sizeOf(abi.Shown));
+
+    try expectEqual(
+        .{ 0, 4, 8, 8 + word, 8 + 2 * word },
+        .{
+            @offsetOf(abi.OpenView, "view_id"),    @offsetOf(abi.OpenView, "kind"), @offsetOf(abi.OpenView, "params"),
+            @offsetOf(abi.OpenView, "view_model"), @sizeOf(abi.OpenView),
+        },
+    );
 
     try expectEqual(
         .{ 0, 4, 8, 16, 24, 24 + word, 24 + 2 * word, 24 + 3 * word, 24 + 4 * word },
@@ -1520,20 +1525,30 @@ fn inFlight(
     }, doing);
 }
 
+/// The view model of the top view.
 fn modelOf(shown: *const abi.Shown) *const Held(types.Model) {
-    return @ptrCast(@alignCast(shown.view_model.?));
+    return @ptrCast(@alignCast(shown.top().view_model.?));
 }
 
 test "a shown event as a struct: strings, arrays, and what can be absent" {
     const gpa = std.testing.allocator;
 
     const full: Rt.Shown = .{
-        .view = .Err,
-        .kind = .dialog,
-        .params = .{ .Err = {} },
-        .stack = &.{ .Home, .Err },
+        .stack = &.{
+            .{
+                .view = .Home,
+                .kind = .main,
+                .params = .{ .Home = {} },
+                .view_model = .{ .Home = .{ .last = &.{"under"}, .settled = 1, .progress = 0, .external = 0 } },
+            },
+            .{
+                .view = .Err,
+                .kind = .dialog,
+                .params = .{ .Err = {} },
+                .view_model = .{ .Err = .{ .last = &.{"a\"b"}, .settled = 3, .progress = 0, .external = 0 } },
+            },
+        },
         .@"error" = .{ .name = .@"Git.Failed", .cause = "exit 1" },
-        .view_model = .{ .Err = .{ .last = &.{"a\"b"}, .settled = 3, .progress = 0, .external = 0 } },
         .actions = &.{ .close, .save, .quit },
         .running = &.{
             inFlight(7, .@"Op.Save", .blocking, null, false, false, "Saving\u{2026}", null),
@@ -1550,14 +1565,20 @@ test "a shown event as a struct: strings, arrays, and what can be absent" {
     try expectEqual(null, event.failed);
     const shown = event.shown.?;
     try expectEqual(12, shown.revision);
-    try expectEqual(abi.Kind.dialog, shown.kind);
-    try expectEqual(@backingInt(g.View.Err), shown.view_id);
-    try expectEqual(null, shown.params); // a view without a params type
+    try expectEqual(2, shown.stack_len);
+    try expectEqual(&shown.stack[1], shown.top());
+    try expectEqual(abi.Kind.dialog, shown.top().kind);
+    try expectEqual(err_view, shown.top().view_id);
+    try expectEqual(null, shown.top().params); // a view without a params type
     try expectEqualStrings("a\"b", std.mem.span(uim.cabi.itemsOf(types.Model, "last", modelOf(shown))[0].?));
     try expectEqual(3, modelOf(shown).settled);
-    try expectEqual(2, shown.stack_len);
-    try expectEqual(home, shown.stack[0]);
-    try expectEqual(err_view, shown.stack[1]);
+    // The view under it, with its own model.
+    const under = shown.find(home).?;
+    try expectEqual(&shown.stack[0], under);
+    try expectEqual(abi.Kind.main, under.kind);
+    const under_model: *const Held(types.Model) = @ptrCast(@alignCast(under.view_model.?));
+    try expectEqualStrings("under", std.mem.span(uim.cabi.itemsOf(types.Model, "last", under_model)[0].?));
+    try expectEqual(1, under_model.settled);
     try expectEqual(@backingInt(g.Error.@"Git.Failed"), shown.@"error".?.error_id);
     try expectEqualStrings("exit 1", std.mem.span(shown.@"error".?.cause));
     try expectEqual(3, shown.actions_len);
@@ -1597,12 +1618,13 @@ test "a shown event as a struct: strings, arrays, and what can be absent" {
 
     // Now with everything absent or empty.
     const bare: Rt.Shown = .{
-        .view = .Home,
-        .kind = .menu,
-        .params = .{ .Home = {} },
-        .stack = &.{},
+        .stack = &.{.{
+            .view = .Home,
+            .kind = .menu,
+            .params = .{ .Home = {} },
+            .view_model = .{ .Home = .{ .last = &.{}, .settled = 0, .progress = 0, .external = 0 } },
+        }},
         .@"error" = null,
-        .view_model = .{ .Home = .{ .last = &.{}, .settled = 0, .progress = 0, .external = 0 } },
         .actions = &.{},
         .running = &.{},
         .revision = 13,
@@ -1612,12 +1634,13 @@ test "a shown event as a struct: strings, arrays, and what can be absent" {
     defer abi.releaseEvent(again);
     try expect(event != again);
     try expectEqual(null, again.shown.?.form);
-    try expectEqual(home, again.shown.?.view_id);
-    try expectEqual(abi.Kind.menu, again.shown.?.kind);
+    try expectEqual(home, again.shown.?.top().view_id);
+    try expectEqual(abi.Kind.menu, again.shown.?.top().kind);
+    try expectEqual(null, again.shown.?.find(err_view));
     try expectEqual(.{ null, 0 }, .{ modelOf(again.shown.?).last, modelOf(again.shown.?).last_len });
     try expectEqual(null, again.shown.?.@"error");
     try expectEqual(null, again.shown.?.blocking());
-    try expectEqual(.{ 0, 0, 0 }, .{ again.shown.?.stack_len, again.shown.?.actions_len, again.shown.?.running_len });
+    try expectEqual(.{ 1, 0, 0 }, .{ again.shown.?.stack_len, again.shown.?.actions_len, again.shown.?.running_len });
 }
 
 test "rejected, finished and failed events as structs" {
@@ -1646,18 +1669,21 @@ test "rejected, finished and failed events as structs" {
     try expectEqual(.{ null, null }, .{ failed.shown, failed.rejected });
 }
 
-const sample_shown: Rt.Shown = .{
+const sample_open: Rt.OpenView = .{
     .view = .Home,
     .kind = .main,
     .params = .{ .Home = {} },
-    .stack = &.{ .Home, .Home, .Home },
-    .@"error" = .{ .name = .@"Git.Failed", .cause = "because" },
     .view_model = .{ .Home = .{
         .last = &.{ "a line that is longer than the other strings", "another" },
         .settled = 2,
         .progress = 0,
         .external = 0,
     } },
+};
+
+const sample_shown: Rt.Shown = .{
+    .stack = &.{ sample_open, sample_open, sample_open },
+    .@"error" = .{ .name = .@"Git.Failed", .cause = "because" },
     .actions = &.{ .save, .load },
     .running = &.{
         inFlight(1, .@"Op.Save", .blocking, .Tick, false, false, "Saving", null),

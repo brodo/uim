@@ -97,7 +97,7 @@ the state of a recorded session (§5.2).
 1. The shell sends a user action: `send(action, payload)`.
 2. The runtime checks it (is the action available, does the payload match) and resolves the
    machine's targets. Most actions end at a view, and the runtime returns
-   `Shown(view, view_model, actions, …)`.
+   `Shown(stack, actions, …)`: an entry for each open view, with its view model.
 3. If the machine reaches an **operation**, the runtime makes a **call** of it, and the app core
    makes the call's **request** from the model once (`App.prepare`): what the call is to do, with
    every value it needs. `prepare` only reads: what the call changes when it starts, its first
@@ -161,7 +161,7 @@ posts with its id, `post(run, kind, data)` and `post_task(run, task)`: the runti
 message of a run that is off, and one of a kind or a task its source doesn't name. A kind no
 source posts comes with `notify(kind, data)`. The machine declares each kind and the type of
 its data; over the C ABI any other kind, and data that can't be read, is refused. The app core
-folds them in (`App.on_external`), and the runtime shows the top view again. **Background work
+folds them in (`App.on_external`), and the runtime shows the open views again. **Background work
 that needs IO**, such as a periodic sync, is a *task* (§7.1), which a source with an interval
 starts.
 
@@ -216,9 +216,16 @@ An app with several windows creates a core for each.
   - The app core owns a **model**. Machine conditions read `App.state()`, a projection of that
     model of the `state` type of the machine. Each view gets its own **view model**
     (`App.view_model`), so shells render data without computing anything. The machine names a
-    type for each view model, so the compiler checks what the app core builds. Each `Shown`
-    event also carries `actions`, the available actions, so shells enable controls without
-    evaluating any rules.
+    type for each view model, so the compiler checks what the app core builds. A `Shown` event
+    has an entry for each open view, the bottom one first and the top one last: the view, its
+    kind, its params and its view model, which the runtime asks the app core for with every
+    event, for each open view with its own params. A view under a dialog, a popover or a menu
+    stays on screen, and a shell draws it from its entry, so it shows what the model says now
+    ([ADR 0169](../../docs/adr/0169-a-shown-event-carries-the-model-of-every-open-view.md)). A
+    message costs a view model for each open view; a stack is a main view and the few views
+    over it. Each `Shown` event also carries `actions`, the available actions of the top view
+    and the global ones, so shells enable controls without evaluating any rules: a view under
+    another takes no input until what is over it closes.
 - The values of a form
   - Owner: core. The app core keeps them in a `uim.FormStore(M)`, which the library builds from
     the machine's forms. A form opens with the params of its view: `openFor(view, params)` sets
@@ -492,9 +499,12 @@ The invariants live in two places:
     in `Internal`. Every view other than a main view can be left. An effect in flight is held by
     an executor. No two writers of one subject hold its turn at once, a writer waits only behind
     a writer of its subject, and a call that only reads its subject never waits. Once every
-    executor has answered, nothing is running
+    executor has answered, nothing is running. The stack of a shown event is the open views,
+    each with its params and a view model of its view
 - The project's own
-  - Where: The project's simulation code (the `check` hook of its `World`)
+  - Where: The project's simulation code (the `check` hook of its `World`), which is handed the
+    shown event with an entry for every open view, so it holds a view under a dialog to the
+    world as it holds the top one
   - Examples: Conflicted notes exist only while signed in. With nothing in flight, the core's
     notes equal the server's
 
@@ -537,7 +547,8 @@ on, so a replay refuses a log of another machine and says where it takes another
   in the encoding `std.json.Stringify` gives the machine's Zig types (a case of a union is an
   object of one field named for it, a name of the machine a string, an absent value `null`),
   with its check: a hash of each part of what it led to, the event, the effects and the runs
-  of sources, 16 hex digits each.
+  of sources, 16 hex digits each. The event's hash takes in every entry of a shown event's
+  stack, so a message that changed only what a view under the top one shows differs in it.
 
   ```json
   {"machine":"5e0c7d2a91f3b4e8","settings":{"dir":"/tmp/app"}}
@@ -639,8 +650,12 @@ return values:
   releases it (§6.5), so the shell hands the event itself to its UI thread:
   `DispatchQueue.main.async` on macOS, `DispatcherQueue.TryEnqueue` in WinUI 3, `GLib.Idle.add`
   in GTK. The UI thread reads its C structs and releases it when it draws a newer one.
-- **Dropping events.** `Shown` events are complete snapshots, so a shell that falls behind may
-  drop, and release, all but the newest. It must not drop shell-effect requests.
+- **Dropping events.** `Shown` events are complete snapshots, of every open view, so a shell
+  that falls behind may drop, and release, all but the newest. It must not drop shell-effect
+  requests.
+- **Drawing an event.** A shell draws each open view from its entry, every time: a main view
+  under a dialog, a popover or a menu shows what its entry says, and keeps no model of an
+  earlier event.
 - **Stale messages.** A shell acts on the last `Shown` it rendered, and the core may be ahead of
   it. Every `Shown` carries a `revision` that changes whenever the view stack changes. The shell
   passes it back with `app_send`, `app_edit` and `app_slice`. A message sent for an older view
@@ -758,15 +773,21 @@ typedef struct app_event {
     const app_failed *failed;
 } app_event;
 
+// An open view: app_model_<View> reads `view_model` as its struct, app_view_params_<View>
+// `params`.
+typedef struct app_open_view {
+    app_view_id view_id;           // which view
+    app_kind kind;                 // APP_KIND_MAIN, _DIALOG, _FOLDOUT, _POPOVER, _MENU
+    const void *params;
+    const void *view_model;
+} app_open_view;
+
 typedef struct app_shown {
     uint64_t revision;
-    app_view_id view_id;           // which view; app_shown_<View> reads `view_model` as its struct
-    app_kind kind;                 // APP_KIND_MAIN, _DIALOG, _FOLDOUT, _POPOVER, _MENU
-    const void *params;            // app_params_<View> reads them
-    const app_view_id *stack;      // the open views, the top one last
-    size_t stack_len;
-    const app_error_info *error;   // {error_id, cause} of the error that led to this view, or NULL
-    const void *view_model;
+    const app_open_view *stack;    // an entry for each open view, the top one last; never empty.
+    size_t stack_len;              // app_top gives the top one; app_shown_<View> reads a view model
+                                   // and app_params_<View> params wherever the view is in the stack
+    const app_error_info *error;   // {error_id, cause} of the error that led to the top view, or NULL
     const app_form *form;          // the form of the top view, or NULL
     const app_action_id *actions;  // the available actions
     size_t actions_len;
@@ -877,9 +898,10 @@ void app_end_run(app_core *, uint64_t run_id, const app_op_error *error);
 
 // Queries: answered by the core thread from memory (never IO). Call from the UI thread, not from a callback.
 app_window *app_slice(app_core *, uint64_t revision, app_list_id list,  // a window of a long list of
-                      uint32_t offset, uint32_t limit);                 // the view shown at `revision`;
+                      uint32_t offset, uint32_t limit);                 // the open view nearest the top
+                                                                        // that has it at `revision`;
                                                                         // NULL if the revision is stale
-                                                                        // or the view has no such list
+                                                                        // or no open view has the list
 
 // Recording, for a bug report (§5.2). Before app_start, from the thread that calls it;
 // after it, and a second time, it is ignored. `on_line` is called on the core thread with
@@ -922,9 +944,14 @@ typedef struct app_NoteId app_NoteId;
 struct app_NoteId { const char *id; };
 …
 
-static inline const app_Menu *app_shown_NoteContextMenu(const app_event *event);  /* NULL for another view */
-static inline const app_Menu *app_shown_as_Menu(const app_event *event);  /* NULL for a view of another model */
+/* Of a shown event, wherever the view is in the stack: NULL if it is not open */
+static inline const app_Menu *app_shown_NoteContextMenu(const app_event *event);
+static inline const app_Menu *app_shown_as_Menu(const app_event *event);  /* the one nearest the top */
 static inline const app_NoteId *app_params_NoteContextMenu(const app_event *event);
+/* Of one open view: NULL for another view */
+static inline const app_Menu *app_model_NoteContextMenu(const app_open_view *open);
+static inline const app_Menu *app_model_as_Menu(const app_open_view *open);  /* NULL for another model */
+static inline const app_NoteId *app_view_params_NoteContextMenu(const app_open_view *open);
 static inline const app_RenameFields *app_form_RenameNote(const app_event *event);
 static inline const app_ClipboardText *app_effect_Clipboard_Copy(const app_effect *effect);
 static inline const app_Percent *app_progress_Notes_Download(const app_running *running);  /* NULL for another effect */
@@ -944,6 +971,8 @@ static inline void app_post_changed(app_core *, uint64_t run_id, const app_Noteb
 static inline void app_post_task_AutoSync(app_core *, uint64_t run_id);
 static inline const char *app_view_name(app_view_id id);   /* and one per kind of id, for logging */
 static inline const app_running *app_blocking(const app_event *event);  /* NULL if nothing blocks */
+static inline const app_open_view *app_top(const app_event *event);  /* the last entry of the stack */
+static inline const app_open_view *app_find_view(const app_event *event, app_view_id view);  /* or NULL */
 #define APP_TEXT_trash "Trash"                                   /* one per text of the machine */
 static inline const char *app_SortOrder_text(app_SortOrder value);  /* NULL for a value that is no case */
 ```
@@ -977,14 +1006,27 @@ static inline const char *app_SortOrder_text(app_SortOrder value);  /* NULL for 
 
   A shell doesn't cast one by an id. The header's typed functions read each as its struct, or
   `NULL` for a value of another view, form, effect, list or source: `app_shown_<View>`,
-  `app_shown_as_<Type>`, `app_params_<View>`, `app_form_<Form>`, `app_effect_<Effect>`,
+  `app_shown_as_<Type>`, `app_params_<View>`, `app_model_<View>`, `app_model_as_<Type>`,
+  `app_view_params_<View>`, `app_form_<Form>`, `app_effect_<Effect>`,
   `app_effect_subject`, `app_progress_<Effect>`, `app_progress_as_<Type>`,
   `app_items_<list>` and `app_run_<Source>`, the request of a run.
-  `app_shown_as_<Type>(event)`, one per type that a view names as its view model and that
-  passes something, reads the view model of a shown event of any view whose
-  model is of the type, and `NULL` for one of a view with another model or none: the header
-  lists the views, so a shell that draws every view of one type with one piece of code names
-  none of them, and a view the machine adds with the type is read without a change to the shell
+- **The open views.** The `stack` of a shown event has an entry for each open view, the bottom
+  one first and the top one last, each an `app_open_view` with its view's id, its kind, its
+  params and its view model
+  ([ADR 0169](../../docs/adr/0169-a-shown-event-carries-the-model-of-every-open-view.md)).
+  `app_top(event)` gives the top one, which takes the input; `app_find_view(event, view)` the
+  entry of a view wherever it is, the one nearest the top if the view is open twice.
+  `app_shown_<View>(event)` and `app_params_<View>(event)` read the view model and the params
+  of the view's entry wherever it is in the stack, `NULL` while it is not open, so a shell
+  that draws the main view under a popover reads its model from the same event as the
+  popover's. `app_model_<View>(open)` and `app_view_params_<View>(open)` read one entry,
+  `NULL` for an entry of another view.
+  `app_model_as_<Type>(open)`, one per type that a view names as its view model and that
+  passes something, reads the view model of an entry of any view whose model is of the type,
+  and `NULL` for one of a view with another model or none; `app_shown_as_<Type>(event)` reads
+  that of the entry nearest the top whose model is of the type. The header lists the views, so
+  a shell that draws every view of one type with one piece of code names none of them, and a
+  view the machine adds with the type is read without a change to the shell
   ([ADR 0130](../../docs/adr/0130-the-header-reads-a-view-model-by-its-type-too.md)).
   `app_blocking` finds
   the entry of a shown event's `running` that the machine waits for, or `NULL`. An entry's `doing` is what the app
@@ -1024,7 +1066,7 @@ static inline const char *app_SortOrder_text(app_SortOrder value);  /* NULL for 
   `app_action_id`, `app_form_id`, `app_notification_id`, `app_list_id`, `app_task_id` and
   `app_source_id`, and so do the enums of the machine's types. C++ refuses an id of another
   kind, Swift imports each as a type of its own, and a C compiler warns on a mix. An id out of
-  range refuses the message. Events carry ids too: the view, the stack and the actions of a
+  range refuses the message. Events carry ids too: the view of each entry of the stack and the actions of a
   shown event, its form, and the operation, the effect and the task of a call in flight; and a
   run its source. `app_<kind>_name(id)` names an id, for logging. A run's id is the runtime's,
   as a call's is, which `app_post`, `app_post_task` and `app_end_run` take.
@@ -1330,7 +1372,9 @@ It says what the machine does while its call runs, whatever steps the call takes
 - **Windows.** A virtualized list in the shell reads more of what the core already holds with
   `slice(list, offset, limit, revision)`, which returns the items in that window. That's a
   view-model call with no IO, like a form edit. A view declares its lists in `lists`, each with
-  the type of its items, and `slice` refuses a list the view shown doesn't declare.
+  the type of its items. `slice` reads the list of the open view nearest the top that declares
+  it, so a shell that draws a view under a dialog or a menu from its entry reads the rest of its
+  lists too, and it refuses a list no open view declares.
 - **Loading more.** When the shell scrolls near the end of what's loaded, it sends an action that
   is available while there is more to load. That runs an operation which loads the next page from
   the executor, with `offset` and `limit` in its request.

@@ -1130,11 +1130,20 @@ pub const view_models = struct {
                 .view_model = Named,
                 .actions = &.{
                     .{ .name = .open, .do = .to(.Bare) },
+                    .{ .name = .pop, .do = .to(.Pop) },
                 },
             },
             .{
                 .name = .Bare,
                 .kind = .dialog,
+                .actions = &.{
+                    .{ .name = .close, .do = .back },
+                },
+            },
+            .{
+                .name = .Pop,
+                .kind = .popover,
+                .view_model = Named,
                 .actions = &.{
                     .{ .name = .close, .do = .back },
                 },

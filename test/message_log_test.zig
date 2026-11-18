@@ -627,6 +627,36 @@ test "a log holds the step of each result and progress report, a replay is hande
     try std.testing.expectError(error.MissingField, read.replay(fresh.runtime));
 }
 
+test "the check of a message hashes every open view: one that differs only under the top one differs" {
+    const M = machines.plain.M;
+    const Rt = uim.Runtime(M);
+    const Log = uim.MessageLog(M);
+    const dialog: Rt.OpenView = .{
+        .view = .Dlg,
+        .kind = .dialog,
+        .params = .{ .Dlg = {} },
+        .view_model = .{ .Dlg = {} },
+    };
+    var shown: [2]Rt.Shown = undefined;
+    var checks: [2]Log.Check = undefined;
+    for (&shown, &checks, [_]bool{ true, false }) |*s, *check, ok| {
+        s.* = .{
+            .stack = &.{
+                .{ .view = .Home, .kind = .main, .params = .{ .Home = {} }, .view_model = .{ .Home = .{ .ok = ok } } },
+                dialog,
+            },
+            .@"error" = null,
+            .form = null,
+            .actions = &.{ .run, .close },
+            .running = &.{},
+            .revision = 2,
+        };
+        check.* = .of(.{ .event = .{ .shown = s }, .started = &.{}, .switched = &.{} });
+    }
+    try expectEqual(uim.message_log.Part.event, Log.Check.differs(checks[0], checks[1]).?);
+    try expectEqual(checks[0].effects, checks[1].effects);
+}
+
 test "text that is no log of the machine is not read" {
     const first = std.fmt.comptimePrint("{{\"machine\":\"{x:0>16}\",\"settings\":{{}}}}\n", .{Busy.M.digest});
     const check = ",\"check\":{\"event\":\"0000000000000000\",\"effects\":\"0000000000000000\"," ++

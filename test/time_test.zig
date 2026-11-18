@@ -148,7 +148,7 @@ const Timed = struct {
     pub fn check(t: *Timed, _: *const S.Simulator, shown: *const Rt.Shown, problems: *uim.sim.Problems) !void {
         if (t.asked != 0 and t.now != t.world_now)
             try problems.add("the time {d} is not the world's, {d}", .{ t.now, t.world_now });
-        if (shown.view_model.Home.now != t.now) try problems.add("Home shows another time", .{});
+        if (shown.top().view_model.Home.now != t.now) try problems.add("Home shows another time", .{});
     }
 
     const Make = struct {
@@ -161,7 +161,7 @@ const Timed = struct {
 /// The view model of the `shown` event `ev`.
 fn modelOf(ev: Rt.Event) !Model {
     if (ev != .shown) return error.NotShown;
-    return ev.shown.view_model.Home;
+    return ev.shown.top().view_model.Home;
 }
 
 /// What a host's callback saw, on its core thread.

@@ -41,6 +41,8 @@ fn Core(comptime M: type) type {
         bug: Bug,
         never_in_dialog: bool,
         always_ok: bool,
+        /// Home, under a dialog, shows `ok` on.
+        ok_under_a_dialog: bool = false,
         ok: bool = true,
         /// The values of the form F while a view of it is open.
         forms: uim.FormStore(M) = .init(gpa),
@@ -120,6 +122,18 @@ fn Core(comptime M: type) type {
             if (comptime is(op, "Op.Push")) c.progress += 1 + data.Push.percent;
         }
 
+        /// A view with a model shows whether `ok` holds.
+        pub fn viewModel(
+            c: *const Self,
+            _: Allocator,
+            comptime view: M.View,
+            _: M.ViewParamsOf(view),
+            _: []const Rt.Running,
+        ) M.ViewModelOf(view) {
+            if (comptime M.ViewModelOf(view) == void) return {};
+            return .{ .ok = c.ok };
+        }
+
         pub fn edit(c: *Self, comptime form: M.Form, fields: M.FieldsOf(form)) void {
             c.forms.edit(form, fields);
         }
@@ -192,8 +206,14 @@ fn Core(comptime M: type) type {
         }
 
         pub fn check(c: *Self, _: *const S.Simulator, shown: *const Rt.Shown, problems: *sim.Problems) !void {
-            if (c.never_in_dialog and shown.view == .Dlg) try problems.add("a dialog is open", .{});
+            if (c.never_in_dialog and shown.top().view == .Dlg) try problems.add("a dialog is open", .{});
             if (c.always_ok and !c.ok) try problems.add("ok is off", .{});
+            // What a view under the top one shows, from its entry.
+            const shows = comptime @hasField(M.ViewModel, "Home") and @FieldType(M.ViewModel, "Home") == machines.Shows;
+            if (comptime shows) if (c.ok_under_a_dialog) for (shown.stack[0 .. shown.stack.len - 1]) |*open| {
+                if (open.modelOf(.Home)) |home| if (!home.ok)
+                    try problems.add("Home shows ok off under {t}", .{shown.top().view});
+            };
         }
     };
 }
@@ -206,6 +226,7 @@ fn Maker(comptime M: type) type {
         bug: Bug = .none,
         never_in_dialog: bool = false,
         always_ok: bool = false,
+        ok_under_a_dialog: bool = false,
 
         pub fn make(mk: *const Self) !*Core(M) {
             const c = try gpa.create(Core(M));
@@ -216,6 +237,7 @@ fn Maker(comptime M: type) type {
                 .bug = mk.bug,
                 .never_in_dialog = mk.never_in_dialog,
                 .always_ok = mk.always_ok,
+                .ok_under_a_dialog = mk.ok_under_a_dialog,
             };
             c.runtime = S.Rt.create(gpa, .of(c));
             return c;
@@ -391,6 +413,15 @@ test "a project invariant about the view" {
     const v = try mk.find(30, 60);
     defer v.deinit();
     try expectEqualStrings("a dialog is open", v.problem);
+    try expectEqualStrings("send open {}", lastLine(v));
+}
+
+test "a project invariant about a view under the top one" {
+    // Op.Flip turns ok off in Home; the invariant reads Home's entry once a dialog is over it.
+    const mk: Maker(plain) = .{ .bug = .flips, .ok_under_a_dialog = true };
+    const v = try mk.find(30, 60);
+    defer v.deinit();
+    try expectEqualStrings("Home shows ok off under Dlg", v.problem);
     try expectEqualStrings("send open {}", lastLine(v));
 }
 
@@ -762,13 +793,13 @@ test "a type without a C layout runs on the runtime and in the simulator" {
     var tallies: Tallies = .{};
     const rt = Tallies.Rt.create(gpa, .of(&tallies));
     defer rt.destroy();
-    try expectEqual(0, rt.start().shown.view_model.Home.count);
+    try expectEqual(0, rt.start().shown.top().view_model.Home.count);
     try expect(rt.send(.bump, {}, null) == .shown);
     const started = rt.takeStarted();
     try expectEqual(1, started.len);
     const big: i128 = 1 << 100;
     const shown = rt.resolve(started[0].call.id, started[0].step, .{ .result = .{ .Bump = .{ .count = big } } });
-    try expectEqual(big, shown.shown.view_model.Home.count);
+    try expectEqual(big, shown.shown.top().view_model.Home.count);
 
     var again: Tallies = .{};
     const core = Tallies.Rt.create(gpa, .of(&again));
@@ -969,7 +1000,7 @@ const Locks = struct {
     }
 
     pub fn check(l: *Locks, _: *const S.Simulator, shown: *const Rt.Shown, _: *sim.Problems) !void {
-        l.seen.insert(shown.view);
+        l.seen.insert(shown.top().view);
     }
 
     const Make = struct {
@@ -1201,7 +1232,7 @@ const Dial = struct {
     }
 
     pub fn check(d: *Dial, _: *const S.Simulator, shown: *const Rt.Shown, _: *sim.Problems) !void {
-        if (shown.view == .Vault) d.opened.* = true;
+        if (shown.top().view == .Vault) d.opened.* = true;
     }
 
     const Make = struct {
@@ -1306,7 +1337,7 @@ const Prompted = struct {
     }
 
     pub fn check(p: *Prompted, _: *const S.Simulator, shown: *const Rt.Shown, _: *sim.Problems) !void {
-        p.seen.insert(shown.view);
+        p.seen.insert(shown.top().view);
     }
 
     const Make = struct {
@@ -1584,7 +1615,7 @@ const Lottery = struct {
     }
 
     pub fn check(l: *Lottery, _: *const S.Simulator, shown: *const Rt.Shown, _: *sim.Problems) !void {
-        l.seen.insert(shown.view);
+        l.seen.insert(shown.top().view);
     }
 
     const Make = struct {
@@ -1735,7 +1766,7 @@ const Signup = struct {
     }
 
     pub fn check(c: *Signup, _: *const S.Simulator, shown: *const Rt.Shown, _: *sim.Problems) !void {
-        c.seen.insert(shown.view);
+        c.seen.insert(shown.top().view);
     }
 
     const Make = struct {

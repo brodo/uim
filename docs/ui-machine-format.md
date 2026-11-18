@@ -390,8 +390,12 @@ another device.
 },
 ```
 
-The app core builds a view model for the top view, `view_model(view, params, running)`, and the
-shell renders it. `view_model` is its type, a struct like `params`; `NotesModel` is in the example of section
+The app core builds a view model for each open view, `view_model(view, params, running)`, with
+the view's own params, and the shell renders it. The runtime asks for every open view with each
+`Shown` event, so a view under a dialog, a popover or a menu, which stays on screen, shows what
+the model says now
+([ADR 0169](../../docs/adr/0169-a-shown-event-carries-the-model-of-every-open-view.md)).
+`view_model` is its type, a struct like `params`; `NotesModel` is in the example of section
 1.2. A view model carries only the first part of a long list; the shell reads the rest with
 `slice(list, offset, limit)`, which returns the items in that window. `lists` names those lists
 and gives the type of their items.
@@ -400,8 +404,10 @@ and gives the type of their items.
   that is called for one view, or one list of it, known at compile time (section 10). So Zig's
   compiler checks what the app core builds: a view model of another view, or items of another
   list, don't compile.
-- **Lists.** `slice` for a list that the top view doesn't name in `lists` returns nothing, as
-  does one the app core has no items for. The machine doesn't change.
+- **Lists.** `slice` reads the list of the open view nearest the top that names it in `lists`,
+  with that view's params: a view under a dialog or a menu is drawn from its entry, its lists
+  too. One that no open view names returns nothing, as does one the app core has no items for.
+  The machine doesn't change.
 - **One item type per name.** A list has the same item type in every view that names it
   (section 9).
 
@@ -1087,9 +1093,13 @@ compile error that names the hook and what it must take, such as
 
 These are the events the runtime produces, in the reference runtime's names:
 
-- `Shown(view, kind, params, stack, error, view_model, form, actions, running, revision)`:
-  The top view changed, was shown again, or its data changed. Render `view_model` (section 3.4)
-  and `form` (section 8), and enable exactly `actions`. `revision` changes whenever the view
+- `Shown(stack, error, form, actions, running, revision)`:
+  A view opened or closed, was shown again, or the data of an open view changed. `stack` has
+  an entry for each open view, the bottom one first and the top one last, never empty: its
+  view, its kind, its params and its view model (section 3.4). Render each from its entry and
+  `form` (section 8), and enable exactly `actions`: the form and the actions are the top
+  view's, and the global ones. `top()` is the last entry, `find(view)` and `modelOf(view)`
+  find a view's entry wherever it is in the stack. `revision` changes whenever the view
   stack changes. `running` lists every call in flight with its `mode`, `cancellable`,
   `cancelling`, its subject, the effect it waits for (none while it waits for a call of its
   subject), the data of that effect's latest progress report and `doing`, what it is doing in
@@ -1160,15 +1170,16 @@ of a notification an interval posts (section 7.3).
   kind its source names, and a task it starts. `end_run(run, error)` says that a run ended by
   itself, with its error or none.
 - `runs()` lists the runs that are on.
-- `refresh()` shows the top view again.
+- `refresh()` shows the open views again.
 - `available_actions()` and `is_available(action)` report what can be done in the top view.
 - `start_task(name)` starts a background task no source starts.
 - `progress(request_id, step, data)` reports progress for the effect at `step` of a call, the
   step it waits at. Data of another effect is refused (section 5).
 - `cancel(request_id)` marks a cancellable call as cancelling and shows the top view again;
   the host then tells the executor of its effect in flight, whatever step it is at.
-- `slice(list, offset, limit, revision)` returns the items of a window of a long list in the top
-  view's view model (section 3.4), or nothing if it is stale. A list the view doesn't declare, or
+- `slice(list, offset, limit, revision)` returns the items of a window of a long list in the view
+  model of the open view nearest the top that declares it (section 3.4), or nothing if it is
+  stale. A list no open view declares, or
   the app core has no items for, returns nothing too: the shell may ask by a name that is out of
   date. It is a view-model call, so it does no IO and the machine doesn't change state.
 - `recorder`, if a driver sets one, is told each message with its data and its time before the
@@ -1290,7 +1301,7 @@ The hooks:
   that are quiet
 - `on_refused(form)`
 - `apply_error(op, call, error)`
-- `view_model(view, params, running)`
+- `view_model(view, params, running)`: asked for each open view with each `Shown` event
 - `on_open(view, params)`
 - `on_close(view, params)`
 - `on_external(kind, data)`: a notification, with `notify` or from a run

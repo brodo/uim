@@ -300,7 +300,7 @@ test "a call keeps a value between its steps, which goes with the call" {
     try expectEqual(.@"Disk.Seal", ev.blocking().?.effect.?);
     _ = s.ok(1, .{ .@"Disk.Seal" = .{ .id = "s1" } });
     ev = try shown(s.ok(1, .{ .@"Disk.Scan" = .{ .files = 2 } }));
-    try expectEqual(.Home, ev.view);
+    try expectEqual(.Home, ev.top().view);
     // Failed: the error of the seal, kept with a cause copied with `keep`, fails the save after the count.
     _ = s.rt.send(.save, .{}, null);
     _ = s.ok(2, .{ .@"Disk.Clear" = {} });
@@ -370,7 +370,7 @@ test "a call asks for one effect at a time, in the order the app core says" {
     ev = try shown(s.ok(1, .{ .@"Disk.Scan" = .{ .files = 2 } }));
     // The operation has the one outcome of its last step: done, and then its `then`.
     try expectEqual(0, ev.running.len);
-    try expectEqual(.Home, ev.view);
+    try expectEqual(.Home, ev.top().view);
     try expectEqual(null, ev.@"error");
     try expectEqual(0, s.asked().len);
     try expectEqualStrings("s1", s.core.sealed);
@@ -393,7 +393,7 @@ test "a failed step is handed to step, which goes on and fails the operation aft
     try expectStrings(&.{"1 Disk.Scan"}, s.asked());
     try expectEqual(.@"Disk.Scan", ev.blocking().?.effect.?);
     ev = try shown(s.ok(1, .{ .@"Disk.Scan" = .{ .files = 1 } }));
-    try expectEqual(.Err, ev.view);
+    try expectEqual(.Err, ev.top().view);
     try expectEqual(.@"Disk.Clash", ev.@"error".?.name);
     try expectEqualStrings("a.txt", ev.@"error".?.cause);
     try expectEqual(1, s.core.files);
@@ -486,7 +486,7 @@ test "cancelling tells the effect in flight, and step says what is left to do" {
     try expectEqual(null, ev.running[0].progress); // that of the effect in flight
     ev = try shown(s.ok(1, .{ .@"Disk.Scan" = .{ .files = 4 } }));
     try expectEqual(0, ev.running.len);
-    try expectEqual(.Home, ev.view); // a concurrent call never navigates
+    try expectEqual(.Home, ev.top().view); // a concurrent call never navigates
     try expectEqual(4, s.core.files);
     try expectStrings(&.{ "Op.Pull first", "Op.Pull Net.Fetch Cancelled", "Op.Pull Disk.Scan" }, s.core.log.items);
 
