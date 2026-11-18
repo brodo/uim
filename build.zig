@@ -157,6 +157,16 @@ pub fn build(b: *std.Build) void {
                 "so it is a []const u8 or a ?[]const u8",
         },
         .{
+            .name = "shown_as_one_c_name",
+            .@"error" = "error: the view as_Model and the view model type shown_as_one_c_name.Model " ++
+                "both make the C name <prefix>_shown_as_Model",
+        },
+        .{
+            .name = "way_sets_unknown_param",
+            .@"error" = "error: routes.Export.Route.otherwise: no view and no operation declares " ++
+                "the param \"format\"",
+        },
+        .{
             .name = "reads_without_subject",
             .@"error" = "error: operations.Op.Look: it reads its subject, but has none: " ++
                 "set \"subject\", or leave out \"reads\"",
