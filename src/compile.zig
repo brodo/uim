@@ -30,6 +30,7 @@
 //!   `labelOf(form, field)`, the label its fields type declares for a field;
 //!   `NotesOf(form)`, a text per field, and `FlagsOf(form)`, a flag per field
 //! - `machine`, the tables (machine.zig), with the actions each view accepts
+//! - `digest`, a hash of the machine's names, types and tables (digest.zig)
 //! - `Condition`, the conditions, `Variable`, the variables they read, and
 //!   `ValueOf(variable)`, the type of a variable's value
 //! - `conditions`, which calls the condition a place names with the
@@ -440,6 +441,10 @@ pub fn Compiled(comptime d: def.Machine) type {
 
         /// The tables. A machine with a problem has none: it doesn't compile.
         pub const machine: m.Tables = if (problem) |p| @compileError(p) else tables;
+
+        /// A hash of the machine's names, types and tables, made when it is
+        /// compiled (digest.zig): a log names the machine it was recorded on by it.
+        pub const digest: u64 = @import("digest.zig").of(@This());
 
         /// What is wrong with the machine (check.zig), or null.
         pub const problem: ?[]const u8 = blk: {

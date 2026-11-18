@@ -11,7 +11,8 @@
 //! is told each case of a route and each error route taken, each call that
 //! ended without an error, and each run turned on and off. A driver that
 //! records a session sets `recorder`, which is told each message the runtime
-//! receives, with its data (`message_log.zig` keeps them and replays them).
+//! receives, with its data, and what it led to (`message_log.zig` writes them
+//! and replays them).
 //!
 //! After each message the runtime turns the runs of the sources on and off:
 //! while a view is open, a source whose condition holds is on once per
@@ -1121,14 +1122,26 @@ pub fn Runtime(comptime M: type) type {
             refuse: Rejected,
         };
 
-        /// What the runtime tells of each message it receives, before it
-        /// handles it, refused ones too: a log records them
-        /// (`message_log.zig`). The data of `input` is the driver's and
-        /// valid only during `heard`, which copies what it keeps and must
-        /// not call the runtime.
+        /// What the runtime tells of each message it receives, refused ones
+        /// too: `heard` before it handles it, and `led` with what it led to
+        /// once it is handled; a log records them (`message_log.zig`). The
+        /// data of `input` is the driver's and valid until `led` returns,
+        /// and what `led` is handed until it returns. Neither copies what it
+        /// keeps or calls the runtime.
         pub const Recorder = struct {
             ptr: *anyopaque,
             heard: *const fn (ptr: *anyopaque, input: Input) void,
+            led: *const fn (ptr: *anyopaque, led: Led) void,
+        };
+
+        /// What a message led to, as a recorder is told: the event the
+        /// message function returns, the calls that asked for an effect in
+        /// it, as `takeStarted` hands them out after it, and the runs of the
+        /// sources it turned on and off, as `takeSources` does.
+        pub const Led = struct {
+            event: Event,
+            started: []const *const Request,
+            switched: []const Switched,
         };
 
         gpa: Allocator,
@@ -1181,10 +1194,14 @@ pub fn Runtime(comptime M: type) type {
         /// takes, each call that ends without an error, and each run of a
         /// source turned on and off. A host and the C ABI set none.
         probe: ?Probe = null,
-        /// Told each message the runtime receives, with its data. A host
-        /// sets none; a driver that records a session does, and so does
-        /// the C ABI, which records once the shell asks it to.
+        /// Told each message the runtime receives, with its data, and what
+        /// it led to. A host sets none; a driver that records a session
+        /// does, and so does the C ABI when the shell asks it to.
         recorder: ?Recorder = null,
+        /// Where `started` and `switched` stood when the recorder heard the
+        /// message at hand, which it is told what it led to after; null
+        /// between two messages and without a recorder.
+        heard_at: ?struct { started: usize, switched: usize } = null,
         /// The runs of the sources that are on, in the order they were
         /// turned on.
         runs: std.ArrayList(*RunBox) = .empty,
@@ -1634,15 +1651,22 @@ pub fn Runtime(comptime M: type) type {
         /// one after. The driver runs `effect` of each and reports back with
         /// `resolve`. A call a newer one already replaced isn't included.
         pub fn takeStarted(rt: *Self) []const *const Request {
+            const out = rt.startedSince(0);
+            rt.started.clearRetainingCapacity();
+            return out;
+        }
+
+        /// The calls of `started` from `from` on that still wait for an
+        /// effect, each once, in `scratch`.
+        fn startedSince(rt: *Self, from: usize) []const *const Request {
             var out: std.ArrayList(*const Request) = .empty;
-            for (rt.started.items) |id| {
+            for (rt.started.items[from..]) |id| {
                 const r = rt.find(id) orelse continue;
                 if (r.effect == null) continue;
                 for (out.items) |seen| {
                     if (seen == r) break;
                 } else must(out.append(rt.scratch.allocator(), r));
             }
-            rt.started.clearRetainingCapacity();
             return out.items;
         }
 
@@ -1690,8 +1714,22 @@ pub fn Runtime(comptime M: type) type {
         // ---- message handling ----
 
         /// Tells the recorder, if one is set, of a message the runtime received.
-        fn heard(rt: *const Self, input: Input) void {
-            if (rt.recorder) |r| r.heard(r.ptr, input);
+        fn heard(rt: *Self, input: Input) void {
+            const r = rt.recorder orelse return;
+            rt.heard_at = .{ .started = rt.started.items.len, .switched = rt.switched.items.len };
+            r.heard(r.ptr, input);
+        }
+
+        /// Tells the recorder, if it heard the message, what the message led to.
+        fn led(rt: *Self, ev: Event) void {
+            const r = rt.recorder orelse return;
+            const at = rt.heard_at orelse return;
+            rt.heard_at = null;
+            r.led(r.ptr, .{
+                .event = ev,
+                .started = rt.startedSince(at.started),
+                .switched = if (comptime has_sources) rt.switched.items[at.switched..] else &.{},
+            });
         }
 
         /// What a message returns without doing anything, or null while the
@@ -1712,6 +1750,7 @@ pub fn Runtime(comptime M: type) type {
         /// its event is returned as it is.
         fn after(rt: *Self, ev: Event) Event {
             rt.updateSources();
+            rt.led(ev);
             return ev;
         }
 

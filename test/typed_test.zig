@@ -379,7 +379,6 @@ test "the header lays out every struct as Zig does" {
     try expectSameLayout(abi.Form, h.t_form);
     try expectSameLayout(abi.Effect, h.t_effect);
     try expectSameLayout(abi.Window, h.t_window);
-    try expectSameLayout(abi.Log, h.t_log);
     // An id and an enum are C enums as wide as the uint32_t the core writes.
     const ids = .{
         h.t_view_id, h.t_op_id,   h.t_effect_id, h.t_error_id, h.t_action_id,
@@ -1639,6 +1638,73 @@ test "a shell effect fails as Internal when the shell passed no effect callback"
             "error=Internal:no executor and no shell runs this effect model=null",
         try log.next(),
     );
+}
+
+/// The log a shell that records appends to: each line it is handed, and a newline.
+const Appended = struct {
+    gpa: Allocator,
+    io: Io,
+    mutex: Io.Mutex = .init,
+    text: std.ArrayList(u8) = .empty,
+
+    fn onLine(ctx: ?*anyopaque, line: [*c]const u8, len: usize) callconv(.c) void {
+        const a: *Appended = @ptrCast(@alignCast(ctx.?));
+        a.mutex.lockUncancelable(a.io);
+        defer a.mutex.unlock(a.io);
+        // The line ends with a zero byte.
+        if (line[len] != 0) @panic("a line without its zero byte");
+        a.text.appendSlice(a.gpa, line[0..len]) catch @panic("out of memory");
+        a.text.append(a.gpa, '\n') catch @panic("out of memory");
+    }
+};
+
+test "a session through the C header is recorded a line at a time, with the settings, and replays" {
+    const gpa = std.testing.allocator;
+    var log: Log = .{ .gpa = gpa, .io = std.testing.io };
+    defer log.deinit();
+    var appended: Appended = .{ .gpa = gpa, .io = std.testing.io };
+    defer appended.text.deinit(gpa);
+    const setup: h.t_settings = .{ .label = "recorded \"here\"", .has_limit = 1, .limit = 9 };
+    const core = h.t_create(&setup).?;
+    h.t_record(core, Appended.onLine, &appended);
+    h.t_start(core, Log.onEvent, Log.onEffect, null, &log);
+    try expectEqualStrings("shown Home revision=1 blocking=- params=NULL model=null", try log.next());
+    // A float without a JSON number is in the log as a string: a NaN of any bits as "NaN".
+    var pick: h.t_Pick = std.mem.zeroes(h.t_Pick);
+    pick.count = 1;
+    pick.has_ratio = 1;
+    pick.ratio = -std.math.nan(f64);
+    pick.has_where = 1;
+    pick.where = .{ .x = 1, .has_label = 1, .label = "there" };
+    h.t_send_pick(core, 1, &pick);
+    _ = try log.next();
+    _ = try log.next();
+    h.t_destroy(core);
+
+    const written = appended.text.items;
+    var lines = std.mem.splitScalar(u8, written, '\n');
+    const first = try std.fmt.allocPrint(gpa, "{{\"machine\":\"{x:0>16}\",\"settings\":" ++
+        "{{\"label\":\"recorded \\\"here\\\"\",\"limit\":9}}}}", .{g.digest});
+    defer gpa.free(first);
+    try expectEqualStrings(first, lines.next().?);
+    try expect(std.mem.indexOf(u8, written, "\"ratio\":\"NaN\"") != null);
+    try expectEqual(3, std.mem.count(u8, written, "\n"));
+
+    // The settings read back from the first line, as the shell created the core with them.
+    var read = try uim.MessageLog(g).Reader.init(gpa, written);
+    defer read.deinit();
+    try expectEqualStrings("recorded \"here\"", read.settings.?.label);
+    try expectEqual(9, read.settings.?.limit);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var fresh: Core = .{ .arena = arena.allocator(), .forms = .init(gpa) };
+    defer fresh.forms.deinit();
+    const rt = Rt.create(gpa, .of(&fresh));
+    defer rt.destroy();
+    const last = (try read.replay(rt)).?;
+    try expectEqual(null, last.differs);
+    try expectEqual(1, last.index);
+    try expect(std.math.isNan(last.input.send.payload.Pick.ratio.?));
 }
 
 test "a core is not created without its settings, or with settings it can't read" {

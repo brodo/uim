@@ -310,8 +310,9 @@ fn runOf(switched: []const Rt.Switched, source: M.Source) !u64 {
 test "the log holds the time as what was posted, so a replay words what the session worded" {
     const t = Timed.create();
     defer t.destroy();
-    var log: Log = .init(gpa);
-    defer log.deinit();
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var log: Log = .init(&out.writer, {});
     const rt = t.runtime;
     rt.recorder = log.recorder();
     try expectEqualStrings("no time yet", (try modelOf(rt.start())).worded);
@@ -321,24 +322,32 @@ test "the log holds the time as what was posted, so a replay words what the sess
     const worded = try modelOf(rt.post(clock, .{ .tick = .{ .milliseconds = 1_767_225_540_000 } }));
     try expectEqualStrings("minute 29453759", worded.worded);
 
-    const text = try std.fmt.allocPrint(gpa, "{f}", .{log});
-    defer gpa.free(text);
-    try expect(std.mem.indexOf(u8, text, "{\"post\":{\"run\":1,\"notification\":{\"tick\":" ++
-        "{\"milliseconds\":1767225540000}}}}") != null);
-    var read = try Log.read(gpa, text);
+    const text = out.written();
+    try expect(std.mem.indexOf(u8, text, "{\"message\":{\"post\":{\"run\":1,\"notification\":{\"tick\":" ++
+        "{\"milliseconds\":1767225540000}}}},\"check\":") != null);
+    var read = try Log.Reader.init(gpa, text);
     defer read.deinit();
     const fresh = Timed.create();
     defer fresh.destroy();
-    const last = try modelOf(read.replay(fresh.runtime).?);
+    const replayed = (try read.replay(fresh.runtime)).?;
+    try expectEqual(null, replayed.differs);
+    const last = try modelOf(replayed.event);
     try expectEqualStrings(worded.worded, last.worded);
     try expectEqual(worded.now, last.now);
 }
 
 test "a log refuses a line with a time beside its message, as it refuses any member it doesn't know" {
-    const at = "{\"inputs\":[\n{\"at\":1767225600000,\"start\":{}}\n]}\n";
-    try std.testing.expectError(error.UnexpectedToken, Log.read(gpa, at));
-    const other = "{\"inputs\":[\n{\"start\":{},\"by\":\"me\"}\n]}\n";
-    try std.testing.expectError(error.UnexpectedToken, Log.read(gpa, other));
+    const first = std.fmt.comptimePrint("{{\"machine\":\"{x:0>16}\",\"settings\":{{}}}}\n", .{M.digest});
+    const check = "\"check\":{\"event\":\"0000000000000000\",\"effects\":\"0000000000000000\"," ++
+        "\"sources\":\"0000000000000000\"}";
+    inline for ([_]struct { []const u8, anyerror }{
+        .{ "{\"message\":{\"start\":{}}," ++ check ++ ",\"at\":1767225600000}\n", error.UnknownField },
+        .{ "{\"message\":{\"start\":{},\"by\":\"me\"}," ++ check ++ "}\n", error.UnexpectedToken },
+    }) |case| {
+        var read = try Log.Reader.init(gpa, first ++ case[0]);
+        defer read.deinit();
+        try std.testing.expectError(case[1], read.next());
+    }
 }
 
 test "an exploration's world gives the time a run of the clock posts; an interval of nothing posts by itself" {

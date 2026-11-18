@@ -1,6 +1,7 @@
 //! Recording the messages of a session and replaying them: a fresh core that
 //! is handed the log of a session reaches the state of the recorded one and
-//! shows the same view, whatever drove the session.
+//! shows the same view, whatever drove the session, and a replay that takes
+//! another course says at which message, and in what.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -138,27 +139,52 @@ const Busy = struct {
     }
 };
 
-/// The log as its text, in `gpa`.
-fn textOf(log: anytype) []const u8 {
-    return must(std.fmt.allocPrint(gpa, "{f}", .{log}));
+/// A log written into memory, as a driver that wants it there records one:
+/// its first line is written as it is made, and a line for each message.
+fn Recorded(comptime M: type) type {
+    return struct {
+        const Self = @This();
+        out: std.Io.Writer.Allocating,
+        log: uim.MessageLog(M),
+
+        /// A log for `rt`, set as its recorder.
+        fn create(rt: *uim.Runtime(M)) *Self {
+            const r = must(gpa.create(Self));
+            r.out = .init(gpa);
+            r.log = .init(&r.out.writer, {});
+            rt.recorder = r.log.recorder();
+            return r;
+        }
+
+        fn destroy(r: *Self) void {
+            r.out.deinit();
+            gpa.destroy(r);
+        }
+
+        /// The text so far, valid until the next message.
+        fn text(r: *Self) []const u8 {
+            return r.out.written();
+        }
+    };
 }
 
-/// The text of the log of `original`, read back and replayed on a fresh core
-/// that records again: it receives the same messages, and reaches the same
-/// state and view. Returns the fresh core.
+/// The text of a log, read back and replayed on a fresh core that records
+/// again: every check holds, and it writes the same log, so it receives the
+/// same messages and they lead to the same. Returns the fresh core.
 fn replayed(text: []const u8) !*Busy {
-    var read = try Busy.Log.read(gpa, text);
+    var read = try Busy.Log.Reader.init(gpa, text);
     defer read.deinit();
     const copy = Busy.create();
     errdefer copy.destroy();
-    var again: Busy.Log = .init(gpa);
-    defer again.deinit();
-    copy.runtime.recorder = again.recorder();
-    _ = read.replay(copy.runtime);
+    const again = Recorded(Busy.M).create(copy.runtime);
+    defer again.destroy();
+    var replay = try read.replaying(copy.runtime);
+    while (try replay.next()) |r| if (r.differs) |part| {
+        std.debug.print("message {d} differs in its {t}: {s}\n", .{ r.index, part, r.text });
+        return error.TestUnexpectedDifference;
+    };
     copy.runtime.recorder = null;
-    const text_again = textOf(again);
-    defer gpa.free(text_again);
-    try expectEqualStrings(text, text_again);
+    try expectEqualStrings(text, again.text());
     return copy;
 }
 
@@ -178,24 +204,76 @@ fn expectSame(a: *Busy, b: *Busy) !void {
     }
 }
 
+/// Does `text` hold `line`?
+fn expectHolds(text: []const u8, line: []const u8) !void {
+    if (std.mem.indexOf(u8, text, line) == null) {
+        std.debug.print("{s}\ndoes not hold\n{s}\n", .{ text, line });
+        return error.TestExpectedLine;
+    }
+}
+
+/// The line of a message as a log writes it, up to its check.
+fn message(comptime input: []const u8) []const u8 {
+    return "{\"message\":" ++ input ++ ",\"check\":{\"event\":\"";
+}
+
+/// A session of `busy` driven by hand, with a message of each kind a driver
+/// sends by hand, refused ones among them, and the log it wrote.
+const Session = struct {
+    original: *Busy,
+    recorded: *Recorded(Busy.M),
+
+    fn run() Session {
+        const original = Busy.create();
+        const recorded = Recorded(Busy.M).create(original.runtime);
+        const rt = original.runtime;
+        // Before the session starts: refused, and recorded.
+        _ = rt.send(.open, {}, null);
+        const home = rt.start().shown.revision;
+        _ = rt.send(.slow, {}, home);
+        const slow = rt.takeStarted()[0].call.id;
+        _ = rt.cancel(slow);
+        const why: machines.Why = .{ .why = "slow", .again = &.{ .why = "still" } };
+        _ = rt.resolve(slow, .{ .failure = .of(Busy.M.Failure{ .@"E.Slow" = why }, "timed out") });
+        const ask = rt.send(.ask, {}, rt.refresh().shown.revision).shown.revision;
+        _ = rt.refuse(.{ .message = .{ .edit = .F }, .reason = .unreadable, .detail = "F.title is NULL" });
+        _ = rt.edit(.{ .F = .{ .title = "x" } }, ask);
+        // Stale: refused, and recorded.
+        _ = rt.send(.submit, {}, home);
+        _ = rt.send(.submit, {}, ask);
+        _ = rt.resolve(rt.takeStarted()[0].call.id, .{ .result = .Run });
+        _ = rt.notify(.{ .watcher = .{} });
+        _ = rt.startTask(.Tick);
+        _ = rt.resolve(rt.takeStarted()[0].call.id, .{ .failure = .of(.Sometimes, "") });
+        const last = rt.refresh().shown.revision;
+        _ = rt.send(.pick, .{ .path = "a.txt", .figure = .{ .around = &.{ .mark = .b } } }, last);
+        rt.recorder = null;
+        return .{ .original = original, .recorded = recorded };
+    }
+
+    fn deinit(s: Session) void {
+        s.recorded.destroy();
+        s.original.destroy();
+    }
+};
+
 test "a replayed session of every kind of message reaches the state and the view of the recorded one" {
     const Kind = std.meta.Tag(Busy.Log.Input);
     var kinds: std.EnumSet(Kind) = .empty;
     for (0..8) |seed| {
         const original = Busy.create();
         defer original.destroy();
-        var log: Busy.Log = .init(gpa);
-        defer log.deinit();
-        original.runtime.recorder = log.recorder();
+        const recorded = Recorded(Busy.M).create(original.runtime);
+        defer recorded.destroy();
         var s: Busy.S.Simulator = .init(gpa, original.runtime, original.world, seed, .{});
         defer s.deinit();
         try expect(try s.run(300) == null);
         original.runtime.recorder = null;
-        for (log.inputs.items) |input| kinds.insert(std.meta.activeTag(input));
+        var read = try Busy.Log.Reader.init(gpa, recorded.text());
+        defer read.deinit();
+        while (try read.next()) |line| kinds.insert(std.meta.activeTag(line.input));
 
-        const text = textOf(log);
-        defer gpa.free(text);
-        const copy = try replayed(text);
+        const copy = try replayed(recorded.text());
         defer copy.destroy();
         try expectSame(original, copy);
     }
@@ -208,79 +286,73 @@ test "a replayed session of every kind of message reaches the state and the view
     try expect(kinds.supersetOf(all));
 }
 
-test "a log holds the messages refused, and the data of each, as JSON" {
-    const original = Busy.create();
-    defer original.destroy();
-    var log: Busy.Log = .init(gpa);
-    defer log.deinit();
-    const rt = original.runtime;
-    rt.recorder = log.recorder();
-
-    // Before the session starts: refused, and recorded.
-    try expect(rt.send(.open, {}, null) == .rejected);
-    const home = rt.start().shown.revision;
-    _ = rt.send(.slow, {}, home);
-    const slow = rt.takeStarted()[0].call.id;
-    _ = rt.cancel(slow);
-    const why: machines.Why = .{ .why = "slow", .again = &.{ .why = "still" } };
-    _ = rt.resolve(slow, .{ .failure = .of(Busy.M.Failure{ .@"E.Slow" = why }, "timed out") });
-    const ask = rt.send(.ask, {}, rt.refresh().shown.revision).shown.revision;
-    _ = rt.refuse(.{ .message = .{ .edit = .F }, .reason = .unreadable, .detail = "F.title is NULL" });
-    _ = rt.edit(.{ .F = .{ .title = "x" } }, ask);
-    // Stale: refused, and recorded.
-    try expect(rt.send(.submit, {}, home) == .rejected);
-    _ = rt.send(.submit, {}, ask);
-    _ = rt.resolve(rt.takeStarted()[0].call.id, .{ .result = .Run });
-    _ = rt.notify(.{ .watcher = .{} });
-    _ = rt.startTask(.Tick);
-    _ = rt.resolve(rt.takeStarted()[0].call.id, .{ .failure = .of(.Sometimes, "") });
-    _ = rt.send(.pick, .{ .path = "a.txt", .figure = .{ .around = &.{ .mark = .b } } }, rt.refresh().shown.revision);
-    rt.recorder = null;
-
-    const text = textOf(log);
-    defer gpa.free(text);
-    const lines = [_][]const u8{
-        "{\"inputs\":[",
-        "{\"send\":{\"action\":\"open\",\"payload\":{\"none\":{}},\"revision\":null}},",
-        "{\"start\":{}},",
-        "{\"cancel\":1},",
-        "{\"resolve\":{\"id\":1,\"outcome\":{\"failure\":{\"name\":\"E.Slow\",\"cause\":\"timed out\"," ++
-            "\"data\":{\"E.Slow\":{\"why\":\"slow\",\"again\":{\"why\":\"still\",\"again\":null}}}}}}},",
-        "{\"refuse\":{\"message\":{\"edit\":\"F\"},\"reason\":\"unreadable\",\"detail\":\"F.title is NULL\"}},",
-        "{\"edit\":{\"fields\":{\"F\":{\"title\":\"x\",\"amend\":null}},\"revision\":2}},",
-        "{\"send\":{\"action\":\"submit\",\"payload\":{\"none\":{}},\"revision\":1}},",
-        "{\"resolve\":{\"id\":2,\"outcome\":{\"result\":{\"Run\":{}}}}},",
-        "{\"send\":{\"action\":\"pick\",\"payload\":{\"Pick\":{\"path\":\"a.txt\",\"deep\":null,\"depth\":null," ++
-            "\"tags\":null,\"figure\":{\"around\":{\"mark\":\"b\"}}}},\"revision\":3}}",
-        "{\"notify\":{\"watcher\":{}}},",
-        "{\"start_task\":\"Tick\"},",
-        "]}",
-    };
-    for (lines) |line| {
-        if (std.mem.indexOf(u8, text, line) == null) {
-            std.debug.print("{s}\ndoes not hold\n{s}\n", .{ text, line });
-            return error.TestExpectedLine;
-        }
+test "the first line of a log names the machine and holds the settings, and each message has a check" {
+    const session = Session.run();
+    defer session.deinit();
+    const text = session.recorded.text();
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    const first = std.fmt.comptimePrint("{{\"machine\":\"{x:0>16}\",\"settings\":{{}}}}", .{Busy.M.digest});
+    try expectEqualStrings(first, lines.next().?);
+    var count: usize = 0;
+    while (lines.next()) |line| {
+        if (line.len == 0) break;
+        count += 1;
+        try expect(std.mem.startsWith(u8, line, "{\"message\":"));
+        // The check: a hash of each of its three parts, 16 hex digits each.
+        const at = std.mem.indexOf(u8, line, ",\"check\":{\"event\":\"").?;
+        const check = line[at + ",\"check\":".len ..];
+        try expectEqual(
+            "{\"event\":\"\",\"effects\":\"\",\"sources\":\"\"}}".len + 3 * 16,
+            check.len,
+        );
     }
-    try expectEqual(@as(usize, 17), log.inputs.items.len);
+    // Every line ends with its newline: the log ends with one.
+    try expectEqual(0, lines.rest().len);
+    try expectEqual(17, count);
+}
+
+test "a log holds the messages refused, and the data of each, as JSON" {
+    const session = Session.run();
+    defer session.deinit();
+    const text = session.recorded.text();
+    for ([_][]const u8{
+        message("{\"send\":{\"action\":\"open\",\"payload\":{\"none\":{}},\"revision\":null}}"),
+        message("{\"start\":{}}"),
+        message("{\"cancel\":1}"),
+        message("{\"resolve\":{\"id\":1,\"outcome\":{\"failure\":{\"name\":\"E.Slow\",\"cause\":\"timed out\"," ++
+            "\"data\":{\"E.Slow\":{\"why\":\"slow\",\"again\":{\"why\":\"still\",\"again\":null}}}}}}}"),
+        message("{\"refuse\":{\"message\":{\"edit\":\"F\"},\"reason\":\"unreadable\",\"detail\":\"F.title is NULL\"}}"),
+        message("{\"edit\":{\"fields\":{\"F\":{\"title\":\"x\",\"amend\":null}},\"revision\":2}}"),
+        message("{\"send\":{\"action\":\"submit\",\"payload\":{\"none\":{}},\"revision\":1}}"),
+        message("{\"resolve\":{\"id\":2,\"outcome\":{\"result\":{\"Run\":{}}}}}"),
+        message("{\"send\":{\"action\":\"pick\",\"payload\":{\"Pick\":{\"path\":\"a.txt\",\"deep\":null," ++
+            "\"depth\":null,\"tags\":null,\"figure\":{\"around\":{\"mark\":\"b\"}}}},\"revision\":3}}"),
+        message("{\"notify\":{\"watcher\":{}}}"),
+        message("{\"start_task\":\"Tick\"}"),
+    }) |line| try expectHolds(text, line);
 
     const copy = try replayed(text);
     defer copy.destroy();
-    try expectSame(original, copy);
+    try expectSame(session.original, copy);
     try expect(copy.trail.items.len != 0);
 
     // Replayed one message at a time, each says how it ended: the three refused, refused again.
-    var read = try Busy.Log.read(gpa, text);
+    var read = try Busy.Log.Reader.init(gpa, text);
     defer read.deinit();
+    var lines = try Busy.Log.Reader.init(gpa, text);
+    defer lines.deinit();
     const each = Busy.create();
     defer each.destroy();
-    var replay = read.replaying(each.runtime);
+    var replay = try read.replaying(each.runtime);
     var refused: std.ArrayList(usize) = .empty;
     defer refused.deinit(gpa);
     var count: usize = 0;
-    while (replay.next()) |r| : (count += 1) {
+    while (try replay.next()) |r| : (count += 1) {
         try expectEqual(count, r.index);
-        try expect(uim.typed.eql(read.inputs.items[count], r.input));
+        const line = (try lines.next()).?;
+        try expect(uim.typed.eql(line.input, r.input));
+        try expectEqualStrings(line.text, r.text);
+        try expectEqual(null, r.differs);
         switch (r.event) {
             .rejected => |rejected| {
                 const reason: uim.runtime.RejectedReason = switch (refused.items.len) {
@@ -297,19 +369,111 @@ test "a log holds the messages refused, and the data of each, as JSON" {
         // The runtime is read between two messages.
         try expectEqual(r.index != 0, each.runtime.depth() != 0);
     }
-    try expectEqual(null, replay.next());
-    try expectEqual(log.inputs.items.len, count);
+    try expectEqual(null, try replay.next());
+    try expectEqual(17, count);
     try std.testing.expectEqualSlices(usize, &.{ 0, 7, 9 }, refused.items);
-    try expectSame(original, each);
+    try expectSame(session.original, each);
+}
+
+test "a log cut off in a line reads up to the last whole one" {
+    const session = Session.run();
+    defer session.deinit();
+    const text = session.recorded.text();
+    // As a log a crash cut off in the middle of its last line.
+    const cut = text[0 .. text.len - 20];
+    var read = try Busy.Log.Reader.init(gpa, cut);
+    defer read.deinit();
+    const last_line = std.mem.lastIndexOfScalar(u8, cut, '\n').? + 1;
+    try expectEqualStrings(cut[last_line..], read.cutOff());
+    const copy = Busy.create();
+    defer copy.destroy();
+    const last = (try read.replay(copy.runtime)).?;
+    try expectEqual(15, last.index);
+    try expectEqual(null, last.differs);
+    // A log that ends with its newline has nothing cut off.
+    var whole = try Busy.Log.Reader.init(gpa, text);
+    defer whole.deinit();
+    try expectEqualStrings("", whole.cutOff());
+    // Without a whole first line there is no log.
+    try std.testing.expectError(error.NoFirstLine, Busy.Log.Reader.init(gpa, text[0..10]));
+    try std.testing.expectError(error.NoFirstLine, Busy.Log.Reader.init(gpa, ""));
+}
+
+test "a log of another machine is refused before any message, and its settings are not read" {
+    const session = Session.run();
+    defer session.deinit();
+    const text = session.recorded.text();
+    const first_end = std.mem.indexOfScalar(u8, text, '\n').?;
+    // Recorded on another machine, whose settings this one has none of.
+    const other = try std.mem.concat(gpa, u8, &.{
+        "{\"machine\":\"0123456789abcdef\",\"settings\":{\"dir\":\"/tmp\"}}",
+        text[first_end..],
+    });
+    defer gpa.free(other);
+    var read = try Busy.Log.Reader.init(gpa, other);
+    defer read.deinit();
+    try expectEqual(0x0123456789abcdef, read.machine);
+    try expect(!read.ofThisMachine());
+    try expectEqual(null, read.settings);
+    const copy = Busy.create();
+    defer copy.destroy();
+    try std.testing.expectError(error.OtherMachine, read.replaying(copy.runtime));
+    try std.testing.expectError(error.OtherMachine, read.replay(copy.runtime));
+    try expectEqual(null, try read.next());
+    // No message reached the runtime.
+    try expectEqual(.rejected, std.meta.activeTag(copy.runtime.refresh()));
+    try expectEqual(0, copy.trail.items.len);
+}
+
+test "a replay stops at the first message whose check differs, and says which part differs" {
+    const session = Session.run();
+    defer session.deinit();
+    const text = session.recorded.text();
+    // Each part of the check of the message at 4 changed in turn.
+    inline for (comptime std.enums.values(uim.message_log.Part)) |part| {
+        const changed = try gpa.dupe(u8, text);
+        defer gpa.free(changed);
+        // The first line, then the messages at 0 to 3.
+        var at: usize = 0;
+        for (0..5) |_| at = std.mem.indexOfScalarPos(u8, changed, at, '\n').? + 1;
+        const name = "\"" ++ @tagName(part) ++ "\":\"";
+        const hash = std.mem.indexOfPos(u8, changed, at, name).? + name.len;
+        changed[hash] = if (changed[hash] == '0') '1' else '0';
+
+        var read = try Busy.Log.Reader.init(gpa, changed);
+        defer read.deinit();
+        const copy = Busy.create();
+        defer copy.destroy();
+        var replay = try read.replaying(copy.runtime);
+        var count: usize = 0;
+        while (try replay.next()) |r| : (count += 1) {
+            try expectEqual(if (r.index == 4) part else null, r.differs);
+        }
+        // It stops after the message that differs.
+        try expectEqual(5, count);
+        try expectEqual(4, replay.differed.?.index);
+        try expectEqual(part, replay.differed.?.part);
+        try expectEqual(null, try replay.next());
+    }
+
+    // A core made otherwise than the recorded one takes another course from the start: it
+    // turns on the runs of other lines.
+    var read = try Busy.Log.Reader.init(gpa, text);
+    defer read.deinit();
+    const otherwise = Busy.create();
+    defer otherwise.destroy();
+    otherwise.ok = false;
+    const last = (try read.replay(otherwise.runtime)).?;
+    try expectEqual(1, last.index);
+    try expect(last.differs != null);
 }
 
 test "a log holds what each run posted, under its id, and how it ended, and a replay runs no source" {
     const original = Busy.create();
     defer original.destroy();
-    var log: Busy.Log = .init(gpa);
-    defer log.deinit();
+    const recorded = Recorded(Busy.M).create(original.runtime);
+    defer recorded.destroy();
     const rt = original.runtime;
-    rt.recorder = log.recorder();
     _ = rt.start();
     // The two lines, then the interval: `ok` holds.
     const on = rt.takeSources();
@@ -325,17 +489,13 @@ test "a log holds what each run posted, under its id, and how it ended, and a re
     try expectEqual(.run_off, rt.post(two, .{ .seen = .{ .line = 2 } }).rejected.reason);
     rt.recorder = null;
 
-    const text = textOf(log);
-    defer gpa.free(text);
+    const text = recorded.text();
     for ([_][]const u8{
-        "{\"post\":{\"run\":1,\"notification\":{\"seen\":{\"line\":1}}}},",
-        "{\"post_task\":{\"run\":3,\"task\":\"Pulse\"}},",
-        "{\"end_run\":{\"run\":2,\"error\":{\"name\":\"Sometimes\",\"cause\":\"gone\",\"data\":null}}},",
-        "{\"post\":{\"run\":2,\"notification\":{\"seen\":{\"line\":2}}}}",
-    }) |line| if (std.mem.indexOf(u8, text, line) == null) {
-        std.debug.print("{s}\ndoes not hold\n{s}\n", .{ text, line });
-        return error.TestExpectedLine;
-    };
+        message("{\"post\":{\"run\":1,\"notification\":{\"seen\":{\"line\":1}}}}"),
+        message("{\"post_task\":{\"run\":3,\"task\":\"Pulse\"}}"),
+        message("{\"end_run\":{\"run\":2,\"error\":{\"name\":\"Sometimes\",\"cause\":\"gone\",\"data\":null}}}"),
+        message("{\"post\":{\"run\":2,\"notification\":{\"seen\":{\"line\":2}}}}"),
+    }) |line| try expectHolds(text, line);
     // The replay turns the same runs on and off, under the same ids, and runs none.
     const copy = try replayed(text);
     defer copy.destroy();
@@ -360,12 +520,11 @@ test "the runtime and the log name what a failed and a rejected event hold" {
     try expect(uim.MessageLog(M).Rejected == Rt.Rejected);
 }
 
-test "a log records what a host hands its runtime, and is read once the host is gone" {
+test "a log records what a host hands its runtime, a line as each message is done on its core thread" {
     const original = Busy.create();
     defer original.destroy();
-    var log: Busy.Log = .init(gpa);
-    defer log.deinit();
-    original.runtime.recorder = log.recorder();
+    const recorded = Recorded(Busy.M).create(original.runtime);
+    defer recorded.destroy();
     const Host = uim.Host(Busy.M);
     const host = try Host.create(gpa, std.testing.io, original.runtime, .{ .onEvent = struct {
         fn onEvent(_: ?*anyopaque, _: Busy.Rt.Event) void {}
@@ -380,11 +539,10 @@ test "a log records what a host hands its runtime, and is read once the host is 
     // Handles what is queued, then stops the core thread.
     host.destroy();
     original.runtime.recorder = null;
-    try expect(log.inputs.items.len >= 6);
-    try expect(log.inputs.items[0] == .start);
+    const text = recorded.text();
+    try expect(std.mem.count(u8, text, "\n") >= 1 + 6);
+    try expectHolds(text, "}\n" ++ comptime message("{\"start\":{}}"));
 
-    const text = textOf(log);
-    defer gpa.free(text);
     const copy = try replayed(text);
     defer copy.destroy();
     try expectSame(original, copy);
@@ -416,38 +574,49 @@ test "a log of a machine without operations, notifications or tasks" {
     defer core.forms.deinit();
     const rt = Rt.create(gpa, .of(&core));
     defer rt.destroy();
-    var log: uim.MessageLog(M) = .init(gpa);
-    defer log.deinit();
-    rt.recorder = log.recorder();
+    const recorded = Recorded(M).create(rt);
+    defer recorded.destroy();
     const home = rt.start().shown.revision;
     const sign = rt.send(.sign, {}, home).shown.revision;
     _ = rt.edit(.{ .Member = .{ .name = "Ada", .city = "London" } }, sign);
     const last = rt.edit(.{ .Member = .{ .mail = "ada@example.com" } }, sign).shown;
     rt.recorder = null;
 
-    const text = textOf(log);
-    defer gpa.free(text);
-    var read = try uim.MessageLog(M).read(gpa, text);
+    var read = try uim.MessageLog(M).Reader.init(gpa, recorded.text());
     defer read.deinit();
-
     var fresh: Core = .{};
     defer fresh.forms.deinit();
     const again = Rt.create(gpa, .of(&fresh));
     defer again.destroy();
-    const replayed_last = read.replay(again).?.shown;
-    try expect(uim.typed.eql(last.*, replayed_last.*));
-    try expectEqualStrings("Ada", replayed_last.form.?.checked.Member.fields.name.?);
-    try expectEqualStrings("ada@example.com", replayed_last.form.?.checked.Member.fields.mail.?);
+    const replayed_last = (try read.replay(again)).?;
+    try expectEqual(null, replayed_last.differs);
+    try expect(uim.typed.eql(last.*, replayed_last.event.shown.*));
+    try expectEqualStrings("Ada", replayed_last.event.shown.form.?.checked.Member.fields.name.?);
+    try expectEqualStrings("ada@example.com", replayed_last.event.shown.form.?.checked.Member.fields.mail.?);
 }
 
 test "text that is no log of the machine is not read" {
-    try std.testing.expectError(error.SyntaxError, Busy.Log.read(gpa, "not json"));
-    try std.testing.expectError(error.UnknownField, Busy.Log.read(gpa, "{\"inputs\":[{\"stop\":{}}]}"));
-    try std.testing.expectError(error.MissingField, Busy.Log.read(gpa, "{\"inputs\":[{\"progress\":{\"id\":1}}]}"));
-    try std.testing.expectError(error.InvalidEnumTag, Busy.Log.read(gpa, "{\"inputs\":[{\"start_task\":\"Nope\"}]}"));
-    var empty = try Busy.Log.read(gpa, "{\"inputs\":[]}");
+    const first = std.fmt.comptimePrint("{{\"machine\":\"{x:0>16}\",\"settings\":{{}}}}\n", .{Busy.M.digest});
+    const check = ",\"check\":{\"event\":\"0000000000000000\",\"effects\":\"0000000000000000\"," ++
+        "\"sources\":\"0000000000000000\"}}\n";
+    try std.testing.expectError(error.SyntaxError, Busy.Log.Reader.init(gpa, "not json\n"));
+    try std.testing.expectError(error.UnknownField, Busy.Log.Reader.init(gpa, "{\"inputs\":[]}\n"));
+    try std.testing.expectError(error.MissingField, Busy.Log.Reader.init(gpa, "{\"settings\":{}}\n"));
+    try std.testing.expectError(error.InvalidNumber, Busy.Log.Reader.init(gpa, "{\"machine\":\"12\"}\n"));
+    inline for ([_]struct { []const u8, anyerror }{
+        .{ "{\"message\":{\"stop\":{}}" ++ check, error.UnknownField },
+        .{ "{\"message\":{\"progress\":{\"id\":1}}" ++ check, error.MissingField },
+        .{ "{\"message\":{\"start_task\":\"Nope\"}" ++ check, error.InvalidEnumTag },
+        .{ "{\"message\":{\"start\":{}}}\n", error.MissingField },
+        .{ "{\"message\":{\"start\":{}},\"check\":{\"event\":\"0\"}}\n", error.InvalidNumber },
+    }) |case| {
+        var read = try Busy.Log.Reader.init(gpa, first ++ case[0]);
+        defer read.deinit();
+        try std.testing.expectError(case[1], read.next());
+    }
+    var empty = try Busy.Log.Reader.init(gpa, first);
     defer empty.deinit();
     const core = Busy.create();
     defer core.destroy();
-    try expect(empty.replay(core.runtime) == null);
+    try expectEqual(null, try empty.replay(core.runtime));
 }

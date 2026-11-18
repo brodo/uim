@@ -21,7 +21,10 @@ The API of each part is described at the top of its file and on its declarations
   each (`M.labelOf(form, field)`), the conditions and the variables each reads, with their
   types (`M.Condition`, `M.Variable`, `M.ValueOf(variable)`, `M.conditions.reads(condition)`),
   the request of a source (`M.SourceRequestOf(source)`) and the source of a kind or a task
-  (`M.sourceOfKind(kind)`, `M.sourceOfTask(task)`), and the machine's texts (`M.texts`)
+  (`M.sourceOfKind(kind)`, `M.sourceOfTask(task)`), the machine's texts (`M.texts`) and its
+  digest (`M.digest`)
+- `src/digest.zig`: The digest of a compiled machine, a hash of its names, types and tables made
+  when it is compiled, by which a log names the machine it was recorded on
 - `src/check.zig`: The checks Zig's compiler doesn't make, run at compile time, which actions
   reach each operation, what keeps `uim.host.every` from running a source (`check.everySource`),
   and which hook an app core lacks for a machine or takes a pointer it
@@ -36,7 +39,7 @@ The API of each part is described at the top of its file and on its declarations
   view, list or form it is for, the hooks that only read on a `*const` app core, and what
   `validate` says of a form (`Checked(form)`), whose fields are each valid, quiet or in error
   (`FieldState`)
-- `src/typed.zig`: Copying, comparing and picking values of a machine's types
+- `src/typed.zig`: Copying, comparing, hashing and picking values of a machine's types
 - `src/form_store.zig`: `FormStore(M)`, the values of a machine's forms as an app core holds
   them, each form opened with the params of its view
 - `src/host.zig`: `Host(M)`, the core thread, with `Executor`s, each written on the types of one
@@ -46,8 +49,9 @@ The API of each part is described at the top of its file and on its declarations
   time: a kind it posts that carries a `uim.Instant` carries the time of the clock of the
   host's `Io` as it posts
 - `src/abi.zig`: `Abi(Project)` and `exportAll`, the C ABI of a core, which records the
-  session's message log when the shell asks and hands it out as text, and hands the shell the
-  runs of the sources without a route, for which it posts by the run's id
+  session's message log when the shell asks and hands it each line as its message is done,
+  and hands the shell the runs of the sources without a route, for which it posts by the
+  run's id
 - `src/cabi.zig`: The C struct of a type, a tagged union's among them, and the copies between
   the two
 - `src/header.zig`, `src/gen_main.zig`: `uim-gen`, which writes the C header of a machine's ABI,
@@ -62,8 +66,11 @@ The API of each part is described at the top of its file and on its declarations
   random sessions (`simulate`) and explorations (`explore`), which replay the prefix of a
   point of the machine and go on from there, and return the points they did not reach
 - `src/message_log.zig`: `MessageLog(M)`, the messages of a session recorded through the
-  runtime's `recorder`, written as JSON, read back and replayed on a fresh core, the times a
-  source posted among them
+  runtime's `recorder`, written to an `Io.Writer` as lines of JSON as each is done, after a
+  first line that names the machine and holds the settings, each with a check of what it led
+  to; `MessageLog(M).Reader`, which reads them back a line at a time and replays them on a
+  fresh core, the times a source posted among them, refusing a log of another machine and
+  stopping at the first message whose check differs
 - `src/layers.zig`: `layers.Layering(Layer)`, which checks that a project's files keep to their
   layers: from their source, their imports, their IO and what they read of the process, with
   names followed across files; and from the types, what the public declarations of a layer

@@ -216,11 +216,12 @@ const intro =
     \\ * effects and of runs of the shell's sources.
     \\ *
     \\ * Memory: an event, an effect and a run a callback is passed, and a
-    \\ * window $p_slice and a log $p_recorded return, are each one allocation
+    \\ * window $p_slice returns, are each one allocation
     \\ * with everything they point to, and belong to the shell until it gives
-    \\ * them back with $p_release_event, $p_release_effect, $p_release_run,
-    \\ * $p_release_window or $p_release_log: from any thread, also after
-    \\ * $p_destroy, which frees none of them. What a
+    \\ * them back with $p_release_event, $p_release_effect, $p_release_run or
+    \\ * $p_release_window: from any thread, also after
+    \\ * $p_destroy, which frees none of them. A line of the log a $p_line_fn
+    \\ * is passed is the core's, and lasts for the call. What a
     \\ * function is passed, and everything that points to, is copied before
     \\ * the function returns.
     \\ *
@@ -1207,15 +1208,6 @@ const fixed_types =
     \\    size_t items_len;
     \\} $p_window;
     \\
-    \\/* The log of a session, from $p_recorded: JSON text, one message per
-    \\ * line, which a fresh core replays to the same state. It ends with a
-    \\ * zero byte, which `text_len` does not count. The shell's until
-    \\ * $p_release_log. */
-    \\typedef struct $p_log {
-    \\    const char *text;
-    \\    size_t text_len;
-    \\} $p_log;
-    \\
     \\/* The outcome of a shell effect, for $p_resolve. */
     \\typedef struct $p_outcome {
     \\    const $p_op_error *error; /* NULL if the effect succeeded */
@@ -1232,6 +1224,12 @@ const fixed_types =
     \\/* Receives a run of a source of the shell's turned on or off, on the
     \\ * core thread. */
     \\typedef void (*$p_run_fn)(void *ctx, const $p_run *run);
+    \\
+    \\/* Receives a line of the log of the session, on the core thread: `len`
+    \\ * bytes of JSON, without the newline that ends it in a log, and a zero
+    \\ * byte after them. A shell that appends each line and a newline to a
+    \\ * file has a log of every message but one the core crashed in. */
+    \\typedef void (*$p_line_fn)(void *ctx, const char *line, size_t len);
     \\
     \\
 ;
@@ -1285,26 +1283,24 @@ const fixed_functions =
     \\ * such list, or it is called from inside a callback or before $p_start. */
     \\$p_window *$p_slice($p_core *core, uint64_t revision, $p_list_id list, uint32_t offset, uint32_t limit);
     \\
-    \\/* Recording, for a bug report: the messages of the session, which a
-    \\ * fresh core replays to the same state. */
-    \\/* Has the core keep every message it receives from here on, refused ones
-    \\ * too. Before $p_start; after it, it is ignored. */
-    \\void $p_record($p_core *core);
-    \\/* The log of the messages the core received so far, the caller's until
-    \\ * $p_release_log. NULL unless $p_record came before $p_start. From any
-    \\ * thread, also from inside a callback, where it holds the message of the
-    \\ * event at hand; a message still queued is not in it. */
-    \\$p_log *$p_recorded($p_core *core);
+    \\/* Recording, for a bug report: the log of the session, lines of JSON
+    \\ * that a fresh core replays to the same state. The first names the
+    \\ * machine and holds the settings; each one after is a message the core
+    \\ * received, refused ones too, with a check of what it led to. */
+    \\/* Calls `on_line` with each line, on the core thread, with `ctx`: the
+    \\ * first with the message of $p_start, and each one after as its message
+    \\ * is done, before the event it led to. Before $p_start, from the thread
+    \\ * that calls it; after it, and a second time, it is ignored. */
+    \\void $p_record($p_core *core, $p_line_fn on_line, void *ctx);
     \\
-    \\/* Give back what a callback was passed and what $p_slice and $p_recorded
-    \\ * returned; from any thread, also after $p_destroy. NULL is ignored. What
-    \\ * an event, an effect, a window or a log points to lives as long as it: a
-    \\ * view that keeps a row of an event keeps the event. */
+    \\/* Give back what a callback was passed and what $p_slice returned; from
+    \\ * any thread, also after $p_destroy. NULL is ignored. What an event, an
+    \\ * effect or a window points to lives as long as it: a view that keeps a
+    \\ * row of an event keeps the event. */
     \\void $p_release_event(const $p_event *event);
     \\void $p_release_effect(const $p_effect *effect);
     \\void $p_release_run(const $p_run *run);
     \\void $p_release_window(const $p_window *window);
-    \\void $p_release_log(const $p_log *log);
     \\
 ;
 
@@ -1312,7 +1308,7 @@ const fixed_functions =
 const fixed_names = [_][]const u8{
     "core",     "event_type", "kind",   "mode",            "error_info", "running",  "shown",
     "message",  "rejected",   "failed", "failed_reason",   "event",      "op_error", "outcome",
-    "event_fn", "effect_fn",  "window", "rejected_reason", "form",       "effect",   "log",
+    "event_fn", "effect_fn",  "window", "rejected_reason", "form",       "effect",   "line_fn",
     "run",      "run_fn",
 } ++ abi.function_names;
 

@@ -90,6 +90,60 @@ pub fn eql(a: anytype, b: @TypeOf(a)) bool {
     }
 }
 
+/// Hands `x`, a value of the types of a machine, all the way down to
+/// `hasher`, which has `update(bytes)`, as `std.hash.Wyhash` does: values
+/// that are the same all the way down, a float by its bits and every NaN as
+/// one, hand it the same bytes, and each length and each case is handed with
+/// them.
+pub fn hash(hasher: anytype, x: anytype) void {
+    const T = @TypeOf(x);
+    switch (@typeInfo(T)) {
+        .void => {},
+        .bool => hasher.update(&[_]u8{@intFromBool(x)}),
+        .int => |i| word(hasher, @as(@Int(i.signedness, 128), x)),
+        .float => |f| {
+            // Every NaN is one, as a log reads one back.
+            const one = if (std.math.isNan(x)) std.math.nan(T) else x;
+            word(hasher, @as(@Int(.unsigned, f.bits), @bitCast(one)));
+        },
+        .@"enum" => word(hasher, @backingInt(x)),
+        .optional => if (x) |inner| {
+            hasher.update(&[_]u8{1});
+            hash(hasher, inner);
+        } else hasher.update(&[_]u8{0}),
+        .pointer => |p| switch (p.size) {
+            .slice => {
+                word(hasher, x.len);
+                if (p.child == u8) return hasher.update(x);
+                if (comptime impossible(p.child)) return;
+                for (x) |item| hash(hasher, item);
+            },
+            .one => hash(hasher, x.*),
+            else => @compileError("no hash of a " ++ @typeName(T)),
+        },
+        .@"struct" => |s| inline for (s.field_names) |name| hash(hasher, @field(x, name)),
+        .@"union" => {
+            if (comptime impossible(T)) unreachable;
+            switch (x) {
+                inline else => |case, tag| {
+                    word(hasher, @backingInt(tag));
+                    hash(hasher, case);
+                },
+            }
+        },
+        else => @compileError("no hash of a " ++ @typeName(T)),
+    }
+}
+
+/// A number, as the 16 bytes of its value.
+fn word(hasher: anytype, x: anytype) void {
+    const wide: u128 = switch (@typeInfo(@TypeOf(x)).int.signedness) {
+        .signed => @bitCast(@as(i128, x)),
+        .unsigned => x,
+    };
+    hasher.update(std.mem.asBytes(&std.mem.nativeToLittle(u128, wide)));
+}
+
 /// A value of `T`, a type of a machine, with nothing in it: the empty
 /// string, 0, false, the first case of an enum, the first case of a union
 /// that isn't a pointer, an empty list or map, and null where a value may be
@@ -223,6 +277,29 @@ test "values compare all the way down, and a blank one has nothing in it" {
         item: Item,
     };
     try std.testing.expect(eql(Nested{ .item = empty }, blank(Nested)));
+}
+
+test "values that are the same all the way down hash the same, and every NaN as one" {
+    const Params = union(enum) { none: void, item: Item, ratio: f64 };
+    const Of = struct {
+        fn hashOf(x: Params) u64 {
+            var h: std.hash.Wyhash = .init(0);
+            hash(&h, x);
+            return h.final();
+        }
+    };
+    var name = "a".*;
+    const a: Params = .{ .item = .{ .name = "a", .tags = &.{ "x", "y" }, .size = 3 } };
+    const same: Params = .{ .item = .{ .name = &name, .tags = &.{ "x", "y" }, .size = 3 } };
+    try std.testing.expectEqual(Of.hashOf(a), Of.hashOf(same));
+    // A length is hashed with what it holds: "xy" is not "x" and "y".
+    const joined: Params = .{ .item = .{ .name = "a", .tags = &.{"xy"}, .size = 3 } };
+    try std.testing.expect(Of.hashOf(a) != Of.hashOf(joined));
+    try std.testing.expect(Of.hashOf(a) != Of.hashOf(.{ .item = .{ .name = "a", .tags = &.{ "x", "y" } } }));
+    try std.testing.expect(Of.hashOf(.{ .none = {} }) != Of.hashOf(.{ .ratio = 0 }));
+    const nan = std.math.nan(f64);
+    try std.testing.expectEqual(Of.hashOf(.{ .ratio = nan }), Of.hashOf(.{ .ratio = -nan }));
+    try std.testing.expect(Of.hashOf(.{ .ratio = 0.5 }) != Of.hashOf(.{ .ratio = 0.25 }));
 }
 
 test "a struct picked from a context, and merged back" {

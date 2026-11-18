@@ -43,6 +43,7 @@ const files = [_]check.File{
     file("machine.zig", .machine),
     file("check.zig", .machine),
     file("compile.zig", .machine),
+    file("digest.zig", .machine),
     file("typed.zig", .machine),
     file("must.zig", .machine),
     file("form_store.zig", .machine),

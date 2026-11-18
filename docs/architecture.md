@@ -463,58 +463,80 @@ The invariants live in two places:
 A session's messages are enough to reach its state again, so a bug report carries them
 ([ADR 0072](../../docs/adr/0072-the-runtime-tells-a-recorder-each-message-and-a-log-replays-them.md)).
 
+A log is handed out a line at a time, as each message is done, and says what it was recorded
+on, so a replay refuses a log of another machine and says where it takes another course
+([ADR 0160](../../docs/adr/0160-a-log-is-handed-out-line-by-line-and-says-what-it-was-recorded-on.md)).
+
 - **What is recorded.** The runtime's optional `recorder` is told each message it receives,
   with its data, before it handles it: a `Runtime(M).Input`, one case per message function
   (`start`, `send`, `edit`, `resolve`, `progress`, `cancel`, `notify`, `start_task`, `post`,
-  `post_task`, `end_run`, `refresh`, `refuse`). Refused messages are recorded too. What a run of
-  a source posted is recorded with its run's id; turning a run on and off follows from the
-  messages, and is not recorded. The time an app core read is in the log as what was posted:
-  the data of the notification of an interval. Queries (`slice`, `state`, the available
-  actions) are not messages: they call only the reading hooks. What a driver drops before the
-  runtime, such as a host's outcome for a call nobody waits for, is not recorded. A host sets
-  no recorder; a driver that records sets one before `start`.
-- **The log.** `uim.MessageLog(M)` is a recorder that keeps a copy of each input in its arena
-  (`log.recorder()`), in `inputs`. A host calls it on its core thread, so a driver of a host
-  reads the log once the host is destroyed.
-- **Through the C ABI.** A shell turns recording on with `app_record` before `app_start`, and
-  `app_recorded` hands it the text of the log so far, from any thread, also from inside a
-  callback: the C ABI is the runtime's recorder and adds to its log under a mutex that
-  `app_recorded` takes too (§6.5,
-  [ADR 0074](../../docs/adr/0074-a-shell-turns-recording-on-before-start-and-fetches-the-log-as-text.md)).
-- **The text.** `{f}` writes the log as JSON, one message per line, in the encoding
-  `std.json.Stringify` gives the machine's Zig types: a case of a union is an object of one
-  field named for it, a name of the machine a string, an absent value `null`:
+  `post_task`, `end_run`, `refresh`, `refuse`). Refused messages are recorded too. Once the
+  message is handled it is told what the message led to, a `Runtime(M).Led`: the event, the
+  calls that asked for an effect in it and the runs of sources it turned on and off, as
+  `takeStarted` and `takeSources` hand them out after it. What a run of a source posted is
+  recorded with its run's id. The time an app core read is in the log as what was posted: the
+  data of the notification of an interval. Queries (`slice`, `state`, the available actions)
+  are not messages: they call only the reading hooks. What a driver drops before the runtime,
+  such as a host's outcome for a call nobody waits for, is not recorded. A host sets no
+  recorder; a driver that records sets one before `start`. A runtime without one costs what it
+  does without a log.
+- **The log.** `uim.MessageLog(M).init(writer, settings)` writes to the `std.Io.Writer` it is
+  given, and keeps nothing: the first line when it is made, and a message's line when the
+  message is done, each flushed with its newline. `log.recorder()` is the runtime's recorder. A
+  driver that wants the log in memory gives it a writer into memory; a host calls it on its
+  core thread. A write that fails sets `log.failed`, and no line is written after it.
+- **Through the C ABI.** A shell names a function with `app_record(core, on_line, ctx)`
+  before `app_start`, and the core calls it with each line, on the core thread: the first
+  with the message of `start`, each one after as its message is done, before the event it led
+  to. The line is the core's and lasts for the call; where it goes is the shell's. A shell that
+  appends each line to a file has a log of every message but one the core crashed in (§6.5).
+- **The text.** Lines of JSON, each ended by a newline. The first names the machine by its
+  digest, `M.digest`, a hash made when the machine is compiled of its names, its types and its
+  tables (`src/digest.zig`), and holds the project's settings. Each line after it is a message,
+  in the encoding `std.json.Stringify` gives the machine's Zig types (a case of a union is an
+  object of one field named for it, a name of the machine a string, an absent value `null`),
+  with its check: a hash of each part of what it led to, the event, the effects and the runs
+  of sources, 16 hex digits each.
 
   ```json
-  {"inputs":[
-  {"start":{}},
-  {"post":{"run":1,"notification":{"tick":{"milliseconds":1767225600000}}}},
-  {"send":{"action":"pick","payload":{"Pick":{"path":"a.txt"}},"revision":1}},
-  {"resolve":{"id":1,"outcome":{"failure":{"name":"E.Slow","cause":"","data":{"E.Slow":{"why":"slow"}}}}}}
-  ]}
+  {"machine":"5e0c7d2a91f3b4e8","settings":{"dir":"/tmp/app"}}
+  {"message":{"start":{}},"check":{"event":"…","effects":"…","sources":"…"}}
+  {"message":{"post":{"run":1,"notification":{"tick":{"milliseconds":1767225600000}}}},"check":{…}}
+  {"message":{"send":{"action":"pick","payload":{"Pick":{"path":"a.txt"}},"revision":1}},"check":{…}}
   ```
 
-  `MessageLog(M).read(gpa, text)` reads it back on the machine's types; a field with a
-  default may be left out, and an unknown one is refused, as is a line with any member beside
-  the one of its message.
-- **Replay.** `log.replay(rt)` hands each message to the function that received it, in order,
-  and takes the effects each asked for, as a driver does, on a fresh runtime whose app core is
-  made as the recorded one was: the same settings and the same model before `start`, which the
-  log does not hold. It runs no effect, since the log holds how each ended, under the call ids
-  the replay hands out again, and no source: the runtime turns the same runs on and off under
-  the same ids, and the log holds what each posted, the time among it, so a replay words what
-  the session worded. It returns the event of the last message. `log.replaying(rt)`
-  replays a message each time its `next()` is called, and returns the message's place in the
-  log, the message and the event it led to, valid until the next one, so a driver hears how
-  each ended, such as the first one refused, and reads the runtime between two. A `failed`
-  event holds a `Runtime(M).Failed`, beside the `Runtime(M).Rejected` of a `rejected` one
+  A float without a JSON number is the string `"NaN"`, `"Infinity"` or `"-Infinity"`, and a
+  check hashes every NaN as one. The settings of a project have a JSON both ways: a struct, a
+  union or an enum that declares `jsonStringify` is written by it, so a project leaves out of
+  its log a setting that must not be in a report, and a field left out reads as its default.
+- **Reading.** `MessageLog(M).Reader.init(gpa, text)` reads the first line: `machine`, the
+  digest of the machine the log was recorded on, and `settings`, the session's, null for a log
+  of another machine, whose settings this one may not read. `reader.next()` reads a message at
+  a time, with its check. A text cut off in a line reads up to the last whole one, and
+  `reader.cutOff()` is what follows it. A line with a member it doesn't know is refused.
+- **Replay.** `reader.replaying(rt)` refuses a log of another machine with
+  `error.OtherMachine`, before any message. Its `next()` hands the next message to the
+  function that received it, takes the effects and the runs of sources it asked for, as a
+  driver does, compares what it led to with the check of its line, and returns the message's
+  place in the log, the message and its line, the event it led to, valid until the next
+  message, and `differs`, the first part that differs, or null. It stops after the first that
+  differs: every message after it is another course. `rt` is fresh, on an app core made from
+  the log's settings. The replay runs no effect, since the log holds how each ended, under the
+  call ids the replay hands out again, and no source: the runtime turns the same runs on and
+  off under the same ids, and the log holds what each posted, the time among it, so a replay
+  words what the session worded. `reader.replay(rt)` replays the rest at once and returns the
+  last message it replayed. A `failed` event holds a `Runtime(M).Failed`, beside the
+  `Runtime(M).Rejected` of a `rejected` one
   ([ADR 0135](../../docs/adr/0135-a-replay-says-how-each-message-ended.md)).
 - **Checked.** `test/message_log_test.zig` records sessions the simulator drives with every
-  kind of message, writes each log, reads it back and replays it on a fresh core, which
-  records the same log again and reaches the same state and view, and whose hooks were handed
-  the same values. `test/host_test.zig` does the same with a session a shell drives through
-  the C functions. `test/time_test.zig` replays a log whose session worded a time a source
-  posted, which words it again, and reads no line with a member beside its message.
+  kind of message, reads each log back and replays it on a fresh core, every check holding,
+  which records the same log again and reaches the same state and view, and whose hooks were
+  handed the same values; it reads a log cut off in a line, refuses one of another machine
+  before any message, and stops a replay at the message whose check differs, in each part.
+  `test/host_test.zig` records a session a shell drives through the C functions, a line at a
+  time, and `test/typed_test.zig` one through the C header, with its settings and a float
+  without a JSON number. `test/time_test.zig` replays a log whose session worded a time a
+  source posted, which words it again, and reads no line with a member beside its message.
 
 ## 6. Threads, the core actor and the C ABI
 
@@ -754,10 +776,6 @@ typedef struct app_outcome {
 // another; app_items_<list> reads them.
 typedef struct app_window { app_list_id list; const void *items; size_t items_len; } app_window;
 
-// The log of a session, from app_recorded: JSON text, one message per line (§5.2), that ends
-// with a zero byte `text_len` does not count.
-typedef struct app_log { const char *text; size_t text_len; } app_log;
-
 // A run of a source of the shell's, one without a route, turned on (`on` 1) or off (0):
 // app_run_<Source> reads `request` as its struct. Its messages name `run_id`.
 typedef struct app_run {
@@ -770,6 +788,9 @@ typedef struct app_run {
 typedef void (*app_event_fn)(void *ctx, const app_event *event);
 typedef void (*app_effect_fn)(void *ctx, const app_effect *effect);
 typedef void (*app_run_fn)(void *ctx, const app_run *run);
+// A line of the log (§5.2): `len` bytes of JSON without the newline that ends it in a log, and a
+// zero byte after them. The core's, for the call.
+typedef void (*app_line_fn)(void *ctx, const char *line, size_t len);
 
 // `settings` is the struct of the machine's settings type, app_settings whatever it is called
 // in Zig, or `const void *` and NULL for a machine without one; the core copies it. NULL if it
@@ -807,11 +828,11 @@ app_window *app_slice(app_core *, uint64_t revision, app_list_id list,  // a win
                                                                         // NULL if the revision is stale
                                                                         // or the view has no such list
 
-// Recording, for a bug report (§5.2). app_record before app_start keeps every message the core
-// receives; after it, it is ignored. app_recorded returns the log so far, NULL without
-// app_record: from any thread, also from inside a callback.
-void     app_record(app_core *);
-app_log *app_recorded(app_core *);
+// Recording, for a bug report (§5.2). Before app_start, from the thread that calls it;
+// after it, and a second time, it is ignored. `on_line` is called on the core thread with
+// each line of the log: the first, which names the machine and holds the settings, with the
+// message of app_start, and each one after as its message is done, before its event.
+void app_record(app_core *, app_line_fn on_line, void *ctx);
 
 // What the shell gives back, from any thread, also after app_destroy. What each points to
 // lives as long as it does.
@@ -819,7 +840,6 @@ void app_release_event(const app_event *);
 void app_release_effect(const app_effect *);
 void app_release_run(const app_run *);
 void app_release_window(const app_window *);
-void app_release_log(const app_log *);
 ```
 
 And these come from the machine, here for a view `NoteContextMenu` whose params are a `NoteId`
@@ -1020,13 +1040,13 @@ static inline const char *app_SortOrder_text(app_SortOrder value);  /* NULL for 
   a call in flight is doing, and its progress, are in its entry in `running`, the same for
   every view, so a busy overlay reads no view model.
 - **Memory.** An event, an effect and a run a callback is passed, and the window `app_slice`
-  and the log `app_recorded` return, are each one allocation with everything they point to, and
-  belong to the shell until it gives them back with `app_release_event`, `app_release_effect`,
-  `app_release_run`, `app_release_window` or `app_release_log`: from any thread, also after
-  `app_destroy`, since
-  they hold nothing of the core. `app_destroy` frees
-  none of them; one never released is a leak, which a test's checking allocator reports. What a
-  function is passed, and everything that points to, is copied before the function returns.
+  returns, are each one allocation with everything they point to, and belong to the shell
+  until it gives them back with `app_release_event`, `app_release_effect`, `app_release_run`
+  or `app_release_window`: from any thread, also after `app_destroy`, since they hold nothing
+  of the core. `app_destroy` frees none of them; one never released is a leak, which a test's
+  checking allocator reports. A line `on_line` is handed is the core's, and lasts for the call.
+  What a function is passed, and everything that points to, is copied before the function
+  returns.
 - **Out of the core.** The core thread writes each event, and each effect, into an arena of its
   own (`abi.writeEvent`), which the release frees. `cabi.write` makes the C struct of a Zig
   value; the value of a union's case is written into the same arena.

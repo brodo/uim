@@ -1243,102 +1243,123 @@ test "the C ABI: a shell reports the progress of its effect, which reaches the a
     try expectEqual(before + 1, recorder.count());
 }
 
-/// A shell that records its session: its events, and the log it fetches from
-/// inside the callback once the session finished, as a bug report would.
-const Reporting = struct {
-    recorder: Recorder,
-    core: *C.Core = undefined,
-    log: ?*const abi.Log = null,
+/// Where a shell that records appends its log: each line it is handed, and
+/// a newline. The core thread appends, and a test reads it, under `mutex`.
+const Lines = struct {
+    gpa: Allocator,
+    io: Io,
+    mutex: Io.Mutex = .init,
+    text: std.ArrayList(u8) = .empty,
+    /// How many lines were handed out, and how many of them ended with a zero byte.
+    count: usize = 0,
+    zero_ended: usize = 0,
 
-    fn onEvent(ctx: ?*anyopaque, event: *const abi.Event) callconv(.c) void {
-        const r: *Reporting = @ptrCast(@alignCast(ctx.?));
-        if (event.type == .finished) r.log = C.recorded(r.core);
-        cEvent(&r.recorder, event);
+    fn deinit(l: *Lines) void {
+        l.text.deinit(l.gpa);
+        l.* = undefined;
     }
 
-    fn onEffect(ctx: ?*anyopaque, effect: *const abi.Effect) callconv(.c) void {
-        const r: *Reporting = @ptrCast(@alignCast(ctx.?));
-        cEffect(&r.recorder, effect);
+    fn onLine(ctx: ?*anyopaque, line: [*:0]const u8, len: usize) callconv(.c) void {
+        const l: *Lines = @ptrCast(@alignCast(ctx.?));
+        l.mutex.lockUncancelable(l.io);
+        defer l.mutex.unlock(l.io);
+        l.text.appendSlice(l.gpa, line[0..len]) catch @panic("out of memory");
+        l.text.append(l.gpa, '\n') catch @panic("out of memory");
+        l.count += 1;
+        if (std.mem.len(line) == len) l.zero_ended += 1;
+    }
+
+    /// The log so far, in `gpa`.
+    fn copy(l: *Lines) ![]u8 {
+        l.mutex.lockUncancelable(l.io);
+        defer l.mutex.unlock(l.io);
+        return l.gpa.dupe(u8, l.text.items);
     }
 };
 
 test "the C ABI: a session it records, read back and replayed on a fresh runtime, reaches the same state" {
     const gpa = std.testing.allocator;
-    var r: Reporting = .{ .recorder = .{ .gpa = gpa, .io = std.testing.io } };
-    defer r.recorder.deinit();
+    var r: Recorder = .{ .gpa = gpa, .io = std.testing.io };
+    defer r.deinit();
+    var lines: Lines = .{ .gpa = gpa, .io = std.testing.io };
+    defer lines.deinit();
     const core = C.create(null).?;
     defer C.destroy(core);
-    r.core = core;
-    try expectEqual(null, C.recorded(core));
-    C.record(core);
-    C.start(core, Reporting.onEvent, Reporting.onEffect, null, &r);
-    _ = try r.recorder.next("shown");
+    C.record(core, Lines.onLine, &lines);
+    C.start(core, cEvent, cEffect, null, &r);
+    _ = try r.next("shown");
+    // The first line, which names the machine, and the line of `start`, before its event.
+    const first = try lines.copy();
+    defer gpa.free(first);
+    const machine = try std.fmt.allocPrint(gpa, "{{\"machine\":\"{x:0>16}\",\"settings\":{{}}}}\n", .{g.digest});
+    defer gpa.free(machine);
+    try expect(std.mem.startsWith(u8, first, machine));
+    try expect(std.mem.startsWith(u8, first[machine.len..], "{\"message\":{\"start\":{}},\"check\":{\"event\":\""));
+    try expectEqual(2, std.mem.count(u8, first, "\n"));
 
     // An executor runs Save; the shell runs Copy and Load.
     C.send(core, 1, act(.save), null);
-    _ = try r.recorder.next("\"view\":\"Saved\"");
+    _ = try r.next("\"view\":\"Saved\"");
     C.send(core, 3, act(.home), null);
     C.notify(core, @backingInt(g.NotificationKind.appActivated), null);
-    _ = try r.recorder.next("\"external\":1");
+    _ = try r.next("\"external\":1");
     C.send(core, 5, 99, null);
-    _ = try r.recorder.next("rejected");
+    _ = try r.next("rejected");
     C.send(core, 5, act(.copy), null);
-    const copy = try r.recorder.effect(0);
+    const copy = try r.effect(0);
     C.resolve(core, copy.id, effectId("Copy"), &.{ .result = &numbered(9) });
-    _ = try r.recorder.next("\"Op.Copy ok 9\"");
+    _ = try r.next("\"Op.Copy ok 9\"");
     C.send(core, 5, act(.load), &numbered(2));
-    const load = try r.recorder.effect(1);
+    const load = try r.effect(1);
     C.fail(core, load.id, @backingInt(g.Error.@"Clipboard.Denied"), "no");
-    _ = try r.recorder.next("\"Op.Load Clipboard.Denied\"");
-
-    // While the session runs, from the shell's thread.
-    const so_far = C.recorded(core).?;
-    defer C.release_log(so_far);
-    try expectEqual(std.mem.len(so_far.text), so_far.text_len);
-    try expectContains(so_far.text[0..so_far.text_len], "{\"inputs\":[\n{\"start\":{}},\n");
-
+    _ = try r.next("\"Op.Load Clipboard.Denied\"");
     C.send(core, 5, act(.quit), null);
-    _ = try r.recorder.next("finished");
-    const log = r.log.?;
-    defer C.release_log(log);
-    const text = log.text[0..log.text_len];
-    // The log the session ends with holds what the shell fetched before.
-    try expect(std.mem.startsWith(u8, text, so_far.text[0 .. so_far.text_len - "\n]}\n".len]));
-    try expectContains(text, "{\"refuse\":{\"message\":{\"send\":null},\"reason\":\"unreadable\"");
-    try expectContains(text, "{\"send\":{\"action\":\"quit\",\"payload\":{\"none\":{}},\"revision\":5}}\n]}\n");
+    _ = try r.next("finished");
 
-    var read = try uim.MessageLog(g).read(gpa, text);
+    // Every line came as its message was done, before its event, each ended with a zero byte.
+    const text = try lines.copy();
+    defer gpa.free(text);
+    try expect(std.mem.startsWith(u8, text, first));
+    try expectEqual(lines.count, lines.zero_ended);
+    try expectEqual(lines.count, std.mem.count(u8, text, "\n"));
+    try expectContains(text, "{\"message\":{\"refuse\":{\"message\":{\"send\":null},\"reason\":\"unreadable\"");
+    try expectContains(text, "{\"message\":{\"send\":{\"action\":\"quit\",\"payload\":{\"none\":{}},\"revision\":5}}");
+
+    var read = try uim.MessageLog(g).Reader.init(gpa, text);
     defer read.deinit();
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     var fresh: Core = .{ .a = arena.allocator() };
     const rt = Rt.create(gpa, .of(&fresh));
     defer rt.destroy();
-    var again: uim.MessageLog(g) = .init(gpa);
-    defer again.deinit();
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var again: uim.MessageLog(g) = .init(&out.writer, read.settings.?);
     rt.recorder = again.recorder();
-    try expect(read.replay(rt).? == .finished);
+    const last = (try read.replay(rt)).?;
+    try expect(last.event == .finished);
+    try expectEqual(null, last.differs);
+    try expectEqual(lines.count - 2, last.index);
 
     const original = &core.project.core;
     try expectEqual(original.applied.items.len, fresh.applied.items.len);
     for (original.applied.items, fresh.applied.items) |a, b| try expectEqualStrings(a, b);
     try expectEqual(.{ original.external, original.progress }, .{ fresh.external, fresh.progress });
     try expectEqual(core.runtime.revision, rt.revision);
-    const text_again = try std.fmt.allocPrint(gpa, "{f}", .{again});
-    defer gpa.free(text_again);
-    try expectEqualStrings(text, text_again);
+    try expectEqualStrings(text, out.written());
 }
 
 test "the C ABI: recording is turned on before the session starts, or not at all" {
     var seen: Recorder = .{ .gpa = std.testing.allocator, .io = std.testing.io };
     defer seen.deinit();
+    var lines: Lines = .{ .gpa = std.testing.allocator, .io = std.testing.io };
+    defer lines.deinit();
     const core = C.create(null).?;
-    defer C.destroy(core);
     C.start(core, cEvent, cEffect, null, &seen);
-    C.record(core);
+    C.record(core, Lines.onLine, &lines);
     _ = try seen.next("shown");
-    try expectEqual(null, C.recorded(core));
-    C.release_log(null);
+    C.destroy(core);
+    try expectEqual(0, lines.count);
 }
 
 test "the C ABI: destroying a null core does nothing" {

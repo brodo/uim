@@ -84,6 +84,12 @@ static void on_effect(void *ctx, const t_effect *effect) {
 }
 
 /* A run of a source of the shell's: its request as its struct, and what it posts under its id. */
+/* A line of the log, for a bug report: the shell appends it and a newline wherever it keeps the log. */
+static void on_line(void *ctx, const char *line, size_t len) {
+    (void)ctx;
+    if (len != 0 && line[len] == '\0') (void)line[0];
+}
+
 static void on_run(void *ctx, const t_run *run) {
     t_core *core = (t_core *)ctx;
     const t_Path *folder = t_run_Watch(run);
@@ -103,9 +109,8 @@ int shell_main(void) {
     int64_t count = 3;
     t_Shape drawn = {0};
     t_window *window;
-    t_log *log;
     /* Recording is turned on before the session starts. */
-    t_record(core);
+    t_record(core, on_line, NULL);
     /* The callbacks come after the core, so their context can be the core. */
     t_start(core, on_event, on_effect, on_run, core);
     t_send_open(core, 1, &path);
@@ -117,10 +122,6 @@ int shell_main(void) {
     window = t_slice(core, 1, T_LIST_items, 0, 10);
     if (t_items_items(window)) (void)t_items_items(window)[0].name;
     t_release_window(window);
-    /* The log of the session so far, as JSON text, for a bug report. */
-    log = t_recorded(core);
-    if (log && log->text_len != 0) (void)log->text[0];
-    t_release_log(log);
     (void)pick_text;
     t_destroy(core);
     return 0;

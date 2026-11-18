@@ -51,19 +51,21 @@
 //! settings. The core's `Io` holds no environment on any platform, so a
 //! child it starts gets only what the project gives it in `environ_map`.
 //!
-//! Recording: `record`, before `start`, has the core keep a
-//! `uim.MessageLog(M)` of every message its runtime receives, and `recorded`
-//! hands the shell that log as JSON text, from any thread, also from inside a
-//! callback: the runtime tells its recorder on the core thread, which adds to
-//! the log under a mutex that `recorded` takes too.
+//! Recording: `record(core, on_line, ctx)`, before `start`, has the core
+//! write a `uim.MessageLog(M)` of its session, and hands the shell each line
+//! of it with `on_line`, on the core thread: the first, which names the
+//! machine and holds the settings, with the message of `start`, and each one
+//! after as its message is done, before the event it led to. Where a line
+//! goes is the shell's.
 //!
 //! Memory: an event, an effect and a run a callback is passed, and the window
-//! `slice` and the log `recorded` return, are each an allocation of its own,
+//! `slice` returns, are each an allocation of its own,
 //! with everything they point to. They belong to the shell, which gives each
-//! back with `release_event`, `release_effect`, `release_run`,
-//! `release_window` or `release_log`, from any thread and also after
+//! back with `release_event`, `release_effect`, `release_run` or
+//! `release_window`, from any thread and also after
 //! `destroy`: they hold nothing
-//! of the core. `destroy` frees none of them. What a function is passed, and
+//! of the core. `destroy` frees none of them. A line `on_line` is passed is
+//! the core's, and lasts for the call. What a function is passed, and
 //! everything that points to, is copied before the function returns. When
 //! memory runs out, the core aborts.
 //!
@@ -83,6 +85,7 @@ const cabi = @import("cabi.zig");
 const host_mod = @import("host.zig");
 const rt_mod = @import("runtime.zig");
 const message_log = @import("message_log.zig");
+const typed = @import("typed.zig");
 const nameOf = host_mod.nameOf;
 
 /// Receives every event, on the core thread. The event is the shell's until
@@ -99,6 +102,11 @@ pub const EffectFn = *const fn (ctx: ?*anyopaque, effect: *const Effect) callcon
 /// `post` and `post_task`, and tells of one that ended by itself with
 /// `end_run`. The run is the shell's until it calls `release_run`.
 pub const RunFn = *const fn (ctx: ?*anyopaque, run: *const Run) callconv(.c) void;
+
+/// Receives a line of the log of the session, on the core thread: `len`
+/// bytes of JSON, without the newline that ends the line in a log, and a
+/// zero byte after them. The line is the core's, and lasts for the call.
+pub const LineFn = *const fn (ctx: ?*anyopaque, line: [*:0]const u8, len: usize) callconv(.c) void;
 
 /// A value with a type in the machine: a pointer to its C struct, to the
 /// `uint32_t` of an enum, or null without a type.
@@ -279,14 +287,6 @@ pub const Window = extern struct {
     list: u32,
     items: Shaped,
     items_len: usize,
-};
-
-/// The log of a session, from `recorded`: JSON text, one message per line,
-/// as `uim.MessageLog(M).read` reads it. It ends with a zero byte, which
-/// `text_len` does not count.
-pub const Log = extern struct {
-    text: [*:0]const u8,
-    text_len: usize,
 };
 
 /// A failed effect. The error selects the error route.
@@ -508,13 +508,6 @@ pub fn releaseWindow(window: ?*const Window) callconv(.c) void {
     OwnedWindow.release(window orelse return);
 }
 
-const OwnedLog = Owned(Log);
-
-/// Frees a log that `recorded` returned. Any thread may call it.
-pub fn releaseLog(log: ?*const Log) callconv(.c) void {
-    OwnedLog.release(log orelse return);
-}
-
 fn text(a: Allocator, s: []const u8) Allocator.Error![*:0]const u8 {
     return (try a.dupeSentinel(u8, s, 0)).ptr;
 }
@@ -543,12 +536,21 @@ pub fn Abi(comptime Project: type) type {
             /// Set by `start`, before `started`.
             callbacks: Callbacks = undefined,
             started: std.atomic.Value(bool) = .init(false),
-            /// Set by `record`: the runtime's recorder adds to `messages`.
-            recording: std.atomic.Value(bool) = .init(false),
-            /// The messages of the session, once `recording`. The core
-            /// thread adds to it and any thread reads it, under `messages_mutex`.
-            messages: MessageLog,
-            messages_mutex: Io.Mutex = .init,
+            /// The settings the core was created with, in `settings_arena`:
+            /// the first line of a log holds them.
+            settings: M.Settings,
+            settings_arena: ArenaAllocator,
+            /// Set by `record`, before `start`; the core thread writes to it.
+            recording: ?Recording = null,
+        };
+
+        /// The log of a session a shell records: the log writes its lines
+        /// into `lines`, which hands each to `on_line` once its message is done.
+        const Recording = struct {
+            on_line: LineFn,
+            ctx: ?*anyopaque,
+            lines: Io.Writer.Allocating,
+            log: MessageLog,
         };
 
         const Callbacks = struct {
@@ -581,9 +583,11 @@ pub fn Abi(comptime Project: type) type {
                 .project = undefined,
                 .runtime = undefined,
                 .host = undefined,
-                .messages = .init(gpa),
+                .settings = undefined,
+                .settings_arena = .init(gpa),
             };
-            errdefer core.messages.deinit();
+            errdefer core.settings_arena.deinit();
+            core.settings = typed.clone(core.settings_arena.allocator(), read);
             core.threaded = .init(gpa, .{});
             errdefer core.threaded.deinit();
             const io = core.threaded.io();
@@ -591,8 +595,6 @@ pub fn Abi(comptime Project: type) type {
             errdefer core.project.destroy();
             core.runtime = Rt.create(gpa, core.project.app());
             errdefer core.runtime.destroy();
-            // Set before the core thread runs, and told nothing until `record`.
-            core.runtime.recorder = .{ .ptr = core, .heard = heard };
             core.host = try H.create(gpa, io, core.runtime, .{
                 .routes = if (@hasDecl(Project, "routes")) core.project.routes() else &.{},
                 .sources = if (@hasDecl(Project, "sourceRoutes")) core.project.sourceRoutes() else &.{},
@@ -614,7 +616,8 @@ pub fn Abi(comptime Project: type) type {
             c.runtime.destroy();
             c.project.destroy();
             c.threaded.deinit();
-            c.messages.deinit();
+            if (c.recording) |*r| r.lines.deinit();
+            c.settings_arena.deinit();
             c.gpa.destroy(c);
         }
 
@@ -937,51 +940,51 @@ pub fn Abi(comptime Project: type) type {
 
         // ---- recording ----
 
-        /// Records the session: from here on the core keeps every message
-        /// its runtime receives, refused ones too, which `recorded` hands
-        /// out. It is called before `start`, and ignored after it: a log
-        /// replays a session from its start.
-        pub fn record(core: *Core) callconv(.c) void {
-            if (core.started.load(.acquire)) return;
-            core.recording.store(true, .release);
-        }
-
-        /// The log of the messages the runtime received so far, the
-        /// caller's until it calls `release_log`; null unless `record` came
-        /// before `start`. From any thread, also from inside a callback,
-        /// where it holds the message of the event at hand. A message still
-        /// queued is not in it.
-        pub fn recorded(core: *Core) callconv(.c) ?*Log {
-            if (!core.recording.load(.acquire)) return null;
-            return writeLog(core) catch oom();
-        }
-
-        fn writeLog(core: *Core) Allocator.Error!*Log {
-            const owned = try OwnedLog.create(core.gpa);
-            errdefer OwnedLog.release(&owned.value);
-            const io = core.threaded.io();
-            core.messages_mutex.lockUncancelable(io);
-            defer core.messages_mutex.unlock(io);
-            const json = try std.fmt.allocPrintSentinel(owned.allocator(), "{f}", .{core.messages}, 0);
-            owned.value = .{ .text = json.ptr, .text_len = json.len };
-            return &owned.value;
+        /// Records the session: `on_line` is called with each line of its
+        /// log, on the core thread, with `ctx`; the first line, which names
+        /// the machine and holds the settings, with the message of `start`.
+        /// It is called before `start`, from the thread that calls `start`,
+        /// and ignored after it, as a second `record` is: a log replays a
+        /// session from its start. No message reaches the runtime before
+        /// `start`, which queues the first, so the core thread sees the
+        /// recorder it sets.
+        pub fn record(core: *Core, on_line: LineFn, ctx: ?*anyopaque) callconv(.c) void {
+            if (core.started.load(.acquire) or core.recording != null) return;
+            core.recording = .{ .on_line = on_line, .ctx = ctx, .lines = .init(core.gpa), .log = undefined };
+            const r = &core.recording.?;
+            r.log = .init(&r.lines.writer, core.settings);
+            core.runtime.recorder = .{ .ptr = core, .heard = heard, .led = led };
         }
 
         /// The runtime's recorder, on the core thread.
         fn heard(ptr: *anyopaque, input: Rt.Input) void {
             const core: *Core = @ptrCast(@alignCast(ptr));
-            if (!core.recording.load(.acquire)) return;
-            const io = core.threaded.io();
-            core.messages_mutex.lockUncancelable(io);
-            defer core.messages_mutex.unlock(io);
-            core.messages.add(input);
+            const log = core.recording.?.log.recorder();
+            log.heard(log.ptr, input);
+        }
+
+        /// Hands the shell the lines the message ended: its own, and the
+        /// first line with the first message.
+        fn led(ptr: *anyopaque, to: Rt.Led) void {
+            const core: *Core = @ptrCast(@alignCast(ptr));
+            const r = &core.recording.?;
+            const log = r.log.recorder();
+            log.led(log.ptr, to);
+            // The log writes into memory: it fails only when memory runs out.
+            if (r.log.failed) oom();
+            var lines = r.lines.written();
+            while (std.mem.indexOfScalar(u8, lines, '\n')) |end| {
+                lines[end] = 0;
+                r.on_line(r.ctx, lines[0..end :0].ptr, end);
+                lines = lines[end + 1 ..];
+            }
+            r.lines.clearRetainingCapacity();
         }
 
         pub const release_event = releaseEvent;
         pub const release_effect = releaseEffect;
         pub const release_run = releaseRun;
         pub const release_window = releaseWindow;
-        pub const release_log = releaseLog;
 
         // ---- callbacks, on the core thread ----
 
@@ -1050,18 +1053,18 @@ fn oom() noreturn {
 
 /// The functions `exportAll` exports, without the prefix.
 pub const function_names = [_][]const u8{
-    "create",      "destroy",        "start",       "send",     "edit",          "progress",
-    "resolve",     "fail",           "cancel",      "notify",   "post",          "post_task",
-    "end_run",     "slice",          "record",      "recorded", "release_event", "release_effect",
-    "release_run", "release_window", "release_log",
+    "create",         "destroy", "start",  "send",          "edit",           "progress",
+    "resolve",        "fail",    "cancel", "notify",        "post",           "post_task",
+    "end_run",        "slice",   "record", "release_event", "release_effect", "release_run",
+    "release_window",
 };
 
 /// Exports the ABI of `Project` as `<prefix>_create`, `<prefix>_destroy`,
 /// `<prefix>_start`, `<prefix>_send`, `<prefix>_edit`, `<prefix>_progress`,
 /// `<prefix>_resolve`, `<prefix>_fail`, `<prefix>_cancel`, `<prefix>_notify`, `<prefix>_post`,
 /// `<prefix>_post_task`, `<prefix>_end_run`, `<prefix>_slice`, `<prefix>_record`,
-/// `<prefix>_recorded`, `<prefix>_release_event`, `<prefix>_release_effect`, `<prefix>_release_run`,
-/// `<prefix>_release_window` and `<prefix>_release_log`.
+/// `<prefix>_release_event`, `<prefix>_release_effect`, `<prefix>_release_run` and
+/// `<prefix>_release_window`.
 pub fn exportAll(comptime Project: type, comptime prefix: []const u8) void {
     const F = Abi(Project);
     inline for (function_names) |name| {

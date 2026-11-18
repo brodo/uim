@@ -74,7 +74,8 @@ pub const M = uim.Compiled(machine);
 - `subject` (optional): The type of what a call acts on, one for the whole machine; the calls of
   one subject that write it run one at a time (section 5)
 - `settings` (optional): The type of the settings a shell creates a core with, a struct. The C
-  ABI hands them to the project; the runtime never reads them
+  ABI hands them to the project; the runtime never reads them. The first line of a log holds
+  them as JSON, and a replay makes its core from them (architecture.md, section 5.2)
 - `texts` (optional): The namespace of the app's words that never change (section 1.3)
 
 ### 1.1 Syntax

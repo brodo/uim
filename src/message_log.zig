@@ -3,43 +3,114 @@
 //! (docs/architecture.md, section 1), so the messages of a session are
 //! enough to reach its state again: a bug report carries them.
 //!
-//! `MessageLog(M)` is the runtime's `Recorder`: set on a runtime before its
-//! session starts, it keeps a copy of every message the runtime receives,
-//! with its data, refused ones too, whichever driver sends it. `format`
-//! writes the log as JSON, one message per line, and `read` reads that text
-//! back. `replay` hands each message to a fresh runtime, in order, as the
-//! driver did; on a fresh app core made as the recorded one was, it reaches
-//! the same state and shows the same views, and words what the session
-//! worded from the time a source posted. `replaying` does so a message at
-//! a time, and says how each ended. A shell gets the text of the log of its
-//! core through the C ABI, with `record` and `recorded` (abi.zig).
+//! A log is lines of JSON, each ended by a newline. The first says what the
+//! session was recorded on: the digest of the machine (`M.digest`) and the
+//! project's settings. Each line after it is a message the runtime received,
+//! with a check of what it led to: a hash of the event the runtime gave for
+//! it, of the effects it asked for and of the runs of sources it turned on
+//! and off.
 //!
-//!     var log: uim.MessageLog(M) = .init(gpa);
-//!     defer log.deinit();
+//!     {"machine":"1f0c…","settings":{"dir":"/tmp"}}
+//!     {"message":{"start":{}},"check":{"event":"9a3e…","effects":"0b11…","sources":"77d0…"}}
+//!
+//! `MessageLog(M)` is the runtime's `Recorder`: set on a runtime before its
+//! session starts, it writes each message the runtime receives, with its
+//! data, refused ones too, whichever driver sends it, to the `Io.Writer` it
+//! is given, a line as each message is done, and keeps nothing. A driver
+//! that wants the log in memory gives it a writer into memory. A shell gets
+//! each line of its core through the C ABI, with `record` (abi.zig).
+//!
+//! `Reader` reads the text of a log a line at a time; a text cut off in a
+//! line reads up to the last whole one. Its `replaying` hands each message
+//! to a fresh runtime, in order, as the driver did, on a fresh app core
+//! made from the log's settings: it refuses a log of another machine before
+//! any message, compares the check of each message with what the message
+//! led to on the replay, and stops at the first that differs.
+//!
+//!     var log: uim.MessageLog(M) = .init(&writer, settings);
 //!     rt.recorder = log.recorder();
 //!     // … the session …
-//!     const text = try std.fmt.allocPrint(gpa, "{f}", .{log});
 //!
-//!     var read = try uim.MessageLog(M).read(gpa, text);
-//!     defer read.deinit();
-//!     var replay = read.replaying(fresh_rt);
-//!     while (replay.next()) |replayed| if (replayed.event == .rejected) … ;
+//!     var reader = try uim.MessageLog(M).Reader.init(gpa, text);
+//!     defer reader.deinit();
+//!     // … a fresh core, made from reader.settings.? …
+//!     var replay = try reader.replaying(fresh_rt);
+//!     while (try replay.next()) |replayed| if (replayed.differs) |part| … ;
+//!
+//! A value is written as `std.json.Stringify` writes the machine's Zig
+//! types, but for a float without a JSON number, which is the string
+//! `"NaN"`, `"Infinity"` or `"-Infinity"`, and a field of type `void`, which
+//! is `{}`. A struct, a union or an enum that declares `jsonStringify` is
+//! written by it, as `std.json` does: a project leaves a setting out of its
+//! log so, and the field's default is read back in its place.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ArenaAllocator = std.heap.ArenaAllocator;
-const typed = @import("typed.zig");
+const Writer = std.Io.Writer;
+const Stringify = std.json.Stringify;
 const runtime = @import("runtime.zig");
-const must = @import("must.zig").must;
+const typed = @import("typed.zig");
 
-/// Why the text of a log could not be read: it is no JSON, or no log of
-/// this machine.
-pub const ReadError = std.json.ParseError(std.json.Scanner);
+/// Why the text of a log could not be read: it is no JSON, holds no first
+/// line, or a line is not one of a log of this machine.
+pub const ReadError = std.json.ParseError(std.json.Scanner) || error{NoFirstLine};
+
+/// Writes `x`, a value of the types of a machine, as the JSON of a log.
+pub fn writeValue(jw: *Stringify, x: anytype) Stringify.Error!void {
+    const T = @TypeOf(x);
+    switch (@typeInfo(T)) {
+        .void => {
+            try jw.beginObject();
+            try jw.endObject();
+        },
+        .bool, .int => try jw.write(x),
+        .float => {
+            if (std.math.isNan(x)) return jw.write("NaN");
+            if (std.math.isInf(x)) return jw.write(if (x > 0) "Infinity" else "-Infinity");
+            try jw.write(x);
+        },
+        .@"enum" => if (comptime std.meta.hasFn(T, "jsonStringify")) try x.jsonStringify(jw) else try jw.write(x),
+        .optional => if (x) |inner| try writeValue(jw, inner) else try jw.write(null),
+        .pointer => |p| switch (p.size) {
+            .slice => {
+                if (p.child == u8) return jw.write(x);
+                try jw.beginArray();
+                for (x) |item| try writeValue(jw, item);
+                try jw.endArray();
+            },
+            .one => try writeValue(jw, x.*),
+            else => @compileError("no log holds a " ++ @typeName(T)),
+        },
+        .@"struct" => |s| {
+            if (comptime std.meta.hasFn(T, "jsonStringify")) return x.jsonStringify(jw);
+            try jw.beginObject();
+            inline for (s.field_names) |name| {
+                try jw.objectField(name);
+                try writeValue(jw, @field(x, name));
+            }
+            try jw.endObject();
+        },
+        .@"union" => {
+            if (comptime std.meta.hasFn(T, "jsonStringify")) return x.jsonStringify(jw);
+            try jw.beginObject();
+            switch (x) {
+                inline else => |case, tag| {
+                    try jw.objectField(@tagName(tag));
+                    try writeValue(jw, case);
+                },
+            }
+            try jw.endObject();
+        },
+        else => @compileError("no log holds a " ++ @typeName(T)),
+    }
+}
 
 /// The value of `T`, a type of a machine, that the JSON `json` holds as
-/// `std.json.Stringify` writes it, in `a`. A type of which there is no value,
-/// such as the enum of the tasks of a machine without tasks, holds none.
-fn valueOf(comptime T: type, a: Allocator, json: std.json.Value) std.json.ParseFromValueError!T {
+/// `writeValue` writes it, in `a`. A type of which there is no value, such
+/// as the enum of the tasks of a machine without tasks, holds none. A field
+/// left out reads as its default.
+pub fn valueOf(comptime T: type, a: Allocator, json: std.json.Value) std.json.ParseFromValueError!T {
     // A union of the machine has a case per view, effect or action: the cases are unrolled here.
     @setEvalBranchQuota(1_000_000);
     if (comptime impossible(T)) return error.UnexpectedToken;
@@ -57,7 +128,16 @@ fn valueOf(comptime T: type, a: Allocator, json: std.json.Value) std.json.ParseF
             else => error.UnexpectedToken,
         },
         .float => return switch (json) {
-            .number_string, .string => |s| try std.fmt.parseFloat(T, s),
+            .number_string => |s| try std.fmt.parseFloat(T, s),
+            .string => |s| if (std.mem.eql(u8, s, "NaN"))
+                std.math.nan(T)
+            else if (std.mem.eql(u8, s, "Infinity"))
+                std.math.inf(T)
+            else if (std.mem.eql(u8, s, "-Infinity"))
+                -std.math.inf(T)
+            else
+                // A float wider than an f64, as `std.json.Stringify` writes one.
+                try std.fmt.parseFloat(T, s),
             else => error.UnexpectedToken,
         },
         .@"enum" => return switch (json) {
@@ -105,6 +185,8 @@ fn valueOf(comptime T: type, a: Allocator, json: std.json.Value) std.json.ParseF
                     @field(out, name) = try valueOf(F, a, field);
                 } else if (attrs.defaultValue(F)) |default| {
                     @field(out, name) = default;
+                } else if (F == void) {
+                    @field(out, name) = {};
                 } else return error.MissingField;
             }
             return out;
@@ -141,95 +223,46 @@ fn impossible(comptime T: type) bool {
     };
 }
 
+/// The object of a line, each of whose members is one of `names`.
+fn objectOf(json: std.json.Value, comptime names: []const []const u8) ReadError!std.json.ObjectMap {
+    const object = switch (json) {
+        .object => |object| object,
+        else => return error.UnexpectedToken,
+    };
+    for (object.keys()) |key| {
+        for (names) |name| {
+            if (std.mem.eql(u8, key, name)) break;
+        } else return error.UnknownField;
+    }
+    return object;
+}
+
+/// The hash a log holds as a string of 16 hex digits.
+fn hashOf(object: std.json.ObjectMap, name: []const u8) ReadError!u64 {
+    return switch (object.get(name) orelse return error.MissingField) {
+        .string => |s| if (s.len == 16) try std.fmt.parseInt(u64, s, 16) else error.InvalidNumber,
+        else => error.UnexpectedToken,
+    };
+}
+
+/// The parts of what a message led to that its check hashes.
+pub const Part = enum {
+    /// The event the runtime gave for the message.
+    event,
+    /// The effects it asked for: the calls that asked for one, with their requests.
+    effects,
+    /// The runs of sources it turned on and off.
+    sources,
+};
+
 /// The messages a runtime of the compiled machine `M` received, in the
-/// order it received them.
+/// order it received them, written as a log.
 pub fn MessageLog(comptime M: type) type {
     return struct {
         const Self = @This();
         pub const Rt = runtime.Runtime(M);
         /// A message, with its data: the runtime's.
         pub const Input = Rt.Input;
-
-        /// Holds the messages and everything they point to.
-        arena: ArenaAllocator,
-        inputs: std.ArrayList(Input) = .empty,
-
-        pub fn init(gpa: Allocator) Self {
-            return .{ .arena = .init(gpa) };
-        }
-
-        pub fn deinit(log: *Self) void {
-            log.arena.deinit();
-            log.* = undefined;
-        }
-
-        /// The recorder to set on a runtime, as `rt.recorder`, before its
-        /// session starts. The log must outlive the runtime's messages, and
-        /// is read once none is handled any more: a host handles them on
-        /// its core thread, so it is read after the host is destroyed.
-        pub fn recorder(log: *Self) Rt.Recorder {
-            return .{ .ptr = log, .heard = heard };
-        }
-
-        fn heard(ptr: *anyopaque, input: Input) void {
-            const log: *Self = @ptrCast(@alignCast(ptr));
-            log.add(input);
-        }
-
-        /// Appends a copy of `input`.
-        pub fn add(log: *Self, input: Input) void {
-            const a = log.arena.allocator();
-            must(log.inputs.append(a, typed.clone(a, input)));
-        }
-
-        /// Writes the log as JSON: an object whose `inputs` holds one
-        /// message per line, each an object of one field named for its
-        /// case, as `{"send":{"action":"open","payload":{"none":{}},"revision":1}}`.
-        /// A name of the machine is a string, an absent value `null`. A time
-        /// an app core read is in its message as what was posted: the data
-        /// of a notification, as `{"post":{"run":1,"notification":{"tick":{"milliseconds":1767225600000}}}}`.
-        pub fn format(log: Self, w: *std.Io.Writer) std.Io.Writer.Error!void {
-            try w.writeAll("{\"inputs\":[");
-            for (log.inputs.items, 0..) |input, i| {
-                try w.writeAll(if (i == 0) "\n" else ",\n");
-                try std.json.Stringify.value(input, .{}, w);
-            }
-            try w.writeAll("\n]}\n");
-        }
-
-        /// The log `text` holds, as `format` writes it. A line with a member
-        /// besides the one named for its case is refused. Nothing of it
-        /// points into `text`.
-        pub fn read(gpa: Allocator, text: []const u8) ReadError!Self {
-            var log: Self = .init(gpa);
-            errdefer log.deinit();
-            const a = log.arena.allocator();
-            var scratch: ArenaAllocator = .init(gpa);
-            defer scratch.deinit();
-            const options: std.json.ParseOptions = .{ .allocate = .alloc_always, .parse_numbers = false };
-            const doc = try std.json.parseFromSliceLeaky(std.json.Value, scratch.allocator(), text, options);
-            const inputs = try valueOf(struct { inputs: []const Input }, a, doc);
-            try log.inputs.appendSlice(a, inputs.inputs);
-            return log;
-        }
-
-        /// Hands every message of the log to `rt`, in order, as `replaying`
-        /// does. Returns the event of the last message, valid as the
-        /// runtime's events are, or null for an empty log.
-        pub fn replay(log: *const Self, rt: *Rt) ?Event {
-            var replay_of = log.replaying(rt);
-            var last: ?Event = null;
-            while (replay_of.next()) |replayed| last = replayed.event;
-            return last;
-        }
-
-        /// A replay of the log on `rt`, a message each time its `next` is
-        /// called. `rt` is fresh, on an app core made as the recorded one
-        /// was. The log must outlive the replay.
-        pub fn replaying(log: *const Self, rt: *Rt) Replay {
-            return .{ .log = log, .rt = rt };
-        }
-
         /// The event a message led to.
         pub const Event = Rt.Event;
         /// A message the runtime refused: what a `rejected` event says.
@@ -237,36 +270,255 @@ pub fn MessageLog(comptime M: type) type {
         /// The machine is broken: what a `failed` event says.
         pub const Failed = Rt.Failed;
 
+        /// Where the lines go.
+        writer: *Writer,
+        /// Did a write fail? No line is written after it.
+        failed: bool = false,
+
+        /// A log that writes to `writer`, beginning with its first line,
+        /// which names the machine and holds `settings`.
+        pub fn init(writer: *Writer, settings: M.Settings) Self {
+            var log: Self = .{ .writer = writer };
+            log.write(writeFirst, .{ writer, settings });
+            return log;
+        }
+
+        /// The recorder to set on a runtime, as `rt.recorder`, before its
+        /// session starts. The log must outlive the runtime's messages: a
+        /// host handles them on its core thread, which writes the lines.
+        pub fn recorder(log: *Self) Rt.Recorder {
+            return .{ .ptr = log, .heard = heard, .led = led };
+        }
+
+        fn heard(ptr: *anyopaque, input: Input) void {
+            const log: *Self = @ptrCast(@alignCast(ptr));
+            log.write(writeMessage, .{ log.writer, input });
+        }
+
+        fn led(ptr: *anyopaque, to: Rt.Led) void {
+            const log: *Self = @ptrCast(@alignCast(ptr));
+            log.write(writeCheck, .{ log.writer, Check.of(to) });
+        }
+
+        fn write(log: *Self, comptime f: anytype, args: anytype) void {
+            if (log.failed) return;
+            @call(.auto, f, args) catch {
+                log.failed = true;
+            };
+        }
+
+        /// `{"machine":"<digest>","settings":<settings>}`, and the newline.
+        fn writeFirst(w: *Writer, settings: M.Settings) Writer.Error!void {
+            try w.print("{{\"machine\":\"{x:0>16}\",\"settings\":", .{M.digest});
+            var jw: Stringify = .{ .writer = w };
+            try writeValue(&jw, settings);
+            try w.writeAll("}\n");
+            try w.flush();
+        }
+
+        /// `{"message":<input>`, which the check ends.
+        fn writeMessage(w: *Writer, input: Input) Writer.Error!void {
+            try w.writeAll("{\"message\":");
+            var jw: Stringify = .{ .writer = w };
+            try writeValue(&jw, input);
+        }
+
+        /// `,"check":{"event":…,"effects":…,"sources":…}}`, and the newline.
+        fn writeCheck(w: *Writer, check: Check) Writer.Error!void {
+            try w.writeAll(",\"check\":{");
+            inline for (comptime std.enums.values(Part), 0..) |part, i| {
+                if (i != 0) try w.writeByte(',');
+                try w.print("\"{t}\":\"{x:0>16}\"", .{ part, @field(check, @tagName(part)) });
+            }
+            try w.writeAll("}}\n");
+            try w.flush();
+        }
+
+        /// A check of what a message led to: a hash of each part.
+        pub const Check = struct {
+            event: u64,
+            effects: u64,
+            sources: u64,
+
+            pub fn of(to: Rt.Led) Check {
+                var event: std.hash.Wyhash = .init(0);
+                typed.hash(&event, to.event);
+                var effects: std.hash.Wyhash = .init(0);
+                typed.hash(&effects, to.started);
+                var sources: std.hash.Wyhash = .init(0);
+                typed.hash(&sources, to.switched);
+                return .{ .event = event.final(), .effects = effects.final(), .sources = sources.final() };
+            }
+
+            /// The first part in which `a` and `b` differ, null if none does.
+            pub fn differs(a: Check, b: Check) ?Part {
+                inline for (comptime std.enums.values(Part)) |part| {
+                    if (@field(a, @tagName(part)) != @field(b, @tagName(part))) return part;
+                }
+                return null;
+            }
+        };
+
+        /// A line of a message, as a reader reads it.
+        pub const Line = struct {
+            /// The message's place in the log, from 0: the first line is none.
+            index: usize,
+            /// The line, without its newline: part of the text.
+            text: []const u8,
+            input: Input,
+            check: Check,
+        };
+
+        /// Reads the text of a log a line at a time. The text must outlive
+        /// it.
+        pub const Reader = struct {
+            gpa: Allocator,
+            text: []const u8,
+            /// Where the next line begins.
+            at: usize,
+            /// The digest of the machine the session was recorded on.
+            machine: u64,
+            /// The project's settings of the session, in `first`; null for a
+            /// log of another machine, whose settings this machine can't read.
+            settings: ?M.Settings,
+            /// Holds the settings.
+            first: ArenaAllocator,
+            /// Holds the message last read, until the next one is.
+            line: ArenaAllocator,
+            /// The place of the next message.
+            index: usize = 0,
+
+            /// Reads the first line of `text`. `error.NoFirstLine` if `text`
+            /// holds no whole line.
+            pub fn init(gpa: Allocator, text: []const u8) ReadError!Reader {
+                var r: Reader = .{
+                    .gpa = gpa,
+                    .text = text,
+                    .at = 0,
+                    .machine = 0,
+                    .settings = null,
+                    .first = .init(gpa),
+                    .line = .init(gpa),
+                };
+                errdefer r.deinit();
+                const line = r.nextLine() orelse return error.NoFirstLine;
+                const object = try objectOf(try r.parse(r.first.allocator(), line), &.{ "machine", "settings" });
+                r.machine = try hashOf(object, "machine");
+                if (r.machine != M.digest) return r;
+                const settings = object.get("settings") orelse return error.MissingField;
+                r.settings = try valueOf(M.Settings, r.first.allocator(), settings);
+                return r;
+            }
+
+            pub fn deinit(r: *Reader) void {
+                r.first.deinit();
+                r.line.deinit();
+                r.* = undefined;
+            }
+
+            /// Was the log recorded on this machine?
+            pub fn ofThisMachine(r: *const Reader) bool {
+                return r.machine == M.digest;
+            }
+
+            /// The next message, valid until the next call; null after the
+            /// last whole line. A log of another machine has none.
+            pub fn next(r: *Reader) ReadError!?Line {
+                if (!r.ofThisMachine()) return null;
+                const text = r.nextLine() orelse return null;
+                _ = r.line.reset(.retain_capacity);
+                const a = r.line.allocator();
+                const object = try objectOf(try r.parse(a, text), &.{ "message", "check" });
+                const check = try objectOf(object.get("check") orelse return error.MissingField, &.{
+                    "event", "effects", "sources",
+                });
+                defer r.index += 1;
+                return .{
+                    .index = r.index,
+                    .text = text,
+                    .input = try valueOf(Input, a, object.get("message") orelse return error.MissingField),
+                    .check = .{
+                        .event = try hashOf(check, "event"),
+                        .effects = try hashOf(check, "effects"),
+                        .sources = try hashOf(check, "sources"),
+                    },
+                };
+            }
+
+            /// What follows the last whole line: the part of a line that was
+            /// cut off, empty for a log that ends with its newline.
+            pub fn cutOff(r: *const Reader) []const u8 {
+                const end = if (std.mem.lastIndexOfScalar(u8, r.text, '\n')) |i| i + 1 else 0;
+                return r.text[end..];
+            }
+
+            fn nextLine(r: *Reader) ?[]const u8 {
+                const end = std.mem.indexOfScalarPos(u8, r.text, r.at, '\n') orelse return null;
+                defer r.at = end + 1;
+                return r.text[r.at..end];
+            }
+
+            fn parse(_: *Reader, a: Allocator, line: []const u8) ReadError!std.json.Value {
+                const options: std.json.ParseOptions = .{ .allocate = .alloc_always, .parse_numbers = false };
+                return std.json.parseFromSliceLeaky(std.json.Value, a, line, options);
+            }
+
+            /// A replay of the rest of the log on `rt`, a message each time its
+            /// `next` is called. `rt` is fresh, on an app core made from
+            /// `settings`. `error.OtherMachine` for a log of another machine,
+            /// before any message. The reader must outlive the replay.
+            pub fn replaying(r: *Reader, rt: *Rt) error{OtherMachine}!Replay {
+                if (!r.ofThisMachine()) return error.OtherMachine;
+                return .{ .reader = r, .rt = rt };
+            }
+
+            /// Hands every message of the rest of the log to `rt`, as
+            /// `replaying` does, up to the first whose check differs. Returns
+            /// the last message it replayed, null for a log without messages.
+            pub fn replay(r: *Reader, rt: *Rt) (ReadError || error{OtherMachine})!?Replayed {
+                var replay_of = try r.replaying(rt);
+                var last: ?Replayed = null;
+                while (try replay_of.next()) |replayed| last = replayed;
+                return last;
+            }
+        };
+
         /// A message of a log that was replayed, and how it ended.
         pub const Replayed = struct {
             /// Its place in the log, from 0.
             index: usize,
-            /// The message, as the log holds it.
+            /// The message, as the log holds it, and its line.
             input: Input,
+            text: []const u8,
             /// The event it led to, valid as the runtime's events are: until
             /// the next message.
             event: Event,
+            /// The first part in which what it led to differs from what the
+            /// log's check says; null if none does. The replay stops after it.
+            differs: ?Part,
         };
 
         /// Hands the messages of a log to a runtime one at a time, so that
         /// a caller sees how each ended, and may read the runtime between
         /// two.
         pub const Replay = struct {
-            log: *const Self,
+            reader: *Reader,
             rt: *Rt,
-            /// The place of the next message in the log.
-            index: usize = 0,
+            /// The message whose check differed, and in which part.
+            differed: ?struct { index: usize, part: Part } = null,
 
             /// Hands the next message of the log to the runtime, through the
             /// function that received it, and takes the effects it asked for and the
             /// runs of sources it turned on and off, as a driver does; none
             /// is run, since the log holds how each effect ended and what
-            /// each run posted. Null once every message is replayed.
-            pub fn next(r: *Replay) ?Replayed {
-                if (r.index == r.log.inputs.items.len) return null;
-                const input = r.log.inputs.items[r.index];
+            /// each run posted. It compares what the message led to with
+            /// the check of its line. Null once every message is replayed,
+            /// or after one whose check differed.
+            pub fn next(r: *Replay) ReadError!?Replayed {
+                if (r.differed != null) return null;
+                const line = try r.reader.next() orelse return null;
                 const rt = r.rt;
-                const event = switch (input) {
+                const event = switch (line.input) {
                     .start => rt.start(),
                     .send => |s| rt.sendAny(s.action, s.payload, s.revision),
                     .edit => |e| rt.edit(e.fields, e.revision),
@@ -281,11 +533,44 @@ pub fn MessageLog(comptime M: type) type {
                     .refresh => rt.refresh(),
                     .refuse => |o| rt.refuse(o),
                 };
-                _ = rt.takeStarted();
-                _ = rt.takeSources();
-                defer r.index += 1;
-                return .{ .index = r.index, .input = input, .event = event };
+                const to: Rt.Led = .{ .event = event, .started = rt.takeStarted(), .switched = rt.takeSources() };
+                const differs = Check.differs(line.check, .of(to));
+                if (differs) |part| r.differed = .{ .index = line.index, .part = part };
+                return .{
+                    .index = line.index,
+                    .input = line.input,
+                    .text = line.text,
+                    .event = event,
+                    .differs = differs,
+                };
             }
         };
     };
+}
+
+test "a float without a JSON number is a string, and reads back" {
+    var arena: ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Ratios = struct { ratios: []const f64, none: void, wide: f32 };
+    const nan = std.math.nan(f64);
+    const inf = std.math.inf(f64);
+    const ratios: Ratios = .{ .ratios = &.{ 0.5, nan, inf, -inf }, .none = {}, .wide = -inf };
+    var out: Writer.Allocating = .init(a);
+    var jw: Stringify = .{ .writer = &out.writer };
+    try writeValue(&jw, ratios);
+    try std.testing.expectEqualStrings(
+        \\{"ratios":[0.5,"NaN","Infinity","-Infinity"],"none":{},"wide":"-Infinity"}
+    , out.written());
+    const options: std.json.ParseOptions = .{ .allocate = .alloc_always, .parse_numbers = false };
+    const json = try std.json.parseFromSliceLeaky(std.json.Value, a, out.written(), options);
+    const read = try valueOf(Ratios, a, json);
+    try std.testing.expectEqual(0.5, read.ratios[0]);
+    try std.testing.expect(std.math.isNan(read.ratios[1]));
+    try std.testing.expectEqual(inf, read.ratios[2]);
+    try std.testing.expectEqual(-inf, read.ratios[3]);
+    try std.testing.expectEqual(-std.math.inf(f32), read.wide);
+    // Another string is no float.
+    const other = try std.json.parseFromSliceLeaky(std.json.Value, a, "\"many\"", options);
+    try std.testing.expectError(error.InvalidCharacter, valueOf(f64, a, other));
 }

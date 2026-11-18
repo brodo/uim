@@ -73,8 +73,9 @@ test "a call of an operation that lists 200 effects runs through the runtime" {
 
 test "the log of a session of the large machine is written, read back and replayed" {
     const gpa = std.testing.allocator;
-    var log: uim.MessageLog(g) = .init(gpa);
-    defer log.deinit();
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var log: uim.MessageLog(g) = .init(&out.writer, {});
     var core: Core = .{};
     const rt = Rt.create(gpa, .of(&core));
     defer rt.destroy();
@@ -83,19 +84,24 @@ test "the log of a session of the large machine is written, read back and replay
     _ = rt.send(.r63, {}, shown.revision);
     const id = rt.takeStarted()[0].call.id;
     _ = rt.resolve(id, .{ .result = .{ .e63 = {} } });
-    const text = try std.fmt.allocPrint(gpa, "{f}", .{log});
-    defer gpa.free(text);
 
-    var read = try uim.MessageLog(g).read(gpa, text);
+    var read = try uim.MessageLog(g).Reader.init(gpa, out.written());
     defer read.deinit();
     var again: Core = .{};
     const fresh = Rt.create(gpa, .of(&again));
     defer fresh.destroy();
-    var replay = read.replaying(fresh);
+    var replay = try read.replaying(fresh);
     var count: usize = 0;
-    while (replay.next()) |replayed| : (count += 1) try expect(replayed.event == .shown);
+    while (try replay.next()) |replayed| : (count += 1) {
+        try expect(replayed.event == .shown);
+        try expectEqual(null, replayed.differs);
+    }
     try expectEqual(3, count);
     try expectEqual(rt.revision, fresh.revision);
+}
+
+test "the large machine has a digest" {
+    try expect(comptime g.digest != 0);
 }
 
 test "the header of the large machine is written, and its simulation has a point for each effect" {

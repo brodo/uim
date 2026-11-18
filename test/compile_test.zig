@@ -265,3 +265,32 @@ test "a form's fields as an enum, and the label of each field of a form that dec
     // A form whose type declares no label has none.
     try expectEqual(null, F.labelOf(.Plain, .title));
 }
+
+/// A machine of one view, whose names, types and tables a test changes one at a time.
+fn little(comptime view: uim.def.Name, comptime Model: type, comptime global: bool) type {
+    return uim.Compiled(.{
+        .start = .to(view),
+        .state = struct {},
+        .views = &.{.{ .name = view, .kind = .main, .view_model = Model, .global = global }},
+    });
+}
+
+test "a machine's digest is made when it is compiled, and differs with its names, its types and its tables" {
+    const Model = struct { title: []const u8, count: u32 };
+    const Tree = struct { name: []const u8, children: []const @This() };
+    const digests = comptime [_]u64{
+        little(.Home, Model, false).digest,
+        // Another name of the view, of a field, a type of a field, a view that takes the global actions.
+        little(.Start, Model, false).digest,
+        little(.Home, struct { name: []const u8, count: u32 }, false).digest,
+        little(.Home, struct { title: []const u8, count: u64 }, false).digest,
+        little(.Home, Model, true).digest,
+        // A type that holds itself.
+        little(.Home, Tree, false).digest,
+    };
+    for (digests, 0..) |a, i| for (digests[i + 1 ..]) |b| try expect(a != b);
+    // The same machine, compiled again, has the same digest; and so does a type of the same fields.
+    try expectEqual(digests[0], comptime little(.Home, Model, false).digest);
+    try expectEqual(digests[0], comptime little(.Home, struct { title: []const u8, count: u32 }, false).digest);
+    try expect(g.digest != digests[0]);
+}
