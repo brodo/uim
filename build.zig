@@ -242,6 +242,20 @@ pub fn build(b: *std.Build) void {
     shells.root_module.addCSourceFile(.{ .file = b.path("test/header/shell.c"), .flags = &c_flags });
     shells.root_module.addCSourceFile(.{ .file = b.path("test/header/shell.cpp"), .flags = &cpp_flags });
     test_step.dependOn(&shells.step);
+
+    // What a shown event costs to build, with a long list in the main view's model, alone and
+    // under a menu. It runs only when asked for, in the mode `-Doptimize` names.
+    const bench = b.addExecutable(.{
+        .name = "shown_bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("bench/shown_bench.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "uim", .module = uim }},
+        }),
+    });
+    const bench_step = b.step("bench", "Measure what a shown event costs with a long list");
+    bench_step.dependOn(&b.addRunArtifact(bench).step);
 }
 
 /// For the build script of a project that depends on this package: the C

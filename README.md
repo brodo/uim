@@ -84,12 +84,18 @@ The API of each part is described at the top of its file and on its declarations
   hold, take and return
 - `test/`: The tests of each part, on machines written in Zig beside them; `test/header/` has a
   shell in C and one in C++ that the tests compile on a header with every warning an error
+- `bench/`: `shown_bench.zig`, what a `Shown` event costs per message when the main view's model
+  holds a long list, alone and under a menu: the hooks, the runtime around them, the C ABI's
+  conversion and a log's check
 
 ## Build
 
 ```bash
 cd uim; zig build test
 ```
+
+`zig build bench` runs the benchmark, in Debug; `zig build bench -Doptimize=ReleaseFast` in a
+release build.
 
 ## Use in a project
 
