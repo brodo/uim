@@ -238,7 +238,7 @@ pub fn build(b: *std.Build) void {
 
     // A machine whose types cross the C ABI, and the header of its ABI as a
     // C compiler reads it. The test calls the core through that header.
-    const typed_h = headerOf(b, b.path("src"), "typed.h", b.path("test/typed_machine.zig"), "t");
+    const typed_h = headerOf(b, b.path("src"), "typed.h", b.path("test/typed_machine.zig"), &.{}, "t");
     const typed_header = b.addTranslateC(.{
         .root_source_file = typed_h,
         .target = target,
@@ -256,6 +256,42 @@ pub fn build(b: *std.Build) void {
         }),
     });
     test_step.dependOn(&b.addRunArtifact(typed_tests).step);
+
+    // A machine that imports a module of the build's options, and its header: the module, of no
+    // target, is compiled for the host in the generator and for the target in the test.
+    const machine_options = b.addOptions();
+    machine_options.addOption([]const u8, "version", "1.2.3");
+    const machine_options_module = machine_options.createModule();
+    const options_imports: []const std.Build.Module.Import = &.{
+        .{ .name = "machine_options", .module = machine_options_module },
+    };
+    const options_machine_file = b.path("test/options_machine.zig");
+    const options_h = headerOf(b, b.path("src"), "options.h", options_machine_file, options_imports, "o");
+    const options_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/options_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "options_h", .module = b.addTranslateC(.{
+                    .root_source_file = options_h,
+                    .target = target,
+                    .optimize = optimize,
+                }).createModule() },
+                .{ .name = "options_machine", .module = b.createModule(.{
+                    .root_source_file = options_machine_file,
+                    .target = target,
+                    .optimize = optimize,
+                    .imports = &.{
+                        .{ .name = "uim", .module = uim },
+                        .{ .name = "machine_options", .module = machine_options_module },
+                    },
+                }) },
+                .{ .name = "machine_options", .module = machine_options_module },
+            },
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(options_tests).step);
 
     // A shell in C and one in C++ on that header, with every warning an error.
     const shells = b.addObject(.{
@@ -288,36 +324,45 @@ pub fn build(b: *std.Build) void {
 /// For the build script of a project that depends on this package: the C
 /// header, called `name`, of the ABI that `uim.abi.exportAll` exports under
 /// `prefix` for the machine in `machine_file`. That file declares `M`, the
-/// compiled machine, and imports `uim` and files beside it. The header is
-/// written again whenever the machine changes.
+/// compiled machine, and imports `uim`, files beside it and the modules
+/// `imports` names. Those are compiled for the host, where the generator runs:
+/// a module of no target, as one of `b.addOptions()` is, is the same module the
+/// project's own machine imports. The header is written again whenever the
+/// machine or one of them changes.
 ///
 ///     const uim_dep = b.dependency("uim", .{ .target = target, .optimize = optimize });
-///     const header = @import("uim").addMachineHeader(b, uim_dep, "app.h", b.path("src/machine.zig"), "app");
+///     const options = b.addOptions();
+///     options.addOption([]const u8, "version", "1.0.0");
+///     const imports: []const std.Build.Module.Import = &.{.{ .name = "options", .module = options.createModule() }};
+///     const header = @import("uim").addMachineHeader(b, uim_dep, "app.h", b.path("src/machine.zig"), imports, "app");
 ///     b.getInstallStep().dependOn(&b.addInstallHeaderFile(header, "app.h").step);
 pub fn addMachineHeader(
     b: *std.Build,
     uim_dep: *std.Build.Dependency,
     name: []const u8,
     machine_file: std.Build.LazyPath,
+    imports: []const std.Build.Module.Import,
     prefix: []const u8,
 ) std.Build.LazyPath {
-    return headerOf(b, uim_dep.path("src"), name, machine_file, prefix);
+    return headerOf(b, uim_dep.path("src"), name, machine_file, imports, prefix);
 }
 
-/// Builds `uim-gen` for the machine in `machine_file` and runs it. It runs
-/// at build time, so it is built for the host.
+/// Builds `uim-gen` for the machine in `machine_file`, which imports `uim` and
+/// `imports`, and runs it. It runs at build time, so it is built for the host.
 fn headerOf(
     b: *std.Build,
     src: std.Build.LazyPath,
     name: []const u8,
     machine_file: std.Build.LazyPath,
+    imports: []const std.Build.Module.Import,
     prefix: []const u8,
 ) std.Build.LazyPath {
     const uim = b.createModule(.{ .root_source_file = src.path(b, "root.zig"), .target = b.graph.host });
+    const uim_import: []const std.Build.Module.Import = &.{.{ .name = "uim", .module = uim }};
     const machine = b.createModule(.{
         .root_source_file = machine_file,
         .target = b.graph.host,
-        .imports = &.{.{ .name = "uim", .module = uim }},
+        .imports = std.mem.concat(b.allocator, std.Build.Module.Import, &.{ uim_import, imports }) catch @panic("OOM"),
     });
     const gen = b.addExecutable(.{
         .name = "uim-gen",

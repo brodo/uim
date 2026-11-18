@@ -331,8 +331,9 @@ An app with several windows creates a core for each.
     and every id with the number, the core uses; a session through the header's typed functions;
     an event that outlives the core
   - Uses: `uim-gen` on a small machine; the header as a C compiler reads it (`translate-c`), and a
-    shell in C and one in C++ compiled on it with every warning an error (`test/header/`)
-  - Zig: `test/typed_test.zig`
+    shell in C and one in C++ compiled on it with every warning an error (`test/header/`); the
+    header of a machine that imports a module of the build's options
+  - Zig: `test/typed_test.zig`, `test/options_test.zig`
 - Typed executors
   - What: The Zig types of a machine's executors; typed executors through a host, one effect
     after the other
@@ -802,7 +803,11 @@ a message sent before it is dropped, and no event answers it. The functions carr
 time comes from a source routed to `uim.host.every` (§2, §6.4).
 
 The shells get the ABI as one C header, which `uim-gen --prefix=app` writes from the machine
-and its Zig types at build time. It declares the functions, the event structs, an id type for
+and its Zig types at build time. A project's build calls `addMachineHeader` with the machine's
+file and the modules it imports beside `uim`, a module of the build's options among them, which
+the generator compiles for the host
+([ADR 0183](../../docs/adr/0183-a-machines-header-is-generated-with-the-modules-its-build-names.md)).
+The header declares the functions, the event structs, an id type for
 every kind of id, a struct for every type a value of the ABI uses, and typed `static inline`
 functions for the machine at hand. These are its parts that are the same for every machine:
 

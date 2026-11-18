@@ -119,11 +119,16 @@ Its machine is a file of its own source that imports `uim` and declares `M`, the
 machine (`uim.Compiled(machine)`), which `Runtime`, `Host`, `abi.Abi` and `sim.Simulation` take.
 
 `addMachineHeader` returns the C header of the ABI that `uim.abi.exportAll` exports under the
-prefix given last:
+prefix given last. Before it come the modules the machine imports beside `uim`, a list of none
+for a machine of `uim` and the files beside it:
 
 ```zig
-const header = @import("uim").addMachineHeader(b, uim_dep, "app.h", b.path("src/machine.zig"), "app");
+const header = @import("uim").addMachineHeader(b, uim_dep, "app.h", b.path("src/machine.zig"), &.{}, "app");
 b.getInstallStep().dependOn(&b.addInstallHeaderFile(header, "app.h").step);
 ```
 
-The header is written again whenever the machine changes.
+A machine that imports a module of the build's options names it there, and the project's own
+module of the machine imports the same one: a module of options is of no target, and the
+generator compiles it for the host
+([ADR 0183](../docs/adr/0183-a-machines-header-is-generated-with-the-modules-its-build-names.md)).
+The header is written again whenever the machine or one of those modules changes.
