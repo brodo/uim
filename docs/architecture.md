@@ -86,6 +86,8 @@ A test checks these layers from the source and from the types (§5,
 "No IO" refuses all of `std.Io` but its `Writer` and `Reader`, its clock with it, and allows
 `std.time`, whose units and calendar read no clock
 ([ADR 0127](../../docs/adr/0127-the-layers-check-names-what-does-io-and-std-time-does-none.md)).
+The simulator runs the seeds of an exploration on threads of the `Io` it is handed, and does no
+other IO (§5.1).
 
 "Pure" means no IO, no clock and no randomness. Time and ids come in as data. The runtime plus the
 app core is a deterministic function of the messages it receives: the simulator relies on it to
@@ -278,7 +280,8 @@ An app with several windows creates a core for each.
     than its variable, one that reads what its place doesn't have, one that gives a reason it
     names in no view, an app core without `whyNot` for a machine whose conditions name reasons,
     and one whose `whyNot` has no words for a reason, two reasons of one C name, a simulator's
-    world without `fail` where an executor fails with an error that carries data
+    world without `fail` where an executor fails with an error that carries data, an
+    exploration handed a maker that is not a `*const`
   - Uses: A file each with one mistake, whose build must fail with the error `build.zig` names
     beside it (`expect_errors`)
   - Zig: `test/refused/`
@@ -298,8 +301,10 @@ An app with several windows creates a core for each.
   - What: The core and fake executors fit together
   - Uses: `Host` + fake executors
 - Simulation
-  - What: Random sessions with invariants checked after every message (§5.1)
-  - Uses: The simulator + fakes, driven by a seed
+  - What: Random sessions with invariants checked after every message, and explorations of
+    several seeds at once (§5.1)
+  - Uses: The simulator + fakes, driven by a seed; `zig build test -Dsanitize-thread` runs
+    the seeds of an exploration, and the host's threads, under the thread sanitizer
   - Zig: `src/sim.zig` (the simulator), `test/sim_test.zig`
 - Message log
   - What: A session's messages, recorded, written, read back and replayed on a fresh core,
@@ -496,11 +501,27 @@ from where earlier sessions reached something new, and says what no session reac
   The seed drives the choice of prefixes and every message after them, so one seed and budget
   give the same rounds and the same result. A violation holds the steps of its round, the prefix
   among them, and `shrink` and `replay` take it.
-- **Coverage.** `explore` returns the violation, if there is one, and a `Coverage`: the points
-  reached, each with its prefix, and those not reached. A project's test lists the points it
-  accepts as not reached, as values of `Point`, and fails on any other. Of those it
-  says no round can reach, it fails on one a round reached; one that only the budget leaves out
-  may be reached.
+- **Seeds.** `explore(gpa, io, &maker, seeds, budget)` runs an exploration for each seed of the
+  list, with the budget for each, on a thread of `io` of its own; a list of one runs on the
+  caller's thread
+  ([ADR 0180](../../docs/adr/0180-an-exploration-runs-several-seeds-at-once-and-a-point-any-of-them-reaches-is-reached.md)).
+  The seeds share nothing: each has its own cores, worlds and runtimes, which `maker.make(a)`
+  makes on its thread with the allocator `a` it is handed, and its own record. `maker` is a
+  `*const`, or the exploration doesn't compile. Every seed allocates from `gpa`, which
+  `explore` hands to the threads behind a lock of its own, so `gpa` needn't serve threads. A
+  run takes the time of its slowest seed and the memory of all of them.
+- **Coverage.** `explore` returns the violation, if there is one, and a `Coverage` of all the
+  seeds together: the points a seed reached, each with the shortest prefix among the seeds that
+  reached it (of the first seed in the list where two are as short), the seed of that prefix
+  and how many seeds reached it; and those every seed missed. `explorations` says, per seed,
+  how many rounds it ran and points it reached. A violation of any seed is the exploration's:
+  that of the first seed in the list that found one, whichever ended first, so two runs say the
+  same; `Violation.seed` names it, and `shrink` and `replay` take it as they take one of a single
+  seed. A project's test lists the points it accepts as not reached, as values of `Point`, and
+  fails on any other. Of those it says no round can reach, it fails on one a round of any seed
+  reached; one that only the budget leaves out may be reached. `writeThin(w, n)` writes the
+  points fewer than `n` seeds reached, as a list of points with the count of each, so a test
+  shows on request a point few seeds reach, without failing on it.
 
 The simulator is part of the library (`src/sim.zig`): `sim.Simulation(M)` for the compiled
 machine `M`. What it needs to know about a project comes from the project's `World`.

@@ -1,7 +1,7 @@
 //! The library's own layers (docs/architecture.md, section 1): what a
-//! machine is written in and compiled into, and the runtime and the
-//! simulator on it, do no IO; the host runs threads and timers and no IO of
-//! an app's own; the C ABI sits on the host, and records a session in a
+//! machine is written in and compiled into, and the runtime on it, do no
+//! IO; the simulator runs the seeds of an exploration on threads; the host
+//! runs threads and timers and no IO of an app's own; the C ABI sits on the host, and records a session in a
 //! message log when a shell asks it to. The build copies `src/` beside
 //! this file, so `@embedFile` reads it, and gives the copy's path as
 //! `sources`, so that a test reads its folder and finds a file with no layer.
@@ -63,7 +63,7 @@ const rules: std.enums.EnumFieldStruct(Layer, check.Rules, null) = .{
     .machine = .{ .imports = &.{.machine}, .io = .none },
     .c_layout = .{ .imports = &.{}, .io = .none },
     .runtime = .{ .imports = &.{.machine}, .io = .none },
-    .simulator = .{ .imports = &.{ .machine, .runtime }, .io = .none },
+    .simulator = .{ .imports = &.{ .machine, .runtime }, .io = .threads },
     .message_log = .{ .imports = &.{ .machine, .runtime }, .io = .none },
     .host = .{ .imports = &.{ .machine, .runtime }, .io = .threads },
     .c_abi = .{ .imports = &.{ .machine, .c_layout, .runtime, .message_log, .host }, .io = .threads },

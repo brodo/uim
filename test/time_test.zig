@@ -58,6 +58,7 @@ const Host = uim.Host(M);
 
 /// An app core that keeps the time a tick posts, and words it.
 const Timed = struct {
+    gpa: Allocator,
     runtime: *Rt,
     world: S.World,
     /// The intervals of the sources, by source.
@@ -75,15 +76,19 @@ const Timed = struct {
     asked: u32 = 0,
 
     fn create() *Timed {
-        const t = uim.must(gpa.create(Timed));
-        t.* = .{ .runtime = undefined, .world = .of(t) };
-        t.runtime = Rt.create(gpa, .of(t));
+        return createWith(gpa);
+    }
+
+    fn createWith(a: Allocator) *Timed {
+        const t = uim.must(a.create(Timed));
+        t.* = .{ .gpa = a, .runtime = undefined, .world = .of(t) };
+        t.runtime = Rt.create(a, .of(t));
         return t;
     }
 
     pub fn destroy(t: *Timed) void {
         t.runtime.destroy();
-        gpa.destroy(t);
+        t.gpa.destroy(t);
     }
 
     pub fn state(_: *const Timed, _: Allocator, _: []const Rt.Running) M.State {
@@ -152,8 +157,8 @@ const Timed = struct {
     }
 
     const Make = struct {
-        pub fn make(_: *const Make) !*Timed {
-            return create();
+        pub fn make(_: *const Make, a: Allocator) !*Timed {
+            return createWith(a);
         }
     };
 };

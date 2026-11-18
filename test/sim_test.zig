@@ -12,6 +12,7 @@ const no_way_out = machines.no_way_out.M;
 const busy = machines.busy.M;
 const core_data = machines.core_data.M;
 const gpa = std.testing.allocator;
+const io = std.testing.io;
 const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
 const expectEqualStrings = std.testing.expectEqualStrings;
@@ -36,6 +37,7 @@ fn Core(comptime M: type) type {
         const S = sim.Simulation(M);
         const Rt = S.Rt;
 
+        gpa: Allocator,
         runtime: *Rt,
         world: S.World,
         bug: Bug,
@@ -45,7 +47,7 @@ fn Core(comptime M: type) type {
         ok_under_a_dialog: bool = false,
         ok: bool = true,
         /// The values of the form F while a view of it is open.
-        forms: uim.FormStore(M) = .init(gpa),
+        forms: uim.FormStore(M),
         has_files: bool = true,
         picked: usize = 0,
         progress: i64 = 0,
@@ -55,11 +57,11 @@ fn Core(comptime M: type) type {
         again: std.ArrayList(u64) = .empty,
 
         pub fn destroy(c: *Self) void {
-            c.asked.deinit(gpa);
-            c.again.deinit(gpa);
+            c.asked.deinit(c.gpa);
+            c.again.deinit(c.gpa);
             c.forms.deinit();
             c.runtime.destroy();
-            gpa.destroy(c);
+            c.gpa.destroy(c);
         }
 
         // ---- the app core ----
@@ -102,7 +104,7 @@ fn Core(comptime M: type) type {
                     .result => {
                         const first = std.mem.indexOfScalar(u64, c.again.items, call.id) == null;
                         if (comptime is(op, "Op.Push")) if (first) {
-                            c.again.append(gpa, call.id) catch @panic("out of memory");
+                            c.again.append(c.gpa, call.id) catch @panic("out of memory");
                             return @unionInit(M.Next(op), effects[0], {});
                         };
                         c.applied(op);
@@ -168,7 +170,7 @@ fn Core(comptime M: type) type {
             _: *const Rt.Shown,
         ) !?sim.Candidates {
             const asks = std.mem.eql(u8, field, "path") or std.mem.eql(u8, field, "title");
-            if (asks) try c.asked.append(gpa, place);
+            if (asks) try c.asked.append(c.gpa, place);
             switch (place) {
                 .payload => {
                     if (std.mem.eql(u8, field, "path"))
@@ -228,18 +230,20 @@ fn Maker(comptime M: type) type {
         always_ok: bool = false,
         ok_under_a_dialog: bool = false,
 
-        pub fn make(mk: *const Self) !*Core(M) {
-            const c = try gpa.create(Core(M));
-            errdefer gpa.destroy(c);
+        pub fn make(mk: *const Self, a: Allocator) !*Core(M) {
+            const c = try a.create(Core(M));
+            errdefer a.destroy(c);
             c.* = .{
+                .gpa = a,
                 .runtime = undefined,
                 .world = .of(c),
                 .bug = mk.bug,
                 .never_in_dialog = mk.never_in_dialog,
                 .always_ok = mk.always_ok,
                 .ok_under_a_dialog = mk.ok_under_a_dialog,
+                .forms = .init(a),
             };
-            c.runtime = S.Rt.create(gpa, .of(c));
+            c.runtime = S.Rt.create(a, .of(c));
             return c;
         }
 
@@ -297,7 +301,7 @@ test "every kind of message is sent" {
     var picked: usize = 0;
     var progress: i64 = 0;
     for (1..4) |seed| {
-        const core = try mk.make();
+        const core = try mk.make(gpa);
         defer core.destroy();
         var s: Busy.Simulator = .init(gpa, core.runtime, core.world, seed, .{});
         defer s.deinit();
@@ -313,7 +317,7 @@ test "every kind of message is sent" {
 
 test "an exploration reports for a step a call has left, which is refused, and reaches the point of its effect" {
     const mk: Maker(busy) = .{};
-    const found = try Busy.explore(gpa, &mk, 1, .{ .rounds = 200, .messages = 40 });
+    const found = try Busy.explore(gpa, io, &mk, &.{1}, .{ .rounds = 200, .messages = 40 });
     defer found.deinit();
     try expect(found.violation == null);
     // Op.Push asks for Push twice: the first is late once the call is at its second.
@@ -328,7 +332,7 @@ test "an exploration reports for a step a call has left, which is refused, and r
 
 test "an exploration posts for the runs that are on, and reaches each source turned on, off and on twice" {
     const mk: Maker(busy) = .{};
-    const found = try Busy.explore(gpa, &mk, 1, .{ .rounds = 200, .messages = 40 });
+    const found = try Busy.explore(gpa, io, &mk, &.{1}, .{ .rounds = 200, .messages = 40 });
     defer found.deinit();
     if (found.violation) |v| {
         std.debug.print("{f}\n", .{v});
@@ -360,7 +364,7 @@ test "a union in a payload is a case the simulator chooses, with a value it make
     var file = false;
     var line_ = false;
     for (0..4) |seed| {
-        const core = try mk.make();
+        const core = try mk.make(gpa);
         defer core.destroy();
         var s: Busy.Simulator = .init(gpa, core.runtime, core.world, seed, .{});
         defer s.deinit();
@@ -454,13 +458,13 @@ test "a violation is printed with its seed and its last messages" {
 
 test "steps replay the course of a run" {
     const mk: Maker(busy) = .{};
-    const first_core = try mk.make();
+    const first_core = try mk.make(gpa);
     defer first_core.destroy();
     var first: Busy.Simulator = .init(gpa, first_core.runtime, first_core.world, 3, .{});
     defer first.deinit();
     try expect(try first.run(80) == null);
 
-    const second_core = try mk.make();
+    const second_core = try mk.make(gpa);
     defer second_core.destroy();
     var second: Busy.Simulator = .init(gpa, second_core.runtime, second_core.world, 0, .{});
     defer second.deinit();
@@ -482,7 +486,7 @@ const Leaving = struct {
     fn create() !*Leaving {
         const mk: Maker(busy) = .{};
         const l = try gpa.create(Leaving);
-        l.* = .{ .core = try mk.make(), .world = undefined };
+        l.* = .{ .core = try mk.make(gpa), .world = undefined };
         l.world = .of(l);
         return l;
     }
@@ -552,6 +556,7 @@ test "a world is told what an effect the simulator fails or cancels left, and a 
 const Quiet = struct {
     const Rt = Busy.Rt;
 
+    gpa: Allocator,
     core: *Core(busy),
     runtime: *Rt,
     world: Busy.World,
@@ -561,21 +566,21 @@ const Quiet = struct {
     const Make = struct {
         forbidden: ?usize = null,
 
-        pub fn make(mk: *const Make) !*Quiet {
+        pub fn make(mk: *const Make, a: Allocator) !*Quiet {
             const inner: Maker(busy) = .{};
-            const q = try gpa.create(Quiet);
-            errdefer gpa.destroy(q);
-            const core = try inner.make();
-            q.* = .{ .core = core, .runtime = core.runtime, .world = undefined, .forbidden = mk.forbidden };
+            const q = try a.create(Quiet);
+            errdefer a.destroy(q);
+            const core = try inner.make(a);
+            q.* = .{ .gpa = a, .core = core, .runtime = core.runtime, .world = undefined, .forbidden = mk.forbidden };
             q.world = .of(q);
             return q;
         }
     };
 
     pub fn destroy(q: *Quiet) void {
-        q.changes.deinit(gpa);
+        q.changes.deinit(q.gpa);
         q.core.destroy();
-        gpa.destroy(q);
+        q.gpa.destroy(q);
     }
 
     pub fn fail(q: *Quiet, a: Allocator, comptime err: busy.DataError, request: *const Rt.Request) !?busy.DataOf(err) {
@@ -585,7 +590,7 @@ const Quiet = struct {
     pub fn disturb(q: *Quiet, _: Allocator, random: std.Random) !Busy.Disturbed {
         const drawn = random.uintLessThan(u8, 3);
         if (drawn == 0) return .unchanged;
-        try q.changes.append(gpa, random.int(u16));
+        try q.changes.append(q.gpa, random.int(u16));
         return if (drawn == 1) .changed else .{ .notified = .{ .watcher = .{} } };
     }
 
@@ -596,7 +601,7 @@ const Quiet = struct {
 
 test "a change from outside without a notification is a step, which a replay makes again" {
     const mk: Quiet.Make = .{};
-    const first = try mk.make();
+    const first = try mk.make(gpa);
     defer first.destroy();
     var s: Busy.Simulator = .init(gpa, first.runtime, first.world, 3, .{});
     defer s.deinit();
@@ -615,7 +620,7 @@ test "a change from outside without a notification is a step, which a replay mak
     try expect(unnotified != 0 and unnotified != changes);
 
     // A replay makes the same changes, and takes the same course.
-    const second = try mk.make();
+    const second = try mk.make(gpa);
     defer second.destroy();
     var t: Busy.Simulator = .init(gpa, second.runtime, second.world, 0, .{});
     defer t.deinit();
@@ -645,7 +650,7 @@ test "the invariants are checked after a change from outside that notified nothi
 test "an exploration reaches a change from outside that notified nothing, and its prefix ends with it" {
     const S = Busy;
     const mk: Quiet.Make = .{};
-    const found = try S.explore(gpa, &mk, 1, .{ .rounds = 100, .messages = 30 });
+    const found = try S.explore(gpa, io, &mk, &.{1}, .{ .rounds = 100, .messages = 30 });
     defer found.deinit();
     try expect(found.violation == null);
     try expect(found.coverage.has(.changed));
@@ -658,7 +663,7 @@ test "an exploration reaches a change from outside that notified nothing, and it
 
     // A world whose every change notifies the core never reaches it.
     const notifying: Maker(busy) = .{};
-    const other = try S.explore(gpa, &notifying, 1, .{ .rounds = 100, .messages = 30 });
+    const other = try S.explore(gpa, io, &notifying, &.{1}, .{ .rounds = 100, .messages = 30 });
     defer other.deinit();
     try expect(other.violation == null);
     try expect(!other.coverage.has(.changed));
@@ -666,7 +671,7 @@ test "an exploration reaches a change from outside that notified nothing, and it
 
 test "a world without hooks, for a machine without results and error data" {
     const mk: Maker(plain) = .{};
-    const core = try mk.make();
+    const core = try mk.make(gpa);
     defer core.destroy();
     var nothing: struct {} = .{};
     var s: Plain.Simulator = .init(gpa, core.runtime, .of(&nothing), 5, .{});
@@ -680,7 +685,7 @@ test "a world without `fail`, for a machine whose only error with data is raised
     try expectEqual(0, S.executor_data_errors.len);
     try expectEqual(1, @typeInfo(core_data.DataError).@"enum".field_names.len);
     const mk: Maker(core_data) = .{};
-    const core = try mk.make();
+    const core = try mk.make(gpa);
     defer core.destroy();
     var nothing: struct {} = .{};
     var s: S.Simulator = .init(gpa, core.runtime, .of(&nothing), 5, .{});
@@ -692,7 +697,7 @@ test "a world without `fail`, for a machine whose only error with data is raised
 
 test "a world with only the hook its machine needs: the data of its errors" {
     const mk: Maker(busy) = .{};
-    const core = try mk.make();
+    const core = try mk.make(gpa);
     defer core.destroy();
     const Slow = struct {
         const Self = @This();
@@ -714,7 +719,7 @@ test "a world with only the hook its machine needs: the data of its errors" {
 
 test "the world is told where a value goes" {
     const mk: Maker(busy) = .{};
-    const core = try mk.make();
+    const core = try mk.make(gpa);
     defer core.destroy();
     var s: Busy.Simulator = .init(gpa, core.runtime, core.world, 2, .{});
     defer s.deinit();
@@ -739,7 +744,7 @@ test "a request is never failed with an error only the core raises" {
     const mk: Maker(busy) = .{};
     var failed: usize = 0;
     for (0..20) |seed| {
-        const core = try mk.make();
+        const core = try mk.make(gpa);
         defer core.destroy();
         var s: Busy.Simulator = .init(gpa, core.runtime, core.world, seed, .{});
         defer s.deinit();
@@ -825,18 +830,19 @@ const Folders = struct {
     const S = sim.Simulation(F);
     const Rt = S.Rt;
 
+    gpa: Allocator,
     runtime: *Rt,
     world: S.World,
     /// The effects the world ran, as "Op.Save Disk.Write".
     ran: std.ArrayList([]const u8) = .empty,
     waits: usize = 0,
     beside: usize = 0,
-    arena: std.heap.ArenaAllocator = .init(gpa),
+    arena: std.heap.ArenaAllocator,
 
     pub fn destroy(f: *Folders) void {
         f.arena.deinit();
         f.runtime.destroy();
-        gpa.destroy(f);
+        f.gpa.destroy(f);
     }
 
     pub fn state(_: *const Folders, _: Allocator, _: []const Rt.Running) F.State {
@@ -922,10 +928,10 @@ const Folders = struct {
     }
 
     const Make = struct {
-        pub fn make(_: *const Make) !*Folders {
-            const f = try gpa.create(Folders);
-            f.* = .{ .runtime = undefined, .world = .of(f) };
-            f.runtime = Rt.create(gpa, .of(f));
+        pub fn make(_: *const Make, a: Allocator) !*Folders {
+            const f = try a.create(Folders);
+            f.* = .{ .gpa = a, .runtime = undefined, .world = .of(f), .arena = .init(a) };
+            f.runtime = Rt.create(a, .of(f));
             return f;
         }
     };
@@ -939,7 +945,7 @@ test "the simulator holds and fails any step, the writers of one subject never o
         return error.TestUnexpectedViolation;
     };
     // The steps of a save ran in their order, and the world answered each.
-    const f = try mk.make();
+    const f = try mk.make(gpa);
     defer f.destroy();
     var s: Folders.S.Simulator = .init(gpa, f.runtime, f.world, 4, .{});
     defer s.deinit();
@@ -953,7 +959,7 @@ test "the simulator holds and fails any step, the writers of one subject never o
     // A reader of a folder runs beside a writer of it, in some session.
     var beside: usize = 0;
     for (0..10) |seed| {
-        const g = try mk.make();
+        const g = try mk.make(gpa);
         defer g.destroy();
         var t: Folders.S.Simulator = .init(gpa, g.runtime, g.world, seed, .{});
         defer t.deinit();
@@ -971,6 +977,7 @@ const Locks = struct {
     const S = sim.Simulation(L);
     const Rt = S.Rt;
 
+    gpa: Allocator,
     runtime: *Rt,
     world: S.World,
     ok: bool,
@@ -978,7 +985,7 @@ const Locks = struct {
 
     pub fn destroy(l: *Locks) void {
         l.runtime.destroy();
-        gpa.destroy(l);
+        l.gpa.destroy(l);
     }
 
     pub fn state(l: *const Locks, _: Allocator, _: []const Rt.Running) L.State {
@@ -1008,10 +1015,11 @@ const Locks = struct {
         made: *usize,
         flaky: bool = false,
 
-        pub fn make(mk: *const Make) !*Locks {
-            const l = try gpa.create(Locks);
-            l.* = .{ .runtime = undefined, .world = .of(l), .ok = !mk.flaky or mk.made.* % 2 == 0, .seen = mk.seen };
-            l.runtime = Rt.create(gpa, .of(l));
+        pub fn make(mk: *const Make, a: Allocator) !*Locks {
+            const l = try a.create(Locks);
+            const ok = !mk.flaky or mk.made.* % 2 == 0;
+            l.* = .{ .gpa = a, .runtime = undefined, .world = .of(l), .ok = ok, .seen = mk.seen };
+            l.runtime = Rt.create(a, .of(l));
             mk.made.* += 1;
             return l;
         }
@@ -1036,12 +1044,13 @@ const Reads = struct {
     const S = sim.Simulation(R);
     const Rt = S.Rt;
 
+    gpa: Allocator,
     runtime: *Rt,
     world: S.World,
 
     pub fn destroy(r: *Reads) void {
         r.runtime.destroy();
-        gpa.destroy(r);
+        r.gpa.destroy(r);
     }
 
     pub fn state(_: *const Reads, _: Allocator, _: []const Rt.Running) R.State {
@@ -1049,10 +1058,10 @@ const Reads = struct {
     }
 
     const Make = struct {
-        pub fn make(_: *const Make) !*Reads {
-            const r = try gpa.create(Reads);
-            r.* = .{ .runtime = undefined, .world = .of(r) };
-            r.runtime = Rt.create(gpa, .of(r));
+        pub fn make(_: *const Make, a: Allocator) !*Reads {
+            const r = try a.create(Reads);
+            r.* = .{ .gpa = a, .runtime = undefined, .world = .of(r) };
+            r.runtime = Rt.create(a, .of(r));
             return r;
         }
     };
@@ -1076,7 +1085,7 @@ test "an action whose condition can't hold in a view has no point there, and is 
     // The runtime never makes one available there (an invariant of the simulator), and the
     // exploration reaches every point but a change from outside, which the world never makes.
     const mk: Reads.Make = .{};
-    const found = try S.explore(gpa, &mk, 1, .{ .rounds = 60, .messages = 20 });
+    const found = try S.explore(gpa, io, &mk, &.{1}, .{ .rounds = 60, .messages = 20 });
     defer found.deinit();
     try expect(found.violation == null);
     try expectMissedOnlyChanged(found.coverage.missed);
@@ -1089,12 +1098,13 @@ const Values = struct {
     const S = sim.Simulation(V);
     const Rt = S.Rt;
 
+    gpa: Allocator,
     runtime: *Rt,
     world: S.World,
 
     pub fn destroy(v: *Values) void {
         v.runtime.destroy();
-        gpa.destroy(v);
+        v.gpa.destroy(v);
     }
 
     pub fn state(_: *const Values, _: Allocator, _: []const Rt.Running) V.State {
@@ -1102,10 +1112,10 @@ const Values = struct {
     }
 
     const Make = struct {
-        pub fn make(_: *const Make) !*Values {
-            const v = try gpa.create(Values);
-            v.* = .{ .runtime = undefined, .world = .of(v) };
-            v.runtime = Rt.create(gpa, .of(v));
+        pub fn make(_: *const Make, a: Allocator) !*Values {
+            const v = try a.create(Values);
+            v.* = .{ .gpa = a, .runtime = undefined, .world = .of(v) };
+            v.runtime = Rt.create(a, .of(v));
             return v;
         }
     };
@@ -1129,7 +1139,7 @@ test "an action whose condition holds in a view for no values of what it reads h
     // and a change from outside that notified nothing.
     try expectEqual(10, S.points.len);
     const mk: Values.Make = .{};
-    const found = try S.explore(gpa, &mk, 1, .{ .rounds = 60, .messages = 20 });
+    const found = try S.explore(gpa, io, &mk, &.{1}, .{ .rounds = 60, .messages = 20 });
     defer found.deinit();
     try expect(found.violation == null);
     // Only `wide` in Home, which never holds, is not reached, and a change from outside, which
@@ -1147,7 +1157,7 @@ test "an exploration reaches a view that random sessions of as many messages do 
     var made: usize = 0;
     const mk: Locks.Make = .{ .seen = &seen, .made = &made };
     for (0..rounds) |seed| {
-        const core = try mk.make();
+        const core = try mk.make(gpa);
         defer core.destroy();
         var s: S.Simulator = .init(gpa, core.runtime, core.world, seed, .{});
         defer s.deinit();
@@ -1156,7 +1166,7 @@ test "an exploration reaches a view that random sessions of as many messages do 
     try expect(!seen.contains(.Vault));
 
     seen = .empty;
-    const found = try S.explore(gpa, &mk, 1, .{ .rounds = rounds, .messages = messages });
+    const found = try S.explore(gpa, io, &mk, &.{1}, .{ .rounds = rounds, .messages = messages });
     defer found.deinit();
     try expect(found.violation == null);
     try expect(seen.contains(.Vault));
@@ -1195,6 +1205,7 @@ const Dial = struct {
     const S = sim.Simulation(D);
     const Rt = S.Rt;
 
+    gpa: Allocator,
     runtime: *Rt,
     world: S.World,
     at: machines.dial.Step = .s0,
@@ -1203,7 +1214,7 @@ const Dial = struct {
 
     pub fn destroy(d: *Dial) void {
         d.runtime.destroy();
-        gpa.destroy(d);
+        d.gpa.destroy(d);
     }
 
     pub fn state(d: *const Dial, _: Allocator, _: []const Rt.Running) D.State {
@@ -1240,14 +1251,14 @@ const Dial = struct {
         /// For a stuck dial, how many cores were made.
         made: ?*usize = null,
 
-        pub fn make(mk: *const Make) !*Dial {
-            const d = try gpa.create(Dial);
-            d.* = .{ .runtime = undefined, .world = .of(d), .opened = mk.opened };
+        pub fn make(mk: *const Make, a: Allocator) !*Dial {
+            const d = try a.create(Dial);
+            d.* = .{ .gpa = a, .runtime = undefined, .world = .of(d), .opened = mk.opened };
             if (mk.made) |made| {
                 d.turns = made.* == 0;
                 made.* += 1;
             }
-            d.runtime = Rt.create(gpa, .of(d));
+            d.runtime = Rt.create(a, .of(d));
             return d;
         }
     };
@@ -1260,7 +1271,7 @@ test "an exploration goes on from where a message first ended with values a cond
     var opened = false;
     const mk: Dial.Make = .{ .opened = &opened };
     for (0..rounds) |seed| {
-        const core = try mk.make();
+        const core = try mk.make(gpa);
         defer core.destroy();
         var s: S.Simulator = .init(gpa, core.runtime, core.world, seed, .{});
         defer s.deinit();
@@ -1272,7 +1283,7 @@ test "an exploration goes on from where a message first ended with values a cond
     // A message that first ends with the dial at a step is the end of a prefix, though it
     // reaches no point: each round can go on a step further. An exploration that keeps only
     // the prefixes of points doesn't open the vault in as many rounds with this seed.
-    const found = try S.explore(gpa, &mk, 1, .{ .rounds = rounds, .messages = messages });
+    const found = try S.explore(gpa, io, &mk, &.{1}, .{ .rounds = rounds, .messages = messages });
     defer found.deinit();
     try expect(found.violation == null);
     try expect(opened);
@@ -1289,7 +1300,7 @@ test "a core whose state answers a prefix kept for its values differently the se
     // most where the message reached no point first: in 200 messages two `up`s come in a
     // row. Replayed in a later core, whose dial doesn't turn, such a prefix sends its
     // messages again but ends with the dial at the start.
-    const found = try S.explore(gpa, &mk, 1, .{ .rounds = 100, .messages = 200 });
+    const found = try S.explore(gpa, io, &mk, &.{1}, .{ .rounds = 100, .messages = 200 });
     const v = found.violation orelse {
         found.deinit();
         return error.TestExpectedViolation;
@@ -1317,6 +1328,7 @@ const Prompted = struct {
     const S = sim.Simulation(P);
     const Rt = S.Rt;
 
+    gpa: Allocator,
     runtime: *Rt,
     world: S.World,
     asks: bool = true,
@@ -1324,7 +1336,7 @@ const Prompted = struct {
 
     pub fn destroy(p: *Prompted) void {
         p.runtime.destroy();
-        gpa.destroy(p);
+        p.gpa.destroy(p);
     }
 
     pub fn state(p: *const Prompted, _: Allocator, _: []const Rt.Running) P.State {
@@ -1343,10 +1355,10 @@ const Prompted = struct {
     const Make = struct {
         seen: *std.EnumSet(P.View),
 
-        pub fn make(mk: *const Make) !*Prompted {
-            const p = try gpa.create(Prompted);
-            p.* = .{ .runtime = undefined, .world = .of(p), .seen = mk.seen };
-            p.runtime = Rt.create(gpa, .of(p));
+        pub fn make(mk: *const Make, a: Allocator) !*Prompted {
+            const p = try a.create(Prompted);
+            p.* = .{ .gpa = a, .runtime = undefined, .world = .of(p), .seen = mk.seen };
+            p.runtime = Rt.create(a, .of(p));
             return p;
         }
     };
@@ -1363,7 +1375,7 @@ test "an exploration sends an action again while a case of the route it leads to
     // was never sent, and `go` comes first there. An exploration that does so only for what was
     // never sent doesn't open the vault in as many rounds with this seed, and does with 28 seeds
     // of 1 to 40: the switch must be off while `go` is chosen among seventeen actions.
-    const found = try S.explore(gpa, &mk, 1, .{ .rounds = rounds, .messages = messages });
+    const found = try S.explore(gpa, io, &mk, &.{1}, .{ .rounds = rounds, .messages = messages });
     defer found.deinit();
     try expect(found.violation == null);
     try expect(found.coverage.has(.{ .case = .{ .route = .@"Go.Route", .case = 0 } }));
@@ -1378,9 +1390,9 @@ test "an exploration is driven by its seed" {
     var made: usize = 0;
     const mk: Locks.Make = .{ .seen = &seen, .made = &made };
     const budget: S.Budget = .{ .rounds = 30, .messages = 30 };
-    const first = try S.explore(gpa, &mk, 7, budget);
+    const first = try S.explore(gpa, io, &mk, &.{7}, budget);
     defer first.deinit();
-    const second = try S.explore(gpa, &mk, 7, budget);
+    const second = try S.explore(gpa, io, &mk, &.{7}, budget);
     defer second.deinit();
     try expect(first.violation == null and second.violation == null);
     const a = first.coverage;
@@ -1400,7 +1412,7 @@ test "a core that answers a prefix differently the second time" {
     var seen: std.EnumSet(Locks.L.View) = .empty;
     var made: usize = 0;
     const mk: Locks.Make = .{ .seen = &seen, .made = &made, .flaky = true };
-    const found = try S.explore(gpa, &mk, 1, .{ .rounds = 200, .messages = 40 });
+    const found = try S.explore(gpa, io, &mk, &.{1}, .{ .rounds = 200, .messages = 40 });
     const v = found.violation orelse {
         found.deinit();
         return error.TestExpectedViolation;
@@ -1424,6 +1436,7 @@ const Seeded = struct {
     const S = sim.Simulation(L);
     const Rt = S.Rt;
 
+    gpa: Allocator,
     runtime: *Rt,
     world: S.World,
     notes: *Notes,
@@ -1445,7 +1458,7 @@ const Seeded = struct {
 
     pub fn destroy(l: *Seeded) void {
         l.runtime.destroy();
-        gpa.destroy(l);
+        l.gpa.destroy(l);
     }
 
     pub fn state(l: *const Seeded, _: Allocator, _: []const Rt.Running) L.State {
@@ -1489,16 +1502,17 @@ const Seeded = struct {
         unseeded: bool = false,
         limit: ?u32 = null,
 
-        pub fn make(mk: *const Make) !*Seeded {
-            const l = try gpa.create(Seeded);
+        pub fn make(mk: *const Make, a: Allocator) !*Seeded {
+            const l = try a.create(Seeded);
             l.* = .{
+                .gpa = a,
                 .runtime = undefined,
                 .world = .of(l),
                 .notes = mk.notes,
                 .unseeded = mk.unseeded,
                 .limit = mk.limit,
             };
-            l.runtime = Rt.create(gpa, .of(l));
+            l.runtime = Rt.create(a, .of(l));
             return l;
         }
     };
@@ -1523,7 +1537,7 @@ test "the prefixes of an exploration carry the seed of their world" {
     const S = Seeded.S;
     var notes: Seeded.Notes = .{};
     const mk: Seeded.Make = .{ .notes = &notes };
-    const found = try S.explore(gpa, &mk, 1, .{ .rounds = 600, .messages = 40, .starts = 4 });
+    const found = try S.explore(gpa, io, &mk, &.{1}, .{ .rounds = 600, .messages = 40, .starts = 4 });
     defer found.deinit();
     try expect(found.violation == null);
     // Rounds started from nothing with more than one seed: the gate was open in some and shut in others.
@@ -1553,7 +1567,7 @@ test "a violation of a world that behaves by its seed violates again when its st
     const S = Seeded.S;
     var notes: Seeded.Notes = .{};
     const mk: Seeded.Make = .{ .notes = &notes, .limit = 0 };
-    const found = try S.explore(gpa, &mk, 1, .{ .rounds = 600, .messages = 40, .starts = 4 });
+    const found = try S.explore(gpa, io, &mk, &.{1}, .{ .rounds = 600, .messages = 40, .starts = 4 });
     const v = found.violation orelse {
         found.deinit();
         return error.TestExpectedViolation;
@@ -1581,7 +1595,7 @@ test "a world that draws from elsewhere than its seed replays a prefix different
     const S = Seeded.S;
     var notes: Seeded.Notes = .{};
     const mk: Seeded.Make = .{ .notes = &notes, .unseeded = true };
-    const found = try S.explore(gpa, &mk, 1, .{ .rounds = 600, .messages = 40, .starts = 4 });
+    const found = try S.explore(gpa, io, &mk, &.{1}, .{ .rounds = 600, .messages = 40, .starts = 4 });
     defer found.deinit();
     const v = found.violation orelse return error.TestExpectedViolation;
     try expectContains(v.problem, "two runs of the same seed differ");
@@ -1589,21 +1603,22 @@ test "a world that draws from elsewhere than its seed replays a prefix different
 
 /// The app core and the world of `machines.lottery`: `$.ok` holds in a world
 /// whose seed is a multiple of `odds`, one in eight. The views it is shown
-/// are counted in `seen`.
+/// are counted in `seen`, if it is set.
 const Lottery = struct {
     const L = machines.lottery.M;
     const S = sim.Simulation(L);
     const Rt = S.Rt;
     const odds = 8;
 
+    gpa: Allocator,
     runtime: *Rt,
     world: S.World,
-    seen: *std.EnumSet(L.View),
+    seen: ?*std.EnumSet(L.View),
     ok: bool = false,
 
     pub fn destroy(l: *Lottery) void {
         l.runtime.destroy();
-        gpa.destroy(l);
+        l.gpa.destroy(l);
     }
 
     pub fn state(l: *const Lottery, _: Allocator, _: []const Rt.Running) L.State {
@@ -1615,16 +1630,16 @@ const Lottery = struct {
     }
 
     pub fn check(l: *Lottery, _: *const S.Simulator, shown: *const Rt.Shown, _: *sim.Problems) !void {
-        l.seen.insert(shown.top().view);
+        if (l.seen) |seen| seen.insert(shown.top().view);
     }
 
     const Make = struct {
-        seen: *std.EnumSet(L.View),
+        seen: ?*std.EnumSet(L.View) = null,
 
-        pub fn make(mk: *const Make) !*Lottery {
-            const l = try gpa.create(Lottery);
-            l.* = .{ .runtime = undefined, .world = .of(l), .seen = mk.seen };
-            l.runtime = Rt.create(gpa, .of(l));
+        pub fn make(mk: *const Make, a: Allocator) !*Lottery {
+            const l = try a.create(Lottery);
+            l.* = .{ .gpa = a, .runtime = undefined, .world = .of(l), .seen = mk.seen };
+            l.runtime = Rt.create(a, .of(l));
             return l;
         }
     };
@@ -1637,7 +1652,7 @@ test "an exploration reaches what lies behind an action that is seldom available
     var seen: std.EnumSet(Lottery.L.View) = .empty;
     const mk: Lottery.Make = .{ .seen = &seen };
     for (0..rounds) |seed| {
-        const core = try mk.make();
+        const core = try mk.make(gpa);
         defer core.destroy();
         var s: S.Simulator = .init(gpa, core.runtime, core.world, seed, .{});
         defer s.deinit();
@@ -1646,7 +1661,7 @@ test "an exploration reaches what lies behind an action that is seldom available
     try expect(!seen.contains(.Vault));
 
     seen = .empty;
-    const found = try S.explore(gpa, &mk, 1, .{ .rounds = rounds, .messages = messages, .starts = 4 });
+    const found = try S.explore(gpa, io, &mk, &.{1}, .{ .rounds = rounds, .messages = messages, .starts = 4 });
     defer found.deinit();
     try expect(found.violation == null);
     const coverage = found.coverage;
@@ -1666,9 +1681,9 @@ test "an exploration that weighs what is seldom available is driven by its seed"
     var seen: std.EnumSet(Lottery.L.View) = .empty;
     const mk: Lottery.Make = .{ .seen = &seen };
     const budget: S.Budget = .{ .rounds = 120, .messages = 20, .starts = 4 };
-    const first = try S.explore(gpa, &mk, 7, budget);
+    const first = try S.explore(gpa, io, &mk, &.{7}, budget);
     defer first.deinit();
-    const second = try S.explore(gpa, &mk, 7, budget);
+    const second = try S.explore(gpa, io, &mk, &.{7}, budget);
     defer second.deinit();
     try expect(first.violation == null and second.violation == null);
     const a = first.coverage;
@@ -1694,9 +1709,10 @@ const Signup = struct {
     const S = sim.Simulation(U);
     const Rt = S.Rt;
 
+    gpa: Allocator,
     runtime: *Rt,
     world: S.World,
-    forms: uim.FormStore(U) = .init(gpa),
+    forms: uim.FormStore(U),
     seen: *std.EnumSet(U.View),
     without_mail: bool = false,
     visits: ?*Visits = null,
@@ -1713,7 +1729,7 @@ const Signup = struct {
     pub fn destroy(c: *Signup) void {
         c.forms.deinit();
         c.runtime.destroy();
-        gpa.destroy(c);
+        c.gpa.destroy(c);
     }
 
     pub fn state(_: *const Signup, _: Allocator, _: []const Rt.Running) U.State {
@@ -1774,16 +1790,18 @@ const Signup = struct {
         without_mail: bool = false,
         visits: ?*Visits = null,
 
-        pub fn make(mk: *const Make) !*Signup {
-            const c = try gpa.create(Signup);
+        pub fn make(mk: *const Make, a: Allocator) !*Signup {
+            const c = try a.create(Signup);
             c.* = .{
+                .gpa = a,
                 .runtime = undefined,
                 .world = .of(c),
+                .forms = .init(a),
                 .seen = mk.seen,
                 .without_mail = mk.without_mail,
                 .visits = mk.visits,
             };
-            c.runtime = Rt.create(gpa, .of(c));
+            c.runtime = Rt.create(a, .of(c));
             return c;
         }
     };
@@ -1811,7 +1829,7 @@ test "an exploration fills in a form that random sessions of as many messages do
     const mk: Signup.Make = .{ .seen = &seen };
     var opened: usize = 0;
     for (0..rounds) |seed| {
-        const core = try mk.make();
+        const core = try mk.make(gpa);
         defer core.destroy();
         var s: S.Simulator = .init(gpa, core.runtime, core.world, seed, .{});
         defer s.deinit();
@@ -1823,7 +1841,7 @@ test "an exploration fills in a form that random sessions of as many messages do
     try expect(!seen.contains(.Joined));
 
     seen = .empty;
-    const found = try S.explore(gpa, &mk, 1, .{ .rounds = rounds, .messages = messages });
+    const found = try S.explore(gpa, io, &mk, &.{1}, .{ .rounds = rounds, .messages = messages });
     defer found.deinit();
     try expect(found.violation == null);
     const coverage = found.coverage;
@@ -1856,9 +1874,9 @@ test "an exploration that fills in forms is driven by its seed" {
     var seen: std.EnumSet(Signup.U.View) = .empty;
     const mk: Signup.Make = .{ .seen = &seen };
     const budget: S.Budget = .{ .rounds = 6, .messages = 10 };
-    const first = try S.explore(gpa, &mk, 7, budget);
+    const first = try S.explore(gpa, io, &mk, &.{7}, budget);
     defer first.deinit();
-    const second = try S.explore(gpa, &mk, 7, budget);
+    const second = try S.explore(gpa, io, &mk, &.{7}, budget);
     defer second.deinit();
     try expect(first.violation == null and second.violation == null);
     const a = first.coverage;
@@ -1880,7 +1898,7 @@ test "an edit gives up first place on a form the world has no valid values for" 
     var visits: Signup.Visits = .{};
     const mk: Signup.Make = .{ .seen = &seen, .without_mail = true, .visits = &visits };
     const messages = 20;
-    const found = try S.explore(gpa, &mk, 1, .{ .rounds = 60, .messages = messages });
+    const found = try S.explore(gpa, io, &mk, &.{1}, .{ .rounds = 60, .messages = messages });
     defer found.deinit();
     try expect(found.violation == null);
     const coverage = found.coverage;
@@ -1892,4 +1910,124 @@ test "an edit gives up first place on a form the world has no valid values for" 
     try expect(visits.edits != 0);
     try expect(visits.most < messages / 2);
     try expect(coverage.has(.{ .action = .{ .view = .Sign, .action = .cancel } }));
+}
+
+test "the seeds of an exploration run at once, and a point any of them reaches is reached" {
+    const S = Lottery.S;
+    const mk: Lottery.Make = .{};
+    // In ten rounds, seeds 3 and 7 start a world where `go` is available and open the vault;
+    // seed 1 doesn't.
+    const budget: S.Budget = .{ .rounds = 10, .messages = 20, .starts = 4 };
+    const seeds = [_]u64{ 1, 3, 7 };
+    var alone: [seeds.len]S.Explored = undefined;
+    for (&alone, seeds) |*each, seed| each.* = try S.explore(gpa, io, &mk, &.{seed}, budget);
+    defer for (alone) |each| each.deinit();
+    const vault: S.Point = .{ .view = .Vault };
+    try expect(!alone[0].coverage.has(vault) and alone[1].coverage.has(vault) and alone[2].coverage.has(vault));
+
+    const found = try S.explore(gpa, io, &mk, &seeds, budget);
+    defer found.deinit();
+    try expect(found.violation == null);
+    const coverage = found.coverage;
+    // A list of one is the exploration of its seed: each says so in the coverage of all.
+    try expectEqual(seeds.len, coverage.explorations.len);
+    var rounds: usize = 0;
+    for (coverage.explorations, seeds, alone) |e, seed, each| {
+        try expectEqual(seed, e.seed);
+        try expectEqual(each.coverage.rounds, e.rounds);
+        try expectEqual(each.coverage.reached.len, e.reached);
+        try expectEqual(1, each.coverage.explorations.len);
+        for (each.coverage.reached) |r| try expect(r.seed == seed and r.seeds == 1);
+        rounds += e.rounds;
+    }
+    try expectEqual(rounds, coverage.rounds);
+
+    // The vault is reached by two seeds of three, with the shorter prefix of the two.
+    const reached = coverage.find(vault).?;
+    try expectEqual(2, reached.seeds);
+    const three = alone[1].coverage.find(vault).?.prefix;
+    const seven = alone[2].coverage.find(vault).?.prefix;
+    try expectEqual(@as(u64, if (seven.len < three.len) 7 else 3), reached.seed);
+    try expectEqual(@min(three.len, seven.len), reached.prefix.len);
+    var seen: std.EnumSet(Lottery.L.View) = .empty;
+    const watching: Lottery.Make = .{ .seen = &seen };
+    try expect(try S.replay(gpa, &watching, reached.prefix, 0) == null);
+    try expect(seen.contains(.Vault));
+
+    // A point is missed where every seed missed it, and reached where one reached it.
+    for (S.points) |p| {
+        var by: usize = 0;
+        for (alone) |each| by += @intFromBool(each.coverage.has(p));
+        try expectEqual(by != 0, coverage.has(p));
+        if (coverage.find(p)) |r| try expectEqual(by, r.seeds);
+    }
+    try expectEqual(S.points.len, coverage.reached.len + coverage.missed.len);
+}
+
+test "an exploration says how thin its coverage is: the points fewer seeds reached" {
+    const S = Lottery.S;
+    const mk: Lottery.Make = .{};
+    const found = try S.explore(gpa, io, &mk, &.{ 1, 3, 7 }, .{ .rounds = 10, .messages = 20, .starts = 4 });
+    defer found.deinit();
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try found.coverage.writeThin(&out.writer, 3);
+    const text = out.written();
+    const vault = found.coverage.find(.{ .view = .Vault }).?;
+    const line = try gpa.print("    .{{ .view = .Vault }}, // 2 of 3 seeds; the prefix of seed {d}, {d} steps\n", .{
+        vault.seed,
+        vault.prefix.len,
+    });
+    defer gpa.free(line);
+    try expectContains(text, line);
+    // A point every seed reached is not listed, and each line is one point.
+    var lines: usize = 0;
+    for (found.coverage.reached) |r| {
+        const point = try gpa.print("    {f},", .{r.point});
+        defer gpa.free(point);
+        try expectEqual(r.seeds < 3, std.mem.indexOf(u8, text, point) != null);
+        lines += @intFromBool(r.seeds < 3);
+    }
+    try expectEqual(lines, std.mem.count(u8, text, "\n"));
+    try expect(lines != 0);
+
+    // Fewer than one seed reached none of them.
+    var none: std.Io.Writer.Allocating = .init(gpa);
+    defer none.deinit();
+    try found.coverage.writeThin(&none.writer, 1);
+    try expectEqual(0, none.written().len);
+}
+
+test "of the seeds that find a violation, the first in the list names it, on every run" {
+    const S = Plain;
+    // Op.Flip turns `ok` off, which every seed finds.
+    const mk: Maker(plain) = .{ .bug = .flips, .always_ok = true };
+    const budget: S.Budget = .{ .rounds = 40, .messages = 30 };
+    for ([_][2]u64{ .{ 5, 9 }, .{ 9, 5 } }) |seeds| {
+        var alone: [2]S.Violation = undefined;
+        for (&alone, seeds) |*v, seed| {
+            const found = try S.explore(gpa, io, &mk, &.{seed}, budget);
+            found.coverage.deinit();
+            v.* = found.violation orelse return error.TestExpectedViolation;
+        }
+        defer for (alone) |v| v.deinit();
+        try expect(alone[0].steps.len != alone[1].steps.len);
+        for (0..3) |_| {
+            const found = try S.explore(gpa, io, &mk, &seeds, budget);
+            defer found.coverage.deinit();
+            const v = found.violation orelse return error.TestExpectedViolation;
+            {
+                errdefer v.deinit();
+                try expectEqual(seeds[0], v.seed);
+                try expectEqualStrings(alone[0].problem, v.problem);
+                try expectEqual(alone[0].steps.len, v.steps.len);
+                for (alone[0].log, v.log) |a, b| try expectEqualStrings(a, b);
+            }
+            // It shrinks as the violation of its seed alone does.
+            const short = try S.shrink(gpa, &mk, v, 400);
+            defer short.deinit();
+            try expectEqualStrings("ok is off", short.problem);
+            try expectEqual(seeds[0], short.seed);
+        }
+    }
 }

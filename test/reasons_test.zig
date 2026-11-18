@@ -313,6 +313,7 @@ const S = sim.Simulation(M);
 /// A world that opens, shuts and locks the door and names the notes, and
 /// counts the events with an action withheld.
 const World = struct {
+    gpa: std.mem.Allocator,
     core: r.Core,
     runtime: *Rt,
     world: S.World,
@@ -333,16 +334,16 @@ const World = struct {
     pub fn destroy(w: *World) void {
         w.runtime.destroy();
         w.core.deinit();
-        gpa.destroy(w);
+        w.gpa.destroy(w);
     }
 
     const Make = struct {
         withheld: *usize,
 
-        pub fn make(mk: *const Make) !*World {
-            const w = try gpa.create(World);
-            w.* = .{ .core = .init(gpa), .runtime = undefined, .world = .of(w), .withheld = mk.withheld };
-            w.runtime = Rt.create(gpa, .of(&w.core));
+        pub fn make(mk: *const Make, a: std.mem.Allocator) !*World {
+            const w = try a.create(World);
+            w.* = .{ .gpa = a, .core = .init(a), .runtime = undefined, .world = .of(w), .withheld = mk.withheld };
+            w.runtime = Rt.create(a, .of(&w.core));
             return w;
         }
     };
@@ -361,7 +362,7 @@ test "a reason a view can give is a point, and an exploration reaches each while
 
     var withheld: usize = 0;
     const mk: World.Make = .{ .withheld = &withheld };
-    const found = try S.explore(gpa, &mk, 3, .{ .rounds = 200, .messages = 30 });
+    const found = try S.explore(gpa, std.testing.io, &mk, &.{3}, .{ .rounds = 200, .messages = 30 });
     defer found.deinit();
     if (found.violation) |v| {
         std.debug.print("{s}\n", .{v.problem});

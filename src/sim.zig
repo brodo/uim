@@ -67,12 +67,14 @@
 //! leads to such a case, an edit where an action never sent waits for a
 //! valid form, which may fill the whole form, until a few edits left it
 //! invalid, and an error an effect never ended with. A prefix that replays
-//! differently is a violation. `explore` returns the violation, if any, and a
-//! `Coverage`: the points reached, each with its prefix, and those not
-//! reached.
+//! differently is a violation. `explore` runs an exploration for each of the
+//! seeds it is given, each on a thread of its own, and returns the violation of
+//! the first seed in the list that found one, if any, and a `Coverage` of all
+//! of them: the points a seed reached, each with the shortest prefix, how many
+//! seeds reached it and the seed of its prefix, and those every seed missed.
 //!
-//!     const found = try S.explore(gpa, &maker, 1, .{ .rounds = 2000, .messages = 20 });
-//!     defer found.coverage.deinit();
+//!     const found = try S.explore(gpa, io, &maker, &.{ 1, 2 }, .{ .rounds = 2000, .messages = 20 });
+//!     defer found.deinit();
 //!     for (found.coverage.missed) |p| std.debug.print("{f}\n", .{p});
 
 const std = @import("std");
@@ -824,6 +826,22 @@ pub fn Simulation(comptime M: type) type {
 
             pub fn deinit(v: Violation) void {
                 v.arena.deinit();
+            }
+
+            /// The violation in an arena of `gpa`'s.
+            fn copy(v: Violation, gpa: Allocator) Allocator.Error!Violation {
+                var arena: ArenaAllocator = .init(gpa);
+                errdefer arena.deinit();
+                const a = arena.allocator();
+                const log = try a.alloc([]const u8, v.log.len);
+                for (log, v.log) |*to, from| to.* = try a.dupe(u8, from);
+                return .{
+                    .arena = arena,
+                    .seed = v.seed,
+                    .problem = try a.dupe(u8, v.problem),
+                    .log = log,
+                    .steps = typed.clone(a, v.steps),
+                };
             }
 
             pub fn format(v: Violation, w: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -2635,17 +2653,18 @@ pub fn Simulation(comptime M: type) type {
         };
 
         /// Runs one seed twice and checks that both runs took the same
-        /// course: the core is deterministic. `maker.make()` returns a fresh
-        /// core: a pointer to a value with the fields `runtime: *Rt` (not
-        /// started) and `world: World`, and with `destroy()`.
+        /// course: the core is deterministic. `maker.make(gpa)` returns a fresh
+        /// core made with the allocator it is handed: a pointer to a value with
+        /// the fields `runtime: *Rt` (not started) and `world: World`, and with
+        /// `destroy()`.
         pub fn simulate(gpa: Allocator, maker: anytype, seed: u64, steps: usize) !?Violation {
-            const first_core = try maker.make();
+            const first_core = try maker.make(gpa);
             defer first_core.destroy();
             var first: Simulator = .init(gpa, first_core.runtime, first_core.world, seed, .{});
             defer first.deinit();
             if (try first.run(steps)) |v| return v;
 
-            const second_core = try maker.make();
+            const second_core = try maker.make(gpa);
             defer second_core.destroy();
             var second: Simulator = .init(gpa, second_core.runtime, second_core.world, seed, .{});
             defer second.deinit();
@@ -2681,22 +2700,40 @@ pub fn Simulation(comptime M: type) type {
             starts: usize = 16,
         };
 
-        /// The points an exploration reached, each with its prefix, and those it did not.
+        /// The points the explorations of all the seeds reached together, each with its
+        /// prefix, and those every seed missed.
         pub const Coverage = struct {
             /// Holds the prefixes and the lists.
             arena: ArenaAllocator,
-            /// The points reached, in the order of `points`.
+            /// The points a seed reached, in the order of `points`.
             reached: []const Reached,
-            /// The points no round reached, in the order of `points`.
+            /// The points no round of any seed reached, in the order of `points`.
             missed: []const Point,
-            /// How many rounds ran.
+            /// How many rounds ran, of all the seeds.
             rounds: usize,
+            /// The exploration of each seed, in the order of the seeds.
+            explorations: []const Exploration,
 
             /// A point and its prefix: the steps that first reached it, its last
-            /// message the one that did, or the shortest that reached it since.
+            /// message the one that did, or the shortest that reached it since;
+            /// of the seeds that reached it, the shortest, of the first seed in
+            /// the list where two are as short.
             pub const Reached = struct {
                 point: Point,
                 prefix: []const Recorded,
+                /// The seed whose exploration kept the prefix.
+                seed: u64,
+                /// How many seeds reached the point.
+                seeds: usize,
+            };
+
+            /// What the exploration of one seed did.
+            pub const Exploration = struct {
+                seed: u64,
+                /// How many rounds it ran.
+                rounds: usize,
+                /// How many points it reached.
+                reached: usize,
             };
 
             pub fn deinit(c: Coverage) void {
@@ -2705,14 +2742,31 @@ pub fn Simulation(comptime M: type) type {
 
             /// Was `p` reached?
             pub fn has(c: *const Coverage, p: Point) bool {
-                const i = pointIndex(p) orelse return false;
-                for (c.reached) |r| if (pointIndex(r.point) == i) return true;
-                return false;
+                return c.find(p) != null;
+            }
+
+            /// `p` as it was reached, or null if every seed missed it.
+            pub fn find(c: *const Coverage, p: Point) ?*const Reached {
+                const i = pointIndex(p) orelse return null;
+                for (c.reached) |*r| if (pointIndex(r.point) == i) return r;
+                return null;
+            }
+
+            /// Writes how thin the coverage is: each point fewer than `fewer_than`
+            /// seeds reached, a line each, as Zig a list of points takes it, with
+            /// how many seeds reached it and the seed of its prefix.
+            pub fn writeThin(c: *const Coverage, w: *std.Io.Writer, fewer_than: usize) std.Io.Writer.Error!void {
+                for (c.reached) |r| if (r.seeds < fewer_than) try w.print(
+                    "    {f}, // {d} of {d} seeds; the prefix of seed {d}, {d} steps\n",
+                    .{ r.point, r.seeds, c.explorations.len, r.seed, r.prefix.len },
+                );
             }
         };
 
         /// What an exploration found: the violation, if an invariant did not
-        /// hold, and the coverage up to it.
+        /// hold, and the coverage up to it. Of several seeds, the violation is
+        /// that of the first seed in the list that found one, named by its
+        /// `seed`, and the coverage that of every seed, each up to where it ended.
         pub const Explored = struct {
             violation: ?Violation,
             coverage: Coverage,
@@ -3060,22 +3114,27 @@ pub fn Simulation(comptime M: type) type {
                 return at;
             }
 
-            /// The coverage so far. It takes the corpus with it.
-            fn coverage(ex: *Explorer, rounds: usize) Allocator.Error!Coverage {
+            /// The coverage so far, of the exploration of `seed`. It takes the corpus with it.
+            fn coverage(ex: *Explorer, seed: u64, rounds: usize) Allocator.Error!Coverage {
                 const a = ex.corpus.allocator();
                 var reached_: std.ArrayList(Coverage.Reached) = .empty;
                 var missed: std.ArrayList(Point) = .empty;
                 for (points, ex.prefixes()) |p, prefix| {
-                    if (prefix) |e|
-                        try reached_.append(a, .{ .point = p, .prefix = ex.entries.items[e].steps })
-                    else
-                        try missed.append(a, p);
+                    if (prefix) |e| try reached_.append(a, .{
+                        .point = p,
+                        .prefix = ex.entries.items[e].steps,
+                        .seed = seed,
+                        .seeds = 1,
+                    }) else try missed.append(a, p);
                 }
+                const explorations = try a.alloc(Coverage.Exploration, 1);
+                explorations[0] = .{ .seed = seed, .rounds = rounds, .reached = reached_.items.len };
                 const c: Coverage = .{
                     .arena = ex.corpus,
                     .reached = reached_.items,
                     .missed = missed.items,
                     .rounds = rounds,
+                    .explorations = explorations,
                 };
                 ex.corpus = .init(ex.gpa);
                 return c;
@@ -3102,10 +3161,109 @@ pub fn Simulation(comptime M: type) type {
         /// route no round took, the more the more seldom it was available.
         /// The first round starts from nothing,
         /// and so does one in `budget.starts`, each with a seed for the world
-        /// of its own, which its prefixes carry. `seed` drives every choice,
-        /// so the same seed and budget give the same rounds and the same
-        /// result.
-        pub fn explore(gpa: Allocator, maker: anytype, seed: u64, budget: Budget) !Explored {
+        /// of its own, which its prefixes carry. A seed drives every choice of
+        /// its exploration, so the same seeds and budget give the same rounds
+        /// and the same result.
+        ///
+        /// Each seed of `seeds` runs an exploration of its own, with `budget`,
+        /// on a thread of its own, which `io` runs; a list of one runs on the
+        /// caller's thread. The seeds share nothing: each makes its cores of
+        /// `maker`, a `*const`, on its thread, and their worlds and runtimes
+        /// are its own. Each allocates from `gpa`, the simulator and the cores
+        /// it makes (`maker.make(allocator)`), which `explore` hands to the
+        /// threads behind a lock of its own, so `gpa` needn't serve threads.
+        /// The coverage is that of all seeds together (`Coverage`), and the
+        /// violation that of the first seed in the list that found one, which
+        /// it names (`Violation.seed`), whichever ended first.
+        pub fn explore(gpa: Allocator, io: std.Io, maker: anytype, seeds: []const u64, budget: Budget) !Explored {
+            comptime {
+                const info = @typeInfo(@TypeOf(maker));
+                if (info != .pointer or !info.pointer.attrs.@"const") @compileError("explore takes its maker as a " ++
+                    "*const, which each seed's thread makes its cores of, not a " ++ @typeName(@TypeOf(maker)));
+            }
+            std.debug.assert(seeds.len != 0);
+            if (seeds.len == 1) return exploreSeed(gpa, maker, seeds[0], budget);
+
+            var locked: Locked = .{ .parent = gpa, .io = io };
+            const shared = locked.allocator();
+            const Ended = @TypeOf(exploreSeed(shared, maker, 0, budget));
+            const futures = try gpa.alloc(std.Io.Future(Ended), seeds.len);
+            defer gpa.free(futures);
+            const ended = try gpa.alloc(Ended, seeds.len);
+            defer gpa.free(ended);
+            const Seed = struct {
+                fn run(a: Allocator, mk: @TypeOf(maker), seed: u64, b: Budget) Ended {
+                    return exploreSeed(a, mk, seed, b);
+                }
+            };
+            var started: usize = 0;
+            const spawned = for (seeds, futures) |seed, *future| {
+                future.* = io.concurrent(Seed.run, .{ shared, maker, seed, budget }) catch |e| break e;
+                started += 1;
+            } else {};
+            for (futures[0..started], ended[0..started]) |*future, *e| e.* = future.await(io);
+            defer for (ended[0..started]) |e| if (e) |each| each.deinit() else |_| {};
+            try spawned;
+            const explored = try gpa.alloc(Explored, seeds.len);
+            defer gpa.free(explored);
+            for (ended, explored) |e, *each| each.* = try e;
+
+            var found: ?Violation = null;
+            errdefer if (found) |v| v.deinit();
+            for (explored) |each| if (each.violation) |v| {
+                found = try v.copy(gpa);
+                break;
+            };
+            return .{ .violation = found, .coverage = try merge(gpa, explored) };
+        }
+
+        /// The coverage of the explorations of several seeds, in the order of
+        /// the seeds: a point is reached where a seed reached it, with the
+        /// shortest prefix among them.
+        fn merge(gpa: Allocator, explored: []const Explored) Allocator.Error!Coverage {
+            var arena: ArenaAllocator = .init(gpa);
+            errdefer arena.deinit();
+            const a = arena.allocator();
+            const explorations = try a.alloc(Coverage.Exploration, explored.len);
+            const at = try gpa.alloc(usize, explored.len);
+            defer gpa.free(at);
+            @memset(at, 0);
+            var rounds: usize = 0;
+            for (explored, explorations) |each, *e| {
+                e.* = each.coverage.explorations[0];
+                rounds += each.coverage.rounds;
+            }
+            var reached_: std.ArrayList(Coverage.Reached) = .empty;
+            var missed: std.ArrayList(Point) = .empty;
+            for (points, 0..) |p, i| {
+                var best: ?Coverage.Reached = null;
+                var seeds: usize = 0;
+                for (explored, at) |e, *k| {
+                    const each = e.coverage.reached;
+                    if (k.* == each.len or pointIndex(each[k.*].point) != i) continue;
+                    const r = each[k.*];
+                    k.* += 1;
+                    seeds += 1;
+                    if (best == null or r.prefix.len < best.?.prefix.len) best = r;
+                }
+                if (best) |r| try reached_.append(a, .{
+                    .point = p,
+                    .prefix = typed.clone(a, r.prefix),
+                    .seed = r.seed,
+                    .seeds = seeds,
+                }) else try missed.append(a, p);
+            }
+            return .{
+                .arena = arena,
+                .reached = reached_.items,
+                .missed = missed.items,
+                .rounds = rounds,
+                .explorations = explorations,
+            };
+        }
+
+        /// The exploration of one seed, on the thread that calls it.
+        fn exploreSeed(gpa: Allocator, maker: anytype, seed: u64, budget: Budget) !Explored {
             var ex: Explorer = try .init(gpa);
             defer ex.deinit();
             var prng: std.Random.DefaultPrng = .init(seed);
@@ -3117,7 +3275,7 @@ pub fn Simulation(comptime M: type) type {
                 rounds += 1;
                 const from_nothing = budget.starts != 0 and (rounds - 1) % budget.starts == 0;
                 const chosen = if (rounds == 1 or from_nothing) null else try ex.choose(r);
-                const core = try maker.make();
+                const core = try maker.make(gpa);
                 defer core.destroy();
                 var sim: Simulator = .init(gpa, core.runtime, core.world, r.int(u64), .{});
                 defer sim.deinit();
@@ -3136,12 +3294,12 @@ pub fn Simulation(comptime M: type) type {
                 }
                 try ex.keep(sim.steps.items, chosen);
             }
-            return .{ .violation = violation, .coverage = try ex.coverage(rounds) };
+            return .{ .violation = violation, .coverage = try ex.coverage(seed, rounds) };
         }
 
         /// Runs recorded steps against a fresh core of `maker` (see `simulate`).
         pub fn replay(gpa: Allocator, maker: anytype, steps: []const Recorded, seed: u64) !?Violation {
-            const core = try maker.make();
+            const core = try maker.make(gpa);
             defer core.destroy();
             var sim: Simulator = .init(gpa, core.runtime, core.world, seed, .{});
             defer sim.deinit();
@@ -3238,6 +3396,51 @@ pub fn Simulation(comptime M: type) type {
         }
     };
 }
+
+/// An allocator behind a lock, which the threads of the seeds of an exploration share.
+const Locked = struct {
+    parent: Allocator,
+    io: std.Io,
+    mutex: std.Io.Mutex = .init,
+
+    fn allocator(l: *Locked) Allocator {
+        return .{ .ptr = l, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn lock(p: *anyopaque) *Locked {
+        const l: *Locked = @ptrCast(@alignCast(p));
+        l.mutex.lockUncancelable(l.io);
+        return l;
+    }
+
+    fn unlock(l: *Locked) void {
+        l.mutex.unlock(l.io);
+    }
+
+    fn alloc(p: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const l = lock(p);
+        defer l.unlock();
+        return l.parent.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resize(p: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const l = lock(p);
+        defer l.unlock();
+        return l.parent.rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn remap(p: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const l = lock(p);
+        defer l.unlock();
+        return l.parent.rawRemap(memory, alignment, new_len, ret_addr);
+    }
+
+    fn free(p: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const l = lock(p);
+        defer l.unlock();
+        l.parent.rawFree(memory, alignment, ret_addr);
+    }
+};
 
 /// What a problem is about, without the details that change when steps are
 /// dropped: its text up to the first `:` or `(`, with every number as `N`.

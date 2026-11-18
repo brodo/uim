@@ -3,6 +3,9 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    // The thread sanitizer, on the library and its tests: the host's threads and the seeds of an
+    // exploration, each on a thread of its own, run under it.
+    const sanitize_thread = b.option(bool, "sanitize-thread", "Build the library and its tests with TSan");
 
     // The library an app links: what a machine is written in and compiled
     // into, the runtime, the host, the C ABI and the simulator.
@@ -10,6 +13,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
+        .sanitize_thread = sanitize_thread,
     });
 
     const test_step = b.step("test", "Run tests");
@@ -27,6 +31,7 @@ pub fn build(b: *std.Build) void {
                 .root_source_file = b.path(path),
                 .target = target,
                 .optimize = optimize,
+                .sanitize_thread = sanitize_thread,
                 .imports = &.{.{ .name = "uim", .module = uim }},
             }),
         });
@@ -192,6 +197,11 @@ pub fn build(b: *std.Build) void {
             .name = "world_without_fail",
             .@"error" = "error: world_without_fail.World has no `fail` hook, which makes the data of " ++
                 "Save.Failed, an error of error_data an executor fails with",
+        },
+        .{
+            .name = "maker_not_const",
+            .@"error" = "error: explore takes its maker as a *const, which each seed's thread makes its cores of, " ++
+                "not a *maker_not_const.Make",
         },
     }) |case| {
         const refused = b.addTest(.{
