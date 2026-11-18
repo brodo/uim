@@ -757,8 +757,9 @@ const Log = struct {
     lines: std.ArrayList([]const u8) = .empty,
     /// Lines before this one were returned by `next`.
     cursor: usize = 0,
-    /// The id of the last effect.
+    /// The id of the call of the last effect, and the step of that call it is.
     request: u64 = 0,
+    step: u32 = 0,
 
     const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } };
 
@@ -768,11 +769,14 @@ const Log = struct {
         log.* = undefined;
     }
 
-    fn add(log: *Log, out: *Io.Writer.Allocating, request: ?u64) void {
+    fn add(log: *Log, out: *Io.Writer.Allocating, effect: ?*const h.t_effect) void {
         const line = out.toOwnedSlice() catch @panic("out of memory");
         log.mutex.lockUncancelable(log.io);
         log.lines.append(log.gpa, line) catch @panic("out of memory");
-        if (request) |id| log.request = id;
+        if (effect) |e| {
+            log.request = e.request_id;
+            log.step = e.step;
+        }
         log.mutex.unlock(log.io);
         log.changed.broadcast(log.io);
     }
@@ -846,7 +850,7 @@ const Log = struct {
                 w.writeAll(if (effect.*.payload == null) "NULL" else "?") catch |e| break :blk e;
             } else @panic("an effect the machine doesn't have");
         }) catch @panic("out of memory");
-        log.add(&out, effect.*.request_id);
+        log.add(&out, effect);
     }
 };
 
@@ -1069,7 +1073,7 @@ test "a session through the C header: structs in, structs out" {
         .has_mode = 1,
         .mode = h.T_Pace_slow,
     };
-    h.t_resolve_Fs_Pick(core, log.request, &result);
+    h.t_resolve_Fs_Pick(core, log.request, log.step, &result);
     try expectEqualStrings(
         "shown Home revision=3 blocking=- params=NULL " ++
             "model={\"items\":[{\"name\":\"c\",\"tags\":[\"x\"]}],\"total\":12,\"mode\":\"slow\"}",
@@ -1102,7 +1106,7 @@ test "a session through the C header: structs in, structs out" {
     h.t_send(core, 3, h.T_ACTION_pick, &pick);
     try expectEqualStrings("effect Fs.Pick subject=(path=here) count=1", try log.next());
     _ = try log.next();
-    h.t_resolve(core, log.request, h.T_EFFECT_Fs_Pick, &h.t_outcome{ .@"error" = null, .result = null });
+    h.t_resolve(core, log.request, log.step, h.T_EFFECT_Fs_Pick, &h.t_outcome{ .@"error" = null, .result = null });
     try expectEqualStrings(
         "shown Err revision=4 blocking=- params=NULL error=Internal:the Found is NULL model=null",
         try log.next(),
@@ -1113,7 +1117,7 @@ test "a session through the C header: structs in, structs out" {
     _ = try log.next();
     _ = try log.next();
     const failure: h.t_op_error = .{ .error_id = h.T_ERROR_Pick_Failed, .cause = "no luck", .data = null };
-    h.t_resolve(core, log.request, h.T_EFFECT_Fs_Pick, &h.t_outcome{ .@"error" = &failure, .result = null });
+    h.t_resolve(core, log.request, log.step, h.T_EFFECT_Fs_Pick, &h.t_outcome{ .@"error" = &failure, .result = null });
     try expectEqualStrings(
         "shown Err revision=6 blocking=- params=NULL error=Pick.Failed:no luck model=null",
         try log.next(),
@@ -1132,23 +1136,35 @@ test "a session through the C header: structs in, structs out" {
         try log.next(),
     );
     const call = log.request;
-    h.t_resolve_Fs_Plain(core, call);
+    try expectEqual(1, log.step);
+    h.t_resolve_Fs_Plain(core, call, log.step);
     try expectEqualStrings("effect Fs.Loose subject=NULL value=thing a:1 b:2", try log.next());
     try expectEqualStrings(
         "shown Home revision=7 blocking=Op.Loose(doing Op.Loose, Fs.Loose) params=NULL model=null",
         try log.next(),
     );
-    try expectEqual(call, log.request);
+    // The next effect is the call's second step.
+    try expectEqual(.{ call, @as(u32, 2) }, .{ log.request, log.step });
+    // The first step resolved again, as a shell that resolves twice does: dropped, without an event.
+    h.t_resolve_Fs_Plain(core, call, 1);
+    // A step the call has not reached is the shell's bug.
+    h.t_resolve_Fs_Plain(core, call, 3);
+    const unreached = try gpa.print(
+        "rejected message {d}: unknown_request: the call has not reached step 3: it is at step 2",
+        .{h.T_MESSAGE_RESOLVE},
+    );
+    defer gpa.free(unreached);
+    try expectEqualStrings(unreached, try log.next());
     const leaves = [_]h.t_Tree{std.mem.zeroes(h.t_Tree)};
     const tree: h.t_Tree = .{ .has_children = 1, .children = &leaves, .children_len = leaves.len };
-    h.t_resolve_Fs_Loose(core, log.request, &tree);
+    h.t_resolve_Fs_Loose(core, log.request, log.step, &tree);
     try expectEqualStrings("shown Home revision=7 blocking=- params=NULL model={\"children\":[{}]}", try log.next());
 
     // No type: nothing to send, and nothing to resolve with.
     h.t_send_plain(core, 7);
     try expectEqualStrings("effect Fs.Plain subject=NULL NULL", try log.next());
     _ = try log.next();
-    h.t_resolve_Fs_Plain(core, log.request);
+    h.t_resolve_Fs_Plain(core, log.request, log.step);
     try expectEqualStrings("shown Home revision=7 blocking=- params=NULL model=null", try log.next());
 
     // A payload as a struct, for an operation an executor runs: the executor
@@ -1231,7 +1247,8 @@ test "a session through the C header: structs in, structs out" {
         h.t_send(core, revision, h.T_ACTION_pick, &pick);
         try expectEqualStrings("effect Fs.Pick subject=(path=here) count=1", try log.next());
         _ = try log.next();
-        h.t_resolve(core, log.request, h.T_EFFECT_Fs_Pick, &h.t_outcome{ .@"error" = &case.failure, .result = null });
+        const outcome: h.t_outcome = .{ .@"error" = &case.failure, .result = null };
+        h.t_resolve(core, log.request, log.step, h.T_EFFECT_Fs_Pick, &outcome);
         const err_shown = try log.next();
         const prefix = try log.gpa.print("shown Err revision={d} blocking=- params=NULL ", .{revision + 1});
         defer log.gpa.free(prefix);
@@ -1259,7 +1276,7 @@ test "a session through the C header: structs in, structs out" {
         h.t_send(core, revision, h.T_ACTION_pick, &pick);
         _ = try log.next();
         _ = try log.next();
-        h.t_fail(core, log.request, case.id, case.cause);
+        h.t_fail(core, log.request, log.step, case.id, case.cause);
         const failed = try log.next();
         if (std.mem.indexOf(u8, failed, case.shown) == null) {
             std.debug.print("\"{s}\" does not contain \"{s}\"\n", .{ failed, case.shown });
@@ -1295,7 +1312,7 @@ test "a shell runs the sources without a route: it hears of each run and posts f
     h.t_post_task_Refresh(core, 2);
     try expectEqualStrings("effect Fs.Plain subject=NULL NULL", try log.next());
     _ = try log.next();
-    h.t_resolve_Fs_Plain(core, log.request);
+    h.t_resolve_Fs_Plain(core, log.request, log.step);
     _ = try log.next();
     // A kind its source doesn't post is refused, under the run's id.
     h.t_post(core, 1, h.T_NOTIFICATION_moved, &b);
@@ -1331,10 +1348,11 @@ test "a shell reports the progress of its effect through the C header, as an exe
         try log.next(),
     );
     const copy = log.request;
+    const step = log.step;
     // The progress comes with the call's entry in the event, as the struct of the effect's progress type.
     // It is copied before the call returns.
     const phase = try gpa.dupeSentinel(u8, "copying", 0);
-    h.t_report_Fs_Copy(core, copy, &h.t_Gauge{ .done = 2, .has_phase = 1, .phase = phase.ptr });
+    h.t_report_Fs_Copy(core, copy, step, &h.t_Gauge{ .done = 2, .has_phase = 1, .phase = phase.ptr });
     @memset(phase, 'x');
     gpa.free(phase);
     try expectEqualStrings(
@@ -1342,7 +1360,7 @@ test "a shell reports the progress of its effect through the C header, as an exe
         try log.next(),
     );
     // The latest report replaces the one before.
-    h.t_progress(core, copy, h.T_EFFECT_Fs_Copy, &h.t_Gauge{ .done = 3, .has_phase = 0, .phase = null });
+    h.t_progress(core, copy, step, h.T_EFFECT_Fs_Copy, &h.t_Gauge{ .done = 3, .has_phase = 0, .phase = null });
     try expectEqualStrings(
         "shown Home revision=1 blocking=Op.Copy(doing Op.Copy, Fs.Copy)[3 -] params=NULL model=null",
         try log.next(),
@@ -1369,17 +1387,17 @@ test "a shell reports the progress of its effect through the C header, as an exe
         },
     };
     for (refused) |case| {
-        h.t_progress(core, copy, case.effect, case.data);
+        h.t_progress(core, copy, step, case.effect, case.data);
         const line = try log.next();
         const expected = try gpa.print("rejected progress:{d}: {s}", .{ copy, case.detail });
         defer gpa.free(expected);
         try expectEqualStrings(expected, line);
     }
 
-    h.t_resolve_Fs_Copy(core, copy);
+    h.t_resolve_Fs_Copy(core, copy, step);
     try expect(std.mem.startsWith(u8, try log.next(), "shown Home revision=1 blocking=- "));
     // Progress for a call that ended is an ordinary race, and dropped.
-    h.t_report_Fs_Copy(core, copy, &h.t_Gauge{ .done = 4, .has_phase = 0, .phase = null });
+    h.t_report_Fs_Copy(core, copy, step, &h.t_Gauge{ .done = 4, .has_phase = 0, .phase = null });
 
     // A progress type that is an enum is passed as its uint32_t.
     var pick: h.t_Pick = std.mem.zeroes(h.t_Pick);
@@ -1387,12 +1405,12 @@ test "a shell reports the progress of its effect through the C header, as an exe
     h.t_send_pick(core, 1, &pick);
     try expect(std.mem.startsWith(u8, try log.next(), "effect Fs.Pick "));
     _ = try log.next();
-    h.t_report_Fs_Pick(core, log.request, &@as(h.t_Speed, h.T_Speed_very_slow));
+    h.t_report_Fs_Pick(core, log.request, log.step, &@as(h.t_Speed, h.T_Speed_very_slow));
     const reported = try log.next();
     const speed = try gpa.print("[speed {d}]", .{h.T_Speed_very_slow});
     defer gpa.free(speed);
     try expect(std.mem.indexOf(u8, reported, speed) != null);
-    h.t_fail(core, log.request, h.T_ERROR_Pick_Gone, null);
+    h.t_fail(core, log.request, log.step, h.T_ERROR_Pick_Gone, null);
     try expect(std.mem.startsWith(u8, try log.next(), "shown Err revision=2 "));
     h.t_send_close(core, 2);
     _ = try log.next();
@@ -1533,7 +1551,7 @@ test "a tagged union through the C header: a field, the items of a list and a wh
         try log.next(),
     );
     _ = try log.next();
-    h.t_resolve_Fs_Pick(core, log.request, &std.mem.zeroes(h.t_Found));
+    h.t_resolve_Fs_Pick(core, log.request, log.step, &std.mem.zeroes(h.t_Found));
     _ = try log.next();
     // An executor gets it as its Zig value.
     h.t_send_run(core, 1, &pick);
@@ -1550,7 +1568,7 @@ test "a tagged union through the C header: a field, the items of a list and a wh
     h.t_send_draw(core, 1);
     try expectEqualStrings("effect Fs.Draw subject=NULL NULL", try log.next());
     _ = try log.next();
-    h.t_resolve_Fs_Draw(core, log.request, &shaped(h.T_Shape_group, .{ .group = &group }));
+    h.t_resolve_Fs_Draw(core, log.request, log.step, &shaped(h.T_Shape_group, .{ .group = &group }));
     try expectEqualStrings(
         "shown Home revision=1 blocking=- params=NULL " ++
             "model={\"group\":{\"shapes\":[{\"count\":7},{\"none\":{}},{\"speed\":\"slow\"}]}}",
@@ -1566,7 +1584,7 @@ test "a tagged union through the C header: a field, the items of a list and a wh
         h.t_send_draw(core, revision);
         _ = try log.next();
         _ = try log.next();
-        h.t_resolve_Fs_Draw(core, log.request, &case[0]);
+        h.t_resolve_Fs_Draw(core, log.request, log.step, &case[0]);
         const failed = try gpa.print(
             "shown Err revision={d} blocking=- params=NULL error=Internal:{s} model=null",
             .{ revision + 1, case[1] },
@@ -1724,8 +1742,8 @@ test "a message before start is dropped where it is sent, and nothing arrives fo
     h.t_send(core, 1, 99, null);
     h.t_edit_Rename_name(core, 1, "early");
     h.t_notify_moved(core, &h.t_Path{ .path = "early.txt" });
-    h.t_progress(core, 1, 99, null);
-    h.t_resolve(core, 1, h.T_EFFECT_Fs_Pick, null);
+    h.t_progress(core, 1, 1, 99, null);
+    h.t_resolve(core, 1, 1, h.T_EFFECT_Fs_Pick, null);
     h.t_cancel(core, 1);
     try expect(h.t_slice(core, 1, h.T_LIST_items, 0, 1) == null);
 

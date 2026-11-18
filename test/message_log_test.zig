@@ -234,17 +234,17 @@ const Session = struct {
         const slow = rt.takeStarted()[0].call.id;
         _ = rt.cancel(slow);
         const why: machines.Why = .{ .why = "slow", .again = &.{ .why = "still" } };
-        _ = rt.resolve(slow, .{ .failure = .of(Busy.M.Failure{ .@"E.Slow" = why }, "timed out") });
+        _ = rt.resolve(slow, 1, .{ .failure = .of(Busy.M.Failure{ .@"E.Slow" = why }, "timed out") });
         const ask = rt.send(.ask, {}, rt.refresh().shown.revision).shown.revision;
         _ = rt.refuse(.{ .message = .{ .edit = .F }, .reason = .unreadable, .detail = "F.title is NULL" });
         _ = rt.edit(.{ .F = .{ .title = "x" } }, ask);
         // Stale: refused, and recorded.
         _ = rt.send(.submit, {}, home);
         _ = rt.send(.submit, {}, ask);
-        _ = rt.resolve(rt.takeStarted()[0].call.id, .{ .result = .Run });
+        _ = rt.resolve(rt.takeStarted()[0].call.id, 1, .{ .result = .Run });
         _ = rt.notify(.{ .watcher = .{} });
         _ = rt.startTask(.Tick);
-        _ = rt.resolve(rt.takeStarted()[0].call.id, .{ .failure = .of(.Sometimes, "") });
+        _ = rt.resolve(rt.takeStarted()[0].call.id, 1, .{ .failure = .of(.Sometimes, "") });
         const last = rt.refresh().shown.revision;
         _ = rt.send(.pick, .{ .path = "a.txt", .figure = .{ .around = &.{ .mark = .b } } }, last);
         rt.recorder = null;
@@ -319,12 +319,12 @@ test "a log holds the messages refused, and the data of each, as JSON" {
         message("{\"send\":{\"action\":\"open\",\"payload\":{\"none\":{}},\"revision\":null}}"),
         message("{\"start\":{}}"),
         message("{\"cancel\":1}"),
-        message("{\"resolve\":{\"id\":1,\"outcome\":{\"failure\":{\"name\":\"E.Slow\",\"cause\":\"timed out\"," ++
-            "\"data\":{\"E.Slow\":{\"why\":\"slow\",\"again\":{\"why\":\"still\",\"again\":null}}}}}}}"),
+        message("{\"resolve\":{\"id\":1,\"step\":1,\"outcome\":{\"failure\":{\"name\":\"E.Slow\"," ++
+            "\"cause\":\"timed out\",\"data\":{\"E.Slow\":{\"why\":\"slow\",\"again\":{\"why\":\"still\",\"again\":null}}}}}}}"),
         message("{\"refuse\":{\"message\":{\"edit\":\"F\"},\"reason\":\"unreadable\",\"detail\":\"F.title is NULL\"}}"),
         message("{\"edit\":{\"fields\":{\"F\":{\"title\":\"x\",\"amend\":null}},\"revision\":2}}"),
         message("{\"send\":{\"action\":\"submit\",\"payload\":{\"none\":{}},\"revision\":1}}"),
-        message("{\"resolve\":{\"id\":2,\"outcome\":{\"result\":{\"Run\":{}}}}}"),
+        message("{\"resolve\":{\"id\":2,\"step\":1,\"outcome\":{\"result\":{\"Run\":{}}}}}"),
         message("{\"send\":{\"action\":\"pick\",\"payload\":{\"Pick\":{\"path\":\"a.txt\",\"deep\":null," ++
             "\"depth\":null,\"tags\":null,\"figure\":{\"around\":{\"mark\":\"b\"}}}},\"revision\":3}}"),
         message("{\"notify\":{\"watcher\":{}}}"),
@@ -483,7 +483,7 @@ test "a log holds what each run posted, under its id, and how it ended, and a re
     const beat = on[2].on.id;
     _ = rt.post(one, .{ .seen = .{ .line = 1 } });
     _ = rt.postTask(beat, .Pulse);
-    _ = rt.resolve(rt.takeStarted()[0].call.id, .{ .result = .Bg });
+    _ = rt.resolve(rt.takeStarted()[0].call.id, 1, .{ .result = .Bg });
     _ = rt.endRun(two, .{ .name = .Sometimes, .cause = "gone" });
     // Off: refused, and recorded.
     try expectEqual(.run_off, rt.post(two, .{ .seen = .{ .line = 2 } }).rejected.reason);
@@ -593,6 +593,38 @@ test "a log of a machine without operations, notifications or tasks" {
     try expect(uim.typed.eql(last.*, replayed_last.event.shown.*));
     try expectEqualStrings("Ada", replayed_last.event.shown.form.?.checked.Member.fields.name.?);
     try expectEqualStrings("ada@example.com", replayed_last.event.shown.form.?.checked.Member.fields.mail.?);
+}
+
+test "a log holds the step of each result and progress report, a replay is handed it, and one without is refused" {
+    const original = Busy.create();
+    defer original.destroy();
+    const recorded = Recorded(Busy.M).create(original.runtime);
+    defer recorded.destroy();
+    const rt = original.runtime;
+    const home = rt.start().shown.revision;
+    _ = rt.send(.slow, {}, home);
+    const slow = rt.takeStarted()[0];
+    try expectEqual(1, slow.step);
+    const id = slow.call.id;
+    // A step the call has not reached is refused, and a replay is refused it again.
+    try expectEqual(.unknown_request, rt.resolve(id, 2, .{ .result = .Slow }).rejected.reason);
+    _ = rt.resolve(id, 1, .{ .result = .Slow });
+    rt.recorder = null;
+    const text = recorded.text();
+    try expectHolds(text, message("{\"resolve\":{\"id\":1,\"step\":2,\"outcome\":{\"result\":{\"Slow\":{}}}}}"));
+    try expectHolds(text, message("{\"resolve\":{\"id\":1,\"step\":1,\"outcome\":{\"result\":{\"Slow\":{}}}}}"));
+    const copy = try replayed(text);
+    defer copy.destroy();
+    try expectSame(original, copy);
+
+    // Without its step, the line of a result is not one of a log.
+    const stepless = try std.mem.replaceOwned(u8, gpa, text, "\"step\":1,", "");
+    defer gpa.free(stepless);
+    var read = try Busy.Log.Reader.init(gpa, stepless);
+    defer read.deinit();
+    const fresh = Busy.create();
+    defer fresh.destroy();
+    try std.testing.expectError(error.MissingField, read.replay(fresh.runtime));
 }
 
 test "text that is no log of the machine is not read" {

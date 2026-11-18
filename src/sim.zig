@@ -3,7 +3,9 @@
 //! A `Simulator` drives a `Runtime(M)` with random messages: user actions
 //! with generated payloads, form edits, results and failures of effects in
 //! any order, progress, cancelling, tasks, changes from outside and what the
-//! runs of the sources that are on post. It acts as the host: it runs each
+//! runs of the sources that are on post, and now and then a result, a
+//! failure or progress for a step a call has left, which the runtime must
+//! refuse as stale and which changes nothing. It acts as the host: it runs each
 //! effect a call asks for through the project's `World`, which answers
 //! effects, and keeps some of them in flight, so any step of a call can fail,
 //! be held, or have the world change before the next; an effect it fails or
@@ -41,7 +43,8 @@
 //! (`explore`) counts the machine's points (`Point`, `points`): a view
 //! shown, an action a view accepts sent there, where its condition can hold
 //! (`M.conditions.canHold`), a case of a route or its
-//! `otherwise` taken, an effect asked for and ended either way, a call of an
+//! `otherwise` taken, an effect asked for, ended either way and reported for
+//! after its call left its step, a call of an
 //! operation ended, an error route taken, a task started, a notification
 //! sent, a form valid, a run of a source turned on and off, and a source with
 //! a type of request on twice. The runtime's `probe` tells it the routes, the error
@@ -95,6 +98,17 @@ pub const Misuse = enum {
     payload,
 };
 
+/// What the simulator reports for a step a call has left, as a shell that
+/// resolves twice, or whose progress comes late, does.
+pub const Late = enum {
+    /// The outcome the effect ended with, again: its result or its failure.
+    outcome,
+    /// A failure, with the error `Internal`.
+    failure,
+    /// A progress report, of the effect's progress type.
+    progress,
+};
+
 /// The problems a check found.
 pub const Problems = struct {
     arena: Allocator,
@@ -123,7 +137,7 @@ const edit_tries = 4;
 /// A form value longer than a field usually takes.
 const long_text = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
 
-const Choice = enum { send, edit, misuse, finish, fail, progress, cancel, task, notify, post };
+const Choice = enum { send, edit, misuse, finish, fail, progress, cancel, task, notify, post, late };
 
 /// `x` as JSON text without what is absent, for the log.
 fn show(a: Allocator, x: anytype) Allocator.Error![]const u8 {
@@ -231,6 +245,11 @@ pub fn Simulation(comptime M: type) type {
             /// of `source` that are on, oldest first. The seed drives the
             /// world's `post`; an interval posts what it posts.
             post: Maybe(struct { source: M.Source, k: usize, seed: u64 }, has_sources),
+            /// A report for a step its call has left, as `late` says: the
+            /// step at `ref` among those the simulator ended whose call the
+            /// runtime still holds (`Passed`). The seed drives the data of a
+            /// progress report.
+            late: Maybe(struct { ref: Ref, late: Late, seed: u64 }, has_operations),
         };
 
         /// A step with the decisions made while it ran: for each effect the
@@ -261,6 +280,10 @@ pub fn Simulation(comptime M: type) type {
             result: M.Effect,
             /// The effect ended with an error.
             failed: M.Effect,
+            /// A result, a failure or progress was reported for a step that
+            /// asked for the effect, after its call had left it for a later
+            /// step, and the runtime refused it as stale.
+            stale: M.Effect,
             /// A call of the operation ended without an error.
             ended: M.Operation,
             /// The operation took its own error route of the error, null for its route of any error.
@@ -297,6 +320,7 @@ pub fn Simulation(comptime M: type) type {
                     .asked => |e| try w.print(".{{ .asked = .{f} }}", .{id(e)}),
                     .result => |e| try w.print(".{{ .result = .{f} }}", .{id(e)}),
                     .failed => |e| try w.print(".{{ .failed = .{f} }}", .{id(e)}),
+                    .stale => |e| try w.print(".{{ .stale = .{f} }}", .{id(e)}),
                     .ended => |o| try w.print(".{{ .ended = .{f} }}", .{id(o)}),
                     .op_error => |x| if (x.@"error") |e|
                         try w.print(".{{ .op_error = .{{ .op = .{f}, .@\"error\" = .{f} }} }}", .{ id(x.op), id(e) })
@@ -328,6 +352,7 @@ pub fn Simulation(comptime M: type) type {
             asked: usize,
             result: usize,
             failed: usize,
+            stale: usize,
             ended: usize,
             op_error: [tables.operations.len]usize,
             machine_error: usize,
@@ -425,6 +450,8 @@ pub fn Simulation(comptime M: type) type {
             at += effect_count;
             l.failed = at;
             at += effect_count;
+            l.stale = at;
+            at += effect_count;
             l.ended = at;
             at += tables.operations.len;
             for (op_routed, 0..) |routed, i| {
@@ -452,7 +479,8 @@ pub fn Simulation(comptime M: type) type {
         /// Every point of the machine, built at compile time from its tables:
         /// the views, the actions each accepts whose condition can hold there
         /// (`offered`), the cases and the `otherwise` of each route, each
-        /// effect asked for and ended either way, each operation ended and
+        /// effect asked for, ended either way and reported for after its call
+        /// left its step, each operation ended and
         /// each error route it can take, each of the machine's error routes,
         /// the tasks, the kinds of notification, each form valid, each source
         /// turned on and off, and each with a type of request on twice.
@@ -477,6 +505,7 @@ pub fn Simulation(comptime M: type) type {
                 out[layout.asked + i] = .{ .asked = effect };
                 out[layout.result + i] = .{ .result = effect };
                 out[layout.failed + i] = .{ .failed = effect };
+                out[layout.stale + i] = .{ .stale = effect };
             }
             for (op_routed, 0..) |routed, i| {
                 const op: M.Operation = @fromBackingInt(i);
@@ -658,6 +687,7 @@ pub fn Simulation(comptime M: type) type {
                 .asked => |e| return layout.asked + @backingInt(e),
                 .result => |e| return layout.result + @backingInt(e),
                 .failed => |e| return layout.failed + @backingInt(e),
+                .stale => |e| return layout.stale + @backingInt(e),
                 .ended => |o| return layout.ended + @backingInt(o),
                 .op_error => |x| {
                     if (comptime !has_operations) unreachable;
@@ -937,6 +967,19 @@ pub fn Simulation(comptime M: type) type {
             request: *const Request,
         };
 
+        /// A step of a call that the simulator ended, kept while the runtime
+        /// holds the call, which is then at a later step: the simulator may
+        /// report for it again, as a `late` step. `arena` holds the outcome
+        /// it ended with.
+        const Passed = struct {
+            arena: ArenaAllocator,
+            op: M.Operation,
+            id: u64,
+            step: u32,
+            effect: M.Effect,
+            outcome: Outcome,
+        };
+
         pub const Simulator = struct {
             gpa: Allocator,
             rt: *Rt,
@@ -950,6 +993,9 @@ pub fn Simulation(comptime M: type) type {
             scratch: ArenaAllocator,
             /// The effects in flight, oldest first.
             held: std.ArrayList(*Held) = .empty,
+            /// The steps the simulator ended, oldest first, of calls the
+            /// runtime may still hold.
+            passed: std.ArrayList(*Passed) = .empty,
             /// The messages sent so far.
             log: std.ArrayList([]const u8) = .empty,
             /// The same messages as replayable steps.
@@ -990,6 +1036,8 @@ pub fn Simulation(comptime M: type) type {
             pub fn deinit(sim: *Simulator) void {
                 if (has_operations) for (sim.held.items) |h| sim.freeHeld(h);
                 sim.held.deinit(sim.gpa);
+                if (has_effects) for (sim.passed.items) |p| sim.freePassed(p);
+                sim.passed.deinit(sim.gpa);
                 sim.last_stack.deinit(sim.gpa);
                 sim.record.deinit();
                 sim.scratch.deinit();
@@ -1274,6 +1322,9 @@ pub fn Simulation(comptime M: type) type {
                 const unsent: u32 = @intFromBool(to_fill == 0 and try sim.unsentAvailable());
                 const to_fail: u32 = @intFromBool(sim.heldUnfailed() != null);
                 const runs_on: u32 = @intFromBool(has_sources and sim.rt.runs.items.len != 0);
+                sim.prunePassed();
+                const passed: u32 = @intFromBool(sim.passed.items.len != 0);
+                const unreported: u32 = @intFromBool(sim.passedUnreported() != null);
                 var out: [@typeInfo(Choice).@"enum".field_names.len]u32 = undefined;
                 for (&out, 0..) |*w, i| w.* = switch (@as(Choice, @fromBackingInt(@intCast(i)))) {
                     .send => 10 + 30 * unsent,
@@ -1286,9 +1337,14 @@ pub fn Simulation(comptime M: type) type {
                     .task => @intFromBool(has_tasks),
                     .notify => 2,
                     .post => runs_on,
+                    .late => passed + late_weight * unreported,
                 };
                 return out;
             }
+
+            /// How much more likely a report for a step a call has left is, in an exploration,
+            /// where it would be the first for the effect of that step.
+            const late_weight = 20;
 
             /// Chooses a message of one kind and sends it. False if there is none to send now.
             fn pick(sim: *Simulator, choice: Choice) Err!bool {
@@ -1326,7 +1382,97 @@ pub fn Simulation(comptime M: type) type {
                         for (runs[0..at]) |before| k += @intFromBool(before.source == runs[at].source);
                         return sim.post(runs[at].source, k, r.int(u64));
                     },
+                    .late => {
+                        if (comptime !has_effects) return false;
+                        sim.prunePassed();
+                        if (sim.passed.items.len == 0) return false;
+                        const index = sim.passedUnreported() orelse r.uintLessThan(usize, sim.passed.items.len);
+                        const late = sim.choose(Late, std.enums.values(Late));
+                        return sim.lateReport(sim.passedRef(index), late, r.int(u64));
+                    },
                 }
+            }
+
+            /// Lets go of the steps whose call the runtime no longer holds: it
+            /// ended, and what is late for it is late for the call.
+            fn prunePassed(sim: *Simulator) void {
+                if (comptime !has_effects) return;
+                var kept: usize = 0;
+                for (sim.passed.items) |p| {
+                    if (sim.rt.turnOf(p.id) == null) {
+                        sim.freePassed(p);
+                        continue;
+                    }
+                    sim.passed.items[kept] = p;
+                    kept += 1;
+                }
+                sim.passed.shrinkRetainingCapacity(kept);
+            }
+
+            /// In an exploration, the place in `passed` of a step whose effect no report for a
+            /// step its call had left reached yet.
+            fn passedUnreported(sim: *const Simulator) ?usize {
+                if (comptime !has_effects) return null;
+                const ex = sim.explorer orelse return null;
+                for (sim.passed.items, 0..) |p, i| if (!ex.reached(.{ .stale = p.effect })) return i;
+                return null;
+            }
+
+            /// In an exploration, has the call `id` passed a step whose effect no report for a step
+            /// its call had left reached yet?
+            fn lateFor(sim: *const Simulator, id: u64) bool {
+                if (comptime !has_effects) return false;
+                const ex = sim.explorer orelse return false;
+                for (sim.passed.items) |p| if (p.id == id and !ex.reached(.{ .stale = p.effect })) return true;
+                return false;
+            }
+
+            /// How a step names the passed step at `index` in `passed`.
+            fn passedRef(sim: *const Simulator, index: usize) Ref {
+                if (comptime !has_effects) unreachable;
+                const op = sim.passed.items[index].op;
+                var k: usize = 0;
+                for (sim.passed.items[0..index]) |p| k += @intFromBool(p.op == op);
+                return .{ .op = op, .k = k };
+            }
+
+            /// The place in `passed` of the step a step names, if it is kept.
+            fn passedIndex(sim: *const Simulator, ref: Ref) ?usize {
+                if (comptime !has_effects) return null;
+                var k: usize = 0;
+                for (sim.passed.items, 0..) |p, i| {
+                    if (p.op != ref.op) continue;
+                    if (k == ref.k) return i;
+                    k += 1;
+                }
+                return null;
+            }
+
+            /// Keeps the step `request` waited for, which ended with `outcome`, if the runtime
+            /// still holds its call, which is then at a later step.
+            fn pass(sim: *Simulator, request: *const Request, outcome: Outcome) Allocator.Error!void {
+                if (comptime !has_effects) unreachable;
+                if (sim.rt.turnOf(request.call.id) == null) return;
+                const p = try sim.gpa.create(Passed);
+                p.* = .{
+                    .arena = .init(sim.gpa),
+                    .op = request.call.op,
+                    .id = request.call.id,
+                    .step = request.step,
+                    .effect = request.waitsFor().?,
+                    .outcome = undefined,
+                };
+                p.outcome = typed.clone(p.arena.allocator(), outcome);
+                sim.passed.append(sim.gpa, p) catch |e| {
+                    sim.freePassed(p);
+                    return e;
+                };
+            }
+
+            fn freePassed(sim: *Simulator, p: *Passed) void {
+                if (comptime !has_effects) unreachable;
+                p.arena.deinit();
+                sim.gpa.destroy(p);
             }
 
             /// The places in `held` of the effects whose calls are still in
@@ -1380,13 +1526,14 @@ pub fn Simulation(comptime M: type) type {
             }
 
             /// Whether the effect that was just handed out stays in flight.
-            /// In an exploration, an effect to fail stays, so it can be failed.
+            /// In an exploration, an effect to fail stays, so it can be failed, and so does one
+            /// asked for after a step no report was late for yet, so that one can be.
             fn keepsInFlight(sim: *Simulator, request: *const Request) Allocator.Error!bool {
                 const held = if (sim.replaying) |recorded| blk: {
                     if (recorded.len == 0) break :blk false;
                     sim.replaying = recorded[1..];
                     break :blk recorded[0];
-                } else if (sim.unfailed(request))
+                } else if (sim.unfailed(request) or sim.lateFor(request.call.id))
                     true
                 else
                     sim.random().float(f64) < sim.options.keepsInFlightchance;
@@ -1441,7 +1588,15 @@ pub fn Simulation(comptime M: type) type {
                 defer sim.freeHeld(h);
                 const outcome = try sim.execute(h);
                 sim.effectEnded(h.request.waitsFor().?, outcome);
-                return sim.rt.resolve(h.request.call.id, outcome);
+                return try sim.resolve(h, outcome);
+            }
+
+            /// Resolves the step the held effect `h` is with `outcome`, and keeps it as
+            /// passed if the call goes on.
+            fn resolve(sim: *Simulator, h: *const Held, outcome: Outcome) Allocator.Error!Event {
+                const ev = sim.rt.resolve(h.request.call.id, h.request.step, outcome);
+                if (ev != .rejected) try sim.pass(h.request, outcome);
+                return ev;
             }
 
             fn execute(sim: *Simulator, h: *Held) Allocator.Error!Outcome {
@@ -1649,6 +1804,7 @@ pub fn Simulation(comptime M: type) type {
                     .task => |t| if (has_tasks) sim.task(t) else false,
                     .notify => |seed| sim.notify(seed),
                     .post => |p| if (has_sources) sim.post(p.source, p.k, p.seed) else false,
+                    .late => |s| if (has_operations) sim.lateReport(s.ref, s.late, s.seed) else false,
                 };
             }
 
@@ -1757,7 +1913,7 @@ pub fn Simulation(comptime M: type) type {
                     .result => try a.print("finish {t} {t} #{d}", .{ call.op, effect, call.id }),
                     .failure => |e| try a.print("finish {t} {t} #{d} with {t}", .{ call.op, effect, call.id, e.name }),
                 };
-                try sim.did(what, try sim.drive(sim.rt.resolve(h.request.call.id, outcome)), true);
+                try sim.did(what, try sim.drive(try sim.resolve(h, outcome)), true);
                 return true;
             }
 
@@ -1778,7 +1934,7 @@ pub fn Simulation(comptime M: type) type {
                 const effect = h.request.waitsFor().?;
                 sim.effectEnded(effect, .{ .failure = err });
                 const what = try a.print("fail {t} {t} #{d} with {t}", .{ call.op, effect, call.id, err.name });
-                try sim.did(what, try sim.drive(sim.rt.resolve(call.id, .{ .failure = err })), true);
+                try sim.did(what, try sim.drive(try sim.resolve(h, .{ .failure = err })), true);
                 return true;
             }
 
@@ -1806,7 +1962,48 @@ pub fn Simulation(comptime M: type) type {
                 };
                 try sim.begin(.{ .progress = .{ .ref = ref, .seed = seed } });
                 const what = try a.print("progress #{d}", .{call.id});
-                try sim.did(what, sim.rt.progress(call.id, data), true);
+                try sim.did(what, sim.rt.progress(call.id, held.step, data), true);
+                return true;
+            }
+
+            /// Reports for a step its call has left, the passed step `ref`, as `late` says:
+            /// the runtime must refuse it as stale, and nothing it shows changes.
+            fn lateReport(sim: *Simulator, ref: Ref, late: Late, seed: u64) Err!bool {
+                if (comptime !has_effects) return false;
+                const a = sim.scratch.allocator();
+                sim.prunePassed();
+                const p = sim.passed.items[sim.passedIndex(ref) orelse return false];
+                const shown = try sim.shownNow() orelse return false;
+                // The data comes from the step's own seed, so a replay sends the same.
+                const outer = sim.prng;
+                sim.prng = .init(seed);
+                defer sim.prng = outer;
+                const data: ?M.Progress = if (late != .progress) null else switch (p.effect) {
+                    inline else => |effect| blk: {
+                        const T = M.ProgressOf(effect);
+                        const made = sim.value(T, .{ .progress = effect }, "", shown, 0) catch |e| switch (e) {
+                            error.NoValue => return false,
+                            else => |other| return other,
+                        };
+                        break :blk @unionInit(M.Progress, @tagName(effect), made);
+                    },
+                };
+                try sim.begin(.{ .late = .{ .ref = ref, .late = late, .seed = seed } });
+                const failure: Outcome = .{ .failure = .{ .name = .Internal, .cause = "simulated late" } };
+                const ev = try sim.drive(switch (late) {
+                    .outcome => sim.rt.resolve(p.id, p.step, p.outcome),
+                    .failure => sim.rt.resolve(p.id, p.step, failure),
+                    .progress => sim.rt.progress(p.id, p.step, data.?),
+                });
+                const what = try a.print("late {t} of {t} {t} #{d} step {d}", .{ late, p.op, p.effect, p.id, p.step });
+                const refused = ev == .rejected and ev.rejected.reason == .stale;
+                try sim.did(what, ev, false);
+                if (!refused) return sim.violate("a report for a step its call had left was not refused as stale", .{});
+                const after = try sim.shownNow();
+                if (after == null or !typed.eql(after.?.*, shown.*))
+                    return sim.violate("a report for a step its call had left changed what is shown", .{});
+                sim.reach(.{ .stale = p.effect });
+                try sim.check(after);
                 return true;
             }
 
@@ -1829,7 +2026,7 @@ pub fn Simulation(comptime M: type) type {
                     try sim.askLeft(h, failure, seed);
                     const cancelled: Outcome = .{ .failure = failure };
                     sim.effectEnded(h.request.waitsFor().?, cancelled);
-                    break :blk try sim.drive(sim.rt.resolve(id, cancelled));
+                    break :blk try sim.drive(try sim.resolve(h, cancelled));
                 };
                 try sim.did(try a.print("cancel #{d}", .{id}), ev, true);
                 if (reason) |why|

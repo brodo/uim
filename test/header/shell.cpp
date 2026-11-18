@@ -60,16 +60,17 @@ static void on_effect(void *ctx, const t_effect *effect) {
     }
     if (pick && subject) {
         t_Found found = {};
-        /* Progress as the struct of the effect's progress type, then the result. */
+        /* Progress as the struct of the effect's progress type, then the result, each under
+         * the call's id and the step it was handed. */
         t_Speed speed = T_Speed_fast;
-        t_report_Fs_Pick(core, effect->request_id, &speed);
+        t_report_Fs_Pick(core, effect->request_id, effect->step, &speed);
         found.total = (uint64_t)pick->count;
-        t_resolve_Fs_Pick(core, effect->request_id, &found);
+        t_resolve_Fs_Pick(core, effect->request_id, effect->step, &found);
     } else if (effect->effect_id == T_EFFECT_Fs_Plain) {
-        /* A step of a call; the next comes as an effect of its own. */
-        t_resolve_Fs_Plain(core, effect->request_id);
+        /* A step of a call; the next comes as an effect of its own, with a step one more. */
+        t_resolve_Fs_Plain(core, effect->request_id, effect->step);
     } else {
-        t_fail(core, effect->request_id, T_ERROR_Pick_Gone, "the shell can't do it");
+        t_fail(core, effect->request_id, effect->step, T_ERROR_Pick_Gone, "the shell can't do it");
     }
     t_release_effect(effect);
 }

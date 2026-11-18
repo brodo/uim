@@ -266,7 +266,7 @@ test "a message of a source names its run, and one of a run that is off or of an
     const fetch = s.rt.takeStarted()[0];
     try expectEqual(.AutoFetch, fetch.call.task.?);
     try expectEqual(.already_running, try rejected(s.rt.postTask(due, .AutoFetch)));
-    _ = s.rt.resolve(fetch.call.id, .{ .result = .Fetch });
+    _ = s.rt.resolve(fetch.call.id, fetch.step, .{ .result = .Fetch });
     try expect(s.rt.startTask(.Sweep) == .shown);
     // Off, its messages are refused.
     s.app.folders = &.{};

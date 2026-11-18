@@ -247,10 +247,11 @@ const intro =
     \\ * every effect that reports the type, each NULL for another.
     \\ *
     \\ * An operation runs as a call, whose steps the core orders: each is one
-    \\ * effect. A shell effect is a step of the call `request_id`, whose
-    \\ * progress the shell reports and which it resolves under that id; the
-    \\ * next step, if any, comes as an
-    \\ * effect of its own.
+    \\ * effect. A shell effect is the step `step` of the call `request_id`, 1
+    \\ * for the first effect the call asks for, whose progress the shell
+    \\ * reports and which it resolves under that id and that step; the next
+    \\ * step, if any, comes as an effect of its own. An outcome or progress of
+    \\ * a step the call has left is dropped, as one of a call that ended is.
     \\ * $p_<Form>_error and $p_<Form>_hint read the text of a field of a form,
     \\ * named by the enum $p_<Form>_field, and $p_<Form>_label the label of a
     \\ * field of a form that declares labels, NULL for a value that is no field.
@@ -518,26 +519,31 @@ fn typedFunctions(comptime M: type, h: Header) Writer.Error!void {
     inline for (d.effects) |e| {
         const name = comptime ident(@tagName(e.name));
         if (comptime pointer(S, e.result)) |P| try h.fixed(
-            "/* Resolves an effect " ++ @tagName(e.name) ++ " with its result. */\n" ++
+            "/* Resolves the step `step` of the call `request_id`, an effect " ++ @tagName(e.name) ++
+                ", with its result. */\n" ++
                 "static inline void $p_resolve_" ++ name ++
-                "($p_core *core, uint64_t request_id, const " ++ P ++ " *result) {\n" ++
+                "($p_core *core, uint64_t request_id, uint32_t step, const " ++ P ++ " *result) {\n" ++
                 "    $p_outcome outcome = {NULL, result};\n" ++
-                "    $p_resolve(core, request_id, $P_EFFECT_" ++ name ++ ", &outcome);\n}\n\n",
+                "    $p_resolve(core, request_id, step, $P_EFFECT_" ++ name ++ ", &outcome);\n}\n\n",
         ) else try h.fixed(
-            "/* Resolves an effect " ++ @tagName(e.name) ++ ", which has no result. */\n" ++
-                "static inline void $p_resolve_" ++ name ++ "($p_core *core, uint64_t request_id) {\n" ++
+            "/* Resolves the step `step` of the call `request_id`, an effect " ++ @tagName(e.name) ++
+                ", which has no result. */\n" ++
+                "static inline void $p_resolve_" ++ name ++
+                "($p_core *core, uint64_t request_id, uint32_t step) {\n" ++
                 "    $p_outcome outcome = {NULL, NULL};\n" ++
-                "    $p_resolve(core, request_id, $P_EFFECT_" ++ name ++ ", &outcome);\n}\n\n",
+                "    $p_resolve(core, request_id, step, $P_EFFECT_" ++ name ++ ", &outcome);\n}\n\n",
         );
         if (e.progress != null) if (comptime pointer(S, e.progress)) |P| try h.fixed(
-            "/* Reports progress of an effect " ++ @tagName(e.name) ++ " with its progress type. */\n" ++
+            "/* Reports progress of the step `step` of the call `request_id`, an effect " ++ @tagName(e.name) ++
+                ", with its progress type. */\n" ++
                 "static inline void $p_report_" ++ name ++
-                "($p_core *core, uint64_t request_id, const " ++ P ++ " *data) {\n" ++
-                "    $p_progress(core, request_id, $P_EFFECT_" ++ name ++ ", data);\n}\n\n",
+                "($p_core *core, uint64_t request_id, uint32_t step, const " ++ P ++ " *data) {\n" ++
+                "    $p_progress(core, request_id, step, $P_EFFECT_" ++ name ++ ", data);\n}\n\n",
         ) else try h.fixed(
-            "/* Reports progress of an effect " ++ @tagName(e.name) ++ ", whose progress type has no fields. */\n" ++
-                "static inline void $p_report_" ++ name ++ "($p_core *core, uint64_t request_id) {\n" ++
-                "    $p_progress(core, request_id, $P_EFFECT_" ++ name ++ ", NULL);\n}\n\n",
+            "/* Reports progress of the step `step` of the call `request_id`, an effect " ++ @tagName(e.name) ++
+                ", whose progress type has no fields. */\n" ++
+                "static inline void $p_report_" ++ name ++ "($p_core *core, uint64_t request_id, uint32_t step) {\n" ++
+                "    $p_progress(core, request_id, step, $P_EFFECT_" ++ name ++ ", NULL);\n}\n\n",
         );
     }
     inline for (d.notifications) |n| {
@@ -1108,12 +1114,15 @@ const fixed_types =
     \\ * started; it was sent for an older revision; the machine waits for a
     \\ * request; the view has no such action; the action or the task is not
     \\ * available now; the payload or the progress data is of another type; no
-    \\ * open view has the form; the core made no request or run with this id;
-    \\ * the operation can't be cancelled; the task runs already; a value could
-    \\ * not be read; the run is off; or the kind or the task is not the
-    \\ * message's: a run's of one its source doesn't name, or a notify or a
-    \\ * start_task of one a source names. A stale message and one of a run
-    \\ * that is off are ordinary races, which a shell drops; most of the
+    \\ * open view has the form; the core made no request or run with this id,
+    \\ * or the call has not reached the step; the operation can't be
+    \\ * cancelled; the task runs already; a value could not be read; the run
+    \\ * is off; or the kind or the task is not the message's: a run's of one
+    \\ * its source doesn't name, or a notify or a start_task of one a source
+    \\ * names. A message is stale when it was sent for an older revision, or
+    \\ * reports for a step its call has left: the core drops the second
+    \\ * without an event. A stale message and one of a run that is off are
+    \\ * ordinary races, which a shell drops; most of the
     \\ * others are bugs of the shell. A submit whose form is not valid is not
     \\ * refused so: the form refuses it, and counts it in `refused` of
     \\ * $p_form. */
@@ -1170,11 +1179,13 @@ const fixed_types =
     \\    const $p_failed *failed;
     \\} $p_event;
     \\
-    \\/* A shell effect to run, a step of the call `request_id`: $p_effect_<Effect>
-    \\ * reads its payload, and $p_effect_subject what the call acts on. The
-    \\ * shell's until $p_release_effect. */
+    \\/* A shell effect to run, the step `step` of the call `request_id`, 1 for
+    \\ * the first effect the call asks for: its outcome and its progress name
+    \\ * both. $p_effect_<Effect> reads its payload, and $p_effect_subject what
+    \\ * the call acts on. The shell's until $p_release_effect. */
     \\typedef struct $p_effect {
     \\    uint64_t request_id;
+    \\    uint32_t step;
     \\    $p_effect_id effect_id;
     \\    const void *payload;
     \\    const void *subject;
@@ -1218,7 +1229,8 @@ const fixed_types =
     \\typedef void (*$p_event_fn)(void *ctx, const $p_event *event);
     \\
     \\/* Receives a shell effect to run, on the core thread. The shell reports
-    \\ * progress with $p_progress and the outcome with $p_resolve. */
+    \\ * progress with $p_progress and the outcome with $p_resolve, each with
+    \\ * the effect's `request_id` and `step`. */
     \\typedef void (*$p_effect_fn)(void *ctx, const $p_effect *effect);
     \\
     \\/* Receives a run of a source of the shell's turned on or off, on the
@@ -1254,16 +1266,22 @@ const fixed_functions =
     \\void $p_send($p_core *core, uint64_t revision, $p_action_id action, const void *payload);
     \\/* `form` says what `fields` points to. */
     \\void $p_edit($p_core *core, uint64_t revision, $p_form_id form, const void *fields);
-    \\/* Reports progress of a shell effect, as an executor does. `effect_id` is
-    \\ * the one of the effect, and says what `data` points to: its progress
-    \\ * type. $p_report_<Effect> passes both. Progress for a call that ended is
-    \\ * dropped. */
-    \\void $p_progress($p_core *core, uint64_t request_id, $p_effect_id effect_id, const void *data);
-    \\/* `effect_id` is the one of the effect. $p_resolve_<Effect> passes it. */
-    \\void $p_resolve($p_core *core, uint64_t request_id, $p_effect_id effect_id, const $p_outcome *outcome);
-    \\/* Fails an effect with an error that carries no data, and `cause`, NULL
-    \\ * for none. An error with data is passed with $p_resolve. */
-    \\void $p_fail($p_core *core, uint64_t request_id, $p_error_id error_id, const char *cause);
+    \\/* Reports progress of the shell effect at `step` of the call
+    \\ * `request_id`, as an executor does. `effect_id` is the one of the
+    \\ * effect, and says what `data` points to: its progress type.
+    \\ * $p_report_<Effect> passes both. Progress for a call that ended, or for
+    \\ * a step it has left, is dropped. */
+    \\void $p_progress($p_core *core, uint64_t request_id, uint32_t step, $p_effect_id effect_id, const void *data);
+    \\/* The outcome of the shell effect at `step` of the call `request_id`.
+    \\ * `effect_id` is the one of the effect. $p_resolve_<Effect> passes it. An
+    \\ * outcome for a call that ended, or for a step it has left, is dropped. */
+    \\void $p_resolve($p_core *core, uint64_t request_id, uint32_t step, $p_effect_id effect_id,
+    \\    const $p_outcome *outcome);
+    \\/* Fails the shell effect at `step` of the call `request_id` with an error
+    \\ * that carries no data, and `cause`, NULL for none. An error with data is
+    \\ * passed with $p_resolve. */
+    \\void $p_fail($p_core *core, uint64_t request_id, uint32_t step, $p_error_id error_id, const char *cause);
+    \\/* Asks to cancel the call `request_id`, whatever step it is at. */
     \\void $p_cancel($p_core *core, uint64_t request_id);
     \\/* `kind` says what `data` points to: a kind no source posts. */
     \\void $p_notify($p_core *core, $p_notification_id kind, const void *data);

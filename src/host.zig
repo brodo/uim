@@ -143,6 +143,9 @@ pub fn Host(comptime M: type) type {
         pub const Job = struct {
             /// The id of the call the effect is a step of.
             id: u64,
+            /// Which step of the call it is: what it returns and reports is
+            /// handed to the runtime under it.
+            step: u32,
             effect: M.Effect,
             /// The request of the effect: the case of `effect`.
             payload: M.Request,
@@ -219,7 +222,7 @@ pub fn Host(comptime M: type) type {
             fn reportProgress(ptr: ?*anyopaque, job: *Job, data: M.Progress) void {
                 const host: *Self = @ptrCast(@alignCast(ptr.?));
                 const d = host.draft();
-                d.post(.{ .job_progress = .{ .id = job.id, .data = typed.clone(d.arena, data) } });
+                d.post(.{ .job_progress = .{ .id = job.id, .step = job.step, .data = typed.clone(d.arena, data) } });
             }
         };
 
@@ -278,6 +281,7 @@ pub fn Host(comptime M: type) type {
                     const tj = must(arena.create(Test));
                     tj.* = .{ .job = .{
                         .id = 1,
+                        .step = 1,
                         .effect = effect,
                         .payload = typed.clone(arena, @unionInit(M.Request, @tagName(effect), request)),
                         .subject = typed.clone(arena, subject),
@@ -621,8 +625,9 @@ pub fn Host(comptime M: type) type {
             /// is the runtime's, passed on as it is.
             onEvent: *const fn (ctx: ?*anyopaque, event: Event) void,
             /// Called on the core thread with a call that asks for an effect
-            /// of the shell's: its `effect`. The shell reports back with
-            /// `resolve`. Without it, a shell effect fails as `Internal`.
+            /// of the shell's: its `effect`, at its `step`. The shell reports
+            /// back with `resolve`, under the id of the call and that step.
+            /// Without it, a shell effect fails as `Internal`.
             onEffect: ?*const fn (ctx: ?*anyopaque, request: *const Request) void = null,
             /// Called on the core thread with a run of a source of the
             /// shell's that the runtime turned on or off. The shell runs it
@@ -644,11 +649,11 @@ pub fn Host(comptime M: type) type {
                 start,
                 send: struct { action: M.Action, payload: M.Payload, revision: ?u64 },
                 edit: struct { fields: M.Fields, revision: ?u64 },
-                resolve: if (has_operations) struct { id: u64, outcome: Outcome } else void,
+                resolve: if (has_operations) struct { id: u64, step: u32, outcome: Outcome } else void,
                 /// The shell's progress of its effect.
-                progress: if (has_operations) struct { id: u64, data: M.Progress } else void,
+                progress: if (has_operations) struct { id: u64, step: u32, data: M.Progress } else void,
                 /// An executor's progress of its job.
-                job_progress: if (has_operations) struct { id: u64, data: M.Progress } else void,
+                job_progress: if (has_operations) struct { id: u64, step: u32, data: M.Progress } else void,
                 cancel: u64,
                 notify: M.Notification,
                 start_task: M.Task,
@@ -781,18 +786,21 @@ pub fn Host(comptime M: type) type {
             d.post(.{ .edit = .{ .fields = typed.clone(d.arena, fields), .revision = revision } });
         }
 
-        /// Reports the outcome of a shell effect of the call `request_id`: a
-        /// result of the case of the effect, or an error.
-        pub fn resolve(host: *Self, request_id: u64, outcome: Outcome) void {
+        /// Reports the outcome of the shell effect at `step` of the call
+        /// `request_id`, the step `onEffect` was handed: a result of the case
+        /// of the effect, or an error. One for a step the call has left is
+        /// dropped, as one for a call that ended is.
+        pub fn resolve(host: *Self, request_id: u64, step: u32, outcome: Outcome) void {
             const d = host.draft();
-            d.post(.{ .resolve = .{ .id = request_id, .outcome = typed.clone(d.arena, outcome) } });
+            d.post(.{ .resolve = .{ .id = request_id, .step = step, .outcome = typed.clone(d.arena, outcome) } });
         }
 
-        /// Reports progress of the shell effect of the call `request_id`: the
-        /// case of the effect. An executor reports its own through its job.
-        pub fn progress(host: *Self, request_id: u64, data: M.Progress) void {
+        /// Reports progress of the shell effect at `step` of the call
+        /// `request_id`: the case of the effect. One for a step the call has
+        /// left is dropped. An executor reports its own through its job.
+        pub fn progress(host: *Self, request_id: u64, step: u32, data: M.Progress) void {
             const d = host.draft();
-            d.post(.{ .progress = .{ .id = request_id, .data = typed.clone(d.arena, data) } });
+            d.post(.{ .progress = .{ .id = request_id, .step = step, .data = typed.clone(d.arena, data) } });
         }
 
         /// Asks to cancel a call in flight. The executor of its effect is told.
@@ -897,23 +905,24 @@ pub fn Host(comptime M: type) type {
                 .send => |s| host.emit(rt.sendAny(s.action, s.payload, s.revision)),
                 .edit => |e| host.emit(rt.edit(e.fields, e.revision)),
                 .notify => |n| host.emit(rt.notify(n)),
-                // A message about a call that ended or was replaced is an ordinary race, and dropped.
+                // A message about a call that ended or was replaced, or about a step the call has left
+                // (`dropped`), is an ordinary race, and dropped.
                 .progress => |p| {
                     if (comptime !has_operations) unreachable;
                     if (gone(rt, p.id)) return;
                     if (host.jobs.contains(p.id)) return host.notTheShells(.{ .progress = p.id });
-                    host.emit(rt.progress(p.id, p.data));
+                    host.emit(rt.progress(p.id, p.step, p.data));
                 },
                 .job_progress => |p| {
                     if (comptime !has_operations) unreachable;
                     if (gone(rt, p.id)) return;
-                    host.emit(rt.progress(p.id, p.data));
+                    host.emit(rt.progress(p.id, p.step, p.data));
                 },
                 .resolve => |r| {
                     if (comptime !has_operations) unreachable;
                     if (rt.isLate(r.id)) return;
                     if (host.jobs.contains(r.id)) return host.notTheShells(.{ .resolve = r.id });
-                    host.emit(rt.resolve(r.id, r.outcome));
+                    host.emit(rt.resolve(r.id, r.step, r.outcome));
                 },
                 .cancel => |id| {
                     if (gone(rt, id)) return;
@@ -945,7 +954,7 @@ pub fn Host(comptime M: type) type {
                     // The call's next effect may be its job before this one is freed.
                     if (host.jobs.get(work.job.id) == work) _ = host.jobs.swapRemove(work.job.id);
                     defer host.freeWork(work);
-                    if (rt.awaits(work.job.id)) host.emit(rt.resolve(work.job.id, work.outcome));
+                    if (rt.awaits(work.job.id)) host.emit(rt.resolve(work.job.id, work.job.step, work.outcome));
                 },
                 .slice => |q| {
                     defer q.done.set(host.io);
@@ -985,8 +994,9 @@ pub fn Host(comptime M: type) type {
         }
 
         /// Is `event` one the shell doesn't hear of? A message of a run that
-        /// is off is an ordinary race, and a task that can't start now is
-        /// not the shell's business.
+        /// is off, and a result, a failure or progress of a step its call has
+        /// left, are ordinary races, and a task that can't start now is not
+        /// the shell's business.
         fn dropped(event: Event) bool {
             const rejected = switch (event) {
                 .rejected => |r| r,
@@ -994,6 +1004,7 @@ pub fn Host(comptime M: type) type {
             };
             if (rejected.reason == .run_off) return true;
             return switch (rejected.message) {
+                .resolve, .progress => rejected.reason == .stale,
                 .start_task, .post_task => switch (rejected.reason) {
                     .not_running, .busy, .not_available, .already_running => true,
                     else => false,
@@ -1110,6 +1121,7 @@ pub fn Host(comptime M: type) type {
             work.* = .{
                 .job = .{
                     .id = request.call.id,
+                    .step = request.step,
                     .effect = request.waitsFor().?,
                     .payload = undefined,
                     .subject = undefined,

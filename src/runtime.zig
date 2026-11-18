@@ -29,7 +29,10 @@
 //! model once, and the app core's `step` orders the steps: it asks for one
 //! effect at a time, is handed how that ended, and answers with the next
 //! effect, `done` or an error. The call keeps its request, the effect it
-//! waits for and what `step` keeps between its steps, so waiting is data. The
+//! waits for and what `step` keeps between its steps, so waiting is data.
+//! Each effect it asks for is a step of it, numbered from 1: a result, a
+//! failure and a progress report name the call's id and that step, and one
+//! of a step the call has left is refused as `stale`. The
 //! calls of one subject that write it run one at a time: such a call whose
 //! subject equals that of another writer that has begun waits for it to end
 //! before its first step is asked for. A call of an operation that `reads`
@@ -102,7 +105,9 @@ pub const RejectedReason = enum(u32) {
     not_running = 0,
     /// `start` was called twice.
     already_started = 1,
-    /// The message was sent for an older view stack.
+    /// The message was sent for an older view stack, or it reports for a
+    /// step its call has left: a result, a failure or progress of an
+    /// effect the call asked for before the one it waits for.
     stale = 2,
     /// The machine waits for a call that keeps the action out.
     busy = 3,
@@ -116,7 +121,8 @@ pub const RejectedReason = enum(u32) {
     wrong_payload = 6,
     /// No open view has the form of the edit.
     no_form = 7,
-    /// A request id the runtime never handed out.
+    /// A request id the runtime never handed out, or a step its call has
+    /// not reached.
     unknown_request = 8,
     /// The operation of the request can't be cancelled.
     not_cancellable = 9,
@@ -284,12 +290,16 @@ pub fn Runtime(comptime M: type) type {
         /// the app core named it, for an operation with a subject. `effect`
         /// is the effect it waits for, with its request: what an executor
         /// runs. It is null while the call waits for a call of its subject.
+        /// `step` is the number of that effect among those the call asked
+        /// for, 1 for the first, 0 before it: its result, its failure and
+        /// its progress name it with the id of the call.
         pub const Request = struct {
             call: OpCall,
             request: M.OpRequest,
             cancellable: bool,
             subject: ?M.Subject,
             effect: ?M.Request = null,
+            step: u32 = 0,
 
             /// The outcome never navigates: a concurrent operation, or a task.
             pub fn background(r: *const Request) bool {
@@ -1110,8 +1120,8 @@ pub fn Runtime(comptime M: type) type {
             start,
             send: struct { action: M.Action, payload: M.Payload, revision: ?u64 },
             edit: struct { fields: M.Fields, revision: ?u64 },
-            resolve: struct { id: u64, outcome: Outcome },
-            progress: struct { id: u64, data: M.Progress },
+            resolve: struct { id: u64, step: u32, outcome: Outcome },
+            progress: struct { id: u64, step: u32, data: M.Progress },
             cancel: u64,
             notify: M.Notification,
             start_task: M.Task,
@@ -1338,6 +1348,15 @@ pub fn Runtime(comptime M: type) type {
             return rt.handedOut(request_id) and !rt.isInFlight(request_id) and !rt.awaits(request_id);
         }
 
+        /// The step the call waits at while the runtime holds it, the
+        /// replaced ones among them: that of the effect it waits for, 0 while
+        /// it waits for a call of its subject. Null for one it no longer holds.
+        pub fn stepAt(rt: *const Self, request_id: u64) ?u32 {
+            if (rt.status != .running) return null;
+            const box = rt.draining.get(request_id) orelse rt.findBox(request_id) orelse return null;
+            return box.request.step;
+        }
+
         /// Is the call marked as cancelling? An effect asked for in a call
         /// so marked is cancelled at once: the driver tells its executor.
         pub fn isCancelling(rt: *const Self, request_id: u64) bool {
@@ -1478,43 +1497,50 @@ pub fn Runtime(comptime M: type) type {
             return rt.after(rt.guard(rt.snapshot()));
         }
 
-        /// Reports how the effect a call waits for ended: the call's `step`
-        /// is handed it. A late outcome, of a call that ended, is ignored:
-        /// the top view is shown again; one of a call a newer one replaced
-        /// ends that call, and a writer's hold on its subject. A failure with
-        /// an error no effect ends with (`M.reportable`: `Busy`, `Superseded`
-        /// and the machine's `core_errors`) is `Internal`, and so is a result of
-        /// another effect. A call that waits for one of its subject has no
-        /// effect to resolve: its outcome is rejected as not available.
-        pub fn resolve(rt: *Self, request_id: u64, outcome: Outcome) Event {
-            return rt.after(rt.resolveMessage(request_id, outcome));
+        /// Reports how the effect at `step` of the call `request_id` ended,
+        /// the step the call waits at: the call's `step` hook is handed it.
+        /// One of a step the call has left is rejected as `stale`, and one of
+        /// a step it has not reached, as a call that waits for one of its
+        /// subject has none, as `unknown_request`. A late outcome, of a call
+        /// that ended, is ignored: the top view is shown again; one of a call
+        /// a newer one replaced ends that call, and a writer's hold on its
+        /// subject. A failure with an error no effect ends with
+        /// (`M.reportable`: `Busy`, `Superseded` and the machine's
+        /// `core_errors`) is `Internal`, and so is a result of another effect.
+        pub fn resolve(rt: *Self, request_id: u64, step: u32, outcome: Outcome) Event {
+            return rt.after(rt.resolveMessage(request_id, step, outcome));
         }
 
-        fn resolveMessage(rt: *Self, request_id: u64, outcome: Outcome) Event {
-            rt.heard(.{ .resolve = .{ .id = request_id, .outcome = outcome } });
+        fn resolveMessage(rt: *Self, request_id: u64, step: u32, outcome: Outcome) Event {
+            rt.heard(.{ .resolve = .{ .id = request_id, .step = step, .outcome = outcome } });
             const message: Message = .{ .resolve = request_id };
             if (rt.gate(message, true)) |ev| return ev;
             if (!rt.handedOut(request_id)) return unknown(message);
             rt.begin();
+            if (rt.wrongStep(message, request_id, step)) |ev| return ev;
             return rt.guard(rt.resolveInner(request_id, outcome));
         }
 
-        /// The effect a call waits for reports progress, with its data.
-        /// Returns a fresh `Shown`; data of another effect is rejected.
-        pub fn progress(rt: *Self, request_id: u64, data: M.Progress) Event {
-            return rt.after(rt.progressMessage(request_id, data));
+        /// The effect at `step` of the call `request_id`, the step the call
+        /// waits at, reports progress, with its data. Returns a fresh
+        /// `Shown`; data of another effect is rejected, and a step the call
+        /// is not at as `resolve` rejects it. Progress of a call that ended
+        /// or that a newer one replaced is ignored.
+        pub fn progress(rt: *Self, request_id: u64, step: u32, data: M.Progress) Event {
+            return rt.after(rt.progressMessage(request_id, step, data));
         }
 
-        fn progressMessage(rt: *Self, request_id: u64, data: M.Progress) Event {
-            rt.heard(.{ .progress = .{ .id = request_id, .data = data } });
+        fn progressMessage(rt: *Self, request_id: u64, step: u32, data: M.Progress) Event {
+            rt.heard(.{ .progress = .{ .id = request_id, .step = step, .data = data } });
             const message: Message = .{ .progress = request_id };
             if (rt.gate(message, true)) |ev| return ev;
             if (!rt.handedOut(request_id)) return unknown(message);
             rt.begin();
+            if (rt.wrongStep(message, request_id, step)) |ev| return ev;
             if (rt.findBox(request_id)) |box| {
                 const r = &box.request;
-                const effect = r.waitsFor() orelse
-                    return reject(message, .wrong_payload, "the call waits for one of its subject, not for an effect");
+                // At a step it reached, the call waits for an effect.
+                const effect = r.waitsFor().?;
                 if (std.meta.activeTag(data) != effect) return reject(message, .wrong_payload, print(
                     rt.scratch.allocator(),
                     "the data is that of {t}, not of {t}",
@@ -1965,11 +1991,8 @@ pub fn Runtime(comptime M: type) type {
                 return try rt.beginWaiting() orelse rt.snapshot();
             }
             const box = rt.findBox(request_id) orelse return rt.snapshot(); // late: the call ended
-            const effect = box.request.waitsFor() orelse return reject(
-                .{ .resolve = request_id },
-                .not_available,
-                "the call waits for one of its subject: no effect of it is in flight",
-            );
+            // At a step it reached, the call waits for an effect.
+            const effect = box.request.waitsFor().?;
             const checked: Outcome = switch (outcome) {
                 .failure => |e| .{ .failure = rt.reportedError(effect, e) },
                 .result => |result| if (rt.resultError(effect, result)) |e| .{ .failure = e } else outcome,
@@ -2006,6 +2029,7 @@ pub fn Runtime(comptime M: type) type {
                     const copy = typed.clone(a, request_of);
                     _ = box.step_arena.reset(.retain_capacity);
                     box.request.effect = typed.clone(box.step_arena.allocator(), copy);
+                    box.request.step += 1;
                     box.turn = .begun;
                     box.progress = null;
                     _ = box.progress_arena.reset(.retain_capacity);
@@ -2537,6 +2561,27 @@ pub fn Runtime(comptime M: type) type {
             return reject(message, .unknown_request, "no such request");
         }
 
+        /// The rejection of a message about the effect at `step` of the
+        /// call `request_id` where the call is not at that step: `stale` for
+        /// a step it has left, `unknown_request` for one it has not reached.
+        /// Null for a call at that step, and for one the runtime no longer
+        /// holds, which ended: what comes for it is late.
+        fn wrongStep(rt: *Self, message: Message, request_id: u64, step: u32) ?Event {
+            const box = rt.draining.get(request_id) orelse rt.findBox(request_id) orelse return null;
+            const at = box.request.step;
+            if (step != 0 and step < at) return reject(message, .stale, print(
+                rt.scratch.allocator(),
+                "the call has left step {d}: it waits at step {d}",
+                .{ step, at },
+            ));
+            if (step == 0 or step > at) return reject(message, .unknown_request, print(
+                rt.scratch.allocator(),
+                "the call has not reached step {d}: it is at step {d}",
+                .{ step, at },
+            ));
+            return null;
+        }
+
         // ---- helpers ----
 
         fn fail(rt: *Self, reason: Self.Failed.Reason, cause: []const u8) Event {
@@ -2687,6 +2732,7 @@ pub fn Runtime(comptime M: type) type {
             box.request.request = request_of;
             box.request.cancellable = def.cancellable;
             box.request.effect = null;
+            box.request.step = 0;
             box.request.subject = if (def.subject)
                 rt.app.vtable.subject(box.arena.allocator(), rt.app.ptr, call, request_of)
             else

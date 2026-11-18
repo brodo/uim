@@ -48,9 +48,12 @@ fn Core(comptime M: type) type {
         progress: i64 = 0,
         /// The places the simulator asked for a `path` or a `title` at.
         asked: std.ArrayList(S.Place) = .empty,
+        /// The calls of Op.Push that asked for their effect a second time.
+        again: std.ArrayList(u64) = .empty,
 
         pub fn destroy(c: *Self) void {
             c.asked.deinit(gpa);
+            c.again.deinit(gpa);
             c.forms.deinit();
             c.runtime.destroy();
             gpa.destroy(c);
@@ -75,12 +78,13 @@ fn Core(comptime M: type) type {
         }
 
         /// An operation asks for the one effect it lists, if any, and is
-        /// done with its result, or fails with its error.
+        /// done with its result, or fails with its error. Op.Push asks for
+        /// it again after its first result: a step after another.
         pub fn step(
             c: *Self,
             _: Allocator,
             comptime op: M.Operation,
-            _: Rt.StepCall(op),
+            call: Rt.StepCall(op),
             last: ?M.Last(op),
         ) M.Next(op) {
             const effects = comptime uim.compile.tagNames(M.EffectOf(op));
@@ -93,6 +97,11 @@ fn Core(comptime M: type) type {
             switch (l) {
                 inline else => |ended| switch (ended) {
                     .result => {
+                        const first = std.mem.indexOfScalar(u64, c.again.items, call.id) == null;
+                        if (comptime is(op, "Op.Push")) if (first) {
+                            c.again.append(gpa, call.id) catch @panic("out of memory");
+                            return @unionInit(M.Next(op), effects[0], {});
+                        };
                         c.applied(op);
                         return .done;
                     },
@@ -252,17 +261,39 @@ test "invariants hold on a machine that uses every kind of message" {
 }
 
 test "every kind of message is sent" {
+    // Over a few sessions: a report for a step its call left is seldom, and needs a call at a later step.
     const mk: Maker(busy) = .{};
-    const core = try mk.make();
-    defer core.destroy();
-    var s: Busy.Simulator = .init(gpa, core.runtime, core.world, 1, .{});
-    defer s.deinit();
-    try expect(try s.run(600) == null);
     var seen: std.EnumSet(std.meta.Tag(Busy.Step)) = .empty;
-    for (s.steps.items) |recorded| seen.insert(recorded.step);
+    var picked: usize = 0;
+    var progress: i64 = 0;
+    for (1..4) |seed| {
+        const core = try mk.make();
+        defer core.destroy();
+        var s: Busy.Simulator = .init(gpa, core.runtime, core.world, seed, .{});
+        defer s.deinit();
+        try expect(try s.run(600) == null);
+        for (s.steps.items) |recorded| seen.insert(recorded.step);
+        picked += core.picked;
+        progress += core.progress;
+    }
     try expectEqual(@typeInfo(Busy.Step).@"union".field_names.len, seen.count());
-    try expect(core.picked != 0);
-    try expect(core.progress != 0);
+    try expect(picked != 0);
+    try expect(progress != 0);
+}
+
+test "an exploration reports for a step a call has left, which is refused, and reaches the point of its effect" {
+    const mk: Maker(busy) = .{};
+    const found = try Busy.explore(gpa, &mk, 1, .{ .rounds = 200, .messages = 40 });
+    defer found.deinit();
+    try expect(found.violation == null);
+    // Op.Push asks for Push twice: the first is late once the call is at its second.
+    try expect(found.coverage.has(.{ .stale = .Push }));
+    // Every other operation asks for one effect, and none is late for a step its call left.
+    for ([_]busy.Effect{ .Run, .Pick, .Slow, .Bg }) |effect| try expect(!found.coverage.has(.{ .stale = effect }));
+    // The prefix of the point ends with the report, which a replay sends again.
+    for (found.coverage.reached) |r| if (std.meta.eql(r.point, Busy.Point{ .stale = .Push })) {
+        try expect(r.prefix[r.prefix.len - 1].step == .late);
+    };
 }
 
 test "an exploration posts for the runs that are on, and reaches each source turned on, off and on twice" {
@@ -594,7 +625,7 @@ test "a type without a C layout runs on the runtime and in the simulator" {
     const started = rt.takeStarted();
     try expectEqual(1, started.len);
     const big: i128 = 1 << 100;
-    const shown = rt.resolve(started[0].call.id, .{ .result = .{ .Bump = .{ .count = big } } });
+    const shown = rt.resolve(started[0].call.id, started[0].step, .{ .result = .{ .Bump = .{ .count = big } } });
     try expectEqual(big, shown.shown.view_model.Home.count);
 
     var again: Tallies = .{};
@@ -816,9 +847,9 @@ const Locks = struct {
 
 test "the points of a machine are built from its tables" {
     const S = Locks.S;
-    // 8 views, 39 actions they accept, a case and an otherwise, an effect asked for and
-    // ended either way, an operation ended, its error route and the machine's.
-    try expectEqual(55, S.points.len);
+    // 8 views, 39 actions they accept, a case and an otherwise, an effect asked for, ended
+    // either way and reported for late, an operation ended, its error route and the machine's.
+    try expectEqual(56, S.points.len);
     try expectEqual(S.Point{ .view = .Door1 }, S.points[0]);
     const text = try gpa.print("{f}", .{S.Point{ .op_error = .{ .op = .@"Op.Open", .@"error" = .Sometimes } }});
     defer gpa.free(text);
@@ -956,9 +987,11 @@ test "an exploration reaches a view that random sessions of as many messages do 
     try expect(coverage.has(.{ .case = .{ .route = .Gate, .case = 0 } }));
     try expect(coverage.has(.{ .op_error = .{ .op = .@"Op.Open", .@"error" = .Sometimes } }));
     try expect(coverage.has(.{ .machine_error = null }));
-    // `$.ok` always holds, so the gate's otherwise is the one point left.
-    try expectEqual(1, coverage.missed.len);
+    // `$.ok` always holds, so the gate's otherwise is left; and a call of Op.Open asks for one
+    // effect only, so none is late for a step its call left.
+    try expectEqual(2, coverage.missed.len);
     try expectEqual(S.Point{ .otherwise = .Gate }, coverage.missed[0]);
+    try expectEqual(S.Point{ .stale = .Open }, coverage.missed[1]);
     try expectEqual(rounds, coverage.rounds);
 
     // A prefix replays to its point: its last message reaches it.

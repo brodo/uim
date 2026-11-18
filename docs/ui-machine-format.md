@@ -478,8 +478,11 @@ the action submitted, and the view stack) and hands it to the app core:
 - **The steps.** The app core's `step` orders the steps of the call. It is asked for the first,
   and answers with the request of one of the effects the operation lists, with `done`, or with
   an error that fails the operation. Whoever drives the runtime runs the effect and reports back
-  with `resolve(id, …)`, under the id of the call; `step` is handed how the effect ended, folds
-  that into the model and answers with the next. One effect of a call is in flight at a time.
+  with `resolve(id, step, …)`, under the id of the call and the effect's step: 1 for the first
+  effect the call asks for, one more for each after it
+  ([ADR 0161](../../docs/adr/0161-an-effect-asked-for-has-its-number-in-its-call.md)). `step`
+  is handed how the effect ended, folds that into the model and answers with the next. One
+  effect of a call is in flight at a time.
   What the machine does meanwhile depends on the operation's `mode` (section 5.2).
 - **What the call keeps.** What `step` finds on the way and needs in a later step, such as
   the error an upload failed with, it keeps on the call, in a value of the type the operation
@@ -549,15 +552,19 @@ an effect the operation doesn't list doesn't compile there. A driver hands a res
 progress data in from outside: a result of another effect than the one in flight is the error
 `Internal`, which `step` is handed, and such a progress report is `Rejected`.
 
-The effect a call waits for can report `progress(id, data)`, from its executor or from the shell
-that runs it; a host refuses a shell's report of an effect an executor runs, as it does its
+The effect a call waits for can report `progress(id, step, data)`, from its executor or from the
+shell that runs it; a host refuses a shell's report of an effect an executor runs, as it does its
 `resolve`. The runtime keeps the latest data
 with the call, and the call's entry in the event's `running` carries it, which is where a shell
 reads it, by its effect or by its type: the C header reads it for one effect, and for every
 effect that reports one type ([architecture.md](architecture.md), section 6.5). A view model
 may read it from the `running` it is handed, for what only its view shows of a call.
 `progress`, `cancel` and `resolve` for a call that is no longer in flight are ignored; for an
-id the runtime never handed out they are `Rejected`.
+id the runtime never handed out they are `Rejected`. `progress` and `resolve` name the step
+they report for: one of a step the call has left, such as a second result of an effect
+resolved twice, is `Rejected` as `stale`, and changes nothing, so the late progress of an
+effect never shows on one the call asked for after it; one of a step it has not reached is
+`Rejected` as `unknown_request`. `cancel` names the call alone.
 
 **The calls of one subject that write it run one at a time.** A call whose subject equals that of
 a writer that has begun waits for it to end before its first step is asked for, so no other
@@ -1098,17 +1105,18 @@ These are the events the runtime produces, in the reference runtime's names:
   refuses it, and the event is `Shown` (section 8). The reasons:
   - `not_running`: a message before `start`, or an action or a task after `quit`
   - `already_started`: a second `start`
-  - `stale`: sent for an older view stack (below)
+  - `stale`: sent for an older view stack (below), or a `resolve` or a `progress` of a step
+    its call has left; a host drops the second without an event
   - `busy`: the machine waits for a call that keeps the action out (section 5.1), or no view
     is open yet
   - `no_such_action`: the top view has no such action
-  - `not_available`: the `when` of the action or the task doesn't hold; a `resolve` for a call
-    that waits for one of its subject and has no effect in flight; from a host, also a shell's
-    `resolve` or `progress` of an effect an executor runs
+  - `not_available`: the `when` of the action or the task doesn't hold; from a host, also a
+    shell's `resolve` or `progress` of an effect an executor runs
   - `wrong_payload`: the payload is not a value of the action's type, or the progress data is
     not that of the effect in flight
   - `no_form`: no open view has the form of the edit
-  - `unknown_request`: a call id or a run id the runtime never handed out
+  - `unknown_request`: a call id or a run id the runtime never handed out, or a step its call
+    has not reached, as a call that waits for one of its subject has none
   - `not_cancellable`: `cancel` for an operation that isn't `cancellable`
   - `already_running`: the task runs already
   - `unreadable`: a value the C ABI can't read, or an id the machine doesn't have
@@ -1129,13 +1137,15 @@ of a notification an interval posts (section 7.3).
 - `request(request_id)` returns a call while it is in flight, and nothing after.
 - `edit(form, fields, revision)` reports edited form fields, counts the edit, and shows the top
   view again.
-- `resolve(request_id, result=… | error=…)` reports how the effect a call waits for ended; the
-  call's `step` is handed it.
+- `resolve(request_id, step, result=… | error=…)` reports how the effect at `step` of a call,
+  the step it waits at, ended; the call's `step` hook is handed it.
+- `step_at(request_id)` is the step a call waits at while the runtime holds it, 0 while it
+  waits for one of its subject, and nothing after.
 - `take_started()` returns the calls that asked for an effect since the last call and still wait
   for it, in any mode: the first effect of a call, and each one after a `resolve`. One that a
   newer call already replaced isn't included. Every effect leaves the runtime this way. The
-  driver calls it after every message, runs the `effect` of each (id, op, the effect and its
-  request, subject, mode, cancellable) and reports back with `resolve`. Over the C ABI an effect
+  driver calls it after every message, runs the `effect` of each (id, step, op, the effect and
+  its request, subject, mode, cancellable) and reports back with `resolve`. Over the C ABI an effect
   without an executor in the core is passed to the effect callback, and the shell reports its
   progress and its outcome.
 - `calls()` lists the calls the runtime holds, each with where it is in the turn of its subject:
@@ -1153,10 +1163,10 @@ of a notification an interval posts (section 7.3).
 - `refresh()` shows the top view again.
 - `available_actions()` and `is_available(action)` report what can be done in the top view.
 - `start_task(name)` starts a background task no source starts.
-- `progress(request_id, data)` reports progress for the effect a call waits for. Data of another
-  effect is refused (section 5).
+- `progress(request_id, step, data)` reports progress for the effect at `step` of a call, the
+  step it waits at. Data of another effect is refused (section 5).
 - `cancel(request_id)` marks a cancellable call as cancelling and shows the top view again;
-  the host then tells the executor of its effect in flight.
+  the host then tells the executor of its effect in flight, whatever step it is at.
 - `slice(list, offset, limit, revision)` returns the items of a window of a long list in the top
   view's view model (section 3.4), or nothing if it is stale. A list the view doesn't declare, or
   the app core has no items for, returns nothing too: the shell may ask by a name that is out of

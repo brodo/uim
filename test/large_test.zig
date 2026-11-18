@@ -66,7 +66,8 @@ test "a call of an operation that lists 200 effects runs through the runtime" {
     try expectEqual(1, started.len);
     try expectEqual(.e0, started[0].waitsFor().?);
     const id = started[0].call.id;
-    const after = rt.resolve(id, .{ .result = .{ .e0 = {} } }).shown;
+    try expectEqual(1, started[0].step);
+    const after = rt.resolve(id, 1, .{ .result = .{ .e0 = {} } }).shown;
     try expectEqual(0, after.running.len);
     try expect(rt.top().?.view == .Home);
 }
@@ -83,7 +84,7 @@ test "the log of a session of the large machine is written, read back and replay
     const shown = rt.start().shown;
     _ = rt.send(.r63, {}, shown.revision);
     const id = rt.takeStarted()[0].call.id;
-    _ = rt.resolve(id, .{ .result = .{ .e63 = {} } });
+    _ = rt.resolve(id, 1, .{ .result = .{ .e63 = {} } });
 
     var read = try uim.MessageLog(g).Reader.init(gpa, out.written());
     defer read.deinit();

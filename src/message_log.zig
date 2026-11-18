@@ -8,7 +8,9 @@
 //! project's settings. Each line after it is a message the runtime received,
 //! with a check of what it led to: a hash of the event the runtime gave for
 //! it, of the effects it asked for and of the runs of sources it turned on
-//! and off.
+//! and off. A result, a failure and a progress report hold the step of their
+//! call they report for, `step`, beside its `id`: a line of one without it is
+//! not one of a log, and is refused.
 //!
 //!     {"machine":"1f0c…","settings":{"dir":"/tmp"}}
 //!     {"message":{"start":{}},"check":{"event":"9a3e…","effects":"0b11…","sources":"77d0…"}}
@@ -522,8 +524,8 @@ pub fn MessageLog(comptime M: type) type {
                     .start => rt.start(),
                     .send => |s| rt.sendAny(s.action, s.payload, s.revision),
                     .edit => |e| rt.edit(e.fields, e.revision),
-                    .resolve => |o| rt.resolve(o.id, o.outcome),
-                    .progress => |p| rt.progress(p.id, p.data),
+                    .resolve => |o| rt.resolve(o.id, o.step, o.outcome),
+                    .progress => |p| rt.progress(p.id, p.step, p.data),
                     .cancel => |id| rt.cancel(id),
                     .notify => |n| rt.notify(n),
                     .start_task => |t| rt.startTask(t),

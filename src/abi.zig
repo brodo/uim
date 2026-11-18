@@ -93,8 +93,9 @@ const nameOf = host_mod.nameOf;
 pub const EventFn = *const fn (ctx: ?*anyopaque, event: *const Event) callconv(.c) void;
 
 /// Receives a shell effect to run, on the core thread. The shell reports
-/// progress with `progress` and the outcome with `resolve`, and the effect
-/// is the shell's until it calls `release_effect`.
+/// progress with `progress` and the outcome with `resolve`, each with the
+/// effect's `request_id` and `step`, and the effect is the shell's until it
+/// calls `release_effect`.
 pub const EffectFn = *const fn (ctx: ?*anyopaque, effect: *const Effect) callconv(.c) void;
 
 /// Receives a run of a source of the shell's that was turned on or off, on
@@ -180,11 +181,13 @@ pub const Form = extern struct {
     fields_len: usize,
 };
 
-/// A shell effect to run, a step of the call `request_id`. `effect_id` is
-/// the id of the effect, which says what `payload` points to; `subject` is
-/// what the call acts on.
+/// A shell effect to run, the step `step` of the call `request_id`, 1 for
+/// the first effect the call asks for: its outcome and its progress name
+/// both. `effect_id` is the id of the effect, which says what `payload`
+/// points to; `subject` is what the call acts on.
 pub const Effect = extern struct {
     request_id: u64,
+    step: u32,
     effect_id: u32,
     payload: Shaped,
     subject: Shaped,
@@ -726,56 +729,74 @@ pub fn Abi(comptime Project: type) type {
             return .{ .edit = .{ .fields = try cabi.readCase(M.Fields, a, form, fields, why), .revision = revision } };
         }
 
-        /// The outcome of the shell effect of the call `request_id`.
-        /// `effect_id` is the one the effect callback was passed; it says
-        /// what `outcome.result` points to. An unknown `effect_id`, a null
-        /// `outcome`, an unknown `error_id`, or a result or data that can't
-        /// be read fails the effect as `Internal`.
-        pub fn resolve(core: *Core, request_id: u64, effect_id: u32, outcome: ?*const Outcome) callconv(.c) void {
+        /// The outcome of the shell effect at `step` of the call
+        /// `request_id`, as the effect callback was passed them. `effect_id`
+        /// is the one it was passed too; it says what `outcome.result` points
+        /// to. An unknown `effect_id`, a null `outcome`, an unknown
+        /// `error_id`, or a result or data that can't be read fails the
+        /// effect as `Internal`. An outcome of a step the call has left is
+        /// dropped, as one of a call that ended is; one of a call whose effect
+        /// an executor runs is refused as `not_available`, and one of a step
+        /// the call has not reached as `unknown_request`.
+        pub fn resolve(
+            core: *Core,
+            request_id: u64,
+            step: u32,
+            effect_id: u32,
+            outcome: ?*const Outcome,
+        ) callconv(.c) void {
             if (comptime !has_effects) return;
             if (!core.started.load(.acquire)) return;
             const d = core.host.draft();
             const reported = outcomeOf(d.arena, effect_id, outcome) catch oom();
-            d.post(.{ .resolve = .{ .id = request_id, .outcome = reported } });
+            d.post(.{ .resolve = .{ .id = request_id, .step = step, .outcome = reported } });
         }
 
-        /// Reports progress of the shell effect of the call `request_id`, as
-        /// an executor does with `Job.progress`. `effect_id` is the one the
-        /// effect callback was passed; it says what `data` points to: the
-        /// struct of the effect's progress type, NULL for a type without
-        /// fields. An unknown `effect_id` or data that can't be read refuses
-        /// the message; so does the progress of an effect the call doesn't
-        /// wait for. Progress for a call that ended is dropped.
-        pub fn progress(core: *Core, request_id: u64, effect_id: u32, data: Shaped) callconv(.c) void {
+        /// Reports progress of the shell effect at `step` of the call
+        /// `request_id`, as an executor does with `Job.progress`. `effect_id`
+        /// is the one the effect callback was passed; it says what `data`
+        /// points to: the struct of the effect's progress type, NULL for a
+        /// type without fields. An unknown `effect_id` or data that can't be
+        /// read refuses the message; so does the progress of an effect the
+        /// call doesn't wait for (`wrong_payload`), of one an executor runs
+        /// (`not_available`) and of a step the call has not reached
+        /// (`unknown_request`). Progress for a call that ended, or for a step
+        /// it has left, is dropped.
+        pub fn progress(core: *Core, request_id: u64, step: u32, effect_id: u32, data: Shaped) callconv(.c) void {
             if (comptime !has_effects) return;
             if (!core.started.load(.acquire)) return;
-            queue(core, .{ .progress = request_id }, progressBody, .{ request_id, effect_id, data });
+            queue(core, .{ .progress = request_id }, progressBody, .{ request_id, step, effect_id, data });
         }
 
         fn progressBody(
             a: Allocator,
             why: *[]const u8,
             request_id: u64,
+            step: u32,
             effect_id: u32,
             data: Shaped,
         ) cabi.ReadError!H.Message.Body {
             if (comptime !has_effects) unreachable;
             if (effect_id >= count(M.Effect)) return invalid(why, "the machine has no such effect");
             const effect: M.Effect = @fromBackingInt(@intCast(effect_id));
-            return .{ .progress = .{ .id = request_id, .data = try cabi.readCase(M.Progress, a, effect, data, why) } };
+            return .{ .progress = .{
+                .id = request_id,
+                .step = step,
+                .data = try cabi.readCase(M.Progress, a, effect, data, why),
+            } };
         }
 
-        /// Fails the shell effect of the call `request_id` with the error
-        /// `error_id`, one without data, and `cause`, NULL for none. An
-        /// unknown `error_id`, an error that carries data, which `resolve`
-        /// passes with its outcome, or a cause that can't be read fails it
-        /// as `Internal`.
-        pub fn fail(core: *Core, request_id: u64, error_id: u32, cause: ?[*:0]const u8) callconv(.c) void {
+        /// Fails the shell effect at `step` of the call `request_id` with
+        /// the error `error_id`, one without data, and `cause`, NULL for
+        /// none. An unknown `error_id`, an error that carries data, which
+        /// `resolve` passes with its outcome, or a cause that can't be read
+        /// fails it as `Internal`.
+        pub fn fail(core: *Core, request_id: u64, step: u32, error_id: u32, cause: ?[*:0]const u8) callconv(.c) void {
             if (comptime !has_effects) return;
             if (!core.started.load(.acquire)) return;
             const d = core.host.draft();
             const failure = failureWithout(d.arena, error_id, cause) catch oom();
-            d.post(.{ .resolve = .{ .id = request_id, .outcome = failure } });
+            d.post(.{ .resolve = .{ .id = request_id, .step = step, .outcome = failure } });
         }
 
         fn failureWithout(a: Allocator, error_id: u32, cause: ?[*:0]const u8) Allocator.Error!Rt.Outcome {
@@ -999,7 +1020,7 @@ pub fn Abi(comptime Project: type) type {
             if (comptime !has_effects) unreachable;
             const core: *Core = @ptrCast(@alignCast(ctx.?));
             const on_effect = if (core.started.load(.acquire)) core.callbacks.on_effect else null;
-            const run = on_effect orelse return core.host.resolve(request.call.id, .{ .failure = .{
+            const run = on_effect orelse return core.host.resolve(request.call.id, request.step, .{ .failure = .{
                 .name = .Internal,
                 .cause = "no executor and no shell runs this effect",
             } });
@@ -1038,6 +1059,7 @@ pub fn Abi(comptime Project: type) type {
             const effect = request.effect.?;
             owned.value = .{
                 .request_id = request.call.id,
+                .step = request.step,
                 .effect_id = @backingInt(std.meta.activeTag(effect)),
                 .payload = try cabi.writeCase(a, effect),
                 .subject = if (request.subject) |s| try cabi.writeValue(a, s) else null,

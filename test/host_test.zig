@@ -70,7 +70,7 @@ const Core = struct {
     }
 
     /// The one effect of the operation, with the call's request, then done with its result, or
-    /// failed with its error.
+    /// failed with its error; asked again after `Git.Failed`.
     pub fn step(c: *Core, _: Allocator, comptime op: g.Operation, call: Rt.StepCall(op), last: ?g.Last(op)) g.Next(op) {
         const effect = comptime uim.compile.tagNames(g.EffectOf(op))[0];
         const l = last orelse return @unionInit(g.Next(op), effect, call.request);
@@ -81,6 +81,7 @@ const Core = struct {
                 return .done;
             },
             .failure => |err| {
+                if (err.name == .@"Git.Failed") return @unionInit(g.Next(op), effect, call.request);
                 must(c.applied.append(c.a, must(c.a.print("{t} {t}", .{ op, err.name }))));
                 return .{ .fail = err };
             },
@@ -360,8 +361,8 @@ const Recorder = struct {
     slice_from_callback: ?*Host = null,
     slice_error: ?Host.SliceError = null,
 
-    /// A shell effect: the id of its call, the effect's name and its payload.
-    const Effect = struct { id: u64, effect: []const u8, payload: []const u8 };
+    /// A shell effect: the id of its call, its step, the effect's name and its payload.
+    const Effect = struct { id: u64, step: u32, effect: []const u8, payload: []const u8 };
 
     fn deinit(r: *Recorder) void {
         for (r.events.items) |e| r.gpa.free(e);
@@ -421,13 +422,14 @@ const Recorder = struct {
         const n = switch (request.effect.?) {
             inline else => |payload| payload.n,
         };
-        r.addEffect(request.call.id, @tagName(request.waitsFor().?), nText(r.gpa, n));
+        r.addEffect(request.call.id, request.step, @tagName(request.waitsFor().?), nText(r.gpa, n));
     }
 
-    fn addEffect(r: *Recorder, id: u64, effect_name: []const u8, payload: []const u8) void {
+    fn addEffect(r: *Recorder, id: u64, step: u32, effect_name: []const u8, payload: []const u8) void {
         r.mutex.lockUncancelable(r.io);
         r.effects.append(r.gpa, .{
             .id = id,
+            .step = step,
             .effect = r.gpa.dupe(u8, effect_name) catch @panic("out of memory"),
             .payload = payload,
         }) catch @panic("out of memory");
@@ -674,16 +676,17 @@ test "an operation without a route is a shell effect, resolved by the shell" {
     const effect = try f.recorder.effect(0);
     try expectEqualStrings("Copy", effect.effect);
     try expectEqualStrings("{}", effect.payload);
+    try expectEqual(1, effect.step);
     _ = try f.recorder.next("\"blocking\":\"Op.Copy\"");
-    f.host.resolve(effect.id, .{ .result = .{ .Copy = .{ .n = 4 } } });
+    f.host.resolve(effect.id, effect.step, .{ .result = .{ .Copy = .{ .n = 4 } } });
     const done = try f.recorder.next("\"blocking\":null");
     try expectContains(done, "\"last\":[\"Op.Copy ok 4\"]");
     // Late: the effect was resolved already.
-    f.host.resolve(effect.id, .{ .result = .{ .Copy = .{} } });
+    f.host.resolve(effect.id, effect.step, .{ .result = .{ .Copy = .{} } });
 
     f.host.send(.copy, {}, null);
     const second = try f.recorder.effect(1);
-    f.host.resolve(second.id, .{ .failure = .{ .name = .@"Clipboard.Denied", .cause = "no" } });
+    f.host.resolve(second.id, second.step, .{ .failure = .{ .name = .@"Clipboard.Denied", .cause = "no" } });
     const failed = try f.recorder.next("\"view\":\"Err\"");
     try expectContains(failed, "\"error\":{\"name\":\"Clipboard.Denied\",\"cause\":\"no\"}");
     try expectContains(failed, "\"stack\":[\"Home\",\"Err\"]");
@@ -699,7 +702,7 @@ test "an outcome of another effect, or data of another error, fails the effect a
     for (outcomes, 0..) |outcome, i| {
         f.host.send(.copy, {}, null);
         const effect = try f.recorder.effect(i);
-        f.host.resolve(effect.id, outcome);
+        f.host.resolve(effect.id, effect.step, outcome);
         const failed = try f.recorder.next("\"view\":\"Err\"");
         try expectContains(failed, "\"error\":{\"name\":\"Internal\"");
         f.host.send(.close, {}, null);
@@ -720,7 +723,7 @@ test "the shell can't resolve an effect an executor runs" {
     f.gate.held.store(true, .release);
     f.host.send(.push, {}, null);
     const id = try runningId(try f.recorder.next("\"op\":\"Op.Push\""));
-    f.host.resolve(id, .{ .result = .{ .Push = .{} } });
+    f.host.resolve(id, 1, .{ .result = .{ .Push = .{} } });
     const rejected = try f.recorder.next("\"type\":\"rejected\"");
     try expectContains(rejected, "\"reason\":\"not_available\"");
     try expectContains(rejected, "\"detail\":\"an executor runs the effect of this call\"");
@@ -733,11 +736,40 @@ test "the shell reports the progress of its effect, which reaches the app core" 
     const effect = try f.recorder.effect(0);
     try expectEqualStrings("Push", effect.effect);
     _ = try f.recorder.next("\"op\":\"Op.Push\"");
-    f.host.progress(effect.id, .{ .Push = .{ .n = 3 } });
+    f.host.progress(effect.id, effect.step, .{ .Push = .{ .n = 3 } });
     _ = try f.recorder.next("\"progress\":3");
-    f.host.resolve(effect.id, .{ .result = .{ .Push = .{} } });
+    f.host.resolve(effect.id, effect.step, .{ .result = .{ .Push = .{} } });
     _ = try f.recorder.next("\"last\":[\"Op.Push ok\"]");
     try expectEqual(0, f.gate.runs.load(.monotonic));
+}
+
+test "the host drops a result and progress of a step the call has left, without an event" {
+    const f = try Fixture.started(.{ .shell_push = true });
+    defer f.destroy();
+    f.host.send(.push, {}, null);
+    const first = try f.recorder.effect(0);
+    _ = try f.recorder.next("\"op\":\"Op.Push\"");
+    f.host.progress(first.id, first.step, .{ .Push = .{ .n = 3 } });
+    _ = try f.recorder.next("\"progress\":3");
+    // The failure asks for the effect again, as the call's next step.
+    f.host.resolve(first.id, first.step, .{ .failure = .{ .name = .@"Git.Failed", .cause = "again" } });
+    _ = try f.recorder.next("\"op\":\"Op.Push\"");
+    const second = try f.recorder.effect(1);
+    try expectEqual(.{ first.id, @as(u32, 2) }, .{ second.id, second.step });
+    try expectEqualStrings("Push", second.effect);
+    // The first step's result and progress come late: the host drops them, and nothing is heard.
+    const before = f.recorder.count();
+    f.host.resolve(first.id, first.step, .{ .result = .{ .Push = .{ .n = 1 } } });
+    f.host.progress(first.id, first.step, .{ .Push = .{ .n = 4 } });
+    // A step the call has not reached is a bug of the shell's.
+    f.host.progress(first.id, 3, .{ .Push = .{ .n = 4 } });
+    const rejected = try f.recorder.next("\"type\":\"rejected\"");
+    try expectContains(rejected, "\"reason\":\"unknown_request\"");
+    try expectEqual(before + 1, f.recorder.count());
+    f.host.resolve(second.id, second.step, .{ .result = .{ .Push = .{ .n = 2 } } });
+    const done = try f.recorder.next("\"Op.Push ok 2\"");
+    // The second step reported no progress of its own: the first's 3 is all the app core heard.
+    try expectContains(done, "\"progress\":3");
 }
 
 test "the shell can't report progress of an effect an executor runs; the executor's own arrives" {
@@ -746,7 +778,7 @@ test "the shell can't report progress of an effect an executor runs; the executo
     f.gate.held.store(true, .release);
     f.host.send(.push, {}, null);
     const id = try runningId(try f.recorder.next("\"op\":\"Op.Push\""));
-    f.host.progress(id, .{ .Push = .{ .n = 3 } });
+    f.host.progress(id, 1, .{ .Push = .{ .n = 3 } });
     const rejected = try f.recorder.next("\"type\":\"rejected\"");
     var buf: [64]u8 = undefined;
     try expectContains(rejected, try std.fmt.bufPrint(&buf, "\"action\":\"progress:{d}\"", .{id}));
@@ -776,9 +808,9 @@ test "the host passes on what the runtime refuses" {
     // A request the runtime never made is a bug of the caller, unlike a late one.
     f.host.cancel(99);
     try expectContains(try f.recorder.next("rejected"), "\"action\":\"cancel:99\",\"reason\":\"unknown_request\"");
-    f.host.resolve(99, .{ .result = .{ .Copy = .{} } });
+    f.host.resolve(99, 1, .{ .result = .{ .Copy = .{} } });
     try expectContains(try f.recorder.next("rejected"), "\"action\":\"resolve:99\",\"reason\":\"unknown_request\"");
-    f.host.progress(99, .{ .Push = .{ .n = 1 } });
+    f.host.progress(99, 1, .{ .Push = .{ .n = 1 } });
     try expectContains(try f.recorder.next("rejected"), "\"action\":\"progress:99\",\"reason\":\"unknown_request\"");
 
     f.gate.held.store(true, .release);
@@ -1056,7 +1088,7 @@ fn cEffect(ctx: ?*anyopaque, effect: *const abi.Effect) callconv(.c) void {
     const request: *const Held(types.N) = @ptrCast(@alignCast(effect.payload.?));
     const n: ?i64 = if (request.has_n != 0) request.n else null;
     const named: g.Effect = @fromBackingInt(@intCast(effect.effect_id));
-    r.addEffect(effect.request_id, @tagName(named), nText(r.gpa, n));
+    r.addEffect(effect.request_id, effect.step, @tagName(named), nText(r.gpa, n));
 }
 
 /// The index of an operation of the machine.
@@ -1142,14 +1174,14 @@ test "the C ABI: a session through the exported functions" {
     try expectEqualStrings("{}", effect.payload);
     C.cancel(core, effect.id);
     try expectContains(try recorder.next("rejected"), "\"reason\":\"not_cancellable\"");
-    C.resolve(core, effect.id, effectId("Copy"), &.{ .result = &numbered(9) });
+    C.resolve(core, effect.id, effect.step, effectId("Copy"), &.{ .result = &numbered(9) });
     _ = try recorder.next("\"last\":[\"Op.Save ok\",\"Op.Copy ok 9\"]");
 
     // The action says what the payload points to.
     C.send(core, 5, act(.load), &numbered(2));
     const load = try recorder.effect(1);
     try expectEqualStrings("{\"n\":2}", load.payload);
-    C.resolve(core, load.id, effectId("Load"), &.{ .result = &numbered(2) });
+    C.resolve(core, load.id, load.step, effectId("Load"), &.{ .result = &numbered(2) });
     _ = try recorder.next("\"last\":[\"Op.Save ok\",\"Op.Copy ok 9\",\"Op.Load ok 2\"]");
     C.send(core, 5, 99, null);
     try expectContains(
@@ -1165,7 +1197,7 @@ test "the C ABI: a session through the exported functions" {
     C.send(core, 5, act(.copy), null);
     const failing = try recorder.effect(2);
     const denied: abi.OpError = .{ .error_id = @backingInt(g.Error.@"Clipboard.Denied"), .cause = "no" };
-    C.resolve(core, failing.id, effectId("Copy"), &.{ .@"error" = &denied });
+    C.resolve(core, failing.id, failing.step, effectId("Copy"), &.{ .@"error" = &denied });
     const refused = try recorder.next("\"view\":\"Err\"");
     try expectContains(refused, "\"error\":{\"name\":\"Clipboard.Denied\",\"cause\":\"no\"}");
     C.send(core, 6, act(.close), null);
@@ -1186,7 +1218,8 @@ test "the C ABI: a session through the exported functions" {
     };
     for (unreadable, 3..) |case, index| {
         C.send(core, revision, act(.copy), null);
-        C.resolve(core, (try recorder.effect(index)).id, case[0], case[1]);
+        const effect_at = try recorder.effect(index);
+        C.resolve(core, effect_at.id, effect_at.step, case[0], case[1]);
         try expectContains(try recorder.next("\"view\":\"Err\""), case[2]);
         C.send(core, revision + 1, act(.close), null);
         revision += 2;
@@ -1210,9 +1243,10 @@ test "the C ABI: a shell reports the progress of its effect, which reaches the a
     const push = try recorder.effect(0);
     try expectEqualStrings("Push", push.effect);
     _ = try recorder.next("\"op\":\"Op.Push\"");
-    C.progress(core, push.id, effectId("Push"), &Held(types.Step){ .n = 5 });
+    try expectEqual(1, push.step);
+    C.progress(core, push.id, push.step, effectId("Push"), &Held(types.Step){ .n = 5 });
     _ = try recorder.next("\"progress\":5");
-    C.progress(core, push.id, effectId("Push"), &Held(types.Step){ .n = 2 });
+    C.progress(core, push.id, push.step, effectId("Push"), &Held(types.Step){ .n = 2 });
     _ = try recorder.next("\"progress\":7");
 
     const refused = [_]struct { u32, abi.Shaped, []const u8 }{
@@ -1226,18 +1260,18 @@ test "the C ABI: a shell reports the progress of its effect, which reaches the a
         },
     };
     for (refused) |case| {
-        C.progress(core, push.id, case[0], case[1]);
+        C.progress(core, push.id, push.step, case[0], case[1]);
         const rejected = try recorder.next("rejected");
         var buf: [64]u8 = undefined;
         try expectContains(rejected, try std.fmt.bufPrint(&buf, "\"action\":\"progress:{d}\"", .{push.id}));
         try expectContains(rejected, case[2]);
     }
 
-    C.resolve(core, push.id, effectId("Push"), &.{ .result = &numbered(1) });
+    C.resolve(core, push.id, push.step, effectId("Push"), &.{ .result = &numbered(1) });
     _ = try recorder.next("\"last\":[\"Op.Push ok 1\"]");
     // Late: the call ended, so its progress is dropped.
     const before = recorder.count();
-    C.progress(core, push.id, effectId("Push"), &Held(types.Step){ .n = 1 });
+    C.progress(core, push.id, push.step, effectId("Push"), &Held(types.Step){ .n = 1 });
     C.send(core, 1, act(.quit), null);
     _ = try recorder.next("finished");
     try expectEqual(before + 1, recorder.count());
@@ -1307,11 +1341,11 @@ test "the C ABI: a session it records, read back and replayed on a fresh runtime
     _ = try r.next("rejected");
     C.send(core, 5, act(.copy), null);
     const copy = try r.effect(0);
-    C.resolve(core, copy.id, effectId("Copy"), &.{ .result = &numbered(9) });
+    C.resolve(core, copy.id, copy.step, effectId("Copy"), &.{ .result = &numbered(9) });
     _ = try r.next("\"Op.Copy ok 9\"");
     C.send(core, 5, act(.load), &numbered(2));
     const load = try r.effect(1);
-    C.fail(core, load.id, @backingInt(g.Error.@"Clipboard.Denied"), "no");
+    C.fail(core, load.id, load.step, @backingInt(g.Error.@"Clipboard.Denied"), "no");
     _ = try r.next("\"Op.Load Clipboard.Denied\"");
     C.send(core, 5, act(.quit), null);
     _ = try r.next("finished");
@@ -1414,10 +1448,10 @@ test "the event structs are laid out as C lays them out" {
         },
     );
     try expectEqual(
-        .{ 0, 8, 16, 16 + word, 16 + 2 * word },
+        .{ 0, 8, 12, 16, 16 + word, 16 + 2 * word },
         .{
-            @offsetOf(abi.Effect, "request_id"), @offsetOf(abi.Effect, "effect_id"), @offsetOf(abi.Effect, "payload"),
-            @offsetOf(abi.Effect, "subject"),    @sizeOf(abi.Effect),
+            @offsetOf(abi.Effect, "request_id"), @offsetOf(abi.Effect, "step"),    @offsetOf(abi.Effect, "effect_id"),
+            @offsetOf(abi.Effect, "payload"),    @offsetOf(abi.Effect, "subject"), @sizeOf(abi.Effect),
         },
     );
     try expectEqual(

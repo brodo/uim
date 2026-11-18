@@ -34,6 +34,8 @@ const Core = struct {
     /// a.txt,b.txt", its id, its operation, its action with the folder of its payload, and for a
     /// save the note and the paths of its request. The hook only reads, and writes it through this.
     made_with: *std.ArrayList([]const u8),
+    /// The calls of Op.Survey that counted again.
+    recounted: std.ArrayList(u64) = .empty,
 
     pub fn state(c: *const Core, _: Allocator, running: []const R.Running) machines.State {
         c.made_with.clearRetainingCapacity();
@@ -145,7 +147,16 @@ const Core = struct {
             .@"Op.Peek", .@"Op.Look", .@"Op.Survey" => {
                 const l = last orelse return .{ .@"Disk.Scan" = {} };
                 return switch (l) {
-                    .@"Disk.Scan" => |ended| c.counted(op, call, ended),
+                    .@"Disk.Scan" => |ended| {
+                        // A survey that counted no files counts again, once: the same effect, a step later.
+                        const none = ended == .result and ended.result.files == 0;
+                        const again = std.mem.indexOfScalar(u64, c.recounted.items, call.id) == null;
+                        if (op == .@"Op.Survey" and none and again) {
+                            must(c.recounted.append(c.a, call.id));
+                            return .{ .@"Disk.Scan" = {} };
+                        }
+                        return c.counted(op, call, ended);
+                    },
                 };
             },
         }
@@ -211,12 +222,18 @@ const Session = struct {
         return out.items;
     }
 
+    /// The step the call `id` waits at; the first for one the runtime no longer holds.
+    fn at(s: *Session, id: u64) u32 {
+        return s.rt.stepAt(id) orelse 1;
+    }
+
+    /// The step the call `id` waits at ends with `result`.
     fn ok(s: *Session, id: u64, result: M.Result) R.Event {
-        return s.rt.resolve(id, .{ .result = result });
+        return s.rt.resolve(id, s.at(id), .{ .result = result });
     }
 
     fn fail(s: *Session, id: u64, name: M.Error, cause: []const u8) R.Event {
-        return s.rt.resolve(id, .{ .failure = .{ .name = name, .cause = cause } });
+        return s.rt.resolve(id, s.at(id), .{ .failure = .{ .name = name, .cause = cause } });
     }
 };
 
@@ -456,9 +473,9 @@ test "cancelling tells the effect in flight, and step says what is left to do" {
     _ = s.rt.send(.pull, .{}, null);
     try expectStrings(&.{"1 Net.Fetch"}, s.asked());
     // Progress is that of the effect in flight; the data of another effect is refused.
-    var ev = try shown(s.rt.progress(1, .{ .@"Net.Fetch" = .{ .percent = 40 } }));
+    var ev = try shown(s.rt.progress(1, 1, .{ .@"Net.Fetch" = .{ .percent = 40 } }));
     try expectEqual(40, ev.running[0].progress.?.@"Net.Fetch".percent);
-    try expectEqual(.wrong_payload, s.rt.progress(1, .{ .@"Disk.Scan" = {} }).rejected.reason);
+    try expectEqual(.wrong_payload, s.rt.progress(1, 1, .{ .@"Disk.Scan" = {} }).rejected.reason);
     ev = try shown(s.rt.cancel(1));
     try expect(ev.running[0].cancelling);
     try expect(s.rt.isCancelling(1));
@@ -502,7 +519,9 @@ test "a call whose subject equals that of a begun call waits for it, and one of 
     try expectEqualStrings("Op.Save: waiting after 0", ev.blocking().?.doing);
     try expectEqual(.waiting, s.rt.turnOf(3).?);
     try expectEqual(.waiting, s.rt.turnOf(4).?);
-    try expectEqual(.not_available, s.ok(4, .{ .@"Disk.Clear" = {} }).rejected.reason);
+    // A call that waits for one of its subject has reached no step: it has no effect to end.
+    try expectEqual(0, s.rt.stepAt(4).?);
+    try expectEqual(.unknown_request, s.rt.resolve(4, 1, .{ .result = .{ .@"Disk.Clear" = {} } }).rejected.reason);
     _ = s.ok(1, .{ .@"Net.Fetch" = {} });
     try expectStrings(&.{"1 Disk.Scan"}, s.asked());
     // The pull ends: the peek begins, and the save still waits, behind it.
@@ -637,6 +656,71 @@ test "readers of one subject run together, and a blocking one blocks the view, n
     try expectStrings(&.{"1 Disk.Scan"}, s.asked());
     _ = s.ok(1, .{ .@"Disk.Scan" = .{ .files = 1 } });
     try expectStrings(&.{"4 Disk.Clear"}, s.asked());
+}
+
+test "a result of a step the call has left is stale, where the next step asks for the same effect again" {
+    const s = try Session.create();
+    defer s.destroy();
+    var ev = try shown(s.rt.send(.survey, .{ .path = "a" }, null));
+    try expectEqual(1, s.rt.takeStarted()[0].step);
+    // Progress of the first asking shows on it.
+    ev = try shown(s.rt.progress(1, 1, .{ .@"Disk.Scan" = {} }));
+    try expect(ev.blocking().?.progress != null);
+    // It counted no files: the survey asks for the same effect again, as its second step.
+    ev = try shown(s.rt.resolve(1, 1, .{ .result = .{ .@"Disk.Scan" = .{ .files = 0 } } }));
+    const second = s.rt.takeStarted();
+    try expectEqual(.{ 1, @as(u32, 2) }, .{ second[0].call.id, second[0].step });
+    try expectEqual(.@"Disk.Scan", ev.blocking().?.effect.?);
+    try expectEqual(null, ev.blocking().?.progress);
+    const log = s.core.log.items.len;
+
+    // The first step resolved again, as by a shell that resolves twice, and its progress, late: each
+    // is stale, and changes nothing.
+    const again = s.rt.resolve(1, 1, .{ .result = .{ .@"Disk.Scan" = .{ .files = 9 } } }).rejected;
+    try expectEqual(.stale, again.reason);
+    try expectEqual(1, again.message.resolve);
+    try expectEqualStrings("the call has left step 1: it waits at step 2", again.detail);
+    const late = s.rt.progress(1, 1, .{ .@"Disk.Scan" = {} }).rejected;
+    try expectEqual(.stale, late.reason);
+    try expectEqual(1, late.message.progress);
+    ev = try shown(s.rt.refresh());
+    try expectEqual(null, ev.blocking().?.progress); // the first asking's progress doesn't show on the second
+    try expectEqual(log, s.core.log.items.len);
+    try expectEqual(0, s.core.files);
+    try expectEqual(0, s.rt.takeStarted().len);
+
+    // A step the call has not reached is a driver's bug.
+    const ahead = s.rt.resolve(1, 3, .{ .result = .{ .@"Disk.Scan" = .{ .files = 9 } } }).rejected;
+    try expectEqual(.unknown_request, ahead.reason);
+    try expectEqualStrings("the call has not reached step 3: it is at step 2", ahead.detail);
+    try expectEqual(.unknown_request, s.rt.progress(1, 0, .{ .@"Disk.Scan" = {} }).rejected.reason);
+
+    // The second step's own result ends the call; then the second is late, as for any call that ended.
+    ev = try shown(s.rt.resolve(1, 2, .{ .result = .{ .@"Disk.Scan" = .{ .files = 4 } } }));
+    try expectEqual(null, ev.blocking());
+    try expectEqual(4, s.core.files);
+    ev = try shown(s.rt.resolve(1, 2, .{ .result = .{ .@"Disk.Scan" = .{ .files = 5 } } }));
+    try expectEqual(4, s.core.files);
+    try expectEqual(null, s.rt.stepAt(1));
+}
+
+test "an effect of a replaced call ends at its step; one of a step it left is stale" {
+    const s = try Session.create();
+    defer s.destroy();
+    _ = s.rt.send(.pull, .{ .path = "a" }, null);
+    try expectStrings(&.{"1 Net.Fetch"}, s.asked());
+    _ = s.ok(1, .{ .@"Net.Fetch" = {} });
+    try expectStrings(&.{"1 Disk.Scan"}, s.asked());
+    try expectEqual(2, s.rt.stepAt(1).?);
+    // A newer pull replaces the first while its count is in flight.
+    _ = s.rt.send(.pull, .{ .path = "a" }, null);
+    try expectEqual(.draining, s.rt.turnOf(1).?);
+    try expectEqual(.stale, s.rt.resolve(1, 1, .{ .result = .{ .@"Net.Fetch" = {} } }).rejected.reason);
+    try expectEqual(.draining, s.rt.turnOf(1).?);
+    _ = try shown(s.rt.resolve(1, 2, .{ .result = .{ .@"Disk.Scan" = .{ .files = 1 } } }));
+    try expectEqual(null, s.rt.turnOf(1));
+    // The newer one begins once the replaced one let go of the folder.
+    try expectStrings(&.{"2 Net.Fetch"}, s.asked());
 }
 
 test "a newer reader replaces an older one, and begins beside its effect in flight" {

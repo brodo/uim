@@ -118,8 +118,9 @@ the state of a recorded session (§5.2).
    order: their first step is `done`. A call waits for one effect at a time.
 5. The host takes the effects the message asked for from the runtime (`take_started`) and passes
    each to the executor of that effect.
-6. The host reports how the effect ended with `resolve(id, result=…)` or
-   `resolve(id, error=OpError(…))`, under the id of the call. No effect ends with an error only
+6. The host reports how the effect ended with `resolve(id, step, result=…)` or
+   `resolve(id, step, error=OpError(…))`, under the id of the call and the effect's step (below).
+   No effect ends with an error only
    the app core raises (the machine's `core_errors`, such as `Form.Invalid`) or only the runtime
    (`Busy`, `Superseded`): the runtime makes it `Internal`.
 7. `step` is handed the effect that ended, with its result or its error, and the call with its
@@ -130,6 +131,16 @@ the state of a recorded session (§5.2).
    read what a conflict left behind, and fail the operation after. The operation has one
    outcome, that of its last step: after a blocking operation the machine continues with the
    operation's `then` or its error route, back to step 2.
+
+**Each effect a call asks for has its number in the call**, its *step*: 1 for the first, one
+more for each after it
+([ADR 0161](../../docs/adr/0161-an-effect-asked-for-has-its-number-in-its-call.md)). The
+request `take_started` hands out carries it beside the id of the call, and a result, a failure
+and a progress report name both: the runtime takes one of the step the call waits at. One of a
+step the call has left, such as a second result of an effect resolved twice or the late progress
+of an effect the call asked for again, is refused as `stale` and changes nothing; one of a step
+the call has not reached, as a call that waits for one of its subject has none, as
+`unknown_request`. A cancel names the call alone, whatever step it is at.
 
 **An operation is steps the app core orders**
 ([ADR 0060](../../docs/adr/0060-an-operation-is-steps-the-app-core-orders-and-an-executor-runs-one-effect.md)).
@@ -325,7 +336,10 @@ while a context menu is open.
   results and failures of effects in any order, progress, cancelling, tasks no source starts,
   changes from outside of kinds no source posts, and what a run of a source posts. It also sends
   what a correct shell wouldn't (an unavailable action, a stale revision, a bad payload) and
-  checks that those are rejected and change nothing.
+  checks that those are rejected and change nothing. Now and then it reports for a step a call
+  has left, while the call is at a later one: the outcome the effect ended with again, a
+  failure, or progress of it (a `late` step). The runtime must refuse it as `stale`, and nothing
+  shown may change.
 - **Sources.** The simulator posts only for the runs that are on, which it reads from the
   runtime. The world is asked what a run posts (`World.post`, with the run's request and a
   generator of the step's own), and posts nothing for one that is off. A source that
@@ -383,7 +397,8 @@ from where earlier sessions reached something new, and says what no session reac
   it reads beside the view, can't,
   [ADR 0077](../../docs/adr/0077-a-condition-names-the-variables-it-reads.md)), a case of a
   route or its `otherwise` was taken, an effect was asked for or ended with a result or an
-  error, a call of an operation
+  error, a report for a step that asked for an effect came after its call left that step and
+  was refused as stale (`stale`), a call of an operation
   ended, an operation took one of its error routes or one of the machine's, a task was started,
   a notification of a kind was sent, a form was valid while its view was the top one: that is
   where an action that needs a valid form is available. A run of a source was turned on, one
@@ -418,7 +433,8 @@ from where earlier sessions reached something new, and says what no session reac
   values, and the points that share a prefix share that record. After it, the actions never
   sent in their view, and those that lead to a way of a route never taken, come first, and an
   effect that never ended with an error, or never with one an error route names, is held and
-  failed with such an error. Where the top view
+  failed with such an error. An effect a call asks for after a step whose effect no late report
+  reached is held, and a late report for such a step comes first among them. Where the top view
   accepts an action that needs a valid form and was never sent there, and its form is not
   valid, an edit of that form comes before them, until four edits of the round left it invalid
   there. An edit of a round sets every field of its form now and then, and more often than not
@@ -470,8 +486,9 @@ on, so a replay refuses a log of another machine and says where it takes another
 - **What is recorded.** The runtime's optional `recorder` is told each message it receives,
   with its data, before it handles it: a `Runtime(M).Input`, one case per message function
   (`start`, `send`, `edit`, `resolve`, `progress`, `cancel`, `notify`, `start_task`, `post`,
-  `post_task`, `end_run`, `refresh`, `refuse`). Refused messages are recorded too. Once the
-  message is handled it is told what the message led to, a `Runtime(M).Led`: the event, the
+  `post_task`, `end_run`, `refresh`, `refuse`); a result, a failure and a progress report with
+  the step of their call they report for, beside its id. Refused messages are recorded too.
+  Once the message is handled it is told what the message led to, a `Runtime(M).Led`: the event, the
   calls that asked for an effect in it and the runs of sources it turned on and off, as
   `takeStarted` and `takeSources` hand them out after it. What a run of a source posted is
   recorded with its run's id. The time an app core read is in the log as what was posted: the
@@ -513,7 +530,8 @@ on, so a replay refuses a log of another machine and says where it takes another
   digest of the machine the log was recorded on, and `settings`, the session's, null for a log
   of another machine, whose settings this one may not read. `reader.next()` reads a message at
   a time, with its check. A text cut off in a line reads up to the last whole one, and
-  `reader.cutOff()` is what follows it. A line with a member it doesn't know is refused.
+  `reader.cutOff()` is what follows it. A line with a member it doesn't know is refused, and so
+  is one without a member it needs: a result or a progress report without its step.
 - **Replay.** `reader.replaying(rt)` refuses a log of another machine with
   `error.OtherMachine`, before any message. Its `next()` hands the next message to the
   function that received it, takes the effects and the runs of sources it asked for, as a
@@ -522,8 +540,8 @@ on, so a replay refuses a log of another machine and says where it takes another
   message, and `differs`, the first part that differs, or null. It stops after the first that
   differs: every message after it is another course. `rt` is fresh, on an app core made from
   the log's settings. The replay runs no effect, since the log holds how each ended, under the
-  call ids the replay hands out again, and no source: the runtime turns the same runs on and
-  off under the same ids, and the log holds what each posted, the time among it, so a replay
+  call ids and the steps the replay hands out again, and no source: the runtime turns the same
+  runs on and off under the same ids, and the log holds what each posted, the time among it, so a replay
   words what the session worded. `reader.replay(rt)` replays the rest at once and returns the
   last message it replayed. A `failed` event holds a `Runtime(M).Failed`, beside the
   `Runtime(M).Rejected` of a `rejected` one
@@ -547,9 +565,9 @@ returns at once; it never waits.
 
 - **Waiting is data.** A call in flight is an entry in a table: the one blocking or detached
   call, and the concurrent calls by id. Each entry stores the call's request, the effect it waits
-  for, and what happens next: the `then` target, the params and the user action. A later
-  `resolve(id, …)` looks the entry up, hands the app core's `step` the effect that ended, and
-  carries on with the next effect or the end of the operation. An async design would keep the
+  for and its step, and what happens next: the `then` target, the params and the user action. A
+  later `resolve(id, step, …)` looks the entry up, hands the app core's `step` the effect that
+  ended, and carries on with the next effect or the end of the operation. An async design would keep the
   same thing in a suspended function, and chain the steps as code; here `step` says the sequence
   as data.
 - **The runtime never starts work.** It hands out effects and the runs of sources it turned on
@@ -566,8 +584,8 @@ The runtime and the app core aren't thread-safe. A single **core thread** owns t
 one message at a time from its **mailbox**:
 
 - `send(action, payload)`, `edit(form, fields)`: Shells, on their UI threads
-- `resolve(id, outcome)`, `progress(id, data)` for shell effects: Shells, once a platform effect
-  is done, and while it runs
+- `resolve(id, step, outcome)`, `progress(id, step, data)` for shell effects: Shells, once a
+  platform effect is done, and while it runs
 - The outcome and the progress of a job: Core executors, on worker threads
 - `post(run, kind, data)`, `post_task(run, task)`, `end_run(run, error)`: The run of a source,
   on a thread of its own: a file watcher, or an interval, every few minutes for `AutoSync`; or
@@ -622,7 +640,9 @@ the effects and of the sources, and three callbacks, and it has one function per
 - **Executors.** A route names the executor of an effect. For each effect a call asks for, the
   host makes a *job* with a copy of the effect's request and the call's subject, and runs the
   executor on a thread of the `Io`. The executor returns the outcome, and reports progress
-  through the job's `Reporter`, which the host implements. The effect of a call that is
+  through the job's `Reporter`, which the host implements. A job carries the id of its call and
+  its step, and what its executor returns and reports is handed to the runtime under them, so an
+  executor names no number. The effect of a call that is
   cancelled, or that a newer one replaced, has its job marked as cancelled, and the executor is
   told; an effect asked for in a call marked as cancelling starts cancelled. A job holds no host:
   `Host(M).TestJob(effect)` is a job of the effect `effect` for a test that runs an executor of
@@ -630,8 +650,9 @@ the effects and of the sources, and three callbacks, and it has one function per
   effect with `job.fail(err, cause)`, where `err` is an `M.Error` or a case of `M.Failure`;
   `OpError.of(err, cause)` builds the failure, for the job of a host and that of the simulator
   alike (ADR 0057).
-- **Shell effects.** An effect without a route goes to the effect callback. The shell reports
-  its outcome with `resolve`, and its progress with `progress`, under the id of the call. A
+- **Shell effects.** An effect without a route goes to the effect callback, with its step. The
+  shell reports its outcome with `resolve`, and its progress with `progress`, under the id of the
+  call and that step. A
   shell's progress takes the way an executor's does, so it reaches the app core's `on_progress`
   and the call's entry in `running` alike.
 - **Sources.** A route names the runner of a source: `Host(M).sourceRoute(source, &impl)`. The
@@ -668,12 +689,15 @@ the effects and of the sources, and three callbacks, and it has one function per
 - **Wrong calls.** The runtime refuses a message with a `rejected` event, and the host passes
   that on as it is: a message before `start` (the C ABI drops it before it is queued), a second
   `start`, cancelling an operation that
-  isn't cancellable, a call id the runtime never handed out. A message the C ABI can't read
+  isn't cancellable, a call id the runtime never handed out, a step its call has not reached. A
+  message the C ABI can't read
   is `rejected` as `unreadable`, and a shell's `resolve` or `progress` for a call whose effect
   an executor runs as `not_available`: the host tells a shell's message from what an executor
   reports through its job. A result, a progress report or a cancel for a call that is no longer
   in flight is an ordinary race, and dropped without an event; the outcome of the effect of a
-  replaced call is passed on, since it ends that call's hold on its subject.
+  replaced call is passed on, since it ends that call's hold on its subject. A result or a
+  progress report of a step the call has left is that race too: the runtime refuses it as
+  `stale`, and the host drops the refusal without an event.
 - **Out of memory.** The host and the runtime abort: an app with a UI can't go on without its
   core. No message and no hook of the app core returns `OutOfMemory`; a hook allocates with
   `uim.must`.
@@ -752,10 +776,12 @@ typedef struct app_rejected {
 } app_rejected;
 typedef struct app_failed { app_failed_reason reason; const char *cause; } app_failed;
 
-// A shell effect to run, a step of the call `request_id`: app_effect_<Effect> reads `payload`
+// A shell effect to run, the step `step` of the call `request_id`, 1 for the first effect the
+// call asks for: its outcome and its progress name both. app_effect_<Effect> reads `payload`
 // as its struct. The next step of the call, if any, comes as an effect of its own.
 typedef struct app_effect {
     uint64_t request_id;
+    uint32_t step;
     app_effect_id effect_id;
     const void *payload;
     const void *subject;           // what the call acts on; app_effect_subject reads it
@@ -807,14 +833,17 @@ void      app_start(app_core *, app_event_fn on_event, app_effect_fn on_effect, 
 // `action` says what `payload` points to: an action has one payload type.
 void app_send  (app_core *, uint64_t revision, app_action_id action, const void *payload);
 void app_edit  (app_core *, uint64_t revision, app_form_id form, const void *fields);
+// A shell effect names its call and its step, as app_effect holds them; one of a step the call
+// has left is dropped, as one of a call that ended is.
 // Progress of a shell effect; `effect_id` is the one of the effect and says what `data` points to:
 // its progress type.
-void app_progress(app_core *, uint64_t request_id, app_effect_id effect_id, const void *data);
+void app_progress(app_core *, uint64_t request_id, uint32_t step, app_effect_id effect_id, const void *data);
 // `effect_id` is the one of the effect; it says what `outcome->result` points to.
-void app_resolve(app_core *, uint64_t request_id, app_effect_id effect_id, const app_outcome *outcome);
+void app_resolve(app_core *, uint64_t request_id, uint32_t step, app_effect_id effect_id,
+                 const app_outcome *outcome);
 // Fails a shell effect with an error without data; `cause` may be NULL.
-void app_fail(app_core *, uint64_t request_id, app_error_id error_id, const char *cause);
-void app_cancel(app_core *, uint64_t request_id);
+void app_fail(app_core *, uint64_t request_id, uint32_t step, app_error_id error_id, const char *cause);
+void app_cancel(app_core *, uint64_t request_id);  // of the call, whatever step it is at
 void app_notify(app_core *, app_notification_id kind, const void *data);  // a kind no source posts
 // What the shell's run `run_id` posts: a kind or a task its source names; one of a run that is
 // off is dropped. And that it ended by itself, with an error or NULL.
@@ -882,8 +911,9 @@ static inline void app_edit_RenameNote_title(app_core *, uint64_t revision, cons
 static inline const char *app_RenameNote_error(const app_form *form, app_RenameNote_field field);
 static inline const char *app_RenameNote_hint(const app_form *form, app_RenameNote_field field);
 static inline const char *app_RenameNote_label(app_RenameNote_field field);  /* NULL for a value that is no field */
-static inline void app_report_Notes_Download(app_core *, uint64_t request_id, const app_Percent *data);
-static inline void app_resolve_Clipboard_Copy(app_core *, uint64_t request_id);  /* no result */
+static inline void app_report_Notes_Download(app_core *, uint64_t request_id, uint32_t step,
+                                             const app_Percent *data);
+static inline void app_resolve_Clipboard_Copy(app_core *, uint64_t request_id, uint32_t step);  /* no result */
 static inline void app_notify_watcher(app_core *, const app_NotebookStatus *data);
 static inline const app_Notebook *app_run_Notebook_Watch(const app_run *run);  /* NULL for another source */
 static inline void app_post_changed(app_core *, uint64_t run_id, const app_Notebook *data);
@@ -902,9 +932,11 @@ static inline const char *app_SortOrder_text(app_SortOrder value);  /* NULL for 
 - **Why a message was refused** is the `reason` of `app_rejected`, an `app_rejected_reason`
   with an `APP_REJECTED_` constant per reason: `NOT_RUNNING`, `ALREADY_STARTED`, `STALE`, `BUSY`,
   `NO_SUCH_ACTION`, `NOT_AVAILABLE`, `WRONG_PAYLOAD`, `NO_FORM`, `UNKNOWN_REQUEST`,
-  `NOT_CANCELLABLE`, `ALREADY_RUNNING`, `UNREADABLE`, `RUN_OFF` and `WRONG_SOURCE`. A shell
-  drops a `STALE` one without a word, as the host drops a `RUN_OFF` one, and treats the others
-  as it sees fit; most are its own bugs. The `detail` beside it is
+  `NOT_CANCELLABLE`, `ALREADY_RUNNING`, `UNREADABLE`, `RUN_OFF` and `WRONG_SOURCE`. A message is
+  `STALE` when it was sent for an older revision, or reports for a step its call has left; the
+  host drops the second without an event, as it drops a `RUN_OFF` one. A shell drops a `STALE`
+  one without a word, and treats the others as it sees fit; most are its own bugs, a step its
+  call has not reached (`UNKNOWN_REQUEST`) among them. The `detail` beside it is
   text for logs. A submit whose form is not valid is answered with a shown event, whose form
   counts it in `refused` (ADR 0125).
 - **Values with a type.** Every value that crosses has a type in the machine (ADR 0017): the
@@ -1167,8 +1199,9 @@ It says what the machine does while its call runs, whatever steps the call takes
 ### 7.2 Progress and cancelling
 
 - **Progress.** An executor, or the shell that runs an effect (`app_progress`), reports progress
-  for the effect a call waits for with `progress(id, data)`, the data of that effect. The
-  runtime keeps the latest data of each call's effect in `running`, and the app core's
+  for the effect a call waits for with `progress(id, step, data)`, the data of that effect. The
+  runtime keeps the latest data of each call's effect in `running`, and of the step it waits at
+  only: progress of an effect the call asked for before shows on no later one. The app core's
   `onProgress` hook hears of each report. A shell reads it from the call's entry in the event,
   the same for every view, by its effect or by its type
   (section 6.5); a view model may read it from the `running` it is handed, for what only its
@@ -1187,8 +1220,10 @@ It says what the machine does while its call runs, whatever steps the call takes
      `stay`, a cancelled operation leaves its dialog open with its input.
 - **Late messages.** `progress`, `cancel` and `resolve` for a call that is no longer in flight
   are ignored. They are ordinary races: the user presses Cancel as the result arrives, or a newer
-  call replaced the one that just finished. An id the runtime never handed out is a bug of the
-  driver, and `rejected` as `unknown_request`.
+  call replaced the one that just finished. `progress` and `resolve` of a step the call has left
+  are that race too, and `rejected` as `stale`, which a host drops. An id the runtime never
+  handed out, or a step its call has not reached, is a bug of the driver, and `rejected` as
+  `unknown_request`.
 - **What the shell sees.** `request.cancellable` and `Shown.running`, which lists every
   call in flight with `cancellable`, `cancelling` and its latest progress. The shell uses them
   to show Cancel buttons and how far a call has come.

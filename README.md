@@ -31,7 +31,9 @@ The API of each part is described at the top of its file and on its declarations
   can write through where it only reads (`check.appCore`)
 - `src/machine.zig`: The tables a machine compiles into
 - `src/runtime.zig`: `Runtime(M)`, which runs each operation as a call of steps the app core
-  orders, one effect at a time, each with what it keeps between its steps, the calls of one
+  orders, one effect at a time, each with what it keeps between its steps, each effect with its
+  number in the call, which a result, a failure and a progress report name, refusing one of a
+  step the call has left as `stale`, the calls of one
   subject one after the other, the runs of the sources, turned on and off after each message by
   their condition and the requests the app core gives (`takeSources`), whose messages name
   their run, and
@@ -43,7 +45,8 @@ The API of each part is described at the top of its file and on its declarations
 - `src/form_store.zig`: `FormStore(M)`, the values of a machine's forms as an app core holds
   them, each form opened with the params of its view
 - `src/host.zig`: `Host(M)`, the core thread, with `Executor`s, each written on the types of one
-  effect and routed by effect, jobs, a job for tests, runners of the runs of sources, each on a
+  effect and routed by effect, jobs, each with the step of its call, a job for tests, runners of
+  the runs of sources, each on a
   thread of its own from on to off and routed by source, and `every`, the library's runner of an
   interval (`uim.Every`), at once if its request says so, which is where an app core gets the
   time: a kind it posts that carries a `uim.Instant` carries the time of the clock of the
@@ -62,7 +65,8 @@ The API of each part is described at the top of its file and on its declarations
   values a user could pick where they go, changes from outside, what a run of a source posts
   and its invariants. A world
   that behaves at random is told its seed when a session starts. The time is the world's: it
-  says what a run of an interval posts whose kind carries a `uim.Instant`. It runs
+  says what a run of an interval posts whose kind carries a `uim.Instant`. It reports now and
+  then for a step a call has left, which must be refused as stale. It runs
   random sessions (`simulate`) and explorations (`explore`), which replay the prefix of a
   point of the machine and go on from there, and return the points they did not reach
 - `src/message_log.zig`: `MessageLog(M)`, the messages of a session recorded through the

@@ -352,13 +352,19 @@ fn Session(comptime M: type) type {
             return s.rt.send(action, {}, revision);
         }
 
+        /// The step the call `id` waits at, as the runtime handed it out; the first for a call the
+        /// runtime no longer holds, or never made.
+        fn at(s: *Self, id: u64) u32 {
+            return s.rt.stepAt(id) orelse 1;
+        }
+
         /// Resolves the request with the result an executor returns for `op`.
         fn resolveOk(s: *Self, id: u64, op: M.Operation) R.Event {
-            return s.rt.resolve(id, .{ .result = s.world.resultOf(op) });
+            return s.rt.resolve(id, s.at(id), .{ .result = s.world.resultOf(op) });
         }
 
         fn resolveErr(s: *Self, id: u64, name: M.Error) R.Event {
-            return s.rt.resolve(id, .{ .failure = .{ .name = name } });
+            return s.rt.resolve(id, s.at(id), .{ .failure = .{ .name = name } });
         }
 
         fn notify(s: *Self, data: machines.Watcher) R.Event {
@@ -383,8 +389,8 @@ fn Session(comptime M: type) type {
             return s.drive(s.notify(data));
         }
 
-        fn run(s: *Self, id: u64, op: M.Operation, params: M.OpParams) R.Event {
-            return s.rt.resolve(id, s.world.execute(op, params));
+        fn run(s: *Self, id: u64, step: u32, op: M.Operation, params: M.OpParams) R.Event {
+            return s.rt.resolve(id, step, s.world.execute(op, params));
         }
 
         fn drive(s: *Self, first: R.Event) R.Event {
@@ -392,16 +398,17 @@ fn Session(comptime M: type) type {
             var ev = first;
             while (true) {
                 // Resolving a request invalidates the list, so it is copied first.
-                const Started = struct { id: u64, op: M.Operation, params: M.OpParams };
+                const Started = struct { id: u64, step: u32, op: M.Operation, params: M.OpParams };
                 var started: std.ArrayList(Started) = .empty;
                 for (s.rt.takeStarted()) |r|
                     must(started.append(a, .{
                         .id = r.call.id,
+                        .step = r.step,
                         .op = r.call.op,
                         .params = uim.typed.clone(a, r.call.params),
                     }));
                 if (started.items.len == 0) return ev;
-                for (started.items) |r| ev = s.run(r.id, r.op, r.params);
+                for (started.items) |r| ev = s.run(r.id, r.step, r.op, r.params);
             }
         }
 
@@ -1138,7 +1145,7 @@ test "an error outcome reaches applyError and routes" {
     defer s.destroy();
     _ = s.rt.start();
     _ = s.send(.run, {});
-    const ev = try Requests.shown(s.rt.resolve(1, .{ .failure = .{ .name = .@"Git.Boom", .cause = "bad" } }));
+    const ev = try Requests.shown(s.rt.resolve(1, 1, .{ .failure = .{ .name = .@"Git.Boom", .cause = "bad" } }));
     try expectEqual(.Err, ev.view);
     try expectEqual(.@"Git.Boom", ev.@"error".?.name);
     try expectEqualStrings("bad", ev.@"error".?.cause);
@@ -1170,7 +1177,7 @@ test "a request resolved with an error only the core raises is the error Interna
         defer s.destroy();
         _ = s.rt.start();
         const id = (try s.requested(s.send(.run, {}))).call.id;
-        const ev = try Requests.shown(s.rt.resolve(id, .{ .failure = .{ .name = raised, .cause = "reported" } }));
+        const ev = try Requests.shown(s.rt.resolve(id, 1, .{ .failure = .{ .name = raised, .cause = "reported" } }));
         try expectEqual(.Err, ev.view);
         try expectEqual(.Internal, ev.@"error".?.name);
         const cause = "A ended with " ++ @tagName(raised) ++ ", which only the core raises";
@@ -1283,13 +1290,13 @@ test "progress and cancel" {
     const id = req.call.id;
     try expectStrings(&.{"1 Op.Slow -"}, s.seen.state_running);
     try expectStrings(&.{"1 Op.Slow -"}, s.seen.view_model_running);
-    try expect((try Tasks.shown(s.rt.progress(id, .{ .Slow = .{ .percent = 5 } }))).running[0].cancellable);
+    try expect((try Tasks.shown(s.rt.progress(id, req.step, .{ .Slow = .{ .percent = 5 } }))).running[0].cancellable);
     try expectStrings(&.{"{\"percent\":5}"}, s.world.progress.items);
     // The live state and the view model see the request in flight, with its latest progress.
     try expectStrings(&.{"1 Op.Slow {\"percent\":5}"}, s.seen.state_running);
     try expectStrings(&.{"1 Op.Slow {\"percent\":5}"}, s.seen.view_model_running);
     // The data of another effect never reaches the app core.
-    const r = try Tasks.rejected(s.rt.progress(id, .{ .Bg = {} }));
+    const r = try Tasks.rejected(s.rt.progress(id, 1, .{ .Bg = {} }));
     try expectEqual(id, r.message.progress);
     try expectEqual(.wrong_payload, r.reason);
     try expectEqual(1, s.world.progress.items.len);
@@ -1312,13 +1319,13 @@ test "late messages about a finished request are ignored" {
     _ = s.rt.start();
     const id = (try s.requested(s.send(.slow, {}))).call.id;
     _ = s.resolveOk(id, .@"Op.Slow");
-    try expectEqual(.Elsewhere, (try Tasks.shown(s.rt.progress(id, .{ .Slow = .{ .percent = 1 } }))).view);
+    try expectEqual(.Elsewhere, (try Tasks.shown(s.rt.progress(id, 1, .{ .Slow = .{ .percent = 1 } }))).view);
     try expectEqual(0, (try Tasks.shown(s.rt.cancel(id))).running.len);
     try expectEqual(.Elsewhere, (try Tasks.shown(s.resolveOk(id, .@"Op.Slow"))).view);
     try expectStrings(&.{"Op.Slow {}"}, s.world.applied.items); // applied once
     try expectEqual(0, s.world.progress.items.len);
     // never made
-    try expectEqual(.unknown_request, (try Tasks.rejected(s.rt.progress(99, .{ .Bg = {} }))).reason);
+    try expectEqual(.unknown_request, (try Tasks.rejected(s.rt.progress(99, 1, .{ .Bg = {} }))).reason);
 }
 
 test "typed request and result" {
@@ -1525,7 +1532,7 @@ test "an error with declared data carries the data of its name" {
         .name = .@"E.Conflict",
         .data = .{ .@"E.Conflict" = .{ .files = &.{"a.txt"} } },
     };
-    var ev = try ErrorData.shown(s.rt.resolve(id, .{ .failure = conflict }));
+    var ev = try ErrorData.shown(s.rt.resolve(id, 1, .{ .failure = conflict }));
     try expectEqual(.Conflicts, ev.view);
     try expectEqualStrings("{\"files\":[\"a.txt\"]}", s.world.error_data);
     _ = s.send(.close, {});
@@ -1533,7 +1540,7 @@ test "an error with declared data carries the data of its name" {
     // The data of another error is an executor bug.
     id = (try s.requested(s.send(.go, {}))).call.id;
     const wrong: ErrorData.R.OpError = .{ .name = .@"E.Conflict", .data = .{ .@"E.Lost" = .{ .done = "x" } } };
-    ev = try ErrorData.shown(s.rt.resolve(id, .{ .failure = wrong }));
+    ev = try ErrorData.shown(s.rt.resolve(id, 1, .{ .failure = wrong }));
     try expectEqual(.Err, ev.view);
     try expectEqual(.Internal, ev.@"error".?.name);
     try expectContains(ev.@"error".?.cause, "Go E.Conflict: its data is that of E.Lost");
@@ -1648,7 +1655,7 @@ test "the host, the C ABI and the simulator run a machine with nothing but views
     C.send(core, 2, @backingInt(rt_bare.Action.close), null);
     C.edit(core, 3, 0, null); // it has no form, no notification and no list: each id is out of range
     C.notify(core, 0, null);
-    C.resolve(core, 1, 0, null);
+    C.resolve(core, 1, 1, 0, null);
     try std.testing.expectEqual(null, C.slice(core, 3, 0, 0, 1));
     C.send(core, 3, @backingInt(rt_bare.Action.quit), null);
     try seen.finished.waitTimeout(seen.io, .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } });
@@ -1722,7 +1729,7 @@ test "the hooks after prepare get the request of their call, and a driver reads 
     const id = (try s.requested(s.send(.reload, {}))).call.id;
     try expectEqualStrings("Op.Load", s.rt.request(id).?.request.@"Op.Load".op);
     try expectEqualStrings("Op.Load", s.rt.request(id).?.effect.?.Load.op);
-    _ = s.rt.progress(id, .{ .Load = .{ .percent = 50 } });
+    _ = s.rt.progress(id, 1, .{ .Load = .{ .percent = 50 } });
     _ = s.resolveOk(id, .@"Op.Load");
     try expectEqual(null, s.rt.request(id)); // no longer in flight
     try expectStrings(&.{
