@@ -150,9 +150,14 @@ pub const FieldState = enum {
     @"error",
 };
 
-/// Why an action of the top view can't run now. A submit whose form is not
-/// valid is the form's to refuse: it is not rejected.
-const Refusal = enum { busy, not_available, form };
+/// Why an action of the top view can't run now, of the reasons of `M`: a
+/// call keeps it out; its `when` doesn't hold, with the reason of a condition
+/// that names its reasons, null for one that names none or can't hold in
+/// the view; or its form is not valid. A submit whose form is not valid is
+/// the form's to refuse: it is not rejected.
+fn Refusal(comptime Reason: type) type {
+    return union(enum) { busy, not_available: ?Reason, form };
+}
 
 /// The app core and the machine disagree where no operation can take the blame.
 const Broken = error{Broken};
@@ -558,21 +563,37 @@ pub fn Runtime(comptime M: type) type {
             }
         };
 
+        /// An action of the top view, its own or a global one it accepts,
+        /// that is not offered because its `when` names a condition with
+        /// reasons, which gives `.no`: the reason, and `why`, the reason in
+        /// the app's words, which the app core's `whyNot` hook says for the
+        /// action, asked once when the event is built.
+        pub const Withheld = struct {
+            action: M.Action,
+            reason: M.Reason,
+            why: []const u8,
+        };
+
         /// A view opened or closed, was shown again, or the data of an open
         /// view changed. `stack` is the open views, the bottom one first and
         /// the top one last, never empty: render each from its entry, and
         /// enable exactly `actions`, those of the top view and the global
-        /// ones. `running` lists the calls in flight, each with its progress
-        /// and what it is doing, the same for every view; `blocking` finds
-        /// the one the machine waits for. `revision` changes whenever the
-        /// view stack changes; the shell passes it back with `send`, `edit`
-        /// and `slice`. `error` is the runtime's, not a copy. `form` is the
-        /// form of the top view, if it has one.
+        /// ones. `withheld` are the actions of the top view not offered for a
+        /// reason of their condition, each with its words; no action is in
+        /// both. An action whose condition names no reasons or can't hold in
+        /// the view, one a call keeps out and a submit whose form is not
+        /// valid are in neither. `running` lists the calls in flight, each
+        /// with its progress and what it is doing, the same for every view;
+        /// `blocking` finds the one the machine waits for. `revision` changes
+        /// whenever the view stack changes; the shell passes it back with
+        /// `send`, `edit` and `slice`. `error` is the runtime's, not a copy.
+        /// `form` is the form of the top view, if it has one.
         pub const Shown = struct {
             stack: []const OpenView,
             @"error": ?ErrorInfo,
             form: ?Form,
             actions: []const M.Action,
+            withheld: []const Withheld,
             running: []const Entry,
             revision: u64,
 
@@ -679,6 +700,7 @@ pub fn Runtime(comptime M: type) type {
                 onProgress: *const fn (*anyopaque, *const Box, M.Progress) void,
                 viewModel: *const fn (Allocator, *const anyopaque, Frame, []const Running) M.ViewModel,
                 doing: *const fn (Allocator, *const anyopaque, *const Box) []const u8,
+                whyNot: *const fn (Allocator, *const anyopaque, M.Reason, M.Action) []const u8,
                 slice: *const fn (Allocator, *const anyopaque, Frame, M.List, usize, usize) ?[]const M.Item,
                 edit: *const fn (*anyopaque, M.Fields) void,
                 onRefused: *const fn (*anyopaque, M.Form) void,
@@ -702,7 +724,8 @@ pub fn Runtime(comptime M: type) type {
             /// each `void` for one without a type. `running` are the calls
             /// in flight, as data with the latest progress of each; what each is doing is the
             /// event's. The reading hooks, `state`, `prepare`, `viewModel`, `validate`, `doing`,
-            /// `slice` and `subject`, are called on a `*const` implementation and take `*const T`
+            /// `whyNot`, `slice`, `subject` and `sources`, are called on a `*const` implementation
+            /// and take `*const T`
             /// or `T`: `of` refuses one that takes a pointer it can write through. What one
             /// allocates comes from its arena. The other hooks take `*T` and change the model.
             /// The implementation declares:
@@ -735,6 +758,11 @@ pub fn Runtime(comptime M: type) type {
             ///   of a source whose condition holds, asked after each message for a source with a
             ///   type of request: each is a run of it. A request given twice is one run. It may be
             ///   left out if no source has a type of request.
+            /// - `whyNot(arena, comptime condition, reason: M.ReasonOf(condition), action: M.Action)
+            ///   []const u8`: the reason an action of the top view is withheld for, in the app's
+            ///   words for that action, asked once for each entry of `withheld` when a `shown`
+            ///   event is built. It switches over the reasons of the condition, so a reason with
+            ///   no words doesn't compile. It may be left out if no condition names its reasons.
             /// And any of:
             /// - `applyError(comptime op, call: Call(op), err) void`: an error of a call that no
             ///   `step` saw: `Busy`, when the slot is taken and the call is not prepared, the
@@ -871,6 +899,15 @@ pub fn Runtime(comptime M: type) type {
                             inline else => |op| return reader(p).doing(a, op, callOf(op, &made.request.call, made)),
                         }
                     }
+                    fn whyNot(a: Allocator, p: *const anyopaque, reason: M.Reason, action: M.Action) []const u8 {
+                        if (comptime !M.has_reasons) unreachable;
+                        switch (reason) {
+                            inline else => |why, tag| {
+                                const condition = comptime @field(M.Condition, @tagName(tag));
+                                return reader(p).whyNot(a, condition, why, action);
+                            },
+                        }
+                    }
                     fn sliceHook(
                         a: Allocator,
                         p: *const anyopaque,
@@ -966,6 +1003,7 @@ pub fn Runtime(comptime M: type) type {
                         .onProgress = onProgress,
                         .viewModel = viewModel,
                         .doing = doing,
+                        .whyNot = whyNot,
                         .slice = sliceHook,
                         .edit = editHook,
                         .onRefused = onRefused,
@@ -1793,6 +1831,15 @@ pub fn Runtime(comptime M: type) type {
             return rt.available(rt.query.allocator());
         }
 
+        /// The actions of the top view withheld for a reason of their
+        /// condition, each with the words of the app core's `whyNot`, as a
+        /// `shown` event lists them. Valid until the next query or message.
+        pub fn withheld(rt: *Self) []const Withheld {
+            _ = rt.query.reset(.retain_capacity);
+            rt.changed();
+            return rt.offer(rt.query.allocator(), true).withheld;
+        }
+
         pub fn isAvailable(rt: *Self, action: M.Action) bool {
             for (rt.availableActions()) |a| if (a == action) return true;
             return false;
@@ -1974,7 +2021,7 @@ pub fn Runtime(comptime M: type) type {
             const refused = rt.refusal(info, rt.liveState());
             if (refused) |why| switch (why) {
                 .busy => return reject(message, .busy, rt.waitingFor()),
-                .not_available => return reject(message, .not_available, "not available in the current state"),
+                .not_available => |reason| return reject(message, .not_available, withheldFor(a, reason)),
                 .form => {},
             };
             if (indexOf(std.meta.activeTag(payload)) != info.def.payload) return reject(message, .wrong_payload, print(
@@ -1982,7 +2029,7 @@ pub fn Runtime(comptime M: type) type {
                 "{t} takes {t}, not {t}",
                 .{ action, toEnum(std.meta.Tag(M.Payload), info.def.payload), std.meta.activeTag(payload) },
             ));
-            if (refused == .form) return rt.refuseSubmit(frame.view);
+            if (refused != null and refused.? == .form) return rt.refuseSubmit(frame.view);
 
             rt.err = null;
             // The top view's params, then the action's constants, then the
@@ -2495,12 +2542,14 @@ pub fn Runtime(comptime M: type) type {
                 .view_model = rt.app.vtable.viewModel(a, rt.app.ptr, fb.frame, running),
             };
             const entries = rt.entriesOf(a, running);
+            const offered = rt.offer(a, true);
             const shown = must(a.create(Shown));
             shown.* = .{
                 .stack = stack,
                 .@"error" = rt.err,
                 .form = if (rt.topForm()) |f| typed.clone(a, f.*) else null,
-                .actions = rt.available(a),
+                .actions = offered.actions,
+                .withheld = offered.withheld,
                 .running = entries,
                 .revision = rt.revision,
             };
@@ -2522,15 +2571,38 @@ pub fn Runtime(comptime M: type) type {
 
         // ---- availability ----
 
+        /// The actions of the top view that are offered, and those withheld
+        /// for a reason of their condition, each with its words.
+        const Offer = struct { actions: []const M.Action, withheld: []const Withheld };
+
         fn available(rt: *Self, a: Allocator) []const M.Action {
-            if (rt.status != .running) return &.{};
-            const frame = rt.top() orelse return &.{};
+            return rt.offer(a, false).actions;
+        }
+
+        /// What the top view offers now, in `a`; the actions withheld only
+        /// `with_withheld`, since each asks the app core for its words.
+        fn offer(rt: *Self, a: Allocator, with_withheld: bool) Offer {
+            if (rt.status != .running) return .{ .actions = &.{}, .withheld = &.{} };
+            const frame = rt.top() orelse return .{ .actions = &.{}, .withheld = &.{} };
             const live = rt.liveState();
-            var out: std.ArrayList(M.Action) = .empty;
+            var actions: std.ArrayList(M.Action) = .empty;
+            var held: std.ArrayList(Withheld) = .empty;
             for (viewDef(frame.view).accepts) |*info| {
-                if (rt.refusal(info, live) == null) must(out.append(a, toEnum(M.Action, info.def.action)));
+                const action = toEnum(M.Action, info.def.action);
+                const refused = rt.refusal(info, live) orelse {
+                    must(actions.append(a, action));
+                    continue;
+                };
+                if (comptime !M.has_reasons) continue;
+                if (!with_withheld) continue;
+                const reason = switch (refused) {
+                    .not_available => |why| why orelse continue,
+                    .busy, .form => continue,
+                };
+                const why = rt.app.vtable.whyNot(a, rt.app.ptr, reason, action);
+                must(held.append(a, .{ .action = action, .reason = reason, .why = why }));
             }
-            return out.items;
+            return .{ .actions = actions.items, .withheld = held.items };
         }
 
         fn findAction(view: M.View, action: M.Action) ?*const m.Accepted {
@@ -2557,12 +2629,16 @@ pub fn Runtime(comptime M: type) type {
             return print(rt.scratch.allocator(), "waiting for {t}", .{rt.pending.?.request.call.op});
         }
 
-        /// Why an action of the top view can't run now, or null if it can.
-        fn refusal(rt: *Self, info: *const m.Accepted, live: *const State) ?Refusal {
+        /// Why an action of the top view can't run now, or null if it can. A
+        /// call that keeps it out comes first, then its `when`, then its form.
+        fn refusal(rt: *Self, info: *const m.Accepted, live: *const State) ?Refusal(M.Reason) {
             if (rt.busy(info)) return .busy;
             const frame = rt.top().?;
             const cx: ViewCx = .{ .state = live, .view = frame.view, .params = frame.params };
-            if (!M.conditions.when(sourceOf(info), info.place, cx)) return .not_available;
+            switch (M.conditions.verdict(sourceOf(info), info.place, cx)) {
+                .yes => {},
+                .no => |why| return .{ .not_available = why },
+            }
             if (info.def.valid_form) {
                 // The checks allow `valid_form` only in a view with a form.
                 const form = rt.topForm().?;
@@ -2614,6 +2690,18 @@ pub fn Runtime(comptime M: type) type {
                 "sent for revision {d}, now at {d}",
                 .{ r, rt.revision },
             ));
+        }
+
+        /// The detail of an action rejected as not available, in `a`: the
+        /// condition and the reason it is withheld for, if it has one.
+        fn withheldFor(a: Allocator, reason: ?M.Reason) []const u8 {
+            const r = reason orelse return "not available in the current state";
+            switch (r) {
+                inline else => |why, condition| return print(a, "withheld: the condition {t} gives {t}", .{
+                    condition,
+                    why,
+                }),
+            }
         }
 
         fn reject(message: Message, reason: RejectedReason, detail: []const u8) Event {

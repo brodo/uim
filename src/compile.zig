@@ -33,10 +33,15 @@
 //! - `digest`, a hash of the machine's names, types and tables (digest.zig)
 //! - `Condition`, the conditions, `Variable`, the variables they read, and
 //!   `ValueOf(variable)`, the type of a variable's value
+//! - `Reason`, the reasons of the conditions that name them, a case per
+//!   condition that holds its enum (`ReasonOf(condition)`), each reason
+//!   with a flat id (`reason_names`, `reasons`, `reasonId`); and `Verdict`,
+//!   what the `when` of an action gives: `.yes`, or `.no` with its reason
 //! - `conditions`, which calls the condition a place names with the
 //!   variables it reads, says which condition stands where, what it reads
-//!   and what kind each variable is, and whether an action's can hold in a
-//!   view; `actionConstants`, the constant params of an action as a
+//!   and what kind each variable is, whether an action's can hold in a
+//!   view and which reasons it can give there, tried at compile time with
+//!   the values of what it reads; `actionConstants`, the constant params of an action as a
 //!   `Context`; and `routeConstants`, those of a case or the `otherwise` of a
 //!   route
 //!
@@ -45,7 +50,8 @@
 //! optional of one), which a condition is tried with in a view, up to
 //! `tried_values` combinations.
 //!
-//! A machine with a mistake doesn't compile: check.zig says what is wrong.
+//! A machine with a mistake doesn't compile: check.zig says what is wrong,
+//! and `unsaid` which reason of a condition no view can give.
 //!
 //! What Zig asks of types built at compile time: an enum without names is
 //! written out, since `@Enum` can't build one, and a function the machine
@@ -458,8 +464,36 @@ pub fn Compiled(comptime d: def.Machine) type {
             };
             if (check.problem(types, d, &tables)) |p| break :blk p;
             if (check.texts(d, crossings.types())) |p| break :blk p;
-            break :blk check.labels(d);
+            if (check.labels(d)) |p| break :blk p;
+            break :blk unsaid();
         };
+
+        /// A reason of a condition that no action is ever withheld for, or
+        /// null: one it gives for no value of what it reads in any view
+        /// where an action's `when` names it and can hold (`reasonsIn`).
+        fn unsaid() ?[]const u8 {
+            @setEvalBranchQuota(quota);
+            for (d.conditions, 0..) |cond, ci| if (cond.why) |W| {
+                const at = "conditions." ++ @tagName(cond.name);
+                const names = @typeInfo(W).@"enum".field_names;
+                var given: [names.len]bool = @splat(false);
+                var stands = false;
+                for (tables.views, 0..) |v, vi| for (v.accepts) |info| {
+                    const a = if (info.source) |s| d.views[s].actions[info.place] else d.global[info.place];
+                    const name = a.when orelse continue;
+                    if (@backingInt(conditions.conditionOf(name)) != ci) continue;
+                    stands = true;
+                    const place: conditions.Place = if (info.source == null) .global else .own;
+                    const tried = conditions.trial(name, place, @fromBackingInt(vi));
+                    for (&given, tried.given) |*all, here| all.* = all.* or here;
+                };
+                if (!stands) return at ++ ": it names its reasons, but no action's `when` names it, " ++
+                    "so no action is withheld for one";
+                for (given, names) |g, why| if (!g) return at ++ ": it gives the reason " ++ why ++
+                    " for no value of what it reads, in any view where an action's `when` names it and can hold";
+            };
+            return null;
+        }
 
         const tables: m.Tables = blk: {
             @setEvalBranchQuota(quota);
@@ -555,6 +589,104 @@ pub fn Compiled(comptime d: def.Machine) type {
         /// The machine's conditions, in the order of `conditions`.
         pub const Condition = EnumOf(namesOf(d.conditions));
 
+        /// Why an action is withheld: a case for each condition that names
+        /// its reasons, in the order of `conditions`, which holds the value
+        /// of its enum (`ReasonOf`).
+        pub const Reason = UnionOf(EnumOf(reasoned_names), reasoned_names, reasoned_types);
+
+        /// Does a condition of the machine name its reasons?
+        pub const has_reasons = reasoned_names.len != 0;
+
+        /// The reasons of the condition `c`: the enum its `why` names.
+        pub fn ReasonOf(comptime c: Condition) type {
+            return d.conditions[@backingInt(c)].why orelse
+                @compileError("the condition " ++ @tagName(c) ++ " names no reasons");
+        }
+
+        /// `why`, a reason of the condition `c`, as a `Reason`.
+        pub fn reasonOf(comptime c: Condition, why: ReasonOf(c)) Reason {
+            return @unionInit(Reason, @tagName(c), why);
+        }
+
+        /// The condition whose reason `reason` is.
+        pub fn conditionOfReason(reason: Reason) Condition {
+            switch (reason) {
+                inline else => |_, tag| return @field(Condition, @tagName(tag)),
+            }
+        }
+
+        /// Every reason of every condition, each named `condition.reason`,
+        /// in the order of the conditions and of each one's enum: the flat
+        /// ids of the C ABI (`reasonId`).
+        pub const reason_names: []const []const u8 = blk: {
+            @setEvalBranchQuota(quota);
+            var out: []const []const u8 = &.{};
+            for (reasoned_names, reasoned_types) |name, W| for (@typeInfo(W).@"enum".field_names) |why| {
+                out = out ++ .{name ++ "." ++ why};
+            };
+            break :blk out;
+        };
+
+        /// Every reason of every condition, in the order of `reason_names`.
+        pub const reasons: []const Reason = blk: {
+            @setEvalBranchQuota(quota);
+            var out: []const Reason = &.{};
+            for (reasoned_names, reasoned_types) |name, W| for (0..@typeInfo(W).@"enum".field_names.len) |i| {
+                out = out ++ .{@unionInit(Reason, name, valueAt(W, i))};
+            };
+            break :blk out;
+        };
+
+        /// The flat id of `reason`, its place in `reason_names`.
+        pub fn reasonId(reason: Reason) u32 {
+            switch (reason) {
+                inline else => |why, tag| {
+                    const at = comptime indexOf(reasoned_names, @tagName(tag)).?;
+                    return @intCast(reason_offsets[at] + valueIndex(@TypeOf(why), why));
+                },
+            }
+        }
+
+        /// The names of the conditions that name their reasons.
+        const reasoned_names: []const []const u8 = blk: {
+            var out: []const []const u8 = &.{};
+            for (d.conditions) |c| if (c.why != null) {
+                out = out ++ .{@tagName(c.name)};
+            };
+            break :blk out;
+        };
+
+        /// Their enums, in the order of `reasoned_names`.
+        const reasoned_types: []const type = blk: {
+            var out: []const type = &.{};
+            for (d.conditions) |c| if (c.why) |W| {
+                out = out ++ .{W};
+            };
+            break :blk out;
+        };
+
+        /// Where the reasons of each condition of `reasoned_names` begin among `reason_names`.
+        const reason_offsets: [reasoned_types.len]usize = blk: {
+            var out: [reasoned_types.len]usize = undefined;
+            var at: usize = 0;
+            for (&out, reasoned_types) |*o, W| {
+                o.* = at;
+                at += @typeInfo(W).@"enum".field_names.len;
+            }
+            break :blk out;
+        };
+
+        /// What a condition says where it stands: it holds, or it doesn't,
+        /// with its reason if it names its reasons and can hold there.
+        pub const Verdict = union(enum) {
+            yes,
+            no: ?Reason,
+
+            pub fn holds(v: Verdict) bool {
+                return v == .yes;
+            }
+        };
+
         /// Every variable a condition reads, each once, in the order the
         /// conditions read them: `live`, `view`, `params`, `context`,
         /// `payload` and `error` by those names, a value of the state as
@@ -584,7 +716,8 @@ pub fn Compiled(comptime d: def.Machine) type {
         /// The machine's conditions, by where they stand, and what they read.
         ///
         /// `when`, `requires`, `routeCase`, `taskWhen` and `sourceWhen` say whether the
-        /// condition of a place holds, from `cx`, which has the fields the
+        /// condition of a place holds, and `verdict` what the `when` of an
+        /// action gives, with its reason, from `cx`, which has the fields the
         /// place may read: `state` (a `*const State`) and `view` (a `?View`)
         /// always; `params` (`ViewParams`) in a `when` and a `requires`; and
         /// `context`, `payload` and `error` in a route. A place without a
@@ -593,18 +726,28 @@ pub fn Compiled(comptime d: def.Machine) type {
         /// it for a param that is null where the function takes a `T`, not
         /// a `?T`. One that reads nothing but the top view is worked out at
         /// compile time wherever the view is known then, and so is one that
-        /// holds there for no values of the few-valued variables it reads.
+        /// holds there for no values of the few-valued variables it reads. A
+        /// condition that names its reasons holds where it gives `.yes`.
         ///
         /// `reads`, `whenOf`, `requiresOf`, `caseOf`, `taskWhenOf` and `sourceWhenOf` say
         /// which condition stands where and which variables it reads,
         /// `canHold` whether an action's condition can hold in a view at
-        /// all, and `valueOf` the value of a variable of the state.
+        /// all, `reasonsIn` which reasons it can give there, and `valueOf`
+        /// the value of a variable of the state.
         pub const conditions = struct {
             /// The `when` of the action at `action` in `view`'s actions, or
             /// in the global actions if `view` is null. `cx.params` is the
             /// `ViewParams` of the top view, which is `view` for one of its
             /// own actions.
             pub fn when(view: ?View, action: usize, cx: anytype) bool {
+                return verdict(view, action, cx) == .yes;
+            }
+
+            /// What the `when` of the action at `action` in `view`'s
+            /// actions, or in the global actions if `view` is null, says, as
+            /// `when` reads it: it holds, or it doesn't, with the reason of a
+            /// condition that names its reasons where it can hold.
+            pub fn verdict(view: ?View, action: usize, cx: anytype) Verdict {
                 @setEvalBranchQuota(quota);
                 if (view) |v| {
                     inline for (d.views, 0..) |dv, vi| if (@backingInt(v) == vi) {
@@ -626,17 +769,18 @@ pub fn Compiled(comptime d: def.Machine) type {
                         };
                     };
                 }
-                return true;
+                return .yes;
             }
 
-            /// The `requires` of `view`, which is on top.
+            /// The `requires` of `view`, which is on top. A condition that
+            /// names its reasons holds where it gives `.yes`.
             pub fn requires(view: View, cx: anytype) bool {
                 @setEvalBranchQuota(quota);
                 inline for (d.views, 0..) |dv, vi| if (dv.requires) |r| {
                     if (@backingInt(view) == vi) return holds(r.holds, .requires, @as(View, @fromBackingInt(vi)), .{
                         .state = cx.state,
                         .params = paramsOf(@tagName(dv.name), cx.params),
-                    });
+                    }) == .yes;
                 };
                 return true;
             }
@@ -649,7 +793,7 @@ pub fn Compiled(comptime d: def.Machine) type {
                 } else {
                     inline for (d.routes, 0..) |r, ri| if (@backingInt(route) == ri) {
                         inline for (r.cases, 0..) |c, ci| {
-                            if (ci == case) return holds(c.when, .route, null, cx);
+                            if (ci == case) return holds(c.when, .route, null, cx) == .yes;
                         }
                     };
                     return true;
@@ -663,7 +807,7 @@ pub fn Compiled(comptime d: def.Machine) type {
                     return true;
                 } else {
                     inline for (d.tasks, 0..) |t, ti| if (t.when) |name| {
-                        if (@backingInt(task) == ti) return holds(name, .task, null, cx);
+                        if (@backingInt(task) == ti) return holds(name, .task, null, cx) == .yes;
                     };
                     return true;
                 }
@@ -676,7 +820,7 @@ pub fn Compiled(comptime d: def.Machine) type {
                     return true;
                 } else {
                     inline for (d.sources, 0..) |s, si| if (s.when) |name| {
-                        if (@backingInt(source) == si) return holds(name, .source, null, cx);
+                        if (@backingInt(source) == si) return holds(name, .source, null, cx) == .yes;
                     };
                     return true;
                 }
@@ -694,6 +838,27 @@ pub fn Compiled(comptime d: def.Machine) type {
                 const a = if (source) |s| d.views[@backingInt(s)].actions[place] else d.global[place];
                 const name = a.when orelse return true;
                 return comptime possible(name, if (source == null) .global else .own, view);
+            }
+
+            /// The reasons the `when` of the action at `place` in `source`'s
+            /// actions, or in the global actions if `source` is null, can
+            /// give where `view` accepts the action, in the order of its
+            /// enum: none for a condition that names no reasons or can't
+            /// hold there; those the values it is tried with give there
+            /// (`canHold`); and every one where it is not tried, as where
+            /// it reads a variable of many values.
+            pub fn reasonsIn(comptime view: View, comptime source: ?View, comptime place: usize) []const Reason {
+                comptime {
+                    const a = if (source) |s| d.views[@backingInt(s)].actions[place] else d.global[place];
+                    const name = a.when orelse return &.{};
+                    const W = declOf(name).why orelse return &.{};
+                    const given = trial(name, if (source == null) .global else .own, view).given;
+                    var out: []const Reason = &.{};
+                    for (given, 0..) |g, i| if (g) {
+                        out = out ++ .{@unionInit(Reason, @tagName(name), valueAt(W, i))};
+                    };
+                    return out;
+                }
             }
 
             /// The variables the condition `c` reads, in the order its function takes them.
@@ -817,21 +982,38 @@ pub fn Compiled(comptime d: def.Machine) type {
             /// most `tried_values` combinations, each tried. One that reads
             /// nothing but the view holds or not for good.
             fn possible(comptime name: def.Name, comptime place: Place, comptime view: ?View) bool {
+                return trial(name, place, view).can_hold;
+            }
+
+            /// What trying the condition `name` at `place` in `view` says:
+            /// whether it can hold there (`possible`), and the reasons it
+            /// can give there, a flag for each value of the enum of a
+            /// condition that names its reasons, in its order. Where it
+            /// can't hold it gives none, and where it is not tried, every
+            /// one. A condition without reasons is tried until a value holds;
+            /// one with reasons with every value, to gather its reasons.
+            fn trial(comptime name: def.Name, comptime place: Place, comptime view: ?View) Trial {
                 @setEvalBranchQuota(quota);
-                const top = view orelse return true;
                 const c = declOf(name);
+                const count = if (c.why) |W| @typeInfo(W).@"enum".field_names.len else 0;
+                const all: [count]bool = @splat(true);
+                const none: [count]bool = @splat(false);
+                const untried: Trial = .{ .can_hold = true, .given = &all };
+                const top = view orelse return untried;
                 for (c.reads) |r| if (r.of == .param) {
                     const P = ViewParamsOf(top);
-                    if (P == void or !@hasField(P, @tagName(r.name.?))) return false;
+                    if (P == void or !@hasField(P, @tagName(r.name.?))) return .{ .can_hold = false, .given = &none };
                 };
                 const types = @typeInfo(@TypeOf(function(name))).@"fn".param_types;
                 var counts: [c.reads.len]usize = undefined;
                 var total: usize = 1;
                 for (c.reads, types, &counts) |r, P, *n| {
-                    n.* = if (r.of == .view) 1 else valueCount(Tried(r, P, place, top)) orelse return true;
+                    n.* = if (r.of == .view) 1 else valueCount(Tried(r, P, place, top)) orelse return untried;
                     total *= n.*;
-                    if (total > tried_values) return true;
+                    if (total > tried_values) return untried;
                 }
+                var can_hold = false;
+                var given = none;
                 for (0..total) |combination| {
                     var args: Args(name, place, view) = undefined;
                     var rest = combination;
@@ -839,10 +1021,18 @@ pub fn Compiled(comptime d: def.Machine) type {
                         args[i] = if (r.of == .view) top else valueAt(Tried(r, P, place, top), rest % n);
                         rest /= n;
                     }
-                    if (@call(.auto, function(name), args)) return true;
+                    const said = @call(.auto, function(name), args);
+                    if (c.why) |W| switch (said) {
+                        .yes => can_hold = true,
+                        .no => |why| given[valueIndex(W, why)] = true,
+                    } else if (said) return .{ .can_hold = true, .given = &none };
                 }
-                return false;
+                const done = if (can_hold) given else none;
+                return .{ .can_hold = can_hold, .given = &done };
             }
+
+            /// What trying a condition in a view says (`trial`).
+            const Trial = struct { can_hold: bool, given: []const bool };
 
             /// The type whose values `possible` tries for `r` at `place` in
             /// `view`, where the function takes it as `P`: that of its
@@ -858,12 +1048,15 @@ pub fn Compiled(comptime d: def.Machine) type {
             }
 
             /// Calls the function of the condition `name` at `place` with the
-            /// variables it reads, from `cx`, unless it can't hold there.
-            fn holds(comptime name: def.Name, comptime place: Place, comptime view: ?View, cx: anytype) bool {
+            /// variables it reads, from `cx`, unless it can't hold there: what
+            /// it says, with its reason if it names its reasons. Where it
+            /// can't hold, or a param it takes as a `T` is null, it doesn't,
+            /// for no reason.
+            fn holds(comptime name: def.Name, comptime place: Place, comptime view: ?View, cx: anytype) Verdict {
                 if (problem) |p| @compileError(p);
-                if (comptime !possible(name, place, view)) return false;
+                if (comptime !possible(name, place, view)) return .{ .no = null };
                 const c = comptime declOf(name);
-                if (comptime view != null and onlyView(c)) return true;
+                if (comptime view != null and onlyView(c)) return .yes;
                 const types = @typeInfo(@TypeOf(function(name))).@"fn".param_types;
                 var args: Args(name, place, view) = undefined;
                 inline for (c.reads, types, 0..) |r, P, i| switch (r.of) {
@@ -880,7 +1073,7 @@ pub fn Compiled(comptime d: def.Machine) type {
                             @field(cx.params, @tagName(r.name.?));
                         const takes_optional = P == null or @typeInfo(P.?) == .optional;
                         if (@typeInfo(@TypeOf(value)) == .optional and !takes_optional) {
-                            args[i] = value orelse return false;
+                            args[i] = value orelse return .{ .no = null };
                         } else args[i] = value;
                     },
                     .params => args[i] = if (place == .global) cx.all else cx.params,
@@ -888,7 +1081,12 @@ pub fn Compiled(comptime d: def.Machine) type {
                     .payload => args[i] = cx.payload,
                     .@"error" => args[i] = cx.@"error",
                 };
-                return @call(.auto, function(name), args);
+                const said = @call(.auto, function(name), args);
+                if (comptime c.why == null) return if (said) .yes else .{ .no = null };
+                return switch (said) {
+                    .yes => .yes,
+                    .no => |why| .{ .no = @unionInit(Reason, @tagName(name), why) },
+                };
             }
         };
 

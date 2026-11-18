@@ -94,6 +94,11 @@ const Core = struct {
         return .{};
     }
 
+    /// Nothing is ever withheld: the lock stays open.
+    pub fn whyNot(_: *const Core, _: Allocator, comptime c: g.Condition, _: g.ReasonOf(c), _: g.Action) []const u8 {
+        return "";
+    }
+
     /// No source is on: these tests are of executors.
     pub fn sources(_: *const Core, _: Allocator, comptime source: g.Source) []const g.SourceRequestOf(source) {
         return &.{};

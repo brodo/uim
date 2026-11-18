@@ -24,6 +24,16 @@ static void on_event(void *ctx, const t_event *event) {
             if (open->kind == T_KIND_POPOVER) (void)t_model_as_Tally(open);
         }
     }
+    /* An action withheld for a reason: its words are the help of its disabled control; the id of the
+     * reason is compared with nothing, and named for a log. */
+    if (event->shown) {
+        for (size_t i = 0; i < event->shown->withheld_len; i++) {
+            const t_withheld &withheld = event->shown->withheld[i];
+            if (withheld.action_id == T_ACTION_count) (void)withheld.why[0];
+            (void)t_reason_name(withheld.reason_id);
+        }
+    }
+    (void)t_reason_name(T_REASON_canCopy_locked);
     if (t_find_view(event, T_VIEW_Detail)) (void)t_params_Detail(event);
     if (t_blocking(event)) (void)t_op_name(t_blocking(event)->op);
     /* The effect the call waits for, if it has begun. */

@@ -158,6 +158,10 @@ pub const Shown = extern struct {
     /// The ids of the actions that are available.
     actions: [*]const u32,
     actions_len: usize,
+    /// The actions of the top view withheld for a reason of their
+    /// condition, each with the reason in the app's words.
+    withheld: [*]const Withheld,
+    withheld_len: usize,
     /// The calls in flight. The one whose mode is blocking, if any, is
     /// the one the machine waits for.
     running: [*]const Running,
@@ -184,6 +188,16 @@ pub const Shown = extern struct {
         for (shown.running[0..shown.running_len]) |*r| if (r.mode == .blocking) return r;
         return null;
     }
+};
+
+/// An action of the top view that is not offered, for a reason of the
+/// condition of its `when`: `reason_id` is the flat id of the reason
+/// (`M.reasonId`), and `why` the reason in the app's words, which a shell
+/// shows as the help of the disabled control.
+pub const Withheld = extern struct {
+    action_id: u32,
+    reason_id: u32,
+    why: [*:0]const u8,
 };
 
 /// The form of the top view: whether it is valid, how many edits of it the
@@ -395,6 +409,12 @@ pub fn writeEvent(comptime M: type, gpa: Allocator, event: rt_mod.Runtime(M).Eve
             };
             const actions = try a.alloc(u32, shown.actions.len);
             for (actions, shown.actions) |*id, action| id.* = @backingInt(action);
+            const withheld = try a.alloc(Withheld, shown.withheld.len);
+            for (withheld, shown.withheld) |*out, w| out.* = .{
+                .action_id = @backingInt(w.action),
+                .reason_id = M.reasonId(w.reason),
+                .why = try text(a, w.why),
+            };
             const running = try a.alloc(Running, shown.running.len);
             for (running, shown.running) |*out, r| {
                 const progress = try writeProgress(M, a, r.progress);
@@ -428,6 +448,8 @@ pub fn writeEvent(comptime M: type, gpa: Allocator, event: rt_mod.Runtime(M).Eve
                 .form = if (shown.form != null) &b.form else null,
                 .actions = actions.ptr,
                 .actions_len = shown.actions.len,
+                .withheld = withheld.ptr,
+                .withheld_len = withheld.len,
                 .running = running.ptr,
                 .running_len = running.len,
             };

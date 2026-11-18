@@ -20,7 +20,7 @@ pub fn build(b: *std.Build) void {
         "test/compile_test.zig",        "test/check_test.zig",       "test/runtime_test.zig",
         "test/steps_test.zig",          "test/host_test.zig",        "test/sim_test.zig",
         "test/typed_executor_test.zig", "test/message_log_test.zig", "test/large_test.zig",
-        "test/time_test.zig",           "test/sources_test.zig",     "test/holds_spike_test.zig",
+        "test/time_test.zig",           "test/sources_test.zig",     "test/reasons_test.zig",
     }) |path| {
         const tests = b.addTest(.{
             .root_module = b.createModule(.{
@@ -170,6 +170,23 @@ pub fn build(b: *std.Build) void {
             .name = "reads_without_subject",
             .@"error" = "error: operations.Op.Look: it reads its subject, but has none: " ++
                 "set \"subject\", or leave out \"reads\"",
+        },
+        .{
+            .name = "reason_given_in_no_view",
+            .@"error" = "error: conditions.on: it gives the reason gone for no value of what it reads, " ++
+                "in any view where an action's `when` names it and can hold",
+        },
+        .{
+            .name = "app_core_without_why_not",
+            .@"error" = "error: app_core_without_why_not.Core has no `whyNot` hook for the reasons of on",
+        },
+        .{
+            .name = "reason_without_words",
+            .@"error" = "reason_without_words.zig:43:16: error: switch must handle all possibilities",
+        },
+        .{
+            .name = "reason_one_c_name",
+            .@"error" = "error: the reason a_b.c and the reason a.b_c both make the C name <prefix>_REASON_a_b_c",
         },
         .{
             .name = "world_without_fail",

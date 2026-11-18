@@ -648,6 +648,7 @@ test "the check of a message hashes every open view: one that differs only under
             .@"error" = null,
             .form = null,
             .actions = &.{ .run, .close },
+            .withheld = &.{},
             .running = &.{},
             .revision = 2,
         };

@@ -33,15 +33,14 @@ pub fn of(comptime M: type) u64 {
 fn typesOf(comptime M: type) []const type {
     return &.{
         // The names.
-        M.View,         M.Route,         M.Operation, M.Effect,           M.Task,
-        M.Source,       M.Action,        M.Form,      M.NotificationKind, M.List,
-        M.Error,        M.DataError,     M.Condition, M.Variable,
-            // The values.
-                M.Payload,
-        M.ViewParams,   M.ViewModel,     M.OpParams,  M.OpRequest,        M.Request,
-        M.Result,       M.Progress,      M.Subject,   M.Settings,         M.Fields,
-        M.Notification, M.SourceRequest, M.Item,      M.Failure,          M.OpError,
-        M.ErrorInfo,
+        M.View,    M.Route,        M.Operation,     M.Effect,           M.Task,
+        M.Source,  M.Action,       M.Form,          M.NotificationKind, M.List,
+        M.Error,   M.DataError,    M.Condition,     M.Variable,         M.Reason,
+        // The values.
+        M.Payload, M.ViewParams,   M.ViewModel,     M.OpParams,         M.OpRequest,
+        M.Request, M.Result,       M.Progress,      M.Subject,          M.Settings,
+        M.Fields,  M.Notification, M.SourceRequest, M.Item,             M.Failure,
+        M.OpError, M.ErrorInfo,
     };
 }
 

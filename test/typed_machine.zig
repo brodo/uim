@@ -3,13 +3,37 @@
 //! themselves, an enum with a text, a tagged union as a field, as the items of
 //! a list and as a whole value, the machine's texts, a form with a label per
 //! field, progress as a struct that two effects report and as an enum, a
-//! view model type that three views have and one that a fourth has, and two
-//! sources of the shell's, one that posts and one that starts a task.
+//! view model type that three views have and one that a fourth has, two
+//! sources of the shell's, one that posts and one that starts a task, and two
+//! conditions that name their reasons, whose ids follow one another.
 
 const std = @import("std");
 const uim = @import("uim");
 
-pub const State = struct {};
+pub const State = struct {
+    lock: Lock = .open,
+};
+
+/// What keeps `count` and `copy` from being offered.
+pub const Lock = enum { open, locked, empty };
+
+/// Why `count` is not offered; and `copy`, whose reasons give the ids after them.
+pub const CountWithheld = enum { locked, empty };
+pub const CopyWithheld = enum { locked };
+
+pub const conditions = struct {
+    pub fn canCount(lock: Lock) uim.Holds(CountWithheld) {
+        return switch (lock) {
+            .open => .yes,
+            .locked => .{ .no = .locked },
+            .empty => .{ .no = .empty },
+        };
+    }
+
+    pub fn canCopy(lock: Lock) uim.Holds(CopyWithheld) {
+        return if (lock == .locked) .{ .no = .locked } else .yes;
+    }
+};
 
 pub const Path = struct {
     path: []const u8,
@@ -163,6 +187,11 @@ pub const machine: uim.Machine = .{
     .start = .to(.Home),
     .texts = texts,
     .state = State,
+    .conditions = &.{
+        .{ .name = .canCount, .reads = &.{.state(.lock)}, .why = CountWithheld },
+        .{ .name = .canCopy, .reads = &.{.state(.lock)}, .why = CopyWithheld },
+    },
+    .holds = conditions,
     .other_errors = &.{ .@"Pick.Gone", .@"Pick.Failed" },
     .errors = &.{.{ .name = .any, .do = .to(.Err) }},
     .error_data = &.{ .{ .name = .@"Pick.Conflict", .type = Path }, .{ .name = .@"Pick.Odd", .type = Oddity } },
@@ -193,8 +222,8 @@ pub const machine: uim.Machine = .{
                 .{ .name = .run, .do = .to(.@"Op.Run"), .payload = Pick },
                 .{ .name = .draw, .do = .to(.@"Op.Draw") },
                 .{ .name = .quit, .do = .quit },
-                .{ .name = .copy, .do = .to(.@"Op.Copy") },
-                .{ .name = .count, .do = .to(.Count) },
+                .{ .name = .copy, .do = .to(.@"Op.Copy"), .when = .canCopy },
+                .{ .name = .count, .do = .to(.Count), .when = .canCount },
             },
         },
         .{

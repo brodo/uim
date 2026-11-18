@@ -225,7 +225,14 @@ An app with several windows creates a core for each.
     message costs a view model for each open view; a stack is a main view and the few views
     over it. Each `Shown` event also carries `actions`, the available actions of the top view
     and the global ones, so shells enable controls without evaluating any rules: a view under
-    another takes no input until what is over it closes.
+    another takes no input until what is over it closes. And it carries `withheld`, the actions
+    of the top view whose condition names its reasons and gives one, each with the reason and
+    its words, which the app core's `whyNot` hook says for the action: a shell shows them as the
+    help of the disabled control, and the rule that withholds an action and the words that say
+    why live in one place
+    ([ADR 0178](../../docs/adr/0178-an-action-that-is-not-offered-says-why-by-a-reason-of-its-condition.md)).
+    An action kept out by a call in flight, a submit whose form is not valid and one whose
+    condition names no reasons are in neither list.
 - The values of a form
   - Owner: core. The app core keeps them in a `uim.FormStore(M)`, which the library builds from
     the machine's forms. A form opens with the params of its view: `openFor(view, params)` sets
@@ -268,17 +275,21 @@ An app with several windows creates a core for each.
     the type that crosses, such as `Pick.where.line`), two things of one C name, an
     executor whose `run` has the wrong form, an effect `routesOf` is given twice, a param
     unlike the field of its name in the form, a condition whose function takes another type
-    than its variable, one that reads what its place doesn't have, a simulator's world without
-    `fail` where an executor fails with an error that carries data
+    than its variable, one that reads what its place doesn't have, one that gives a reason it
+    names in no view, an app core without `whyNot` for a machine whose conditions name reasons,
+    and one whose `whyNot` has no words for a reason, two reasons of one C name, a simulator's
+    world without `fail` where an executor fails with an error that carries data
   - Uses: A file each with one mistake, whose build must fail with the error `build.zig` names
     beside it (`expect_errors`)
   - Zig: `test/refused/`
 - Runtime
   - What: Format semantics: the stack, availability, payloads, calls, their steps and resolve,
     errors, the order of the calls of one subject, and the readers beside them; the runs of the
-    sources, turned on and off by request and condition, and the messages of a run
+    sources, turned on and off by request and condition, and the messages of a run; the
+    actions withheld for a reason of their condition, with their words
   - Uses: A toy `App`; the test acts as the host
-  - Zig: `test/runtime_test.zig`, `test/steps_test.zig`, `test/sources_test.zig`
+  - Zig: `test/runtime_test.zig`, `test/steps_test.zig`, `test/sources_test.zig`,
+    `test/reasons_test.zig`
 - App core
   - What: **Journeys**: send an action, check each effect its call asks for, resolve it with a
     prepared result, check the view, view model and state
@@ -435,7 +446,11 @@ from where earlier sessions reached something new, and says what no session reac
   where an action that needs a valid form is available. A run of a source was turned on, one
   was turned off, and a source with a type of request had two runs on at once; a source without
   one is on at most once, and has no such point. The kinds a source posts and the tasks it
-  starts are points as every kind and task are. `Simulation(M).Point` names one with
+  starts are points as every kind and task are. An action of a view was withheld for a reason
+  while the view was the top one: a view has a point for each reason the `when` of an action it
+  accepts can give there (`M.conditions.reasonsIn`), so an exploration seeks each
+  ([ADR 0178](../../docs/adr/0178-an-action-that-is-not-offered-says-why-by-a-reason-of-its-condition.md)).
+  `Simulation(M).Point` names one with
   the machine's enums, and `Simulation(M).points` lists them all, built at compile time from
   the tables. The simulator sees the views, actions, effects and forms; the runtime tells the
   rest to its optional `probe`, which a host and the C ABI leave unset.
@@ -495,7 +510,10 @@ The invariants live in two places:
 - Generic, for every machine
   - Where: The simulator (`Simulator.generic`)
   - Examples: An available action is never rejected, and is never one whose condition can't
-    hold in its view. The machine never fails and no operation ends
+    hold in its view. `withheld` is exactly the actions of the top view whose condition gives
+    `.no` with a reason, each with that reason, but those a call in flight keeps out; none of
+    them is available, and each reason is one the condition can give in the view. The machine
+    never fails and no operation ends
     in `Internal`. Every view other than a main view can be left. An effect in flight is held by
     an executor. No two writers of one subject hold its turn at once, a writer waits only behind
     a writer of its subject, and a call that only reads its subject never waits. Once every
@@ -548,7 +566,9 @@ on, so a replay refuses a log of another machine and says where it takes another
   object of one field named for it, a name of the machine a string, an absent value `null`),
   with its check: a hash of each part of what it led to, the event, the effects and the runs
   of sources, 16 hex digits each. The event's hash takes in every entry of a shown event's
-  stack, so a message that changed only what a view under the top one shows differs in it.
+  stack, so a message that changed only what a view under the top one shows differs in it,
+  and the actions withheld with their reasons and words. The digest takes in the reasons of
+  the conditions.
 
   ```json
   {"machine":"5e0c7d2a91f3b4e8","settings":{"dir":"/tmp/app"}}
@@ -782,6 +802,14 @@ typedef struct app_open_view {
     const void *view_model;
 } app_open_view;
 
+// An action of the top view withheld for a reason of its condition: `why` is the reason in the
+// app's words, the help of the disabled control. A shell compares `reason_id` with nothing.
+typedef struct app_withheld {
+    app_action_id action_id;
+    app_reason_id reason_id;
+    const char *why;
+} app_withheld;
+
 typedef struct app_shown {
     uint64_t revision;
     const app_open_view *stack;    // an entry for each open view, the top one last; never empty.
@@ -791,6 +819,8 @@ typedef struct app_shown {
     const app_form *form;          // the form of the top view, or NULL
     const app_action_id *actions;  // the available actions
     size_t actions_len;
+    const app_withheld *withheld;  // the actions withheld for a reason, none of them available
+    size_t withheld_len;
     const app_running *running;    // {id, op, has_task, task, has_effect, effect, mode, cancellable,
                                    // cancelling, doing, has_progress, progress} each, a call in
                                    // flight, the effect it waits for and its latest progress;
@@ -934,8 +964,9 @@ typedef enum app_view_id {
 } app_view_id;
 /* So for app_op_id (APP_OP_Op_Copy, …), app_effect_id (APP_EFFECT_Clipboard_Copy, …),
  * app_error_id (APP_ERROR_Sync_Conflict, …), app_action_id (APP_ACTION_notes_item_select, …),
- * app_form_id, app_notification_id, app_list_id, app_task_id and app_source_id
- * (APP_SOURCE_Notebook_Watch, …). A kind without ids is a uint32_t. */
+ * app_form_id, app_notification_id, app_list_id, app_task_id, app_source_id
+ * (APP_SOURCE_Notebook_Watch, …) and app_reason_id, a value for each reason of each condition
+ * (APP_REASON_canSync_signedOut, …). A kind without ids is a uint32_t. */
 typedef enum app_RenameNote_field {   /* the fields of the form, in the order of its type */
     APP_RenameNote_title = 0, …
 } app_RenameNote_field;
@@ -1063,12 +1094,16 @@ static inline const char *app_SortOrder_text(app_SortOrder value);  /* NULL for 
 - **Ids.** A function names a view, an operation, an effect, an action, a form, a notification
   kind, a list, a task and a source by its id: its index in the machine (ADR 0034). Each kind
   has a C enum of its own, `app_view_id`, `app_op_id`, `app_effect_id`, `app_error_id`,
-  `app_action_id`, `app_form_id`, `app_notification_id`, `app_list_id`, `app_task_id` and
-  `app_source_id`, and so do the enums of the machine's types. C++ refuses an id of another
+  `app_action_id`, `app_form_id`, `app_notification_id`, `app_list_id`, `app_task_id`,
+  `app_source_id` and `app_reason_id`, and so do the enums of the machine's types. A reason's id
+  is flat: its place among every reason of every condition, in their order (`M.reasonId`), with
+  a constant `APP_REASON_<condition>_<reason>`, and `app_reason_name` names it
+  `<condition>.<reason>`. C++ refuses an id of another
   kind, Swift imports each as a type of its own, and a C compiler warns on a mix. An id out of
   range refuses the message. Events carry ids too: the view of each entry of the stack and the actions of a
-  shown event, its form, and the operation, the effect and the task of a call in flight; and a
-  run its source. `app_<kind>_name(id)` names an id, for logging. A run's id is the runtime's,
+  shown event, the action and the reason of each of its `withheld`, its form, and the operation,
+  the effect and the task of a call in flight; and a run its source. `app_<kind>_name(id)`
+  names an id, for logging. A run's id is the runtime's,
   as a call's is, which `app_post`, `app_post_task` and `app_end_run` take.
   `app_send` names no view: the revision already refuses a message sent for another view stack,
   the action names the one type of its payload, and the runtime refuses a payload of another
@@ -1136,7 +1171,9 @@ static inline const char *app_SortOrder_text(app_SortOrder value);  /* NULL for 
   can't run into the character after it, as a hex escape can. A text with values in it is
   formatted by the app core and carried by a view model; the header has no template. What
   a call in flight is doing, and its progress, are in its entry in `running`, the same for
-  every view, so a busy overlay reads no view model.
+  every view, so a busy overlay reads no view model. Why an action is withheld is the `why`
+  of its entry in `withheld`, worded by the app core for the action; a shell words no reason
+  from its id.
 - **Memory.** An event, an effect and a run a callback is passed, and the window `app_slice`
   returns, are each one allocation with everything they point to, and belong to the shell
   until it gives them back with `app_release_event`, `app_release_effect`, `app_release_run`

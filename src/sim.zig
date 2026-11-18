@@ -49,7 +49,8 @@
 //! after its call left its step, a call of an
 //! operation ended, an error route taken, a task started, a notification
 //! sent, a change from outside that notified nothing, a form valid, a run of a
-//! source turned on and off, and a source with a type of request on twice. The
+//! source turned on and off, a source with a type of request on twice, and an
+//! action of a view withheld for a reason its condition can give there. The
 //! runtime's `probe` tells it the routes, the error routes and the calls that
 //! ended. The steps up to the message that first
 //! reached a point are its prefix; so are those up to the message after which
@@ -319,6 +320,11 @@ pub fn Simulation(comptime M: type) type {
             /// Two runs of the source were on at once. A source without a
             /// type of request has no such point: it is on at most once.
             source_twice: M.Source,
+            /// An action of the view was withheld for the reason while the
+            /// view was the top one. A view has one for each reason the
+            /// `when` of an action it accepts can give there
+            /// (`M.conditions.reasonsIn`).
+            reason: struct { view: M.View, reason: M.Reason },
 
             /// The point as a Zig literal, the way a test lists it.
             pub fn format(p: Point, w: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -353,6 +359,12 @@ pub fn Simulation(comptime M: type) type {
                     .source_on => |s| try w.print(".{{ .source_on = .{f} }}", .{id(s)}),
                     .source_off => |s| try w.print(".{{ .source_off = .{f} }}", .{id(s)}),
                     .source_twice => |s| try w.print(".{{ .source_twice = .{f} }}", .{id(s)}),
+                    .reason => |x| switch (x.reason) {
+                        inline else => |why, condition| try w.print(
+                            ".{{ .reason = .{{ .view = .{f}, .reason = .{{ .{f} = .{f} }} }} }}",
+                            .{ id(x.view), id(condition), id(why) },
+                        ),
+                    },
                 }
             }
 
@@ -380,6 +392,7 @@ pub fn Simulation(comptime M: type) type {
             source_on: usize,
             source_off: usize,
             source_twice: usize,
+            reason: [tables.views.len]usize,
             len: usize,
         };
 
@@ -492,6 +505,10 @@ pub fn Simulation(comptime M: type) type {
             at += tables.sources.len;
             l.source_twice = at;
             at += twice_count;
+            for (view_reasons, 0..) |given, i| {
+                l.reason[i] = at;
+                at += given.len;
+            }
             l.len = at;
             break :blk l;
         };
@@ -544,8 +561,42 @@ pub fn Simulation(comptime M: type) type {
                 out[layout.source_off + i] = .{ .source_off = @fromBackingInt(i) };
                 if (twice_places[i]) |k| out[layout.source_twice + k] = .{ .source_twice = @fromBackingInt(i) };
             }
+            for (view_reasons, 0..) |given, i| for (given, 0..) |id, k| {
+                out[layout.reason[i] + k] = .{ .reason = .{ .view = @fromBackingInt(i), .reason = M.reasons[id] } };
+            };
             break :blk out;
         };
+
+        /// For each view, the flat ids (`M.reasonId`) of the reasons the
+        /// `when` of an action it accepts can give there
+        /// (`M.conditions.reasonsIn`), each once, in their order.
+        const view_reasons: [tables.views.len][]const u32 = blk: {
+            @setEvalBranchQuota(10_000_000);
+            var out: [tables.views.len][]const u32 = @splat(&.{});
+            if (!M.has_reasons) break :blk out;
+            for (tables.views, &out, 0..) |v, *list, i| {
+                var given: [M.reasons.len]bool = @splat(false);
+                for (v.accepts) |info| {
+                    const source: ?M.View = if (info.source) |s| @fromBackingInt(s) else null;
+                    const reasons = M.conditions.reasonsIn(@fromBackingInt(i), source, info.place);
+                    for (reasons) |reason| given[M.reasonId(reason)] = true;
+                }
+                var ids: []const u32 = &.{};
+                for (given, 0..) |g, id| if (g) {
+                    ids = ids ++ .{@as(u32, id)};
+                };
+                list.* = ids;
+            }
+            break :blk out;
+        };
+
+        /// The place of the reason `reason` among the reasons of `view`, or null if the `when` of
+        /// no action of the view can give it there.
+        fn reasonPlace(view: M.View, reason: M.Reason) ?usize {
+            const id = M.reasonId(reason);
+            for (view_reasons[@backingInt(view)], 0..) |given, k| if (given == id) return k;
+            return null;
+        }
 
         fn errorOf(e: ?m.Index) ?M.Error {
             if (comptime error_count == 0) unreachable;
@@ -730,6 +781,10 @@ pub fn Simulation(comptime M: type) type {
                 .source_twice => |s| {
                     if (comptime !has_sources) unreachable;
                     return layout.source_twice + (twice_places[@backingInt(s)] orelse return null);
+                },
+                .reason => |x| {
+                    if (comptime !M.has_reasons) unreachable;
+                    return layout.reason[@backingInt(x.view)] + (reasonPlace(x.view, x.reason) orelse return null);
                 },
             }
         }
@@ -2367,6 +2422,9 @@ pub fn Simulation(comptime M: type) type {
                     sim.reach(.{ .view = open.view });
                 }
                 if (has_forms) if (shown.form) |form| if (form.valid) sim.reach(.{ .valid = form.form() });
+                if (M.has_reasons) for (shown.withheld) |w| {
+                    sim.reach(.{ .reason = .{ .view = shown.top().view, .reason = w.reason } });
+                };
             }
 
             fn liveState(sim: *Simulator) Rt.State {
@@ -2416,6 +2474,7 @@ pub fn Simulation(comptime M: type) type {
                     const to_main = do == .view and tables.views[do.view].kind == .main;
                     leaves = leaves or do == .back or do == .home or to_main;
                 }
+                if (M.has_reasons) try sim.withheldHolds(shown, problems);
                 if (shown.blocking()) |request| {
                     if (acts) try problems.add("actions are available while the machine waits for {t}", .{request.op});
                 } else if (shown.top().kind != .main and !leaves) {
@@ -2440,6 +2499,68 @@ pub fn Simulation(comptime M: type) type {
                         try problems.add("an effect is in flight that no executor holds: {t}", .{running.op});
                 }
                 if (has_operations) try sim.turns(problems);
+            }
+
+            /// `withheld` is exactly the actions of the top view whose
+            /// condition gives `.no` with a reason, each with that reason,
+            /// but those a call in flight keeps out; none of them is
+            /// offered, and each reason is one the condition can give in the
+            /// view (`M.conditions.reasonsIn`).
+            fn withheldHolds(sim: *Simulator, shown: *const Shown, problems: *Problems) Err!void {
+                const frame = sim.rt.top().?;
+                const cx = .{ .state = sim.rt.state(), .view = @as(?M.View, frame.view), .params = frame.params };
+                var matched: usize = 0;
+                for (viewOf(frame.view).accepts) |*info| {
+                    const action: M.Action = @fromBackingInt(@intCast(info.def.action));
+                    const source: ?M.View = if (info.source) |s| @fromBackingInt(s) else null;
+                    const want: ?M.Reason = switch (M.conditions.verdict(source, info.place, cx)) {
+                        .yes => null,
+                        .no => |why| if (keptOut(shown, info)) null else why,
+                    };
+                    const entry = for (shown.withheld) |*w| {
+                        if (w.action == action) break w;
+                    } else null;
+                    if (entry) |e| {
+                        matched += 1;
+                        if (contains(shown.actions, action)) try problems.add("{t} is offered and withheld", .{action});
+                        if (pointIndex(.{ .reason = .{ .view = frame.view, .reason = e.reason } }) == null)
+                            try problems.add("{t} is withheld for {s} in {t}, where its condition can't give it", .{
+                                action,
+                                reasonName(e.reason),
+                                frame.view,
+                            });
+                    }
+                    if (want) |r| {
+                        const said = if (entry) |e| reasonName(e.reason) else "nothing";
+                        if (entry == null or !typed.eql(entry.?.reason, r))
+                            try problems.add("{t} is withheld for {s}, but Shown.withheld says {s}", .{
+                                action,
+                                reasonName(r),
+                                said,
+                            });
+                    } else if (entry) |e| try problems.add(
+                        "{t} is in Shown.withheld for {s}, but its condition gives no reason, or a call keeps it out",
+                        .{ action, reasonName(e.reason) },
+                    );
+                }
+                if (matched != shown.withheld.len)
+                    try problems.add("Shown.withheld holds an action twice, or one {t} doesn't accept", .{frame.view});
+            }
+
+            /// Does a call in flight keep the action `info` of the top view
+            /// out? A blocking one keeps out all but quitting, a detached
+            /// one an action that could start another of either.
+            fn keptOut(shown: *const Shown, info: *const m.Accepted) bool {
+                for (shown.running) |r| switch (r.mode) {
+                    .blocking => return info.def.do != .quit,
+                    .detached => if (info.exclusive) return true,
+                    .concurrent => {},
+                };
+                return false;
+            }
+
+            fn reasonName(reason: M.Reason) []const u8 {
+                return M.reason_names[M.reasonId(reason)];
             }
 
             /// The writers of one subject run one at a time, in the order

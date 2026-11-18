@@ -1432,9 +1432,18 @@ test "the event structs are laid out as C lays them out" {
     try expectEqual(8 + 3 * word, @offsetOf(abi.Shown, "form"));
     try expectEqual(8 + 4 * word, @offsetOf(abi.Shown, "actions"));
     try expectEqual(8 + 5 * word, @offsetOf(abi.Shown, "actions_len"));
-    try expectEqual(8 + 6 * word, @offsetOf(abi.Shown, "running"));
-    try expectEqual(8 + 7 * word, @offsetOf(abi.Shown, "running_len"));
-    try expectEqual(8 + 8 * word, @sizeOf(abi.Shown));
+    try expectEqual(8 + 6 * word, @offsetOf(abi.Shown, "withheld"));
+    try expectEqual(8 + 7 * word, @offsetOf(abi.Shown, "withheld_len"));
+    try expectEqual(8 + 8 * word, @offsetOf(abi.Shown, "running"));
+    try expectEqual(8 + 9 * word, @offsetOf(abi.Shown, "running_len"));
+    try expectEqual(8 + 10 * word, @sizeOf(abi.Shown));
+    try expectEqual(
+        .{ 0, 4, 8, 8 + word },
+        .{
+            @offsetOf(abi.Withheld, "action_id"), @offsetOf(abi.Withheld, "reason_id"),
+            @offsetOf(abi.Withheld, "why"),       @sizeOf(abi.Withheld),
+        },
+    );
 
     try expectEqual(
         .{ 0, 4, 8, 8 + word, 8 + 2 * word },
@@ -1550,6 +1559,7 @@ test "a shown event as a struct: strings, arrays, and what can be absent" {
         },
         .@"error" = .{ .name = .@"Git.Failed", .cause = "exit 1" },
         .actions = &.{ .close, .save, .quit },
+        .withheld = &.{},
         .running = &.{
             inFlight(7, .@"Op.Save", .blocking, null, false, false, "Saving\u{2026}", null),
             inFlight(8, .@"Op.Bg", .concurrent, .Tick, true, true, "", null),
@@ -1626,6 +1636,7 @@ test "a shown event as a struct: strings, arrays, and what can be absent" {
         }},
         .@"error" = null,
         .actions = &.{},
+        .withheld = &.{},
         .running = &.{},
         .revision = 13,
         .form = null,
@@ -1685,6 +1696,7 @@ const sample_shown: Rt.Shown = .{
     .stack = &.{ sample_open, sample_open, sample_open },
     .@"error" = .{ .name = .@"Git.Failed", .cause = "because" },
     .actions = &.{ .save, .load },
+    .withheld = &.{},
     .running = &.{
         inFlight(1, .@"Op.Save", .blocking, .Tick, false, false, "Saving", null),
     },

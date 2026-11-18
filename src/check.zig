@@ -5,11 +5,14 @@
 //! compile error:
 //!
 //! 0. The conditions are declared once, each with a function in `holds` that
-//!    returns `bool` and takes a parameter per variable it reads, of the
-//!    variable's type or `?` of it, and each variable is one the machine has.
+//!    returns `bool`, or `def.Holds(why)` for one that names its reasons in an
+//!    exhaustive enum with a value, and takes a parameter per variable it
+//!    reads, of the variable's type or `?` of it, and each variable is one
+//!    the machine has.
 //! 1. The parts fit: names are defined once, an action has one payload type,
 //!    the conditions the machine names exist and read only what their place
-//!    has, as their functions take it there, the fields of a form may each be
+//!    has, as their functions take it there, one that names its reasons takes
+//!    as a `?T` a param the view of its action holds as one, the fields of a form may each be
 //!    left out, `then` follows an operation, a view can be left, a
 //!    `requires` leads to a view, what a call keeps is a struct whose every
 //!    field has a default, an operation lists only effects the machine has,
@@ -49,8 +52,8 @@ const step_answers = [_][]const u8{ "done", "fail" };
 /// null: the hooks `Runtime(M).App.of` needs. `state` always; `prepare` if an
 /// operation has a request type; `step` if the machine has effects;
 /// `viewModel` if a view has a view model type; `validate` if it has forms;
-/// `subject` if an operation has a subject; and `sources` if a source has a
-/// type of request. A reading hook
+/// `subject` if an operation has a subject; `sources` if a source has a
+/// type of request; and `whyNot` if a condition names its reasons. A reading hook
 /// (`reading_hooks`) whose first parameter is a pointer it can write through
 /// is refused too.
 pub fn appCore(comptime T: type, comptime M: type) ?[]const u8 {
@@ -70,6 +73,9 @@ pub fn appCore(comptime T: type, comptime M: type) ?[]const u8 {
     if (!@hasDecl(T, "sources")) for (M.definition.sources) |s| {
         if (s.request != null) return name ++ " has no `sources` hook for the requests of " ++ @tagName(s.name);
     };
+    if (!@hasDecl(T, "whyNot")) for (M.definition.conditions) |c| {
+        if (c.why != null) return name ++ " has no `whyNot` hook for the reasons of " ++ @tagName(c.name);
+    };
     for (reading_hooks) |hook| {
         if (!@hasDecl(T, hook)) continue;
         const info = @typeInfo(@TypeOf(@field(T, hook)));
@@ -87,7 +93,7 @@ pub fn appCore(comptime T: type, comptime M: type) ?[]const u8 {
 /// The hooks that only read the model. The runtime calls them on a
 /// `*const` app core, so they take `*const T` or `T` by value.
 const reading_hooks = [_][]const u8{
-    "state", "prepare", "viewModel", "validate", "doing", "slice", "subject", "sources",
+    "state", "prepare", "viewModel", "validate", "doing", "slice", "subject", "sources", "whyNot",
 };
 
 /// What keeps `uim.host.every` from running the source `name` of the
@@ -121,6 +127,13 @@ pub fn everySource(comptime d: def.Machine, comptime name: []const u8) ?[]const 
         });
     }
     return null;
+}
+
+/// Whether `R` is a union `def.Holds` makes: what the function of a
+/// condition that names its reasons returns.
+fn isHolds(comptime R: type) bool {
+    if (@typeInfo(R) != .@"union" or !@hasDecl(R, "Reason")) return false;
+    return @TypeOf(R.Reason) == type and R == def.Holds(R.Reason);
 }
 
 /// Whether every case of the tagged union `U` is `void`.
@@ -185,10 +198,18 @@ fn Checker(comptime compiled: Types) type {
                     .@"fn" => |info| info,
                     else => return say(at, "holds.{s} is a {s}, not a function", .{ name, @typeName(F) }),
                 };
-                if (info.return_type != bool) {
-                    const R = info.return_type orelse void;
-                    return say(at, "its function returns a {s}, not a bool", .{@typeName(R)});
-                }
+                const R = info.return_type orelse void;
+                if (cond.why) |Why| {
+                    if (reasonsProblem(Why)) |p| return say(at, "its reasons, {s}, {s}", .{ @typeName(Why), p });
+                    if (R != def.Holds(Why)) return say(
+                        at,
+                        "it names its reasons, so its function returns a uim.Holds({s}), not a {s}",
+                        .{ @typeName(Why), holdsName(R) },
+                    );
+                } else if (R != bool) return say(at, "its function returns a {s}, not a bool{s}", .{
+                    holdsName(R),
+                    if (isHolds(R)) "; a condition whose function says why names its reasons in `why`" else "",
+                });
                 if (info.param_types.len != cond.reads.len) return say(
                     at,
                     "it reads {d} variable{s}, but its function takes {d} parameter{s}",
@@ -233,6 +254,24 @@ fn Checker(comptime compiled: Types) type {
                 nameOf(V),
                 nameOf(T),
             });
+        }
+
+        /// What is wrong with `Why` as the reasons of a condition, or null:
+        /// they are an exhaustive enum with a value.
+        fn reasonsProblem(comptime Why: type) ?[]const u8 {
+            const e = switch (@typeInfo(Why)) {
+                .@"enum" => |e| e,
+                else => return "are not an enum",
+            };
+            if (e.mode != .exhaustive) return "are not an exhaustive enum: every way it fails is a value";
+            if (e.field_names.len == 0) return "have no value: a condition that can fail fails for a reason";
+            return null;
+        }
+
+        /// The name of a return type in a message: `uim.Holds(Why)` for a
+        /// union `def.Holds` makes.
+        fn holdsName(comptime R: type) []const u8 {
+            return if (isHolds(R)) "uim.Holds(" ++ @typeName(R.Reason) ++ ")" else @typeName(R);
         }
 
         /// The variable `r` in a message.
@@ -324,6 +363,14 @@ fn Checker(comptime compiled: Types) type {
                 if (unique(at ++ ".lists", v.lists)) |p| return p;
                 const view_params: ?type = v.params orelse void;
                 if (c.actions(at, v.actions, v.form != null, view_params)) |p| return p;
+                if (v.global) for (d.global) |a| {
+                    const name = a.when orelse continue;
+                    const cond = for (d.conditions) |cond| {
+                        if (std.mem.eql(u8, @tagName(cond.name), @tagName(name))) break cond;
+                    } else continue;
+                    const here = "global.actions." ++ @tagName(a.name) ++ " in " ++ at;
+                    if (c.nullParam(here, cond, view_params.?)) |p| return p;
+                };
                 if (v.requires) |r| {
                     if (c.condition(at ++ ".requires", r.holds, .requires, view_params)) |p| return p;
                     const leads_to_view = r.otherwise.where == .name and !r.otherwise.replaces and
@@ -566,6 +613,35 @@ fn Checker(comptime compiled: Types) type {
                     "the condition \"{s}\" reads the view, a ?View in a route, where no view may be open yet, " ++
                         "but its function takes a {s}",
                     .{ n, nameOf(T) },
+                );
+            }
+            if (place == .own) return c.nullParam(at, cond, Params.?);
+            return null;
+        }
+
+        /// The problem of the condition `cond`, which stands at `at` in an
+        /// action of a view whose params are `Params`, if it names its
+        /// reasons and takes as a `T` a param the view holds as a `?T`: the
+        /// function is not called for a null one, so no reason would say
+        /// why the action is not offered.
+        fn nullParam(
+            comptime c: Self,
+            comptime at: []const u8,
+            comptime cond: def.Condition,
+            comptime Params: type,
+        ) ?[]const u8 {
+            if (cond.why == null or Params == void) return null;
+            const types_of = @typeInfo(@TypeOf(@field(c.d.holds, @tagName(cond.name)))).@"fn".param_types;
+            for (cond.reads, types_of) |r, P| {
+                if (r.of != .param or !@hasField(Params, @tagName(r.name.?))) continue;
+                const V = @FieldType(Params, @tagName(r.name.?));
+                const T = P orelse continue;
+                if (@typeInfo(V) != .optional or @typeInfo(T) == .optional) continue;
+                return say(
+                    at,
+                    "the condition \"{s}\" names its reasons, but its function takes the param {s} as a {s}, " ++
+                        "which is not called while the param is null here: it takes a {s}",
+                    .{ @tagName(cond.name), @tagName(r.name.?), nameOf(T), nameOf(V) },
                 );
             }
             return null;

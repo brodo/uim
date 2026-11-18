@@ -1,7 +1,7 @@
 //! Writes the C header of the ABI that `abi.exportAll` exports for a
 //! compiled machine: the functions, the event structs, an id type with a
 //! constant for every view, operation, effect, error, action, form,
-//! notification kind, list, task and source, an enum of the fields of each form, a
+//! notification kind, list, task, source and reason of a condition, an enum of the fields of each form, a
 //! struct for every type a value of the ABI has, and typed `static inline`
 //! functions over the exported ones: one that reads each value of an event,
 //! an effect or a window as its struct, one per type of a view model and per
@@ -86,6 +86,11 @@ pub fn write(comptime M: type, prefix: []const u8, w: *Writer) Writer.Error!void
     try h.ids("list", "The lists: `list` of $p_slice and of $p_window.", lists);
     try h.ids("task", "The tasks: `task` of $p_running and of $p_post_task.", comptime plain(compile.namesOf(d.tasks)));
     try h.ids("source", "The sources: `source_id` of $p_run.", comptime sourceNotes(M));
+    try h.ids(
+        "reason",
+        "The reasons an action is withheld for, each of its condition: `reason_id` of $p_withheld.",
+        comptime plain(M.reason_names),
+    );
 
     // ---- the texts ----
 
@@ -274,7 +279,8 @@ const intro =
     \\ *
     \\ * A function names a view, an operation, an effect, an action, a form, a
     \\ * notification kind, a list, a task and a source by its id, and so does
-    \\ * an event. $p_<kind>_name(id) names an id, for logging.
+    \\ * an event, which names each reason an action is withheld for by an id
+    \\ * too. $p_<kind>_name(id) names an id, for logging.
     \\ *
     \\ * A source of the shell's is one the core runs no runner of: the shell
     \\ * hears of each run of it turned on and off, and posts what it notifies
@@ -655,7 +661,7 @@ fn stringLiteral(text: []const u8, w: *Writer) Writer.Error!void {
 
 /// The kinds of ids, as they are called in the header.
 const id_kinds = [_][]const u8{
-    "view", "op", "effect", "error", "action", "form", "notification", "list", "task", "source",
+    "view", "op", "effect", "error", "action", "form", "notification", "list", "task", "source", "reason",
 };
 
 fn namesOfKind(comptime M: type, comptime kind: []const u8) []const []const u8 {
@@ -670,6 +676,7 @@ fn namesOfKind(comptime M: type, comptime kind: []const u8) []const []const u8 {
     if (std.mem.eql(u8, kind, "list")) return compile.tagNames(M.List);
     if (std.mem.eql(u8, kind, "task")) return compile.namesOf(d.tasks);
     if (std.mem.eql(u8, kind, "source")) return compile.namesOf(d.sources);
+    if (std.mem.eql(u8, kind, "reason")) return M.reason_names;
     unreachable;
 }
 
@@ -1135,13 +1142,26 @@ const fixed_types =
     \\    const void *view_model;
     \\} $p_open_view;
     \\
+    \\/* An action of the top view that is not offered, for a reason of the
+    \\ * condition of its `when`: `why` is the reason in the app's words, which
+    \\ * a shell shows as the help of the disabled control. A shell compares
+    \\ * `reason_id` with nothing; $p_reason_name names it, for logging. */
+    \\typedef struct $p_withheld {
+    \\    $p_action_id action_id;
+    \\    $p_reason_id reason_id;
+    \\    const char *why;
+    \\} $p_withheld;
+    \\
     \\/* A view opened or closed, was shown again, or the data of an open view
     \\ * changed. `stack` holds an entry for each open view, the bottom one
     \\ * first and the top one last, and is never empty: draw each from its
     \\ * entry ($p_top gives the top one, $p_shown_<View> and $p_shown_as_<Type>
     \\ * read a view model wherever it is in the stack), enable exactly
-    \\ * `actions`, those of the top view and the global ones, and pass
-    \\ * `revision` back with each message. */
+    \\ * `actions`, those of the top view and the global ones, say why each of
+    \\ * `withheld` is not, and pass `revision` back with each message. An
+    \\ * action in neither is not offered, and nothing says why: a call in
+    \\ * flight keeps it out, its form is not valid, or its condition names no
+    \\ * reasons or can't hold in the view. */
     \\typedef struct $p_shown {
     \\    uint64_t revision;
     \\    const $p_open_view *stack; /* the open views, the top one last */
@@ -1150,6 +1170,8 @@ const fixed_types =
     \\    const $p_form *form; /* the form of the top view, or NULL */
     \\    const $p_action_id *actions; /* the available actions */
     \\    size_t actions_len;
+    \\    const $p_withheld *withheld; /* the actions withheld for a reason, each with its words */
+    \\    size_t withheld_len;
     \\    const $p_running *running; /* the calls in flight; $p_blocking finds the one the machine waits for */
     \\    size_t running_len;
     \\} $p_shown;
@@ -1387,7 +1409,7 @@ const fixed_names = [_][]const u8{
     "core",     "event_type", "kind",      "mode",            "error_info", "running",   "shown",
     "message",  "rejected",   "failed",    "failed_reason",   "event",      "op_error",  "outcome",
     "event_fn", "effect_fn",  "window",    "rejected_reason", "form",       "effect",    "line_fn",
-    "run",      "run_fn",     "open_view", "blocking",        "top",        "find_view",
+    "run",      "run_fn",     "open_view", "blocking",        "top",        "find_view", "withheld",
 } ++ abi.function_names;
 
 const fixed_constants = [_][]const u8{

@@ -9,8 +9,9 @@ The UI machine library. It needs Zig 0.17.1 and has no dependencies.
 
 The API of each part is described at the top of its file and on its declarations:
 
-- `src/def.zig`: A machine as its author writes it (`uim.Machine`), its sources among it, and
-  an interval (`uim.Every`), the request of a source that `uim.host.every` runs
+- `src/def.zig`: A machine as its author writes it (`uim.Machine`), its sources among it, an
+  interval (`uim.Every`), the request of a source that `uim.host.every` runs, and what the
+  function of a condition that names its reasons returns (`uim.Holds(Why)`)
 - `src/compile.zig`: `Compiled(machine)`, the enums, unions and tables the rest runs a machine
   on, the type of each case (`M.RequestOf(effect)`, `M.OpRequestOf(op)`, `M.ViewModelOf(view)`,
   …), the types of a step of an operation, built from the effects it lists (`M.Last(op)`,
@@ -20,7 +21,9 @@ The API of each part is described at the top of its file and on its declarations
   view (`M.formOf(view)`), the fields of a form as an enum (`M.FieldOf(form)`) and the label of
   each (`M.labelOf(form, field)`), the conditions and the variables each reads, with their
   types (`M.Condition`, `M.Variable`, `M.ValueOf(variable)`, `M.conditions.reads(condition)`),
-  the request of a source (`M.SourceRequestOf(source)`) and the source of a kind or a task
+  the reasons of the conditions that name them (`M.Reason`, `M.ReasonOf(condition)`), each with
+  a flat id (`M.reasonId(reason)`), and those the `when` of an action can give in a view
+  (`M.conditions.reasonsIn`), the request of a source (`M.SourceRequestOf(source)`) and the source of a kind or a task
   (`M.sourceOfKind(kind)`, `M.sourceOfTask(task)`), the machine's texts (`M.texts`) and its
   digest (`M.digest`)
 - `src/digest.zig`: The digest of a compiled machine, a hash of its names, types and tables made
@@ -41,7 +44,8 @@ The API of each part is described at the top of its file and on its declarations
   view, list or form it is for, the hooks that only read on a `*const` app core, and what
   `validate` says of a form (`Checked(form)`), whose fields are each valid, quiet or in error
   (`FieldState`), and the `Shown` event, with an entry for each open view (`OpenView`), each
-  with the view model the app core built for it with that event
+  with the view model the app core built for it with that event, and the actions withheld for
+  a reason of their condition (`Withheld`), each with the words of the app core's `whyNot`
 - `src/typed.zig`: Copying, comparing, hashing and picking values of a machine's types
 - `src/form_store.zig`: `FormStore(M)`, the values of a machine's forms as an app core holds
   them, each form opened with the params of its view
@@ -61,7 +65,8 @@ The API of each part is described at the top of its file and on its declarations
 - `src/header.zig`, `src/gen_main.zig`: `uim-gen`, which writes the C header of a machine's ABI,
   with its typed inline functions, which read a view model of a shown event by its view or its
   type wherever the view is in the stack, or of one open view, its texts as string constants, the text of each case of
-  an enum or a union that has one and the label of each field of a form that has them
+  an enum or a union that has one, the label of each field of a form that has them, and an id
+  for each reason of each condition
 - `src/sim.zig`: `Simulation(M)`, the simulator, and `World.of(&impl)` for what a project
   tells it: its executor, which answers effects, typed per effect, the data of the errors an
   executor fails with, the values a user could pick where they go, changes from outside, with
@@ -69,7 +74,8 @@ The API of each part is described at the top of its file and on its declarations
   and its invariants, which see the view model of every open view. A world
   that behaves at random is told its seed when a session starts. The time is the world's: it
   says what a run of an interval posts whose kind carries a `uim.Instant`. It reports now and
-  then for a step a call has left, which must be refused as stale. It runs
+  then for a step a call has left, which must be refused as stale. It holds the actions a shown
+  event withholds to their conditions, and counts each reason a view can give as a point. It runs
   random sessions (`simulate`) and explorations (`explore`), which replay the prefix of a
   point of the machine and go on from there, and return the points they did not reach
 - `src/message_log.zig`: `MessageLog(M)`, the messages of a session recorded through the

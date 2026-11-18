@@ -166,6 +166,7 @@ fn shownWith(stack: *[2]Rt.OpenView, path: []const u8) Rt.Shown {
         .stack = stack,
         .@"error" = null,
         .actions = &.{.close},
+        .withheld = &.{},
         .running = &.{},
         .revision = 2,
         .form = .{ .valid = false, .edits = 3, .refused = 1, .checked = .{ .Rename = .{
@@ -236,6 +237,7 @@ test "the typed functions read the view model of an event by its type, whichever
             .@"error" = null,
             .form = null,
             .actions = &.{.close},
+            .withheld = &.{},
             .running = &.{},
             .revision = 3,
         },
@@ -249,6 +251,7 @@ test "the typed functions read the view model of an event by its type, whichever
             .@"error" = null,
             .form = null,
             .actions = &.{.close},
+            .withheld = &.{},
             .running = &.{},
             .revision = 4,
         },
@@ -408,14 +411,16 @@ test "the header lays out every struct as Zig does" {
     try expectEqual(16, declared);
     try expectSameLayout(abi.Event, h.t_event);
     try expectSameLayout(abi.Shown, h.t_shown);
+    try expectSameLayout(abi.Withheld, h.t_withheld);
     try expectSameLayout(abi.OpenView, h.t_open_view);
     try expectSameLayout(abi.Form, h.t_form);
     try expectSameLayout(abi.Effect, h.t_effect);
     try expectSameLayout(abi.Window, h.t_window);
     // An id and an enum are C enums as wide as the uint32_t the core writes.
     const ids = .{
-        h.t_view_id, h.t_op_id,   h.t_effect_id, h.t_error_id, h.t_action_id,
-        h.t_form_id, h.t_list_id, h.t_Speed,     h.t_kind,     h.t_Shape_tag,
+        h.t_view_id,   h.t_op_id,   h.t_effect_id, h.t_error_id, h.t_action_id,
+        h.t_form_id,   h.t_list_id, h.t_Speed,     h.t_kind,     h.t_Shape_tag,
+        h.t_reason_id,
     };
     inline for (ids) |id| try expectEqual(4, @sizeOf(id));
     try expectSameLayout(abi.ErrorInfo, h.t_error_info);
@@ -443,6 +448,47 @@ test "the header numbers actions, forms, notification kinds and lists as the mac
     try expectEqual(@backingInt(g.NotificationKind.moved), h.T_NOTIFICATION_moved);
     try expectEqual(@backingInt(g.NotificationKind.linked), h.T_NOTIFICATION_linked);
     try expectEqual(@backingInt(g.List.items), h.T_LIST_items);
+    // A reason has one id among those of every condition, in their order, and a name for a log.
+    try expectEqual(.{ 0, 1, 2 }, .{
+        h.T_REASON_canCount_locked,
+        h.T_REASON_canCount_empty,
+        h.T_REASON_canCopy_locked,
+    });
+    try expectEqual(g.reasonId(g.reasonOf(.canCopy, .locked)), h.T_REASON_canCopy_locked);
+    try expectEqualStrings("canCopy.locked", std.mem.span(h.t_reason_name(h.T_REASON_canCopy_locked)));
+    try expectEqual(null, h.t_reason_name(3));
+}
+
+test "a shown event carries the actions withheld for a reason, each with its ids and its words" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    var core: Core = .{ .arena = arena_state.allocator(), .forms = .init(std.testing.allocator), .lock = .locked };
+    defer core.forms.deinit();
+    const rt = Rt.create(std.testing.allocator, .of(&core));
+    defer rt.destroy();
+    var ev = rt.start();
+    var event: *const h.t_event = @ptrCast(try abi.writeEvent(g, std.testing.allocator, ev));
+    // In the order of the actions of Home: copy, then count, each for the lock.
+    var shown: *const h.t_shown = event.shown;
+    try expectEqual(2, shown.withheld_len);
+    try expectEqual(@as(c_uint, h.T_ACTION_copy), shown.withheld[0].action_id);
+    try expectEqual(@as(c_uint, h.T_REASON_canCopy_locked), shown.withheld[0].reason_id);
+    try expectEqualStrings("Locked: nothing to copy", std.mem.span(shown.withheld[0].why));
+    try expectEqual(@as(c_uint, h.T_ACTION_count), shown.withheld[1].action_id);
+    try expectEqual(@as(c_uint, h.T_REASON_canCount_locked), shown.withheld[1].reason_id);
+    try expectEqualStrings("Locked: nothing to count", std.mem.span(shown.withheld[1].why));
+    for (shown.actions[0..shown.actions_len]) |action|
+        try expect(action != h.T_ACTION_copy and action != h.T_ACTION_count);
+    abi.releaseEvent(@ptrCast(event));
+
+    core.lock = .empty;
+    ev = rt.refresh();
+    event = @ptrCast(try abi.writeEvent(g, std.testing.allocator, ev));
+    defer abi.releaseEvent(@ptrCast(event));
+    shown = event.shown;
+    try expectEqual(1, shown.withheld_len);
+    try expectEqual(@as(c_uint, h.T_REASON_canCount_empty), shown.withheld[0].reason_id);
+    try expectEqualStrings("Empty: nothing to count", std.mem.span(shown.withheld[0].why));
 }
 
 test "the header has the machine's texts and the text of each case of an enum that has one" {
@@ -573,9 +619,30 @@ const Core = struct {
     last: ?[]const u8 = null,
     /// The fields of the form Rename while its view is open, as the edits left them.
     forms: uim.FormStore(g),
+    /// What keeps `count` and `copy` from being offered.
+    lock: t.Lock = .open,
 
-    pub fn state(_: *const Core, _: Allocator, _: []const Rt.Running) t.State {
-        return .{};
+    pub fn state(c: *const Core, _: Allocator, _: []const Rt.Running) t.State {
+        return .{ .lock = c.lock };
+    }
+
+    /// Why `count` or `copy` is withheld, in the words of each.
+    pub fn whyNot(
+        _: *const Core,
+        _: Allocator,
+        comptime condition: g.Condition,
+        reason: g.ReasonOf(condition),
+        action: g.Action,
+    ) []const u8 {
+        return switch (condition) {
+            .canCount => switch (reason) {
+                .locked => "Locked: nothing to count",
+                .empty => "Empty: nothing to count",
+            },
+            .canCopy => switch (reason) {
+                .locked => if (action == .copy) "Locked: nothing to copy" else "Locked",
+            },
+        };
     }
 
     /// Keeps `x` as text, or nothing for a value without a type.

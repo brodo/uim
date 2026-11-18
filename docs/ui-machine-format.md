@@ -49,8 +49,8 @@ pub const M = uim.Compiled(machine);
   operation that loads app state
 - `state` (required): The type of the live state the core publishes, a struct (section 7)
 - `views` (required): The screens, dialogs, foldouts, popovers and menus (section 3)
-- `conditions` (optional): The conditions the machine names, each with the variables it reads
-  (section 6)
+- `conditions` (optional): The conditions the machine names, each with the variables it reads,
+  and the reasons it fails for where it names them (section 6)
 - `holds` (optional): The namespace of the conditions' functions, one per condition, under its
   name (section 6)
 - `operations` (optional): Work done by the core, in steps (section 5)
@@ -278,7 +278,8 @@ dialog's form, which opens with the params of its view (section 7).
 - `do`: Required. The target to go to
 - `when`: The name of a condition (section 6). The action is **available** only while it holds.
   It may read the live state, the top view and the top view's params. Where it can't hold, as
-  where it reads a param the view doesn't hold, the action is never available
+  where it reads a param the view doesn't hold, the action is never available. Where a
+  condition with reasons gives `.no`, the action is withheld for the reason (below)
 - `valid_form`: `true` means the action submits the form of this view and needs it to be
   valid: every field is (section 8)
 - `payload`: The type of the action's payload, a struct. Without `payload`, the action takes no
@@ -300,9 +301,21 @@ available if four things hold:
 Availability never depends on the payload. Shells grey out unavailable actions using the same
 check, `Runtime.is_available(action)`, or read `actions` from the `Shown` event.
 
+**Withheld for a reason.** An action of the top view, its own or a global one the view accepts,
+whose `when` names a condition with reasons (section 6) that gives `.no` is *withheld*: the
+`Shown` event lists it in `withheld` with the reason and `why`, the reason in the app's words,
+which the app core's `whyNot` hook says for the action. A shell shows `why` as the help of the
+disabled control. No action is both available and withheld
+([ADR 0178](../../docs/adr/0178-an-action-that-is-not-offered-says-why-by-a-reason-of-its-condition.md)).
+Every other action that is not available is in neither list, and nothing says why: one whose
+condition names no reasons, or can't hold in the view; one a call in flight keeps out, which
+`running` says, whatever its condition gives; and a submit whose form is not valid while its
+condition holds, whose fields' errors and hints say why.
+
 **Sending** an action, `send(action, payload)`, works like this:
 1. The action is rejected, and nothing happens, if it isn't available or the payload isn't a
-   value of its type. The result is a `Rejected` event that gives the reason (section 10). A
+   value of its type. The result is a `Rejected` event that gives the reason (section 10); for
+   a withheld action, `not_available` with a detail that names the condition and the reason. A
    submit that is not available only because its form is not valid is not rejected: the form
    refuses it, and the top view is shown again (section 8). In
    the Zig library a payload of the wrong type doesn't compile: `send` takes the action at
@@ -702,7 +715,7 @@ runtime's own and not one of `other_errors`.
 A condition says whether something holds. The machine declares each in `conditions`, with the
 **variables** it reads, and names it where it stands. Its function is the public function of
 its name in the namespace `holds`; it takes exactly those variables, in their order, and
-returns `bool`
+returns `bool`, or `uim.Holds(Why)` for one that names its reasons (below)
 ([ADR 0077](../../docs/adr/0077-a-condition-names-the-variables-it-reads.md)):
 
 ```zig
@@ -776,14 +789,51 @@ function of `M`'s types would be a value made of itself.
   type, a path the state doesn't have, a param no view, operation or payload declares, and a
   condition that reads what its place doesn't have are compile errors (section 9).
 
+**A condition may name its reasons**: `why`, an exhaustive enum of the ways it fails. Its
+function then returns `uim.Holds(Why)`, `.yes` or `.no` with a reason, in place of a `bool`
+([ADR 0178](../../docs/adr/0178-an-action-that-is-not-offered-says-why-by-a-reason-of-its-condition.md)):
+
+```zig
+.{ .name = .canSync, .reads = &.{ .state(.@"account.signedIn"), .state(.@"sync.status") }, .why = SyncWithheld },
+
+pub const SyncWithheld = enum { signedOut, syncing };
+
+pub fn canSync(signed: bool, status: SyncStatus) uim.Holds(SyncWithheld) {
+    if (!signed) return .{ .no = .signedOut };
+    if (status == .busy) return .{ .no = .syncing };
+    return .yes;
+}
+```
+
+- **Each way it fails names its reason:** `.no` has no value without one.
+- **An action whose `when` gives `.no` is withheld** for the reason (section 3.1), with the
+  words of the app core's `whyNot` hook. Where it can't hold, as where it reads a param the view
+  doesn't hold, or a param it takes as a `T` is null, it gives no reason, and the action is not
+  withheld but absent.
+- **The rest of the machine reads it as one that holds or not:** a `requires`, a case of a
+  route, a task and a source take `.no` as false.
+- **Its reasons in a view are known at compile time**, where the view is: it is tried there as
+  above, and the reasons the values give, where one of them holds, are its reasons in the view
+  (`M.conditions.reasonsIn`). One that is not tried, as one that reads a string or the live
+  state, can give each reason in the view. A reason it gives in no view where an action's
+  `when` names it, and a condition with reasons that no action's `when` names, are compile
+  errors; so is a param a view holds as a `?T` that its function takes as a `T`, since the
+  function is not called for a null one and no reason would say why.
+- **The compiled machine types them:** `M.Reason` is a union with a case for each condition
+  that names its reasons, holding its enum, `M.ReasonOf(condition)`, and `M.reasonOf(condition,
+  why)` makes one. Each reason also has a flat id, its place among every reason of every
+  condition (`M.reason_names`, `M.reasons`, `M.reasonId(reason)`), which the C ABI carries.
+
 **What the compiled machine says of them.** `M.Condition` is the enum of the conditions and
 `M.Variable` that of every variable a condition reads, named `state.a.b`, `param.name`, `view`
 and so on; `M.ValueOf(variable)` is the type of its value. `M.conditions.reads(condition)` lists
 the variables of a condition in their order; `whenOf(view, action)`, `requiresOf(view)`,
 `caseOf(route, case)`, `taskWhenOf(task)` and `sourceWhenOf(source)` name the condition that
 stands where; `canHold(view,
-source, place)` says whether the `when` of an action can hold in a view; and `valueOf(variable,
-state)` reads a variable of the state from a live state.
+source, place)` says whether the `when` of an action can hold in a view, and `reasonsIn(view,
+source, place)` which reasons it can give there; `verdict(view, action, cx)` says what the
+`when` of an action gives, `.yes` or `.no` with its reason, null for none; and
+`valueOf(variable, state)` reads a variable of the state from a live state.
 
 ## 7. Live state
 
@@ -1002,6 +1052,9 @@ such as `views.Home.actions.open: reaches Item without its required params: id`:
   path the state doesn't have, or a param no view, operation or payload declares (section 6),
   such as `conditions.idle: it reads the state sync.status, a Status, but its function takes a
   bool there`.
+- A condition's `why` is not an exhaustive enum with a value; its function returns something
+  else than `uim.Holds(Why)` of it, or `uim.Holds` without `why`; in the `when` of an action, it
+  takes as a `T` a param the view holds as a `?T` (section 6).
 - A condition reads what its place doesn't have: the context, the payload or the error outside
   a route, a param or the params in a task, the params in a route; or, in a route, takes the
   view as a `View`; or, in the `when` of a view's own action or its `requires`, the params as
@@ -1052,9 +1105,14 @@ such as `views.Home.actions.open: reaches Item without its required params: id`:
   `forms.Note.label: of body: the label is empty; a form that declares labels labels every
   field`.
 
+- A condition with reasons gives one of them for no value of what it reads in any view where
+  an action's `when` names it and can hold, or no action's `when` names it (section 6), such as
+  `conditions.canSync: it gives the reason syncing for no value of what it reads, in any view
+  where an action's `when` names it and can hold`.
+
 The declarations of the conditions are checked first. Reachability is only checked on a machine
 without the problems before it, detached operations after that, params after that, then texts,
-and labels last.
+then labels, and the reasons last.
 
 The C ABI (`uim.abi.Abi`) and the header (`uim-gen`) check one thing more: every type that
 crosses has a C layout (section 1.2). A type without one is a compile error that names where it
@@ -1082,7 +1140,8 @@ carries nothing or a uim.Instant, but tick carries a Count`.
 
 `App.of` checks the app core against the machine (`uim.check.appCore`): it has the hooks the
 machine needs, such as `step` for a machine with effects, `prepare` for one whose operations
-have a request type and `sources` for one with a source with a type of request. One without is
+have a request type, `sources` for one with a source with a type of request and `whyNot` for
+one with a condition that names its reasons. One without is
 a compile error that names the hook, such as
 ``App has no `step` hook for the machine's effects``. A reading hook (section 10) takes
 `*const T` or `T` by value; one whose first parameter is a pointer it can write through is a
@@ -1093,12 +1152,14 @@ compile error that names the hook and what it must take, such as
 
 These are the events the runtime produces, in the reference runtime's names:
 
-- `Shown(stack, error, form, actions, running, revision)`:
+- `Shown(stack, error, form, actions, withheld, running, revision)`:
   A view opened or closed, was shown again, or the data of an open view changed. `stack` has
   an entry for each open view, the bottom one first and the top one last, never empty: its
   view, its kind, its params and its view model (section 3.4). Render each from its entry and
   `form` (section 8), and enable exactly `actions`: the form and the actions are the top
-  view's, and the global ones. `top()` is the last entry, `find(view)` and `modelOf(view)`
+  view's, and the global ones. `withheld` are the actions of the top view not available for a
+  reason of their condition, each with its reason and `why`, its words (section 3.1); none of
+  them is in `actions`. `top()` is the last entry, `find(view)` and `modelOf(view)`
   find a view's entry wherever it is in the stack. `revision` changes whenever the view
   stack changes. `running` lists every call in flight with its `mode`, `cancellable`,
   `cancelling`, its subject, the effect it waits for (none while it waits for a call of its
@@ -1120,8 +1181,9 @@ These are the events the runtime produces, in the reference runtime's names:
   - `busy`: the machine waits for a call that keeps the action out (section 5.1), or no view
     is open yet
   - `no_such_action`: the top view has no such action
-  - `not_available`: the `when` of the action or the task doesn't hold; from a host, also a
-    shell's `resolve` or `progress` of an effect an executor runs
+  - `not_available`: the `when` of the action or the task doesn't hold, and for a withheld
+    action `detail` names the condition and the reason; from a host, also a shell's `resolve`
+    or `progress` of an effect an executor runs
   - `wrong_payload`: the payload is not a value of the action's type, or the progress data is
     not that of the effect in flight
   - `no_form`: no open view has the form of the edit
@@ -1171,7 +1233,8 @@ of a notification an interval posts (section 7.3).
   itself, with its error or none.
 - `runs()` lists the runs that are on.
 - `refresh()` shows the open views again.
-- `available_actions()` and `is_available(action)` report what can be done in the top view.
+- `available_actions()` and `is_available(action)` report what can be done in the top view, and
+  `withheld()` the actions withheld there for a reason, with their words, as `Shown` lists them.
 - `start_task(name)` starts a background task no source starts.
 - `progress(request_id, step, data)` reports progress for the effect at `step` of a call, the
   step it waits at. Data of another effect is refused (section 5).
@@ -1276,11 +1339,16 @@ Calls and steps:
   "Uploading…": `call.step` is its step, `call.effect` its effect. The runtime asks it once for
   each call when it builds a `Shown` event, and the call's entry in the event carries the text
   as `doing`. The hook is optional: without it the text is empty.
+- `why_not(condition, reason, action)` says why an action of the top view is withheld, in the
+  app's words for that action: the reason is a value of the condition's enum, which the hook
+  switches over, so a reason without words doesn't compile. The runtime asks it once for each
+  entry of `withheld` when it builds a `Shown` event. A machine with a condition that names its
+  reasons needs it; the library holds no words.
 - The live state is built once per message, and again after a hook that can change the model
   (`step`, `apply_error`, `on_progress`, `edit`, `on_refused`, `on_open`, `on_close`,
   `on_external`, `on_source_ended`) or when
   the calls in flight change; so is the form of the top view.
-  The reading hooks, `state`, `prepare`, `view_model`, `validate`, `doing`, `slice`,
+  The reading hooks, `state`, `prepare`, `view_model`, `validate`, `doing`, `why_not`, `slice`,
   `subject` and `sources`, change nothing: the runtime calls them on a read-only app core, and what one
   allocates comes from the arena it is handed. What is worth keeping is kept by a hook that
   changes the model ([ADR 0062](../../docs/adr/0062-a-hook-that-only-reads-gets-a-const-app-core.md)).

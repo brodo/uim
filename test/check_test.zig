@@ -316,6 +316,139 @@ test "a condition reads only what its place has" {
     );
 }
 
+/// The reasons of the conditions below.
+const Why = enum { off, gone };
+const Other = enum { off };
+const Open = enum(u8) { off, _ };
+const NoWhy = enum {};
+
+/// Functions of conditions that name their reasons, each of another form.
+const reasoned = struct {
+    pub fn ok(value: bool) uim.Holds(Why) {
+        return if (value) .yes else .{ .no = .off };
+    }
+    /// Gives `gone` for no value.
+    pub fn some(value: bool) uim.Holds(Why) {
+        return if (value) .yes else .{ .no = .off };
+    }
+    pub fn other(value: bool) uim.Holds(Other) {
+        return if (value) .yes else .{ .no = .off };
+    }
+    pub fn plain(value: bool) bool {
+        return value;
+    }
+    pub fn path(p: []const u8) uim.Holds(Why) {
+        return if (p.len != 0) .yes else .{ .no = .off };
+    }
+    pub fn maybePath(p: ?[]const u8) uim.Holds(Why) {
+        return if (p == null) .{ .no = .gone } else if (p.?.len == 0) .{ .no = .off } else .yes;
+    }
+    pub fn view(v: anytype) uim.Holds(Why) {
+        _ = v;
+        return .yes;
+    }
+};
+
+test "a condition that names its reasons returns them in a uim.Holds, and an action is withheld for each" {
+    const go: Action = comptime .{ .name = .go, .do = .stay, .when = .ok };
+    const base = comptime machineOf(&.{home(&.{go})}, &.{});
+    const reads_ok: []const uim.def.Read = &.{.state(.ok)};
+    const other: Action = comptime .{ .name = .go, .do = .stay, .when = .other };
+    const reads_other: uim.def.Condition = .{ .name = .other, .reads = &.{.state(.ok)}, .why = Other };
+    try expectFine(withCondition(machineOf(&.{home(&.{other})}, &.{}), reads_other, reasoned));
+    // Its reasons are an exhaustive enum with a value.
+    try expectProblem(
+        withCondition(base, .{ .name = .ok, .reads = reads_ok, .why = State }, reasoned),
+        "conditions.ok: its reasons, check_test.State, are not an enum",
+    );
+    try expectProblem(
+        withCondition(base, .{ .name = .ok, .reads = reads_ok, .why = Open }, reasoned),
+        "conditions.ok: its reasons, check_test.Open, are not an exhaustive enum: every way it fails is a value",
+    );
+    try expectProblem(
+        withCondition(base, .{ .name = .ok, .reads = reads_ok, .why = NoWhy }, reasoned),
+        "conditions.ok: its reasons, check_test.NoWhy, have no value: a condition that can fail fails for a reason",
+    );
+    // Its function returns them, and one that names none returns a bool.
+    try expectProblem(
+        withCondition(base, .{ .name = .ok, .reads = reads_ok, .why = Why }, functions),
+        "conditions.ok: it names its reasons, so its function returns a uim.Holds(check_test.Why), not a bool",
+    );
+    try expectProblem(
+        withCondition(base, .{ .name = .ok, .reads = reads_ok, .why = Other }, reasoned),
+        "conditions.ok: it names its reasons, so its function returns a uim.Holds(check_test.Other), " ++
+            "not a uim.Holds(check_test.Why)",
+    );
+    try expectProblem(
+        withCondition(base, .{ .name = .ok, .reads = reads_ok }, reasoned),
+        "conditions.ok: its function returns a uim.Holds(check_test.Why), not a bool; " ++
+            "a condition whose function says why names its reasons in `why`",
+    );
+}
+
+test "every reason of a condition is given in a view where an action's `when` names it" {
+    const go: Action = comptime .{ .name = .go, .do = .stay, .when = .some };
+    const some: uim.def.Condition = .{ .name = .some, .reads = &.{.state(.ok)}, .why = Why };
+    try expectProblem(
+        withCondition(machineOf(&.{home(&.{go})}, &.{}), some, reasoned),
+        "conditions.some: it gives the reason gone for no value of what it reads, " ++
+            "in any view where an action's `when` names it and can hold",
+    );
+    // A reason given only where the condition can't hold is not given: the action is never there.
+    const reads_ok: []const uim.def.Read = &.{.state(.ok)};
+    comptime var ticking = machineOf(&.{home(&.{})}, &.{.{ .name = .@"Op.X", .then = .stay }});
+    ticking.tasks = comptime &.{.{ .name = .Tick, .op = .@"Op.X", .when = .ok }};
+    try expectProblem(
+        withCondition(ticking, .{ .name = .ok, .reads = reads_ok, .why = Why }, reasoned),
+        "conditions.ok: it names its reasons, but no action's `when` names it, so no action is withheld for one",
+    );
+    // A condition that reads only the view and holds, and one not tried, give every reason they name.
+    const looks: Action = comptime .{ .name = .go, .do = .stay, .when = .view };
+    const view: uim.def.Condition = .{ .name = .view, .reads = &.{.view}, .why = Why };
+    try expectProblem(
+        withCondition(machineOf(&.{home(&.{looks})}, &.{}), view, reasoned),
+        "conditions.view: it gives the reason off for no value of what it reads, " ++
+            "in any view where an action's `when` names it and can hold",
+    );
+    const reveal: Action = comptime .{ .name = .reveal, .do = .back, .when = .path };
+    const file: View = comptime .{ .name = .Item, .kind = .dialog, .params = Id, .actions = &.{ close, reveal } };
+    const open: Action = comptime .{ .name = .open, .do = .to(.Item), .payload = Id };
+    const reads_id: uim.def.Condition = .{ .name = .path, .reads = &.{.param(.id)}, .why = Why };
+    try expectFine(withCondition(machineOf(&.{ home(&.{open}), file }, &.{}), reads_id, reasoned));
+}
+
+test "a condition that names its reasons takes as a ?T a param its view holds as one" {
+    const reveal: Action = comptime .{ .name = .reveal, .do = .back, .when = .path };
+    const file: View = comptime .{ .name = .Item, .kind = .dialog, .params = MaybeId, .actions = &.{ close, reveal } };
+    const open: Action = comptime .{ .name = .open, .do = .to(.Item), .payload = Id };
+    const with_file = comptime machineOf(&.{ home(&.{open}), file }, &.{});
+    try expectProblem(
+        withCondition(with_file, .{ .name = .path, .reads = &.{.param(.id)}, .why = Why }, reasoned),
+        "views.Item.actions.reveal: the condition \"path\" names its reasons, but its function takes the param id " ++
+            "as a []const u8, which is not called while the param is null here: it takes a ?[]const u8",
+    );
+    const maybe: uim.def.Condition = .{ .name = .maybePath, .reads = &.{.param(.id)}, .why = Why };
+    const reveal_maybe: Action = comptime .{ .name = .reveal, .do = .back, .when = .maybePath };
+    const maybe_file: View = comptime .{
+        .name = .Item,
+        .kind = .dialog,
+        .params = MaybeId,
+        .actions = &.{ close, reveal_maybe },
+    };
+    try expectFine(withCondition(machineOf(&.{ home(&.{open}), maybe_file }, &.{}), maybe, reasoned));
+    // So does a global action, in each view that accepts it.
+    comptime var global = machineOf(&.{
+        home(&.{open}),
+        .{ .name = .Item, .kind = .dialog, .global = true, .params = MaybeId, .actions = &.{close} },
+    }, &.{});
+    global.global = comptime &.{reveal};
+    try expectProblem(
+        withCondition(global, .{ .name = .path, .reads = &.{.param(.id)}, .why = Why }, reasoned),
+        "global.actions.reveal in views.Item: the condition \"path\" names its reasons, but its function takes " ++
+            "the param id as a []const u8, which is not called while the param is null here: it takes a ?[]const u8",
+    );
+}
+
 test "every required param is supplied on every way to a view or operation" {
     const open: Action = comptime .{ .name = .open, .do = .to(.Item) };
     try expectProblem(
@@ -556,6 +689,34 @@ test "an app core has the hooks its machine needs, and `step` for one with effec
         @typeName(Steps) ++ " has no `prepare` hook for the requests of the machine's operations",
         comptime uim.check.appCore(Steps, uim.Compiled(machine)).?,
     );
+}
+
+test "an app core words the reasons of a machine whose conditions name them, in a hook that only reads" {
+    const other: Action = comptime .{ .name = .go, .do = .stay, .when = .other };
+    const reads_other: uim.def.Condition = .{ .name = .other, .reads = &.{.state(.ok)}, .why = Other };
+    const M = uim.Compiled(withCondition(machineOf(&.{home(&.{other})}, &.{}), reads_other, reasoned));
+    const Mute = struct {
+        pub fn state() void {}
+    };
+    const Words = struct {
+        pub fn state() void {}
+        pub fn whyNot(_: *const @This()) void {}
+    };
+    const Writes = struct {
+        pub fn state() void {}
+        pub fn whyNot(_: *@This()) void {}
+    };
+    try std.testing.expectEqualStrings(
+        @typeName(Mute) ++ " has no `whyNot` hook for the reasons of other",
+        comptime uim.check.appCore(Mute, M).?,
+    );
+    try std.testing.expectEqual(null, comptime uim.check.appCore(Words, M));
+    try std.testing.expectEqualStrings(
+        @typeName(Writes) ++ ".whyNot must take *const " ++ @typeName(Writes) ++ ": it only reads",
+        comptime uim.check.appCore(Writes, M).?,
+    );
+    // A machine whose conditions name no reasons needs none.
+    try std.testing.expectEqual(null, comptime uim.check.appCore(Mute, uim.Compiled(machineOf(&.{home(&.{})}, &.{}))));
 }
 
 test "a reading hook takes a const app core or one by value, and a hook that changes the model takes `*T`" {

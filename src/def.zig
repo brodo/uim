@@ -34,7 +34,8 @@ pub const Machine = struct {
     conditions: []const Condition = &.{},
     /// The namespace of the functions of the conditions: the public function
     /// of a condition's name, which takes the variables the condition reads,
-    /// in their order, and returns `bool`.
+    /// in their order, and returns `bool`, or `Holds(why)` for a condition
+    /// that names its reasons.
     holds: type = struct {},
     views: []const View,
     /// Actions offered by every view with `global = true`.
@@ -146,7 +147,30 @@ pub const Condition = struct {
     name: Name,
     /// What the function takes, in its order.
     reads: []const Read = &.{},
+    /// The reasons it doesn't hold, an exhaustive enum of the ways it fails.
+    /// Its function then returns `Holds(why)`: `.yes`, or `.no` with the
+    /// reason, which an action of the top view whose `when` names it is
+    /// withheld for. Without it, the function returns `bool`.
+    why: ?type = null,
 };
+
+/// What the function of a condition that names its reasons returns: it
+/// holds, `.yes`, or it doesn't, `.no` with the reason, a value of `Why`.
+/// Each way it fails names its reason: `.no` has no value without one.
+pub fn Holds(comptime Why: type) type {
+    return union(enum) {
+        yes,
+        no: Why,
+
+        /// The enum of the reasons.
+        pub const Reason = Why;
+
+        /// Whether it holds.
+        pub fn holds(h: @This()) bool {
+            return h == .yes;
+        }
+    };
+}
 
 /// A variable a condition reads: `.state(.@"sync.status")`, `.view`,
 /// `.param(.path)`, …. What a condition reads, its place must have: a task
