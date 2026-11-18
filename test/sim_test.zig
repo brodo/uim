@@ -2031,3 +2031,16 @@ test "of the seeds that find a violation, the first in the list names it, on eve
         }
     }
 }
+
+test "the violation of several seeds owns all its memory, where the allocator grows nothing in place" {
+    const S = Plain;
+    const mk: Maker(plain) = .{ .bug = .flips, .always_ok = true };
+    // Whether an arena grows a block in place or takes a new one goes by what lies beside it,
+    // which the other threads move; one that never grows in place takes a new block each time.
+    var failing: std.testing.FailingAllocator = .init(gpa, .{ .resize_fail_index = 0 });
+    const found = try S.explore(failing.allocator(), io, &mk, &.{ 5, 9 }, .{ .rounds = 40, .messages = 30 });
+    defer found.deinit();
+    const v = found.violation orelse return error.TestExpectedViolation;
+    try expectEqual(5, v.seed);
+    try expectEqualStrings("ok is off", v.problem);
+}

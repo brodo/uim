@@ -835,13 +835,10 @@ pub fn Simulation(comptime M: type) type {
                 const a = arena.allocator();
                 const log = try a.alloc([]const u8, v.log.len);
                 for (log, v.log) |*to, from| to.* = try a.dupe(u8, from);
-                return .{
-                    .arena = arena,
-                    .seed = v.seed,
-                    .problem = try a.dupe(u8, v.problem),
-                    .log = log,
-                    .steps = typed.clone(a, v.steps),
-                };
+                const problem = try a.dupe(u8, v.problem);
+                const steps = typed.clone(a, v.steps);
+                // The arena is copied last, once it holds every block it took.
+                return .{ .arena = arena, .seed = v.seed, .problem = problem, .log = log, .steps = steps };
             }
 
             pub fn format(v: Violation, w: *std.Io.Writer) std.Io.Writer.Error!void {
