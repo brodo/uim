@@ -10,6 +10,7 @@ const sim = uim.sim;
 const plain = machines.plain.M;
 const no_way_out = machines.no_way_out.M;
 const busy = machines.busy.M;
+const core_data = machines.core_data.M;
 const gpa = std.testing.allocator;
 const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
@@ -173,9 +174,9 @@ fn Core(comptime M: type) type {
             return .{ .why = "slow" };
         }
 
-        pub fn disturb(c: *Self, _: Allocator, random: std.Random) !?M.Notification {
+        pub fn disturb(c: *Self, _: Allocator, random: std.Random) !S.Disturbed {
             c.has_files = random.boolean();
-            return .{ .watcher = .{} };
+            return .{ .notified = .{ .watcher = .{} } };
         }
 
         /// A run of a line sees its line.
@@ -245,6 +246,13 @@ fn expectContains(haystack: []const u8, needle: []const u8) !void {
 
 fn lastLine(v: anytype) []const u8 {
     return v.log[v.log.len - 1];
+}
+
+/// Of the points of a world that changes nothing from outside without notifying the core, an
+/// exploration missed only that one.
+fn expectMissedOnlyChanged(missed: anytype) !void {
+    try expectEqual(1, missed.len);
+    try expect(missed[0] == .changed);
 }
 
 const Plain = sim.Simulation(plain);
@@ -507,6 +515,124 @@ test "a world is told what an effect the simulator fails or cancels left, and a 
     for (first.left_by.items, second.left_by.items) |x, y| try expectEqualStrings(x, y);
 }
 
+/// The world of `busy`, which changes from outside: one change in three it tells the core of, one
+/// it tells nothing of, and one is no change. It writes down each change it makes, and finds a
+/// problem once `forbidden` changes were made, if set.
+const Quiet = struct {
+    const Rt = Busy.Rt;
+
+    core: *Core(busy),
+    runtime: *Rt,
+    world: Busy.World,
+    forbidden: ?usize = null,
+    changes: std.ArrayList(u16) = .empty,
+
+    const Make = struct {
+        forbidden: ?usize = null,
+
+        pub fn make(mk: *const Make) !*Quiet {
+            const inner: Maker(busy) = .{};
+            const q = try gpa.create(Quiet);
+            errdefer gpa.destroy(q);
+            const core = try inner.make();
+            q.* = .{ .core = core, .runtime = core.runtime, .world = undefined, .forbidden = mk.forbidden };
+            q.world = .of(q);
+            return q;
+        }
+    };
+
+    pub fn destroy(q: *Quiet) void {
+        q.changes.deinit(gpa);
+        q.core.destroy();
+        gpa.destroy(q);
+    }
+
+    pub fn fail(q: *Quiet, a: Allocator, comptime err: busy.DataError, request: *const Rt.Request) !?busy.DataOf(err) {
+        return q.core.fail(a, err, request);
+    }
+
+    pub fn disturb(q: *Quiet, _: Allocator, random: std.Random) !Busy.Disturbed {
+        const drawn = random.uintLessThan(u8, 3);
+        if (drawn == 0) return .unchanged;
+        try q.changes.append(gpa, random.int(u16));
+        return if (drawn == 1) .changed else .{ .notified = .{ .watcher = .{} } };
+    }
+
+    pub fn check(q: *Quiet, _: *const Busy.Simulator, _: *const Rt.Shown, problems: *sim.Problems) !void {
+        if (q.forbidden) |n| if (q.changes.items.len >= n) try problems.add("{d} changes from outside", .{n});
+    }
+};
+
+test "a change from outside without a notification is a step, which a replay makes again" {
+    const mk: Quiet.Make = .{};
+    const first = try mk.make();
+    defer first.destroy();
+    var s: Busy.Simulator = .init(gpa, first.runtime, first.world, 3, .{});
+    defer s.deinit();
+    try expect(try s.run(400) == null);
+    // Each change is a step, with a notification or none; a draw that changed nothing is none.
+    var changes: usize = 0;
+    var unnotified: usize = 0;
+    for (s.steps.items, s.log.items) |recorded, line| {
+        if (recorded.step != .change) continue;
+        changes += 1;
+        if (std.mem.eql(u8, line, "change")) {
+            unnotified += 1;
+        } else try expectEqualStrings("change, notify watcher", line);
+    }
+    try expectEqual(first.changes.items.len, changes);
+    try expect(unnotified != 0 and unnotified != changes);
+
+    // A replay makes the same changes, and takes the same course.
+    const second = try mk.make();
+    defer second.destroy();
+    var t: Busy.Simulator = .init(gpa, second.runtime, second.world, 0, .{});
+    defer t.deinit();
+    try expect(try t.replay(s.steps.items) == null);
+    try std.testing.expectEqualSlices(u16, first.changes.items, second.changes.items);
+    try expectEqual(s.log.items.len, t.log.items.len);
+    for (s.log.items, t.log.items) |a, b| try expectEqualStrings(a, b);
+    try expectEqual(s.trace.items.len, t.trace.items.len);
+    for (s.trace.items, t.trace.items) |a, b| try expectEqualStrings(a, b);
+}
+
+test "the invariants are checked after a change from outside that notified nothing" {
+    // The change that makes a problem is the last message, whether it notified or not; one
+    // of the seeds ends with one that notified nothing.
+    const mk: Quiet.Make = .{ .forbidden = 2 };
+    var unnotified = false;
+    for (0..20) |seed| {
+        const v = (try Busy.simulate(gpa, &mk, seed, 200)) orelse return error.TestExpectedViolation;
+        defer v.deinit();
+        try expectEqualStrings("2 changes from outside", v.problem);
+        try expect(std.mem.startsWith(u8, lastLine(v), "change"));
+        unnotified = unnotified or std.mem.eql(u8, lastLine(v), "change");
+    }
+    try expect(unnotified);
+}
+
+test "an exploration reaches a change from outside that notified nothing, and its prefix ends with it" {
+    const S = Busy;
+    const mk: Quiet.Make = .{};
+    const found = try S.explore(gpa, &mk, 1, .{ .rounds = 100, .messages = 30 });
+    defer found.deinit();
+    try expect(found.violation == null);
+    try expect(found.coverage.has(.changed));
+    for (found.coverage.reached) |r| if (r.point == .changed) {
+        try expect(r.prefix[r.prefix.len - 1].step == .change);
+    };
+    const text = try gpa.print("{f}", .{S.Point{ .changed = {} }});
+    defer gpa.free(text);
+    try expectEqualStrings(".changed", text);
+
+    // A world whose every change notifies the core never reaches it.
+    const notifying: Maker(busy) = .{};
+    const other = try S.explore(gpa, &notifying, 1, .{ .rounds = 100, .messages = 30 });
+    defer other.deinit();
+    try expect(other.violation == null);
+    try expect(!other.coverage.has(.changed));
+}
+
 test "a world without hooks, for a machine without results and error data" {
     const mk: Maker(plain) = .{};
     const core = try mk.make();
@@ -515,6 +641,22 @@ test "a world without hooks, for a machine without results and error data" {
     var s: Plain.Simulator = .init(gpa, core.runtime, .of(&nothing), 5, .{});
     defer s.deinit();
     try expect(try s.run(200) == null);
+}
+
+test "a world without `fail`, for a machine whose only error with data is raised by its app core" {
+    const S = sim.Simulation(core_data);
+    // An executor fails with no error of error_data: the simulator never asks for its data.
+    try expectEqual(0, S.executor_data_errors.len);
+    try expectEqual(1, @typeInfo(core_data.DataError).@"enum".field_names.len);
+    const mk: Maker(core_data) = .{};
+    const core = try mk.make();
+    defer core.destroy();
+    var nothing: struct {} = .{};
+    var s: S.Simulator = .init(gpa, core.runtime, .of(&nothing), 5, .{});
+    defer s.deinit();
+    try expect(try s.run(200) == null);
+    // `busy`'s error with data is one an executor fails with: its worlds have the hook.
+    try std.testing.expectEqualSlices(busy.DataError, &.{.@"E.Slow"}, Busy.executor_data_errors);
 }
 
 test "a world with only the hook its machine needs: the data of its errors" {
@@ -848,8 +990,9 @@ const Locks = struct {
 test "the points of a machine are built from its tables" {
     const S = Locks.S;
     // 8 views, 39 actions they accept, a case and an otherwise, an effect asked for, ended
-    // either way and reported for late, an operation ended, its error route and the machine's.
-    try expectEqual(56, S.points.len);
+    // either way and reported for late, an operation ended, its error route and the machine's,
+    // and a change from outside that notified nothing.
+    try expectEqual(57, S.points.len);
     try expectEqual(S.Point{ .view = .Door1 }, S.points[0]);
     const text = try gpa.print("{f}", .{S.Point{ .op_error = .{ .op = .@"Op.Open", .@"error" = .Sometimes } }});
     defer gpa.free(text);
@@ -893,18 +1036,19 @@ test "an action whose condition can't hold in a view has no point there, and is 
     try expect(!c.canHold(.Home, .Home, 2));
     // In Maybe the path may be null: `reveal` may hold, as may `forget`, which takes a `?T`.
     try expect(c.canHold(.Maybe, null, 0) and c.canHold(.Maybe, null, 1) and c.canHold(.Maybe, null, 2));
-    // 3 views; Home offers `open` and `maybe`, File `close`, Maybe its two actions and the three global ones.
-    try expectEqual(11, S.points.len);
+    // 3 views; Home offers `open` and `maybe`, File `close`, Maybe its two actions and the three global ones;
+    // and a change from outside that notified nothing.
+    try expectEqual(12, S.points.len);
     for (S.points) |p| if (p == .action and p.action.view == .Home) {
         try expect(p.action.action == .open or p.action.action == .maybe);
     };
     // The runtime never makes one available there (an invariant of the simulator), and the
-    // exploration reaches every point.
+    // exploration reaches every point but a change from outside, which the world never makes.
     const mk: Reads.Make = .{};
     const found = try S.explore(gpa, &mk, 1, .{ .rounds = 60, .messages = 20 });
     defer found.deinit();
     try expect(found.violation == null);
-    try expectEqual(0, found.coverage.missed.len);
+    try expectMissedOnlyChanged(found.coverage.missed);
 }
 
 /// The app core and the world of `machines.values`, whose state has the flag, the mode `c`
@@ -950,15 +1094,18 @@ test "an action whose condition holds in a view for no values of what it reads h
     const on: Values.V.State = .{ .ok = true };
     try expect(!c.when(null, 0, At{ .state = &on, .view = .Home, .params = .{ .Home = {} } }));
     try expect(c.when(null, 0, At{ .state = &on, .view = .Dialog, .params = .{ .Dialog = {} } }));
-    // 2 views; Home offers `open`, `pick` and `wide`, Dialog `close` and the three global ones.
-    try expectEqual(9, S.points.len);
+    // 2 views; Home offers `open`, `pick` and `wide`, Dialog `close` and the three global ones;
+    // and a change from outside that notified nothing.
+    try expectEqual(10, S.points.len);
     const mk: Values.Make = .{};
     const found = try S.explore(gpa, &mk, 1, .{ .rounds = 60, .messages = 20 });
     defer found.deinit();
     try expect(found.violation == null);
-    // Only `wide` in Home, which never holds, is not reached.
-    try expectEqual(1, found.coverage.missed.len);
+    // Only `wide` in Home, which never holds, is not reached, and a change from outside, which
+    // the world never makes.
+    try expectEqual(2, found.coverage.missed.len);
     try expect(std.meta.eql(found.coverage.missed[0], S.Point{ .action = .{ .view = .Home, .action = .wide } }));
+    try expect(found.coverage.missed[1] == .changed);
 }
 
 test "an exploration reaches a view that random sessions of as many messages do not" {
@@ -988,10 +1135,12 @@ test "an exploration reaches a view that random sessions of as many messages do 
     try expect(coverage.has(.{ .op_error = .{ .op = .@"Op.Open", .@"error" = .Sometimes } }));
     try expect(coverage.has(.{ .machine_error = null }));
     // `$.ok` always holds, so the gate's otherwise is left; and a call of Op.Open asks for one
-    // effect only, so none is late for a step its call left.
-    try expectEqual(2, coverage.missed.len);
+    // effect only, so none is late for a step its call left; and the world changes nothing
+    // from outside.
+    try expectEqual(3, coverage.missed.len);
     try expectEqual(S.Point{ .otherwise = .Gate }, coverage.missed[0]);
     try expectEqual(S.Point{ .stale = .Open }, coverage.missed[1]);
+    try expect(coverage.missed[2] == .changed);
     try expectEqual(rounds, coverage.rounds);
 
     // A prefix replays to its point: its last message reaches it.
@@ -1189,7 +1338,7 @@ test "an exploration sends an action again while a case of the route it leads to
     try expect(found.coverage.has(.{ .case = .{ .route = .@"Go.Route", .case = 0 } }));
     try expect(found.coverage.has(.{ .otherwise = .@"Go.Route" }));
     try expect(seen.contains(.Vault));
-    try expectEqual(0, found.coverage.missed.len);
+    try expectMissedOnlyChanged(found.coverage.missed);
 }
 
 test "an exploration is driven by its seed" {
@@ -1473,7 +1622,7 @@ test "an exploration reaches what lies behind an action that is seldom available
     try expect(coverage.has(.{ .action = .{ .view = .Menu, .action = .go } }));
     try expect(coverage.has(.{ .view = .Vault }));
     try expect(seen.contains(.Vault));
-    try expectEqual(0, coverage.missed.len);
+    try expectMissedOnlyChanged(coverage.missed);
     for (coverage.reached) |r| if (r.point == .view and r.point.view == .Vault) {
         seen = .empty;
         try expect(try S.replay(gpa, &mk, r.prefix, 0) == null);
@@ -1611,10 +1760,11 @@ const Signup = struct {
 
 test "a machine has a point for each form: it was valid" {
     const S = Signup.S;
-    // 4 views, 8 actions they accept and 2 forms.
-    try expectEqual(14, S.points.len);
-    try expectEqual(S.Point{ .valid = .Member }, S.points[12]);
-    try expectEqual(S.Point{ .valid = .Note }, S.points[13]);
+    // 4 views, 8 actions they accept, a change from outside that notified nothing and 2 forms.
+    try expectEqual(15, S.points.len);
+    try expect(S.points[12] == .changed);
+    try expectEqual(S.Point{ .valid = .Member }, S.points[13]);
+    try expectEqual(S.Point{ .valid = .Note }, S.points[14]);
     const text = try gpa.print("{f}", .{S.Point{ .valid = .Member }});
     defer gpa.free(text);
     try expectEqualStrings(".{ .valid = .Member }", text);
@@ -1650,7 +1800,7 @@ test "an exploration fills in a form that random sessions of as many messages do
     try expect(coverage.has(.{ .action = .{ .view = .Sign, .action = .join } }));
     try expect(coverage.has(.{ .view = .Joined }));
     try expect(seen.contains(.Joined));
-    try expectEqual(0, coverage.missed.len);
+    try expectMissedOnlyChanged(coverage.missed);
 
     for (coverage.reached) |r| switch (r.point) {
         .valid => |form| {

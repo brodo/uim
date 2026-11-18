@@ -2,8 +2,9 @@
 //!
 //! A `Simulator` drives a `Runtime(M)` with random messages: user actions
 //! with generated payloads, form edits, results and failures of effects in
-//! any order, progress, cancelling, tasks, changes from outside and what the
-//! runs of the sources that are on post, and now and then a result, a
+//! any order, progress, cancelling, tasks, changes from outside, with a
+//! notification or none, and what the runs of the sources that are on post,
+//! and now and then a result, a
 //! failure or progress for a step a call has left, which the runtime must
 //! refuse as stale and which changes nothing. It acts as the host: it runs each
 //! effect a call asks for through the project's `World`, which answers
@@ -46,9 +47,10 @@
 //! `otherwise` taken, an effect asked for, ended either way and reported for
 //! after its call left its step, a call of an
 //! operation ended, an error route taken, a task started, a notification
-//! sent, a form valid, a run of a source turned on and off, and a source with
-//! a type of request on twice. The runtime's `probe` tells it the routes, the error
-//! routes and the calls that ended. The steps up to the message that first
+//! sent, a change from outside that notified nothing, a form valid, a run of a
+//! source turned on and off, and a source with a type of request on twice. The
+//! runtime's `probe` tells it the routes, the error routes and the calls that
+//! ended. The steps up to the message that first
 //! reached a point are its prefix; so are those up to the message after which
 //! an action never sent in a view was first available, there or in any view,
 //! and those up to the first message that ended with a combination of values
@@ -137,7 +139,7 @@ const edit_tries = 4;
 /// A form value longer than a field usually takes.
 const long_text = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
 
-const Choice = enum { send, edit, misuse, finish, fail, progress, cancel, task, notify, post, late };
+const Choice = enum { send, edit, misuse, finish, fail, progress, cancel, task, change, post, late };
 
 /// `x` as JSON text without what is absent, for the log.
 fn show(a: Allocator, x: anytype) Allocator.Error![]const u8 {
@@ -195,6 +197,16 @@ pub fn Simulation(comptime M: type) type {
             task: M.Task,
         };
 
+        /// What a change from outside did, as the world's `disturb` hands it back.
+        pub const Disturbed = union(enum) {
+            /// Nothing changed. No step is recorded.
+            unchanged,
+            /// The world changed, and the core is told nothing of it.
+            changed,
+            /// The world changed, and the core is told with the notification.
+            notified: M.Notification,
+        };
+
         /// What a run of `source` posts each time an interval is due, if
         /// `uim.host.every` runs it: the one kind it posts, without data, or
         /// the one task it starts. Null for a source whose runs the world
@@ -237,10 +249,11 @@ pub fn Simulation(comptime M: type) type {
             /// The seed drives the world's `left`.
             cancel: Maybe(struct { ref: Ref, seed: u64 }, has_operations),
             task: Maybe(M.Task, has_tasks),
-            /// A change from outside. The seed drives the project's `disturb`,
-            /// so a replayed change may differ from the recorded one when the
-            /// world does.
-            notify: u64,
+            /// A change from outside, with a notification or none. The seed
+            /// drives the world's `disturb`, which a replay asks again, so a
+            /// replayed change may differ from the recorded one when the world
+            /// does.
+            change: u64,
             /// A run of a source that is on posts: the run at `k` among those
             /// of `source` that are on, oldest first. The seed drives the
             /// world's `post`; an interval posts what it posts.
@@ -294,6 +307,8 @@ pub fn Simulation(comptime M: type) type {
             task: M.Task,
             /// A notification of the kind was sent.
             notification: M.NotificationKind,
+            /// The world changed from outside, and the core was told nothing of it.
+            changed,
             /// The form was valid while its view was the top one.
             valid: M.Form,
             /// A run of the source was turned on.
@@ -332,6 +347,7 @@ pub fn Simulation(comptime M: type) type {
                         try w.writeAll(".{ .machine_error = null }"),
                     .task => |t| try w.print(".{{ .task = .{f} }}", .{id(t)}),
                     .notification => |k| try w.print(".{{ .notification = .{f} }}", .{id(k)}),
+                    .changed => try w.writeAll(".changed"),
                     .valid => |f| try w.print(".{{ .valid = .{f} }}", .{id(f)}),
                     .source_on => |s| try w.print(".{{ .source_on = .{f} }}", .{id(s)}),
                     .source_off => |s| try w.print(".{{ .source_off = .{f} }}", .{id(s)}),
@@ -358,6 +374,7 @@ pub fn Simulation(comptime M: type) type {
             machine_error: usize,
             task: usize,
             notification: usize,
+            changed: usize,
             valid: usize,
             source_on: usize,
             source_off: usize,
@@ -464,6 +481,8 @@ pub fn Simulation(comptime M: type) type {
             at += tables.tasks.len;
             l.notification = at;
             at += notification_count;
+            l.changed = at;
+            at += 1;
             l.valid = at;
             at += form_count;
             l.source_on = at;
@@ -482,8 +501,9 @@ pub fn Simulation(comptime M: type) type {
         /// effect asked for, ended either way and reported for after its call
         /// left its step, each operation ended and
         /// each error route it can take, each of the machine's error routes,
-        /// the tasks, the kinds of notification, each form valid, each source
-        /// turned on and off, and each with a type of request on twice.
+        /// the tasks, the kinds of notification, a change from outside that
+        /// notified nothing, each form valid, each source turned on and off,
+        /// and each with a type of request on twice.
         pub const points: [layout.len]Point = blk: {
             @setEvalBranchQuota(1_000_000);
             var out: [layout.len]Point = undefined;
@@ -516,6 +536,7 @@ pub fn Simulation(comptime M: type) type {
             for (machine_routed, 0..) |e, k| out[layout.machine_error + k] = .{ .machine_error = errorOf(e) };
             for (0..tables.tasks.len) |i| out[layout.task + i] = .{ .task = @fromBackingInt(i) };
             for (0..notification_count) |i| out[layout.notification + i] = .{ .notification = @fromBackingInt(i) };
+            out[layout.changed] = .changed;
             for (0..form_count) |i| out[layout.valid + i] = .{ .valid = @fromBackingInt(i) };
             for (0..tables.sources.len) |i| {
                 out[layout.source_on + i] = .{ .source_on = @fromBackingInt(i) };
@@ -701,6 +722,7 @@ pub fn Simulation(comptime M: type) type {
                 },
                 .task => |t| return layout.task + @backingInt(t),
                 .notification => |k| return layout.notification + @backingInt(k),
+                .changed => return layout.changed,
                 .valid => |f| return layout.valid + @backingInt(f),
                 .source_on => |s| return layout.source_on + @backingInt(s),
                 .source_off => |s| return layout.source_off + @backingInt(s),
@@ -782,6 +804,16 @@ pub fn Simulation(comptime M: type) type {
             }
         };
 
+        /// The errors of `error_data` an executor fails with, whose data the world's `fail`
+        /// makes: those that are not among the `core_errors`, which only the app core raises.
+        pub const executor_data_errors: []const M.DataError = blk: {
+            var out: []const M.DataError = &.{};
+            for (std.enums.values(M.DataError)) |err| {
+                if (M.reportable(@field(M.Error, @tagName(err)))) out = out ++ .{err};
+            }
+            break :blk out;
+        };
+
         /// What the simulator needs to know about a project: its executor,
         /// the values a user could pick, the seed of what it does at random,
         /// how the world changes from outside, what a run of a source posts, and the project's own
@@ -799,7 +831,7 @@ pub fn Simulation(comptime M: type) type {
                 execute: *const fn (Allocator, *anyopaque, *const Request) anyerror!Outcome,
                 candidates: *const fn (Allocator, *anyopaque, Place, []const u8, *const Shown) anyerror!?Candidates,
                 begin: *const fn (*anyopaque, u64) anyerror!void,
-                disturb: *const fn (Allocator, *anyopaque, std.Random) anyerror!?M.Notification,
+                disturb: *const fn (Allocator, *anyopaque, std.Random) anyerror!Disturbed,
                 fail: *const fn (Allocator, *anyopaque, *const Request, M.Error) anyerror!?OpError,
                 check: *const fn (*anyopaque, *const Simulator, *const Shown, *Problems) anyerror!void,
                 post: *const fn (Allocator, *anyopaque, Rt.Run, std.Random) anyerror!?Posted,
@@ -817,9 +849,11 @@ pub fn Simulation(comptime M: type) type {
             ///   an effect without one ends with no result.
             /// - `fail(arena, comptime err: M.DataError, request) !?M.DataOf(err)`: the data of
             ///   the error `err` an executor would report for the effect `request` waits for, or
-            ///   null if it couldn't fail with it now (the effect is then not failed). Required
-            ///   if the machine declares `error_data`. An error without data needs nothing: the
-            ///   simulator fails with its name and the cause "simulated".
+            ///   null if it couldn't fail with it now (the effect is then not failed). Asked only
+            ///   for an error an executor fails with (`executor_data_errors`), not for one of the
+            ///   `core_errors`. Required if an error of `error_data` is one an executor fails
+            ///   with. An error without data needs nothing: the simulator fails with its name
+            ///   and the cause "simulated".
             /// And any of:
             /// - `candidates(arena, place: Place, field, shown) !?Candidates`: the values a user
             ///   could pick for the field `field` at `place`, e.g. the changed paths for the
@@ -834,9 +868,12 @@ pub fn Simulation(comptime M: type) type {
             ///   `fail` that returns null, run while a message is chosen and not when its step
             ///   is replayed: what they do at random they work out from the seed, without
             ///   moving a generator on. Default: nothing.
-            /// - `disturb(arena, random) !?M.Notification`: changes the world outside the app and
-            ///   returns what to notify the core with. `random` is the step's own, not the
-            ///   world's. Default: null.
+            /// - `disturb(arena, random) !Disturbed`: changes the world outside the app, and says
+            ///   whether it did and what the core is told of it: `.unchanged`, `.changed` for a
+            ///   change the core is told nothing of, or `.notified` with the notification. A
+            ///   change, with a notification or none, is a step, which a replay makes again, and
+            ///   the invariants are checked after it. `random` is the step's own, not the
+            ///   world's. Default: `.unchanged`.
             /// - `check(sim, shown, problems) !void`: the project's invariants. `sim.quiet()` is
             ///   true when no request is in flight.
             /// - `post(arena, comptime source, request: M.SourceRequestOf(source), random)
@@ -860,8 +897,9 @@ pub fn Simulation(comptime M: type) type {
                         if (R != void) @compileError(@typeName(T) ++ " has no `execute` hook for " ++ name ++
                             ", which has a result type");
                     };
-                    if (!@hasDecl(T, "fail") and @typeInfo(M.DataError).@"enum".field_names.len != 0)
-                        @compileError(@typeName(T) ++ " has no `fail` hook for the errors of the machine's error_data");
+                    if (!@hasDecl(T, "fail") and executor_data_errors.len != 0)
+                        @compileError(@typeName(T) ++ " has no `fail` hook, which makes the data of " ++
+                            @tagName(executor_data_errors[0]) ++ ", an error of error_data an executor fails with");
                 }
                 const Wrap = struct {
                     fn self(p: *anyopaque) *T {
@@ -896,8 +934,8 @@ pub fn Simulation(comptime M: type) type {
                     fn begin(p: *anyopaque, seed: u64) anyerror!void {
                         if (@hasDecl(T, "begin")) return self(p).begin(seed);
                     }
-                    fn disturb(a: Allocator, p: *anyopaque, random: std.Random) anyerror!?M.Notification {
-                        return if (@hasDecl(T, "disturb")) self(p).disturb(a, random) else null;
+                    fn disturb(a: Allocator, p: *anyopaque, random: std.Random) anyerror!Disturbed {
+                        return if (@hasDecl(T, "disturb")) self(p).disturb(a, random) else .unchanged;
                     }
                     fn fail(
                         a: Allocator,
@@ -905,11 +943,11 @@ pub fn Simulation(comptime M: type) type {
                         request: *const Request,
                         error_name: M.Error,
                     ) anyerror!?OpError {
-                        inline for (@typeInfo(M.DataError).@"enum".field_names) |name| {
-                            if (std.mem.eql(u8, name, @tagName(error_name))) {
-                                const err = @field(M.DataError, name);
+                        // The simulator fails an effect only with an error an executor fails with.
+                        inline for (executor_data_errors) |err| {
+                            if (std.mem.eql(u8, @tagName(err), @tagName(error_name))) {
                                 const made: ?M.DataOf(err) = try self(p).fail(a, err, request);
-                                const data = @unionInit(M.Failure, name, made orelse return null);
+                                const data = @unionInit(M.Failure, @tagName(err), made orelse return null);
                                 return .{ .name = error_name, .cause = "simulated", .data = data };
                             }
                         }
@@ -1335,7 +1373,7 @@ pub fn Simulation(comptime M: type) type {
                     .progress => in_flight,
                     .cancel => in_flight,
                     .task => @intFromBool(has_tasks),
-                    .notify => 2,
+                    .change => 2,
                     .post => runs_on,
                     .late => passed + late_weight * unreported,
                 };
@@ -1372,7 +1410,7 @@ pub fn Simulation(comptime M: type) type {
                         if (comptime !has_tasks) return false;
                         return sim.task(free_tasks[r.uintLessThan(usize, free_tasks.len)]);
                     },
-                    .notify => return sim.notify(r.int(u32)),
+                    .change => return sim.change(r.int(u32)),
                     .post => {
                         if (comptime !has_sources) return false;
                         const runs = sim.rt.runsOn(sim.scratch.allocator());
@@ -1802,7 +1840,7 @@ pub fn Simulation(comptime M: type) type {
                     .progress => |s| if (has_operations) sim.progress(s.ref, s.seed) else false,
                     .cancel => |s| if (has_operations) sim.cancel(s.ref, s.seed) else false,
                     .task => |t| if (has_tasks) sim.task(t) else false,
-                    .notify => |seed| sim.notify(seed),
+                    .change => |seed| sim.change(seed),
                     .post => |p| if (has_sources) sim.post(p.source, p.k, p.seed) else false,
                     .late => |s| if (has_operations) sim.lateReport(s.ref, s.late, s.seed) else false,
                 };
@@ -2061,22 +2099,33 @@ pub fn Simulation(comptime M: type) type {
                 return true;
             }
 
-            fn notify(sim: *Simulator, seed: u64) Err!bool {
+            /// The world changes from outside, as its `disturb` says: a step if it changed, which
+            /// notifies the core if `disturb` says with what. Nothing if it didn't change.
+            fn change(sim: *Simulator, seed: u64) Err!bool {
                 const a = sim.scratch.allocator();
                 if (sim.rt.depth() == 0) return false;
                 var prng: std.Random.DefaultPrng = .init(seed);
-                const change = sim.world.vtable.disturb(a, sim.world.ptr, prng.random()) catch |e|
+                const disturbed = sim.world.vtable.disturb(a, sim.world.ptr, prng.random()) catch |e|
                     return sim.hookFailed("disturb", e);
-                const notification = change orelse return false;
-                const kind = switch (notification) {
-                    inline else => |_, tag| @tagName(tag),
-                };
-                try sim.begin(.{ .notify = seed });
-                const ev = try sim.drive(sim.rt.notify(notification));
-                const reason = try whyRejected(a, ev);
-                if (reason == null) sim.reach(.{ .notification = std.meta.activeTag(notification) });
-                try sim.did(try a.print("notify {s}", .{kind}), ev, true);
-                if (reason) |why| return sim.violate("the notification {s} was rejected: {s}", .{ kind, why });
+                switch (disturbed) {
+                    .unchanged => return false,
+                    .changed => {
+                        // The core is sent nothing: what it shows is read again, and checked
+                        // against the world that changed behind it.
+                        try sim.begin(.{ .change = seed });
+                        sim.reach(.changed);
+                        try sim.did("change", sim.rt.refresh(), true);
+                    },
+                    .notified => |notification| {
+                        const kind = std.meta.activeTag(notification);
+                        try sim.begin(.{ .change = seed });
+                        const ev = try sim.drive(sim.rt.notify(notification));
+                        const reason = try whyRejected(a, ev);
+                        if (reason == null) sim.reach(.{ .notification = kind });
+                        try sim.did(try a.print("change, notify {t}", .{kind}), ev, true);
+                        if (reason) |why| return sim.violate("the notification {t} was rejected: {s}", .{ kind, why });
+                    },
+                }
                 return true;
             }
 

@@ -120,8 +120,8 @@ const Busy = struct {
         return .{ .why = "slow", .again = &.{ .why = "still" } };
     }
 
-    pub fn disturb(_: *Busy, _: Allocator, _: std.Random) !?M.Notification {
-        return .{ .watcher = .{} };
+    pub fn disturb(_: *Busy, _: Allocator, _: std.Random) !S.Disturbed {
+        return .{ .notified = .{ .watcher = .{} } };
     }
 
     /// A run of a line sees its line.

@@ -255,6 +255,19 @@ pub const plain = struct {
     const Payload = M.Payload;
 };
 
+/// `plain` with an error that carries data, which only the app core raises: no executor fails
+/// with it.
+pub const core_data = struct {
+    pub const machine: uim.Machine = blk: {
+        var m = plain.machine;
+        m.core_errors = &.{.@"Form.Invalid"};
+        m.error_data = &.{.{ .name = .@"Form.Invalid", .type = Why }};
+        break :blk m;
+    };
+
+    pub const M = uim.Compiled(machine);
+};
+
 /// Six doors, each with six actions: one opens the next door, the others go
 /// back to the first. The third door opens through a gate that holds while
 /// `$.ok` does. Behind the sixth is a vault with an operation that can fail.

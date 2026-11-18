@@ -61,8 +61,9 @@ The API of each part is described at the top of its file and on its declarations
   with its typed inline functions, its texts as string constants, the text of each case of
   an enum or a union that has one and the label of each field of a form that has them
 - `src/sim.zig`: `Simulation(M)`, the simulator, and `World.of(&impl)` for what a project
-  tells it: its executor, which answers effects, typed per effect, the data of its errors, the
-  values a user could pick where they go, changes from outside, what a run of a source posts
+  tells it: its executor, which answers effects, typed per effect, the data of the errors an
+  executor fails with, the values a user could pick where they go, changes from outside, with
+  a notification for the core or none, what a run of a source posts
   and its invariants. A world
   that behaves at random is told its seed when a session starts. The time is the world's: it
   says what a run of an interval posts whose kind carries a `uim.Instant`. It reports now and

@@ -171,6 +171,11 @@ pub fn build(b: *std.Build) void {
             .@"error" = "error: operations.Op.Look: it reads its subject, but has none: " ++
                 "set \"subject\", or leave out \"reads\"",
         },
+        .{
+            .name = "world_without_fail",
+            .@"error" = "error: world_without_fail.World has no `fail` hook, which makes the data of " ++
+                "Save.Failed, an error of error_data an executor fails with",
+        },
     }) |case| {
         const refused = b.addTest(.{
             .name = case.name,

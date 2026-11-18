@@ -261,7 +261,8 @@ An app with several windows creates a core for each.
     the type that crosses, such as `Pick.where.line`), two things of one C name, an
     executor whose `run` has the wrong form, an effect `routesOf` is given twice, a param
     unlike the field of its name in the form, a condition whose function takes another type
-    than its variable, one that reads what its place doesn't have
+    than its variable, one that reads what its place doesn't have, a simulator's world without
+    `fail` where an executor fails with an error that carries data
   - Uses: A file each with one mistake, whose build must fail with the error `build.zig` names
     beside it (`expect_errors`)
   - Zig: `test/refused/`
@@ -334,12 +335,21 @@ while a context menu is open.
 
 - **Messages.** The simulator picks among user actions with generated payloads, form edits,
   results and failures of effects in any order, progress, cancelling, tasks no source starts,
-  changes from outside of kinds no source posts, and what a run of a source posts. It also sends
+  changes from outside (**Changes from outside**), and what a run of a source posts. It also sends
   what a correct shell wouldn't (an unavailable action, a stale revision, a bad payload) and
   checks that those are rejected and change nothing. Now and then it reports for a step a call
   has left, while the call is at a later one: the outcome the effect ended with again, a
   failure, or progress of it (a `late` step). The runtime must refuse it as `stale`, and nothing
   shown may change.
+- **Changes from outside.** The world's `disturb(arena, random)` changes the world outside the
+  app, with a generator of the step's own, and hands back what it did, a `Disturbed`:
+  `.unchanged`, `.changed` for a change the core is told nothing of, or `.notified` with a
+  notification of a kind no source posts
+  ([ADR 0170](../../docs/adr/0170-an-exploration-records-every-change-from-outside-and-asks-a-world-only-for-what-it-uses.md)).
+  A change, with a notification or none, is a step that holds its seed, and a replay makes it
+  again; `.unchanged` is no step. A change without a notification sends the core nothing, and
+  the invariants are checked after it as after any step: what the app shows must still hold
+  against a world that changed behind it, where an invariant says so.
 - **Sources.** The simulator posts only for the runs that are on, which it reads from the
   runtime. The world is asked what a run posts (`World.post`, with the run's request and a
   generator of the step's own), and posts nothing for one that is off. A source that
@@ -366,6 +376,19 @@ while a context menu is open.
   data. Nothing is made up from a type. The simulator fails an effect with any error of the
   machine an effect can end with, never with one only the app core raises (`core_errors`) or the
   runtime (`Busy`, `Superseded`).
+- **The hooks of a world.** `World.of(&impl)` takes what the implementation declares, and the
+  rest has a default. `execute(arena, effect, job)` hands back the result of the effect or fails
+  it; it is needed where an effect has a result type, and without it an effect without one ends
+  with no result. `fail(arena, err, request)` hands back the data of an error that carries data,
+  or null where an executor couldn't fail with it now (the effect is then not failed); it is
+  needed where an effect can end with an error of `error_data`, one that is not among the
+  `core_errors` (`Simulation(M).executor_data_errors`), and a world without it there does not
+  compile, with an error that names one such error. For a machine that has none, no world needs
+  it. An error without data needs nothing: the simulator fails with its name. The others are
+  optional: `disturb` (**Changes from outside**, default `.unchanged`), `post` (**Sources**,
+  default nothing), `left` (**What a failure left**), `begin` (**A world that behaves at
+  random**), `candidates` (**Payloads**, default a value made from the type) and `check`, the
+  project's invariants.
 - **What a failure left.** An executor that fails or is cancelled may have done some of its
   work. Where the simulator fails an effect, or cancels its call, it first asks the world's
   optional `left(arena, effect, job, failure, random)` what the effect left, with a generator
@@ -400,7 +423,8 @@ from where earlier sessions reached something new, and says what no session reac
   error, a report for a step that asked for an effect came after its call left that step and
   was refused as stale (`stale`), a call of an operation
   ended, an operation took one of its error routes or one of the machine's, a task was started,
-  a notification of a kind was sent, a form was valid while its view was the top one: that is
+  a notification of a kind was sent, the world changed from outside and notified nothing
+  (`changed`, one for the machine), a form was valid while its view was the top one: that is
   where an action that needs a valid form is available. A run of a source was turned on, one
   was turned off, and a source with a type of request had two runs on at once; a source without
   one is on at most once, and has no such point. The kinds a source posts and the tasks it
