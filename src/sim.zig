@@ -6,7 +6,8 @@
 //! runs of the sources that are on post. It acts as the host: it runs each
 //! effect a call asks for through the project's `World`, which answers
 //! effects, and keeps some of them in flight, so any step of a call can fail,
-//! be held, or have the world change before the next; the world says what a
+//! be held, or have the world change before the next; an effect it fails or
+//! cancels leaves in the world what the world says it did; the world says what a
 //! run posts, also what an interval posts whose kind carries a time
 //! (`uim.Instant`), so the time is the world's: the simulator has none of its
 //! own. An interval whose kind carries nothing, or that starts a task, posts
@@ -215,10 +216,12 @@ pub fn Simulation(comptime M: type) type {
             edit: Maybe(M.Fields, has_forms),
             misuse: struct { kind: Misuse, action: M.Action, payload: M.Payload },
             finish: Ref,
-            fail: Maybe(struct { ref: Ref, error_name: M.Error }, has_operations),
+            /// The seed drives the world's `left`.
+            fail: Maybe(struct { ref: Ref, error_name: M.Error, seed: u64 }, has_operations),
             /// The seed drives the data of the report.
             progress: Maybe(struct { ref: Ref, seed: u64 }, has_operations),
-            cancel: Ref,
+            /// The seed drives the world's `left`.
+            cancel: Maybe(struct { ref: Ref, seed: u64 }, has_operations),
             task: Maybe(M.Task, has_tasks),
             /// A change from outside. The seed drives the project's `disturb`,
             /// so a replayed change may differ from the recorded one when the
@@ -759,6 +762,8 @@ pub fn Simulation(comptime M: type) type {
         pub const World = struct {
             ptr: *anyopaque,
             vtable: *const VTable,
+            /// It has the hook `left`.
+            leaves: bool = false,
 
             pub const VTable = struct {
                 execute: *const fn (Allocator, *anyopaque, *const Request) anyerror!Outcome,
@@ -768,6 +773,7 @@ pub fn Simulation(comptime M: type) type {
                 fail: *const fn (Allocator, *anyopaque, *const Request, M.Error) anyerror!?OpError,
                 check: *const fn (*anyopaque, *const Simulator, *const Shown, *Problems) anyerror!void,
                 post: *const fn (Allocator, *anyopaque, Rt.Run, std.Random) anyerror!?Posted,
+                left: *const fn (Allocator, *anyopaque, *const Request, OpError, std.Random) anyerror!void,
             };
 
             /// Wraps a pointer to an implementation. Each hook about an
@@ -810,6 +816,12 @@ pub fn Simulation(comptime M: type) type {
             ///   asking, but for a kind that carries a time, a `uim.Instant`: the world says
             ///   what that run posts, and so gives the time, which it keeps for its fakes to
             ///   stamp with. Default: null.
+            /// - `left(arena, comptime effect, job: *Job, failure: OpError, random) !void`: what
+            ///   the effect `job.request.effect` holds left of its work, where the simulator fails
+            ///   it with `failure` or its call is cancelled, called before the call is handed the
+            ///   failure: an executor that fails or is stopped may have done some of it. `random`
+            ///   is the step's own. Not called for a failure `execute` reports, which leaves what
+            ///   `execute` did. Default: the world is left as it was.
             pub fn of(impl: anytype) World {
                 const T = @typeInfo(@TypeOf(impl)).pointer.child;
                 comptime {
@@ -887,6 +899,21 @@ pub fn Simulation(comptime M: type) type {
                             inline else => |request, source| return self(p).post(a, source, request, random),
                         }
                     }
+                    fn left(
+                        a: Allocator,
+                        p: *anyopaque,
+                        request: *const Request,
+                        failure: OpError,
+                        random: std.Random,
+                    ) anyerror!void {
+                        if (comptime !has_effects or !@hasDecl(T, "left")) return;
+                        switch (request.waitsFor().?) {
+                            inline else => |effect| {
+                                var job: Job = .{ .request = request };
+                                return self(p).left(a, effect, &job, failure, random);
+                            },
+                        }
+                    }
                     const vtable: VTable = .{
                         .execute = execute,
                         .candidates = candidates,
@@ -895,9 +922,10 @@ pub fn Simulation(comptime M: type) type {
                         .fail = fail,
                         .check = check,
                         .post = post,
+                        .left = left,
                     };
                 };
-                return .{ .ptr = impl, .vtable = &Wrap.vtable };
+                return .{ .ptr = impl, .vtable = &Wrap.vtable, .leaves = @hasDecl(T, "left") };
             }
         };
 
@@ -1282,7 +1310,7 @@ pub fn Simulation(comptime M: type) type {
                             if (request.cancellable) try cancellable.append(sim.scratch.allocator(), i);
                         }
                         if (cancellable.items.len == 0) return false;
-                        return sim.cancel(sim.refOf(sim.choose(usize, cancellable.items)));
+                        return sim.cancel(sim.refOf(sim.choose(usize, cancellable.items)), sim.leftSeed());
                     },
                     .task => {
                         if (comptime !has_tasks) return false;
@@ -1598,12 +1626,12 @@ pub fn Simulation(comptime M: type) type {
                             if (!ex.tried[Explorer.tryIndex(effect, name)]) try untried.append(a, name);
                         }
                         if (untried.items.len != 0)
-                            return sim.fail(sim.refOf(index), sim.choose(M.Error, untried.items));
+                            return sim.fail(sim.refOf(index), sim.choose(M.Error, untried.items), sim.leftSeed());
                     }
                 }
                 if (others.items.len != 0) try names.append(a, sim.choose(M.Error, others.items));
                 if (names.items.len == 0) return false;
-                return sim.fail(sim.refOf(index), sim.choose(M.Error, names.items));
+                return sim.fail(sim.refOf(index), sim.choose(M.Error, names.items), sim.leftSeed());
             }
 
             // ---- running steps (each returns false if it doesn't apply now) ----
@@ -1615,9 +1643,9 @@ pub fn Simulation(comptime M: type) type {
                     .edit => |fields| if (has_forms) sim.edit(fields) else false,
                     .misuse => |s| sim.misuse(s.kind, s.action, s.payload),
                     .finish => |ref| sim.finish(ref),
-                    .fail => |s| if (has_operations) sim.fail(s.ref, s.error_name) else false,
+                    .fail => |s| if (has_operations) sim.fail(s.ref, s.error_name, s.seed) else false,
                     .progress => |s| if (has_operations) sim.progress(s.ref, s.seed) else false,
-                    .cancel => |ref| sim.cancel(ref),
+                    .cancel => |s| if (has_operations) sim.cancel(s.ref, s.seed) else false,
                     .task => |t| if (has_tasks) sim.task(t) else false,
                     .notify => |seed| sim.notify(seed),
                     .post => |p| if (has_sources) sim.post(p.source, p.k, p.seed) else false,
@@ -1733,7 +1761,7 @@ pub fn Simulation(comptime M: type) type {
                 return true;
             }
 
-            fn fail(sim: *Simulator, ref: Ref, error_name: M.Error) Err!bool {
+            fn fail(sim: *Simulator, ref: Ref, error_name: M.Error, seed: u64) Err!bool {
                 if (comptime !has_operations) return false;
                 const a = sim.scratch.allocator();
                 const index = sim.heldIndex(ref) orelse return false;
@@ -1742,9 +1770,10 @@ pub fn Simulation(comptime M: type) type {
                 const failed = world.vtable.fail(held.arena.allocator(), world.ptr, held.request, error_name) catch |e|
                     return sim.hookFailed("fail", e);
                 const err = failed orelse return false;
-                try sim.begin(.{ .fail = .{ .ref = ref, .error_name = error_name } });
+                try sim.begin(.{ .fail = .{ .ref = ref, .error_name = error_name, .seed = seed } });
                 const h = sim.held.orderedRemove(index);
                 defer sim.freeHeld(h);
+                try sim.askLeft(h, err, seed);
                 const call = &h.request.call;
                 const effect = h.request.waitsFor().?;
                 sim.effectEnded(effect, .{ .failure = err });
@@ -1783,20 +1812,22 @@ pub fn Simulation(comptime M: type) type {
 
             /// The executor gives a held effect up at once: it ends with
             /// `Cancelled`, which the call's `step` is handed.
-            fn cancel(sim: *Simulator, ref: Ref) Err!bool {
+            fn cancel(sim: *Simulator, ref: Ref, seed: u64) Err!bool {
                 if (comptime !has_operations) return false;
                 const a = sim.scratch.allocator();
                 const index = sim.heldIndex(ref) orelse return false;
                 const id = sim.held.items[index].request.call.id;
                 if (!sim.inFlight(id) or !sim.held.items[index].request.cancellable) return false;
-                try sim.begin(.{ .cancel = ref });
+                try sim.begin(.{ .cancel = .{ .ref = ref, .seed = seed } });
                 const marked = sim.rt.cancel(id);
                 const reason = try whyRejected(a, marked);
                 const ev = if (marked != .shown) marked else blk: {
                     const h = sim.held.orderedRemove(index);
                     defer sim.freeHeld(h);
                     const cause = try a.print("{t} was cancelled", .{h.request.call.op});
-                    const cancelled: Outcome = .{ .failure = .{ .name = .Cancelled, .cause = cause } };
+                    const failure: OpError = .{ .name = .Cancelled, .cause = cause };
+                    try sim.askLeft(h, failure, seed);
+                    const cancelled: Outcome = .{ .failure = failure };
                     sim.effectEnded(h.request.waitsFor().?, cancelled);
                     break :blk try sim.drive(sim.rt.resolve(id, cancelled));
                 };
@@ -1804,6 +1835,22 @@ pub fn Simulation(comptime M: type) type {
                 if (reason) |why|
                     return sim.violate("cancelling a cancellable request in flight was rejected: {s}", .{why});
                 return true;
+            }
+
+            /// The world is told what the held effect `h` left, which ends with `failure`, before
+            /// the call is handed it: from a generator of the step's own `seed`.
+            /// The seed of a step that fails or cancels an effect, which drives the world's `left`:
+            /// drawn only for a world that has the hook, so one without it takes the course it
+            /// takes without the hook.
+            fn leftSeed(sim: *Simulator) u64 {
+                return if (sim.world.leaves) sim.random().int(u64) else 0;
+            }
+
+            fn askLeft(sim: *Simulator, h: *Held, failure: OpError, seed: u64) Err!void {
+                var prng: std.Random.DefaultPrng = .init(seed);
+                const world = sim.world;
+                world.vtable.left(h.arena.allocator(), world.ptr, h.request, failure, prng.random()) catch |e|
+                    return sim.hookFailed("left", e);
             }
 
             fn task(sim: *Simulator, which: M.Task) Err!bool {

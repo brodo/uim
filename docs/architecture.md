@@ -352,6 +352,12 @@ while a context menu is open.
   data. Nothing is made up from a type. The simulator fails an effect with any error of the
   machine an effect can end with, never with one only the app core raises (`core_errors`) or the
   runtime (`Busy`, `Superseded`).
+- **What a failure left.** An executor that fails or is cancelled may have done some of its
+  work. Where the simulator fails an effect, or cancels its call, it first asks the world's
+  optional `left(arena, effect, job, failure, random)` what the effect left, with a generator
+  of the step's own, whose seed the step holds: the world changes as the work done so far
+  changed it, and the call is handed the failure after. A world without the hook is left as it
+  was, and draws no seed for it, so its course is the same as without it.
 - **One seed.** Every choice comes from one seeded random generator and the core is
   deterministic, so running a seed again reproduces its violation. Each seed runs twice and both
   runs must take the same course.
@@ -361,8 +367,8 @@ while a context menu is open.
   world seeds its own generator with it and draws from that for the state it starts in and in
   `execute`, and from nothing else. `candidates`, and a `fail` that returns null, run while a
   message is chosen and not when its step is replayed, so what they do at random they work out
-  from the seed. `disturb` gets the generator of its own step. A replayed `start` hands over
-  the seed it recorded.
+  from the seed. `disturb` and `left` get the generator of their own step. A replayed `start`
+  hands over the seed it recorded.
 - **Shrinking.** Each message is also kept as a step that can be replayed without the seed. A
   violation is reported with the shortest sequence of steps the simulator finds that still
   violates: it replays the steps with chunks left out, then single ones (`shrink`).

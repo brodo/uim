@@ -399,6 +399,83 @@ test "steps replay the course of a run" {
     for (first.log.items, second.log.items) |a, b| try expectEqualStrings(a, b);
 }
 
+/// The world of `busy` with the hook `left`, which writes down each effect it is asked about, the
+/// error it ends with and a number drawn from the step's generator.
+const Leaving = struct {
+    const Rt = Busy.Rt;
+
+    core: *Core(busy),
+    world: Busy.World,
+    left_by: std.ArrayList([]const u8) = .empty,
+    arena: std.heap.ArenaAllocator = .init(gpa),
+
+    fn create() !*Leaving {
+        const mk: Maker(busy) = .{};
+        const l = try gpa.create(Leaving);
+        l.* = .{ .core = try mk.make(), .world = undefined };
+        l.world = .of(l);
+        return l;
+    }
+
+    fn destroy(l: *Leaving) void {
+        l.core.destroy();
+        l.arena.deinit();
+        gpa.destroy(l);
+    }
+
+    pub fn fail(
+        l: *Leaving,
+        a: Allocator,
+        comptime err: busy.DataError,
+        request: *const Rt.Request,
+    ) !?busy.DataOf(err) {
+        return l.core.fail(a, err, request);
+    }
+
+    pub fn left(
+        l: *Leaving,
+        _: Allocator,
+        comptime effect: busy.Effect,
+        job: *Busy.Job,
+        failure: Rt.OpError,
+        random: std.Random,
+    ) !void {
+        const line = try l.arena.allocator().print("{t} {t} {t} {d}", .{
+            job.request.call.op, effect, failure.name, random.int(u16),
+        });
+        try l.left_by.append(l.arena.allocator(), line);
+    }
+};
+
+test "a world is told what an effect the simulator fails or cancels left, and a replay tells it again" {
+    const first = try Leaving.create();
+    defer first.destroy();
+    var s: Busy.Simulator = .init(gpa, first.core.runtime, first.world, 3, .{});
+    defer s.deinit();
+    try expect(try s.run(600) == null);
+    // Once for each effect failed and each call cancelled, and for nothing that finished.
+    var failed: usize = 0;
+    var cancelled: usize = 0;
+    for (s.log.items) |line| {
+        failed += @intFromBool(std.mem.startsWith(u8, line, "fail "));
+        cancelled += @intFromBool(std.mem.startsWith(u8, line, "cancel "));
+    }
+    try expect(failed != 0 and cancelled != 0);
+    try expectEqual(failed + cancelled, first.left_by.items.len);
+    var told_cancelled: usize = 0;
+    for (first.left_by.items) |line| told_cancelled += @intFromBool(std.mem.indexOf(u8, line, " Cancelled ") != null);
+    try expectEqual(cancelled, told_cancelled);
+
+    // The steps hold the seed of what the world draws.
+    const second = try Leaving.create();
+    defer second.destroy();
+    var t: Busy.Simulator = .init(gpa, second.core.runtime, second.world, 0, .{});
+    defer t.deinit();
+    try expect(try t.replay(s.steps.items) == null);
+    try expectEqual(first.left_by.items.len, second.left_by.items.len);
+    for (first.left_by.items, second.left_by.items) |x, y| try expectEqualStrings(x, y);
+}
+
 test "a world without hooks, for a machine without results and error data" {
     const mk: Maker(plain) = .{};
     const core = try mk.make();
