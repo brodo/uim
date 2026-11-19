@@ -241,7 +241,7 @@ test "a quit ends a call that waits for its turn and one a newer one replaced, a
     try expectEqual(0, c.runtime.takeStarted().len);
     _ = try shown(c.runtime.send(.quit, {}, null));
     try expectEqual(1, c.runtime.background.count());
-    try expect(c.runtime.pending == null);
+    try expect(c.runtime.window.pending == null);
     try expect(c.runtime.resolve(write_id, 1, .{ .result = .{ .Write = {} } }) == .finished);
 
     const d = Core.create(gpa);

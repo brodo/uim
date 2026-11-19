@@ -98,7 +98,7 @@ test "the log of a session of the large machine is written, read back and replay
         try expectEqual(null, replayed.differs);
     }
     try expectEqual(3, count);
-    try expectEqual(rt.revision, fresh.revision);
+    try expectEqual(rt.window.revision, fresh.window.revision);
 }
 
 test "the large machine has a digest" {

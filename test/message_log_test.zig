@@ -193,7 +193,7 @@ fn replayed(text: []const u8) !*Busy {
 fn expectSame(a: *Busy, b: *Busy) !void {
     try expectEqualStrings(a.trail.items, b.trail.items);
     try expectEqual(a.ok, b.ok);
-    try expectEqual(a.runtime.edits, b.runtime.edits);
+    try expectEqual(a.runtime.window.edits, b.runtime.window.edits);
     try expect(uim.typed.eql(a.runtime.state().*, b.runtime.state().*));
     const shown_a = a.runtime.refresh();
     const shown_b = b.runtime.refresh();

@@ -234,7 +234,12 @@ Tests inject fake or scripted executors in the same place.
 The rule: **state goes in the core if a condition, a route, an operation, a validator or a test
 reads it, or if it must survive a restart**. Everything else is visual and stays in the shell.
 A core serves one window: it has one view stack, and its messages and events name no window.
-An app with several windows creates a core for each.
+An app with several windows creates a core for each. The runtime keeps what the window has in
+one `Window`: its stack of views and its revision, the error it shows, the form of its top view
+with the edits and refusals of each form, and its slot of blocking and detached calls. The rest
+is the app's: the live state, the calls of the background, the turns of subjects and of effects,
+the runs of the sources and whether the session runs, quits or has ended
+([ADR 0216](../../docs/adr/0216-a-machine-has-windows-each-with-its-own-views-and-calls.md)).
 
 - Facts about the app's data
   - Owner: core

@@ -1829,7 +1829,7 @@ test "the C ABI: a session it records, read back and replayed on a fresh runtime
     try expectEqual(original.applied.items.len, fresh.applied.items.len);
     for (original.applied.items, fresh.applied.items) |a, b| try expectEqualStrings(a, b);
     try expectEqual(.{ original.external, original.progress }, .{ fresh.external, fresh.progress });
-    try expectEqual(core.runtime.revision, rt.revision);
+    try expectEqual(core.runtime.window.revision, rt.window.revision);
     try expectEqualStrings(text, out.written());
 }
 

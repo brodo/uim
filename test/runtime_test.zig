@@ -899,7 +899,7 @@ test "a view is left when its ground is gone" {
     defer s.destroy();
     _ = s.hstart();
     try expectEqual(.Extra, (try Req.shown(s.hsend(.extra, {}))).top().view);
-    const revision = s.rt.revision;
+    const revision = s.rt.window.revision;
     const ev = try Req.shown(s.hnotify(.{ .ok = false }));
     try expectStack(ev, &.{.Home});
     try expectEqualSlices(@as([]const @TypeOf(ev.top().view), s.world.closed.items), &.{ .Home, .Extra });
@@ -1428,7 +1428,7 @@ test "a second click does not confirm the next dialog" {
     const sure_revision = sure.revision;
     const late = try Revisions.rejected(s.sendAt(.submit, ask)); // the double click, meant for Ask
     try expectEqual(.stale, late.reason);
-    try expect(s.rt.pending == null); // Op.B did not start
+    try expect(s.rt.window.pending == null); // Op.B did not start
     try expectEqual(.Sure, s.rt.top().?.view);
     try expectEqual(.@"Op.B", (try s.requested(s.sendAt(.submit, sure_revision))).call.op);
 }

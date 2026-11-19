@@ -29,7 +29,7 @@ test "the last of 1100 actions hands on the constant param it sets" {
     try expectEqual(.Home, shown.top().view);
     _ = rt.send(.a1097, {}, shown.revision);
     try expectEqual(.Home, rt.top().?.view);
-    _ = rt.send(.open, {}, rt.revision);
+    _ = rt.send(.open, {}, rt.window.revision);
     try expectEqual(7, rt.top().?.params.Item.n);
 }
 
@@ -50,7 +50,7 @@ test "the log of a session of the machine of 1100 actions is written, read back 
     rt.recorder = log.recorder();
     const shown = rt.start().shown;
     _ = rt.send(.a1097, {}, shown.revision);
-    _ = rt.send(.route, {}, rt.revision);
+    _ = rt.send(.route, {}, rt.window.revision);
 
     var read = try uim.MessageLog(g).Reader.init(gpa, out.written());
     defer read.deinit();

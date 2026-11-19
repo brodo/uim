@@ -1305,20 +1305,14 @@ pub fn Runtime(comptime M: type) type {
         app: App,
         /// Holds the cause of the failure, for the runtime's lifetime.
         arena: ArenaAllocator,
-        stack: std.ArrayList(*FrameBox) = .empty,
+        /// The window: its views, its error, its form and its slot.
+        window: Window,
         /// The views the current message closed. Freed when the next one begins.
         closed: std.ArrayList(*FrameBox) = .empty,
         /// `quitting` while a quit waits for the calls that run: the session
         /// takes their reports, and finishes when the last has ended.
         status: enum { new, running, quitting, finished, failed } = .new,
         failed: Self.Failed = .{ .reason = .internal, .cause = "" },
-        /// The error of the last failed call, until an accepted action clears it. A route reads
-        /// it, and an event carries it unless `err_quiet`: the call followed a quiet route.
-        err: ?ErrorInfo = null,
-        err_quiet: bool = false,
-        err_arena: ArenaAllocator,
-        /// The blocking or detached call, which holds the slot.
-        pending: ?*Box = null,
         /// The concurrent calls and those of tasks, in the order they were made.
         background: std.AutoArrayHashMapUnmanaged(u64, *Box) = .empty,
         /// The calls a newer one replaced while an effect of theirs was in flight.
@@ -1326,8 +1320,6 @@ pub fn Runtime(comptime M: type) type {
         /// The calls marked as cancelling, until a step of theirs ends with
         /// `Cancelled` or they end.
         cancelling: std.AutoHashMapUnmanaged(u64, void) = .empty,
-        /// Counts the changes of the view stack.
-        revision: u64 = 0,
         started: std.ArrayList(u64) = .empty,
         next_id: u64 = 1,
         /// Counts the steps that asked for an effect, in the order they did:
@@ -1349,14 +1341,6 @@ pub fn Runtime(comptime M: type) type {
         /// `answered_arena`. Forgotten with the live state.
         answered: std.ArrayList(Answered) = .empty,
         answered_arena: ArenaAllocator,
-        /// The form of the top view as `validate` said it last, in
-        /// `form_arena`. Null when it is to be asked again, as `live` is.
-        form: ?Form = null,
-        form_arena: ArenaAllocator,
-        /// How many edits of each form the runtime has received in the session.
-        edits: [form_names.len]u64 = @splat(0),
-        /// How many submits each form has refused in the session.
-        refused: [form_names.len]u64 = @splat(0),
         broken_cause: []const u8 = "",
         /// Steps the current message has taken in `resolveTarget`.
         steps: usize = 0,
@@ -1396,30 +1380,95 @@ pub fn Runtime(comptime M: type) type {
             run: Run,
         };
 
+        /// What a window has: its stack of open views and the revision that
+        /// counts its changes, the error it shows, the form of its top view
+        /// with the edits and refusals of each form, and its slot of blocking
+        /// and detached calls.
+        const Window = struct {
+            stack: std.ArrayList(*FrameBox) = .empty,
+            /// Counts the changes of the view stack.
+            revision: u64 = 0,
+            /// The error of the last failed call, until an accepted action clears it. A route reads
+            /// it, and an event carries it unless `err_quiet`: the call followed a quiet route.
+            err: ?ErrorInfo = null,
+            err_quiet: bool = false,
+            err_arena: ArenaAllocator,
+            /// The blocking or detached call, which holds the slot.
+            pending: ?*Box = null,
+            /// The form of the top view as `validate` said it last, in
+            /// `form_arena`. Null when it is to be asked again, as the live state is.
+            form: ?Form = null,
+            form_arena: ArenaAllocator,
+            /// How many edits of each form the runtime has received in the session.
+            edits: [form_names.len]u64 = @splat(0),
+            /// How many submits each form has refused in the session.
+            refused: [form_names.len]u64 = @splat(0),
+
+            fn init(gpa: Allocator) Window {
+                return .{ .err_arena = .init(gpa), .form_arena = .init(gpa) };
+            }
+
+            /// The top view, if a view is open.
+            fn top(w: *const Window) ?Frame {
+                if (w.stack.items.len == 0) return null;
+                return w.stack.items[w.stack.items.len - 1].frame;
+            }
+
+            /// The blocking call the window waits for, if any.
+            fn waiting(w: *const Window) ?*const Request {
+                const p = w.pending orelse return null;
+                return if (p.request.call.mode == .blocking) &p.request else null;
+            }
+
+            /// Does the call that holds the slot keep the action out? Only
+            /// quitting gets through a blocking one; beside a detached one, an
+            /// action that could start a blocking or detached operation doesn't.
+            fn busy(w: *const Window, info: ?*const m.Accepted) bool {
+                if (w.pending == null) return false;
+                if (w.waiting() != null) return info == null or info.?.def.do != .quit;
+                return info != null and info.?.exclusive;
+            }
+
+            /// The open view nearest the top that declares `list`, if any.
+            fn openWithList(w: *const Window, list: M.List) ?Frame {
+                var i = w.stack.items.len;
+                while (i > 0) {
+                    i -= 1;
+                    const open = w.stack.items[i].frame;
+                    if (std.mem.indexOfScalar(m.Index, viewDef(open.view).lists, indexOf(list)) != null) return open;
+                }
+                return null;
+            }
+
+            /// The views of the stack, the bottom one first, allocated in `a`.
+            fn stackViews(w: *const Window, a: Allocator) []const M.View {
+                const views = must(a.alloc(M.View, w.stack.items.len));
+                for (views, w.stack.items) |*v, f| v.* = f.frame.view;
+                return views;
+            }
+        };
+
         pub fn create(gpa: Allocator, app: App) *Self {
             const rt = must(gpa.create(Self));
             rt.* = .{
                 .gpa = gpa,
                 .app = app,
                 .arena = .init(gpa),
-                .err_arena = .init(gpa),
+                .window = .init(gpa),
                 .shown_arena = .init(gpa),
                 .scratch = .init(gpa),
                 .query = .init(gpa),
                 .live_arena = .init(gpa),
                 .answered_arena = .init(gpa),
-                .form_arena = .init(gpa),
                 .switched_arena = .init(gpa),
             };
             return rt;
         }
 
         pub fn destroy(rt: *Self) void {
-            for (rt.stack.items) |f| rt.freeFrame(f);
-            rt.stack.deinit(rt.gpa);
+            rt.freeWindow(&rt.window);
             for (rt.closed.items) |f| rt.freeFrame(f);
             rt.closed.deinit(rt.gpa);
-            if (rt.pending) |b| rt.freeBox(b);
             for (rt.background.values()) |b| rt.freeBox(b);
             rt.background.deinit(rt.gpa);
             for (rt.draining.values()) |b| rt.freeBox(b);
@@ -1427,13 +1476,11 @@ pub fn Runtime(comptime M: type) type {
             rt.cancelling.deinit(rt.gpa);
             rt.started.deinit(rt.gpa);
             rt.arena.deinit();
-            rt.err_arena.deinit();
             rt.shown_arena.deinit();
             rt.scratch.deinit();
             rt.query.deinit();
             rt.live_arena.deinit();
             rt.answered_arena.deinit();
-            rt.form_arena.deinit();
             for (rt.runs.items) |box| rt.freeRun(box);
             rt.runs.deinit(rt.gpa);
             for (rt.ended_runs.items) |box| rt.freeRun(box);
@@ -1452,23 +1499,22 @@ pub fn Runtime(comptime M: type) type {
             if (rt.status != .new) return rt.after(reject(.start, .already_started, "the session has already started"));
             rt.status = .running;
             rt.begin();
-            return rt.after(rt.guard(rt.resolveTarget(tables.start, null, .none, .{}, null, null)));
+            return rt.after(rt.guard(rt.resolveTarget(&rt.window, tables.start, null, .none, .{}, null, null)));
         }
 
         /// How many views are open.
         pub fn depth(rt: *const Self) usize {
-            return rt.stack.items.len;
+            return rt.window.stack.items.len;
         }
 
         /// The open view at `index`, counted from the bottom of the stack.
         pub fn frameAt(rt: *const Self, index: usize) Frame {
-            return rt.stack.items[index].frame;
+            return rt.window.stack.items[index].frame;
         }
 
         /// The top view, if a view is open.
         pub fn top(rt: *const Self) ?Frame {
-            if (rt.stack.items.len == 0) return null;
-            return rt.stack.items[rt.stack.items.len - 1].frame;
+            return rt.window.top();
         }
 
         /// Does a quit wait for the calls that run? The runtime then takes
@@ -1485,8 +1531,7 @@ pub fn Runtime(comptime M: type) type {
 
         /// The blocking call the machine waits for, if any.
         pub fn waiting(rt: *const Self) ?*const Request {
-            const p = rt.pending orelse return null;
-            return if (p.request.call.mode == .blocking) &p.request else null;
+            return rt.window.waiting();
         }
 
         /// The live state as the app core publishes it now, for a driver's
@@ -1519,7 +1564,7 @@ pub fn Runtime(comptime M: type) type {
         /// calls a hook itself; valid until the next message.
         pub fn running(rt: *const Self, a: Allocator) []const Running {
             var out: std.ArrayList(Running) = .empty;
-            if (rt.pending) |p| must(out.append(a, rt.runningOf(p)));
+            if (rt.window.pending) |p| must(out.append(a, rt.runningOf(p)));
             for (rt.background.values()) |b| must(out.append(a, rt.runningOf(b)));
             return out.items;
         }
@@ -1589,7 +1634,7 @@ pub fn Runtime(comptime M: type) type {
         /// one turn, as a simulation reads it.
         pub fn calls(rt: *const Self, a: Allocator) []const InTurn {
             var out: std.ArrayList(InTurn) = .empty;
-            if (rt.pending) |p| must(out.append(a, inTurn(p)));
+            if (rt.window.pending) |p| must(out.append(a, inTurn(p)));
             for (rt.background.values()) |b| must(out.append(a, inTurn(b)));
             for (rt.draining.values()) |b| must(out.append(a, inTurn(b)));
             std.mem.sort(InTurn, out.items, {}, struct {
@@ -1645,7 +1690,7 @@ pub fn Runtime(comptime M: type) type {
             rt.heard(.{ .send = .{ .action = action, .payload = payload, .revision = revision } });
             if (rt.gate(.{ .send = action }, false)) |ev| return rt.after(ev);
             rt.begin();
-            return rt.after(rt.guard(rt.sendInner(action, payload, revision)));
+            return rt.after(rt.guard(rt.sendInner(&rt.window, action, payload, revision)));
         }
 
         /// Starts a background task that no source starts. A task a source
@@ -1665,7 +1710,7 @@ pub fn Runtime(comptime M: type) type {
                 "{t} starts {t}: it comes with a run of it",
                 .{ source, task },
             )));
-            return rt.after(rt.guard(rt.startTaskInner(task, message)));
+            return rt.after(rt.guard(rt.startTaskInner(&rt.window, task, message)));
         }
 
         /// A run of a source starts a task its source names, as `startTask`
@@ -1685,7 +1730,7 @@ pub fn Runtime(comptime M: type) type {
                 "{t} doesn't start {t}",
                 .{ on.source, task },
             )));
-            return rt.after(rt.guard(rt.startTaskInner(task, message)));
+            return rt.after(rt.guard(rt.startTaskInner(&rt.window, task, message)));
         }
 
         /// A run of a source posts a notification of a kind its source
@@ -1870,10 +1915,11 @@ pub fn Runtime(comptime M: type) type {
             const form = std.meta.activeTag(fields);
             const message: Message = .{ .edit = form };
             if (rt.gate(message, true)) |ev| return ev;
-            rt.edits[indexOf(form)] += 1;
+            const w = &rt.window;
+            w.edits[indexOf(form)] += 1;
             rt.begin();
-            if (rt.stale(message, revision)) |ev| return ev;
-            const open = for (rt.stack.items) |f| {
+            if (rt.stale(w, message, revision)) |ev| return ev;
+            const open = for (w.stack.items) |f| {
                 if (M.formOf(f.frame.view) == form) break true;
             } else false;
             if (!open) return reject(message, .no_form, print(
@@ -1894,7 +1940,7 @@ pub fn Runtime(comptime M: type) type {
             rt.heard(.{ .refuse = rejected });
             if (rt.status == .running) switch (rejected.message) {
                 .edit => |of| if (of) |form| {
-                    rt.edits[indexOf(form)] += 1;
+                    rt.window.edits[indexOf(form)] += 1;
                 },
                 else => {},
             };
@@ -1915,22 +1961,17 @@ pub fn Runtime(comptime M: type) type {
             limit: usize,
             revision: ?u64,
         ) ?[]const M.Item {
-            if (revision != null and revision.? != rt.revision) return null;
+            const w = &rt.window;
+            if (revision != null and revision.? != w.revision) return null;
             if (!rt.inSession()) return null;
-            const frame = rt.openWithList(list) orelse return null;
+            const frame = w.openWithList(list) orelse return null;
             return rt.app.vtable.slice(arena, rt.app.ptr, frame, list, offset, limit);
         }
 
         /// The open view nearest the top that declares `list`, whose list
         /// `slice` reads, if any.
         pub fn openWithList(rt: *const Self, list: M.List) ?Frame {
-            var i = rt.stack.items.len;
-            while (i > 0) {
-                i -= 1;
-                const open = rt.stack.items[i].frame;
-                if (std.mem.indexOfScalar(m.Index, viewDef(open.view).lists, indexOf(list)) != null) return open;
-            }
-            return null;
+            return rt.window.openWithList(list);
         }
 
         /// The calls that asked for an effect since the last call and still
@@ -1991,7 +2032,7 @@ pub fn Runtime(comptime M: type) type {
         pub fn availableActions(rt: *Self) []const M.Action {
             _ = rt.query.reset(.retain_capacity);
             rt.changed();
-            return rt.available(rt.query.allocator());
+            return rt.offer(&rt.window, rt.query.allocator(), false).actions;
         }
 
         /// The actions of the top view withheld for a reason of their
@@ -2000,7 +2041,7 @@ pub fn Runtime(comptime M: type) type {
         pub fn withheld(rt: *Self) []const Withheld {
             _ = rt.query.reset(.retain_capacity);
             rt.changed();
-            return rt.offer(rt.query.allocator(), true).withheld;
+            return rt.offer(&rt.window, rt.query.allocator(), true).withheld;
         }
 
         pub fn isAvailable(rt: *Self, action: M.Action) bool {
@@ -2073,7 +2114,7 @@ pub fn Runtime(comptime M: type) type {
         /// whose run ended by itself stays off while it is given.
         fn updateSources(rt: *Self) void {
             if (comptime noCase(M.SourceRequest)) return;
-            const frame = if (rt.status == .running) rt.top() else null;
+            const frame = if (rt.status == .running) rt.window.top() else null;
             const view = if (frame) |f| f.view else {
                 rt.turn(null, &.{});
                 return;
@@ -2179,18 +2220,18 @@ pub fn Runtime(comptime M: type) type {
             return result catch rt.fail(.internal, rt.broken_cause);
         }
 
-        fn sendInner(rt: *Self, action: M.Action, payload: M.Payload, revision: ?u64) Broken!Event {
+        fn sendInner(rt: *Self, w: *Window, action: M.Action, payload: M.Payload, revision: ?u64) Broken!Event {
             const a = rt.scratch.allocator();
             const message: Message = .{ .send = action };
-            if (rt.stale(message, revision)) |ev| return ev;
-            const frame = rt.top() orelse return reject(message, .busy, "no view is open yet");
+            if (rt.stale(w, message, revision)) |ev| return ev;
+            const frame = w.top() orelse return reject(message, .busy, "no view is open yet");
             const found = findAction(frame.view, action);
-            if (rt.busy(found)) return reject(message, .busy, rt.waitingFor());
+            if (w.busy(found)) return reject(message, .busy, rt.waitingFor(w));
             const info = found orelse
                 return reject(message, .no_such_action, print(a, "{t} has no action {t}", .{ frame.view, action }));
-            const refused = rt.refusal(info, rt.liveState());
+            const refused = rt.refusal(w, info, rt.liveState());
             if (refused) |why| switch (why) {
-                .busy => return reject(message, .busy, rt.waitingFor()),
+                .busy => return reject(message, .busy, rt.waitingFor(w)),
                 .not_available => |reason| return reject(message, .not_available, withheldFor(a, reason)),
                 .form => {},
             };
@@ -2199,10 +2240,10 @@ pub fn Runtime(comptime M: type) type {
                 "{t} takes {t}, not {t}",
                 .{ action, toEnum(std.meta.Tag(M.Payload), info.def.payload), std.meta.activeTag(payload) },
             ));
-            if (refused != null and refused.? == .form) return rt.refuseSubmit(frame.view);
+            if (refused != null and refused.? == .form) return rt.refuseSubmit(w, frame.view);
 
-            rt.err = null;
-            rt.err_quiet = false;
+            w.err = null;
+            w.err_quiet = false;
             // The top view's params, then the action's constants, then the
             // payload. It points into the view's params, which outlive this
             // message even if the view closes.
@@ -2214,13 +2255,13 @@ pub fn Runtime(comptime M: type) type {
                 if (viewDef(frame.view).form) |index| toEnum(M.Form, index) else null
             else
                 null;
-            return rt.resolveTarget(info.def.do, action, payload, context, info.def.then, form);
+            return rt.resolveTarget(w, info.def.do, action, payload, context, info.def.then, form);
         }
 
-        /// Starts `task`, for `message`: a `start_task`, or a `post_task` of a run. While a call
-        /// of it runs, a task that runs once more marks that call, and any other is refused.
-        fn startTaskInner(rt: *Self, task: M.Task, message: Message) Broken!Event {
-            if (rt.top() == null) return reject(message, .busy, "no view is open yet");
+        /// Starts `task` in `w`, for `message`: a `start_task`, or a `post_task` of a run. While
+        /// a call of it runs, a task that runs once more marks that call, and any other is refused.
+        fn startTaskInner(rt: *Self, w: *Window, task: M.Task, message: Message) Broken!Event {
+            if (w.top() == null) return reject(message, .busy, "no view is open yet");
             for (rt.background.values()) |b| {
                 if (b.request.call.task != task) continue;
                 if (taskDef(task).while_running == .refused) return reject(message, .already_running, "");
@@ -2228,7 +2269,7 @@ pub fn Runtime(comptime M: type) type {
                 rt.probed(.{ .while_running = task });
                 return rt.snapshot();
             }
-            return switch (try rt.beginTask(task)) {
+            return switch (try rt.beginTask(w, task)) {
                 .begun => rt.snapshot(),
                 .not_available => reject(message, .not_available, "not available in the current state"),
             };
@@ -2240,16 +2281,17 @@ pub fn Runtime(comptime M: type) type {
         fn endedTask(rt: *Self, box: *const Box, cancelled: bool) Broken!void {
             if (!box.once_more or cancelled) return;
             const task = box.request.call.task.?;
-            if (rt.top() == null) return;
-            if (try rt.beginTask(task) == .begun) rt.probed(.{ .once_more = task });
+            const w = rt.windowOfCall(box);
+            if (w.top() == null) return;
+            if (try rt.beginTask(w, task) == .begun) rt.probed(.{ .once_more = task });
         }
 
-        /// Makes a call of `task`, which no call of runs, with a view open, where its condition
-        /// holds. One that ends at its first step is the app core's, as is an error `prepare`
-        /// fails it with: it is begun all the same.
-        fn beginTask(rt: *Self, task: M.Task) Broken!enum { begun, not_available } {
+        /// Makes a call of `task`, which no call of runs, with a view of `w` open, where its
+        /// condition holds. One that ends at its first step is the app core's, as is an error
+        /// `prepare` fails it with: it is begun all the same.
+        fn beginTask(rt: *Self, w: *Window, task: M.Task) Broken!enum { begun, not_available } {
             const a = rt.scratch.allocator();
-            const frame = rt.top().?;
+            const frame = w.top().?;
             const cx: StateCx = .{ .state = rt.liveState(), .view = frame.view };
             if (!M.conditions.taskWhen(task, cx)) return .not_available;
             const op = toEnum(M.Operation, taskDef(task).operation);
@@ -2266,7 +2308,7 @@ pub fn Runtime(comptime M: type) type {
                 .payload = .none,
                 .params = params,
                 .view = frame.view,
-                .stack = rt.stackViews(ba),
+                .stack = w.stackViews(ba),
                 .task = task,
                 .mode = .concurrent,
                 .id = rt.next_id,
@@ -2308,7 +2350,7 @@ pub fn Runtime(comptime M: type) type {
             }
             rt.draining.clearRetainingCapacity();
             rt.changed();
-            if (rt.pending == null and rt.background.count() == 0) {
+            if (rt.window.pending == null and rt.background.count() == 0) {
                 rt.status = .finished;
                 return .finished;
             }
@@ -2323,7 +2365,7 @@ pub fn Runtime(comptime M: type) type {
         fn endQuitting(rt: *Self, box: *Box) Broken!Event {
             rt.unlist(box);
             rt.freeBox(box);
-            if (rt.pending == null and rt.background.count() == 0) {
+            if (rt.window.pending == null and rt.background.count() == 0) {
                 rt.status = .finished;
                 return .finished;
             }
@@ -2463,12 +2505,13 @@ pub fn Runtime(comptime M: type) type {
         /// which a detached call followed when it was made.
         fn ended(rt: *Self, box: *Box, went: Went) Broken!Event {
             const call = &box.request.call;
+            const w = rt.windowOfCall(box);
             switch (went) {
-                .fail => |e| return rt.onError(call.op, e, null, call.action, call.payload, box.context),
+                .fail => |e| return rt.onError(w, call.op, e, null, call.action, call.payload, box.context),
                 .done => {
                     if (call.mode == .detached) return rt.snapshot();
                     const then = box.then_override orelse opDef(call.op).then;
-                    return rt.resolveTarget(then, call.action, call.payload, box.context, null, null);
+                    return rt.resolveTarget(w, then, call.action, call.payload, box.context, null, null);
                 },
                 .going => unreachable,
             }
@@ -2542,7 +2585,8 @@ pub fn Runtime(comptime M: type) type {
         fn unlist(rt: *Self, box: *Box) void {
             const id = box.request.call.id;
             _ = rt.cancelling.remove(id);
-            if (rt.pending == box) rt.pending = null else _ = rt.background.orderedRemove(id);
+            const w = rt.windowOfCall(box);
+            if (w.pending == box) w.pending = null else _ = rt.background.orderedRemove(id);
             rt.changed();
         }
 
@@ -2550,12 +2594,14 @@ pub fn Runtime(comptime M: type) type {
         /// made, if any.
         const Tell = struct { call: *const OpCall, made: ?*const Box = null };
 
-        /// Follows the error route of `err`, whose name and cause are copied
-        /// here, once. The app core hears of it if `tell` is set: for `Busy`,
-        /// which no hook of the call saw, and for the error `prepare` failed
-        /// the call with, which a hook that only reads could not keep.
+        /// Follows the error route of `err` in `w`, whose error it is, with
+        /// its name and cause copied there, once. The app core hears of it if
+        /// `tell` is set: for `Busy`, which no hook of the call saw, and for
+        /// the error `prepare` failed the call with, which a hook that only
+        /// reads could not keep.
         fn onError(
             rt: *Self,
+            w: *Window,
             op: M.Operation,
             err: OpError,
             tell: ?Tell,
@@ -2563,15 +2609,15 @@ pub fn Runtime(comptime M: type) type {
             payload: M.Payload,
             context: M.Context,
         ) Broken!Event {
-            rt.err = null; // it points into the arena
-            _ = rt.err_arena.reset(.retain_capacity);
-            rt.err = .{ .name = err.name, .cause = must(rt.err_arena.allocator().dupe(u8, err.cause)) };
+            w.err = null; // it points into the arena
+            _ = w.err_arena.reset(.retain_capacity);
+            w.err = .{ .name = err.name, .cause = must(w.err_arena.allocator().dupe(u8, err.cause)) };
             if (tell) |t| {
                 rt.app.vtable.applyError(rt.app.ptr, t.call, t.made, err);
                 rt.changed();
             }
             const id = indexOf(err.name);
-            const kept: OpError = .{ .name = err.name, .cause = rt.err.?.cause, .data = err.data };
+            const kept: OpError = .{ .name = err.name, .cause = w.err.?.cause, .data = err.data };
             const next = if (errorRoute(opDef(op).errors, id)) |found| blk: {
                 rt.probed(.{ .op_error = .{ .op = op, .route = found.place, .@"error" = kept } });
                 break :blk found;
@@ -2583,17 +2629,18 @@ pub fn Runtime(comptime M: type) type {
                 "{t}: {t} has no error route ({s})",
                 .{ op, err.name, err.cause },
             ));
-            rt.err_quiet = next.quiet;
-            return rt.resolveTarget(next.target, action, payload, context, null, null);
+            w.err_quiet = next.quiet;
+            return rt.resolveTarget(w, next.target, action, payload, context, null, null);
         }
 
-        /// Goes to `first` and on from there, until a view is shown or the
-        /// machine waits. `first_then` and `first_form` are for the first
+        /// Goes to `first` in `w` and on from there, until a view is shown or
+        /// the machine waits. `first_then` and `first_form` are for the first
         /// operation on the way: the `then` that replaces its own, and the
         /// form the action submitted. A case or the `otherwise` of a route
         /// adds its constants to `context` for what follows it.
         fn resolveTarget(
             rt: *Self,
+            w: *Window,
             first: m.Target,
             action: ?M.Action,
             payload: M.Payload,
@@ -2611,30 +2658,30 @@ pub fn Runtime(comptime M: type) type {
                 rt.steps += 1;
                 switch (target) {
                     .replace => |inner| {
-                        if (rt.top()) |f| if (viewDef(f.view).kind != .main) rt.pop();
+                        if (w.top()) |f| if (viewDef(f.view).kind != .main) rt.pop(w);
                         target = inner.*;
                         continue;
                     },
                     .quit => return rt.quit(),
                     .stay, .back, .home => {
-                        if (rt.stack.items.len == 0)
+                        if (w.stack.items.len == 0)
                             return rt.fail(.no_view, print(a, "'{t}' with no view open", .{target}));
-                        if (target == .back and rt.stack.items.len > 1) rt.pop();
-                        while (target == .home and rt.stack.items.len > 1) rt.pop();
+                        if (target == .back and w.stack.items.len > 1) rt.pop(w);
+                        while (target == .home and w.stack.items.len > 1) rt.pop(w);
                         return .{ .shown = try rt.makeShown() };
                     },
                     .view => |v| {
-                        try rt.show(toEnum(M.View, v), context);
+                        try rt.show(w, toEnum(M.View, v), context);
                         return .{ .shown = try rt.makeShown() };
                     },
                     .route => |r| {
                         const route = routeDef(r);
                         const cx: RouteCx = .{
                             .state = rt.liveState(),
-                            .view = if (rt.top()) |f| f.view else null,
+                            .view = if (w.top()) |f| f.view else null,
                             .context = context,
                             .payload = payload,
-                            .@"error" = rt.err,
+                            .@"error" = w.err,
                             .answers = rt,
                         };
                         const which = toEnum(M.Route, r);
@@ -2654,7 +2701,7 @@ pub fn Runtime(comptime M: type) type {
                     },
                     .operation => |o| {
                         const op = toEnum(M.Operation, o);
-                        if (try rt.runOperation(op, action, payload, context, then_override, form)) |event|
+                        if (try rt.runOperation(w, op, action, payload, context, then_override, form)) |event|
                             return event;
                         target = then_override orelse opDef(op).then;
                         then_override = null;
@@ -2665,10 +2712,11 @@ pub fn Runtime(comptime M: type) type {
             return rt.fail(.loop, print(a, "more than {d} steps without showing a view", .{max_steps}));
         }
 
-        /// Runs an operation. Returns the event to stop at, or null to
+        /// Runs an operation in `w`. Returns the event to stop at, or null to
         /// continue with its `then`. A request it makes is noted in `started`.
         fn runOperation(
             rt: *Self,
+            w: *Window,
             op: M.Operation,
             action: ?M.Action,
             payload: M.Payload,
@@ -2694,22 +2742,22 @@ pub fn Runtime(comptime M: type) type {
                 .payload = typed.clone(ba, payload),
                 .params = params,
                 .form = form,
-                .view = if (rt.top()) |f| f.view else null,
-                .stack = rt.stackViews(ba),
+                .view = if (w.top()) |f| f.view else null,
+                .stack = w.stackViews(ba),
                 .mode = mode,
                 .id = rt.next_id,
             };
             const call = &box.request.call;
             // The slot is taken: the call is not prepared, and fails with `Busy`.
-            if (mode != .concurrent) if (rt.pending) |p| {
+            if (mode != .concurrent) if (w.pending) |p| {
                 const cause = print(a, "waiting for {t}", .{p.request.call.op});
                 const busy_now: OpError = .{ .name = .Busy, .cause = cause };
-                return try rt.onError(op, busy_now, .{ .call = call }, action, payload, context);
+                return try rt.onError(w, op, busy_now, .{ .call = call }, action, payload, context);
             };
             switch (rt.prepareCall(ba, call)) {
                 .fail => |raised| {
                     const err = rt.checkError(op, raised);
-                    return try rt.onError(op, err, .{ .call = call }, action, payload, context);
+                    return try rt.onError(w, op, err, .{ .call = call }, action, payload, context);
                 },
                 .request => |request_of| {
                     rt.fillRequest(box, request_of);
@@ -2721,7 +2769,7 @@ pub fn Runtime(comptime M: type) type {
                         must(rt.background.put(rt.gpa, call.id, box));
                     } else {
                         box.then_override = then_override;
-                        rt.pending = box;
+                        w.pending = box;
                     }
                     keep = true;
                     rt.changed();
@@ -2736,7 +2784,7 @@ pub fn Runtime(comptime M: type) type {
                         .fail => |err| {
                             rt.unlist(box);
                             defer rt.freeBox(box);
-                            return try rt.onError(op, err, null, action, payload, context);
+                            return try rt.onError(w, op, err, null, action, payload, context);
                         },
                     }
                 },
@@ -2778,59 +2826,59 @@ pub fn Runtime(comptime M: type) type {
 
         // ---- views ----
 
-        /// Opens `view` with the params it declares, taken from `context`.
-        fn show(rt: *Self, view: M.View, context: M.Context) Broken!void {
+        /// Opens `view` in `w` with the params it declares, taken from `context`.
+        fn show(rt: *Self, w: *Window, view: M.View, context: M.Context) Broken!void {
             // The checker makes sure every way to a view supplies its params.
             const params = typed.pickCase(M.ViewParams, view, context) orelse return rt.broken(
                 print(rt.scratch.allocator(), "{t} is opened without a param it requires", .{view}),
             );
             const kind = viewDef(view).kind;
             switch (kind) {
-                .main => while (rt.stack.items.len != 0) rt.pop(),
+                .main => while (w.stack.items.len != 0) rt.pop(w),
                 .dialog => {
-                    while (rt.top()) |f| {
+                    while (w.top()) |f| {
                         if (viewDef(f.view).kind.rank() == 0) break;
-                        rt.pop();
+                        rt.pop(w);
                     }
-                    if (rt.top()) |f| if (f.view == view) return;
+                    if (w.top()) |f| if (f.view == view) return;
                 },
-                .foldout, .popover, .menu => while (rt.top()) |f| {
+                .foldout, .popover, .menu => while (w.top()) |f| {
                     if (viewDef(f.view).kind.rank() < kind.rank()) break;
-                    rt.pop();
+                    rt.pop(w);
                 },
             }
-            rt.push(view, params);
+            rt.push(w, view, params);
         }
 
-        fn push(rt: *Self, view: M.View, params: M.ViewParams) void {
+        fn push(rt: *Self, w: *Window, view: M.View, params: M.ViewParams) void {
             const fb = must(rt.gpa.create(FrameBox));
             fb.arena = .init(rt.gpa);
             fb.frame = .{ .view = view, .params = typed.clone(fb.arena.allocator(), params) };
-            must(rt.stack.append(rt.gpa, fb));
-            rt.revision += 1;
+            must(w.stack.append(rt.gpa, fb));
+            w.revision += 1;
             rt.app.vtable.onOpen(rt.app.ptr, fb.frame);
             rt.changed();
         }
 
-        /// Closes the top view. Its params stay until the next message
+        /// Closes the top view of `w`. Its params stay until the next message
         /// begins: the context of the action that closed it may point into them.
-        fn pop(rt: *Self) void {
-            const fb = rt.stack.pop().?;
+        fn pop(rt: *Self, w: *Window) void {
+            const fb = w.stack.pop().?;
             must(rt.closed.append(rt.gpa, fb));
-            rt.revision += 1;
+            w.revision += 1;
             rt.app.vtable.onClose(rt.app.ptr, fb.frame);
             rt.changed();
         }
 
         /// A view with `requires` is only shown while it holds; otherwise the
-        /// machine goes where it says. Only the top view is checked, and not
-        /// while the machine waits for a blocking call.
-        fn leaveViewsThatLostTheirGround(rt: *Self) Broken!void {
+        /// machine goes where it says. Only the top view of `w` is checked,
+        /// and not while it waits for a blocking call.
+        fn leaveViewsThatLostTheirGround(rt: *Self, w: *Window) Broken!void {
             const a = rt.scratch.allocator();
             for (0..max_steps) |_| {
-                const frame = rt.top() orelse return;
+                const frame = w.top() orelse return;
                 const otherwise = viewDef(frame.view).requires orelse return;
-                if (rt.waiting() != null) return;
+                if (w.waiting() != null) return;
                 const cx: ViewCx = .{
                     .state = rt.liveState(),
                     .view = frame.view,
@@ -2838,15 +2886,15 @@ pub fn Runtime(comptime M: type) type {
                     .answers = rt,
                 };
                 if (M.conditions.requires(frame.view, cx)) return;
-                if (otherwise != .view and rt.stack.items.len == 1) return rt.broken(print(
+                if (otherwise != .view and w.stack.items.len == 1) return rt.broken(print(
                     a,
                     "the `requires` of {t} does not hold and no view is below it",
                     .{frame.view},
                 ));
                 switch (otherwise) {
-                    .back => rt.pop(),
-                    .home => while (rt.stack.items.len > 1) rt.pop(),
-                    .view => |v| try rt.show(toEnum(M.View, v), .{}),
+                    .back => rt.pop(w),
+                    .home => while (w.stack.items.len > 1) rt.pop(w),
+                    .view => |v| try rt.show(w, toEnum(M.View, v), .{}),
                     else => unreachable, // the checks allow only back, home or a view
                 }
             }
@@ -2854,30 +2902,31 @@ pub fn Runtime(comptime M: type) type {
         }
 
         fn makeShown(rt: *Self) Broken!*const Shown {
+            const w = &rt.window;
             // While quitting, the views stay as they are.
-            if (rt.status != .quitting) try rt.leaveViewsThatLostTheirGround();
+            if (rt.status != .quitting) try rt.leaveViewsThatLostTheirGround(w);
             _ = rt.shown_arena.reset(.retain_capacity);
             const a = rt.shown_arena.allocator();
             const in_flight = rt.running(a);
             // Every open view shows what the model says now: its view model is built with each event.
-            const stack = must(a.alloc(OpenView, rt.stack.items.len));
-            for (stack, rt.stack.items) |*open, fb| open.* = .{
+            const stack = must(a.alloc(OpenView, w.stack.items.len));
+            for (stack, w.stack.items) |*open, fb| open.* = .{
                 .view = fb.frame.view,
                 .kind = viewDef(fb.frame.view).kind,
                 .params = fb.frame.params,
                 .view_model = rt.app.vtable.viewModel(a, rt.app.ptr, fb.frame, in_flight),
             };
             const entries = rt.entriesOf(a, in_flight);
-            const offered = rt.offer(a, true);
+            const offered = rt.offer(w, a, true);
             const shown = must(a.create(Shown));
             shown.* = .{
                 .stack = stack,
-                .@"error" = if (rt.err_quiet) null else rt.err,
-                .form = if (rt.topForm()) |f| typed.clone(a, f.*) else null,
+                .@"error" = if (w.err_quiet) null else w.err,
+                .form = if (rt.topForm(w)) |f| typed.clone(a, f.*) else null,
                 .actions = offered.actions,
                 .withheld = offered.withheld,
                 .running = entries,
-                .revision = rt.revision,
+                .revision = w.revision,
                 .quitting = rt.status == .quitting,
             };
             return shown;
@@ -2889,8 +2938,8 @@ pub fn Runtime(comptime M: type) type {
                 .finished => return .finished,
                 .new, .running, .quitting => {},
             }
-            if (rt.stack.items.len == 0) {
-                if (rt.pending != null or rt.status == .quitting) return .waiting;
+            if (rt.window.stack.items.len == 0) {
+                if (rt.window.pending != null or rt.status == .quitting) return .waiting;
                 return rt.fail(.no_view, "no view is open");
             }
             return .{ .shown = try rt.makeShown() };
@@ -2902,21 +2951,17 @@ pub fn Runtime(comptime M: type) type {
         /// for a reason of their condition, each with its words.
         const Offer = struct { actions: []const M.Action, withheld: []const Withheld };
 
-        fn available(rt: *Self, a: Allocator) []const M.Action {
-            return rt.offer(a, false).actions;
-        }
-
-        /// What the top view offers now, in `a`; the actions withheld only
-        /// `with_withheld`, since each asks the app core for its words.
-        fn offer(rt: *Self, a: Allocator, with_withheld: bool) Offer {
+        /// What the top view of `w` offers now, in `a`; the actions withheld
+        /// only `with_withheld`, since each asks the app core for its words.
+        fn offer(rt: *Self, w: *Window, a: Allocator, with_withheld: bool) Offer {
             if (rt.status != .running) return .{ .actions = &.{}, .withheld = &.{} };
-            const frame = rt.top() orelse return .{ .actions = &.{}, .withheld = &.{} };
+            const frame = w.top() orelse return .{ .actions = &.{}, .withheld = &.{} };
             const live = rt.liveState();
             var actions: std.ArrayList(M.Action) = .empty;
             var held: std.ArrayList(Withheld) = .empty;
             for (viewDef(frame.view).accepts) |*info| {
                 const action = toEnum(M.Action, info.def.action);
-                const refused = rt.refusal(info, live) orelse {
+                const refused = rt.refusal(w, info, live) orelse {
                     must(actions.append(a, action));
                     continue;
                 };
@@ -2942,25 +2987,16 @@ pub fn Runtime(comptime M: type) type {
             return if (info.source) |view| toEnum(M.View, view) else null;
         }
 
-        /// Does the request that holds the slot keep the action out? Only
-        /// quitting gets through a blocking one; beside a detached one, an
-        /// action that could start a blocking or detached operation doesn't.
-        fn busy(rt: *const Self, info: ?*const m.Accepted) bool {
-            if (rt.pending == null) return false;
-            if (rt.waiting() != null) return info == null or info.?.def.do != .quit;
-            return info != null and info.?.exclusive;
+        /// The detail of a `busy` rejection in `w`, in the scratch arena.
+        fn waitingFor(rt: *Self, w: *const Window) []const u8 {
+            return print(rt.scratch.allocator(), "waiting for {t}", .{w.pending.?.request.call.op});
         }
 
-        /// The detail of a `busy` rejection, in the scratch arena.
-        fn waitingFor(rt: *Self) []const u8 {
-            return print(rt.scratch.allocator(), "waiting for {t}", .{rt.pending.?.request.call.op});
-        }
-
-        /// Why an action of the top view can't run now, or null if it can. A
-        /// call that keeps it out comes first, then its `when`, then its form.
-        fn refusal(rt: *Self, info: *const m.Accepted, live: *const State) ?Refusal(M.Reason) {
-            if (rt.busy(info)) return .busy;
-            const frame = rt.top().?;
+        /// Why an action of the top view of `w` can't run now, or null if it can.
+        /// A call that keeps it out comes first, then its `when`, then its form.
+        fn refusal(rt: *Self, w: *Window, info: *const m.Accepted, live: *const State) ?Refusal(M.Reason) {
+            if (w.busy(info)) return .busy;
+            const frame = w.top().?;
             const cx: ViewCx = .{ .state = live, .view = frame.view, .params = frame.params, .answers = rt };
             switch (M.conditions.verdict(sourceOf(info), info.place, cx)) {
                 .yes => {},
@@ -2968,54 +3004,55 @@ pub fn Runtime(comptime M: type) type {
             }
             if (info.def.valid_form) {
                 // The checks allow `valid_form` only in a view with a form.
-                const form = rt.topForm().?;
+                const form = rt.topForm(w).?;
                 if (!form.valid) return .form;
             }
             return null;
         }
 
-        /// A submit sent in `view` whose form is not valid: the form refuses
-        /// it. Nothing runs, and the current error stays; the refusal counts
-        /// in the form's `refused`, the app core's `onRefused` hears of it,
-        /// and the top view is shown again with what the app core made of it.
-        fn refuseSubmit(rt: *Self, view: M.View) Broken!Event {
+        /// A submit sent in `view`, the top view of `w`, whose form is not
+        /// valid: the form refuses it. Nothing runs, and the current error
+        /// stays; the refusal counts in the form's `refused`, the app core's
+        /// `onRefused` hears of it, and the top view is shown again with what
+        /// the app core made of it.
+        fn refuseSubmit(rt: *Self, w: *Window, view: M.View) Broken!Event {
             const form = M.formOf(view).?;
-            rt.refused[indexOf(form)] += 1;
+            w.refused[indexOf(form)] += 1;
             rt.app.vtable.onRefused(rt.app.ptr, form);
             rt.changed();
             return rt.snapshot();
         }
 
-        /// The form of the top view as the app core's `validate` says it
-        /// now, or null if the top view has none. Asked once, and again
+        /// The form of the top view of `w` as the app core's `validate` says
+        /// it now, or null if the top view has none. Asked once, and again
         /// after `changed`. Valid until then.
-        fn topForm(rt: *Self) ?*const Form {
+        fn topForm(rt: *Self, w: *Window) ?*const Form {
             if (comptime form_names.len == 0) return null;
-            const frame = rt.top() orelse return null;
+            const frame = w.top() orelse return null;
             const index = viewDef(frame.view).form orelse return null;
             const form = toEnum(M.Form, index);
-            if (rt.form) |*held| if (held.form() == form) {
-                held.edits = rt.edits[index];
-                held.refused = rt.refused[index];
+            if (w.form) |*held| if (held.form() == form) {
+                held.edits = w.edits[index];
+                held.refused = w.refused[index];
                 return held;
             };
-            _ = rt.form_arena.reset(.retain_capacity);
-            const checked = rt.app.vtable.validate(rt.form_arena.allocator(), rt.app.ptr, form);
+            _ = w.form_arena.reset(.retain_capacity);
+            const checked = rt.app.vtable.validate(w.form_arena.allocator(), rt.app.ptr, form);
             const valid = switch (checked) {
                 inline else => |c| c.valid(),
             };
-            rt.form = .{ .valid = valid, .edits = rt.edits[index], .refused = rt.refused[index], .checked = checked };
-            return &rt.form.?;
+            w.form = .{ .valid = valid, .edits = w.edits[index], .refused = w.refused[index], .checked = checked };
+            return &w.form.?;
         }
 
-        /// The rejection of a message sent for an older view stack.
-        fn stale(rt: *Self, message: Message, revision: ?u64) ?Event {
+        /// The rejection of a message sent for an older view stack of `w`.
+        fn stale(rt: *Self, w: *const Window, message: Message, revision: ?u64) ?Event {
             const r = revision orelse return null;
-            if (r == rt.revision) return null;
+            if (r == w.revision) return null;
             return reject(message, .stale, print(
                 rt.scratch.allocator(),
                 "sent for revision {d}, now at {d}",
-                .{ r, rt.revision },
+                .{ r, w.revision },
             ));
         }
 
@@ -3094,7 +3131,7 @@ pub fn Runtime(comptime M: type) type {
         /// the answers of the projections.
         fn changed(rt: *Self) void {
             rt.live = null;
-            rt.form = null;
+            rt.window.form = null;
             rt.answered = .empty;
             _ = rt.answered_arena.reset(.retain_capacity);
         }
@@ -3146,7 +3183,7 @@ pub fn Runtime(comptime M: type) type {
 
         fn findBox(rt: *const Self, request_id: u64) ?*Box {
             if (rt.background.get(request_id)) |b| return b;
-            if (rt.pending) |p| if (p.request.call.id == request_id) return p;
+            if (rt.window.pending) |p| if (p.request.call.id == request_id) return p;
             return null;
         }
 
@@ -3160,7 +3197,7 @@ pub fn Runtime(comptime M: type) type {
         fn entriesOf(rt: *Self, a: Allocator, in_flight: []const Running) []const Entry {
             var out: std.ArrayList(Entry) = .empty;
             const doing = rt.app.vtable.doing;
-            if (rt.pending) |p| must(out.append(a, .of(in_flight[out.items.len], doing(a, rt.app.ptr, p))));
+            if (rt.window.pending) |p| must(out.append(a, .of(in_flight[out.items.len], doing(a, rt.app.ptr, p))));
             for (rt.background.values()) |b|
                 must(out.append(a, .of(in_flight[out.items.len], doing(a, rt.app.ptr, b))));
             std.debug.assert(out.items.len == in_flight.len);
@@ -3185,10 +3222,10 @@ pub fn Runtime(comptime M: type) type {
             };
         }
 
-        fn stackViews(rt: *Self, a: Allocator) []const M.View {
-            const views = must(a.alloc(M.View, rt.stack.items.len));
-            for (views, rt.stack.items) |*v, f| v.* = f.frame.view;
-            return views;
+        /// The window the call of `box` was made in: the runtime's one window.
+        fn windowOfCall(rt: *Self, box: *const Box) *Window {
+            _ = box;
+            return &rt.window;
         }
 
         fn newBox(rt: *Self) *Box {
@@ -3231,6 +3268,15 @@ pub fn Runtime(comptime M: type) type {
         fn freeFrame(rt: *Self, fb: *FrameBox) void {
             fb.arena.deinit();
             rt.gpa.destroy(fb);
+        }
+
+        /// Frees what `w` holds: its views, the call in its slot and its arenas.
+        fn freeWindow(rt: *Self, w: *Window) void {
+            for (w.stack.items) |f| rt.freeFrame(f);
+            w.stack.deinit(rt.gpa);
+            if (w.pending) |b| rt.freeBox(b);
+            w.err_arena.deinit();
+            w.form_arena.deinit();
         }
 
         // ---- the tables ----

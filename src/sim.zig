@@ -1435,7 +1435,7 @@ pub fn Simulation(comptime M: type) type {
             /// handled (`settled`).
             pub fn quiet(sim: *const Simulator) bool {
                 const rt = sim.rt;
-                return sim.held.items.len == 0 and rt.pending == null and rt.background.count() == 0 and
+                return sim.held.items.len == 0 and rt.window.pending == null and rt.background.count() == 0 and
                     rt.draining.count() == 0 and sim.settled();
             }
 
@@ -1910,7 +1910,7 @@ pub fn Simulation(comptime M: type) type {
 
             fn inFlight(sim: *const Simulator, id: u64) bool {
                 if (sim.rt.background.contains(id)) return true;
-                return if (sim.rt.pending) |p| p.request.call.id == id else false;
+                return if (sim.rt.window.pending) |p| p.request.call.id == id else false;
             }
 
             fn isHeld(sim: *const Simulator, id: u64) bool {
