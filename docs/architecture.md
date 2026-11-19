@@ -433,8 +433,9 @@ while a context menu is open.
   whatever runs.
 - **Tasks that run once more.** A start of a task that runs once more is never refused as
   `already_running`, from a run or with `start_task`; after a message that ended a call of it a
-  start marked, not cancelled, a call of the task runs where a view is open and its `when`
-  holds. Either is a violation otherwise.
+  start marked, not cancelled, a call of the task began in that message where a view is open
+  and its `when` holds: it runs, or the runtime's probe told of it (`once_more`), as it does of
+  a call that ended at its first step. Either is a violation otherwise.
 - **A quit that waits.** An exploration sends the action that quits as any other it never sent
   in its view, with calls in flight or none; a random session sends none, and a session through
   a host sends it once in `quit_weight` sends of an action

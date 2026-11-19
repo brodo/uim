@@ -1240,7 +1240,7 @@ pub fn Simulation(comptime M: type) type {
             /// a start of it was taken, until that call ends.
             marked: [tables.tasks.len]?u64 = @splat(null),
             /// A task whose marked call ended in the message that runs, where its condition held
-            /// after, and no call of it ran: the generic invariants report it.
+            /// after, and no call of it began: the generic invariants report it.
             not_run: ?M.Task = null,
             /// The hosted session this simulator chooses the messages of: it sends them through
             /// its host, and holds the effects in flight that no executor has run yet.
@@ -1855,17 +1855,36 @@ pub fn Simulation(comptime M: type) type {
             /// Resolves the step the held effect `h` is with `outcome`, and keeps it as
             /// passed if the call goes on.
             fn resolve(sim: *Simulator, h: *const Held, outcome: Outcome) Allocator.Error!Event {
+                var heard: Heard = .{ .outer = sim.rt.probe };
+                sim.rt.probe = .{ .ptr = &heard, .took = Heard.took };
                 const ev = sim.rt.resolve(h.request.call.id, h.request.step, outcome);
+                sim.rt.probe = heard.outer;
                 if (ev != .rejected) try sim.pass(h.request, outcome);
                 const cancelled = outcome == .failure and outcome.failure.name == .Cancelled;
-                sim.endedMarked(h.request.call.id, cancelled, ev);
+                sim.endedMarked(h.request.call.id, cancelled, ev, &heard.once_more);
                 return ev;
             }
 
+            /// What the runtime's probe is told while the simulator resolves a call: the tasks a
+            /// call of which began in place of a marked one. It tells the probe set before it too.
+            const Heard = struct {
+                outer: ?Rt.Probe,
+                once_more: [tables.tasks.len]bool = @splat(false),
+
+                fn took(ptr: *anyopaque, way: Rt.Way) void {
+                    const heard: *Heard = @ptrCast(@alignCast(ptr));
+                    if (comptime has_any_tasks) if (way == .once_more) {
+                        heard.once_more[@backingInt(way.once_more)] = true;
+                    };
+                    if (heard.outer) |p| p.took(p.ptr, way);
+                }
+            };
+
             /// After a resolve of the call `id`: a marked call that ended starts its task again,
             /// unless it was this one and ended `cancelled`. Where a view is open and the task's
-            /// condition holds after the message, a call of it runs.
-            fn endedMarked(sim: *Simulator, id: u64, cancelled: bool, ev: Event) void {
+            /// condition holds after the message, a call of it began in it: it runs, or it ended
+            /// in the same message, at its first step, and the runtime told of it (`begun`).
+            fn endedMarked(sim: *Simulator, id: u64, cancelled: bool, ev: Event, begun: []const bool) void {
                 if (comptime !has_any_tasks) return;
                 for (&sim.marked, 0..) |*mark, i| {
                     const marked = mark.* orelse continue;
@@ -1874,7 +1893,7 @@ pub fn Simulation(comptime M: type) type {
                     if (cancelled and marked == id) continue;
                     if (ev == .finished or ev == .failed or sim.rt.quitting() or sim.rt.depth() == 0) continue;
                     const which: M.Task = @fromBackingInt(@intCast(i));
-                    if (sim.callOfTask(which) != null) continue;
+                    if (begun[i] or sim.callOfTask(which) != null) continue;
                     const cx = .{ .state = sim.rt.state(), .view = @as(?M.View, sim.rt.top().?.view) };
                     if (M.conditions.taskWhen(which, cx)) sim.not_run = which;
                 }
@@ -2811,8 +2830,8 @@ pub fn Simulation(comptime M: type) type {
 
             /// The invariants that hold for every machine. Beside them, a start of a task that
             /// runs once more is never refused as `already_running`, and after a message that
-            /// ended a call of one that a start marked, but cancelled, a call of the task runs
-            /// where a view is open and its condition holds (`endedMarked`).
+            /// ended a call of one that a start marked, but cancelled, a call of the task began in
+            /// it where a view is open and its condition holds (`endedMarked`).
             fn generic(sim: *Simulator, shown: *const Shown, problems: *Problems) Err!void {
                 const depth = sim.rt.depth();
                 if (depth == 0) return;

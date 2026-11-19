@@ -39,6 +39,9 @@ pub const machine: uim.Machine = .{
         .{ .name = .Scan, .op = .@"Op.Read", .when = .isOpen, .while_running = .once_more },
         // Started with `start_task`, and refused while it runs.
         .{ .name = .Sweep, .op = .@"Op.Read", .when = .isOpen },
+        // Started with `start_task`, and run once more: every other call of it ends at its first
+        // step, with no effect, the one run once more among them.
+        .{ .name = .Blink, .op = .@"Op.Read", .when = .isOpen, .while_running = .once_more },
     },
     .sources = &.{.{ .name = .Watch, .starts = &.{.Look}, .when = .isOpen }},
 };
@@ -48,14 +51,15 @@ const S = uim.sim.Simulation(M);
 const Rt = S.Rt;
 const Log = uim.MessageLog(M);
 
-/// The app core, and the world of the simulator: each call reads once. `heard` says which
-/// task each call that ended ran.
+/// The app core, and the world of the simulator: each call reads once, but every second call of
+/// `Blink`, which ends at its first step. `heard` says which task each call that ended ran.
 const Core = struct {
     gpa: Allocator,
     runtime: *Rt,
     world: S.World,
     open: bool = true,
     heard: std.ArrayList(u8) = .empty,
+    blinks: usize = 0,
 
     fn create(a: Allocator) *Core {
         const c = must(a.create(Core));
@@ -75,7 +79,8 @@ const Core = struct {
     }
 
     pub fn step(c: *Core, _: Allocator, comptime op: M.Operation, call: Rt.StepCall(op), last: ?M.Last(op)) M.Next(op) {
-        if (last == null) return .{ .Read = {} };
+        if (last == null and call.task.? == .Blink) c.blinks += 1;
+        if (last == null and (call.task.? != .Blink or c.blinks % 2 == 1)) return .{ .Read = {} };
         must(c.heard.print(c.gpa, "{t};", .{call.task.?}));
         return .done;
     }
@@ -129,6 +134,7 @@ test "a task says what a start while it runs does, and its digest holds it" {
         .{ .name = .Look, .op = .@"Op.Read", .when = .isOpen },
         .{ .name = .Scan, .op = .@"Op.Read", .when = .isOpen },
         .{ .name = .Sweep, .op = .@"Op.Read", .when = .isOpen },
+        .{ .name = .Blink, .op = .@"Op.Read", .when = .isOpen },
     };
     try expect(uim.Compiled(refusing).digest != M.digest);
 }
@@ -297,7 +303,7 @@ test "a simulation has the points of a task run once more for each such task, an
         },
         else => {},
     };
-    try expectEqual(.{ 2, 2 }, .{ while_running, once_more });
+    try expectEqual(.{ 3, 3 }, .{ while_running, once_more });
     const points = .{ S.Point{ .while_running = .Look }, S.Point{ .once_more = .Scan } };
     const text = try std.fmt.allocPrint(gpa, "{f} {f}", points);
     defer gpa.free(text);
@@ -308,8 +314,31 @@ test "a simulation has the points of a task run once more for each such task, an
     defer found.deinit();
     if (found.violation) |v| std.debug.print("{s}\n", .{v.problem});
     try expect(found.violation == null);
-    for ([_]M.Task{ .Look, .Scan }) |t| {
+    for ([_]M.Task{ .Look, .Scan, .Blink }) |t| {
         try expect(found.coverage.has(.{ .while_running = t }));
         try expect(found.coverage.has(.{ .once_more = t }));
     }
+}
+
+test "a task run once more whose call ends at its first step runs once more, and a simulation holds it" {
+    const c = Core.create(gpa);
+    defer c.destroy();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    _ = c.runtime.start();
+    _ = c.runtime.startTask(.Blink);
+    const first = try c.started();
+    _ = c.runtime.startTask(.Blink);
+    // The call run once more begins and ends in the message that ends the marked one.
+    try expect(c.read(first) == .shown);
+    try expectEqual(0, c.runtime.takeStarted().len);
+    try expectEqual(0, c.runtime.calls(arena.allocator()).len);
+    try expectEqualStrings("Blink;Blink;", c.heard.items);
+
+    const mk: Core.Make = .{};
+    const found = try S.explore(gpa, io, &mk, &.{2}, .{ .rounds = 100, .messages = 30 });
+    defer found.deinit();
+    if (found.violation) |v| std.debug.print("{s}\n", .{v.problem});
+    try expect(found.violation == null);
+    try expect(found.coverage.has(.{ .once_more = .Blink }));
 }
