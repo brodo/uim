@@ -2,7 +2,8 @@
 //! the world's `execute` runs on the host's threads, and the session chooses on the core thread.
 //! A world with a fault planted to show only in some orders, which the simulator never takes,
 //! is found through the host, and the history of the session replays to the same violation;
-//! a world without it keeps every invariant, and is handed the calls the runtime holds.
+//! a world without it keeps every invariant, and is handed the calls the runtime holds. A session
+//! quits now and then: most run long, and some quit before their budget.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -104,6 +105,8 @@ const Core = struct {
     planted: bool,
     /// The world's check holds the calls it was handed last to those the runtime holds.
     checks_calls: bool,
+    /// Where the world's check writes how many messages the session had sent.
+    sent: ?*usize,
     /// The app core: how many puts it has seen, the most a result said.
     seen: i64 = 0,
     /// The world: how many puts it made.
@@ -184,6 +187,7 @@ const Core = struct {
     }
 
     pub fn check(c: *Core, sim: *const S.Simulator, _: *const Rt.Shown, problems: *uim.sim.Problems) !void {
+        if (c.sent) |sent| sent.* = sim.log.items.len;
         if ((c.planted or sim.quiet()) and c.seen != c.made)
             try problems.add("the core has seen {d} puts, and the world made {d}", .{ c.seen, c.made });
         if (!c.checks_calls) return;
@@ -197,6 +201,7 @@ const Core = struct {
     const Make = struct {
         planted: bool = false,
         checks_calls: bool = false,
+        sent: ?*usize = null,
 
         pub fn make(mk: *const Make, a: Allocator) !*Core {
             const c = try a.create(Core);
@@ -206,6 +211,7 @@ const Core = struct {
                 .world = .of(c),
                 .planted = mk.planted,
                 .checks_calls = mk.checks_calls,
+                .sent = mk.sent,
             };
             c.runtime = Rt.create(a, .of(c));
             return c;
@@ -241,6 +247,29 @@ test "a fault that shows only in some orders is found through a host, and its hi
     try out.writer.print("{f}", .{found});
     try expect(std.mem.indexOf(u8, out.written(), found.problem) != null);
     try expect(std.mem.indexOf(u8, out.written(), "execute Put") != null);
+}
+
+test "a session through a host quits now and then: most run long, and some quit before their budget" {
+    // Home offers `quit` among five actions: chosen like any of them, a session would quit within
+    // a dozen messages or so. The world's check writes how many messages were sent.
+    const seeds = 24;
+    const budget = 600;
+    var long: usize = 0;
+    var quit_early: usize = 0;
+    for (0..seeds) |seed| {
+        var sent: usize = 0;
+        const counting: Core.Make = .{ .sent = &sent };
+        if (try S.simulateHosted(gpa, io, &counting, seed, budget)) |v| {
+            defer v.deinit();
+            std.debug.print("{f}\n", .{v});
+            return error.TestUnexpectedViolation;
+        }
+        long += @intFromBool(sent >= 50);
+        // A session sends a quit of its own only once its budget is sent.
+        quit_early += @intFromBool(sent < budget / 2);
+    }
+    try expect(long * 2 > seeds);
+    try expect(quit_early != 0);
 }
 
 test "sessions through a host keep the invariants, and the world is handed the calls at each event" {

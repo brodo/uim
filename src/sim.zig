@@ -1601,6 +1601,12 @@ pub fn Simulation(comptime M: type) type {
             /// where it would be the first for the effect of that step.
             const late_weight = 20;
 
+            /// A session through a host sends an action that quits once in this many sends of an
+            /// action of its view, where the view offers one: a session of a few hundred messages
+            /// quits about once, at a time of its choosing, and runs long enough to reach the
+            /// states a long session does.
+            const quit_weight = 128;
+
             /// Chooses a message of one kind and sends it. False if there is none to send now.
             fn pick(sim: *Simulator, choice: Choice) Err!bool {
                 const r = sim.random();
@@ -1925,18 +1931,25 @@ pub fn Simulation(comptime M: type) type {
                 const view = sim.rt.top().?.view;
                 // In an exploration, the actions never sent in this view come first, `quit` among them,
                 // and those that lead to a case of a route no round took. A random session sends
-                // no `quit`, but one through a host, which ends there.
+                // no `quit`, but one through a host does, once in `quit_weight` sends, and ends there.
                 var fresh: std.ArrayList(M.Action) = .empty;
                 var actions: std.ArrayList(M.Action) = .empty;
+                var quits: std.ArrayList(M.Action) = .empty;
                 for (shown.actions) |action| {
                     if (sim.explorer) |ex| if (ex.wants(view, action)) {
                         try fresh.append(a, action);
                         continue;
                     };
-                    if (findAction(view, action).?.do != .quit or sim.hosted) try actions.append(a, action);
+                    if (findAction(view, action).?.do != .quit) {
+                        try actions.append(a, action);
+                    } else if (sim.hosted) try quits.append(a, action);
                 }
                 sim.shuffle(fresh.items);
                 for (fresh.items) |action| if (try sim.trySend(view, action, shown)) |sent| return sent;
+                if (quits.items.len != 0 and sim.random().uintLessThan(u32, quit_weight) == 0) {
+                    sim.shuffle(quits.items);
+                    for (quits.items) |action| if (try sim.trySend(view, action, shown)) |sent| return sent;
+                }
                 sim.shuffle(actions.items);
                 for (actions.items[0..@min(5, actions.items.len)]) |action| {
                     if (try sim.trySend(view, action, shown)) |sent| return sent;
@@ -3954,7 +3967,7 @@ pub fn Simulation(comptime M: type) type {
             seen: u64 = 0,
             /// How many messages it chose.
             sent: usize = 0,
-            /// It sent a quit of its own.
+            /// A quit of its own is on its way: sent, and not handled yet.
             quit_sent: bool = false,
             /// The failures it decided for effects no executor ran yet.
             decided: std.AutoHashMapUnmanaged(Key, OpError) = .empty,
@@ -3973,6 +3986,8 @@ pub fn Simulation(comptime M: type) type {
                 /// It leads to an event for sure: an action, an edit or a notification.
                 awaited: bool,
                 sent: Sent,
+                /// It is the session's own quit.
+                quits: bool = false,
             };
 
             fn init(sim: *Simulator, io: std.Io, budget: usize) Session {
@@ -4130,12 +4145,10 @@ pub fn Simulation(comptime M: type) type {
             /// Holds the answer to the session's own message `number`: those before it were
             /// handled with no event.
             fn answer(s: *Session, event: Event, number: u64) Err!void {
-                while (s.own.items.len != 0 and s.own.items[0].number < number) {
-                    if (s.own.orderedRemove(0).awaited) s.awaiting = false;
-                }
+                while (s.own.items.len != 0 and s.own.items[0].number < number) s.answered(s.own.orderedRemove(0));
                 if (s.own.items.len == 0 or s.own.items[0].number != number) return;
                 const mine = s.own.orderedRemove(0);
-                if (mine.awaited) s.awaiting = false;
+                s.answered(mine);
                 const own: Own = .{ .sent = mine.sent, .between = s.seen != mine.chosen_at + 1 };
                 // The message is the last one the runtime received.
                 var i = s.history.items.len;
@@ -4147,6 +4160,13 @@ pub fn Simulation(comptime M: type) type {
                     }
                 }
                 if (!own.between) try judge(s.sim, own.sent, event);
+            }
+
+            /// The message `mine` of the session's was handled. Its own quit, handled and not
+            /// taken, as one sent on a view another event changed is not, is sent again.
+            fn answered(s: *Session, mine: Pending) void {
+                if (mine.awaited) s.awaiting = false;
+                if (mine.quits) s.quit_sent = false;
             }
 
             fn handCalls(s: *Session) Err!void {
@@ -4229,11 +4249,13 @@ pub fn Simulation(comptime M: type) type {
                     else => |other| return other,
                 };
                 s.quit_sent = true;
+                const at = s.own.items.len;
                 _ = try s.queue(.{ .send = .{ .action = action, .payload = payload, .revision = last.revision } }, .{
                     .expect = .taken,
                     .says = try a.print("{t} was available in {t} but rejected", .{ action, view }),
                     .what = try a.print("send {t}, the session's last", .{action}),
                 });
+                if (s.own.items.len > at) s.own.items[at].quits = true;
             }
 
             /// The runtime's recorder: each message it receives goes into the history, under the
@@ -4342,10 +4364,11 @@ pub fn Simulation(comptime M: type) type {
         /// A random session through a host: a fresh core of `maker` (see `simulate`), and a
         /// `Host` on `io` whose executor of every effect is the world's `execute`, on the host's
         /// threads; the runs of the sources are the shell's. It chooses `budget` messages as
-        /// `simulate` does, among the actions of the last shown event, `quit` among them, on the
-        /// core thread in the event callback, where it reads the runtime and the app core, and
-        /// queues each with the host. Now and then it fails an effect no executor ran yet in
-        /// place of running it, and the executor of a call it cancels gives up. It ends at the
+        /// `simulate` does, among the actions of the last shown event, and `quit` once in
+        /// `quit_weight` sends of an action where the view offers it, on the core thread in the
+        /// event callback, where it reads the runtime and the app core, and queues each with the
+        /// host. Now and then it fails an effect no executor ran yet in place of running it, and
+        /// the executor of a call it cancels gives up. It ends at the
         /// `finished` that follows a quit, its own once the budget is sent, and needs no clock: a
         /// call that never ends hangs it. After each event it checks the generic invariants
         /// that hold in any order and the world's `check`, and the answer to a message of its

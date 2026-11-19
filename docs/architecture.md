@@ -342,7 +342,8 @@ An app with several windows creates a core for each.
 - Simulation
   - What: Random sessions with invariants checked after every message, and explorations of
     several seeds at once (§5.1); random sessions through a host, which find a fault of a world
-    that shows only in some orders of the host's threads, and whose history replays to it
+    that shows only in some orders of the host's threads, and whose history replays to it, and
+    which run long and quit now and then
   - Uses: The simulator + fakes, driven by a seed; `zig build test -Dsanitize-thread` runs
     the seeds of an exploration, and the host's threads, under the thread sanitizer
   - Zig: `src/sim.zig` (the simulator), `test/sim_test.zig`, `test/hosted_test.zig`
@@ -436,8 +437,9 @@ while a context menu is open.
   holds. Either is a violation otherwise.
 - **A quit that waits.** An exploration sends the action that quits as any other it never sent
   in its view, with calls in flight or none; a random session sends none, and a session through
-  a host sends it as any other action. While a quit waits, it goes on answering the effects held, failing them,
-  reporting their progress and late reports, and the executor of a call that can be cancelled
+  a host sends it once in `quit_weight` sends of an action
+  ([ADR 0202](../../docs/adr/0202-a-session-through-the-host-quits-now-and-then.md)). While a
+  quit waits, it goes on answering the effects held, failing them, reporting their progress and late reports, and the executor of a call that can be cancelled
   gives up with `Cancelled`, as one told to stop does; it also sends what a shell may send
   meanwhile, an edit, a task, a notification, which the runtime must refuse as `busy` and which
   may change nothing shown. It holds that no action is offered or withheld, no call can be
@@ -612,9 +614,12 @@ machine as an app does, with the world on the host's threads
   behind a lock of its own.
 - **Choosing.** The session chooses on the core thread, in the event callback, where it may read
   the runtime and the app core, with the simulator's own choosing: among the actions of the last
-  shown event, `quit` among them, with the same payloads and edits, misuses, cancels, tasks,
-  changes from outside and posts. It queues each message with the host, and knows the event that
-  answers it by the number the event names
+  shown event, with the same payloads and edits, misuses, cancels, tasks, changes from outside
+  and posts. Where the view offers the action that quits, the session sends it once in
+  `quit_weight` (128) sends of an action, and chooses among the others otherwise
+  ([ADR 0202](../../docs/adr/0202-a-session-through-the-host-quits-now-and-then.md)): a session
+  of a few hundred messages quits about once, with calls in flight or none. It queues each
+  message with the host, and knows the event that answers it by the number the event names
   ([ADR 0199](../../docs/adr/0199-an-event-names-the-message-it-answers.md)). It waits for the
   answer to an action, an edit and a notification, which lead to an event for sure, and chooses
   on at once after one that may lead to none: a cancel, a start of a task, what a run posts. An
@@ -623,7 +628,8 @@ machine as an app does, with the world on the host's threads
   effect no executor ran makes it give up with `Cancelled`, after `left`. It sends no outcome
   and no progress of an effect, which the executors report, and no late report.
 - **The end.** The session ends at the `finished` that follows a quit, of its choosing or its own
-  once `budget` messages are chosen; the quit waits for the calls that run
+  once `budget` messages are chosen, which it sends again where it was not taken, as one sent on
+  a view another event changed is not; the quit waits for the calls that run
   ([ADR 0200](../../docs/adr/0200-a-quit-waits-for-the-calls-that-run-and-says-what-it-waits-for.md)),
   so a call that never ends hangs the test, and the session needs no clock. With nothing to
   send and no call held, it quits; a machine where no action quits ends there.
