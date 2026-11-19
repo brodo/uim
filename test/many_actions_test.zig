@@ -11,6 +11,7 @@ const uim = @import("uim");
 const types = @import("many_actions_machine.zig");
 const g = types.M;
 const Rt = uim.Runtime(g);
+const main = uim.runtime.main_window;
 const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
 
@@ -25,12 +26,12 @@ test "the last of 1100 actions hands on the constant param it sets" {
     var core: Core = .{};
     const rt = Rt.create(std.testing.allocator, .of(&core));
     defer rt.destroy();
-    const shown = rt.start().shown;
-    try expectEqual(.Home, shown.top().view);
-    _ = rt.send(.a1097, {}, shown.revision);
-    try expectEqual(.Home, rt.top().?.view);
-    _ = rt.send(.open, {}, rt.window.revision);
-    try expectEqual(7, rt.top().?.params.Item.n);
+    const shown = rt.start().shown.windows[0];
+    try expectEqual(.Home, shown.top().?.view);
+    const sent = rt.send(main, .a1097, {}, shown.revision).shown.windows[0];
+    try expectEqual(.Home, rt.top(main).?.view);
+    _ = rt.send(main, .open, {}, sent.revision);
+    try expectEqual(7, rt.top(main).?.params.Item.n);
 }
 
 test "the header of the machine of 1100 actions is written" {
@@ -48,9 +49,9 @@ test "the log of a session of the machine of 1100 actions is written, read back 
     const rt = Rt.create(gpa, .of(&core));
     defer rt.destroy();
     rt.recorder = log.recorder();
-    const shown = rt.start().shown;
-    _ = rt.send(.a1097, {}, shown.revision);
-    _ = rt.send(.route, {}, rt.window.revision);
+    const shown = rt.start().shown.windows[0];
+    const sent = rt.send(main, .a1097, {}, shown.revision).shown.windows[0];
+    _ = rt.send(main, .route, {}, sent.revision);
 
     var read = try uim.MessageLog(g).Reader.init(gpa, out.written());
     defer read.deinit();
@@ -64,7 +65,7 @@ test "the log of a session of the machine of 1100 actions is written, read back 
         try expectEqual(null, replayed.differs);
     }
     try expectEqual(3, count);
-    try expectEqual(9, fresh.top().?.params.Item.n);
+    try expectEqual(9, fresh.top(main).?.params.Item.n);
 }
 
 test "of the 1100 cases of a route and its otherwise, only the last case, which holds, has a point" {
@@ -82,7 +83,7 @@ test "the last of 1100 cases of a route hands on the constant param it sets" {
     var core: Core = .{};
     const rt = Rt.create(std.testing.allocator, .of(&core));
     defer rt.destroy();
-    const shown = rt.start().shown;
-    _ = rt.send(.route, {}, shown.revision);
-    try expectEqual(9, rt.top().?.params.Item.n);
+    const shown = rt.start().shown.windows[0];
+    _ = rt.send(main, .route, {}, shown.revision);
+    try expectEqual(9, rt.top(main).?.params.Item.n);
 }

@@ -22,7 +22,13 @@
 //!    some operation lists every effect, and a source posts kinds the machine
 //!    declares and starts tasks it has, none of them another source's too,
 //!    and has many runs only with a type of request.
-//! 2. Every view, route and operation can be reached from `start` or a task.
+//! 2. Every view, route and operation can be reached from `start`, an app
+//!    action or a task, and some target opens each kind of window. The
+//!    windows fit: what runs in no window goes on to no view and closes or
+//!    reopens none, a `.reopen` follows an action or an operation, an
+//!    `.openAt` opens a kind whose `start` takes no slot before a view, one
+//!    global action closes a window at most, and a condition reads of a
+//!    window what its place has (`places`, `windowReadsOf`).
 //! 3. A detached operation doesn't continue with a blocking or detached one,
 //!    and its error routes don't close a view.
 //! 4. Every required param is supplied on every way to a view or operation:
@@ -62,6 +68,7 @@ const step_answers = [_][]const u8{ "done", "fail" };
 /// (`reading_hooks`) whose first parameter is a pointer it can write through
 /// is refused too.
 pub fn appCore(comptime T: type, comptime M: type) ?[]const u8 {
+    @setEvalBranchQuota(100_000_000);
     const name = @typeName(T);
     if (!@hasDecl(T, "state")) return name ++ " has no `state` hook";
     if (!@hasDecl(T, "prepare") and !allVoid(M.OpRequest))
@@ -83,6 +90,11 @@ pub fn appCore(comptime T: type, comptime M: type) ?[]const u8 {
     };
     if (!@hasDecl(T, "project") and M.definition.projections.len != 0)
         return name ++ " has no `project` hook for the machine's projections";
+    if (!@hasDecl(T, "windowState")) for (M.definition.windows) |k| {
+        if (k.state != null) return name ++ " has no `windowState` hook for the state of " ++ @tagName(k.name);
+    };
+    if (!@hasDecl(T, "opens")) for (allTargetsOf(&M.machine)) |t| if (t == .open_each)
+        return name ++ " has no `opens` hook for the windows of " ++ M.machine.windows[t.open_each].name;
     for (reading_hooks) |hook| {
         if (!@hasDecl(T, hook)) continue;
         const info = @typeInfo(@TypeOf(@field(T, hook)));
@@ -100,8 +112,39 @@ pub fn appCore(comptime T: type, comptime M: type) ?[]const u8 {
 /// The hooks that only read the model. The runtime calls them on a
 /// `*const` app core, so they take `*const T` or `T` by value.
 const reading_hooks = [_][]const u8{
-    "state", "prepare", "viewModel", "validate", "doing", "slice", "subject", "sources", "whyNot", "project",
+    "state", "windowState", "opens",   "prepare", "viewModel", "validate",
+    "doing", "slice",       "subject", "sources", "whyNot",    "project",
 };
+
+/// Every target of the tables `t`, and the targets they hold.
+fn allTargetsOf(comptime t: *const m.Tables) []const m.Target {
+    @setEvalBranchQuota(100_000_000);
+    var out: []const m.Target = &.{t.start};
+    for (t.windows) |k| out = out ++ .{k.start};
+    var actions: []const m.Action = t.global;
+    for (t.app) |info| actions = actions ++ .{info.def.*};
+    for (t.views) |v| {
+        actions = actions ++ v.actions;
+        if (v.requires) |r| out = out ++ .{r};
+    }
+    for (actions) |a| {
+        out = out ++ .{a.do};
+        if (a.then) |then| out = out ++ .{then};
+    }
+    for (t.routes) |r| out = out ++ r.cases ++ .{r.otherwise};
+    for (t.operations) |o| {
+        out = out ++ .{o.then};
+        for (o.errors) |e| out = out ++ .{e.target};
+    }
+    for (t.errors) |e| out = out ++ .{e.target};
+    var i = 0;
+    while (i < out.len) : (i += 1) switch (out[i]) {
+        .replace => |inner| out = out ++ .{inner.*},
+        .open_at => |o| out = out ++ .{o.target.*},
+        else => {},
+    };
+    return out;
+}
 
 /// What keeps `uim.host.every` from running the source `name` of the
 /// machine `d`, or null: its request is `def.Every`, and it posts one kind,
@@ -176,6 +219,7 @@ pub fn problem(comptime types: Types, comptime d: def.Machine, comptime tables: 
     if (c.declarations()) |p| return p;
     if (c.parts()) |p| return p;
     if (c.reachability()) |p| return p;
+    if (c.windows()) |p| return p;
     if (c.detached()) |p| return p;
     return c.params();
 }
@@ -307,6 +351,7 @@ fn Checker(comptime compiled: Types) type {
                     "it reads the projection \"{s}\", which the machine doesn't declare",
                     .{@tagName(r.name.?)},
                 )).type,
+                .window => return null, // its type is that of the kinds it stands in (`windowReads`)
             };
             const T = P orelse return null;
             if (T == V or (@typeInfo(V) != .optional and T == ?V)) return null;
@@ -342,6 +387,7 @@ fn Checker(comptime compiled: Types) type {
                 .state => "the state " ++ @tagName(r.name.?),
                 .param => "the param " ++ @tagName(r.name.?),
                 .projection => "the projection " ++ @tagName(r.name.?),
+                .window => "the window's " ++ @tagName(r.name.?),
                 else => "the " ++ @tagName(r.of),
             };
         }
@@ -384,6 +430,7 @@ fn Checker(comptime compiled: Types) type {
                 if (contains(names, @tagName(task.name)) or contains(tasks, @tagName(task.name)))
                     return say("tasks." ++ @tagName(task.name), "the name is already defined", .{});
                 tasks = tasks ++ .{@tagName(task.name)};
+                if (c.kindNamed("tasks." ++ @tagName(task.name) ++ ".window", task.window)) |p| return p;
                 if (c.condition("tasks." ++ @tagName(task.name), task.when, .task, null)) |p| return p;
             }
             if (unique("error_data", d.error_data)) |p| return p;
@@ -413,7 +460,8 @@ fn Checker(comptime compiled: Types) type {
                     return say(at ++ "." ++ name, "a field of a form is ?T, so that an edit can leave it out", .{});
             }
 
-            if (c.actions("global", d.global, false, null)) |p| return p;
+            if (c.actions("global", d.global, false, null, .global)) |p| return p;
+            if (c.actions("app", d.app, false, null, .app)) |p| return p;
             if (payloads(d)) |p| return p;
             for (d.views) |v| {
                 const at = "views." ++ @tagName(v.name);
@@ -424,10 +472,10 @@ fn Checker(comptime compiled: Types) type {
                 };
                 if (unique(at ++ ".lists", v.lists)) |p| return p;
                 const view_params: ?type = v.params orelse void;
-                if (c.actions(at, v.actions, v.form != null, view_params)) |p| return p;
-                // A view takes a global action that quits whether it takes the others or not.
+                if (c.actions(at, v.actions, v.form != null, view_params, .own)) |p| return p;
+                // A view takes the global actions that quit and close whether it takes the others or not.
                 for (d.global) |a| {
-                    if (!v.global and a.do.where != .quit) continue;
+                    if (!v.global and a.do.where != .quit and a.do.where != .close) continue;
                     const name = a.when orelse continue;
                     const cond = for (d.conditions) |cond| {
                         if (std.mem.eql(u8, @tagName(cond.name), @tagName(name))) break cond;
@@ -502,6 +550,7 @@ fn Checker(comptime compiled: Types) type {
                 const at = "sources." ++ name;
                 if (contains(names, name)) return say(at, "the name is already defined", .{});
                 names = names ++ .{name};
+                if (c.kindNamed(at ++ ".window", s.window)) |p| return p;
                 if (c.condition(at, s.when, .source, null)) |p| return p;
                 if (s.runs == .many and s.request == null) return say(
                     at,
@@ -521,8 +570,21 @@ fn Checker(comptime compiled: Types) type {
                 }
                 for (s.starts) |task| {
                     const here = at ++ ".starts." ++ @tagName(task);
-                    if (!contains(namesOf(d.tasks), @tagName(task)))
-                        return say(here, "the machine has no such task", .{});
+                    const started = for (d.tasks) |t| {
+                        if (std.mem.eql(u8, @tagName(t.name), @tagName(task))) break t;
+                    } else return say(here, "the machine has no such task", .{});
+                    // A run of the app's has no window to start a task of a kind in.
+                    if (d.windows.len != 0 and s.window == null and started.window != null) return say(
+                        here,
+                        "the source is the app's, and the task is of {s}: a run of the app's starts the app's tasks",
+                        .{@tagName(started.window.?)},
+                    );
+                    if (d.windows.len != 0 and s.window != null and started.window != null and
+                        !std.mem.eql(u8, @tagName(s.window.?), @tagName(started.window.?))) return say(
+                        here,
+                        "the source is of {s}, and the task of {s}: a run starts a task of its kind or of the app",
+                        .{ @tagName(s.window.?), @tagName(started.window.?) },
+                    );
                     if (indexOfName(tasks, @tagName(task))) |i| return if (std.mem.eql(u8, tasks_of[i], name))
                         say(here, "the task is already listed", .{})
                     else
@@ -570,13 +632,22 @@ fn Checker(comptime compiled: Types) type {
             return null;
         }
 
+        /// The problem of `name`, at `at`, as a kind of window: one the machine names, or
+        /// `main` in a machine that names none.
+        fn kindNamed(comptime c: Self, comptime at: []const u8, comptime name: ?def.Name) ?[]const u8 {
+            const n = @tagName(name orelse return null);
+            for (c.t.windows) |k| if (std.mem.eql(u8, k.name, n)) return null;
+            return say(at, "the machine names no kind of window \"{s}\"", .{n});
+        }
+
         fn actions(
             comptime c: Self,
             comptime at: []const u8,
             comptime list: []const def.Action,
             comptime has_form: bool,
-            /// The params type of the view, `void` for none; null for the global actions.
+            /// The params type of the view, `void` for none; null for the global and the app's actions.
             comptime Params: ?type,
+            comptime place: Place,
         ) ?[]const u8 {
             const global = Params == null;
             var names: NameTable(void) = .{};
@@ -584,10 +655,15 @@ fn Checker(comptime compiled: Types) type {
                 const here = at ++ ".actions." ++ @tagName(a.name);
                 if (names.get(@tagName(a.name)) != null) return say(here, "the action is already defined", .{});
                 names.put(@tagName(a.name), {});
-                if (c.condition(here, a.when, if (global) .global else .own, Params)) |p| return p;
+                if (c.condition(here, a.when, place, Params)) |p| return p;
+                if (place == .app and a.do.where == .close) return say(
+                    here,
+                    "an app action acts in no window, so it closes none: the action that closes is a global one",
+                    .{},
+                );
                 if (a.payload) |P| if (@typeInfo(P) != .@"struct") return say(here, "a payload is a struct", .{});
                 if (a.params) |constants| if (nullConstant(here, constants)) |p| return p;
-                if (a.valid_form and global) return say(here, "\"valid_form\" is used on a global action", .{});
+                if (a.valid_form and global) return say(here, "\"valid_form\" is used on a {t} action", .{place});
                 if (a.valid_form and !has_form)
                     return say(here, "\"valid_form\" is used on a view without a form", .{});
                 const runs_operation = a.do.where == .name and contains(namesOf(c.d.operations), @tagName(a.do.name.?));
@@ -610,8 +686,8 @@ fn Checker(comptime compiled: Types) type {
             // The payload type of each action name found so far, and where it was first found.
             const First = struct { T: ?type, at: []const u8 };
             var first: NameTable(First) = .{};
-            var lists: []const []const def.Action = &.{d.global};
-            var ats: []const []const u8 = &.{"global"};
+            var lists: []const []const def.Action = &.{ d.global, d.app };
+            var ats: []const []const u8 = &.{ "global", "app" };
             for (d.views) |v| {
                 lists = lists ++ .{v.actions};
                 ats = ats ++ .{"views." ++ @tagName(v.name)};
@@ -634,9 +710,9 @@ fn Checker(comptime compiled: Types) type {
         }
 
         /// Where a condition stands: the `when` of a view's own action, of
-        /// a global action, a `requires`, a case of a route, a task's or a
-        /// source's `when`.
-        const Place = enum { own, global, requires, route, task, source };
+        /// a global action, of an app action, a `requires`, a case of a
+        /// route, a task's or a source's `when`.
+        const Place = enum { own, global, app, requires, route, task, source };
 
         /// The problem of the condition `name` at `place`, where the params
         /// of the top view are `Params` for a view's own action and its
@@ -659,10 +735,15 @@ fn Checker(comptime compiled: Types) type {
                 switch (r.of) {
                     .context, .payload, .@"error" => if (place != .route)
                         return say(at, "the condition \"{s}\" reads {s}, which only a route has", .{ n, what }),
-                    .param, .params, .projection => if (place == .task or place == .source) return say(
+                    .param, .params, .projection => if (place == .task or place == .source or place == .app) return say(
                         at,
-                        "the condition \"{s}\" reads {s}, which a {t} doesn't have",
-                        .{ n, what, place },
+                        "the condition \"{s}\" reads {s}, which {s} doesn't have",
+                        .{ n, what, placeName(place) },
+                    ),
+                    .view, .window => if (place == .app) return say(
+                        at,
+                        "the condition \"{s}\" reads {s}, which {s} doesn't have",
+                        .{ n, what, placeName(place) },
                     ),
                     else => {},
                 }
@@ -689,6 +770,13 @@ fn Checker(comptime compiled: Types) type {
             }
             if (place == .own) return c.nullParam(at, cond, Params.?);
             return null;
+        }
+
+        fn placeName(comptime place: Place) []const u8 {
+            return switch (place) {
+                .app => "an app action, which acts in no window,",
+                else => "a " ++ @tagName(place),
+            };
         }
 
         /// The problem of the condition `cond`, which stands at `at` in an
@@ -764,58 +852,195 @@ fn Checker(comptime compiled: Types) type {
             return "operations." ++ c.t.operations[n - views - routes].name;
         }
 
-        /// Is the global action `g` one that `view` takes and doesn't define itself? A view takes
-        /// one that quits whether it takes the others or not.
-        fn inherits(comptime view: m.View, comptime g: m.Action) bool {
-            if (!view.global and g.do != .quit) return false;
-            for (view.actions) |own| if (own.action == g.action) return false;
-            return true;
+        // ---- 2. reachability ----
+
+        fn reachability(comptime c: Self) ?[]const u8 {
+            const reached = places(c.t);
+            for (reached, 0..) |p, n| if (p.kinds == 0 and !p.none)
+                return say(c.nodeName(n), "can't be reached from \"start\", an app action or a task", .{});
+            var opened: [c.t.windows.len]bool = @splat(false);
+            for (c.allTargets()) |x| if (kindOpened(x.target)) |k| {
+                opened[k] = true;
+            };
+            for (opened, c.t.windows) |yes, k| if (!yes)
+                return say("windows." ++ k.name, "no target opens a window of the kind", .{});
+            return null;
         }
 
-        /// Where the node `n` can lead to.
-        fn successors(comptime c: Self, comptime n: usize) []const m.Target {
-            const views = c.t.views.len;
-            const routes = c.t.routes.len;
-            var out: []const m.Target = &.{};
-            if (n < views) {
-                const v = c.t.views[n];
-                for (c.t.global) |g| if (inherits(v, g)) {
-                    out = out ++ .{g.do};
-                    if (g.then) |then| out = out ++ .{then};
-                };
-                for (v.actions) |a| {
-                    out = out ++ .{a.do};
-                    if (a.then) |then| out = out ++ .{then};
-                }
-                if (v.requires) |otherwise| out = out ++ .{otherwise};
-            } else if (n < views + routes) {
-                const r = c.t.routes[n - views];
-                out = out ++ r.cases ++ .{r.otherwise};
-            } else {
-                const op = c.t.operations[n - views - routes];
-                out = out ++ .{op.then};
-                for (op.errors) |e| out = out ++ .{e.target};
-                for (c.t.errors) |e| out = out ++ .{e.target};
+        // ---- 2a. the windows ----
+
+        /// A target of the tables, with where it stands.
+        const Found = struct { at: []const u8, target: m.Target };
+
+        /// Every target of the tables, each with where it stands, and the targets it holds:
+        /// the inner one of a `replace` and of an `.openAt`.
+        fn allTargets(comptime c: Self) []const Found {
+            const d = c.d;
+            const t = c.t;
+            var out: []const Found = found("start", t.start);
+            for (t.windows) |k| out = out ++ found("windows." ++ k.name ++ ".start", k.start);
+            for (d.global, t.global) |a, ta| out = out ++ actionTargets("global.actions." ++ @tagName(a.name), ta);
+            for (d.app, t.app) |a, info| out = out ++ actionTargets("app.actions." ++ @tagName(a.name), info.def.*);
+            for (d.views, t.views) |v, tv| {
+                for (v.actions, tv.actions) |a, ta|
+                    out = out ++ actionTargets("views." ++ @tagName(v.name) ++ ".actions." ++ @tagName(a.name), ta);
+                if (tv.requires) |r| out = out ++ found("views." ++ @tagName(v.name) ++ ".requires", r);
+            }
+            for (t.routes) |r| for (r.cases ++ .{r.otherwise}) |to| {
+                out = out ++ found("routes." ++ r.name, to);
+            };
+            for (d.operations, t.operations) |o, op| out = out ++ operationTargets(o, op);
+            for (d.errors, t.errors) |e, route| out = out ++ found("errors." ++ @tagName(e.name), route.target);
+            var i = 0;
+            while (i < out.len) : (i += 1) switch (out[i].target) {
+                .replace => |inner| out = out ++ .{Found{ .at = out[i].at, .target = inner.* }},
+                .open_at => |o| out = out ++ .{Found{ .at = out[i].at, .target = o.target.* }},
+                else => {},
+            };
+            return out;
+        }
+
+        fn found(comptime at: []const u8, comptime target: m.Target) []const Found {
+            return &.{.{ .at = at, .target = target }};
+        }
+
+        /// The `then` of the operation `op` and its own error routes, each with where it stands.
+        fn operationTargets(comptime o: def.Operation, comptime op: m.Operation) []const Found {
+            var out = found("operations." ++ op.name, op.then);
+            for (o.errors, op.errors) |e, route| {
+                out = out ++ found("operations." ++ op.name ++ ".errors." ++ @tagName(e.name), route.target);
             }
             return out;
         }
 
-        // ---- 2. reachability ----
+        fn actionTargets(comptime at: []const u8, comptime a: m.Action) []const Found {
+            const first: []const Found = &.{.{ .at = at, .target = a.do }};
+            return if (a.then) |then| first ++ .{Found{ .at = at, .target = then }} else first;
+        }
 
-        fn reachability(comptime c: Self) ?[]const u8 {
-            var seen: [c.nodeCount()]bool = @splat(false);
-            var todo: []const m.Target = &.{c.t.start};
-            for (c.t.tasks) |task| todo = todo ++ .{m.Target{ .operation = task.operation }};
-            while (todo.len != 0) {
-                const next = todo[todo.len - 1];
-                todo = todo[0 .. todo.len - 1];
-                const n = c.id(next) orelse continue;
-                if (seen[n]) continue;
-                seen[n] = true;
-                todo = todo ++ c.successors(n);
+        /// The kinds, the targets of the windows and the places reached in no window: a kind
+        /// is named once, with params and a state that are structs; a machine that names no
+        /// windows closes none; one global action closes a window at most; a `.reopen` is
+        /// reached from an action or an operation, and an `.openAt` opens a kind whose
+        /// `start` can't take the slot before a view; and what runs in no window goes on
+        /// to no view, nor to `.back`, `.home`, `.replace`, `.reopen` or `.close`.
+        fn windows(comptime c: Self) ?[]const u8 {
+            const d = c.d;
+            const t = c.t;
+            if (d.windows.len > max_kinds)
+                return say("windows", "a machine names {d} kinds of windows at most", .{max_kinds});
+            var names: []const []const u8 = &.{};
+            for (d.windows) |k| {
+                const at = "windows." ++ @tagName(k.name);
+                if (contains(names, @tagName(k.name))) return say(at, "the name is already defined", .{});
+                names = names ++ .{@tagName(k.name)};
+                for (.{ k.params, k.state }) |T| if (T) |S| {
+                    if (@typeInfo(S) != .@"struct") return say(at, "{s} must be a struct", .{@typeName(S)});
+                };
             }
-            for (seen, 0..) |reached, n| if (!reached)
-                return say(c.nodeName(n), "can't be reached from \"start\" or a task", .{});
+            var closers = 0;
+            for (d.global) |a| closers += @intFromBool(a.do.where == .close);
+            if (closers > 1) return say("global", "one global action closes a window at most", .{});
+            const all = c.allTargets();
+            if (d.windows.len == 0) for (all) |x| if (x.target == .close) return say(
+                x.at,
+                "the machine names no windows: its one window is never closed",
+                .{},
+            );
+            // A `.reopen` needs the window an action or an operation is in.
+            var starts: []const Found = found("start", t.start);
+            for (t.windows) |k| starts = starts ++ found("windows." ++ k.name ++ ".start", k.start);
+            for (all) |x| if (x.target == .open_at) {
+                starts = starts ++ found(x.at, x.target.open_at.target.*);
+            };
+            for (starts) |s| if (reachesReopen(t, s.target, &.{})) return say(
+                s.at,
+                "it reaches a .reopen with no action or operation on the way, which has no window to reopen",
+                .{},
+            );
+            for (all) |x| if (x.target == .open_at) {
+                const k = x.target.open_at.kind;
+                if (startsExclusive(t, t.windows[k].start, null)) return say(
+                    x.at,
+                    "it opens {s} at a target, but the kind's start can take the window's slot before a view",
+                    .{t.windows[k].name},
+                );
+            };
+            // What runs in no window goes on to no target that needs one.
+            const reached = places(t);
+            var none: []const Found = found("start", t.start);
+            for (d.app, t.app) |a, info| none = none ++ actionTargets("app.actions." ++ @tagName(a.name), info.def.*);
+            for (t.routes, 0..) |r, ri| if (reached[t.views.len + ri].none) for (r.cases ++ .{r.otherwise}) |to| {
+                none = none ++ found("routes." ++ r.name, to);
+            };
+            for (d.operations, t.operations, 0..) |o, op, oi| if (reached[t.views.len + t.routes.len + oi].none) {
+                none = none ++ operationTargets(o, op);
+                for (d.errors, t.errors) |e, route| none = none ++ found("errors." ++ @tagName(e.name), route.target);
+            };
+            for (none) |x| {
+                const needs: ?[]const u8 = switch (x.target) {
+                    .view => |v| "the view " ++ t.views[v].name,
+                    .back, .home, .replace, .reopen, .close => "." ++ @tagName(x.target),
+                    else => null,
+                };
+                if (needs) |what| return say(
+                    x.at,
+                    "it goes on to {s} where it runs in no window: from the start, an app action or an app task",
+                    .{what},
+                );
+            }
+            return c.windowReads(reached);
+        }
+
+        /// Does `target` reach a `.reopen` through routes alone?
+        fn reachesReopen(comptime t: *const m.Tables, comptime target: m.Target, comptime seen: []const usize) bool {
+            return switch (target) {
+                .reopen => true,
+                .replace => |inner| reachesReopen(t, inner.*, seen),
+                .route => |ri| {
+                    if (std.mem.indexOfScalar(usize, seen, ri) != null) return false;
+                    for (t.routes[ri].cases ++ .{t.routes[ri].otherwise}) |to| {
+                        if (reachesReopen(t, to, seen ++ .{ri})) return true;
+                    }
+                    return false;
+                },
+                else => false,
+            };
+        }
+
+        /// What the conditions read of a window, where they stand: what stands in no window,
+        /// an app action, a task or a source of the app and a route reached there, reads
+        /// nothing of one; and a variable `.window` has one type in every kind it is read in.
+        fn windowReads(comptime c: Self, comptime reached: []const Places) ?[]const u8 {
+            const reads = windowReadsOf(c.d, c.t, reached);
+            for (reads) |read| if (read.problem) |p| return p;
+            for (reads) |read| {
+                const path = read.path;
+                // Every kind the variable is read in, wherever it is read.
+                var all: u64 = 0;
+                for (reads) |other| if (std.mem.eql(u8, other.path, path)) {
+                    all |= other.kinds;
+                };
+                const T = windowFieldType(c.d, all, path) orelse return say(
+                    read.at,
+                    "it reads the window's {s}, which the state of no kind it stands in has",
+                    .{path},
+                );
+                for (c.t.windows, 0..) |k, ki| if (read.kinds >> ki & 1 != 0) {
+                    const F = fieldAt(kindState(c.d, ki), path) orelse return say(
+                        read.at,
+                        "it reads the window's {s}, which the state of {s} doesn't have",
+                        .{ path, k.name },
+                    );
+                    if (F != T) return say(read.at, "it reads the window's {s}, a {s} in {s} but a {s} elsewhere; " ++
+                        "a value of a window's state has one type in every kind it is read in", .{
+                        path,
+                        @typeName(F),
+                        k.name,
+                        @typeName(T),
+                    });
+                };
+            }
             return null;
         }
 
@@ -849,6 +1074,9 @@ fn Checker(comptime compiled: Types) type {
             );
             for (c.d.global, c.t.global) |a, action| {
                 if (c.detachedThen("global.actions." ++ @tagName(a.name), action)) |p| return p;
+            }
+            for (c.d.app, c.t.app) |a, info| {
+                if (c.detachedThen("app.actions." ++ @tagName(a.name), info.def.*)) |p| return p;
             }
             for (c.d.views, c.t.views) |v, view| for (v.actions, view.actions) |a, action| {
                 if (c.detachedThen("views." ++ view.name ++ ".actions." ++ @tagName(a.name), action)) |p| return p;
@@ -888,25 +1116,45 @@ fn Checker(comptime compiled: Types) type {
             var op_required: [d.operations.len]Names = undefined;
             for (&op_required, d.operations) |*r, o| r.* = fields(o.params, .required);
             const required = view_required ++ @as([d.routes.len]Names, @splat(0)) ++ op_required;
+            // A window's params are the bottom of every context in it.
+            var kind_required: [c.t.windows.len]Names = undefined;
+            for (&kind_required, 0..) |*r, k| {
+                r.* = if (d.windows.len == 0) 0 else fields(d.windows[k].params, .required);
+            }
+            const reached = places(c.t);
 
             for (d.views, c.t.views, 0..) |v, tv, vi| {
+                // What every kind the view is shown in supplies.
+                var window: Names = ~@as(Names, 0);
+                for (kind_required, 0..) |r, k| if (reached[vi].has(k)) {
+                    window &= r;
+                };
+                const own = view_required[vi] | window;
                 for (d.global, c.t.global) |a, ta| if (inherits(tv, ta)) {
                     const at = "global.actions." ++ @tagName(a.name) ++ " (sent in " ++ @tagName(v.name) ++ ")";
-                    if (c.walk(at, ta, supplied(a, view_required[vi]), &required)) |p| return p;
+                    if (c.walk(at, ta, supplied(a, own), &required, &kind_required)) |p| return p;
                 };
                 for (v.actions, tv.actions) |a, ta| {
                     const at = "views." ++ @tagName(v.name) ++ ".actions." ++ @tagName(a.name);
-                    if (c.walk(at, ta, supplied(a, view_required[vi]), &required)) |p| return p;
+                    if (c.walk(at, ta, supplied(a, own), &required, &kind_required)) |p| return p;
                 }
                 if (tv.requires) |otherwise| {
                     const at = "views." ++ @tagName(v.name) ++ ".requires";
-                    if (c.follow(at, &.{otherwise}, 0, &required)) |p| return p;
+                    if (c.follow(at, &.{otherwise}, window, &required, &kind_required)) |p| return p;
                 }
             }
-            if (c.follow("start", &.{c.t.start}, 0, &required)) |p| return p;
+            for (d.app, c.t.app) |a, info| {
+                const at = "app.actions." ++ @tagName(a.name);
+                if (c.walk(at, info.def.*, supplied(a, 0), &required, &kind_required)) |p| return p;
+            }
+            if (c.follow("start", &.{c.t.start}, 0, &required, &kind_required)) |p| return p;
+            for (c.t.windows, kind_required) |k, r| {
+                if (c.follow("windows." ++ k.name ++ ".start", &.{k.start}, r, &required, &kind_required)) |p| return p;
+            }
             for (c.t.tasks) |task| {
                 const first: []const m.Target = &.{.{ .operation = task.operation }};
-                if (c.follow("tasks." ++ task.name, first, 0, &required)) |p| return p;
+                const given = if (task.window) |k| kind_required[k] else 0;
+                if (c.follow("tasks." ++ task.name, first, given, &required, &kind_required)) |p| return p;
             }
             return null;
         }
@@ -924,20 +1172,25 @@ fn Checker(comptime compiled: Types) type {
             comptime a: m.Action,
             comptime given: Names,
             comptime required: []const Names,
+            comptime kind_required: []const Names,
         ) ?[]const u8 {
             const first: []const m.Target = if (a.then) |then| &.{ a.do, then } else &.{a.do};
-            return c.follow(at, first, given, required);
+            return c.follow(at, first, given, required, kind_required);
         }
 
         /// Follows every way from `first` and checks each view and operation
         /// on it against what the sender supplies, and the constants of each
-        /// case or `otherwise` of a route the way takes. A way ends at a view.
+        /// case or `otherwise` of a route the way takes, and each window
+        /// opened or reopened against the params of its kind. A way ends at
+        /// a view or a window opened, and goes on in the window at the target
+        /// of an `.openAt`, with the params of its kind.
         fn follow(
             comptime c: Self,
             comptime at: []const u8,
             comptime first: []const m.Target,
             comptime sent: Names,
             comptime required: []const Names,
+            comptime kind_required: []const Names,
         ) ?[]const u8 {
             const Way = struct { target: m.Target, given: Names };
             // What every way that reached a node so far supplies: a way that supplies as much
@@ -949,18 +1202,32 @@ fn Checker(comptime compiled: Types) type {
                 const next = todo[todo.len - 1];
                 todo = todo[0 .. todo.len - 1];
                 const given = next.given;
+                // `.openEach` takes its params from the app core's `opens`.
+                const params_from: ?m.Index = switch (next.target) {
+                    .open, .reopen => |k| k,
+                    .open_at => |o| o.kind,
+                    else => null,
+                };
+                if (params_from) |k| {
+                    const missing = kind_required[k] & ~given;
+                    if (missing != 0) return say(at, "reaches the window {s} without its required params: {s}", .{
+                        c.t.windows[k].name,
+                        listOf(missing),
+                    });
+                    // In the window it opens, with the params of its kind.
+                    const in_window = given | kind_required[k];
+                    if (next.target == .open_at)
+                        todo = todo ++ .{Way{ .target = next.target.open_at.target.*, .given = in_window }};
+                    continue;
+                }
                 const n = c.id(next.target) orelse continue;
                 if (seen[n]) |before| if (given & before == before) continue;
                 seen[n] = if (seen[n]) |before| before & given else given;
                 const missing = required[n] & ~given;
                 if (missing != 0) {
-                    var list: []const u8 = "";
-                    for (context_names, 0..) |name, i| if (missing >> i & 1 != 0) {
-                        list = list ++ (if (list.len == 0) "" else ", ") ++ name;
-                    };
                     const name = c.nodeName(n);
                     return say(at, "reaches {s} without its required params: {s}", .{
-                        name[std.mem.indexOfScalar(u8, name, '.').? + 1 ..], list,
+                        name[std.mem.indexOfScalar(u8, name, '.').? + 1 ..], listOf(missing),
                     });
                 }
                 if (n < c.t.views.len) continue;
@@ -976,9 +1243,18 @@ fn Checker(comptime compiled: Types) type {
                     todo = todo ++ .{Way{ .target = t.otherwise, .given = given | constantNames(r.otherwise_params) }};
                     continue;
                 }
-                for (c.successors(n)) |to| todo = todo ++ .{Way{ .target = to, .given = given }};
+                for (successorsOf(c.t, n)) |to| todo = todo ++ .{Way{ .target = to, .given = given }};
             }
             return null;
+        }
+
+        /// The names of the params of `names`, in a list.
+        fn listOf(comptime names: Names) []const u8 {
+            var list: []const u8 = "";
+            for (context_names, 0..) |name, i| if (names >> i & 1 != 0) {
+                list = list ++ (if (list.len == 0) "" else ", ") ++ name;
+            };
+            return list;
         }
 
         /// The params that `constants` set, none for null.
@@ -1105,22 +1381,246 @@ fn enumsIn(comptime T: type, comptime seen: *[]const type) []const type {
 }
 
 /// The node a target leads to, the views first, then the routes, then the
-/// operations; null for `back`, `home`, `stay` and `quit`.
+/// operations; null for `back`, `home`, `stay`, `quit` and the targets of
+/// the windows.
 fn nodeOf(comptime t: *const m.Tables, comptime target: m.Target) ?usize {
     return switch (target) {
         .view => |i| i,
         .route => |i| t.views.len + i,
         .operation => |i| t.views.len + t.routes.len + i,
         .replace => |inner| nodeOf(t, inner.*),
-        .back, .home, .stay, .quit => null,
+        .back, .home, .stay, .quit, .open, .open_at, .open_each, .reopen, .close => null,
     };
 }
 
+/// The kind of window a target of the windows opens or reopens, null for
+/// any other target.
+pub fn kindOpened(comptime target: m.Target) ?m.Index {
+    return switch (target) {
+        .open, .open_each, .reopen => |k| k,
+        .open_at => |o| o.kind,
+        else => null,
+    };
+}
+
+/// The places a node is reached in: the kinds of windows, a bit each, and
+/// no window, where the machine's `start`, the app's actions and tasks and
+/// what they lead to run.
+pub const Places = struct {
+    kinds: u64 = 0,
+    none: bool = false,
+
+    pub fn has(p: Places, kind: usize) bool {
+        return p.kinds >> @intCast(kind) & 1 != 0;
+    }
+};
+
+/// The most kinds of windows a machine names.
+pub const max_kinds = 64;
+
+/// Is the global action `g` one that `view` takes and doesn't define itself? A view takes
+/// the one that quits and the one that closes whether it takes the others or not.
+pub fn inherits(comptime view: m.View, comptime g: m.Action) bool {
+    if (!view.global and g.do != .quit and g.do != .close) return false;
+    for (view.actions) |own| if (own.action == g.action) return false;
+    return true;
+}
+
+/// Where the node `n` of `t` leads to, in the place it is reached in: a
+/// view's own actions and the global ones it takes, with their `then`, and
+/// its `requires`; a route's cases and its `otherwise`; an operation's
+/// `then`, its error routes and the machine's. The app's actions a view
+/// takes act in no window: they are not among them.
+pub fn successorsOf(comptime t: *const m.Tables, comptime n: usize) []const m.Target {
+    const views = t.views.len;
+    const routes = t.routes.len;
+    var out: []const m.Target = &.{};
+    if (n < views) {
+        const v = t.views[n];
+        for (t.global) |g| if (inherits(v, g)) {
+            out = out ++ .{g.do};
+            if (g.then) |then| out = out ++ .{then};
+        };
+        for (v.actions) |a| {
+            out = out ++ .{a.do};
+            if (a.then) |then| out = out ++ .{then};
+        }
+        if (v.requires) |otherwise| out = out ++ .{otherwise};
+    } else if (n < views + routes) {
+        const r = t.routes[n - views];
+        out = out ++ r.cases ++ .{r.otherwise};
+    } else {
+        const op = t.operations[n - views - routes];
+        out = out ++ .{op.then};
+        for (op.errors) |e| out = out ++ .{e.target};
+        for (t.errors) |e| out = out ++ .{e.target};
+    }
+    return out;
+}
+
+/// The places each node of `t` is reached in, the views first, then the
+/// routes, then the operations: following targets from the machine's
+/// `start`, the app's actions and the app's tasks in no window, from each
+/// kind's `start` and the target of an `.openAt` in the window they open,
+/// and from a task of a kind in a window of it. What a node leads to is
+/// reached where the node is.
+pub fn places(comptime t: *const m.Tables) []const Places {
+    @setEvalBranchQuota(100_000_000);
+    const Hop = struct { target: m.Target, kind: ?usize };
+    var out: [t.views.len + t.routes.len + t.operations.len]Places = @splat(.{});
+    var todo: []const Hop = &.{.{ .target = t.start, .kind = null }};
+    for (t.app) |info| {
+        todo = todo ++ .{Hop{ .target = info.def.do, .kind = null }};
+        if (info.def.then) |then| todo = todo ++ .{Hop{ .target = then, .kind = null }};
+    }
+    for (t.tasks) |task| {
+        const kind: ?usize = if (task.window) |k| k else null;
+        todo = todo ++ .{Hop{ .target = .{ .operation = task.operation }, .kind = kind }};
+    }
+    while (todo.len != 0) {
+        const hop = todo[todo.len - 1];
+        todo = todo[0 .. todo.len - 1];
+        switch (hop.target) {
+            .replace => |inner| todo = todo ++ .{Hop{ .target = inner.*, .kind = hop.kind }},
+            .open, .open_each, .reopen => |k| todo = todo ++ .{Hop{ .target = t.windows[k].start, .kind = k }},
+            .open_at => |o| todo = todo ++ .{
+                Hop{ .target = t.windows[o.kind].start, .kind = o.kind },
+                Hop{ .target = o.target.*, .kind = o.kind },
+            },
+            .back, .home, .stay, .quit, .close => {},
+            .view, .route, .operation => {
+                const n = nodeOf(t, hop.target).?;
+                const p = &out[n];
+                if (hop.kind) |k| {
+                    if (p.has(k)) continue;
+                    p.kinds |= @as(u64, 1) << @intCast(k);
+                } else {
+                    if (p.none) continue;
+                    p.none = true;
+                }
+                for (successorsOf(t, n)) |to| todo = todo ++ .{Hop{ .target = to, .kind = hop.kind }};
+            },
+        }
+    }
+    const done = out;
+    return &done;
+}
+
+/// The type of the live state of the kind `k` of `d`: none for a kind without
+/// one, and for the kind `main` of a machine that names no windows.
+pub fn kindState(comptime d: def.Machine, comptime k: usize) type {
+    if (d.windows.len == 0) return void;
+    return d.windows[k].state orelse void;
+}
+
+/// A variable `.window` a condition reads where it stands, with the kinds it
+/// stands in; or what is wrong with what a condition reads of a window there.
+pub const WindowRead = struct {
+    at: []const u8,
+    path: []const u8 = "",
+    kinds: u64 = 0,
+    problem: ?[]const u8 = null,
+};
+
+/// What the conditions of `d` read of a window, where each stands: in the
+/// `when` of an action of a view and its `requires`, in the kinds the view is
+/// shown in; in a case of a route, in the kinds it is reached in, and in no
+/// window; in a task or a source of a kind, in that kind. What stands in no
+/// window reads no `.window` and no projection, and what is the app's, an app
+/// action, task or source, no `.view`, param or params either.
+pub fn windowReadsOf(
+    comptime d: def.Machine,
+    comptime t: *const m.Tables,
+    comptime reached: []const Places,
+) []const WindowRead {
+    @setEvalBranchQuota(100_000_000);
+    var stands: []const Stand = &.{};
+    for (d.views, t.views, 0..) |v, tv, vi| {
+        const kinds = reached[vi].kinds;
+        const at = "views." ++ @tagName(v.name);
+        for (v.actions) |a| if (a.when) |w| {
+            stands = stands ++ .{Stand{ .at = at ++ ".actions." ++ @tagName(a.name), .name = w, .kinds = kinds }};
+        };
+        for (d.global, t.global) |a, ta| if (inherits(tv, ta)) if (a.when) |w| {
+            const in_view = "global.actions." ++ @tagName(a.name) ++ " in " ++ at;
+            stands = stands ++ .{Stand{ .at = in_view, .name = w, .kinds = kinds }};
+        };
+        if (v.requires) |r| stands = stands ++ .{Stand{ .at = at ++ ".requires", .name = r.holds, .kinds = kinds }};
+    }
+    for (d.app) |a| if (a.when) |w| {
+        stands = stands ++ .{Stand{ .at = "app.actions." ++ @tagName(a.name), .name = w, .none = true, .app = true }};
+    };
+    for (d.routes, 0..) |r, ri| {
+        const p = reached[t.views.len + ri];
+        for (r.cases, 0..) |case, i| stands = stands ++ .{Stand{
+            .at = std.fmt.comptimePrint("routes.{s}.cases[{d}]", .{ @tagName(r.name), i }),
+            .name = case.when,
+            .kinds = p.kinds,
+            .none = p.none,
+        }};
+    }
+    for (d.tasks, t.tasks) |task, tt| if (task.when) |w| {
+        stands = stands ++ .{ofKind("tasks." ++ @tagName(task.name), w, tt.window)};
+    };
+    for (d.sources, t.sources) |s, ts| if (s.when) |w| {
+        stands = stands ++ .{ofKind("sources." ++ @tagName(s.name), w, ts.window)};
+    };
+    var out: []const WindowRead = &.{};
+    for (stands) |s| {
+        const cond = for (d.conditions) |cond| {
+            if (std.mem.eql(u8, @tagName(cond.name), @tagName(s.name))) break cond;
+        } else continue; // `condition` refuses one the machine doesn't declare
+        for (cond.reads) |r| {
+            const of_window = switch (r.of) {
+                .view, .param, .params => s.app,
+                .projection, .window => s.none,
+                else => false,
+            };
+            if (of_window) {
+                out = out ++ .{WindowRead{ .at = s.at, .problem = say(s.at, "the condition \"{s}\" reads the {s}, " ++
+                    "which it doesn't have where it stands in no window: {s}", .{
+                    @tagName(s.name),
+                    @tagName(r.of),
+                    if (s.app) "it is the app's" else "a route reached from the start, an app action or an app task",
+                }) }};
+                continue;
+            }
+            if (r.of == .window) out = out ++ .{WindowRead{ .at = s.at, .path = @tagName(r.name.?), .kinds = s.kinds }};
+        }
+    }
+    return out;
+}
+
+/// Where a condition stands: the kinds of windows, no window, and whether it
+/// is the app's.
+const Stand = struct { at: []const u8, name: def.Name, kinds: u64 = 0, none: bool = false, app: bool = false };
+
+/// Where a condition of a task or a source of the kind `window` stands, the
+/// app's for none.
+fn ofKind(comptime at: []const u8, comptime name: def.Name, comptime window: ?m.Index) Stand {
+    if (window) |k| return .{ .at = at, .name = name, .kinds = @as(u64, 1) << @intCast(k) };
+    return .{ .at = at, .name = name, .none = true, .app = true };
+}
+
+/// The type of the value at `path` of the state of a window, among the kinds
+/// of `kinds`: that of the first that has it, or of the first kind of the
+/// machine that has it where `kinds` is empty; null where none has it.
+pub fn windowFieldType(comptime d: def.Machine, comptime kinds: u64, comptime path: []const u8) ?type {
+    const count = @max(d.windows.len, 1);
+    for (0..count) |k| if (kinds >> k & 1 != 0) {
+        if (fieldAt(kindState(d, k), path)) |T| return T;
+    };
+    if (kinds != 0) return null;
+    for (0..count) |k| if (fieldAt(kindState(d, k), path)) |T| return T;
+    return null;
+}
+
 /// Can resolving `target` start a blocking or detached operation before it
-/// shows a view? A route may take any case, and a concurrent operation
-/// continues at once with `then`, or with its own `then` if that is null.
-/// Reads the views, the routes and the operations of `t`, not what its
-/// views accept.
+/// shows a view, or reopen the window? A route may take any case, and a
+/// concurrent operation continues at once with `then`, or with its own
+/// `then` if that is null. A target that opens a window stops there: what
+/// begins in it takes that window's slot. Reads the views, the routes and
+/// the operations of `t`, not what its views accept.
 pub fn startsExclusive(comptime t: *const m.Tables, comptime target: m.Target, comptime then: ?m.Target) bool {
     var seen: [t.views.len + t.routes.len + t.operations.len]bool = @splat(false);
     return reachesExclusive(t, target, then, &seen);
@@ -1132,6 +1632,7 @@ fn reachesExclusive(
     comptime then_override: ?m.Target,
     comptime seen: []bool,
 ) bool {
+    if (target == .reopen) return true;
     const n = nodeOf(t, target) orelse return false;
     if (seen[n]) return false;
     seen[n] = true;
@@ -1162,25 +1663,31 @@ pub const Reach = struct {
 /// action behind them: from an action's `do`, with its `then` in place of
 /// the `then` of the first operation on the way; through every case of a
 /// route; from an operation to its `then` and its error routes, its own and
-/// the machine's; up to a view. A task runs its operation and goes no
-/// further.
+/// the machine's; through the target of an `.openAt`; up to a view or a
+/// window opened. A kind's `start` begins with no action, as the machine's
+/// does, and a task runs its operation and goes no further.
 pub fn reaching(comptime t: *const m.Tables) []const Reach {
     @setEvalBranchQuota(100_000_000);
     const ops = t.operations.len;
     var actions = 0;
     for (t.global) |a| actions = @max(actions, a.action + 1);
+    for (t.app) |info| actions = @max(actions, info.def.action + 1);
     for (t.views) |v| for (v.actions) |a| {
         actions = @max(actions, a.action + 1);
     };
     var by: [ops][actions]bool = @splat(@splat(false));
     var without: [ops]bool = @splat(false);
-    for (t.views) |v| for (v.accepts) |info| {
+    var sent: []const m.Accepted = t.app;
+    for (t.views) |v| sent = sent ++ v.accepts;
+    for (sent) |info| {
         const reached = operationsReached(t, info.def.do, info.def.then);
         for (reached, 0..) |yes, op| if (yes) {
             by[op][info.def.action] = true;
         };
-    };
-    for (operationsReached(t, t.start, null), 0..) |yes, op| if (yes) {
+    }
+    var starts: []const m.Target = &.{t.start};
+    for (t.windows) |k| starts = starts ++ .{k.start};
+    for (starts) |start| for (operationsReached(t, start, null), 0..) |yes, op| if (yes) {
         without[op] = true;
     };
     for (t.tasks) |task| without[task.operation] = true;
@@ -1213,6 +1720,11 @@ fn operationsReached(
     while (todo.len != 0) {
         const step = todo[todo.len - 1];
         todo = todo[0 .. todo.len - 1];
+        // The target of an `.openAt` goes on with the action; a kind's `start` begins without it.
+        if (step.target == .open_at) {
+            todo = todo ++ .{Step{ .target = step.target.open_at.target.*, .then = step.then }};
+            continue;
+        }
         const n = nodeOf(t, step.target) orelse continue;
         const replacing = @intFromBool(step.then != null);
         if (seen[replacing][n]) continue;

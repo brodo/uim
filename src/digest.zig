@@ -4,7 +4,8 @@
 //! another (message_log.zig): a machine whose names, types or tables differ
 //! reads a log otherwise, or takes another course on it.
 //!
-//! What is hashed: the tables (`M.machine`), each enum of the machine's names
+//! What is hashed: the tables (`M.machine`), with the kinds of windows, the
+//! app's actions and the targets of the windows, each enum of the machine's names
 //! with its names in their order, the param each projection takes, and each
 //! type of its values, the arguments and the answers of the projections
 //! among them, all the way down: the kind of each type, the names of its
@@ -36,16 +37,16 @@ pub fn of(comptime M: type) u64 {
 fn typesOf(comptime M: type) []const type {
     return &.{
         // The names.
-        M.View,       M.Route,     M.Operation, M.Effect,           M.Task,
-        M.Source,     M.Action,    M.Form,      M.NotificationKind, M.List,
-        M.Error,      M.DataError, M.Condition, M.Variable,         M.Reason,
-        M.Projection, M.Turn,
+        M.View,       M.Route,        M.Operation,     M.Effect,           M.Task,
+        M.Source,     M.Action,       M.Form,          M.NotificationKind, M.List,
+        M.Error,      M.DataError,    M.Condition,     M.Variable,         M.Reason,
+        M.Projection, M.Turn,         M.WindowKind,
             // The values.
-             M.Payload,   M.ViewParams,       M.ViewModel,
-        M.OpParams,   M.OpRequest, M.Request,   M.Result,           M.Progress,
-        M.Subject,    M.Settings,  M.Fields,    M.Notification,     M.SourceRequest,
-        M.Item,       M.Failure,   M.OpError,   M.ErrorInfo,        M.Argument,
-        M.Answer,
+           M.Window,           M.WindowState,
+        M.Payload,    M.ViewParams,   M.ViewModel,     M.OpParams,         M.OpRequest,
+        M.Request,    M.Result,       M.Progress,      M.Subject,          M.Settings,
+        M.Fields,     M.Notification, M.SourceRequest, M.Item,             M.Failure,
+        M.OpError,    M.ErrorInfo,    M.Argument,      M.Answer,
     };
 }
 

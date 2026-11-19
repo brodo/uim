@@ -10,6 +10,7 @@ const uim = @import("uim");
 const r = @import("reasons_machine.zig");
 const M = r.M;
 const Rt = r.Rt;
+const One = @import("one_window.zig").OneWindow(M);
 const sim = uim.sim;
 const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
@@ -48,9 +49,8 @@ test "the reasons are a union of the conditions that name them, each its enum, w
 /// The reasons the `when` of `action` can give where `view` accepts it.
 fn reasonsIn(comptime view: M.View, comptime action: M.Action) []const M.Reason {
     comptime {
-        for (M.machine.views[@backingInt(view)].accepts) |info| if (info.def.action == @backingInt(action)) {
-            const source: ?M.View = if (info.source) |s| @fromBackingInt(s) else null;
-            return M.conditions.reasonsIn(view, source, info.place);
+        for (M.machine.views[@backingInt(view)].accepts) |*info| if (info.def.action == @backingInt(action)) {
+            return M.conditions.reasonsIn(view, .of(info), info.place);
         };
         unreachable;
     }
@@ -68,7 +68,7 @@ test "a view gives the reasons its condition is tried with, each where it is not
     // A param of many values is not tried either; where the view doesn't hold it, it can't hold.
     try expectEqual(1, comptime reasonsIn(.Picked, .reveal).len);
     try expectEqual(0, comptime reasonsIn(.Home, .reveal).len);
-    try expect(!M.conditions.canHold(.Home, null, 0));
+    try expect(!M.conditions.canHold(.Home, .global, 0));
     // A condition without reasons, and an action without a condition, give none.
     try expectEqual(0, comptime reasonsIn(.Home, .plain).len);
     try expectEqual(0, comptime reasonsIn(.Home, .wait).len);
@@ -138,24 +138,24 @@ const Wide = struct {
 test "a condition with reasons is tried with each of 1024 combinations in each view, and its reasons gathered there" {
     try expectEqual(null, Wide.C.problem);
     // It holds only in One, so only there are its reasons given; in the others the action is never there.
-    try expect(Wide.C.conditions.canHold(.One, null, 0));
-    try expect(!Wide.C.conditions.canHold(.Two, null, 0));
-    try expectEqual(3, comptime Wide.C.conditions.reasonsIn(.One, null, 0).len);
-    try expectEqual(0, comptime Wide.C.conditions.reasonsIn(.Three, null, 0).len);
+    try expect(Wide.C.conditions.canHold(.One, .global, 0));
+    try expect(!Wide.C.conditions.canHold(.Two, .global, 0));
+    try expectEqual(3, comptime Wide.C.conditions.reasonsIn(.One, .global, 0).len);
+    try expectEqual(0, comptime Wide.C.conditions.reasonsIn(.Three, .global, 0).len);
 }
 
 // ---- a session ----
 
 const Session = struct {
     core: r.Core,
-    rt: *Rt,
+    rt: One,
     asked: usize = 0,
 
     fn create() !*Session {
         const s = try gpa.create(Session);
         s.* = .{ .core = .init(gpa), .rt = undefined };
         s.core.asked = &s.asked;
-        s.rt = Rt.create(gpa, .of(&s.core));
+        s.rt = .create(gpa, .of(&s.core));
         return s;
     }
 
@@ -165,7 +165,7 @@ const Session = struct {
         gpa.destroy(s);
     }
 
-    fn shown(ev: Rt.Event) !*const Rt.Shown {
+    fn shown(ev: One.Event) !*const One.Shown {
         if (ev != .shown) {
             std.debug.print("not shown: {any}\n", .{ev});
             return error.NotShown;
@@ -173,7 +173,7 @@ const Session = struct {
         return ev.shown;
     }
 
-    fn door(s: *Session, to: r.Door) !*const Rt.Shown {
+    fn door(s: *Session, to: r.Door) !*const One.Shown {
         return shown(s.rt.notify(.{ .door = .{ .door = to } }));
     }
 };
@@ -182,7 +182,7 @@ fn has(actions: []const M.Action, action: M.Action) bool {
     return std.mem.indexOfScalar(M.Action, actions, action) != null;
 }
 
-fn entryOf(sh: *const Rt.Shown, action: M.Action) ?Rt.Withheld {
+fn entryOf(sh: *const One.Shown, action: M.Action) ?Rt.Withheld {
     for (sh.withheld) |w| if (w.action == action) return w;
     return null;
 }
@@ -327,7 +327,7 @@ const World = struct {
         };
     }
 
-    pub fn check(w: *World, _: *const S.Simulator, shown: *const Rt.Shown, _: *sim.Problems) !void {
+    pub fn check(w: *World, _: *const S.Simulator, shown: *const One.Shown, _: *sim.Problems) !void {
         if (shown.withheld.len != 0) w.withheld.* += 1;
     }
 
@@ -387,23 +387,28 @@ test "the check of a log's line hashes what is withheld and its words" {
         .view_model = .{ .Home = {} },
     };
     var events: [3]Rt.Shown = undefined;
+    var windows: [3]Rt.OpenWindow = undefined;
     const withheld = [_][]const Rt.Withheld{
         &.{.{ .action = .enter, .reason = M.reasonOf(.canEnter, .shut), .why = "shut" }},
         &.{.{ .action = .enter, .reason = M.reasonOf(.canEnter, .locked), .why = "shut" }},
         &.{.{ .action = .enter, .reason = M.reasonOf(.canEnter, .shut), .why = "closed" }},
     };
     var checks: [3]Log.Check = undefined;
-    for (&events, &checks, withheld) |*e, *check, held| {
-        e.* = .{
+    for (&events, &windows, &checks, withheld) |*e, *w, *check, held| {
+        w.* = .{
+            .id = 1,
+            .kind = .main,
+            .params = .{ .main = {} },
             .stack = &.{home},
             .@"error" = null,
             .form = null,
             .actions = &.{.save},
             .withheld = held,
-            .running = &.{},
             .revision = 1,
-            .quitting = false,
+            .closing = false,
+            .front = 1,
         };
+        e.* = .{ .windows = w[0..1], .app_actions = &.{}, .running = &.{}, .quitting = false };
         check.* = .of(.{ .event = .{ .shown = e }, .started = &.{}, .switched = &.{} });
     }
     try expectEqual(uim.message_log.Part.event, Log.Check.differs(checks[0], checks[1]).?);
@@ -417,7 +422,7 @@ test "a session that withheld actions replays, and one whose words differ does n
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     var log: Log = .init(&out.writer, {});
-    s.rt.recorder = log.recorder();
+    s.rt.inner.recorder = log.recorder();
     _ = try Session.shown(s.rt.start());
     _ = try s.door(.shut);
     _ = s.rt.send(.enter, {}, null);
@@ -432,7 +437,7 @@ test "a session that withheld actions replays, and one whose words differ does n
         const again = try Session.create();
         defer again.destroy();
         again.core.terse = terse;
-        var replay = try read.replaying(again.rt);
+        var replay = try read.replaying(again.rt.inner);
         var differs: ?usize = null;
         while (try replay.next()) |line| if (line.differs) |part| {
             try expectEqual(uim.message_log.Part.event, part);

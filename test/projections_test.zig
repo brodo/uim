@@ -126,6 +126,7 @@ pub const machine: uim.Machine = .{
 
 pub const M = uim.Compiled(machine);
 pub const Rt = uim.Runtime(M);
+const One = @import("one_window.zig").OneWindow(M);
 const S = sim.Simulation(M);
 
 /// How often the app core was asked for each projection.
@@ -149,6 +150,7 @@ pub const Core = struct {
         c: *const Core,
         _: Allocator,
         comptime p: M.Projection,
+        _: M.WindowRef,
         id: M.ArgumentOf(p),
         _: []const Rt.Running,
     ) M.AnswerOf(p) {
@@ -164,7 +166,7 @@ pub const Core = struct {
         };
     }
 
-    pub fn onExternal(c: *Core, comptime kind: M.NotificationKind, data: M.NotificationOf(kind)) void {
+    pub fn onExternal(c: *Core, comptime kind: M.NotificationKind, _: ?M.WindowRef, data: M.NotificationOf(kind)) void {
         switch (kind) {
             .compare => c.comparing = data.on,
             .fix => c.a_fixed = data.fixed,
@@ -176,7 +178,7 @@ fn has(actions: []const M.Action, action: M.Action) bool {
     return std.mem.indexOfScalar(M.Action, actions, action) != null;
 }
 
-fn shown(ev: Rt.Event) !*const Rt.Shown {
+fn shown(ev: One.Event) !*const One.Shown {
     if (ev != .shown) return error.NotShown;
     return ev.shown;
 }
@@ -249,7 +251,7 @@ test "a machine's digest takes in its projections, each with its param and the t
 test "an action is gated by the answer for the param of the top view, in its own actions, global ones and a route" {
     var asked: Asked = @splat(0);
     var core: Core = .{ .asked = &asked };
-    const rt = Rt.create(gpa, .of(&core));
+    const rt = One.create(gpa, .of(&core));
     defer rt.destroy();
     _ = try shown(rt.start());
     var sh = try shown(rt.send(.open, .{ .id = "a" }, null));
@@ -290,12 +292,12 @@ test "an action is gated by the answer for the param of the top view, in its own
 
 test "a condition over a projection that holds for no answer in a view that holds the param has no point there" {
     // global[1] is item.pin: it reads the projection and the view.
-    try expect(M.conditions.canHold(.ItemMenu, null, 1));
-    try expect(!M.conditions.canHold(.OtherMenu, null, 1));
-    try expect(!M.conditions.canHold(.Ask, null, 1));
+    try expect(M.conditions.canHold(.ItemMenu, .global, 1));
+    try expect(!M.conditions.canHold(.OtherMenu, .global, 1));
+    try expect(!M.conditions.canHold(.Ask, .global, 1));
     // global[0] is item.move: tried over the answer and the flag, it can hold where the param is.
-    try expect(M.conditions.canHold(.OtherMenu, null, 0));
-    try expect(M.conditions.canHold(.Ask, null, 0));
+    try expect(M.conditions.canHold(.OtherMenu, .global, 0));
+    try expect(M.conditions.canHold(.Ask, .global, 0));
     for (S.points) |p| if (p == .action) {
         try expect(!(p.action.view == .OtherMenu and p.action.action == .@"item.pin"));
         try expect(!(p.action.view == .Ask and p.action.action == .@"item.pin"));
@@ -304,7 +306,7 @@ test "a condition over a projection that holds for no answer in a view that hold
     // The runtime never makes it available there.
     var asked: Asked = @splat(0);
     var core: Core = .{ .asked = &asked };
-    const rt = Rt.create(gpa, .of(&core));
+    const rt = One.create(gpa, .of(&core));
     defer rt.destroy();
     _ = try shown(rt.start());
     const sh = try shown(rt.send(.other, .{ .id = "b" }, null));
@@ -318,11 +320,11 @@ fn contains(points: []const S.Point, point: S.Point) bool {
 
 test "a view without the param, or with a null one, doesn't hold the condition, and the hook is not asked" {
     // List holds no id: item.move and item.pin can't hold there, at compile time.
-    try expect(!M.conditions.canHold(.List, null, 0));
-    try expect(!M.conditions.canHold(.List, null, 1));
+    try expect(!M.conditions.canHold(.List, .global, 0));
+    try expect(!M.conditions.canHold(.List, .global, 1));
     var asked: Asked = @splat(0);
     var core: Core = .{ .asked = &asked };
-    const rt = Rt.create(gpa, .of(&core));
+    const rt = One.create(gpa, .of(&core));
     defer rt.destroy();
     var sh = try shown(rt.start());
     try expect(!has(sh.actions, .@"item.move"));
@@ -342,7 +344,7 @@ test "a view without the param, or with a null one, doesn't hold the condition, 
 test "the app core is asked once per argument while the live state stands, and again after a change" {
     var asked: Asked = @splat(0);
     var core: Core = .{ .asked = &asked };
-    const rt = Rt.create(gpa, .of(&core));
+    const rt = One.create(gpa, .of(&core));
     defer rt.destroy();
     _ = try shown(rt.start());
     // Three conditions over `movable` and one over `kind`, as the event is built: one answer each.
@@ -388,7 +390,13 @@ const World = struct {
         };
     }
 
-    pub fn candidates(_: *World, _: Allocator, place: S.Place, field: []const u8, _: *const Rt.Shown) !?sim.Candidates {
+    pub fn candidates(
+        _: *World,
+        _: Allocator,
+        place: S.Place,
+        field: []const u8,
+        _: *const One.Shown,
+    ) !?sim.Candidates {
         if (place == .payload and std.mem.eql(u8, field, "id")) return .{ .bytes = &.{ "a", "b" } };
         return null;
     }

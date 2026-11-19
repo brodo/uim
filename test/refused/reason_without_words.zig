@@ -37,6 +37,7 @@ const Core = struct {
         _: *const Core,
         _: std.mem.Allocator,
         comptime condition: M.Condition,
+        _: M.WindowRef,
         reason: M.ReasonOf(condition),
         _: M.Action,
     ) []const u8 {

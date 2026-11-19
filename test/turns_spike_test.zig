@@ -243,21 +243,21 @@ const Explorer = struct {
         const r = e.random();
         const doc: Doc = if (r.boolean()) .a else .b;
         switch (r.uintLessThan(u8, 12)) {
-            0, 1 => if (e.rt.isAvailable(.store)) {
+            0, 1 => if (e.rt.isAvailable(uim.runtime.main_window, .store)) {
                 e.note("store {t}", .{doc});
-                _ = e.rt.send(.store, .{ .doc = doc }, null);
+                _ = e.rt.send(uim.runtime.main_window, .store, .{ .doc = doc }, null);
             },
-            2 => if (e.rt.isAvailable(.keep)) {
+            2 => if (e.rt.isAvailable(uim.runtime.main_window, .keep)) {
                 e.note("keep {t}", .{doc});
-                _ = e.rt.send(.keep, .{ .doc = doc }, null);
+                _ = e.rt.send(uim.runtime.main_window, .keep, .{ .doc = doc }, null);
             },
-            3 => if (e.rt.isAvailable(.block)) {
+            3 => if (e.rt.isAvailable(uim.runtime.main_window, .block)) {
                 e.note("block {t}", .{doc});
-                _ = e.rt.send(.block, .{ .doc = doc }, null);
+                _ = e.rt.send(uim.runtime.main_window, .block, .{ .doc = doc }, null);
             },
             4 => {
                 e.note("tidy", .{});
-                _ = e.rt.startTask(.Tidy);
+                _ = e.rt.startTask(uim.runtime.main_window, .Tidy);
             },
             5, 6 => {
                 var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -275,7 +275,7 @@ const Explorer = struct {
                 var arena: std.heap.ArenaAllocator = .init(gpa);
                 defer arena.deinit();
                 for (e.rt.calls(arena.allocator())) |c| e.quit_waiting += @intFromBool(waits(c));
-                _ = e.rt.send(.quit, {}, null);
+                _ = e.rt.send(uim.runtime.main_window, .quit, {}, null);
             },
             else => try e.answer(r.uintLessThan(u8, 4) == 0),
         }
@@ -324,7 +324,7 @@ test "steps of one turn in calls of two subjects never wait on each other, and n
             // Every effect answered, nothing is left: no call waits for a turn nobody holds.
             try e.settle();
             if (e.rt.calls(arena.allocator()).len != 0) return e.fail("a call is left waiting");
-            _ = e.rt.send(.quit, {}, null);
+            _ = e.rt.send(uim.runtime.main_window, .quit, {}, null);
         }
         try e.settle();
         if (e.rt.status != .finished) return e.fail("the quit did not finish");

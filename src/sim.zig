@@ -180,9 +180,17 @@ pub fn Simulation(comptime M: type) type {
         const Request = Rt.Request;
         const Outcome = Rt.Outcome;
         const OpError = Rt.OpError;
-        const Shown = Rt.Shown;
-        const Event = Rt.Event;
+        /// The simulator drives the one window of a machine of one kind, and reads its event
+        /// as a driver of one window does (`Rt.One`).
+        const Shown = Rt.One.Shown;
+        const Event = Rt.One.Event;
+        /// The id of the one window, which every message to a window names.
+        const window = Rt.One.window;
         const tables: m.Tables = M.machine;
+
+        comptime {
+            if (M.names_windows) @compileError("the simulator runs a machine of one kind: one that names no windows");
+        }
 
         // A machine without operations, tasks, forms or notifications has no
         // value of their types, so no step holds one.
@@ -534,9 +542,8 @@ pub fn Simulation(comptime M: type) type {
             var out: [tables.views.len][]const usize = undefined;
             for (tables.views, &out, 0..) |v, *list, i| {
                 var places: []const usize = &.{};
-                for (v.accepts, 0..) |info, k| {
-                    const source: ?M.View = if (info.source) |s| @fromBackingInt(s) else null;
-                    if (M.conditions.canHold(@fromBackingInt(i), source, info.place)) places = places ++ .{k};
+                for (v.accepts, 0..) |*info, k| {
+                    if (M.conditions.canHold(@fromBackingInt(i), .of(info), info.place)) places = places ++ .{k};
                 }
                 list.* = places;
             }
@@ -676,9 +683,8 @@ pub fn Simulation(comptime M: type) type {
             if (!M.has_reasons) break :blk out;
             for (tables.views, &out, 0..) |v, *list, i| {
                 var given: [M.reasons.len]bool = @splat(false);
-                for (v.accepts) |info| {
-                    const source: ?M.View = if (info.source) |s| @fromBackingInt(s) else null;
-                    const reasons = M.conditions.reasonsIn(@fromBackingInt(i), source, info.place);
+                for (v.accepts) |*info| {
+                    const reasons = M.conditions.reasonsIn(@fromBackingInt(i), .of(info), info.place);
                     for (reasons) |reason| given[M.reasonId(reason)] = true;
                 }
                 var ids: []const u32 = &.{};
@@ -862,7 +868,7 @@ pub fn Simulation(comptime M: type) type {
                         .projection => answer: {
                             const p = comptime M.conditions.projectionRead(v);
                             const argument = M.conditions.argumentOf(p, top.params) orelse break :answer null;
-                            break :answer rt.answer(p, argument);
+                            break :answer rt.answer(window, p, argument);
                         },
                         else => M.conditions.valueOf(v, state),
                     };
@@ -936,9 +942,21 @@ pub fn Simulation(comptime M: type) type {
             }
         }
 
-        /// The point the runtime's probe was told of.
-        fn pointOf(way: Rt.Way) Point {
+        /// The answers of the projections in the one window, which a condition the simulator
+        /// tries reads.
+        const Answers = struct {
+            rt: *Rt,
+
+            pub fn answer(x: Answers, comptime p: M.Projection, argument: M.ArgumentOf(p)) M.AnswerOf(p) {
+                return x.rt.answer(window, p, argument);
+            }
+        };
+
+        /// The point the runtime's probe was told of; none for one of the windows, which a
+        /// machine of one kind opens once and never closes.
+        fn pointOf(way: Rt.Way) ?Point {
             return switch (way) {
+                .window_opened, .window_closed, .window_reopened, .closing => null,
                 .case => |x| .{ .case = .{ .route = x.route, .case = x.case } },
                 .otherwise => |r| .{ .otherwise = r },
                 .op_error => |x| .{ .op_error = .{ .op = x.op, .@"error" = ownError(x.op, x.route) } },
@@ -1287,7 +1305,7 @@ pub fn Simulation(comptime M: type) type {
                         .id = r.id,
                         .cancelled = r.outcome == .failure and r.outcome.failure.name == .Cancelled,
                     } },
-                    .start_task => |t| if (comptime has_any_tasks) .{ .start = t } else unreachable,
+                    .start_task => |t| if (comptime has_any_tasks) .{ .start = t.task } else unreachable,
                     .post_task => |p| if (comptime has_any_tasks) .{ .start = p.task } else unreachable,
                     else => .other,
                 } };
@@ -1435,8 +1453,7 @@ pub fn Simulation(comptime M: type) type {
             /// handled (`settled`).
             pub fn quiet(sim: *const Simulator) bool {
                 const rt = sim.rt;
-                return sim.held.items.len == 0 and rt.window.pending == null and rt.background.count() == 0 and
-                    rt.draining.count() == 0 and sim.settled();
+                return sim.held.items.len == 0 and !rt.hasCalls() and rt.draining.count() == 0 and sim.settled();
             }
 
             /// True when every message sent was handled: always in a simulator, which hands each
@@ -1571,8 +1588,8 @@ pub fn Simulation(comptime M: type) type {
             /// In an exploration, does the top view have an available action never sent there?
             fn unsentAvailable(sim: *Simulator) Err!bool {
                 const ex = sim.explorer orelse return false;
-                const view = (sim.rt.top() orelse return false).view;
-                for (sim.rt.availableActions()) |action| {
+                const view = (sim.rt.top(window) orelse return false).view;
+                for (sim.rt.availableActions(window)) |action| {
                     if (!ex.reached(.{ .action = .{ .view = view, .action = action } })) return true;
                 }
                 return false;
@@ -1606,7 +1623,7 @@ pub fn Simulation(comptime M: type) type {
             fn editMissing(sim: *Simulator) Err!bool {
                 if (comptime !has_forms) return false;
                 const ex = sim.explorer orelse return false;
-                const view = (sim.rt.top() orelse return false).view;
+                const view = (sim.rt.top(window) orelse return false).view;
                 if (!unsentNeedsForm(ex, view)) return false;
                 const shown = try sim.shownNow() orelse return false;
                 return sim.formToFill(shown) != null;
@@ -1631,7 +1648,7 @@ pub fn Simulation(comptime M: type) type {
                     else => {},
                 }
                 if (sim.hosted) sim.told.note(way);
-                sim.reach(pointOf(way));
+                if (pointOf(way)) |p| sim.reach(p);
             }
 
             /// A call ended with `err`: where it is `Internal`, and none is kept, it is, with a
@@ -1910,7 +1927,7 @@ pub fn Simulation(comptime M: type) type {
 
             fn inFlight(sim: *const Simulator, id: u64) bool {
                 if (sim.rt.background.contains(id)) return true;
-                return if (sim.rt.window.pending) |p| p.request.call.id == id else false;
+                return sim.rt.request(id) != null;
             }
 
             fn isHeld(sim: *const Simulator, id: u64) bool {
@@ -1970,6 +1987,42 @@ pub fn Simulation(comptime M: type) type {
             /// more: each stays in flight or is answered at once, and an
             /// answered one may lead to the next step. Returns the
             /// runtime's last event.
+            // The messages to the runtime, each with the event of its one window.
+
+            fn rtStart(sim: *Simulator) Event {
+                return sim.rt.oneEvent(sim.rt.start());
+            }
+            fn rtSendAny(sim: *Simulator, action: M.Action, payload: M.Payload, revision: ?u64) Event {
+                return sim.rt.oneEvent(sim.rt.sendAny(window, action, payload, revision));
+            }
+            fn rtEdit(sim: *Simulator, fields: M.Fields, revision: ?u64) Event {
+                return sim.rt.oneEvent(sim.rt.edit(window, fields, revision));
+            }
+            fn rtStartTask(sim: *Simulator, which: M.Task) Event {
+                return sim.rt.oneEvent(sim.rt.startTask(window, which));
+            }
+            fn rtResolve(sim: *Simulator, id: u64, step: u32, outcome: Outcome) Event {
+                return sim.rt.oneEvent(sim.rt.resolve(id, step, outcome));
+            }
+            fn rtProgress(sim: *Simulator, id: u64, step: u32, data: M.Progress) Event {
+                return sim.rt.oneEvent(sim.rt.progress(id, step, data));
+            }
+            fn rtCancel(sim: *Simulator, id: u64) Event {
+                return sim.rt.oneEvent(sim.rt.cancel(id));
+            }
+            fn rtRefresh(sim: *Simulator) Event {
+                return sim.rt.oneEvent(sim.rt.refresh());
+            }
+            fn rtNotify(sim: *Simulator, notification: M.Notification) Event {
+                return sim.rt.oneEvent(sim.rt.notify(notification));
+            }
+            fn rtPost(sim: *Simulator, of_run: u64, notification: M.Notification) Event {
+                return sim.rt.oneEvent(sim.rt.post(of_run, notification));
+            }
+            fn rtPostTask(sim: *Simulator, of_run: u64, which: M.Task) Event {
+                return sim.rt.oneEvent(sim.rt.postTask(of_run, which));
+            }
+
             fn drive(sim: *Simulator, first: Event) Err!Event {
                 if (comptime !has_operations) return first;
                 var ev = first;
@@ -2018,7 +2071,7 @@ pub fn Simulation(comptime M: type) type {
             fn resolve(sim: *Simulator, h: *const Held, outcome: Outcome) Allocator.Error!Event {
                 var heard: Heard = .{ .outer = sim.rt.probe };
                 sim.rt.probe = .{ .ptr = &heard, .took = Heard.took };
-                const ev = sim.rt.resolve(h.request.call.id, h.request.step, outcome);
+                const ev = sim.rtResolve(h.request.call.id, h.request.step, outcome);
                 sim.rt.probe = heard.outer;
                 if (ev != .rejected) try sim.pass(h.request, outcome);
                 const cancelled = outcome == .failure and outcome.failure.name == .Cancelled;
@@ -2052,10 +2105,14 @@ pub fn Simulation(comptime M: type) type {
                     if (sim.inFlight(marked)) continue;
                     mark.* = null;
                     if (cancelled and marked == id) continue;
-                    if (ev == .finished or ev == .failed or sim.rt.quitting() or sim.rt.depth() == 0) continue;
+                    if (ev == .finished or ev == .failed or sim.rt.quitting() or sim.rt.depth(window) == 0) continue;
                     const which: M.Task = @fromBackingInt(@intCast(i));
                     if (begun[i] or sim.callOfTask(which) != null) continue;
-                    const cx = .{ .state = sim.rt.state(), .view = @as(?M.View, sim.rt.top().?.view) };
+                    const cx = .{
+                        .state = sim.rt.state(),
+                        .view = @as(?M.View, sim.rt.top(window).?.view),
+                        .window = @as(?void, null),
+                    };
                     if (M.conditions.taskWhen(which, cx)) sim.not_run = which;
                 }
             }
@@ -2108,7 +2165,7 @@ pub fn Simulation(comptime M: type) type {
             fn pickSend(sim: *Simulator) Err!bool {
                 const a = sim.scratch.allocator();
                 const shown = try sim.shownNow() orelse return false;
-                const view = sim.rt.top().?.view;
+                const view = sim.rt.top(window).?.view;
                 // In an exploration, the actions never sent in this view come first, `quit` among them,
                 // and those that lead to a case of a route no round took. A random session sends
                 // no `quit`, but one through a host does, once in `quit_weight` sends, and ends there.
@@ -2151,8 +2208,8 @@ pub fn Simulation(comptime M: type) type {
                 const a = sim.scratch.allocator();
                 const shown = try sim.shownNow() orelse return false;
                 var forms: std.ArrayList(M.Form) = .empty;
-                for (0..sim.rt.depth()) |i| {
-                    if (M.formOf(sim.rt.frameAt(i).view)) |f| try forms.append(a, f);
+                for (0..sim.rt.depth(window)) |i| {
+                    if (M.formOf(sim.rt.frameAt(window, i).view)) |f| try forms.append(a, f);
                 }
                 if (forms.items.len == 0) return false;
                 // In an exploration, the form an action never sent waits for comes first, and
@@ -2205,7 +2262,7 @@ pub fn Simulation(comptime M: type) type {
             fn pickMisuse(sim: *Simulator) Err!bool {
                 const a = sim.scratch.allocator();
                 const shown = try sim.shownNow() orelse return false;
-                const view = sim.rt.top().?.view;
+                const view = sim.rt.top(window).?.view;
                 var unavailable: std.ArrayList(M.Action) = .empty;
                 for (try actionsOf(a, view)) |action| {
                     if (!contains(shown.actions, action)) try unavailable.append(a, action);
@@ -2297,7 +2354,7 @@ pub fn Simulation(comptime M: type) type {
             fn start(sim: *Simulator, seed: u64) Err!bool {
                 sim.world.vtable.begin(sim.world.ptr, seed) catch |e| return sim.hookFailed("begin", e);
                 try sim.begin(.{ .start = seed });
-                try sim.did("start", try sim.drive(sim.rt.start()), true);
+                try sim.did("start", try sim.drive(sim.rtStart()), true);
                 return true;
             }
 
@@ -2312,13 +2369,19 @@ pub fn Simulation(comptime M: type) type {
                     };
                     const view = shown.top().view;
                     const revision = shown.revision;
-                    return s.queue(.{ .send = .{ .action = action, .payload = payload, .revision = revision } }, .{
+                    const input: Rt.Input = .{ .send = .{
+                        .window = window,
+                        .action = action,
+                        .payload = payload,
+                        .revision = revision,
+                    } };
+                    return s.queue(input, .{
                         .expect = .taken,
                         .says = try a.print("{t} was available in {t} but rejected", .{ action, view }),
                         .what = try a.print("send {t} {s}", .{ action, text }),
                     });
                 }
-                const ev = try sim.drive(sim.rt.sendAny(action, payload, shown.revision));
+                const ev = try sim.drive(sim.rtSendAny(action, payload, shown.revision));
                 const reason = try whyRejected(a, ev);
                 const text = switch (payload) {
                     inline else => |case| try show(a, case),
@@ -2336,8 +2399,8 @@ pub fn Simulation(comptime M: type) type {
                 const a = sim.scratch.allocator();
                 const shown = try sim.shownNow() orelse return false;
                 const form = std.meta.activeTag(fields);
-                const open = for (0..sim.rt.depth()) |i| {
-                    if (M.formOf(sim.rt.frameAt(i).view) == form) break true;
+                const open = for (0..sim.rt.depth(window)) |i| {
+                    if (M.formOf(sim.rt.frameAt(window, i).view) == form) break true;
                 } else false;
                 if (!open) return false;
                 const quitting = sim.rt.quitting();
@@ -2346,13 +2409,13 @@ pub fn Simulation(comptime M: type) type {
                     const text = switch (fields) {
                         inline else => |x| try show(a, x),
                     };
-                    return s.queue(.{ .edit = .{ .fields = fields, .revision = shown.revision } }, .{
+                    return s.queue(.{ .edit = .{ .window = window, .fields = fields, .revision = shown.revision } }, .{
                         .expect = if (quitting) .busy else .taken,
                         .says = try a.print("an edit of the open form {t} was rejected", .{form}),
                         .what = try a.print("edit {t} {s}", .{ form, text }),
                     });
                 }
-                const ev = sim.rt.edit(fields, shown.revision);
+                const ev = sim.rtEdit(fields, shown.revision);
                 const reason = try whyRejected(a, ev);
                 const text = switch (fields) {
                     inline else => |x| try show(a, x),
@@ -2370,11 +2433,12 @@ pub fn Simulation(comptime M: type) type {
             fn misuse(sim: *Simulator, kind: Misuse, action: M.Action, payload: M.Payload) Err!bool {
                 const a = sim.scratch.allocator();
                 const shown = try sim.shownNow() orelse return false;
-                if (findAction(sim.rt.top().?.view, action) == null) return false;
+                if (findAction(sim.rt.top(window).?.view, action) == null) return false;
                 if (contains(shown.actions, action) == (kind == .unavailable)) return false;
                 try sim.begin(.{ .misuse = .{ .kind = kind, .action = action, .payload = payload } });
                 const revision = shown.revision - @intFromBool(kind == .stale);
                 if (sim.session) |s| return s.queue(.{ .send = .{
+                    .window = window,
                     .action = action,
                     .payload = payload,
                     .revision = revision,
@@ -2387,7 +2451,7 @@ pub fn Simulation(comptime M: type) type {
                     .what = try a.print("misuse ({t})", .{kind}),
                     .submits = findAction(shown.top().view, action).?.valid_form,
                 });
-                const ev = try sim.drive(sim.rt.sendAny(action, payload, revision));
+                const ev = try sim.drive(sim.rtSendAny(action, payload, revision));
                 if (kind == .unavailable and ev == .shown) {
                     // A submit whose form is not valid, which nothing else keeps out, is the form's to
                     // refuse: the top view is shown again, its form counts the submit, and nothing runs.
@@ -2404,7 +2468,7 @@ pub fn Simulation(comptime M: type) type {
                         f.form() == before.form() and f.refused == before.refused + 1
                     else
                         false;
-                    if (!same_view or !counted or sim.rt.waiting() != null)
+                    if (!same_view or !counted or sim.rt.waiting(window) != null)
                         return sim.violate("a submit the form refused did more than count it: {t}", .{action});
                     return true;
                 }
@@ -2498,7 +2562,7 @@ pub fn Simulation(comptime M: type) type {
                 };
                 try sim.begin(.{ .progress = .{ .ref = ref, .seed = seed } });
                 const what = try a.print("progress #{d}", .{call.id});
-                try sim.did(what, sim.rt.progress(call.id, held.step, data), true);
+                try sim.did(what, sim.rtProgress(call.id, held.step, data), true);
                 return true;
             }
 
@@ -2527,9 +2591,9 @@ pub fn Simulation(comptime M: type) type {
                 try sim.begin(.{ .late = .{ .ref = ref, .late = late, .seed = seed } });
                 const failure: Outcome = .{ .failure = .{ .name = .Internal, .cause = "simulated late" } };
                 const ev = try sim.drive(switch (late) {
-                    .outcome => sim.rt.resolve(p.id, p.step, p.outcome),
-                    .failure => sim.rt.resolve(p.id, p.step, failure),
-                    .progress => sim.rt.progress(p.id, p.step, data.?),
+                    .outcome => sim.rtResolve(p.id, p.step, p.outcome),
+                    .failure => sim.rtResolve(p.id, p.step, failure),
+                    .progress => sim.rtProgress(p.id, p.step, data.?),
                 });
                 const what = try a.print("late {t} of {t} {t} #{d} step {d}", .{ late, p.op, p.effect, p.id, p.step });
                 const refused = ev == .rejected and ev.rejected.reason == .stale;
@@ -2577,7 +2641,7 @@ pub fn Simulation(comptime M: type) type {
                         .what = what,
                     });
                 }
-                const marked = if (quitting) sim.rt.refresh() else sim.rt.cancel(id);
+                const marked = if (quitting) sim.rtRefresh() else sim.rtCancel(id);
                 const reason = try whyRejected(a, marked);
                 const ev = if (marked != .shown) marked else blk: {
                     const h = sim.held.orderedRemove(index);
@@ -2614,17 +2678,18 @@ pub fn Simulation(comptime M: type) type {
 
             fn task(sim: *Simulator, which: M.Task) Err!bool {
                 if (comptime !has_tasks) unreachable;
-                if (sim.rt.depth() == 0) return false;
+                if (sim.rt.depth(window) == 0) return false;
                 if (sim.session) |s| {
                     try sim.begin(.{ .task = which });
                     const what = try sim.scratch.allocator().print("task {t}", .{which});
-                    return s.queue(.{ .start_task = which }, .{ .expect = .any, .what = what });
+                    const input: Rt.Input = .{ .start_task = .{ .window = window, .task = which } };
+                    return s.queue(input, .{ .expect = .any, .what = what });
                 }
                 const before = if (sim.rt.quitting()) try sim.shownNow() else null;
                 try sim.begin(.{ .task = which });
                 const what = try sim.scratch.allocator().print("task {t}", .{which});
                 const running = sim.callOfTask(which);
-                const ev = try sim.drive(sim.rt.startTask(which));
+                const ev = try sim.drive(sim.rtStartTask(which));
                 if (before) |shown| return sim.refusedWhileQuitting(what, ev, shown);
                 if (ev != .rejected) sim.reach(.{ .task = which });
                 try sim.did(what, ev, true);
@@ -2691,7 +2756,7 @@ pub fn Simulation(comptime M: type) type {
             /// notifies the core if `disturb` says with what. Nothing if it didn't change.
             fn change(sim: *Simulator, seed: u64) Err!bool {
                 const a = sim.scratch.allocator();
-                if (sim.rt.depth() == 0) return false;
+                if (sim.rt.depth(window) == 0) return false;
                 try sim.handCalls();
                 var prng: std.Random.DefaultPrng = .init(seed);
                 const disturbed = sim.world.vtable.disturb(a, sim.world.ptr, prng.random()) catch |e|
@@ -2709,7 +2774,7 @@ pub fn Simulation(comptime M: type) type {
                             try s.checkNow();
                             return true;
                         }
-                        try sim.did("change", sim.rt.refresh(), true);
+                        try sim.did("change", sim.rtRefresh(), true);
                     },
                     .notified => |notification| {
                         const kind = std.meta.activeTag(notification);
@@ -2723,7 +2788,7 @@ pub fn Simulation(comptime M: type) type {
                         }
                         const before = if (sim.rt.quitting()) try sim.shownNow() else null;
                         try sim.begin(.{ .change = seed });
-                        const ev = try sim.drive(sim.rt.notify(notification));
+                        const ev = try sim.drive(sim.rtNotify(notification));
                         if (before) |shown|
                             return sim.refusedWhileQuitting(try a.print("change, notify {t}", .{kind}), ev, shown);
                         const reason = try whyRejected(a, ev);
@@ -2782,7 +2847,7 @@ pub fn Simulation(comptime M: type) type {
                 switch (posted) {
                     .notification => |notification| {
                         const kind = std.meta.activeTag(notification);
-                        const ev = try sim.drive(sim.rt.post(on.id, notification));
+                        const ev = try sim.drive(sim.rtPost(on.id, notification));
                         const reason = try whyRejected(a, ev);
                         if (reason == null) sim.reach(.{ .notification = kind });
                         try sim.did(try a.print("post {t} #{d} {t}", .{ source, on.id, kind }), ev, true);
@@ -2795,7 +2860,7 @@ pub fn Simulation(comptime M: type) type {
                     },
                     .task => |started| {
                         const running = sim.callOfTask(started);
-                        const ev = try sim.drive(sim.rt.postTask(on.id, started));
+                        const ev = try sim.drive(sim.rtPostTask(on.id, started));
                         const refused = ev == .rejected and switch (ev.rejected.reason) {
                             // A task that can't start now doesn't.
                             .busy, .not_available, .already_running => false,
@@ -2953,12 +3018,15 @@ pub fn Simulation(comptime M: type) type {
                 if (ev == .rejected) try line.print(a, ": {t} ({s})", .{ ev.rejected.reason, ev.rejected.detail });
                 try sim.trace.append(a, line.items);
                 if (sim.explorer) |ex| {
-                    const top_view: ?M.View = if (sim.finished) null else if (sim.rt.top()) |f| f.view else null;
-                    const available = if (top_view == null) &.{} else try a.dupe(M.Action, sim.rt.availableActions());
+                    const top_view: ?M.View = if (sim.finished) null else if (sim.rt.top(window)) |f| f.view else null;
+                    const available = if (top_view == null)
+                        &.{}
+                    else
+                        try a.dupe(M.Action, sim.rt.availableActions(window));
                     if (top_view) |view| {
                         ex.saw(view, available);
                         var values: [inputs.len]u32 = undefined;
-                        valuesOf(sim.rt, sim.rt.top().?, &values);
+                        valuesOf(sim.rt, sim.rt.top(window).?, &values);
                         ex.sawValues(&values);
                     }
                     while (ex.ends.items.len < sim.steps.items.len) try ex.ends.append(ex.gpa, .{});
@@ -2974,7 +3042,7 @@ pub fn Simulation(comptime M: type) type {
             /// What is shown now, copied; null before the first view (the
             /// start operation is still in flight) and after the session finished.
             fn shownNow(sim: *Simulator) Err!?*const Shown {
-                if (sim.rt.depth() == 0) return null;
+                if (sim.rt.depth(window) == 0) return null;
                 // A hosted session reads what the last shown event showed, which is what the
                 // runtime shows while the core thread hands it an event.
                 if (sim.session) |s| {
@@ -2983,7 +3051,7 @@ pub fn Simulation(comptime M: type) type {
                     copy.* = typed.clone(sim.scratch.allocator(), last.*);
                     return copy;
                 }
-                switch (sim.rt.refresh()) {
+                switch (sim.rtRefresh()) {
                     .shown => |s| {
                         try sim.remember(s);
                         const copy = try sim.scratch.allocator().create(Shown);
@@ -3033,31 +3101,31 @@ pub fn Simulation(comptime M: type) type {
                     sim.internal = null;
                     _ = sim.internal_arena.reset(.retain_capacity);
                 }
-                const depth = sim.rt.depth();
+                const depth = sim.rt.depth(window);
                 if (depth == 0) return;
                 if (sim.not_run) |unrun| try problems.add(
                     "{t} was started while it ran, and didn't run once more after its call ended, its condition held",
                     .{unrun},
                 );
 
-                var one_main = viewOf(sim.rt.frameAt(0).view).kind == .main;
-                for (1..depth) |i| one_main = one_main and viewOf(sim.rt.frameAt(i).view).kind != .main;
+                var one_main = viewOf(sim.rt.frameAt(window, 0).view).kind == .main;
+                for (1..depth) |i| one_main = one_main and viewOf(sim.rt.frameAt(window, i).view).kind != .main;
                 if (!one_main)
                     try problems.add("the stack must be one main view with others on top, but has {d} views", .{depth});
 
                 var entries = shown.stack.len == depth;
                 if (entries) for (shown.stack, 0..) |*open, i| {
-                    const frame = sim.rt.frameAt(i);
+                    const frame = sim.rt.frameAt(window, i);
                     entries = entries and open.view == frame.view and open.kind == viewOf(frame.view).kind and
                         std.meta.activeTag(open.view_model) == frame.view and typed.eql(open.params, frame.params);
                 };
                 if (!entries) try problems.add("Shown.stack is not the open views, each with its params", .{});
 
-                const available = sim.rt.availableActions();
+                const available = sim.rt.availableActions(window);
                 if (!std.mem.eql(M.Action, available, shown.actions))
                     try problems.add("Shown.actions differs from availableActions()", .{});
 
-                const view = sim.rt.top().?.view;
+                const view = sim.rt.top(window).?.view;
                 var leaves = false;
                 var acts = false;
                 for (shown.actions) |action| {
@@ -3112,18 +3180,19 @@ pub fn Simulation(comptime M: type) type {
             /// offered, and each reason is one the condition can give in the
             /// view (`M.conditions.reasonsIn`).
             fn withheldHolds(sim: *Simulator, shown: *const Shown, problems: *Problems) Err!void {
-                const frame = sim.rt.top().?;
+                const frame = sim.rt.top(window).?;
                 const cx = .{
                     .state = sim.rt.state(),
                     .view = @as(?M.View, frame.view),
                     .params = frame.params,
-                    .answers = sim.rt,
+                    .answers = Answers{ .rt = sim.rt },
+                    // A machine of one kind has no state of a window to read.
+                    .window = @as(?void, null),
                 };
                 var matched: usize = 0;
                 for (viewOf(frame.view).accepts) |*info| {
                     const action: M.Action = @fromBackingInt(@intCast(info.def.action));
-                    const source: ?M.View = if (info.source) |s| @fromBackingInt(s) else null;
-                    const want: ?M.Reason = switch (M.conditions.verdict(source, info.place, cx)) {
+                    const want: ?M.Reason = switch (M.conditions.verdict(.of(info), info.place, cx)) {
                         .yes => null,
                         .no => |why| if (keptOut(shown, info)) null else why,
                     };
@@ -4180,7 +4249,7 @@ pub fn Simulation(comptime M: type) type {
                     try w.print("notify {t}", .{std.meta.activeTag(n)})
                 else
                     unreachable,
-                .start_task => |t| if (comptime has_any_tasks) try w.print("start {t}", .{t}) else unreachable,
+                .start_task => |t| if (comptime has_any_tasks) try w.print("start {t}", .{t.task}) else unreachable,
                 .post => |p| if (comptime notification_count != 0)
                     try w.print("post for run #{d}: {t}", .{ p.run, std.meta.activeTag(p.notification) })
                 else
@@ -4349,7 +4418,7 @@ pub fn Simulation(comptime M: type) type {
                     .edit => |x| host.edit(x.fields, x.revision),
                     .cancel => |id| host.cancel(id),
                     .notify => |n| host.notify(n),
-                    .start_task => |t| host.startTask(t),
+                    .start_task => |t| host.startTask(t.task),
                     .post => |p| host.post(p.run, p.notification),
                     .post_task => |p| host.postTask(p.run, p.task),
                     else => unreachable,
@@ -4550,7 +4619,12 @@ pub fn Simulation(comptime M: type) type {
                 };
                 s.quit_sent = true;
                 const at = s.own.items.len;
-                _ = try s.queue(.{ .send = .{ .action = action, .payload = payload, .revision = last.revision } }, .{
+                _ = try s.queue(.{ .send = .{
+                    .window = window,
+                    .action = action,
+                    .payload = payload,
+                    .revision = last.revision,
+                } }, .{
                     .expect = .taken,
                     .says = try a.print("{t} was available in {t} but rejected", .{ action, view }),
                     .what = try a.print("send {t}, the session's last", .{action}),
@@ -4577,7 +4651,7 @@ pub fn Simulation(comptime M: type) type {
                 if (!holding) s.lock();
                 defer if (!holding) s.unlock();
                 if (s.over) return;
-                s.sim.refusedHosted(what.event) catch |e| switch (e) {
+                s.sim.refusedHosted(s.sim.rt.oneEvent(what.event)) catch |e| switch (e) {
                     error.Violation => s.stop(s.sim.problem),
                     error.OutOfMemory => s.stop("the simulator ran out of memory"),
                 };
@@ -4847,21 +4921,21 @@ pub fn Simulation(comptime M: type) type {
 
             /// Hands `input` to the runtime, through the function that received it.
             fn apply(rt: *Rt, input: Rt.Input) Event {
-                return switch (input) {
+                return rt.oneEvent(switch (input) {
                     .start => rt.start(),
-                    .send => |s| rt.sendAny(s.action, s.payload, s.revision),
-                    .edit => |e| rt.edit(e.fields, e.revision),
+                    .send => |s| rt.sendAny(s.window, s.action, s.payload, s.revision),
+                    .edit => |e| rt.edit(e.window, e.fields, e.revision),
                     .resolve => |o| rt.resolve(o.id, o.step, o.outcome),
                     .progress => |p| rt.progress(p.id, p.step, p.data),
                     .cancel => |id| rt.cancel(id),
                     .notify => |n| rt.notify(n),
-                    .start_task => |t| rt.startTask(t),
+                    .start_task => |t| rt.startTask(t.window, t.task),
                     .post => |p| rt.post(p.run, p.notification),
                     .post_task => |p| rt.postTask(p.run, p.task),
                     .end_run => |e| rt.endRun(e.run, e.@"error"),
                     .refresh => rt.refresh(),
                     .refuse => |o| rt.refuse(o),
-                };
+                });
             }
 
             /// The request of the call `id` while it waits for its effect at `step`.

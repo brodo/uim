@@ -195,7 +195,7 @@ const Session = struct {
     arena: std.heap.ArenaAllocator,
     core: Core,
     made_with: std.ArrayList([]const u8) = .empty,
-    rt: *R,
+    rt: @import("one_window.zig").OneWindow(M),
 
     fn create() !*Session {
         const gpa = std.testing.allocator;
@@ -203,7 +203,7 @@ const Session = struct {
         s.arena = .init(gpa);
         s.made_with = .empty;
         s.core = .{ .a = s.arena.allocator(), .made_with = &s.made_with };
-        s.rt = R.create(gpa, R.App.of(&s.core));
+        s.rt = .create(gpa, R.App.of(&s.core));
         _ = s.rt.start();
         return s;
     }
@@ -228,16 +228,16 @@ const Session = struct {
     }
 
     /// The step the call `id` waits at ends with `result`.
-    fn ok(s: *Session, id: u64, result: M.Result) R.Event {
+    fn ok(s: *Session, id: u64, result: M.Result) R.One.Event {
         return s.rt.resolve(id, s.at(id), .{ .result = result });
     }
 
-    fn fail(s: *Session, id: u64, name: M.Error, cause: []const u8) R.Event {
+    fn fail(s: *Session, id: u64, name: M.Error, cause: []const u8) R.One.Event {
         return s.rt.resolve(id, s.at(id), .{ .failure = .{ .name = name, .cause = cause } });
     }
 };
 
-fn shown(ev: R.Event) !*const R.Shown {
+fn shown(ev: R.One.Event) !*const R.One.Shown {
     if (ev != .shown) {
         std.debug.print("expected shown, got {t}\n", .{ev});
         return error.TestUnexpectedEvent;
@@ -432,6 +432,7 @@ test "the call of a step has its request, and reads as the call of the other hoo
         .task = null,
         .mode = .blocking,
         .id = 7,
+        .window = .{ .id = 1, .window = .{ .main = {} } },
         .request = .{ .note = "fix", .paths = paths },
         .subject = .{ .path = "a" },
         .step = .{ .@"Disk.Write" = .{ .paths = paths } },

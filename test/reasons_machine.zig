@@ -147,6 +147,7 @@ pub const Core = struct {
         c: *const Core,
         a: std.mem.Allocator,
         comptime condition: M.Condition,
+        _: M.WindowRef,
         reason: M.ReasonOf(condition),
         action: M.Action,
     ) []const u8 {
@@ -179,7 +180,7 @@ pub const Core = struct {
         return .done;
     }
 
-    pub fn onExternal(c: *Core, comptime kind: M.NotificationKind, data: M.NotificationOf(kind)) void {
+    pub fn onExternal(c: *Core, comptime kind: M.NotificationKind, _: ?M.WindowRef, data: M.NotificationOf(kind)) void {
         switch (kind) {
             .door => c.door = data.door,
             .named => c.name = data.name,
@@ -187,19 +188,19 @@ pub const Core = struct {
         }
     }
 
-    pub fn edit(c: *Core, comptime form: M.Form, fields: M.FieldsOf(form)) void {
+    pub fn edit(c: *Core, comptime form: M.Form, _: M.WindowRef, fields: M.FieldsOf(form)) void {
         c.forms.edit(form, fields);
     }
 
-    pub fn onOpen(c: *Core, comptime view: M.View, params: M.ViewParamsOf(view)) void {
+    pub fn onOpen(c: *Core, comptime view: M.View, _: M.WindowRef, params: M.ViewParamsOf(view)) void {
         c.forms.openFor(view, params);
     }
 
-    pub fn onClose(c: *Core, comptime view: M.View, _: M.ViewParamsOf(view)) void {
+    pub fn onClose(c: *Core, comptime view: M.View, _: M.WindowRef, _: M.ViewParamsOf(view)) void {
         if (comptime M.formOf(view)) |form| c.forms.close(form);
     }
 
-    pub fn validate(c: *const Core, _: std.mem.Allocator, comptime form: M.Form) Rt.Checked(form) {
+    pub fn validate(c: *const Core, _: std.mem.Allocator, comptime form: M.Form, _: M.WindowRef) Rt.Checked(form) {
         const fields = c.forms.get(form).?;
         const name: []const u8 = fields.name orelse "";
         return .{ .fields = fields, .errors = .{ .name = if (name.len == 0) "Required" else null } };

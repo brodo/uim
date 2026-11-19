@@ -28,10 +28,21 @@ pub const WhileRunning = tables.WhileRunning;
 pub const Runs = tables.Runs;
 
 pub const Machine = struct {
-    /// Where the machine starts.
+    /// Where the machine starts. With `windows`, it runs in no window and
+    /// goes on to a target that opens windows; without, it is where the
+    /// one window of the kind `main` begins.
     start: Target,
-    /// The type of the live state, a struct.
+    /// The type of the live state of the app, a struct.
     state: type,
+    /// The kinds of windows, each with its params, its live state and where
+    /// a new window of it begins. A machine that names none has one kind,
+    /// `main`, without params or state, opened at the start at `start` and
+    /// never closed.
+    windows: []const Window = &.{},
+    /// The app's actions, offered whatever window is in front and with
+    /// none: sent with no window, or to a window where no action of its
+    /// own has the name, they act in no window, with an empty context.
+    app: []const Action = &.{},
     /// The conditions the machine names, each with the variables it reads.
     conditions: []const Condition = &.{},
     /// The projections of the model that take a param, each with the param
@@ -108,22 +119,43 @@ pub const Typed = struct {
     type: type,
 };
 
+/// A kind of window: its name, the type of its params, which tell two
+/// windows of it apart (none for a kind with one window at most), the type
+/// of its live state (none for a kind with no state of its own), and the
+/// target a new window of it begins at, with its params as the context.
+pub const Window = struct {
+    name: Name,
+    /// The type of the params, a struct.
+    params: ?type = null,
+    /// The type of the live state of a window of it, a struct, which the
+    /// app core's `windowState` gives and `Read.window` reads.
+    state: ?type = null,
+    start: Target,
+};
+
 /// Where to go next: `.to(.Name)` for a view, a route or an operation,
-/// `.back`, `.home`, `.stay`, `.quit`, or `.replace(.Name)`.
+/// `.back`, `.home`, `.stay`, `.quit`, `.replace(.Name)`, or a target of the
+/// windows: `.open(.Kind)`, `.openAt(.Kind, target)`, `.openEach(.Kind)`,
+/// `.reopen(.Kind)` and `.close`.
 pub const Target = struct {
-    where: enum { name, back, home, stay, quit },
+    where: enum { name, back, home, stay, quit, open, open_at, open_each, reopen, close },
+    /// The view, route or operation, or the kind of window.
     name: ?Name = null,
     /// Close the top view unless it is a main view, then continue with `name`.
     replaces: bool = false,
+    /// Where `.openAt` goes on in the window.
+    at: ?*const Target = null,
 
     /// Close the top view. The bottom main view is never closed.
     pub const back: Target = .{ .where = .back };
     /// Close everything above the main view.
     pub const home: Target = .{ .where = .home };
-    /// Show the top view again.
+    /// Show the top view again; in no window, the windows.
     pub const stay: Target = .{ .where = .stay };
     /// End the session.
     pub const quit: Target = .{ .where = .quit };
+    /// Close the window it is reached in, once its calls have ended.
+    pub const close: Target = .{ .where = .close };
 
     /// The view, route or operation called `name`.
     pub fn to(name: Name) Target {
@@ -133,6 +165,32 @@ pub const Target = struct {
     /// Close the top view unless it is a main view, then go to `name`.
     pub fn replace(name: Name) Target {
         return .{ .where = .name, .name = name, .replaces = true };
+    }
+
+    /// The window of `kind` with the params of the context: brought to the
+    /// front where it is open, opened at its kind's `start` where not.
+    pub fn open(kind: Name) Target {
+        return .{ .where = .open, .name = kind };
+    }
+
+    /// As `open`, and then on in that window at `at`, where its slot is free.
+    pub fn openAt(kind: Name, comptime at: Target) Target {
+        const held = at;
+        return .{ .where = .open_at, .name = kind, .at = &held };
+    }
+
+    /// A window of `kind` for each params the app core's `opens` gives, in
+    /// its order: each that is not open begins at its kind's `start`.
+    pub fn openEach(kind: Name) Target {
+        return .{ .where = .open_each, .name = kind };
+    }
+
+    /// The window the machine is in takes the params of the context, of
+    /// `kind`, keeping its id: its views close and it begins at the kind's
+    /// `start`. Where another window has those params, that one comes to
+    /// the front instead.
+    pub fn reopen(kind: Name) Target {
+        return .{ .where = .reopen, .name = kind };
     }
 };
 
@@ -185,16 +243,18 @@ pub fn Holds(comptime Why: type) type {
 }
 
 /// A variable a condition reads: `.state(.@"sync.status")`, `.view`,
-/// `.param(.path)`, `.projection(.movable)`, …. What a condition reads, its
-/// place must have: a task has no params and no projections, and only a
-/// route has the context, the payload and the error.
+/// `.param(.path)`, `.projection(.movable)`, `.window(.@"repo.busy")`, ….
+/// What a condition reads, its place must have: a task has no params and no
+/// projections, only a route has the context, the payload and the error,
+/// and what stands in no window, an `app` action, a task or a source of the
+/// app, reads nothing of a window.
 pub const Read = struct {
     of: Of,
     /// The path through the state's structs, or the name of the param or
     /// of the projection.
     name: ?Name = null,
 
-    pub const Of = enum { live, state, view, param, params, context, payload, @"error", projection };
+    pub const Of = enum { live, state, view, param, params, context, payload, @"error", projection, window };
 
     /// The live state, whole: `State` or `*const State`.
     pub const live: Read = .{ .of = .live };
@@ -227,6 +287,13 @@ pub const Read = struct {
     /// param; in a route, for the field of that name of the context.
     pub fn projection(name: Name) Read {
         return .{ .of = .projection, .name = name };
+    }
+
+    /// A value of the live state of the window the condition stands in,
+    /// by its path through the structs of its kind's `state`: one type in
+    /// every kind it is read in.
+    pub fn window(path: Name) Read {
+        return .{ .of = .window, .name = path };
     }
 };
 
@@ -366,6 +433,10 @@ pub const Task = struct {
     when: ?Name = null,
     /// What a start of the task does while a call of it runs.
     while_running: WhileRunning = .refused,
+    /// The kind of window it runs in, once per window at most; null for a
+    /// task of the app, which runs in no window. In a machine that names
+    /// no windows, every task is of the kind `main`.
+    window: ?Name = null,
 };
 
 /// Where messages come from that arrive without being asked for, such as a
@@ -390,6 +461,11 @@ pub const Source = struct {
     /// How many runs it has at once, for a source with a type of request: the
     /// `sources` hook answers `?R` for `.one`, `[]const R` for `.many`.
     runs: Runs = .one,
+    /// The kind of window it is on in, per window of that kind while its
+    /// condition holds there; null for a source of the app, which is on with
+    /// no window open. In a machine that names no windows, every source is
+    /// of the kind `main`.
+    window: ?Name = null,
 };
 
 /// An interval, the request of a source that `uim.host.every` runs: each

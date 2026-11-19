@@ -95,7 +95,7 @@ const Timed = struct {
         return .{};
     }
 
-    pub fn sources(t: *const Timed, _: Allocator, comptime source: M.Source) ?uim.Every {
+    pub fn sources(t: *const Timed, _: Allocator, comptime source: M.Source, _: ?M.WindowRef) ?uim.Every {
         return switch (source) {
             .Clock => t.clock,
             .Beat => t.beat,
@@ -108,7 +108,12 @@ const Timed = struct {
         return .done;
     }
 
-    pub fn onExternal(t: *Timed, comptime kind: M.NotificationKind, data: M.NotificationOf(kind)) void {
+    pub fn onExternal(
+        t: *Timed,
+        comptime kind: M.NotificationKind,
+        _: ?M.WindowRef,
+        data: M.NotificationOf(kind),
+    ) void {
         switch (kind) {
             .tick => t.now = data.milliseconds,
             .beat => t.beats += 1,
@@ -119,6 +124,7 @@ const Timed = struct {
         t: *const Timed,
         a: Allocator,
         comptime view: M.View,
+        _: M.WindowRef,
         _: M.ViewParamsOf(view),
         _: []const Rt.Running,
     ) M.ViewModelOf(view) {
@@ -150,7 +156,7 @@ const Timed = struct {
     }
 
     /// The app core has the world's time once the world gave one.
-    pub fn check(t: *Timed, _: *const S.Simulator, shown: *const Rt.Shown, problems: *uim.sim.Problems) !void {
+    pub fn check(t: *Timed, _: *const S.Simulator, shown: *const Rt.One.Shown, problems: *uim.sim.Problems) !void {
         if (t.asked != 0 and t.now != t.world_now)
             try problems.add("the time {d} is not the world's, {d}", .{ t.now, t.world_now });
         if (shown.top().view_model.Home.now != t.now) try problems.add("Home shows another time", .{});
@@ -164,7 +170,7 @@ const Timed = struct {
 };
 
 /// The view model of the `shown` event `ev`.
-fn modelOf(ev: Rt.Event) !Model {
+fn modelOf(ev: Rt.One.Event) !Model {
     if (ev != .shown) return error.NotShown;
     return ev.shown.top().view_model.Home;
 }
@@ -179,7 +185,7 @@ const Watch = struct {
     /// Set once the time, a beat and a task came.
     all: Io.Event = .unset,
 
-    fn onEvent(ctx: ?*anyopaque, event: Rt.Event, _: Host.Answers) void {
+    fn onEvent(ctx: ?*anyopaque, event: Rt.One.Event, _: Host.Answers) void {
         const w: *Watch = @ptrCast(@alignCast(ctx.?));
         const model = modelOf(event) catch return;
         w.mutex.lockUncancelable(w.io);
@@ -320,11 +326,11 @@ test "the log holds the time as what was posted, so a replay words what the sess
     var log: Log = .init(&out.writer, {});
     const rt = t.runtime;
     rt.recorder = log.recorder();
-    try expectEqualStrings("no time yet", (try modelOf(rt.start())).worded);
+    try expectEqualStrings("no time yet", (try modelOf(rt.oneEvent(rt.start()))).worded);
     const clock = try runOf(rt.takeSources(), .Clock);
     _ = rt.post(clock, .{ .tick = .{ .milliseconds = 1_767_225_600_000 } });
     // A wall clock may go back.
-    const worded = try modelOf(rt.post(clock, .{ .tick = .{ .milliseconds = 1_767_225_540_000 } }));
+    const worded = try modelOf(rt.oneEvent(rt.post(clock, .{ .tick = .{ .milliseconds = 1_767_225_540_000 } })));
     try expectEqualStrings("minute 29453759", worded.worded);
 
     const text = out.written();
@@ -336,7 +342,7 @@ test "the log holds the time as what was posted, so a replay words what the sess
     defer fresh.destroy();
     const replayed = (try read.replay(fresh.runtime)).?;
     try expectEqual(null, replayed.differs);
-    const last = try modelOf(replayed.event);
+    const last = try modelOf(fresh.runtime.oneEvent(replayed.event));
     try expectEqualStrings(worded.worded, last.worded);
     try expectEqual(worded.now, last.now);
 }

@@ -7,6 +7,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const uim = @import("uim");
 const machines = @import("runtime_machines.zig");
+const uim_one = @import("one_window.zig");
 const rt_bare = machines.bare.M;
 const rt_navigation = machines.navigation.M;
 const rt_actions = machines.actions.M;
@@ -208,6 +209,7 @@ fn World(comptime M: type) type {
             w: *const Self,
             _: Allocator,
             comptime view: M.View,
+            _: M.WindowRef,
             _: M.ViewParamsOf(view),
             running: []const R.Running,
         ) M.ViewModelOf(view) {
@@ -225,6 +227,7 @@ fn World(comptime M: type) type {
             a: Allocator,
             comptime view: M.View,
             comptime list: M.List,
+            _: M.WindowRef,
             _: M.ViewParamsOf(view),
             _: usize,
             _: usize,
@@ -235,12 +238,12 @@ fn World(comptime M: type) type {
             return items;
         }
 
-        pub fn edit(w: *Self, comptime form: M.Form, fields: M.FieldsOf(form)) void {
+        pub fn edit(w: *Self, comptime form: M.Form, _: M.WindowRef, fields: M.FieldsOf(form)) void {
             must(w.edits.append(w.a, must(w.a.print("{t} {s}", .{ form, json(w.a, fields) }))));
             w.forms.edit(form, fields);
         }
 
-        pub fn validate(w: *const Self, _: Allocator, comptime form: M.Form) R.Checked(form) {
+        pub fn validate(w: *const Self, _: Allocator, comptime form: M.Form, _: M.WindowRef) R.Checked(form) {
             w.seen.validated += 1;
             var out: R.Checked(form) = .{
                 .fields = w.forms.get(form) orelse uim.FormStore(M).initial(form),
@@ -252,21 +255,26 @@ fn World(comptime M: type) type {
             return out;
         }
 
-        pub fn onRefused(w: *Self, comptime form: M.Form) void {
+        pub fn onRefused(w: *Self, comptime form: M.Form, _: M.WindowRef) void {
             must(w.refused.append(w.a, form));
         }
 
-        pub fn onOpen(w: *Self, comptime view: M.View, params: M.ViewParamsOf(view)) void {
+        pub fn onOpen(w: *Self, comptime view: M.View, _: M.WindowRef, params: M.ViewParamsOf(view)) void {
             must(w.opened.append(w.a, view));
             w.forms.openFor(view, params);
         }
 
-        pub fn onClose(w: *Self, comptime view: M.View, _: M.ViewParamsOf(view)) void {
+        pub fn onClose(w: *Self, comptime view: M.View, _: M.WindowRef, _: M.ViewParamsOf(view)) void {
             must(w.closed.append(w.a, view));
             if (comptime M.formOf(view)) |form| w.forms.close(form);
         }
 
-        pub fn onExternal(w: *Self, comptime kind: M.NotificationKind, data: M.NotificationOf(kind)) void {
+        pub fn onExternal(
+            w: *Self,
+            comptime kind: M.NotificationKind,
+            _: ?M.WindowRef,
+            data: M.NotificationOf(kind),
+        ) void {
             if (data.ok) |ok| w.live.ok = ok;
             if (data.x) |x| w.live.x = x;
         }
@@ -321,7 +329,7 @@ fn Session(comptime M: type) type {
         arena: std.heap.ArenaAllocator,
         world: World(M),
         seen: World(M).Spy,
-        rt: *R,
+        rt: uim_one.OneWindow(M),
 
         fn create() !*Self {
             const gpa = std.testing.allocator;
@@ -331,7 +339,7 @@ fn Session(comptime M: type) type {
             errdefer s.arena.deinit();
             s.seen = .{};
             s.world = .{ .a = s.arena.allocator(), .seen = &s.seen };
-            s.rt = R.create(gpa, R.App.of(&s.world));
+            s.rt = .create(gpa, R.App.of(&s.world));
             return s;
         }
 
@@ -344,16 +352,16 @@ fn Session(comptime M: type) type {
 
         // ---- straight to the runtime ----
 
-        fn send(s: *Self, comptime action: M.Action, payload: M.PayloadOf(action)) R.Event {
+        fn send(s: *Self, comptime action: M.Action, payload: M.PayloadOf(action)) R.One.Event {
             return s.rt.send(action, payload, null);
         }
 
         /// Sends a payload of any type, as the C ABI can.
-        fn sendAny(s: *Self, action: M.Action, payload: M.Payload) R.Event {
+        fn sendAny(s: *Self, action: M.Action, payload: M.Payload) R.One.Event {
             return s.rt.sendAny(action, payload, null);
         }
 
-        fn sendAt(s: *Self, comptime action: M.Action, revision: u64) R.Event {
+        fn sendAt(s: *Self, comptime action: M.Action, revision: u64) R.One.Event {
             return s.rt.send(action, {}, revision);
         }
 
@@ -364,41 +372,41 @@ fn Session(comptime M: type) type {
         }
 
         /// Resolves the request with the result an executor returns for `op`.
-        fn resolveOk(s: *Self, id: u64, op: M.Operation) R.Event {
+        fn resolveOk(s: *Self, id: u64, op: M.Operation) R.One.Event {
             return s.rt.resolve(id, s.at(id), .{ .result = s.world.resultOf(op) });
         }
 
-        fn resolveErr(s: *Self, id: u64, name: M.Error) R.Event {
+        fn resolveErr(s: *Self, id: u64, name: M.Error) R.One.Event {
             return s.rt.resolve(id, s.at(id), .{ .failure = .{ .name = name } });
         }
 
-        fn notify(s: *Self, data: machines.Watcher) R.Event {
+        fn notify(s: *Self, data: machines.Watcher) R.One.Event {
             return s.rt.notify(.{ .watcher = data });
         }
 
         // ---- through the host: requests run through the executor at once ----
 
-        fn hstart(s: *Self) R.Event {
+        fn hstart(s: *Self) R.One.Event {
             return s.drive(s.rt.start());
         }
 
-        fn hsend(s: *Self, comptime action: M.Action, payload: M.PayloadOf(action)) R.Event {
+        fn hsend(s: *Self, comptime action: M.Action, payload: M.PayloadOf(action)) R.One.Event {
             return s.drive(s.send(action, payload));
         }
 
-        fn hsendAny(s: *Self, action: M.Action, payload: M.Payload) R.Event {
+        fn hsendAny(s: *Self, action: M.Action, payload: M.Payload) R.One.Event {
             return s.drive(s.sendAny(action, payload));
         }
 
-        fn hnotify(s: *Self, data: machines.Watcher) R.Event {
+        fn hnotify(s: *Self, data: machines.Watcher) R.One.Event {
             return s.drive(s.notify(data));
         }
 
-        fn run(s: *Self, id: u64, step: u32, op: M.Operation, params: M.OpParams) R.Event {
+        fn run(s: *Self, id: u64, step: u32, op: M.Operation, params: M.OpParams) R.One.Event {
             return s.rt.resolve(id, step, s.world.execute(op, params));
         }
 
-        fn drive(s: *Self, first: R.Event) R.Event {
+        fn drive(s: *Self, first: R.One.Event) R.One.Event {
             const a = s.arena.allocator();
             var ev = first;
             while (true) {
@@ -422,7 +430,7 @@ fn Session(comptime M: type) type {
             for (views, 0..) |v, i| try expectEqual(v, s.rt.frameAt(i).view);
         }
 
-        fn shown(ev: R.Event) !*const R.Shown {
+        fn shown(ev: R.One.Event) !*const R.One.Shown {
             if (ev != .shown) {
                 std.debug.print("expected shown, got {t}", .{ev});
                 switch (ev) {
@@ -435,7 +443,7 @@ fn Session(comptime M: type) type {
             return ev.shown;
         }
 
-        fn rejected(ev: R.Event) !R.Rejected {
+        fn rejected(ev: R.One.Event) !R.Rejected {
             if (ev != .rejected) {
                 std.debug.print("expected rejected, got {t}\n", .{ev});
                 return error.TestUnexpectedEvent;
@@ -444,7 +452,7 @@ fn Session(comptime M: type) type {
         }
 
         /// The one request the message behind `ev` started.
-        fn requested(s: *Self, ev: R.Event) !*const R.Request {
+        fn requested(s: *Self, ev: R.One.Event) !*const R.Request {
             if (ev != .shown and ev != .waiting) {
                 std.debug.print("expected a request, got {t}\n", .{ev});
                 return error.TestUnexpectedEvent;
@@ -454,7 +462,7 @@ fn Session(comptime M: type) type {
             return started[0];
         }
 
-        fn failed(ev: R.Event) !uim.runtime.Failed {
+        fn failed(ev: R.One.Event) !uim.runtime.Failed {
             if (ev != .failed) {
                 std.debug.print("expected failed, got {t}\n", .{ev});
                 return error.TestUnexpectedEvent;
@@ -898,8 +906,9 @@ test "a view is left when its ground is gone" {
     const s = try Req.create();
     defer s.destroy();
     _ = s.hstart();
-    try expectEqual(.Extra, (try Req.shown(s.hsend(.extra, {}))).top().view);
-    const revision = s.rt.window.revision;
+    const extra = try Req.shown(s.hsend(.extra, {}));
+    try expectEqual(.Extra, extra.top().view);
+    const revision = extra.revision;
     const ev = try Req.shown(s.hnotify(.{ .ok = false }));
     try expectStack(ev, &.{.Home});
     try expectEqualSlices(@as([]const @TypeOf(ev.top().view), s.world.closed.items), &.{ .Home, .Extra });
@@ -1428,7 +1437,7 @@ test "a second click does not confirm the next dialog" {
     const sure_revision = sure.revision;
     const late = try Revisions.rejected(s.sendAt(.submit, ask)); // the double click, meant for Ask
     try expectEqual(.stale, late.reason);
-    try expect(s.rt.window.pending == null); // Op.B did not start
+    try expect(s.rt.waiting() == null); // Op.B did not start
     try expectEqual(.Sure, s.rt.top().?.view);
     try expectEqual(.@"Op.B", (try s.requested(s.sendAt(.submit, sure_revision))).call.op);
 }

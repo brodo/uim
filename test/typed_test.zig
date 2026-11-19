@@ -155,7 +155,7 @@ test "a struct built in C is read as its value, or refused" {
 }
 
 /// Home, whose model says "home", under Detail, whose params hold `path`. `stack` holds the two.
-fn shownWith(stack: *[2]Rt.OpenView, path: []const u8) Rt.Shown {
+fn shownWith(stack: *[2]Rt.OpenView, path: []const u8) Rt.One.Shown {
     stack.* = .{
         .{ .view = .Home, .kind = .main, .params = .{ .Home = {} }, .view_model = .{ .Home = .{ .last = "home" } } },
         .{
@@ -229,7 +229,7 @@ test "the typed functions read the view model of an event by its type, whichever
     var shown = shownWith(&stack, "a");
     shown.form = null;
     const home: Rt.OpenView = stack[0];
-    const views = [_]Rt.Shown{
+    const views = [_]Rt.One.Shown{
         shown,
         .{
             .stack = &.{
@@ -313,6 +313,7 @@ fn entry(id: u64, op: g.Operation, effect: ?g.Effect, progress: ?g.Progress) Rt.
         .id = id,
         .op = op,
         .mode = .concurrent,
+        .window = uim.runtime.main_window,
         .task = null,
         .cancellable = false,
         .cancelling = false,
@@ -483,7 +484,7 @@ test "a shown event carries the actions withheld for a reason, each with its ids
     defer core.forms.deinit();
     const rt = Rt.create(std.testing.allocator, .of(&core));
     defer rt.destroy();
-    var ev = rt.start();
+    var ev = rt.oneEvent(rt.start());
     var event: *const h.t_event = @ptrCast(try abi.writeEvent(g, std.testing.allocator, ev, sent_first));
     // In the order of the actions of Home: copy, then count, each for the lock.
     var shown: *const h.t_shown = event.shown;
@@ -499,7 +500,7 @@ test "a shown event carries the actions withheld for a reason, each with its ids
     abi.releaseEvent(@ptrCast(event));
 
     core.lock = .empty;
-    ev = rt.refresh();
+    ev = rt.oneEvent(rt.refresh());
     event = @ptrCast(try abi.writeEvent(g, std.testing.allocator, ev, sent_first));
     defer abi.releaseEvent(@ptrCast(event));
     shown = event.shown;
@@ -651,6 +652,7 @@ const Core = struct {
         _: *const Core,
         _: Allocator,
         comptime condition: g.Condition,
+        _: g.WindowRef,
         reason: g.ReasonOf(condition),
         action: g.Action,
     ) []const u8 {
@@ -733,6 +735,7 @@ const Core = struct {
         c: *const Core,
         _: Allocator,
         comptime view: g.View,
+        _: g.WindowRef,
         _: g.ViewParamsOf(view),
         _: []const Rt.Running,
     ) g.ViewModelOf(view) {
@@ -745,6 +748,7 @@ const Core = struct {
         a: Allocator,
         comptime view: g.View,
         comptime list: g.List,
+        _: g.WindowRef,
         _: g.ViewParamsOf(view),
         offset: usize,
         limit: usize,
@@ -758,37 +762,48 @@ const Core = struct {
         return items;
     }
 
-    pub fn onExternal(c: *Core, comptime kind: g.NotificationKind, data: g.NotificationOf(kind)) void {
+    pub fn onExternal(c: *Core, comptime kind: g.NotificationKind, _: ?g.WindowRef, data: g.NotificationOf(kind)) void {
         c.keep(data);
     }
 
     /// One folder, and an interval of a minute: the shell runs both.
-    pub fn sources(_: *const Core, _: Allocator, comptime source: g.Source) g.SourceRequestsOf(source) {
+    pub fn sources(
+        _: *const Core,
+        _: Allocator,
+        comptime source: g.Source,
+        _: ?g.WindowRef,
+    ) g.SourceRequestsOf(source) {
         return switch (source) {
             .Watch => .{ .path = "a" },
             .Tick => .{ .milliseconds = 60_000 },
         };
     }
 
-    pub fn onSourceEnded(c: *Core, comptime source: g.Source, _: g.SourceRequestOf(source), err: ?Rt.OpError) void {
+    pub fn onSourceEnded(
+        c: *Core,
+        comptime source: g.Source,
+        _: ?g.WindowRef,
+        _: g.SourceRequestOf(source),
+        err: ?Rt.OpError,
+    ) void {
         c.last = uim.must(c.arena.dupe(u8, if (err) |e| @tagName(e.name) else "ended"));
     }
 
-    pub fn edit(c: *Core, comptime form: g.Form, fields: g.FieldsOf(form)) void {
+    pub fn edit(c: *Core, comptime form: g.Form, _: g.WindowRef, fields: g.FieldsOf(form)) void {
         c.keep(fields);
         c.forms.edit(form, fields);
     }
 
-    pub fn onOpen(c: *Core, comptime view: g.View, params: g.ViewParamsOf(view)) void {
+    pub fn onOpen(c: *Core, comptime view: g.View, _: g.WindowRef, params: g.ViewParamsOf(view)) void {
         c.forms.openFor(view, params);
     }
 
-    pub fn onClose(c: *Core, comptime view: g.View, _: g.ViewParamsOf(view)) void {
+    pub fn onClose(c: *Core, comptime view: g.View, _: g.WindowRef, _: g.ViewParamsOf(view)) void {
         if (view == .Detail) c.forms.close(.Rename);
     }
 
     /// A name is required; keeping it gets a hint.
-    pub fn validate(c: *const Core, _: Allocator, comptime form: g.Form) Rt.Checked(form) {
+    pub fn validate(c: *const Core, _: Allocator, comptime form: g.Form, _: g.WindowRef) Rt.Checked(form) {
         const rename = c.forms.get(form).?; // asked for the form of the top view, which is open
         const blank = rename.name == null or rename.name.?.len == 0;
         return .{

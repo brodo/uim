@@ -121,7 +121,16 @@ pub fn Host(comptime M: type) type {
         const Self = @This();
 
         pub const Rt = rt_mod.Runtime(M);
-        pub const Event = Rt.Event;
+        /// The event of the one window of a machine of one kind (`Rt.One`):
+        /// the host runs a machine that names no windows, and its messages
+        /// go to that window.
+        pub const Event = Rt.One.Event;
+        /// The id of the one window, which the host's messages name.
+        const window = Rt.One.window;
+
+        comptime {
+            if (M.names_windows) @compileError("the host runs a machine of one kind: one that names no windows");
+        }
         pub const Request = Rt.Request;
         pub const Outcome = Rt.Outcome;
         pub const OpError = Rt.OpError;
@@ -1024,8 +1033,8 @@ pub fn Host(comptime M: type) type {
                 },
                 .start => host.emit(msg, rt.start()),
                 .refuse => |r| host.emit(msg, rt.refuse(r)),
-                .send => |s| host.emit(msg, rt.sendAny(s.action, s.payload, s.revision)),
-                .edit => |e| host.emit(msg, rt.edit(e.fields, e.revision)),
+                .send => |s| host.emit(msg, rt.sendAny(window, s.action, s.payload, s.revision)),
+                .edit => |e| host.emit(msg, rt.edit(window, e.fields, e.revision)),
                 .notify => |n| host.emit(msg, rt.notify(n)),
                 // A message about a call that ended or was replaced, or about a step the call has left
                 // (`dropped`), is an ordinary race, and dropped.
@@ -1057,7 +1066,7 @@ pub fn Host(comptime M: type) type {
                     if (event == .shown) if (host.jobs.get(id)) |work| work.cancel();
                     host.emit(msg, event);
                 },
-                .start_task => |task| host.emit(msg, rt.startTask(task)),
+                .start_task => |task| host.emit(msg, rt.startTask(window, task)),
                 .post => |p| {
                     if (p.by_shell and host.runs.contains(p.run)) return host.notTheShells(msg);
                     host.emit(msg, rt.post(p.run, p.notification));
@@ -1118,7 +1127,8 @@ pub fn Host(comptime M: type) type {
         /// Runs the effects the message asked for, turns the runs of the
         /// sources on and off as it left them, and pushes its event, which
         /// answers `msg`.
-        fn emit(host: *Self, msg: *const Message, event: Event) void {
+        fn emit(host: *Self, msg: *const Message, of_windows: Rt.Event) void {
+            const event = host.runtime.oneEvent(of_windows);
             for (host.runtime.takeStarted()) |request| host.dispatch(request);
             for (host.runtime.takeSources()) |switched| host.switchRun(switched);
             host.stopShellEffects();
@@ -1216,8 +1226,8 @@ pub fn Host(comptime M: type) type {
         fn answer(host: *Self, q: *const Query) ?Range {
             const rt = host.runtime;
             // The caller waits, so its arena is this thread's to use.
-            const items = rt.slice(q.arena, q.list, q.offset, q.limit, q.revision) orelse return null;
-            return .{ .items = items, .view = rt.openWithList(q.list).?.view };
+            const items = rt.slice(q.arena, window, q.list, q.offset, q.limit, q.revision) orelse return null;
+            return .{ .items = items, .view = rt.openWithList(window, q.list).?.view };
         }
 
         // ---- effects ----

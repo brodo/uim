@@ -77,6 +77,7 @@ pub const machine: uim.Machine = .{
 pub const M = uim.Compiled(machine);
 const S = uim.sim.Simulation(M);
 const Rt = S.Rt;
+const One = @import("one_window.zig").OneWindow(M);
 const Host = uim.Host(M);
 const Log = uim.MessageLog(M);
 
@@ -95,9 +96,14 @@ const Core = struct {
         return c;
     }
 
+    /// The runtime, driven as the host drives its one window.
+    fn one(c: *Core) One {
+        return .of(c.runtime);
+    }
+
     pub fn destroy(c: *Core) void {
         c.steps.deinit(c.gpa);
-        c.runtime.destroy();
+        c.one().destroy();
         c.gpa.destroy(c);
     }
 
@@ -126,7 +132,7 @@ const Core = struct {
         return .done;
     }
 
-    pub fn onExternal(_: *Core, comptime kind: M.NotificationKind, _: M.NotificationOf(kind)) void {}
+    pub fn onExternal(_: *Core, comptime kind: M.NotificationKind, _: ?M.WindowRef, _: M.NotificationOf(kind)) void {}
 
     const Make = struct {
         pub fn make(_: *const Make, a: Allocator) !*Core {
@@ -136,24 +142,24 @@ const Core = struct {
 
     /// The calls that asked for an effect in the last message, by their operation.
     fn started(c: *Core, comptime n: usize) ![n]*const Rt.Request {
-        const list = c.runtime.takeStarted();
+        const list = c.one().takeStarted();
         if (list.len != n) return error.TestExpectedOtherEffects;
         return list[0..n].*;
     }
 
-    fn done(c: *Core, r: *const Rt.Request) Rt.Event {
-        return c.runtime.resolve(r.call.id, r.step, .{ .result = switch (r.waitsFor().?) {
+    fn done(c: *Core, r: *const Rt.Request) One.Event {
+        return c.one().resolve(r.call.id, r.step, .{ .result = switch (r.waitsFor().?) {
             inline else => |effect| @unionInit(M.Result, @tagName(effect), {}),
         } });
     }
 };
 
-fn shown(ev: Rt.Event) !*const Rt.Shown {
+fn shown(ev: One.Event) !*const One.Shown {
     if (ev != .shown) return error.TestExpectedShown;
     return ev.shown;
 }
 
-fn rejected(ev: Rt.Event) !uim.runtime.RejectedReason {
+fn rejected(ev: One.Event) !uim.runtime.RejectedReason {
     if (ev != .rejected) return error.TestExpectedRejected;
     return ev.rejected.reason;
 }
@@ -169,14 +175,14 @@ test "the action that quits is taken on every view, one that takes no global act
 
     const c = Core.create(gpa);
     defer c.destroy();
-    _ = c.runtime.start();
-    _ = try shown(c.runtime.send(.open, {}, null));
-    try expect(c.runtime.isAvailable(.quit));
+    _ = c.one().start();
+    _ = try shown(c.one().send(.open, {}, null));
+    try expect(c.one().isAvailable(.quit));
     // A dialog whose call blocks takes it too, and with nothing else in flight the session ends.
-    _ = try shown(c.runtime.send(.save, {}, null));
-    try expectEqual(1, c.runtime.takeStarted().len);
-    try std.testing.expectEqualSlices(M.Action, &.{.quit}, c.runtime.availableActions());
-    const quitting = try shown(c.runtime.send(.quit, {}, null));
+    _ = try shown(c.one().send(.save, {}, null));
+    try expectEqual(1, c.one().takeStarted().len);
+    try std.testing.expectEqualSlices(M.Action, &.{.quit}, c.one().availableActions());
+    const quitting = try shown(c.one().send(.quit, {}, null));
     try expect(quitting.quitting);
     try expectEqual(.Dialog, quitting.top().view);
 }
@@ -184,21 +190,21 @@ test "the action that quits is taken on every view, one that takes no global act
 test "a quit with no call in flight finishes the session at once" {
     const c = Core.create(gpa);
     defer c.destroy();
-    _ = c.runtime.start();
-    _ = try shown(c.runtime.send(.open, {}, null));
-    try expect(c.runtime.send(.quit, {}, null) == .finished);
-    try expectEqual(.not_running, try rejected(c.runtime.send(.close, {}, null)));
+    _ = c.one().start();
+    _ = try shown(c.one().send(.open, {}, null));
+    try expect(c.one().send(.quit, {}, null) == .finished);
+    try expectEqual(.not_running, try rejected(c.one().send(.close, {}, null)));
 }
 
 test "a quit waits for the calls that run, takes nothing but their reports, and finishes after the last" {
     const c = Core.create(gpa);
     defer c.destroy();
-    _ = c.runtime.start();
-    _ = try shown(c.runtime.send(.load, {}, null));
+    _ = c.one().start();
+    _ = try shown(c.one().send(.load, {}, null));
     const load = (try c.started(1))[0];
-    _ = try shown(c.runtime.send(.save, {}, null));
+    _ = try shown(c.one().send(.save, {}, null));
     const save = (try c.started(1))[0];
-    const quitting = try shown(c.runtime.send(.quit, {}, null));
+    const quitting = try shown(c.one().send(.quit, {}, null));
     try expect(quitting.quitting);
     try expectEqual(2, quitting.running.len);
     try expectEqual(0, quitting.actions.len);
@@ -208,12 +214,12 @@ test "a quit waits for the calls that run, takes nothing but their reports, and 
     const revision = quitting.revision;
 
     // Every action is refused, a second quit too, and so is what is not a report.
-    try expectEqual(.busy, try rejected(c.runtime.send(.quit, {}, null)));
-    try expectEqual(.busy, try rejected(c.runtime.send(.close, {}, null)));
-    try expectEqual(.busy, try rejected(c.runtime.notify(.{ .changed = .{} })));
-    try expectEqual(.busy, try rejected(c.runtime.cancel(load.call.id)));
-    try expectEqual(.busy, try rejected(c.runtime.startTask(.Look)));
-    try expect((try shown(c.runtime.refresh())).quitting);
+    try expectEqual(.busy, try rejected(c.one().send(.quit, {}, null)));
+    try expectEqual(.busy, try rejected(c.one().send(.close, {}, null)));
+    try expectEqual(.busy, try rejected(c.one().notify(.{ .changed = .{} })));
+    try expectEqual(.busy, try rejected(c.one().cancel(load.call.id)));
+    try expectEqual(.busy, try rejected(c.one().startTask(.Look)));
+    try expect((try shown(c.one().refresh())).quitting);
 
     // The save ends with its write, and asks for no read.
     const after_save = try shown(c.done(save));
@@ -221,45 +227,45 @@ test "a quit waits for the calls that run, takes nothing but their reports, and 
     try expectEqual(revision, after_save.revision);
     try expectEqual(1, after_save.running.len);
     try expectEqual(.@"Op.Load", after_save.running[0].op);
-    try expectEqual(0, c.runtime.takeStarted().len);
+    try expectEqual(0, c.one().takeStarted().len);
     // The last call ends with a failure as with a result.
     const cancelled: Rt.Outcome = .{ .failure = .{ .name = .Cancelled, .cause = "told to stop" } };
-    try expect(c.runtime.resolve(load.call.id, load.step, cancelled) == .finished);
+    try expect(c.one().resolve(load.call.id, load.step, cancelled) == .finished);
     try expectEqualStrings("Op.Load first;Op.Save first;", c.steps.items);
-    try expectEqual(.not_running, try rejected(c.runtime.send(.load, {}, null)));
+    try expectEqual(.not_running, try rejected(c.one().send(.load, {}, null)));
 }
 
 test "a quit ends a call that waits for its turn and one a newer one replaced, and starts no marked task" {
     const c = Core.create(gpa);
     defer c.destroy();
-    _ = c.runtime.start();
-    _ = try shown(c.runtime.send(.write, {}, null));
+    _ = c.one().start();
+    _ = try shown(c.one().send(.write, {}, null));
     const write = (try c.started(1))[0];
     const write_id = write.call.id;
     // A save of the same folder waits for the write; a load replaced by another, and a task marked.
-    _ = try shown(c.runtime.send(.save, {}, null));
-    try expectEqual(0, c.runtime.takeStarted().len);
-    _ = try shown(c.runtime.send(.quit, {}, null));
+    _ = try shown(c.one().send(.save, {}, null));
+    try expectEqual(0, c.one().takeStarted().len);
+    _ = try shown(c.one().send(.quit, {}, null));
     try expectEqual(1, c.runtime.background.count());
-    try expect(c.runtime.window.pending == null);
-    try expect(c.runtime.resolve(write_id, 1, .{ .result = .{ .Write = {} } }) == .finished);
+    try expect(c.one().waiting() == null);
+    try expect(c.one().resolve(write_id, 1, .{ .result = .{ .Write = {} } }) == .finished);
 
     const d = Core.create(gpa);
     defer d.destroy();
-    _ = d.runtime.start();
-    _ = try shown(d.runtime.send(.load, {}, null));
+    _ = d.one().start();
+    _ = try shown(d.one().send(.load, {}, null));
     const first = (try d.started(1))[0];
     const first_id = first.call.id;
-    _ = try shown(d.runtime.send(.load, {}, null));
+    _ = try shown(d.one().send(.load, {}, null));
     const second = (try d.started(1))[0];
-    _ = try shown(d.runtime.startTask(.Look));
+    _ = try shown(d.one().startTask(.Look));
     const look = (try d.started(1))[0];
-    _ = try shown(d.runtime.startTask(.Look));
-    const quitting = try shown(d.runtime.send(.quit, {}, null));
+    _ = try shown(d.one().startTask(.Look));
+    const quitting = try shown(d.one().send(.quit, {}, null));
     try expectEqual(2, quitting.running.len);
-    try expect(!d.runtime.awaits(first_id));
+    try expect(!d.one().awaits(first_id));
     _ = try shown(d.done(look));
-    try expectEqual(0, d.runtime.takeStarted().len);
+    try expectEqual(0, d.one().takeStarted().len);
     try expect(d.done(second) == .finished);
 }
 
@@ -289,7 +295,7 @@ test "a host tells every job to stop at a quit, shows each end, and finishes aft
         seen: [32]u8 = undefined,
         count: usize = 0,
 
-        fn onEvent(ctx: ?*anyopaque, event: Rt.Event, _: Host.Answers) void {
+        fn onEvent(ctx: ?*anyopaque, event: One.Event, _: Host.Answers) void {
             const e: *@This() = @ptrCast(@alignCast(ctx.?));
             e.mutex.lockUncancelable(io);
             defer e.mutex.unlock(io);
@@ -343,13 +349,13 @@ test "a log of a session with a quit that waited replays with every check holdin
     defer out.deinit();
     var log: Log = .init(&out.writer, {});
     c.runtime.recorder = log.recorder();
-    _ = c.runtime.start();
-    _ = c.runtime.send(.load, {}, null);
+    _ = c.one().start();
+    _ = c.one().send(.load, {}, null);
     const load = (try c.started(1))[0];
-    _ = c.runtime.send(.save, {}, null);
+    _ = c.one().send(.save, {}, null);
     const save = (try c.started(1))[0];
-    _ = c.runtime.send(.quit, {}, null);
-    _ = c.runtime.send(.close, {}, null);
+    _ = c.one().send(.quit, {}, null);
+    _ = c.one().send(.close, {}, null);
     _ = c.done(save);
     _ = c.done(load);
     c.runtime.recorder = null;

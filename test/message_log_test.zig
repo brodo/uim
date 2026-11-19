@@ -12,6 +12,7 @@ const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
 const expectEqualStrings = std.testing.expectEqualStrings;
 const must = uim.must;
+const One = @import("one_window.zig").OneWindow;
 
 /// An app core for the machine `busy`, which takes every kind of message,
 /// and a world for the simulator. The core writes down what each hook was
@@ -53,14 +54,25 @@ const Busy = struct {
     }
 
     /// The lines of the machine, and an interval of a second.
-    pub fn sources(c: *const Busy, _: Allocator, comptime source: M.Source) M.SourceRequestsOf(source) {
+    pub fn sources(
+        c: *const Busy,
+        _: Allocator,
+        comptime source: M.Source,
+        _: ?M.WindowRef,
+    ) M.SourceRequestsOf(source) {
         return switch (source) {
             .Lines => machines.busy.lines(c.ok),
             .Beat => .{ .milliseconds = 1000 },
         };
     }
 
-    pub fn onSourceEnded(c: *Busy, comptime source: M.Source, _: M.SourceRequestOf(source), err: ?Rt.OpError) void {
+    pub fn onSourceEnded(
+        c: *Busy,
+        comptime source: M.Source,
+        _: ?M.WindowRef,
+        _: M.SourceRequestOf(source),
+        err: ?Rt.OpError,
+    ) void {
         c.note("{t} ended {s}", .{ source, if (err) |e| @tagName(e.name) else "-" });
     }
 
@@ -91,24 +103,24 @@ const Busy = struct {
         if (comptime std.mem.eql(u8, @tagName(op), "Op.Push")) c.note("push {d} {d}%", .{ call.id, data.Push.percent });
     }
 
-    pub fn edit(c: *Busy, comptime form: M.Form, fields: M.FieldsOf(form)) void {
+    pub fn edit(c: *Busy, comptime form: M.Form, _: M.WindowRef, fields: M.FieldsOf(form)) void {
         c.note("edit {s}", .{fields.title orelse "-"});
         c.forms.edit(form, fields);
     }
 
-    pub fn onExternal(c: *Busy, comptime kind: M.NotificationKind, _: M.NotificationOf(kind)) void {
+    pub fn onExternal(c: *Busy, comptime kind: M.NotificationKind, _: ?M.WindowRef, _: M.NotificationOf(kind)) void {
         c.note("{t}", .{kind});
     }
 
-    pub fn onOpen(c: *Busy, comptime view: M.View, params: M.ViewParamsOf(view)) void {
+    pub fn onOpen(c: *Busy, comptime view: M.View, _: M.WindowRef, params: M.ViewParamsOf(view)) void {
         c.forms.openFor(view, params);
     }
 
-    pub fn onClose(c: *Busy, comptime view: M.View, _: M.ViewParamsOf(view)) void {
+    pub fn onClose(c: *Busy, comptime view: M.View, _: M.WindowRef, _: M.ViewParamsOf(view)) void {
         if (comptime M.formOf(view) != null) c.forms.close(.F);
     }
 
-    pub fn validate(c: *const Busy, _: Allocator, comptime form: M.Form) Rt.Checked(form) {
+    pub fn validate(c: *const Busy, _: Allocator, comptime form: M.Form, _: M.WindowRef) Rt.Checked(form) {
         const fields = c.forms.get(form).?;
         const title = fields.title orelse "";
         return .{ .fields = fields, .errors = .{ .title = if (title.len == 0) "Required" else null } };
@@ -193,7 +205,6 @@ fn replayed(text: []const u8) !*Busy {
 fn expectSame(a: *Busy, b: *Busy) !void {
     try expectEqualStrings(a.trail.items, b.trail.items);
     try expectEqual(a.ok, b.ok);
-    try expectEqual(a.runtime.window.edits, b.runtime.window.edits);
     try expect(uim.typed.eql(a.runtime.state().*, b.runtime.state().*));
     const shown_a = a.runtime.refresh();
     const shown_b = b.runtime.refresh();
@@ -226,7 +237,7 @@ const Session = struct {
     fn run() Session {
         const original = Busy.create();
         const recorded = Recorded(Busy.M).create(original.runtime);
-        const rt = original.runtime;
+        const rt = One(Busy.M).of(original.runtime);
         // Before the session starts: refused, and recorded.
         _ = rt.send(.open, {}, null);
         const home = rt.start().shown.revision;
@@ -247,7 +258,7 @@ const Session = struct {
         _ = rt.resolve(rt.takeStarted()[0].call.id, 1, .{ .failure = .of(.Sometimes, "") });
         const last = rt.refresh().shown.revision;
         _ = rt.send(.pick, .{ .path = "a.txt", .figure = .{ .around = &.{ .mark = .b } } }, last);
-        rt.recorder = null;
+        rt.inner.recorder = null;
         return .{ .original = original, .recorded = recorded };
     }
 
@@ -316,19 +327,20 @@ test "a log holds the messages refused, and the data of each, as JSON" {
     defer session.deinit();
     const text = session.recorded.text();
     for ([_][]const u8{
-        message("{\"send\":{\"action\":\"open\",\"payload\":{\"none\":{}},\"revision\":null}}"),
+        message("{\"send\":{\"window\":1,\"action\":\"open\",\"payload\":{\"none\":{}},\"revision\":null}}"),
         message("{\"start\":{}}"),
         message("{\"cancel\":1}"),
         message("{\"resolve\":{\"id\":1,\"step\":1,\"outcome\":{\"failure\":{\"name\":\"E.Slow\"," ++
             "\"cause\":\"timed out\",\"data\":{\"E.Slow\":{\"why\":\"slow\",\"again\":{\"why\":\"still\",\"again\":null}}}}}}}"),
         message("{\"refuse\":{\"message\":{\"edit\":\"F\"},\"reason\":\"unreadable\",\"detail\":\"F.title is NULL\"}}"),
-        message("{\"edit\":{\"fields\":{\"F\":{\"title\":\"x\",\"amend\":null}},\"revision\":2}}"),
-        message("{\"send\":{\"action\":\"submit\",\"payload\":{\"none\":{}},\"revision\":1}}"),
+        message("{\"edit\":{\"window\":1,\"fields\":{\"F\":{\"title\":\"x\",\"amend\":null}},\"revision\":2}}"),
+        message("{\"send\":{\"window\":1,\"action\":\"submit\",\"payload\":{\"none\":{}},\"revision\":1}}"),
         message("{\"resolve\":{\"id\":2,\"step\":1,\"outcome\":{\"result\":{\"Run\":{}}}}}"),
-        message("{\"send\":{\"action\":\"pick\",\"payload\":{\"Pick\":{\"path\":\"a.txt\",\"deep\":null," ++
+        message("{\"send\":{\"window\":1,\"action\":\"pick\"," ++
+            "\"payload\":{\"Pick\":{\"path\":\"a.txt\",\"deep\":null," ++
             "\"depth\":null,\"tags\":null,\"figure\":{\"around\":{\"mark\":\"b\"}}}},\"revision\":3}}"),
         message("{\"notify\":{\"watcher\":{}}}"),
-        message("{\"start_task\":\"Tick\"}"),
+        message("{\"start_task\":{\"window\":1,\"task\":\"Tick\"}}"),
     }) |line| try expectHolds(text, line);
 
     const copy = try replayed(text);
@@ -367,7 +379,7 @@ test "a log holds the messages refused, and the data of each, as JSON" {
             else => {},
         }
         // The runtime is read between two messages.
-        try expectEqual(r.index != 0, each.runtime.depth() != 0);
+        try expectEqual(r.index != 0, each.runtime.depth(uim.runtime.main_window) != 0);
     }
     try expectEqual(null, try replay.next());
     try expectEqual(17, count);
@@ -473,7 +485,7 @@ test "a log holds what each run posted, under its id, and how it ended, and a re
     defer original.destroy();
     const recorded = Recorded(Busy.M).create(original.runtime);
     defer recorded.destroy();
-    const rt = original.runtime;
+    const rt = One(Busy.M).of(original.runtime);
     _ = rt.start();
     // The two lines, then the interval: `ok` holds.
     const on = rt.takeSources();
@@ -487,7 +499,7 @@ test "a log holds what each run posted, under its id, and how it ended, and a re
     _ = rt.endRun(two, .{ .name = .Sometimes, .cause = "gone" });
     // Off: refused, and recorded.
     try expectEqual(.run_off, rt.post(two, .{ .seen = .{ .line = 2 } }).rejected.reason);
-    rt.recorder = null;
+    rt.inner.recorder = null;
 
     const text = recorded.text();
     for ([_][]const u8{
@@ -527,7 +539,7 @@ test "a log records what a host hands its runtime, a line as each message is don
     defer recorded.destroy();
     const Host = uim.Host(Busy.M);
     const host = try Host.create(gpa, std.testing.io, original.runtime, .{ .onEvent = struct {
-        fn onEvent(_: ?*anyopaque, _: Busy.Rt.Event, _: Host.Answers) void {}
+        fn onEvent(_: ?*anyopaque, _: Host.Event, _: Host.Answers) void {}
     }.onEvent });
     _ = host.start();
     _ = host.send(.open, {}, null);
@@ -556,31 +568,31 @@ test "a log of a machine without operations, notifications or tasks" {
         pub fn state(_: *const @This(), _: Allocator, _: []const Rt.Running) M.State {
             return .{ .ok = true };
         }
-        pub fn edit(c: *@This(), comptime form: M.Form, fields: M.FieldsOf(form)) void {
+        pub fn edit(c: *@This(), comptime form: M.Form, _: M.WindowRef, fields: M.FieldsOf(form)) void {
             c.forms.edit(form, fields);
         }
-        pub fn onOpen(c: *@This(), comptime view: M.View, params: M.ViewParamsOf(view)) void {
+        pub fn onOpen(c: *@This(), comptime view: M.View, _: M.WindowRef, params: M.ViewParamsOf(view)) void {
             c.forms.openFor(view, params);
         }
-        pub fn onClose(c: *@This(), comptime view: M.View, _: M.ViewParamsOf(view)) void {
+        pub fn onClose(c: *@This(), comptime view: M.View, _: M.WindowRef, _: M.ViewParamsOf(view)) void {
             if (comptime M.formOf(view)) |form| c.forms.close(form);
         }
-        pub fn validate(c: *const @This(), _: Allocator, comptime form: M.Form) Rt.Checked(form) {
+        pub fn validate(c: *const @This(), _: Allocator, comptime form: M.Form, _: M.WindowRef) Rt.Checked(form) {
             return .{ .fields = c.forms.get(form).? };
         }
     };
 
     var core: Core = .{};
     defer core.forms.deinit();
-    const rt = Rt.create(gpa, .of(&core));
+    const rt = One(M).create(gpa, .of(&core));
     defer rt.destroy();
-    const recorded = Recorded(M).create(rt);
+    const recorded = Recorded(M).create(rt.inner);
     defer recorded.destroy();
     const home = rt.start().shown.revision;
     const sign = rt.send(.sign, {}, home).shown.revision;
     _ = rt.edit(.{ .Member = .{ .name = "Ada", .city = "London" } }, sign);
     const last = rt.edit(.{ .Member = .{ .mail = "ada@example.com" } }, sign).shown;
-    rt.recorder = null;
+    rt.inner.recorder = null;
 
     var read = try uim.MessageLog(M).Reader.init(gpa, recorded.text());
     defer read.deinit();
@@ -590,9 +602,10 @@ test "a log of a machine without operations, notifications or tasks" {
     defer again.destroy();
     const replayed_last = (try read.replay(again)).?;
     try expectEqual(null, replayed_last.differs);
-    try expect(uim.typed.eql(last.*, replayed_last.event.shown.*));
-    try expectEqualStrings("Ada", replayed_last.event.shown.form.?.checked.Member.fields.name.?);
-    try expectEqualStrings("ada@example.com", replayed_last.event.shown.form.?.checked.Member.fields.mail.?);
+    const shown_again = again.oneEvent(replayed_last.event).shown;
+    try expect(uim.typed.eql(last.*, shown_again.*));
+    try expectEqualStrings("Ada", shown_again.form.?.checked.Member.fields.name.?);
+    try expectEqualStrings("ada@example.com", shown_again.form.?.checked.Member.fields.mail.?);
 }
 
 test "a log holds the step of each result and progress report, a replay is handed it, and one without is refused" {
@@ -600,7 +613,7 @@ test "a log holds the step of each result and progress report, a replay is hande
     defer original.destroy();
     const recorded = Recorded(Busy.M).create(original.runtime);
     defer recorded.destroy();
-    const rt = original.runtime;
+    const rt = One(Busy.M).of(original.runtime);
     const home = rt.start().shown.revision;
     _ = rt.send(.slow, {}, home);
     const slow = rt.takeStarted()[0];
@@ -609,7 +622,7 @@ test "a log holds the step of each result and progress report, a replay is hande
     // A step the call has not reached is refused, and a replay is refused it again.
     try expectEqual(.unknown_request, rt.resolve(id, 2, .{ .result = .Slow }).rejected.reason);
     _ = rt.resolve(id, 1, .{ .result = .Slow });
-    rt.recorder = null;
+    rt.inner.recorder = null;
     const text = recorded.text();
     try expectHolds(text, message("{\"resolve\":{\"id\":1,\"step\":2,\"outcome\":{\"result\":{\"Slow\":{}}}}}"));
     try expectHolds(text, message("{\"resolve\":{\"id\":1,\"step\":1,\"outcome\":{\"result\":{\"Slow\":{}}}}}"));
@@ -638,21 +651,28 @@ test "the check of a message hashes every open view: one that differs only under
         .view_model = .{ .Dlg = {} },
     };
     var shown: [2]Rt.Shown = undefined;
+    var windows: [2]Rt.OpenWindow = undefined;
+    var stacks: [2][2]Rt.OpenView = undefined;
     var checks: [2]Log.Check = undefined;
-    for (&shown, &checks, [_]bool{ true, false }) |*s, *check, ok| {
-        s.* = .{
-            .stack = &.{
-                .{ .view = .Home, .kind = .main, .params = .{ .Home = {} }, .view_model = .{ .Home = .{ .ok = ok } } },
-                dialog,
-            },
+    for (&shown, &windows, &stacks, &checks, [_]bool{ true, false }) |*s, *w, *stack, *check, ok| {
+        stack.* = .{
+            .{ .view = .Home, .kind = .main, .params = .{ .Home = {} }, .view_model = .{ .Home = .{ .ok = ok } } },
+            dialog,
+        };
+        w.* = .{
+            .id = 1,
+            .kind = .main,
+            .params = .{ .main = {} },
+            .stack = stack,
             .@"error" = null,
             .form = null,
             .actions = &.{ .run, .close },
             .withheld = &.{},
-            .running = &.{},
             .revision = 2,
-            .quitting = false,
+            .closing = false,
+            .front = 1,
         };
+        s.* = .{ .windows = w[0..1], .app_actions = &.{}, .running = &.{}, .quitting = false };
         check.* = .of(.{ .event = .{ .shown = s }, .started = &.{}, .switched = &.{} });
     }
     try expectEqual(uim.message_log.Part.event, Log.Check.differs(checks[0], checks[1]).?);
@@ -670,7 +690,7 @@ test "text that is no log of the machine is not read" {
     inline for ([_]struct { []const u8, anyerror }{
         .{ "{\"message\":{\"stop\":{}}" ++ check, error.UnknownField },
         .{ "{\"message\":{\"progress\":{\"id\":1}}" ++ check, error.MissingField },
-        .{ "{\"message\":{\"start_task\":\"Nope\"}" ++ check, error.InvalidEnumTag },
+        .{ "{\"message\":{\"start_task\":{\"window\":1,\"task\":\"Nope\"}}" ++ check, error.InvalidEnumTag },
         .{ "{\"message\":{\"start\":{}}}\n", error.MissingField },
         .{ "{\"message\":{\"start\":{}},\"check\":{\"event\":\"0\"}}\n", error.InvalidNumber },
     }) |case| {

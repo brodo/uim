@@ -97,7 +97,8 @@ the state of a recorded session (§5.2).
 
 ## 2. The message cycle
 
-1. The shell sends a user action: `send(action, payload)`.
+1. The shell sends a user action: `send(window, action, payload)`, to the window it acts in, or
+   to the app with no window for an item of the menu bar that needs none.
 2. The runtime checks it (is the action available, does the payload match) and resolves the
    machine's targets. Most actions end at a view, and the runtime returns
    `Shown(stack, actions, …)`: an entry for each open view, with its view model.
@@ -106,11 +107,13 @@ the state of a recorded session (§5.2).
    every value it needs. `prepare` only reads: what the call changes when it starts, its first
    step changes. No executor gets the request; every step of the call reads it. The operation's
    *mode* says what the machine does meanwhile (§7.1):
-   - For a **blocking** operation the machine waits. The runtime returns `Shown` with the
-     call in `running` as the entry whose mode is blocking, which `Shown.blocking()` finds,
-     and no actions enabled except quitting, or `Waiting` if no view is open yet. While it
-     waits, `send()` is rejected as *busy*; `Shown` events still arrive (for progress or other
-     results).
+   - For a **blocking** operation the window waits, or the app for a call made in no window.
+     The runtime returns `Shown` with the call in `running` as the entry of the window whose
+     mode is blocking, which `Shown.blocking(window)` finds, and no actions of the window
+     enabled but the one that quits, the one that closes and the app's; a window with no view
+     open yet is listed with an empty stack. While it waits, `send()` to the window is
+     rejected as *busy*; `Shown` events still arrive (for progress or other results), and the
+     other windows go on.
    - For a **detached** or **concurrent** operation the machine continues at once, so the user
      can go on while the call runs.
    - `prepare` can also fail early by returning an error. For example, it re-checks a form and
@@ -233,13 +236,19 @@ Tests inject fake or scripted executors in the same place.
 
 The rule: **state goes in the core if a condition, a route, an operation, a validator or a test
 reads it, or if it must survive a restart**. Everything else is visual and stays in the shell.
-A core serves one window: it has one view stack, and its messages and events name no window.
-An app with several windows creates a core for each. The runtime keeps what the window has in
-one `Window`: its stack of views and its revision, the error it shows, the form of its top view
-with the edits and refusals of each form, and its slot of blocking and detached calls. The rest
-is the app's: the live state, the calls of the background, the turns of subjects and of effects,
-the runs of the sources and whether the session runs, quits or has ended
-([ADR 0216](../../docs/adr/0216-a-machine-has-windows-each-with-its-own-views-and-calls.md)).
+A core serves every window of the app: one machine and one session, which opens a window per
+document and many at once, each of a kind the machine names
+([ADR 0216](../../docs/adr/0216-a-machine-has-windows-each-with-its-own-views-and-calls.md);
+[format](ui-machine-format.md), section 3.5). The runtime keeps what each window has in a
+`Window`: its id and its params, its stack of views and its revision, the error it shows, the
+form of its top view with the edits and refusals of each form, its slot of blocking and detached
+calls, its live state and the answers of the projections read in it, and whether a close waits
+for its calls. The rest is the app's: its live state, its own slot of the calls made in no
+window, the calls of the background, the turns of subjects and of effects, the runs of the
+sources and whether the session runs, quits or has ended. Messages to a window name it by its
+id, and one `Shown` event holds every open window. A machine that names no windows has one,
+which the host, the C ABI and the simulator drive as the one window of the app
+(`Runtime(M).One`).
 
 - Facts about the app's data
   - Owner: core
@@ -328,7 +337,8 @@ the runs of the sources and whether the session runs, quits or has ended
     that takes no param, one read in a task, an app core without `project` for a machine with
     projections, a simulator's
     world without `fail` where an executor fails with an error that carries data, an
-    exploration handed a maker that is not a `*const`
+    exploration handed a maker that is not a `*const`, an app action, which acts in no window,
+    that goes on to a view
   - Uses: A file each with one mistake, whose build must fail with the error `build.zig` names
     beside it (`expect_errors`)
   - Zig: `test/refused/`
@@ -341,11 +351,17 @@ the runs of the sources and whether the session runs, quits or has ended
     read a projection of the model that takes a param, and the answers kept while the live
     state stands; a quit taken on every view, which waits for the calls that run; one route
     reached by two actions whose payloads differ, whose dialog and operations take the params
-    each payload fills
-  - Uses: A toy `App`; the test acts as the host
+    each payload fills; the windows: a
+    machine of three kinds and some sixty views, windows opened, brought to the front, reopened
+    and closed, a blocking call in each of two windows, a writer of one subject in one window
+    waiting for one in another, a close that waits, the app's actions, a source per window and a
+    message to a closed window
+  - Uses: A toy `App`; the test acts as the host. A machine that names no windows is driven as
+    the host drives its one window (`test/one_window.zig`)
   - Zig: `test/runtime_test.zig`, `test/steps_test.zig`, `test/sources_test.zig`,
     `test/reasons_test.zig`, `test/projections_test.zig`, `test/quit_test.zig`,
-    `test/turns_test.zig`, `test/turns_spike_test.zig`, `test/two_payloads_spike_test.zig`
+    `test/turns_test.zig`, `test/turns_spike_test.zig`, `test/two_payloads_spike_test.zig`,
+    `test/windows_spike_test.zig`
 - App core
   - What: **Journeys**: send an action, check each effect its call asks for, resolve it with a
     prepared result, check the view, view model and state
@@ -748,8 +764,10 @@ on, so a replay refuses a log of another machine and says where it takes another
 - **What is recorded.** The runtime's optional `recorder` is told each message it receives,
   with its data, before it handles it: a `Runtime(M).Input`, one case per message function
   (`start`, `send`, `edit`, `resolve`, `progress`, `cancel`, `notify`, `start_task`, `post`,
-  `post_task`, `end_run`, `refresh`, `refuse`); a result, a failure and a progress report with
-  the step of their call they report for, beside its id. Refused messages are recorded too. A
+  `post_task`, `end_run`, `refresh`, `refuse`); a `send`, an `edit` and a `start_task` with the
+  window they name, none for the app; a result, a failure and a progress report with the step of
+  their call they report for, beside its id. A window opens and closes by the messages, so a
+  replay hands out the same window ids. Refused messages are recorded too. A
   start of a task that marks the call that runs is a message as any start, and the message that
   ends that call holds the call it began in its check of the effects: a replay marks and begins
   the same calls under the same ids. Once the message is handled it is told what the message
@@ -781,13 +799,14 @@ on, so a replay refuses a log of another machine and says where it takes another
   stack, so a message that changed only what a view under the top one shows differs in it,
   and the actions withheld with their reasons and words, and whether a quit waits. The digest
   takes in the reasons of the conditions, the actions each view accepts, the quit among them,
-  and the turns, with the one each effect takes.
+  the turns, with the one each effect takes, the kinds of windows, the app's actions and the
+  targets of the windows. The event's hash takes in every window.
 
   ```json
   {"machine":"5e0c7d2a91f3b4e8","settings":{"dir":"/tmp/app"}}
   {"message":{"start":{}},"check":{"event":"…","effects":"…","sources":"…"}}
   {"message":{"post":{"run":1,"notification":{"tick":{"milliseconds":1767225600000}}}},"check":{…}}
-  {"message":{"send":{"action":"pick","payload":{"Pick":{"path":"a.txt"}},"revision":1}},"check":{…}}
+  {"message":{"send":{"window":1,"action":"pick","payload":{"Pick":{"path":"a.txt"}},"revision":1}},"check":{…}}
   ```
 
   A float without a JSON number is the string `"NaN"`, `"Infinity"` or `"-Infinity"`, and a
@@ -931,7 +950,10 @@ return values:
 
 `Host` (`src/host.zig`) is the core thread. It is built from a runtime, an `Io`, the routes of
 the effects and of the sources, and four callbacks, and it has one function per message of
-§6.2.
+§6.2. It runs a machine of one kind, which names no windows: its messages go to the one window,
+and its events are those of that window (`Runtime(M).One`), `Waiting` among them while the
+window shows no view and a blocking call runs; a machine that names its windows doesn't compile
+with it, nor with the C ABI and the simulator.
 
 - **The mailbox** is an unbounded queue. A message call copies its data, queues it and returns;
   it never waits for the core thread.

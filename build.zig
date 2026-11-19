@@ -29,6 +29,7 @@ pub fn build(b: *std.Build) void {
         "test/many_actions_test.zig",   "test/hosted_test.zig",         "test/ends_call_test.zig",
         "test/quiet_error_test.zig",    "test/internal_error_test.zig", "test/hosted_once_more_test.zig",
         "test/turns_spike_test.zig",    "test/turns_test.zig",          "test/two_payloads_spike_test.zig",
+        "test/windows_spike_test.zig",
     }) |path| {
         const tests = b.addTest(.{
             .root_module = b.createModule(.{
@@ -191,7 +192,7 @@ pub fn build(b: *std.Build) void {
         },
         .{
             .name = "reason_without_words",
-            .@"error" = "reason_without_words.zig:43:16: error: switch must handle all possibilities",
+            .@"error" = "reason_without_words.zig:44:16: error: switch must handle all possibilities",
         },
         .{
             .name = "reason_one_c_name",
@@ -239,6 +240,11 @@ pub fn build(b: *std.Build) void {
         .{
             .name = "never_named_twice",
             .@"error" = "error: never_named_twice.Make.never: .changed is named twice",
+        },
+        .{
+            .name = "app_action_to_view",
+            .@"error" = "error: app.actions.home: it goes on to the view Home where it runs in no window: " ++
+                "from the start, an app action or an app task",
         },
     }) |case| {
         const refused = b.addTest(.{

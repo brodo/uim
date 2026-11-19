@@ -59,9 +59,9 @@ test "a call of an operation that lists 200 effects runs through the runtime" {
     var core: Core = .{};
     const rt = Rt.create(std.testing.allocator, .of(&core));
     defer rt.destroy();
-    const shown = rt.start().shown;
-    try expectEqual(.Home, shown.top().view);
-    _ = rt.send(.r0, {}, shown.revision);
+    const shown = rt.start().shown.windows[0];
+    try expectEqual(.Home, shown.top().?.view);
+    _ = rt.send(shown.id, .r0, {}, shown.revision);
     const started = rt.takeStarted();
     try expectEqual(1, started.len);
     try expectEqual(.e0, started[0].waitsFor().?);
@@ -69,7 +69,7 @@ test "a call of an operation that lists 200 effects runs through the runtime" {
     try expectEqual(1, started[0].step);
     const after = rt.resolve(id, 1, .{ .result = .{ .e0 = {} } }).shown;
     try expectEqual(0, after.running.len);
-    try expect(rt.top().?.view == .Home);
+    try expect(rt.top(shown.id).?.view == .Home);
 }
 
 test "the log of a session of the large machine is written, read back and replayed" {
@@ -81,8 +81,8 @@ test "the log of a session of the large machine is written, read back and replay
     const rt = Rt.create(gpa, .of(&core));
     defer rt.destroy();
     rt.recorder = log.recorder();
-    const shown = rt.start().shown;
-    _ = rt.send(.r63, {}, shown.revision);
+    const shown = rt.start().shown.windows[0];
+    _ = rt.send(shown.id, .r63, {}, shown.revision);
     const id = rt.takeStarted()[0].call.id;
     _ = rt.resolve(id, 1, .{ .result = .{ .e63 = {} } });
 
@@ -98,7 +98,8 @@ test "the log of a session of the large machine is written, read back and replay
         try expectEqual(null, replayed.differs);
     }
     try expectEqual(3, count);
-    try expectEqual(rt.window.revision, fresh.window.revision);
+    try expectEqual(rt.depth(shown.id), fresh.depth(shown.id));
+    try expectEqual(rt.top(shown.id).?.view, fresh.top(shown.id).?.view);
 }
 
 test "the large machine has a digest" {

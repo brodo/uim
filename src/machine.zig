@@ -17,7 +17,11 @@
 pub const Index = u16;
 
 pub const Tables = struct {
+    /// Where the machine starts, in no window: `.open` of the kind `main`
+    /// for a machine that names no windows.
     start: Target,
+    /// The kinds of windows, in the order of the `WindowKind` enum.
+    windows: []const WindowKind,
     /// Error routes that apply to every operation, after its own.
     errors: []const ErrorRoute,
     views: []const View,
@@ -27,8 +31,19 @@ pub const Tables = struct {
     effects: []const Effect,
     tasks: []const Task,
     sources: []const Source,
-    /// Actions offered by every view with `global = true`.
+    /// Actions offered by every view with `global = true`; the one whose
+    /// `do` is `.quit` and the one whose `do` is `.close` by every view.
     global: []const Action,
+    /// The app's actions, offered in every window and with none, each as
+    /// it is accepted with no window.
+    app: []const Accepted,
+};
+
+/// A kind of window.
+pub const WindowKind = struct {
+    name: []const u8,
+    /// Where a new window of it begins, with its params as the context.
+    start: Target,
 };
 
 pub const Kind = enum {
@@ -62,18 +77,25 @@ pub const View = struct {
     /// The actions the view declares.
     actions: []const Action = &.{},
     /// The actions the view accepts: the global ones if it takes those, its
-    /// own in place of a global one of the same name, then the rest of its own.
+    /// own in place of a global one of the same name, then the app's that
+    /// neither has the name of, then the rest of its own.
     accepts: []const Accepted = &.{},
+    /// The kinds of windows it is shown in: values of the `WindowKind` enum.
+    kinds: []const Index = &.{},
 };
 
 /// An action a view accepts, with what the runtime looks up when it is sent.
 pub const Accepted = struct {
     def: *const Action,
-    /// The view that declares it, or null for a global action.
+    /// The view that declares it, or null for a global or an app action.
     source: ?Index,
-    /// Its place in that view's actions, or in the global ones.
+    /// It is one of the app's actions, which act in no window.
+    app: bool = false,
+    /// Its place in that view's actions, in the global ones or in the app's.
     place: Index,
-    /// Can it start a blocking or detached operation before a view is shown?
+    /// Can it start a blocking or detached operation before a view is shown,
+    /// or reopen the window, so that it needs the slot of its window or of
+    /// the app?
     exclusive: bool,
 };
 
@@ -120,6 +142,9 @@ pub const Task = struct {
     name: []const u8,
     operation: Index,
     while_running: WhileRunning = .refused,
+    /// The kind of window it runs in, a value of the `WindowKind` enum; null
+    /// for a task of the app.
+    window: ?Index = null,
 };
 
 /// What a start of a task does while a call of it runs.
@@ -141,6 +166,9 @@ pub const Source = struct {
     requested: bool = false,
     /// How many runs of it are on at once: at most one, or one per request.
     runs: Runs = .one,
+    /// The kind of window it is on in, per window of it, a value of the
+    /// `WindowKind` enum; null for a source of the app.
+    window: ?Index = null,
 };
 
 /// How many runs a source with a type of request has at once.
@@ -170,4 +198,16 @@ pub const Target = union(enum) {
     quit,
     /// Close the top view unless it is a main view, then continue with the target.
     replace: *const Target,
+    /// The window of the kind with the params of the context.
+    open: Index,
+    /// The window of the kind, then on in it at the target.
+    open_at: OpenAt,
+    /// A window of the kind for each params the app core's `opens` gives.
+    open_each: Index,
+    /// The window the machine is in, with the params of the context, of the kind.
+    reopen: Index,
+    /// Close the window the machine is in.
+    close,
+
+    pub const OpenAt = struct { kind: Index, target: *const Target };
 };

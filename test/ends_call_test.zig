@@ -37,6 +37,7 @@ pub const machine: uim.Machine = .{
 pub const M = uim.Compiled(machine);
 const S = uim.sim.Simulation(M);
 const Rt = S.Rt;
+const One = @import("one_window.zig").OneWindow(M);
 
 /// The app core, and the world of the simulator. With `asks_after`, a save asks for a read after
 /// its save, which it may not.
@@ -53,6 +54,11 @@ const Core = struct {
         return c;
     }
 
+    /// The runtime, driven as the host drives its one window.
+    fn one(c: *Core) One {
+        return .of(c.runtime);
+    }
+
     pub fn destroy(c: *Core) void {
         c.runtime.destroy();
         c.gpa.destroy(c);
@@ -62,7 +68,12 @@ const Core = struct {
         return .{};
     }
 
-    pub fn sources(_: *const Core, _: Allocator, comptime source: M.Source) M.SourceRequestsOf(source) {
+    pub fn sources(
+        _: *const Core,
+        _: Allocator,
+        comptime source: M.Source,
+        _: ?M.WindowRef,
+    ) M.SourceRequestsOf(source) {
         return .{ .milliseconds = 1000 };
     }
 
@@ -92,12 +103,12 @@ const Core = struct {
         return list[0];
     }
 
-    fn done(c: *Core, r: *const Rt.Request, effect: M.Effect) Rt.Event {
+    fn done(c: *Core, r: *const Rt.Request, effect: M.Effect) One.Event {
         const result: M.Result = switch (effect) {
             .Read => .Read,
             .Save => .Save,
         };
-        return c.runtime.resolve(r.call.id, r.step, .{ .result = result });
+        return c.one().resolve(r.call.id, r.step, .{ .result = result });
     }
 };
 
@@ -118,8 +129,8 @@ test "an effect and a source say whether it ends its call and how many runs it h
 test "a call that ends after its last effect ends as `step` says" {
     const c = Core.create(gpa, false);
     defer c.destroy();
-    _ = c.runtime.start();
-    _ = c.runtime.send(.save, {}, null);
+    _ = c.one().start();
+    _ = c.one().send(.save, {}, null);
     _ = c.done(try c.started(), .Read);
     const ev = c.done(try c.started(), .Save);
     try expect(ev == .shown);
@@ -130,8 +141,8 @@ test "a call that ends after its last effect ends as `step` says" {
 test "an effect asked for after one that ends its call is not: the call fails with Internal" {
     const c = Core.create(gpa, true);
     defer c.destroy();
-    _ = c.runtime.start();
-    _ = c.runtime.send(.save, {}, null);
+    _ = c.one().start();
+    _ = c.one().send(.save, {}, null);
     _ = c.done(try c.started(), .Read);
     const ev = c.done(try c.started(), .Save);
     try expect(ev == .shown);

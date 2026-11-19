@@ -3,9 +3,14 @@
 //! author writes it (def.zig):
 //!
 //! - `State`, and the enums `View`, `Route`, `Operation`, `Effect`, `Turn`,
-//!   `Task`, `Source`, `Action`, `Form`, `NotificationKind` and `List`, whose
-//!   values are the indices of the tables; `turnOf(effect)`, the turn an
-//!   effect takes
+//!   `WindowKind`, `Task`, `Source`, `Action`, `Form`, `NotificationKind` and
+//!   `List`, whose values are the indices of the tables; `turnOf(effect)`, the
+//!   turn an effect takes
+//! - the windows: `Window`, a window's kind with its params, `WindowRef`, one
+//!   with its id, `WindowState`, its live state, `kindsOf(view)`, the kinds a
+//!   view is shown in, `kindOfTask` and `kindOfSource`, the kind a task or a
+//!   source is of, `isApp(action)`, and `WindowValue(path)` and
+//!   `windowValue`, what `.window(…)` reads
 //! - `SourceRequest`, the request of a run of each source,
 //!   `SourceRequestsOf(source)`, what the app core's `sources` gives for one, and
 //!   `sourceOfKind` and `sourceOfTask`, the source whose runs post a kind or
@@ -94,6 +99,98 @@ pub fn Compiled(comptime d: def.Machine) type {
             const index = machine.effects[@backingInt(effect)].turn orelse return null;
             return @fromBackingInt(index);
         }
+        /// The kinds of windows: those `windows` names, or `main` alone for a
+        /// machine that names none.
+        pub const WindowKind = EnumOf(kind_names);
+        /// Does the machine name its kinds of windows? One that doesn't has
+        /// the kind `main`, whose one window opens at the start and never closes.
+        pub const names_windows = d.windows.len != 0;
+        /// A window as its kind and its params: the case of its kind, which
+        /// holds the params (`void` for a kind without).
+        pub const Window = UnionOf(WindowKind, kind_names, kind_params);
+        /// A window as the runtime knows it: its id, which grows and is never
+        /// given again, and its kind with its params.
+        pub const WindowRef = struct {
+            id: u64,
+            window: Window,
+
+            /// Its kind.
+            pub fn kind(ref: WindowRef) WindowKind {
+                return std.meta.activeTag(ref.window);
+            }
+        };
+        /// The live state of a window, the case of its kind (`void` for a
+        /// kind without one): what the app core's `windowState` gives.
+        pub const WindowState = UnionOf(WindowKind, kind_names, kind_states);
+        pub fn WindowParamsOf(comptime kind: WindowKind) type {
+            return @FieldType(Window, @tagName(kind));
+        }
+        pub fn WindowStateOf(comptime kind: WindowKind) type {
+            return @FieldType(WindowState, @tagName(kind));
+        }
+        /// The kinds of windows `view` is shown in, as the checks follow
+        /// targets from each kind's `start`.
+        pub fn kindsOf(view: View) []const WindowKind {
+            switch (view) {
+                inline else => |v| return comptime blk: {
+                    const indices = machine.views[@backingInt(v)].kinds;
+                    var out: [indices.len]WindowKind = undefined;
+                    for (&out, indices) |*k, i| k.* = @fromBackingInt(i);
+                    const done = out;
+                    break :blk &done;
+                },
+            }
+        }
+        /// The kind of window `task` runs in, null for a task of the app.
+        pub fn kindOfTask(task: Task) ?WindowKind {
+            if (comptime d.tasks.len == 0) unreachable;
+            const k = machine.tasks[@backingInt(task)].window orelse return null;
+            return @fromBackingInt(k);
+        }
+        /// The kind of window `source` is on in, null for a source of the app.
+        pub fn kindOfSource(source: Source) ?WindowKind {
+            if (comptime d.sources.len == 0) unreachable;
+            const k = machine.sources[@backingInt(source)].window orelse return null;
+            return @fromBackingInt(k);
+        }
+        /// Is `action` one of the app's actions?
+        pub fn isApp(action: Action) bool {
+            for (machine.app) |info| if (info.def.action == @backingInt(action)) return true;
+            return false;
+        }
+        /// The type of the value at `path` of the live state of a window,
+        /// where a condition reads it: one in every kind it is read in.
+        pub fn WindowValue(comptime path: []const u8) type {
+            return window_value_types.get(path) orelse
+                @compileError("no kind of window has " ++ path ++ " in its state");
+        }
+        /// The value at `path` of `state`, the live state of a window of a kind
+        /// a condition reads it in, whose state has it.
+        pub fn windowValue(comptime path: []const u8, state: *const WindowState) WindowValue(path) {
+            switch (state.*) {
+                inline else => |*of_kind| if (comptime check.fieldAt(@TypeOf(of_kind.*), path) == null)
+                    unreachable
+                else
+                    return stateValue(path, of_kind),
+            }
+        }
+
+        /// The type of each value of a window's state a condition reads, by its path.
+        const window_value_types: check.NameTable(type) = blk: {
+            @setEvalBranchQuota(quota);
+            var out: check.NameTable(type) = .{};
+            const reads = check.windowReadsOf(d, &tables, check.places(&tables));
+            for (variables) |r| if (r.of == .window) {
+                const path = @tagName(r.name.?);
+                var kinds: u64 = 0;
+                for (reads) |read| if (read.problem == null and std.mem.eql(u8, read.path, path)) {
+                    kinds |= read.kinds;
+                };
+                if (check.windowFieldType(d, kinds, path)) |T| out.put(path, T);
+            };
+            break :blk out;
+        };
+
         /// Background tasks: a source starts one, or a driver with `start_task`.
         pub const Task = EnumOf(namesOf(d.tasks));
         /// Where the messages come from that arrive without being asked for.
@@ -451,7 +548,7 @@ pub fn Compiled(comptime d: def.Machine) type {
             @setEvalBranchQuota(quota);
             if (problem) |p| @compileError(p);
             var out: [action_names.len]usize = @splat(0);
-            var lists: []const []const def.Action = &.{d.global};
+            var lists: []const []const def.Action = &.{ d.global, d.app };
             for (d.views) |v| lists = lists ++ .{v.actions};
             for (lists) |list| for (list) |a| {
                 const i = action_index.get(@tagName(a.name)).?;
@@ -500,15 +597,22 @@ pub fn Compiled(comptime d: def.Machine) type {
                 const names = @typeInfo(W).@"enum".field_names;
                 var given: [names.len]bool = @splat(false);
                 var stands = false;
-                for (tables.views, 0..) |v, vi| for (v.accepts) |info| {
-                    const a = if (info.source) |s| d.views[s].actions[info.place] else d.global[info.place];
-                    const name = a.when orelse continue;
+                for (tables.views, 0..) |v, vi| for (v.accepts) |*info| {
+                    const owner = Owner.of(info);
+                    const name = actionDef(owner, info.place).when orelse continue;
                     if (@backingInt(conditions.conditionOf(name)) != ci) continue;
                     stands = true;
-                    const place: conditions.Place = if (info.source == null) .global else .own;
-                    const tried = conditions.trial(name, place, @fromBackingInt(vi));
+                    const view: ?View = if (owner == .app) null else @fromBackingInt(vi);
+                    const tried = conditions.trial(name, conditions.placeOf(owner), view);
                     for (&given, tried.given) |*all, here| all.* = all.* or here;
                 };
+                for (tables.app) |*info| {
+                    const name = d.app[info.place].when orelse continue;
+                    if (@backingInt(conditions.conditionOf(name)) != ci) continue;
+                    stands = true;
+                    const tried = conditions.trial(name, .app, null);
+                    for (&given, tried.given) |*all, here| all.* = all.* or here;
+                }
                 if (!stands) return at ++ ": it names its reasons, but no action's `when` names it, " ++
                     "so no action is withheld for one";
                 for (given, names) |g, why| if (!g) return at ++ ": it gives the reason " ++ why ++
@@ -559,6 +663,8 @@ pub fn Compiled(comptime d: def.Machine) type {
                 c = c.with(a.payload, "views." ++ @tagName(v.name) ++ ".actions." ++ @tagName(a.name) ++ ".payload");
             };
             for (d.global) |a| c = c.with(a.payload, "global.actions." ++ @tagName(a.name) ++ ".payload");
+            for (d.app) |a| c = c.with(a.payload, "app.actions." ++ @tagName(a.name) ++ ".payload");
+            for (d.windows) |k| c = c.with(k.params, "windows." ++ @tagName(k.name) ++ ".params");
             for (d.effects) |e| {
                 const at = "effects." ++ @tagName(e.name);
                 c = c.with(e.request, at ++ ".request");
@@ -574,20 +680,46 @@ pub fn Compiled(comptime d: def.Machine) type {
             break :blk c;
         };
 
-        /// The constant `params` of the action at `action` in `view`'s
-        /// actions, or in the global actions if `view` is null.
-        pub fn actionConstants(view: ?View, action: usize) Context {
+        /// Who declares an action a view accepts: the view, the machine's
+        /// global actions or the app's.
+        pub const Owner = union(enum) {
+            view: View,
+            global,
+            app,
+
+            /// The owner of `info`, an action a view accepts or the app's.
+            pub fn of(info: *const m.Accepted) Owner {
+                if (info.app) return .app;
+                if (info.source) |s| return .{ .view = @fromBackingInt(s) };
+                return .global;
+            }
+        };
+
+        /// The action at `place` among the actions of `owner`, as its author wrote it.
+        pub fn actionDef(comptime owner: Owner, comptime place: usize) def.Action {
+            return switch (owner) {
+                .view => |v| d.views[@backingInt(v)].actions[place],
+                .global => d.global[place],
+                .app => d.app[place],
+            };
+        }
+
+        /// The constant `params` of the action at `action` among the actions
+        /// of `owner`.
+        pub fn actionConstants(owner: Owner, action: usize) Context {
             @setEvalBranchQuota(quota);
-            if (view) |v| {
-                inline for (d.views, 0..) |dv, vi| if (@backingInt(v) == vi) {
+            switch (owner) {
+                .view => |v| inline for (d.views, 0..) |dv, vi| if (@backingInt(v) == vi) {
                     inline for (dv.actions, 0..) |a, ai| if (a.params) |c| {
                         if (ai == action) return comptime constantsOf(c);
                     };
-                };
-            } else {
-                inline for (d.global, 0..) |a, ai| if (a.params) |c| {
+                },
+                .global => inline for (d.global, 0..) |a, ai| if (a.params) |c| {
                     if (ai == action) return comptime constantsOf(c);
-                };
+                },
+                .app => inline for (d.app, 0..) |a, ai| if (a.params) |c| {
+                    if (ai == action) return comptime constantsOf(c);
+                },
             }
             return .{};
         }
@@ -780,6 +912,7 @@ pub fn Compiled(comptime d: def.Machine) type {
                 .payload => Payload,
                 .@"error" => ?ErrorInfo,
                 .projection => ?AnswerOf(projectionOf(r.name.?)),
+                .window => WindowValue(@tagName(r.name.?)),
             };
         }
 
@@ -812,42 +945,54 @@ pub fn Compiled(comptime d: def.Machine) type {
         /// `waysFrom` and `ways_taken` say which ways of a route a place
         /// takes, tried at compile time as `canHold` tries a condition.
         pub const conditions = struct {
-            /// The `when` of the action at `action` in `view`'s actions, or
-            /// in the global actions if `view` is null. `cx.params` is the
-            /// `ViewParams` of the top view, which is `view` for one of its
-            /// own actions.
-            pub fn when(view: ?View, action: usize, cx: anytype) bool {
-                return verdict(view, action, cx) == .yes;
+            /// The `when` of the action at `action` among the actions of
+            /// `owner`. `cx.params` is the `ViewParams` of the top view, which
+            /// is the owner for one of its own actions; an app action reads
+            /// the live state of the app alone.
+            pub fn when(owner: Owner, action: usize, cx: anytype) bool {
+                return verdict(owner, action, cx) == .yes;
             }
 
-            /// What the `when` of the action at `action` in `view`'s
-            /// actions, or in the global actions if `view` is null, says, as
-            /// `when` reads it: it holds, or it doesn't, with the reason of a
-            /// condition that names its reasons where it can hold.
-            pub fn verdict(view: ?View, action: usize, cx: anytype) Verdict {
+            /// What the `when` of the action at `action` among the actions of
+            /// `owner` says, as `when` reads it: it holds, or it doesn't, with
+            /// the reason of a condition that names its reasons where it can
+            /// hold.
+            pub fn verdict(owner: Owner, action: usize, cx: anytype) Verdict {
                 @setEvalBranchQuota(quota);
-                if (view) |v| {
-                    inline for (d.views, 0..) |dv, vi| if (@backingInt(v) == vi) {
+                switch (owner) {
+                    .view => |v| inline for (d.views, 0..) |dv, vi| if (@backingInt(v) == vi) {
                         inline for (dv.actions, 0..) |a, ai| if (a.when) |name| {
                             if (ai == action) return holds(name, .own, @as(View, @fromBackingInt(vi)), .{
                                 .state = cx.state,
                                 .params = paramsOf(@tagName(dv.name), cx.params),
                                 .answers = cx.answers,
+                                .window = cx.window,
                             });
                         };
-                    };
-                } else {
-                    inline for (d.global, 0..) |a, ai| if (a.when) |name| {
+                    },
+                    .global => inline for (d.global, 0..) |a, ai| if (a.when) |name| {
                         if (ai == action) switch (cx.view.?) {
                             inline else => |top| return holds(name, .global, top, .{
                                 .state = cx.state,
                                 .params = paramsOf(@tagName(top), cx.params),
                                 .all = cx.params,
                                 .answers = cx.answers,
+                                .window = cx.window,
                             }),
                         };
-                    };
+                    },
+                    .app => return appVerdict(action, cx),
                 }
+                return .yes;
+            }
+
+            /// What the `when` of the app's action at `action` says, from
+            /// `cx.state`, the live state of the app, which is all it reads.
+            pub fn appVerdict(action: usize, cx: anytype) Verdict {
+                @setEvalBranchQuota(quota);
+                inline for (d.app, 0..) |a, ai| if (a.when) |name| {
+                    if (ai == action) return holds(name, .app, null, .{ .state = cx.state });
+                };
                 return .yes;
             }
 
@@ -860,6 +1005,7 @@ pub fn Compiled(comptime d: def.Machine) type {
                         .state = cx.state,
                         .params = paramsOf(@tagName(dv.name), cx.params),
                         .answers = cx.answers,
+                        .window = cx.window,
                     }) == .yes;
                 };
                 return true;
@@ -906,33 +1052,35 @@ pub fn Compiled(comptime d: def.Machine) type {
                 }
             }
 
-            /// Can the `when` of the action at `place` in `source`'s actions,
-            /// or in the global actions if `source` is null, hold where
-            /// `view` accepts the action? Not if it reads a param `view`
-            /// doesn't hold, nor if it holds in `view` for no values of what
-            /// it reads beside the view, where those have few values each
-            /// (`valueCount`) and at most `tried_values` combinations. The
-            /// runtime never makes such an action available there, and the
-            /// simulator has no point for it.
-            pub fn canHold(comptime view: View, comptime source: ?View, comptime place: usize) bool {
-                const a = if (source) |s| d.views[@backingInt(s)].actions[place] else d.global[place];
-                const name = a.when orelse return true;
-                return comptime possible(name, if (source == null) .global else .own, view);
+            /// Can the `when` of the action at `place` among the actions of
+            /// `owner` hold where `view` accepts the action? Not if it reads a
+            /// param `view` doesn't hold, nor if it holds in `view` for no
+            /// values of what it reads beside the view, where those have few
+            /// values each (`valueCount`) and at most `tried_values`
+            /// combinations. The runtime never makes such an action available
+            /// there, and the simulator has no point for it.
+            pub fn canHold(comptime view: View, comptime owner: Owner, comptime place: usize) bool {
+                const name = actionDef(owner, place).when orelse return true;
+                return comptime possible(name, placeOf(owner), if (owner == .app) null else view);
             }
 
-            /// The reasons the `when` of the action at `place` in `source`'s
-            /// actions, or in the global actions if `source` is null, can
-            /// give where `view` accepts the action, in the order of its
-            /// enum: none for a condition that names no reasons or can't
-            /// hold there; those the values it is tried with give there
-            /// (`canHold`); and every one where it is not tried, as where
-            /// it reads a variable of many values.
-            pub fn reasonsIn(comptime view: View, comptime source: ?View, comptime place: usize) []const Reason {
+            /// Can the `when` of the app's action at `place` hold, offered with no window?
+            pub fn canHoldApp(comptime place: usize) bool {
+                const name = d.app[place].when orelse return true;
+                return comptime possible(name, .app, null);
+            }
+
+            /// The reasons the `when` of the action at `place` among the
+            /// actions of `owner` can give where `view` accepts the action, in
+            /// the order of its enum: none for a condition that names no
+            /// reasons or can't hold there; those the values it is tried with
+            /// give there (`canHold`); and every one where it is not tried, as
+            /// where it reads a variable of many values.
+            pub fn reasonsIn(comptime view: View, comptime owner: Owner, comptime place: usize) []const Reason {
                 comptime {
-                    const a = if (source) |s| d.views[@backingInt(s)].actions[place] else d.global[place];
-                    const name = a.when orelse return &.{};
+                    const name = actionDef(owner, place).when orelse return &.{};
                     const W = declOf(name).why orelse return &.{};
-                    const given = trial(name, if (source == null) .global else .own, view).given;
+                    const given = trial(name, placeOf(owner), if (owner == .app) null else view).given;
                     var out: []const Reason = &.{};
                     for (given, 0..) |g, i| if (g) {
                         out = out ++ .{@unionInit(Reason, @tagName(name), valueAt(W, i))};
@@ -954,8 +1102,18 @@ pub fn Compiled(comptime d: def.Machine) type {
             /// it, its own or a global one; null for an action without one,
             /// or one `view` doesn't accept.
             pub fn whenOf(comptime view: View, comptime action: Action) ?Condition {
-                for (machine.views[@backingInt(view)].accepts) |info| if (info.def.action == @backingInt(action)) {
-                    const a = if (info.source) |s| d.views[s].actions[info.place] else d.global[info.place];
+                for (machine.views[@backingInt(view)].accepts) |*info| if (info.def.action == @backingInt(action)) {
+                    const a = actionDef(Owner.of(info), info.place);
+                    return if (a.when) |name| conditionOf(name) else null;
+                };
+                return null;
+            }
+
+            /// The condition of the `when` of the app's `action`, null for an
+            /// action without one, or one that is not the app's.
+            pub fn appWhenOf(comptime action: Action) ?Condition {
+                for (machine.app) |info| if (info.def.action == @backingInt(action)) {
+                    const a = d.app[info.place];
                     return if (a.when) |name| conditionOf(name) else null;
                 };
                 return null;
@@ -1025,10 +1183,18 @@ pub fn Compiled(comptime d: def.Machine) type {
                 return @field(params, name);
             }
 
-            /// Where a condition stands: the `when` of a view's own action or
-            /// of a global one, a `requires`, a case of a route, the `when`
-            /// of a task or of a source.
-            const Place = enum { own, global, requires, route, task, source };
+            /// Where a condition stands: the `when` of a view's own action, of
+            /// a global one or of an app action, a `requires`, a case of a
+            /// route, the `when` of a task or of a source.
+            const Place = enum { own, global, app, requires, route, task, source };
+
+            fn placeOf(comptime owner: Owner) Place {
+                return switch (owner) {
+                    .view => .own,
+                    .global => .global,
+                    .app => .app,
+                };
+            }
 
             fn conditionOf(comptime name: def.Name) Condition {
                 return @field(Condition, @tagName(name));
@@ -1067,6 +1233,7 @@ pub fn Compiled(comptime d: def.Machine) type {
                             @typeInfo(@FieldType(held, param)) != .optional) break :blk A;
                         break :blk ?A;
                     },
+                    .window => WindowValue(@tagName(r.name.?)),
                 };
             }
 
@@ -1250,6 +1417,8 @@ pub fn Compiled(comptime d: def.Machine) type {
                     .context => args[i] = cx.context,
                     .payload => args[i] = cx.payload,
                     .@"error" => args[i] = cx.@"error",
+                    // The checks refuse it where no window is.
+                    .window => args[i] = windowValue(@tagName(r.name.?), cx.window.?.state()),
                 };
                 const said = @call(.auto, function(name), args);
                 if (comptime c.why == null) return if (said) .yes else .{ .no = null };
@@ -1335,9 +1504,10 @@ pub fn Compiled(comptime d: def.Machine) type {
             /// top, and the constants of the action fixed, but those its payload may set.
             pub fn actionArrival(comptime view: View, comptime k: usize) Arrival {
                 comptime {
-                    const info = tables.views[@backingInt(view)].accepts[k];
-                    const a = if (info.source) |s| d.views[s].actions[info.place] else d.global[info.place];
-                    return fix(.{ .view = view }, a.params, a.payload);
+                    const info = &tables.views[@backingInt(view)].accepts[k];
+                    const a = actionDef(Owner.of(info), info.place);
+                    // An app action acts in no window: no view is on top where it goes.
+                    return fix(if (info.app) .{} else .{ .view = view }, a.params, a.payload);
                 }
             }
 
@@ -1350,15 +1520,21 @@ pub fn Compiled(comptime d: def.Machine) type {
                 @setEvalBranchQuota(quota);
                 var flags: [way_count]bool = @splat(false);
                 var general: []const m.Target = &.{tables.start};
+                for (tables.windows) |kind| general = general ++ .{kind.start};
                 for (tables.operations) |o| {
                     general = general ++ .{o.then};
                     for (o.errors) |e| general = general ++ .{e.target};
                 }
                 for (tables.errors) |e| general = general ++ .{e.target};
-                for (tables.views, 0..) |v, vi| for (v.accepts, 0..) |info, k| {
+                for (tables.app) |*info| {
                     if (info.def.then) |then| general = general ++ .{then};
-                    const source: ?View = if (info.source) |s| @fromBackingInt(s) else null;
-                    if (!canHold(@fromBackingInt(vi), source, info.place)) continue;
+                    if (!canHoldApp(info.place)) continue;
+                    const a = d.app[info.place];
+                    for (waysFrom(info.def.do, fix(.{}, a.params, a.payload))) |w| flags[wayIndex(w)] = true;
+                }
+                for (tables.views, 0..) |v, vi| for (v.accepts, 0..) |*info, k| {
+                    if (info.def.then) |then| general = general ++ .{then};
+                    if (!canHold(@fromBackingInt(vi), Owner.of(info), info.place)) continue;
                     for (waysFrom(info.def.do, actionArrival(@fromBackingInt(vi), k))) |w| flags[wayIndex(w)] = true;
                 };
                 for (general) |to| for (waysFrom(to, .{})) |w| {
@@ -1399,6 +1575,12 @@ pub fn Compiled(comptime d: def.Machine) type {
             fn walk(comptime to: m.Target, comptime from: Arrival, comptime path: []const usize) []const Way {
                 switch (to) {
                     .replace => |inner| return walk(inner.*, popped(from), path),
+                    // In the window it opens, whose top view is any.
+                    .open_at => |o| {
+                        var in_window = from;
+                        in_window.view = null;
+                        return walk(o.target.*, in_window, path);
+                    },
                     .route => |ri| {
                         if (std.mem.indexOfScalar(usize, path, ri) != null) return everyWay(to, &.{});
                         const route: Route = @fromBackingInt(ri);
@@ -1421,6 +1603,7 @@ pub fn Compiled(comptime d: def.Machine) type {
             fn everyWay(comptime to: m.Target, comptime seen: []const usize) []const Way {
                 switch (to) {
                     .replace => |inner| return everyWay(inner.*, seen),
+                    .open_at => |o| return everyWay(o.target.*, seen),
                     .route => |ri| {
                         if (std.mem.indexOfScalar(usize, seen, ri) != null) return &.{};
                         const route: Route = @fromBackingInt(ri);
@@ -1580,7 +1763,7 @@ pub fn Compiled(comptime d: def.Machine) type {
 
         const action_names: []const []const u8 = blk: {
             @setEvalBranchQuota(quota);
-            var lists: []const []const def.Action = &.{d.global};
+            var lists: []const []const def.Action = &.{ d.global, d.app };
             for (d.views) |v| lists = lists ++ .{v.actions};
             var total = 0;
             for (lists) |list| total += list.len;
@@ -1618,7 +1801,7 @@ pub fn Compiled(comptime d: def.Machine) type {
         const variable_names: []const []const u8 = blk: {
             var out: [variables.len][]const u8 = undefined;
             for (&out, variables) |*name, r| name.* = switch (r.of) {
-                .state, .param, .projection => @tagName(r.of) ++ "." ++ @tagName(r.name.?),
+                .state, .param, .projection, .window => @tagName(r.of) ++ "." ++ @tagName(r.name.?),
                 else => @tagName(r.of),
             };
             const done = out;
@@ -1626,6 +1809,10 @@ pub fn Compiled(comptime d: def.Machine) type {
         };
 
         const effect_names = namesOf(d.effects);
+
+        const kind_names: []const []const u8 = if (d.windows.len == 0) &.{"main"} else namesOf(d.windows);
+        const kind_params: []const type = if (d.windows.len == 0) &.{void} else fieldTypes("params", d.windows);
+        const kind_states: []const type = if (d.windows.len == 0) &.{void} else fieldTypes("state", d.windows);
 
         const turn_names: []const []const u8 = blk: {
             var out: [d.turns.len][]const u8 = undefined;
@@ -1642,6 +1829,7 @@ pub fn Compiled(comptime d: def.Machine) type {
                 out = with(out, a.payload);
             };
             for (d.global) |a| out = with(out, a.payload);
+            for (d.app) |a| out = with(out, a.payload);
             break :blk out;
         };
 
@@ -1660,9 +1848,13 @@ pub fn Compiled(comptime d: def.Machine) type {
         };
 
         /// The structs whose fields a `Context` holds: the params of the
-        /// views and the operations, then the payload types.
+        /// kinds of windows, the views and the operations, then the payload
+        /// types.
         const context_sources: []const type = blk: {
             var out: []const type = &.{};
+            for (d.windows) |k| if (k.params) |P| {
+                out = out ++ .{P};
+            };
             for (d.views) |v| if (v.params) |P| {
                 out = out ++ .{P};
             };
@@ -1759,6 +1951,7 @@ pub fn Compiled(comptime d: def.Machine) type {
                 .operation = indexOf(namesOf(d.operations), @tagName(t.op)) orelse
                     @compileError("tasks." ++ @tagName(t.name) ++ ": \"" ++ @tagName(t.op) ++ "\" is not an operation"),
                 .while_running = t.while_running,
+                .window = kindOfPart(t.window),
             };
             var effects: [d.effects.len]m.Effect = undefined;
             for (&effects, d.effects) |*out, e| out.* = .{
@@ -1774,16 +1967,27 @@ pub fn Compiled(comptime d: def.Machine) type {
                 .starts = indicesOf(namesOf(d.tasks), s.starts),
                 .requested = s.request != null,
                 .runs = s.runs,
+                .window = kindOfPart(s.window),
             };
+            // A machine that names no windows starts its one window at its `start`.
+            var kinds: [kind_names.len]m.WindowKind = undefined;
+            if (d.windows.len == 0) {
+                kinds[0] = .{ .name = "main", .start = target(d.start, "start") };
+            } else for (&kinds, d.windows) |*out, k| {
+                const at = "windows." ++ @tagName(k.name) ++ ".start";
+                out.* = .{ .name = @tagName(k.name), .start = target(k.start, at) };
+            }
             const done_routes = routes;
             const done_operations = operations;
             const done_effects = effects;
             const done_tasks = tasks;
             const done_sources = sources;
+            const done_kinds = kinds;
             // What a view accepts is found on the tables without it.
             const base_views = views;
             const base: m.Tables = .{
-                .start = target(d.start, "start"),
+                .start = if (d.windows.len == 0) .{ .open = 0 } else target(d.start, "start"),
+                .windows = &done_kinds,
                 .errors = errorRoutes(d.errors, "errors"),
                 .views = &base_views,
                 .routes = &done_routes,
@@ -1792,32 +1996,77 @@ pub fn Compiled(comptime d: def.Machine) type {
                 .tasks = &done_tasks,
                 .sources = &done_sources,
                 .global = actionsOf(d.global, "global"),
+                .app = &.{},
             };
+            const app_actions = actionsOf(d.app, "app");
+            var app: [app_actions.len]m.Accepted = undefined;
+            for (&app, app_actions, 0..) |*out, *a, i| {
+                out.* = accepted(&base, a, null, i);
+                out.app = true;
+            }
             var global: [base.global.len]m.Accepted = undefined;
             for (&global, base.global, 0..) |*out, *g, i| out.* = accepted(&base, g, null, i);
-            // A global action that quits is taken on every view, one that takes no other global
-            // action too.
+            // The global actions that quit and close are taken on every view, one that takes no
+            // other global action too; the app's on every view, where no action of its own or
+            // global one it takes has the name.
             for (&views, 0..) |*v, vi| {
                 var accepts: []const m.Accepted = &.{};
                 for (global) |g| {
-                    if (!v.global and g.def.do != .quit) continue;
+                    if (!takesGlobal(v.*, g.def.*)) continue;
                     const own = for (v.actions, 0..) |*a, ai| {
                         if (a.action == g.def.action) break accepted(&base, a, vi, ai);
                     } else g;
                     accepts = accepts ++ .{own};
                 }
+                for (app) |a| {
+                    const named = for (accepts) |taken| {
+                        if (taken.def.action == a.def.action) break true;
+                    } else for (v.actions) |own| {
+                        if (own.action == a.def.action) break true;
+                    } else false;
+                    if (!named) accepts = accepts ++ .{a};
+                }
                 for (v.actions, 0..) |*a, ai| {
                     const replaced = for (global) |g| {
-                        if (g.def.action == a.action and (v.global or g.def.do == .quit)) break true;
+                        if (g.def.action == a.action and takesGlobal(v.*, g.def.*)) break true;
                     } else false;
                     if (!replaced) accepts = accepts ++ .{accepted(&base, a, vi, ai)};
                 }
                 v.accepts = accepts;
             }
+            const done_app = app;
+            var with_accepts = base;
+            with_accepts.app = &done_app;
+            const accepting = views;
+            with_accepts.views = &accepting;
+            // The kinds each view is shown in, found on the tables with what each view accepts.
+            const reached = check.places(&with_accepts);
+            for (&views, 0..) |*v, vi| {
+                var shown_in: []const m.Index = &.{};
+                for (0..kinds.len) |k| if (reached[vi].has(k)) {
+                    shown_in = shown_in ++ .{k};
+                };
+                v.kinds = shown_in;
+            }
             const done_views = views;
-            var done = base;
+            var done = with_accepts;
             done.views = &done_views;
             return done;
+        }
+
+        /// Does `view` take the global action `g`? Every view takes the one that quits and the
+        /// one that closes; a view with `global` takes every one.
+        fn takesGlobal(comptime view: m.View, comptime g: m.Action) bool {
+            return view.global or g.do == .quit or g.do == .close;
+        }
+
+        /// The kind of window a task or a source names, `main` for every one of a machine that
+        /// names no windows, null for one of the app.
+        fn kindOfPart(comptime name: ?def.Name) ?m.Index {
+            if (d.windows.len == 0) return 0;
+            const n = name orelse return null;
+            // check.zig refuses a kind the machine doesn't name.
+            return indexOf(kind_names, @tagName(n)) orelse 0;
         }
 
         fn accepted(
@@ -1885,10 +2134,24 @@ pub fn Compiled(comptime d: def.Machine) type {
                 .home => return .home,
                 .stay => return .stay,
                 .quit => return .quit,
+                .close => return .close,
+                .open => return .{ .open = kindIndex(t.name.?, at) },
+                .open_each => return .{ .open_each = kindIndex(t.name.?, at) },
+                .reopen => return .{ .reopen = kindIndex(t.name.?, at) },
+                .open_at => {
+                    const inner = target(t.at.?.*, at);
+                    return .{ .open_at = .{ .kind = kindIndex(t.name.?, at), .target = &inner } };
+                },
                 .name => node_index.get(@tagName(t.name.?)) orelse
                     @compileError(at ++ ": \"" ++ @tagName(t.name.?) ++ "\" is not a view, a route or an operation"),
             };
             return if (t.replaces) .{ .replace = &named } else named;
+        }
+
+        /// The place of the kind of window `name` among the kinds.
+        fn kindIndex(comptime name: def.Name, comptime at: []const u8) m.Index {
+            return indexOf(kind_names, @tagName(name)) orelse
+                @compileError(at ++ ": \"" ++ @tagName(name) ++ "\" is not a kind of window of the machine");
         }
 
         /// The node of each name of a view, a route and an operation, put in that order: what a

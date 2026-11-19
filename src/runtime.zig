@@ -15,12 +15,20 @@
 //! receives, with its data, and what it led to (`message_log.zig` writes them
 //! and replays them).
 //!
+//! A machine has windows, each of a kind it names, with a stack of views,
+//! an error, a form and a slot of blocking and detached calls of its own;
+//! the app has a slot too, for the calls made in no window. Messages name
+//! the window they are for by its id, null for the app, and one `shown`
+//! event holds every open window. A machine that names no windows has one,
+//! of the kind `main`, which the start opens and nothing closes: `One` is
+//! its event as a driver of that window reads it.
+//!
 //! After each message the runtime turns the runs of the sources on and off:
-//! while a view is open, a source whose condition holds is on once per
-//! request the app core's `sources` gives, once without a type of request,
-//! each request a run with an id of its own. A message of a source names its
-//! run, and one of a run that is off, or of a kind or a task its source
-//! doesn't name, is refused.
+//! a source of the app, and one of a kind in each window of it with a view
+//! open, whose condition holds is on once per request the app core's
+//! `sources` gives, once without a type of request, each request a run with
+//! an id of its own. A message of a source names its run, and one of a run
+//! that is off, or of a kind or a task its source doesn't name, is refused.
 //!
 //! The runtime has no time, and a message carries none: what an app core
 //! knows of the time is in its model, posted by a source as any fact from
@@ -99,6 +107,10 @@ pub const Failed = struct {
         no_error_route = 3,
     };
 };
+
+/// The id of the first window opened: in a machine that names no windows,
+/// that of its one window of the kind `main`, which the start opens.
+pub const main_window: u64 = 1;
 
 /// `Failed` by a name that `Runtime(M).Failed` doesn't hide.
 const MachineFailed = Failed;
@@ -208,6 +220,8 @@ pub fn Runtime(comptime M: type) type {
         /// that of the view it was sent in, for an action that needs a valid
         /// form; only the first operation the action runs has it. `id` is
         /// the id of the call, which each of its effects is resolved under.
+        /// `window` is the window it was made in, as it was then, null for a
+        /// call made in no window: of the start, an app action or an app task.
         pub const OpCall = struct {
             op: M.Operation,
             action: ?M.Action,
@@ -219,6 +233,7 @@ pub fn Runtime(comptime M: type) type {
             task: ?M.Task = null,
             mode: m.Mode,
             id: u64,
+            window: ?M.WindowRef = null,
         };
 
         /// The call of the operation `op` as a hook of the app core gets it:
@@ -246,6 +261,7 @@ pub fn Runtime(comptime M: type) type {
                 task: ?M.Task,
                 mode: m.Mode,
                 id: u64,
+                window: ?M.WindowRef,
                 request: ?M.OpRequestOf(op),
                 subject: ?M.Subject,
                 step: ?M.StepOf(op),
@@ -274,6 +290,7 @@ pub fn Runtime(comptime M: type) type {
                 task: ?M.Task,
                 mode: m.Mode,
                 id: u64,
+                window: ?M.WindowRef,
                 request: M.OpRequestOf(op),
                 subject: ?M.Subject,
                 step: ?M.StepOf(op),
@@ -367,6 +384,8 @@ pub fn Runtime(comptime M: type) type {
             id: u64,
             op: M.Operation,
             mode: m.Mode,
+            /// The id of the window it was made in, null for no window.
+            window: ?u64,
             /// The background task it belongs to, if any.
             task: ?M.Task,
             cancellable: bool,
@@ -402,6 +421,8 @@ pub fn Runtime(comptime M: type) type {
             source: M.Source,
             /// The case of `source`: `void` for a source without a type of request.
             request: M.SourceRequest,
+            /// The id of the window it is on in, null for a source of the app.
+            window: ?u64 = null,
         };
 
         /// A run the runtime turned on or off, as `takeSources` hands it out.
@@ -421,6 +442,7 @@ pub fn Runtime(comptime M: type) type {
             id: u64,
             op: M.Operation,
             mode: m.Mode,
+            window: ?u64,
             task: ?M.Task,
             cancellable: bool,
             cancelling: bool,
@@ -574,67 +596,203 @@ pub fn Runtime(comptime M: type) type {
             why: []const u8,
         };
 
-        /// A view opened or closed, was shown again, or the data of an open
-        /// view changed. `stack` is the open views, the bottom one first and
-        /// the top one last, never empty: render each from its entry, and
-        /// enable exactly `actions`, those of the top view and the global
-        /// ones. `withheld` are the actions of the top view not offered for a
-        /// reason of their condition, each with its words; no action is in
-        /// both. An action whose condition names no reasons or can't hold in
-        /// the view, one a call keeps out and a submit whose form is not
-        /// valid are in neither. `running` lists the calls in flight, each
-        /// with its progress and what it is doing, the same for every view;
-        /// `blocking` finds the one the machine waits for. `revision` changes
-        /// whenever the view stack changes; the shell passes it back with
-        /// `send`, `edit` and `slice`. `error` is the runtime's, not a copy.
-        /// `form` is the form of the top view, if it has one. `quitting`
-        /// says that a quit waits for the calls of `running` to end: no
-        /// action is offered, and none of them can be cancelled.
-        pub const Shown = struct {
+        /// An open window as a `Shown` event has it: its id, its kind and
+        /// its params, and what it shows. `stack` is its open views, the
+        /// bottom one first and the top one last, empty while a blocking call
+        /// of its own runs before its first view: render each from its entry,
+        /// and enable exactly `actions`, those of the top view, the global
+        /// ones and the app's; with no view open, the action that closes and
+        /// the app's. `withheld` are the actions of the top view not offered
+        /// for a reason of their condition, each with its words; no action is
+        /// in both. An action whose condition names no reasons or can't hold
+        /// in the view, one a call keeps out and a submit whose form is not
+        /// valid are in neither. `revision` changes whenever its view stack
+        /// changes; the shell passes it back with `send`, `edit` and `slice`.
+        /// `error` is the runtime's, not a copy. `form` is the form of the top
+        /// view, if it has one. `closing` says that a close waits for its
+        /// calls to end: it offers no action. `front` counts the windows the
+        /// app opened or brought to the front up to its last time: a shell
+        /// brings forward, in the order of their numbers, the windows whose
+        /// number grew since it drew them.
+        pub const OpenWindow = struct {
+            id: u64,
+            kind: M.WindowKind,
+            params: M.Window,
             stack: []const OpenView,
             @"error": ?ErrorInfo,
             form: ?Form,
             actions: []const M.Action,
             withheld: []const Withheld,
-            running: []const Entry,
             revision: u64,
-            quitting: bool,
+            closing: bool,
+            front: u64,
 
-            /// The top view: the last entry of `stack`, which takes the input.
-            pub fn top(shown: *const Shown) *const OpenView {
-                return &shown.stack[shown.stack.len - 1];
+            /// The window as a hook is handed it: its id and its params.
+            pub fn ref(open: *const OpenWindow) M.WindowRef {
+                return .{ .id = open.id, .window = open.params };
+            }
+
+            /// The top view: the last entry of `stack`, which takes the
+            /// input, null while no view is open.
+            pub fn top(open: *const OpenWindow) ?*const OpenView {
+                if (open.stack.len == 0) return null;
+                return &open.stack[open.stack.len - 1];
             }
 
             /// The entry of `view`, wherever it is in the stack: the one
             /// nearest the top if it is open more than once.
-            pub fn find(shown: *const Shown, view: M.View) ?*const OpenView {
-                var i = shown.stack.len;
-                while (i > 0) {
-                    i -= 1;
-                    if (shown.stack[i].view == view) return &shown.stack[i];
-                }
-                return null;
+            pub fn find(open: *const OpenWindow, view: M.View) ?*const OpenView {
+                return findIn(open.stack, view);
             }
 
             /// The view model of `view`, wherever it is in the stack, as
             /// `find` finds its entry.
-            pub fn modelOf(shown: *const Shown, comptime view: M.View) ?M.ViewModelOf(view) {
-                return (shown.find(view) orelse return null).modelOf(view);
+            pub fn modelOf(open: *const OpenWindow, comptime view: M.View) ?M.ViewModelOf(view) {
+                return (open.find(view) orelse return null).modelOf(view);
             }
 
             /// The params of `view`, wherever it is in the stack, as `find`
             /// finds its entry.
-            pub fn paramsOf(shown: *const Shown, comptime view: M.View) ?M.ViewParamsOf(view) {
-                return (shown.find(view) orelse return null).paramsOf(view);
+            pub fn paramsOf(open: *const OpenWindow, comptime view: M.View) ?M.ViewParamsOf(view) {
+                return (open.find(view) orelse return null).paramsOf(view);
+            }
+        };
+
+        /// The windows are as a message left them: one opened, closed or was
+        /// brought to the front, a view opened or closed, was shown again, or
+        /// the data of an open view changed. `windows` is every open window,
+        /// in the order they opened, none at all a normal state.
+        /// `app_actions` are the app's actions offered with no window.
+        /// `running` lists the calls in flight, each with its window, its
+        /// progress and what it is doing; `blocking` finds the one a window
+        /// waits for. `quitting` says that a quit waits for the calls of
+        /// `running` to end: no action is offered, and none of them can be
+        /// cancelled. A shell draws every window from it, makes those it
+        /// doesn't have and closes those it has that it doesn't list.
+        pub const Shown = struct {
+            windows: []const OpenWindow,
+            app_actions: []const M.Action,
+            running: []const Entry,
+            quitting: bool,
+
+            /// The open window `id`, if it is open.
+            pub fn window(shown: *const Shown, id: u64) ?*const OpenWindow {
+                for (shown.windows) |*w| if (w.id == id) return w;
+                return null;
             }
 
-            /// The blocking call the machine waits for, if any: the entry
-            /// of `running` whose mode is blocking.
-            pub fn blocking(shown: *const Shown) ?*const Entry {
-                for (shown.running) |*r| if (r.mode == .blocking) return r;
+            /// The blocking call the window `id` waits for, or the app for
+            /// null, if any: the entry of `running` of that window whose mode
+            /// is blocking.
+            pub fn blocking(shown: *const Shown, id: ?u64) ?*const Entry {
+                for (shown.running) |*r| if (r.mode == .blocking and r.window == id) return r;
                 return null;
             }
         };
+
+        /// The entry of `view` in `stack`: the one nearest the top if it is
+        /// open more than once.
+        fn findIn(stack: []const OpenView, view: M.View) ?*const OpenView {
+            var i = stack.len;
+            while (i > 0) {
+                i -= 1;
+                if (stack[i].view == view) return &stack[i];
+            }
+            return null;
+        }
+
+        /// The event of a machine of one kind, which names no windows, as a
+        /// driver of its one window reads it: its window's stack, error,
+        /// form, actions and revision as the shown event, and `waiting`
+        /// where the window has no view while a blocking call runs, as at a
+        /// start that waits. The host, the C ABI and the simulator hand it
+        /// on. `window` is the id of the one window: the start opens it,
+        /// and it never closes.
+        pub const One = struct {
+            pub const window: u64 = main_window;
+
+            /// The one window as a shown event of one window has it. `stack`
+            /// is never empty, and `running` is every call in flight, each
+            /// with its window, the same for every view; `blocking` finds the
+            /// one the machine waits for.
+            pub const Shown = struct {
+                stack: []const OpenView,
+                @"error": ?ErrorInfo,
+                form: ?Form,
+                actions: []const M.Action,
+                withheld: []const Withheld,
+                running: []const Entry,
+                revision: u64,
+                quitting: bool,
+
+                /// The top view: the last entry of `stack`, which takes the input.
+                pub fn top(shown: *const One.Shown) *const OpenView {
+                    return &shown.stack[shown.stack.len - 1];
+                }
+
+                /// The entry of `view`, wherever it is in the stack: the one
+                /// nearest the top if it is open more than once.
+                pub fn find(shown: *const One.Shown, view: M.View) ?*const OpenView {
+                    return findIn(shown.stack, view);
+                }
+
+                /// The view model of `view`, wherever it is in the stack, as
+                /// `find` finds its entry.
+                pub fn modelOf(shown: *const One.Shown, comptime view: M.View) ?M.ViewModelOf(view) {
+                    return (shown.find(view) orelse return null).modelOf(view);
+                }
+
+                /// The params of `view`, wherever it is in the stack, as `find`
+                /// finds its entry.
+                pub fn paramsOf(shown: *const One.Shown, comptime view: M.View) ?M.ViewParamsOf(view) {
+                    return (shown.find(view) orelse return null).paramsOf(view);
+                }
+
+                /// The blocking call the machine waits for, if any: the entry
+                /// of `running` whose mode is blocking.
+                pub fn blocking(shown: *const One.Shown) ?*const Entry {
+                    for (shown.running) |*r| if (r.mode == .blocking) return r;
+                    return null;
+                }
+            };
+
+            pub const Event = union(enum) {
+                shown: *const One.Shown,
+                /// The machine waits for a blocking call and no view is open
+                /// yet, as it can at `start`. There is nothing to show.
+                waiting,
+                rejected: Rejected,
+                finished,
+                failed: MachineFailed,
+            };
+        };
+
+        /// `ev` as a driver of the one window of a machine of one kind reads
+        /// it (`One`), valid as long as `ev`.
+        pub fn oneEvent(rt: *Self, ev: Event) One.Event {
+            if (comptime M.names_windows) @compileError("a machine that names its windows has no one window");
+            return switch (ev) {
+                .rejected => |r| .{ .rejected = r },
+                .finished => .finished,
+                .failed => |f| .{ .failed = f },
+                .shown => |s| {
+                    const w = s.window(main_window).?;
+                    if (w.stack.len == 0) return .waiting;
+                    const out = must(rt.shown_arena.allocator().create(One.Shown));
+                    out.* = .{
+                        .stack = w.stack,
+                        .@"error" = w.@"error",
+                        .form = w.form,
+                        .actions = w.actions,
+                        .withheld = w.withheld,
+                        .running = s.running,
+                        .revision = w.revision,
+                        .quitting = s.quitting,
+                    };
+                    return .{ .shown = out };
+                },
+            };
+        }
 
         /// A message was refused and nothing ran. `detail` says more about
         /// the reason, for logs; it is not for comparing.
@@ -666,9 +824,6 @@ pub fn Runtime(comptime M: type) type {
 
         pub const Event = union(enum) {
             shown: *const Shown,
-            /// The machine waits for a blocking call and no view is open
-            /// yet, as it can at `start`. There is nothing to show.
-            waiting,
             rejected: Rejected,
             finished,
             failed: Self.Failed,
@@ -689,24 +844,36 @@ pub fn Runtime(comptime M: type) type {
             /// implementation as `*const anyopaque`.
             pub const VTable = struct {
                 state: *const fn (Allocator, *const anyopaque, []const Running) State,
+                windowState: *const fn (Allocator, *const anyopaque, M.WindowRef, []const Running) M.WindowState,
+                opens: *const fn (Allocator, *const anyopaque, M.WindowKind) []const M.Window,
                 prepare: *const fn (Allocator, *const anyopaque, *const OpCall) Made,
                 subject: *const fn (Allocator, *const anyopaque, *const OpCall, M.OpRequest) M.Subject,
                 step: *const fn (Allocator, *anyopaque, *Box, ?Ending) Asked,
                 applyError: *const fn (*anyopaque, *const OpCall, ?*const Box, OpError) void,
                 onProgress: *const fn (*anyopaque, *const Box, M.Progress) void,
-                viewModel: *const fn (Allocator, *const anyopaque, Frame, []const Running) M.ViewModel,
+                viewModel: *const fn (Allocator, *const anyopaque, M.WindowRef, Frame, []const Running) M.ViewModel,
                 doing: *const fn (Allocator, *const anyopaque, *const Box) []const u8,
-                whyNot: *const fn (Allocator, *const anyopaque, M.Reason, M.Action) []const u8,
-                slice: *const fn (Allocator, *const anyopaque, Frame, M.List, usize, usize) ?[]const M.Item,
-                edit: *const fn (*anyopaque, M.Fields) void,
-                onRefused: *const fn (*anyopaque, M.Form) void,
-                validate: *const fn (Allocator, *const anyopaque, M.Form) CheckedForm,
-                onOpen: *const fn (*anyopaque, Frame) void,
-                onClose: *const fn (*anyopaque, Frame) void,
-                onExternal: *const fn (*anyopaque, M.Notification) void,
-                sources: *const fn (Allocator, *const anyopaque, M.Source) []const M.SourceRequest,
-                onSourceEnded: *const fn (*anyopaque, M.SourceRequest, ?OpError) void,
-                project: *const fn (Allocator, *const anyopaque, M.Argument, []const Running) M.Answer,
+                whyNot: *const fn (Allocator, *const anyopaque, M.WindowRef, M.Reason, M.Action) []const u8,
+                slice: *const fn (
+                    Allocator,
+                    *const anyopaque,
+                    M.WindowRef,
+                    Frame,
+                    M.List,
+                    usize,
+                    usize,
+                ) ?[]const M.Item,
+                edit: *const fn (*anyopaque, M.WindowRef, M.Fields) void,
+                onRefused: *const fn (*anyopaque, M.WindowRef, M.Form) void,
+                validate: *const fn (Allocator, *const anyopaque, M.WindowRef, M.Form) CheckedForm,
+                onOpen: *const fn (*anyopaque, M.WindowRef, Frame) void,
+                onClose: *const fn (*anyopaque, M.WindowRef, Frame) void,
+                onOpenWindow: *const fn (*anyopaque, M.WindowRef) void,
+                onCloseWindow: *const fn (*anyopaque, M.WindowRef) void,
+                onExternal: *const fn (*anyopaque, ?M.WindowRef, M.Notification) void,
+                sources: *const fn (Allocator, *const anyopaque, ?M.WindowRef, M.Source) []const M.SourceRequest,
+                onSourceEnded: *const fn (*anyopaque, ?M.WindowRef, M.SourceRequest, ?OpError) void,
+                project: *const fn (Allocator, *const anyopaque, M.WindowRef, M.Argument, []const Running) M.Answer,
             };
 
             /// Wraps a pointer to an implementation. Each hook that is about
@@ -720,13 +887,23 @@ pub fn Runtime(comptime M: type) type {
             /// `M.ItemOf(list)`, `M.FieldsOf(form)` and `M.NotificationOf(kind)`,
             /// each `void` for one without a type. `running` are the calls
             /// in flight, as data with the latest progress of each; what each is doing is the
-            /// event's. The reading hooks, `state`, `prepare`, `viewModel`, `validate`, `doing`,
-            /// `whyNot`, `slice`, `subject`, `sources` and `project`, are called on a `*const` implementation
-            /// and take `*const T`
-            /// or `T`: `of` refuses one that takes a pointer it can write through. What one
-            /// allocates comes from its arena. The other hooks take `*T` and change the model.
+            /// event's. A hook is handed the window it is about, `window: M.WindowRef`, its id
+            /// and its params, or none: a call has `call.window`, null for one made in no
+            /// window. The app core keeps what is a window's by its id. The reading hooks,
+            /// `state`, `windowState`, `opens`, `prepare`, `viewModel`, `validate`, `doing`,
+            /// `whyNot`, `slice`, `subject`, `sources` and `project`, are called on a `*const`
+            /// implementation and take `*const T` or `T`: `of` refuses one that takes a pointer it
+            /// can write through. What one allocates comes from its arena. The other hooks take
+            /// `*T` and change the model.
             /// The implementation declares:
-            /// - `state(arena, running) State`: the live state the conditions read.
+            /// - `state(arena, running) State`: the live state of the app, which the conditions read.
+            /// - `windowState(arena, comptime kind, window, running) M.WindowStateOf(kind)`: the
+            ///   live state of a window of a kind with a `state`, which a condition reads with
+            ///   `.window`, built once per message for each window a condition reads it in. It
+            ///   may be left out if no kind has a state.
+            /// - `opens(arena, comptime kind) []const M.WindowParamsOf(kind)`: the params of the
+            ///   windows `.openEach(kind)` opens, in their order. It may be left out if no target
+            ///   is an `.openEach`.
             /// - `prepare(arena, comptime op, call: Call(op)) Prepared(op)`: the request of a
             ///   call, made once from the model, or the error that fails it at once. It changes
             ///   nothing: what a call changes when it starts, its first `step` changes. It may be
@@ -743,29 +920,32 @@ pub fn Runtime(comptime M: type) type {
             /// - `subject(arena, comptime op, call: Call(op)) M.Subject`: what the call acts on,
             ///   asked for an operation with a subject once `call.request` is made. It may be
             ///   left out if there is none.
-            /// - `viewModel(arena, comptime view, params, running) M.ViewModelOf(view)`: what the
-            ///   shell renders of an open view, asked for each open view, with its own params,
-            ///   whenever a `Shown` event is built. It may be left out if no view has a view
-            ///   model type.
-            /// - `validate(arena, comptime form) Checked(form)`: the fields of the form as the
-            ///   app core holds them, with an error and a hint per field and the fields that are
-            ///   quiet, not valid with nothing to show yet. It may be left out if the machine has
-            ///   no forms.
-            /// - `sources(arena, comptime source) M.SourceRequestsOf(source)`: the requests of a
-            ///   source whose condition holds, asked after each message for a source with a type
-            ///   of request: each is a run of it. A source of one run answers `?R`, a request or
-            ///   none, and one of many `[]const R`, where a request given twice is one run. It may
-            ///   be left out if no source has a type of request.
-            /// - `whyNot(arena, comptime condition, reason: M.ReasonOf(condition), action: M.Action)
-            ///   []const u8`: the reason an action of the top view is withheld for, in the app's
-            ///   words for that action, asked once for each entry of `withheld` when a `shown`
-            ///   event is built. It switches over the reasons of the condition, so a reason with
-            ///   no words doesn't compile. It may be left out if no condition names its reasons.
-            /// - `project(arena, comptime projection, argument: M.ArgumentOf(projection), running)
-            ///   M.AnswerOf(projection)`: the answer of a projection of the model for an argument,
-            ///   asked when a condition first reads it while the live state stands, and kept as
-            ///   long as the live state is. It switches over the projections, so one without an
-            ///   answer doesn't compile. It may be left out if the machine declares none.
+            /// - `viewModel(arena, comptime view, window, params, running) M.ViewModelOf(view)`:
+            ///   what the shell renders of an open view, asked for each open view of each window,
+            ///   with its own params, whenever a `Shown` event is built. It may be left out if no
+            ///   view has a view model type.
+            /// - `validate(arena, comptime form, window) Checked(form)`: the fields of the form of
+            ///   the window as the app core holds them, with an error and a hint per field and the
+            ///   fields that are quiet, not valid with nothing to show yet. It may be left out if
+            ///   the machine has no forms.
+            /// - `sources(arena, comptime source, window: ?M.WindowRef) M.SourceRequestsOf(source)`:
+            ///   the requests of a source whose condition holds, asked after each message for a
+            ///   source with a type of request, per window for a source of a kind and with none
+            ///   for one of the app: each is a run of it. A source of one run answers `?R`, a
+            ///   request or none, and one of many `[]const R`, where a request given twice is one
+            ///   run. It may be left out if no source has a type of request.
+            /// - `whyNot(arena, comptime condition, window, reason: M.ReasonOf(condition), action:
+            ///   M.Action) []const u8`: the reason an action of the top view of the window is
+            ///   withheld for, in the app's words for that action, asked once for each entry of
+            ///   `withheld` when a `shown` event is built. It switches over the reasons of the
+            ///   condition, so a reason with no words doesn't compile. It may be left out if no
+            ///   condition names its reasons.
+            /// - `project(arena, comptime projection, window, argument: M.ArgumentOf(projection),
+            ///   running) M.AnswerOf(projection)`: the answer of a projection of the model for an
+            ///   argument, in a window, asked when a condition there first reads it while the
+            ///   live state stands, and kept, per window, as long as the live state is. It
+            ///   switches over the projections, so one without an answer doesn't compile. It may
+            ///   be left out if the machine declares none.
             /// And any of:
             /// - `applyError(comptime op, call: Call(op), err) void`: an error of a call that no
             ///   `step` saw: `Busy`, when the slot is taken and the call is not prepared, the
@@ -778,20 +958,25 @@ pub fn Runtime(comptime M: type) type {
             ///   built; `call.step` is its step, `call.effect` its effect and `call.kept` what it
             ///   kept. It is the `doing` of the call's entry in the event, which is empty without
             ///   the hook.
-            /// - `edit(comptime form, fields: M.FieldsOf(form)) void`.
-            /// - `onRefused(comptime form) void`: the form of the top view refused a submit,
-            ///   an action with `valid_form`, because it was not valid. The top view is shown
-            ///   again after it, so an app core that shows more of a form after a submit, such
-            ///   as the errors of its quiet fields, does so here.
-            /// - `onExternal(comptime kind, data: M.NotificationOf(kind)) void`: a notification,
-            ///   with `notify` or from a run of the source that posts the kind.
-            /// - `onSourceEnded(comptime source, request: M.SourceRequestOf(source), err: ?OpError)
-            ///   void`: a run of the source ended by itself, with the error it ended with or none.
-            /// - `slice(arena, comptime view, comptime list, params, offset, limit) ?[]const M.ItemOf(list)`:
-            ///   a range of a long list of the view, or null if the app core has none.
-            ///   Default: null.
-            /// - `onOpen(comptime view, params) void`, `onClose(comptime view, params) void`:
-            ///   set up and discard per-view state.
+            /// - `edit(comptime form, window, fields: M.FieldsOf(form)) void`.
+            /// - `onRefused(comptime form, window) void`: the form of the top view of the window
+            ///   refused a submit, an action with `valid_form`, because it was not valid. The top
+            ///   view is shown again after it, so an app core that shows more of a form after a
+            ///   submit, such as the errors of its quiet fields, does so here.
+            /// - `onExternal(comptime kind, window: ?M.WindowRef, data: M.NotificationOf(kind))
+            ///   void`: a notification, with `notify` or from a run of the source that posts the
+            ///   kind; `window` is the run's, null for a source of the app or a `notify`.
+            /// - `onSourceEnded(comptime source, window: ?M.WindowRef, request:
+            ///   M.SourceRequestOf(source), err: ?OpError) void`: a run of the source ended by
+            ///   itself, with the error it ended with or none.
+            /// - `slice(arena, comptime view, comptime list, window, params, offset, limit)
+            ///   ?[]const M.ItemOf(list)`: a range of a long list of the view, or null if the app
+            ///   core has none. Default: null.
+            /// - `onOpen(comptime view, window, params) void`, `onClose(comptime view, window,
+            ///   params) void`: set up and discard per-view state.
+            /// - `onOpenWindow(window) void`, before the first view of a window opens, and
+            ///   `onCloseWindow(window) void`, after its last view closed: set up and discard
+            ///   what is a window's. A `.reopen` is a close and an open of the same id.
             pub fn of(impl: anytype) App {
                 const T = @typeInfo(@TypeOf(impl)).pointer.child;
                 if (comptime check.appCore(T, M)) |problem| @compileError(problem);
@@ -821,6 +1006,38 @@ pub fn Runtime(comptime M: type) type {
                     }
                     fn stateHook(a: Allocator, p: *const anyopaque, in_flight: []const Running) State {
                         return reader(p).state(a, in_flight);
+                    }
+                    fn windowState(
+                        a: Allocator,
+                        p: *const anyopaque,
+                        window: M.WindowRef,
+                        in_flight: []const Running,
+                    ) M.WindowState {
+                        switch (window.kind()) {
+                            inline else => |kind| {
+                                const name = @tagName(kind);
+                                if (comptime M.WindowStateOf(kind) == void) return @unionInit(M.WindowState, name, {});
+                                const given: M.WindowStateOf(kind) = reader(p).windowState(a, kind, window, in_flight);
+                                return @unionInit(M.WindowState, name, given);
+                            },
+                        }
+                    }
+                    fn opens(a: Allocator, p: *const anyopaque, kind: M.WindowKind) []const M.Window {
+                        switch (kind) {
+                            inline else => |k| {
+                                if (comptime !@hasDecl(T, "opens")) return &.{};
+                                const given: []const M.WindowParamsOf(k) = reader(p).opens(a, k);
+                                const out = must(a.alloc(M.Window, given.len));
+                                for (out, given) |*o, params| o.* = @unionInit(M.Window, @tagName(k), params);
+                                return out;
+                            },
+                        }
+                    }
+                    fn onOpenWindow(p: *anyopaque, window: M.WindowRef) void {
+                        if (comptime @hasDecl(T, "onOpenWindow")) self(p).onOpenWindow(window);
+                    }
+                    fn onCloseWindow(p: *anyopaque, window: M.WindowRef) void {
+                        if (comptime @hasDecl(T, "onCloseWindow")) self(p).onCloseWindow(window);
                     }
                     fn prepare(a: Allocator, p: *const anyopaque, call: *const OpCall) Made {
                         if (comptime !has_operations) unreachable;
@@ -884,6 +1101,7 @@ pub fn Runtime(comptime M: type) type {
                     fn viewModel(
                         a: Allocator,
                         p: *const anyopaque,
+                        window: M.WindowRef,
                         frame: Frame,
                         in_flight: []const Running,
                     ) M.ViewModel {
@@ -891,7 +1109,8 @@ pub fn Runtime(comptime M: type) type {
                             inline else => |params, view| {
                                 const name = @tagName(view);
                                 if (comptime !@hasDecl(T, "viewModel")) return @unionInit(M.ViewModel, name, {});
-                                const model: M.ViewModelOf(view) = reader(p).viewModel(a, view, params, in_flight);
+                                const model: M.ViewModelOf(view) =
+                                    reader(p).viewModel(a, view, window, params, in_flight);
                                 return @unionInit(M.ViewModel, name, model);
                             },
                         }
@@ -902,18 +1121,25 @@ pub fn Runtime(comptime M: type) type {
                             inline else => |op| return reader(p).doing(a, op, callOf(op, &made.request.call, made)),
                         }
                     }
-                    fn whyNot(a: Allocator, p: *const anyopaque, reason: M.Reason, action: M.Action) []const u8 {
+                    fn whyNot(
+                        a: Allocator,
+                        p: *const anyopaque,
+                        window: M.WindowRef,
+                        reason: M.Reason,
+                        action: M.Action,
+                    ) []const u8 {
                         if (comptime !M.has_reasons) unreachable;
                         switch (reason) {
                             inline else => |why, tag| {
                                 const condition = comptime @field(M.Condition, @tagName(tag));
-                                return reader(p).whyNot(a, condition, why, action);
+                                return reader(p).whyNot(a, condition, window, why, action);
                             },
                         }
                     }
                     fn sliceHook(
                         a: Allocator,
                         p: *const anyopaque,
+                        window: M.WindowRef,
                         frame: Frame,
                         list: M.List,
                         offset: usize,
@@ -927,7 +1153,8 @@ pub fn Runtime(comptime M: type) type {
                                     const of_view = comptime toEnum(M.List, index);
                                     if (list == of_view) {
                                         const items: []const M.ItemOf(of_view) =
-                                            reader(p).slice(a, view, of_view, params, offset, limit) orelse return null;
+                                            reader(p).slice(a, view, of_view, window, params, offset, limit) orelse
+                                            return null;
                                         const out = must(a.alloc(M.Item, items.len));
                                         for (out, items) |*item, from|
                                             item.* = @unionInit(M.Item, @tagName(of_view), from);
@@ -938,46 +1165,51 @@ pub fn Runtime(comptime M: type) type {
                             },
                         }
                     }
-                    fn editHook(p: *anyopaque, fields: M.Fields) void {
+                    fn editHook(p: *anyopaque, window: M.WindowRef, fields: M.Fields) void {
                         if (comptime noCase(M.Fields) or !@hasDecl(T, "edit")) return;
                         switch (fields) {
-                            inline else => |of_form, form| self(p).edit(form, of_form),
+                            inline else => |of_form, form| self(p).edit(form, window, of_form),
                         }
                     }
-                    fn onRefused(p: *anyopaque, form: M.Form) void {
+                    fn onRefused(p: *anyopaque, window: M.WindowRef, form: M.Form) void {
                         if (comptime noCase(M.Fields) or !@hasDecl(T, "onRefused")) return;
                         switch (form) {
-                            inline else => |f| self(p).onRefused(f),
+                            inline else => |f| self(p).onRefused(f, window),
                         }
                     }
-                    fn validate(a: Allocator, p: *const anyopaque, form: M.Form) CheckedForm {
+                    fn validate(a: Allocator, p: *const anyopaque, window: M.WindowRef, form: M.Form) CheckedForm {
                         if (comptime noCase(M.Fields)) unreachable;
                         switch (form) {
                             inline else => |f| {
-                                const checked: Checked(f) = reader(p).validate(a, f);
+                                const checked: Checked(f) = reader(p).validate(a, f, window);
                                 return @unionInit(CheckedForm, @tagName(f), checked);
                             },
                         }
                     }
-                    fn onOpen(p: *anyopaque, frame: Frame) void {
+                    fn onOpen(p: *anyopaque, window: M.WindowRef, frame: Frame) void {
                         if (comptime !@hasDecl(T, "onOpen")) return;
                         switch (frame.params) {
-                            inline else => |params, view| self(p).onOpen(view, params),
+                            inline else => |params, view| self(p).onOpen(view, window, params),
                         }
                     }
-                    fn onClose(p: *anyopaque, frame: Frame) void {
+                    fn onClose(p: *anyopaque, window: M.WindowRef, frame: Frame) void {
                         if (comptime !@hasDecl(T, "onClose")) return;
                         switch (frame.params) {
-                            inline else => |params, view| self(p).onClose(view, params),
+                            inline else => |params, view| self(p).onClose(view, window, params),
                         }
                     }
-                    fn onExternal(p: *anyopaque, notification: M.Notification) void {
+                    fn onExternal(p: *anyopaque, window: ?M.WindowRef, notification: M.Notification) void {
                         if (comptime noCase(M.Notification) or !@hasDecl(T, "onExternal")) return;
                         switch (notification) {
-                            inline else => |data, kind| self(p).onExternal(kind, data),
+                            inline else => |data, kind| self(p).onExternal(kind, window, data),
                         }
                     }
-                    fn sourcesHook(a: Allocator, p: *const anyopaque, source: M.Source) []const M.SourceRequest {
+                    fn sourcesHook(
+                        a: Allocator,
+                        p: *const anyopaque,
+                        window: ?M.WindowRef,
+                        source: M.Source,
+                    ) []const M.SourceRequest {
                         if (comptime noCase(M.SourceRequest)) unreachable;
                         switch (source) {
                             inline else => |s| {
@@ -986,7 +1218,7 @@ pub fn Runtime(comptime M: type) type {
                                     return &.{@unionInit(M.SourceRequest, name, {})};
                                 // A source of one run answers a request or none, one of many a list.
                                 const R = M.SourceRequestOf(s);
-                                const answered: M.SourceRequestsOf(s) = reader(p).sources(a, s);
+                                const answered: M.SourceRequestsOf(s) = reader(p).sources(a, s, window);
                                 const given: []const R = switch (comptime runsOf(s)) {
                                     .one => if (answered) |one| must(a.dupe(R, &.{one})) else &.{},
                                     .many => answered,
@@ -997,15 +1229,16 @@ pub fn Runtime(comptime M: type) type {
                             },
                         }
                     }
-                    fn onSourceEnded(p: *anyopaque, of_run: M.SourceRequest, err: ?OpError) void {
+                    fn onSourceEnded(p: *anyopaque, window: ?M.WindowRef, of_run: M.SourceRequest, err: ?OpError) void {
                         if (comptime noCase(M.SourceRequest) or !@hasDecl(T, "onSourceEnded")) return;
                         switch (of_run) {
-                            inline else => |of_source, source| self(p).onSourceEnded(source, of_source, err),
+                            inline else => |of_source, source| self(p).onSourceEnded(source, window, of_source, err),
                         }
                     }
                     fn project(
                         a: Allocator,
                         p: *const anyopaque,
+                        window: M.WindowRef,
                         argument: M.Argument,
                         in_flight: []const Running,
                     ) M.Answer {
@@ -1013,13 +1246,17 @@ pub fn Runtime(comptime M: type) type {
                         switch (argument) {
                             inline else => |of_projection, projection| {
                                 const given: M.AnswerOf(projection) =
-                                    reader(p).project(a, projection, of_projection, in_flight);
+                                    reader(p).project(a, projection, window, of_projection, in_flight);
                                 return @unionInit(M.Answer, @tagName(projection), given);
                             },
                         }
                     }
                     const vtable: VTable = .{
                         .state = stateHook,
+                        .windowState = windowState,
+                        .opens = opens,
+                        .onOpenWindow = onOpenWindow,
+                        .onCloseWindow = onCloseWindow,
                         .prepare = prepare,
                         .subject = subject,
                         .step = step,
@@ -1059,6 +1296,7 @@ pub fn Runtime(comptime M: type) type {
                 .task = call.task,
                 .mode = call.mode,
                 .id = call.id,
+                .window = call.window,
                 .request = if (made_request) |r| @field(r.request, @tagName(op)) else null,
                 .subject = if (made_request) |r| r.subject else null,
                 .step = if (made_request) |r| if (r.effect) |e| stepOf(op, e) else null else null,
@@ -1188,6 +1426,8 @@ pub fn Runtime(comptime M: type) type {
             /// A call of a task that runs once more (`m.WhileRunning`): it was started while
             /// this call ran, and starts again when the call ends, but cancelled.
             once_more: bool = false,
+            /// The id of the window it was made in, null for no window.
+            window: ?u64 = null,
         };
 
         const FrameBox = struct {
@@ -1196,12 +1436,14 @@ pub fn Runtime(comptime M: type) type {
         };
 
         /// What a `when` and a `requires` read. The projections are answered
-        /// by the runtime, `answers.answer(p, argument)`.
+        /// by the runtime in the window, `answers.answer(p, argument)`, and
+        /// the window's state is built when a condition reads it.
         const ViewCx = struct {
             state: *const State,
             view: ?M.View,
             params: M.ViewParams,
-            answers: *Self,
+            answers: Answers,
+            window: ?WindowCx,
         };
 
         /// What a route's case reads.
@@ -1211,13 +1453,36 @@ pub fn Runtime(comptime M: type) type {
             context: M.Context,
             payload: M.Payload,
             @"error": ?ErrorInfo,
-            answers: *Self,
+            answers: Answers,
+            window: ?WindowCx,
         };
 
-        /// What a task's `when` reads.
+        /// What the `when` of a task or a source reads.
         const StateCx = struct {
             state: *const State,
             view: ?M.View,
+            window: ?WindowCx,
+        };
+
+        /// The answers of the projections in a window, which a condition reads.
+        const Answers = struct {
+            rt: *Self,
+            /// Null where no window is: the checks refuse a projection there.
+            w: ?*Window,
+
+            pub fn answer(x: Answers, comptime p: M.Projection, argument: M.ArgumentOf(p)) M.AnswerOf(p) {
+                return x.rt.answerIn(x.w.?, p, argument);
+            }
+        };
+
+        /// The live state of a window, which a condition reads with `.window`.
+        const WindowCx = struct {
+            rt: *Self,
+            w: *Window,
+
+            pub fn state(x: WindowCx) *const M.WindowState {
+                return x.rt.windowStateOf(x.w);
+            }
         };
 
         /// A way the machine went that is not seen from outside it: what a
@@ -1251,6 +1516,14 @@ pub fn Runtime(comptime M: type) type {
             /// A step asked for an effect of the turn while one asked for before it was in
             /// flight: it waits for its turn.
             turn_waited: M.Turn,
+            /// A window of the kind opened.
+            window_opened: M.WindowKind,
+            /// A window of the kind closed.
+            window_closed: M.WindowKind,
+            /// A window took params of the kind, keeping its id.
+            window_reopened: M.WindowKind,
+            /// A close of a window of the kind was reached while calls of it ran: it waits for them.
+            closing: M.WindowKind,
         };
 
         /// What the runtime tells of the ways it goes: a simulator counts
@@ -1265,13 +1538,15 @@ pub fn Runtime(comptime M: type) type {
         /// told, and what replaying a log hands back to those functions.
         pub const Input = union(enum) {
             start,
-            send: struct { action: M.Action, payload: M.Payload, revision: ?u64 },
-            edit: struct { fields: M.Fields, revision: ?u64 },
+            /// `window` is null for an action sent to the app.
+            send: struct { window: ?u64, action: M.Action, payload: M.Payload, revision: ?u64 },
+            edit: struct { window: u64, fields: M.Fields, revision: ?u64 },
             resolve: struct { id: u64, step: u32, outcome: Outcome },
             progress: struct { id: u64, step: u32, data: M.Progress },
             cancel: u64,
             notify: M.Notification,
-            start_task: M.Task,
+            /// `window` is null for a task of the app.
+            start_task: struct { window: ?u64, task: M.Task },
             post: struct { run: u64, notification: M.Notification },
             post_task: struct { run: u64, task: M.Task },
             end_run: struct { run: u64, @"error": ?OpError },
@@ -1305,10 +1580,21 @@ pub fn Runtime(comptime M: type) type {
         app: App,
         /// Holds the cause of the failure, for the runtime's lifetime.
         arena: ArenaAllocator,
-        /// The window: its views, its error, its form and its slot.
-        window: Window,
+        /// The open windows, in the order they opened.
+        opened: std.ArrayList(*Window) = .empty,
+        /// The app's slot of the blocking and detached calls made in no
+        /// window, and the error of the last of them that failed.
+        app_slot: Slot,
+        /// The id the next window opened gets: it grows, and is never given again.
+        next_window: u64 = main_window,
+        /// Counts the windows opened or brought to the front.
+        fronts: u64 = 0,
         /// The views the current message closed. Freed when the next one begins.
         closed: std.ArrayList(*FrameBox) = .empty,
+        /// The windows the current message closed. Freed when the next one begins.
+        closed_windows: std.ArrayList(*Window) = .empty,
+        /// The params of the windows the current message reopened. Freed when the next one begins.
+        retired: std.ArrayList(ArenaAllocator) = .empty,
         /// `quitting` while a quit waits for the calls that run: the session
         /// takes their reports, and finishes when the last has ended.
         status: enum { new, running, quitting, finished, failed } = .new,
@@ -1336,11 +1622,6 @@ pub fn Runtime(comptime M: type) type {
         /// flight changed: it is built again when something reads it.
         live: ?State = null,
         live_arena: ArenaAllocator,
-        /// The answers of the projections the conditions read while the live
-        /// state stands, each with a copy of its argument, in
-        /// `answered_arena`. Forgotten with the live state.
-        answered: std.ArrayList(Answered) = .empty,
-        answered_arena: ArenaAllocator,
         broken_cause: []const u8 = "",
         /// Steps the current message has taken in `resolveTarget`.
         steps: usize = 0,
@@ -1380,21 +1661,70 @@ pub fn Runtime(comptime M: type) type {
             run: Run,
         };
 
-        /// What a window has: its stack of open views and the revision that
-        /// counts its changes, the error it shows, the form of its top view
-        /// with the edits and refusals of each form, and its slot of blocking
-        /// and detached calls.
-        const Window = struct {
-            stack: std.ArrayList(*FrameBox) = .empty,
-            /// Counts the changes of the view stack.
-            revision: u64 = 0,
+        /// A slot of blocking and detached calls, a window's or the app's,
+        /// with the error of the last of its calls that failed.
+        const Slot = struct {
+            /// The blocking or detached call, which holds the slot.
+            pending: ?*Box = null,
             /// The error of the last failed call, until an accepted action clears it. A route reads
             /// it, and an event carries it unless `err_quiet`: the call followed a quiet route.
             err: ?ErrorInfo = null,
             err_quiet: bool = false,
             err_arena: ArenaAllocator,
-            /// The blocking or detached call, which holds the slot.
-            pending: ?*Box = null,
+
+            fn init(gpa: Allocator) Slot {
+                return .{ .err_arena = .init(gpa) };
+            }
+
+            /// The blocking call the slot waits for, if any.
+            fn waiting(s: *const Slot) ?*const Request {
+                const p = s.pending orelse return null;
+                return if (p.request.call.mode == .blocking) &p.request else null;
+            }
+
+            /// Does the call that holds the slot keep the action out? Only the
+            /// action that quits and the one that closes get through a blocking
+            /// one; beside a detached one, an action that could start a
+            /// blocking or detached operation, or reopen the window, doesn't.
+            fn busy(s: *const Slot, info: ?*const m.Accepted) bool {
+                if (s.pending == null) return false;
+                if (s.waiting() != null) return info == null or (info.?.def.do != .quit and info.?.def.do != .close);
+                return info != null and info.?.exclusive;
+            }
+
+            /// Sets the error of the slot to `err`, with its cause copied.
+            fn setError(s: *Slot, err: ErrorInfo, quiet: bool) void {
+                s.err = null; // it points into the arena
+                _ = s.err_arena.reset(.retain_capacity);
+                s.err = .{ .name = err.name, .cause = must(s.err_arena.allocator().dupe(u8, err.cause)) };
+                s.err_quiet = quiet;
+            }
+
+            fn clearError(s: *Slot) void {
+                s.err = null;
+                s.err_quiet = false;
+            }
+        };
+
+        /// What a window has: its id and its params, its stack of open views
+        /// and the revision that counts its changes, the error it shows and
+        /// its slot of blocking and detached calls, the form of its top view
+        /// with the edits and refusals of each form, its live state and the
+        /// answers of the projections read in it, whether a close waits for
+        /// its calls, and when it last came to the front.
+        const Window = struct {
+            id: u64,
+            /// Its kind with its params, in `params_arena`.
+            window: M.Window,
+            params_arena: ArenaAllocator,
+            /// The count of the windows opened or brought to the front, at its last time.
+            front: u64 = 0,
+            /// A close waits for its calls to end.
+            closing: bool = false,
+            slot: Slot,
+            stack: std.ArrayList(*FrameBox) = .empty,
+            /// Counts the changes of the view stack.
+            revision: u64 = 0,
             /// The form of the top view as `validate` said it last, in
             /// `form_arena`. Null when it is to be asked again, as the live state is.
             form: ?Form = null,
@@ -1403,30 +1733,29 @@ pub fn Runtime(comptime M: type) type {
             edits: [form_names.len]u64 = @splat(0),
             /// How many submits each form has refused in the session.
             refused: [form_names.len]u64 = @splat(0),
+            /// Its live state as the app core gave it last, in `state_arena`;
+            /// null when it is to be asked again, as the app's live state is.
+            state: ?M.WindowState = null,
+            state_arena: ArenaAllocator,
+            /// The answers of the projections the conditions read in it while
+            /// the live state stands, each with a copy of its argument, in
+            /// `answered_arena`. Forgotten with the live state.
+            answered: std.ArrayList(Answered) = .empty,
+            answered_arena: ArenaAllocator,
 
-            fn init(gpa: Allocator) Window {
-                return .{ .err_arena = .init(gpa), .form_arena = .init(gpa) };
+            /// The window as a hook is handed it.
+            fn ref(w: *const Window) M.WindowRef {
+                return .{ .id = w.id, .window = w.window };
+            }
+
+            fn kind(w: *const Window) M.WindowKind {
+                return std.meta.activeTag(w.window);
             }
 
             /// The top view, if a view is open.
             fn top(w: *const Window) ?Frame {
                 if (w.stack.items.len == 0) return null;
                 return w.stack.items[w.stack.items.len - 1].frame;
-            }
-
-            /// The blocking call the window waits for, if any.
-            fn waiting(w: *const Window) ?*const Request {
-                const p = w.pending orelse return null;
-                return if (p.request.call.mode == .blocking) &p.request else null;
-            }
-
-            /// Does the call that holds the slot keep the action out? Only
-            /// quitting gets through a blocking one; beside a detached one, an
-            /// action that could start a blocking or detached operation doesn't.
-            fn busy(w: *const Window, info: ?*const m.Accepted) bool {
-                if (w.pending == null) return false;
-                if (w.waiting() != null) return info == null or info.?.def.do != .quit;
-                return info != null and info.?.exclusive;
             }
 
             /// The open view nearest the top that declares `list`, if any.
@@ -1454,19 +1783,25 @@ pub fn Runtime(comptime M: type) type {
                 .gpa = gpa,
                 .app = app,
                 .arena = .init(gpa),
-                .window = .init(gpa),
+                .app_slot = .init(gpa),
                 .shown_arena = .init(gpa),
                 .scratch = .init(gpa),
                 .query = .init(gpa),
                 .live_arena = .init(gpa),
-                .answered_arena = .init(gpa),
                 .switched_arena = .init(gpa),
             };
             return rt;
         }
 
         pub fn destroy(rt: *Self) void {
-            rt.freeWindow(&rt.window);
+            for (rt.opened.items) |w| rt.freeWindow(w);
+            rt.opened.deinit(rt.gpa);
+            for (rt.closed_windows.items) |w| rt.freeWindow(w);
+            rt.closed_windows.deinit(rt.gpa);
+            for (rt.retired.items) |*arena| arena.deinit();
+            rt.retired.deinit(rt.gpa);
+            if (rt.app_slot.pending) |b| rt.freeBox(b);
+            rt.app_slot.err_arena.deinit();
             for (rt.closed.items) |f| rt.freeFrame(f);
             rt.closed.deinit(rt.gpa);
             for (rt.background.values()) |b| rt.freeBox(b);
@@ -1480,7 +1815,6 @@ pub fn Runtime(comptime M: type) type {
             rt.scratch.deinit();
             rt.query.deinit();
             rt.live_arena.deinit();
-            rt.answered_arena.deinit();
             for (rt.runs.items) |box| rt.freeRun(box);
             rt.runs.deinit(rt.gpa);
             for (rt.ended_runs.items) |box| rt.freeRun(box);
@@ -1499,22 +1833,46 @@ pub fn Runtime(comptime M: type) type {
             if (rt.status != .new) return rt.after(reject(.start, .already_started, "the session has already started"));
             rt.status = .running;
             rt.begin();
-            return rt.after(rt.guard(rt.resolveTarget(&rt.window, tables.start, null, .none, .{}, null, null)));
+            return rt.after(rt.guard(rt.resolveTarget(null, tables.start, null, .none, .{}, null, null, null)));
         }
 
-        /// How many views are open.
-        pub fn depth(rt: *const Self) usize {
-            return rt.window.stack.items.len;
+        /// The open windows, in the order they opened, allocated in `a`.
+        pub fn windows(rt: *const Self, a: Allocator) []const M.WindowRef {
+            const out = must(a.alloc(M.WindowRef, rt.opened.items.len));
+            for (out, rt.opened.items) |*o, w| o.* = w.ref();
+            return out;
         }
 
-        /// The open view at `index`, counted from the bottom of the stack.
-        pub fn frameAt(rt: *const Self, index: usize) Frame {
-            return rt.window.stack.items[index].frame;
+        /// The window `id` while it is open, as a hook is handed it; valid
+        /// until the next message.
+        pub fn windowOf(rt: *const Self, id: u64) ?M.WindowRef {
+            const w = rt.openWindow(id) orelse return null;
+            return w.ref();
         }
 
-        /// The top view, if a view is open.
-        pub fn top(rt: *const Self) ?Frame {
-            return rt.window.top();
+        /// How many views are open in the window `id`, 0 for one that is not open.
+        pub fn depth(rt: *const Self, window: u64) usize {
+            const w = rt.openWindow(window) orelse return 0;
+            return w.stack.items.len;
+        }
+
+        /// The open view at `index` of the window `id`, counted from the
+        /// bottom of its stack.
+        pub fn frameAt(rt: *const Self, window: u64, index: usize) Frame {
+            return rt.openWindow(window).?.stack.items[index].frame;
+        }
+
+        /// The revision of the view stack of the window `id`, as its last event says it, null
+        /// for one that is not open.
+        pub fn revisionOf(rt: *const Self, window: u64) ?u64 {
+            const w = rt.openWindow(window) orelse return null;
+            return w.revision;
+        }
+
+        /// The top view of the window `id`, if it is open and a view is open in it.
+        pub fn top(rt: *const Self, window: u64) ?Frame {
+            const w = rt.openWindow(window) orelse return null;
+            return w.top();
         }
 
         /// Does a quit wait for the calls that run? The runtime then takes
@@ -1529,9 +1887,11 @@ pub fn Runtime(comptime M: type) type {
             return rt.status == .running or rt.status == .quitting;
         }
 
-        /// The blocking call the machine waits for, if any.
-        pub fn waiting(rt: *const Self) ?*const Request {
-            return rt.window.waiting();
+        /// The blocking call the window `id` waits for, or the app for null, if any.
+        pub fn waiting(rt: *const Self, window: ?u64) ?*const Request {
+            const id = window orelse return rt.app_slot.waiting();
+            const w = rt.openWindow(id) orelse return null;
+            return w.slot.waiting();
         }
 
         /// The live state as the app core publishes it now, for a driver's
@@ -1541,31 +1901,46 @@ pub fn Runtime(comptime M: type) type {
             return rt.liveState();
         }
 
-        /// The app core's answer to the projection `p` for `argument`: the
-        /// one kept while the live state stands, or asked of its `project`
-        /// hook and kept, with a copy of the argument, until the live state
-        /// is forgotten. What the conditions read, and a driver's query.
-        pub fn answer(rt: *Self, comptime p: M.Projection, argument: M.ArgumentOf(p)) M.AnswerOf(p) {
+        /// The app core's answer to the projection `p` for `argument` in the
+        /// open window `window`: the one kept there while the live state
+        /// stands, or asked of its `project` hook and kept, with a copy of the
+        /// argument, until the live state is forgotten. What the conditions
+        /// read, and a driver's query.
+        pub fn answer(rt: *Self, window: u64, comptime p: M.Projection, argument: M.ArgumentOf(p)) M.AnswerOf(p) {
+            return rt.answerIn(rt.openWindow(window).?, p, argument);
+        }
+
+        fn answerIn(rt: *Self, w: *Window, comptime p: M.Projection, argument: M.ArgumentOf(p)) M.AnswerOf(p) {
             const name = @tagName(p);
-            for (rt.answered.items) |kept| switch (kept.argument) {
+            for (w.answered.items) |kept| switch (kept.argument) {
                 p => |of| if (typed.eql(of, argument)) return @field(kept.answer, name),
                 else => {},
             };
-            const a = rt.answered_arena.allocator();
+            const a = w.answered_arena.allocator();
             const asked = @unionInit(M.Argument, name, typed.clone(a, argument));
-            const given = rt.app.vtable.project(a, rt.app.ptr, asked, rt.running(a));
-            must(rt.answered.append(a, .{ .argument = asked, .answer = given }));
+            const given = rt.app.vtable.project(a, rt.app.ptr, w.ref(), asked, rt.running(a));
+            must(w.answered.append(a, .{ .argument = asked, .answer = given }));
             return @field(given, name);
         }
 
         /// The calls in flight as the reading hooks get them, each with the
-        /// runtime's record of it, allocated in `a`: the pending one first,
-        /// then those in the background, in their order. For a driver that
-        /// calls a hook itself; valid until the next message.
+        /// runtime's record of it, allocated in `a`: those of the slots, the
+        /// app's first, then each window's in the order they opened, then
+        /// those in the background, in their order. For a driver that calls a
+        /// hook itself; valid until the next message.
         pub fn running(rt: *const Self, a: Allocator) []const Running {
             var out: std.ArrayList(Running) = .empty;
-            if (rt.window.pending) |p| must(out.append(a, rt.runningOf(p)));
+            for (rt.slotted(a)) |b| must(out.append(a, rt.runningOf(b)));
             for (rt.background.values()) |b| must(out.append(a, rt.runningOf(b)));
+            return out.items;
+        }
+
+        /// The calls that hold a slot, the app's first, then each window's
+        /// in the order they opened, allocated in `a`.
+        fn slotted(rt: *const Self, a: Allocator) []const *Box {
+            var out: std.ArrayList(*Box) = .empty;
+            if (rt.app_slot.pending) |p| must(out.append(a, p));
+            for (rt.opened.items) |w| if (w.slot.pending) |p| must(out.append(a, p));
             return out.items;
         }
 
@@ -1634,7 +2009,7 @@ pub fn Runtime(comptime M: type) type {
         /// one turn, as a simulation reads it.
         pub fn calls(rt: *const Self, a: Allocator) []const InTurn {
             var out: std.ArrayList(InTurn) = .empty;
-            if (rt.window.pending) |p| must(out.append(a, inTurn(p)));
+            for (rt.slotted(a)) |p| must(out.append(a, inTurn(p)));
             for (rt.background.values()) |b| must(out.append(a, inTurn(b)));
             for (rt.draining.values()) |b| must(out.append(a, inTurn(b)));
             std.mem.sort(InTurn, out.items, {}, struct {
@@ -1675,22 +2050,53 @@ pub fn Runtime(comptime M: type) type {
         }
 
         /// Delivers a user action with the payload of its type, `{}` for an
-        /// action without one (`M.PayloadOf(action)`). `revision` is that of
-        /// the `Shown` event the user acted on; an action sent for an older
-        /// view stack is rejected as stale. A submit whose form is not valid
-        /// is refused by the form: the top view is shown again.
-        pub fn send(rt: *Self, comptime action: M.Action, payload: M.PayloadOf(action), revision: ?u64) Event {
-            return rt.sendAny(action, M.payloadOf(action, payload), revision);
+        /// action without one (`M.PayloadOf(action)`), to the window `window`,
+        /// or to the app for null. `revision` is that of the window in the
+        /// `Shown` event the user acted on; an action of the window sent for
+        /// an older view stack is rejected as stale, and an app action is
+        /// checked against no revision. A submit whose form is not valid is
+        /// refused by the form: the top view is shown again. A message to a
+        /// window that closed is `stale`, to an id never handed out
+        /// `unknown_request`.
+        pub fn send(
+            rt: *Self,
+            window: ?u64,
+            comptime action: M.Action,
+            payload: M.PayloadOf(action),
+            revision: ?u64,
+        ) Event {
+            return rt.sendAny(window, action, M.payloadOf(action, payload), revision);
         }
 
         /// Delivers a user action that arrives at run time, as from the C ABI.
         /// `payload` is the case of the type the action names as its payload,
         /// or `none` for an action without one; any other case is rejected.
-        pub fn sendAny(rt: *Self, action: M.Action, payload: M.Payload, revision: ?u64) Event {
-            rt.heard(.{ .send = .{ .action = action, .payload = payload, .revision = revision } });
-            if (rt.gate(.{ .send = action }, false)) |ev| return rt.after(ev);
+        pub fn sendAny(rt: *Self, window: ?u64, action: M.Action, payload: M.Payload, revision: ?u64) Event {
+            rt.heard(.{ .send = .{ .window = window, .action = action, .payload = payload, .revision = revision } });
+            const message: Message = .{ .send = action };
+            if (rt.gate(message, false)) |ev| return rt.after(ev);
             rt.begin();
-            return rt.after(rt.guard(rt.sendInner(&rt.window, action, payload, revision)));
+            const id = window orelse return rt.after(rt.guard(rt.sendApp(action, payload)));
+            const w = switch (rt.lookup(message, id)) {
+                .open => |w| w,
+                .refused => |ev| return rt.after(ev),
+            };
+            return rt.after(rt.guard(rt.sendInner(w, action, payload, revision)));
+        }
+
+        /// The open window `id`, or what refuses `message` about it: `stale`
+        /// for one that closed, `unknown_request` for an id never handed out.
+        fn lookup(rt: *const Self, message: Message, id: u64) union(enum) { open: *Window, refused: Event } {
+            if (id < main_window or id >= rt.next_window)
+                return .{ .refused = reject(message, .unknown_request, "no such window") };
+            const w = rt.openWindow(id) orelse return .{ .refused = reject(message, .stale, "the window closed") };
+            return .{ .open = w };
+        }
+
+        /// The open window `id`, if it is open.
+        fn openWindow(rt: *const Self, id: u64) ?*Window {
+            for (rt.opened.items) |w| if (w.id == id) return w;
+            return null;
         }
 
         /// Starts a background task that no source starts. A task a source
@@ -1699,9 +2105,13 @@ pub fn Runtime(comptime M: type) type {
         /// is refused as `already_running`, but one of a task that runs once
         /// more (`while_running = .once_more`), which marks the call: once it
         /// ends, but cancelled, a call of the task begins in the message that
-        /// ended it, where its condition holds then.
-        pub fn startTask(rt: *Self, task: M.Task) Event {
-            rt.heard(.{ .start_task = task });
+        /// ended it, where its condition holds then. A task of a kind starts
+        /// in the window `window` of that kind, once per window at most, and
+        /// one of the app with `window` null: a start with a window for a
+        /// task of the app, or with none or one of another kind for a task
+        /// of a kind, is refused as `not_available`.
+        pub fn startTask(rt: *Self, window: ?u64, task: M.Task) Event {
+            rt.heard(.{ .start_task = .{ .window = window, .task = task } });
             const message: Message = .{ .start_task = task };
             if (rt.gate(message, false)) |ev| return rt.after(ev);
             rt.begin();
@@ -1710,7 +2120,25 @@ pub fn Runtime(comptime M: type) type {
                 "{t} starts {t}: it comes with a run of it",
                 .{ source, task },
             )));
-            return rt.after(rt.guard(rt.startTaskInner(&rt.window, task, message)));
+            const kind = M.kindOfTask(task);
+            const id = window orelse {
+                if (kind) |k| return rt.after(reject(message, .not_available, print(
+                    rt.scratch.allocator(),
+                    "{t} is a task of {t}: it starts in a window of it",
+                    .{ task, k },
+                )));
+                return rt.after(rt.guard(rt.startTaskInner(null, task, message)));
+            };
+            const w = switch (rt.lookup(message, id)) {
+                .open => |w| w,
+                .refused => |ev| return rt.after(ev),
+            };
+            if (kind != w.kind()) return rt.after(reject(message, .not_available, print(
+                rt.scratch.allocator(),
+                "{t} is not a task of the window's kind, {t}",
+                .{ task, w.kind() },
+            )));
+            return rt.after(rt.guard(rt.startTaskInner(w, task, message)));
         }
 
         /// A run of a source starts a task its source names, as `startTask`
@@ -1730,7 +2158,9 @@ pub fn Runtime(comptime M: type) type {
                 "{t} doesn't start {t}",
                 .{ on.source, task },
             )));
-            return rt.after(rt.guard(rt.startTaskInner(&rt.window, task, message)));
+            // A task of the app starts in no window; one of a kind in the window of the run.
+            const in: ?*Window = if (M.kindOfTask(task) == null) null else rt.openWindow(on.window.?).?;
+            return rt.after(rt.guard(rt.startTaskInner(in, task, message)));
         }
 
         /// A run of a source posts a notification of a kind its source
@@ -1752,7 +2182,7 @@ pub fn Runtime(comptime M: type) type {
                 "{t} doesn't post {t}",
                 .{ on.source, kind },
             )));
-            rt.app.vtable.onExternal(rt.app.ptr, notification);
+            rt.app.vtable.onExternal(rt.app.ptr, rt.refOfRun(on), notification);
             rt.changed();
             return rt.after(rt.guard(rt.snapshot()));
         }
@@ -1779,7 +2209,7 @@ pub fn Runtime(comptime M: type) type {
             const box = rt.runs.orderedRemove(at);
             must(rt.ended_runs.append(rt.gpa, box));
             const checked: ?OpError = if (err) |e| rt.checkError(box.run.source, e) else null;
-            rt.app.vtable.onSourceEnded(rt.app.ptr, box.run.request, checked);
+            rt.app.vtable.onSourceEnded(rt.app.ptr, rt.refOfRun(box.run), box.run.request, checked);
             rt.changed();
             return rt.after(rt.guard(rt.snapshot()));
         }
@@ -1889,7 +2319,7 @@ pub fn Runtime(comptime M: type) type {
                 "{t} posts {t}: it comes with a run of it",
                 .{ source, kind },
             )));
-            rt.app.vtable.onExternal(rt.app.ptr, notification);
+            rt.app.vtable.onExternal(rt.app.ptr, null, notification);
             rt.changed();
             return rt.after(rt.guard(rt.snapshot()));
         }
@@ -1903,22 +2333,27 @@ pub fn Runtime(comptime M: type) type {
             return rt.after(rt.guard(rt.snapshot()));
         }
 
-        /// Reports edited fields of a form (not an action: nothing
-        /// navigates). Rejected if stale or no open view has the form. It
-        /// is counted in the form's `edits` either way, while the session runs.
-        pub fn edit(rt: *Self, fields: M.Fields, revision: ?u64) Event {
-            return rt.after(rt.editMessage(fields, revision));
+        /// Reports edited fields of a form of the window `window` (not an
+        /// action: nothing navigates). Rejected if stale, if the window is
+        /// closing or no open view of it has the form. It is counted in the
+        /// window's `edits` of the form either way, while the session runs.
+        pub fn edit(rt: *Self, window: u64, fields: M.Fields, revision: ?u64) Event {
+            return rt.after(rt.editMessage(window, fields, revision));
         }
 
-        fn editMessage(rt: *Self, fields: M.Fields, revision: ?u64) Event {
-            rt.heard(.{ .edit = .{ .fields = fields, .revision = revision } });
+        fn editMessage(rt: *Self, window: u64, fields: M.Fields, revision: ?u64) Event {
+            rt.heard(.{ .edit = .{ .window = window, .fields = fields, .revision = revision } });
             const form = std.meta.activeTag(fields);
             const message: Message = .{ .edit = form };
             if (rt.gate(message, true)) |ev| return ev;
-            const w = &rt.window;
+            const w = switch (rt.lookup(message, window)) {
+                .open => |w| w,
+                .refused => |ev| return ev,
+            };
             w.edits[indexOf(form)] += 1;
             rt.begin();
             if (rt.stale(w, message, revision)) |ev| return ev;
+            if (w.closing) return reject(message, .busy, "the window is closing");
             const open = for (w.stack.items) |f| {
                 if (M.formOf(f.frame.view) == form) break true;
             } else false;
@@ -1927,51 +2362,63 @@ pub fn Runtime(comptime M: type) type {
                 "no open view has the form {t}",
                 .{form},
             ));
-            rt.app.vtable.edit(rt.app.ptr, fields);
+            rt.app.vtable.edit(rt.app.ptr, w.ref(), fields);
             rt.changed();
             return rt.guard(rt.snapshot());
         }
 
         /// A message a driver could not read, as from the C ABI: it is
         /// rejected as `rejected` says. An edit of a form the machine has is
-        /// counted in the form's `edits`, as one the runtime refuses is,
-        /// while the session runs.
+        /// counted in the `edits` of the form of the window in front, as one
+        /// the runtime refuses is, while the session runs.
         pub fn refuse(rt: *Self, rejected: Rejected) Event {
             rt.heard(.{ .refuse = rejected });
             if (rt.status == .running) switch (rejected.message) {
-                .edit => |of| if (of) |form| {
-                    rt.window.edits[indexOf(form)] += 1;
+                .edit => |of| if (of) |form| if (rt.inFront()) |w| {
+                    w.edits[indexOf(form)] += 1;
                 },
                 else => {},
             };
             return rt.after(.{ .rejected = rejected });
         }
 
+        /// The open window that came to the front last, if any is open.
+        fn inFront(rt: *const Self) ?*Window {
+            var out: ?*Window = null;
+            for (rt.opened.items) |w| if (out == null or w.front > out.?.front) {
+                out = w;
+            };
+            return out;
+        }
+
         /// The items of a range of a long list of the view model of an
         /// open view, allocated in `arena`, where the `slice` hook builds
         /// them with that view's params. A shell draws a view under another
         /// from its entry too, so the list is that of the open view nearest
-        /// the top that declares it. Null if the request is stale, or if no
-        /// open view declares such a list or the app core has none.
+        /// the top of the window `window` that declares it. Null if the
+        /// window is not open, the request is stale, or if no open view of
+        /// the window declares such a list or the app core has none.
         pub fn slice(
             rt: *Self,
             arena: Allocator,
+            window: u64,
             list: M.List,
             offset: usize,
             limit: usize,
             revision: ?u64,
         ) ?[]const M.Item {
-            const w = &rt.window;
+            const w = rt.openWindow(window) orelse return null;
             if (revision != null and revision.? != w.revision) return null;
             if (!rt.inSession()) return null;
             const frame = w.openWithList(list) orelse return null;
-            return rt.app.vtable.slice(arena, rt.app.ptr, frame, list, offset, limit);
+            return rt.app.vtable.slice(arena, rt.app.ptr, w.ref(), frame, list, offset, limit);
         }
 
-        /// The open view nearest the top that declares `list`, whose list
-        /// `slice` reads, if any.
-        pub fn openWithList(rt: *const Self, list: M.List) ?Frame {
-            return rt.window.openWithList(list);
+        /// The open view nearest the top of the window `window` that declares
+        /// `list`, whose list `slice` reads, if any.
+        pub fn openWithList(rt: *const Self, window: u64, list: M.List) ?Frame {
+            const w = rt.openWindow(window) orelse return null;
+            return w.openWithList(list);
         }
 
         /// The calls that asked for an effect since the last call and still
@@ -2028,24 +2475,30 @@ pub fn Runtime(comptime M: type) type {
             return null;
         }
 
-        /// The actions available in the top view.
-        pub fn availableActions(rt: *Self) []const M.Action {
+        /// The actions available in the window `window`, as a `shown` event
+        /// lists them, or with no window for null: the app's offered there.
+        /// None for a window that is not open.
+        pub fn availableActions(rt: *Self, window: ?u64) []const M.Action {
             _ = rt.query.reset(.retain_capacity);
             rt.changed();
-            return rt.offer(&rt.window, rt.query.allocator(), false).actions;
+            const id = window orelse return rt.offerApp(rt.query.allocator());
+            const w = rt.openWindow(id) orelse return &.{};
+            return rt.offer(w, rt.query.allocator(), false).actions;
         }
 
-        /// The actions of the top view withheld for a reason of their
-        /// condition, each with the words of the app core's `whyNot`, as a
-        /// `shown` event lists them. Valid until the next query or message.
-        pub fn withheld(rt: *Self) []const Withheld {
+        /// The actions of the top view of the window `window` withheld for a
+        /// reason of their condition, each with the words of the app core's
+        /// `whyNot`, as a `shown` event lists them. Valid until the next query
+        /// or message.
+        pub fn withheld(rt: *Self, window: u64) []const Withheld {
             _ = rt.query.reset(.retain_capacity);
             rt.changed();
-            return rt.offer(&rt.window, rt.query.allocator(), true).withheld;
+            const w = rt.openWindow(window) orelse return &.{};
+            return rt.offer(w, rt.query.allocator(), true).withheld;
         }
 
-        pub fn isAvailable(rt: *Self, action: M.Action) bool {
-            for (rt.availableActions()) |a| if (a == action) return true;
+        pub fn isAvailable(rt: *Self, window: ?u64, action: M.Action) bool {
+            for (rt.availableActions(window)) |a| if (a == action) return true;
             return false;
         }
 
@@ -2114,31 +2567,68 @@ pub fn Runtime(comptime M: type) type {
         /// whose run ended by itself stays off while it is given.
         fn updateSources(rt: *Self) void {
             if (comptime noCase(M.SourceRequest)) return;
-            const frame = if (rt.status == .running) rt.window.top() else null;
-            const view = if (frame) |f| f.view else {
-                rt.turn(null, &.{});
-                return;
-            };
-            const cx: StateCx = .{ .state = rt.liveState(), .view = view };
+            if (rt.status != .running) return rt.turn(.all, &.{});
+            const a = rt.scratch.allocator();
+            const live = rt.liveState();
             for (std.enums.values(M.Source)) |source| {
-                const given: []const M.SourceRequest = if (!M.conditions.sourceWhen(source, cx))
-                    &.{}
-                else
-                    rt.app.vtable.sources(rt.scratch.allocator(), rt.app.ptr, source);
-                rt.turn(source, given);
+                const kind = M.kindOfSource(source) orelse {
+                    // A source of the app is on with no window open.
+                    const cx: StateCx = .{ .state = live, .view = null, .window = null };
+                    const given: []const M.SourceRequest = if (!M.conditions.sourceWhen(source, cx))
+                        &.{}
+                    else
+                        rt.app.vtable.sources(a, rt.app.ptr, null, source);
+                    rt.turn(.{ .of = .{ .source = source, .window = null } }, given);
+                    continue;
+                };
+                for (rt.opened.items) |w| {
+                    if (w.kind() != kind) continue;
+                    const scope: Scope = .{ .of = .{ .source = source, .window = w.id } };
+                    // Off in a window with no view open, and in one a close waits for.
+                    const frame = w.top() orelse {
+                        rt.turn(scope, &.{});
+                        continue;
+                    };
+                    if (w.closing) {
+                        rt.turn(scope, &.{});
+                        continue;
+                    }
+                    const cx: StateCx = .{ .state = live, .view = frame.view, .window = .{ .rt = rt, .w = w } };
+                    const given: []const M.SourceRequest = if (!M.conditions.sourceWhen(source, cx))
+                        &.{}
+                    else
+                        rt.app.vtable.sources(a, rt.app.ptr, w.ref(), source);
+                    rt.turn(scope, given);
+                }
             }
         }
 
-        /// Turns the runs of `source`, of every source if null, on and off
-        /// for the requests `given`: a run whose request is not given is
-        /// turned off, and one is turned on for each request given that has
-        /// no run on and didn't end. A request no longer given that ended is
-        /// forgotten.
-        fn turn(rt: *Self, source: ?M.Source, given: []const M.SourceRequest) void {
+        /// Which runs `turn` turns: all of them, those of one window, or those
+        /// of a source in a window, or of the app's for none.
+        const Scope = union(enum) {
+            all,
+            window: u64,
+            of: struct { source: M.Source, window: ?u64 },
+
+            fn has(s: Scope, run: Run) bool {
+                return switch (s) {
+                    .all => true,
+                    .window => |id| run.window == id,
+                    .of => |o| run.source == o.source and run.window == o.window,
+                };
+            }
+        };
+
+        /// Turns the runs of `scope` on and off for the requests `given`: a
+        /// run whose request is not given is turned off, and one is turned
+        /// on for each request given that has no run on and didn't end, for
+        /// the source and the window of `scope`. A request no longer given
+        /// that ended is forgotten.
+        fn turn(rt: *Self, scope: Scope, given: []const M.SourceRequest) void {
             var i: usize = 0;
             while (i < rt.runs.items.len) {
                 const box = rt.runs.items[i];
-                if (!ofSource(box, source) or containsRequest(given, box.run.request)) {
+                if (!scope.has(box.run) or containsRequest(given, box.run.request)) {
                     i += 1;
                     continue;
                 }
@@ -2150,29 +2640,38 @@ pub fn Runtime(comptime M: type) type {
             i = 0;
             while (i < rt.ended_runs.items.len) {
                 const box = rt.ended_runs.items[i];
-                if (!ofSource(box, source) or containsRequest(given, box.run.request)) {
+                if (!scope.has(box.run) or containsRequest(given, box.run.request)) {
                     i += 1;
                     continue;
                 }
                 _ = rt.ended_runs.orderedRemove(i);
                 rt.freeRun(box);
             }
-            const which = source orelse return;
+            const which = switch (scope) {
+                .of => |o| o,
+                else => return,
+            };
             for (given, 0..) |wanted, k| {
                 if (containsRequest(given[0..k], wanted)) continue; // given twice: one run
-                if (holdsRequest(rt.runs.items, wanted) or holdsRequest(rt.ended_runs.items, wanted)) continue;
+                if (holdsRequest(rt.runs.items, scope, wanted) or holdsRequest(rt.ended_runs.items, scope, wanted))
+                    continue;
                 const box = must(rt.gpa.create(RunBox));
                 box.* = .{ .arena = .init(rt.gpa), .run = undefined };
                 const request_copy = typed.clone(box.arena.allocator(), wanted);
-                box.run = .{ .id = rt.next_run, .source = which, .request = request_copy };
+                box.run = .{
+                    .id = rt.next_run,
+                    .source = which.source,
+                    .request = request_copy,
+                    .window = which.window,
+                };
                 rt.next_run += 1;
                 must(rt.runs.append(rt.gpa, box));
                 rt.switchedTo(.{ .on = box.run });
-                rt.probed(.{ .source_on = which });
+                rt.probed(.{ .source_on = which.source });
             }
             var on: usize = 0;
-            for (rt.runs.items) |box| on += @intFromBool(box.run.source == which);
-            if (on >= 2) rt.probed(.{ .source_twice = which });
+            for (rt.runs.items) |box| on += @intFromBool(scope.has(box.run));
+            if (on >= 2) rt.probed(.{ .source_twice = which.source });
         }
 
         /// Keeps `switched` for the driver, which takes it with `takeSources`.
@@ -2180,8 +2679,10 @@ pub fn Runtime(comptime M: type) type {
             must(rt.switched.append(rt.gpa, typed.clone(rt.switched_arena.allocator(), switched)));
         }
 
-        fn ofSource(box: *const RunBox, source: ?M.Source) bool {
-            return source == null or box.run.source == source.?;
+        /// The window of `run`, as a hook is handed it: null for a run of the app.
+        fn refOfRun(rt: *const Self, run: Run) ?M.WindowRef {
+            const id = run.window orelse return null;
+            return rt.openWindow(id).?.ref();
         }
 
         /// Is `request` among `requests`? A request is of its source, its case.
@@ -2190,9 +2691,9 @@ pub fn Runtime(comptime M: type) type {
             return false;
         }
 
-        /// Is there a run of the request `one` among `boxes`?
-        fn holdsRequest(boxes: []const *RunBox, one: M.SourceRequest) bool {
-            for (boxes) |box| if (typed.eql(box.run.request, one)) return true;
+        /// Is there a run of the request `one` in `scope` among `boxes`?
+        fn holdsRequest(boxes: []const *RunBox, scope: Scope, one: M.SourceRequest) bool {
+            for (boxes) |box| if (scope.has(box.run) and typed.eql(box.run.request, one)) return true;
             return false;
         }
 
@@ -2205,6 +2706,10 @@ pub fn Runtime(comptime M: type) type {
         fn begin(rt: *Self) void {
             for (rt.closed.items) |f| rt.freeFrame(f);
             rt.closed.clearRetainingCapacity();
+            for (rt.closed_windows.items) |w| rt.freeWindow(w);
+            rt.closed_windows.clearRetainingCapacity();
+            for (rt.retired.items) |*arena| arena.deinit();
+            rt.retired.clearRetainingCapacity();
             _ = rt.scratch.reset(.retain_capacity);
             rt.steps = 0;
             rt.changed();
@@ -2220,18 +2725,24 @@ pub fn Runtime(comptime M: type) type {
             return result catch rt.fail(.internal, rt.broken_cause);
         }
 
+        /// An action sent to the window `w`: one of its own, of its top view
+        /// or global, or the app's, which acts in no window. With no view
+        /// open, it takes the action that closes and the app's.
         fn sendInner(rt: *Self, w: *Window, action: M.Action, payload: M.Payload, revision: ?u64) Broken!Event {
             const a = rt.scratch.allocator();
             const message: Message = .{ .send = action };
+            if (w.closing) return reject(message, .busy, "the window is closing");
+            const frame = w.top();
+            const found = if (frame) |f| findAction(f.view, action) else findWithNoView(action);
+            if (found) |info| if (info.app) return rt.sendAppInner(info, payload);
             if (rt.stale(w, message, revision)) |ev| return ev;
-            const frame = w.top() orelse return reject(message, .busy, "no view is open yet");
-            const found = findAction(frame.view, action);
-            if (w.busy(found)) return reject(message, .busy, rt.waitingFor(w));
+            if (frame == null and found == null) return reject(message, .busy, "no view is open yet");
+            if (w.slot.busy(found)) return reject(message, .busy, rt.waitingFor(&w.slot));
             const info = found orelse
-                return reject(message, .no_such_action, print(a, "{t} has no action {t}", .{ frame.view, action }));
+                return reject(message, .no_such_action, print(a, "{t} has no action {t}", .{ frame.?.view, action }));
             const refused = rt.refusal(w, info, rt.liveState());
             if (refused) |why| switch (why) {
-                .busy => return reject(message, .busy, rt.waitingFor(w)),
+                .busy => return reject(message, .busy, rt.waitingFor(&w.slot)),
                 .not_available => |reason| return reject(message, .not_available, withheldFor(a, reason)),
                 .form => {},
             };
@@ -2240,78 +2751,147 @@ pub fn Runtime(comptime M: type) type {
                 "{t} takes {t}, not {t}",
                 .{ action, toEnum(std.meta.Tag(M.Payload), info.def.payload), std.meta.activeTag(payload) },
             ));
-            if (refused != null and refused.? == .form) return rt.refuseSubmit(w, frame.view);
+            if (refused != null and refused.? == .form) return rt.refuseSubmit(w, frame.?.view);
 
-            w.err = null;
-            w.err_quiet = false;
-            // The top view's params, then the action's constants, then the
-            // payload. It points into the view's params, which outlive this
-            // message even if the view closes.
-            var context: M.Context = .{};
-            typed.merge(&context, frame.params);
-            typed.merge(&context, M.actionConstants(sourceOf(info), info.place));
+            w.slot.clearError();
+            // The window's params, then the top view's, then the action's
+            // constants, then the payload. It points into the params, which
+            // outlive this message even if the view or the window closes.
+            var context = windowContext(w);
+            if (frame) |f| typed.merge(&context, f.params);
+            typed.merge(&context, M.actionConstants(.of(info), info.place));
             typed.merge(&context, payload);
             const form: ?M.Form = if (info.def.valid_form)
-                if (viewDef(frame.view).form) |index| toEnum(M.Form, index) else null
+                if (viewDef(frame.?.view).form) |index| toEnum(M.Form, index) else null
             else
                 null;
-            return rt.resolveTarget(w, info.def.do, action, payload, context, info.def.then, form);
+            return rt.resolveTarget(w, info.def.do, action, payload, context, info.def.then, form, null);
         }
 
-        /// Starts `task` in `w`, for `message`: a `start_task`, or a `post_task` of a run. While
-        /// a call of it runs, a task that runs once more marks that call, and any other is refused.
-        fn startTaskInner(rt: *Self, w: *Window, task: M.Task, message: Message) Broken!Event {
-            if (w.top() == null) return reject(message, .busy, "no view is open yet");
+        /// The action a window with no view open takes: the one that closes and the app's.
+        fn findWithNoView(action: M.Action) ?*const m.Accepted {
+            for (tables.app) |*info| if (info.def.action == indexOf(action)) return info;
+            return closer(action);
+        }
+
+        /// The global action whose `do` is `.close`, if it is `action`.
+        fn closer(action: M.Action) ?*const m.Accepted {
+            for (closer_accepted) |*info| if (info.def.action == indexOf(action)) return info;
+            return null;
+        }
+
+        /// The global action whose `do` is `.close`, as a window with no view takes it.
+        const closer_accepted: []const m.Accepted = blk: {
+            var out: []const m.Accepted = &.{};
+            for (tables.global, 0..) |*g, i| if (g.do == .close) {
+                out = out ++ .{m.Accepted{ .def = g, .source = null, .place = i, .exclusive = false }};
+            };
+            break :blk out;
+        };
+
+        /// An action sent to the app, with no window.
+        fn sendApp(rt: *Self, action: M.Action, payload: M.Payload) Broken!Event {
+            const message: Message = .{ .send = action };
+            for (tables.app) |*info| if (info.def.action == indexOf(action)) return rt.sendAppInner(info, payload);
+            const detail = print(rt.scratch.allocator(), "the app has no action {t}", .{action});
+            return reject(message, .no_such_action, detail);
+        }
+
+        /// The app's action `info`, which acts in no window: no call of a window keeps it out,
+        /// the app's slot does, its condition reads the app's state, and its context starts
+        /// empty. It is checked against no revision.
+        fn sendAppInner(rt: *Self, info: *const m.Accepted, payload: M.Payload) Broken!Event {
+            const a = rt.scratch.allocator();
+            const action = toEnum(M.Action, info.def.action);
+            const message: Message = .{ .send = action };
+            if (rt.app_slot.busy(info)) return reject(message, .busy, rt.waitingFor(&rt.app_slot));
+            if (rt.appRefusal(info, rt.liveState())) |reason|
+                return reject(message, .not_available, withheldFor(a, reason));
+            if (indexOf(std.meta.activeTag(payload)) != info.def.payload) return reject(message, .wrong_payload, print(
+                a,
+                "{t} takes {t}, not {t}",
+                .{ action, toEnum(std.meta.Tag(M.Payload), info.def.payload), std.meta.activeTag(payload) },
+            ));
+            rt.app_slot.clearError();
+            var context: M.Context = .{};
+            typed.merge(&context, M.actionConstants(.app, info.place));
+            typed.merge(&context, payload);
+            return rt.resolveTarget(null, info.def.do, action, payload, context, info.def.then, null, null);
+        }
+
+        /// The context a window's params make: the bottom of every context in it.
+        fn windowContext(w: *const Window) M.Context {
+            var context: M.Context = .{};
+            typed.merge(&context, w.window);
+            return context;
+        }
+
+        /// Starts `task` in `in`, or in no window for null, for `message`: a `start_task`, or a
+        /// `post_task` of a run. While a call of it runs there, a task that runs once more marks
+        /// that call, and any other is refused.
+        fn startTaskInner(rt: *Self, in: ?*Window, task: M.Task, message: Message) Broken!Event {
+            const id: ?u64 = if (in) |w| w.id else null;
+            if (in) |w| {
+                if (w.closing) return reject(message, .busy, "the window is closing");
+                if (w.top() == null) return reject(message, .busy, "no view is open yet");
+            }
             for (rt.background.values()) |b| {
-                if (b.request.call.task != task) continue;
+                if (b.request.call.task != task or b.window != id) continue;
                 if (taskDef(task).while_running == .refused) return reject(message, .already_running, "");
                 b.once_more = true;
                 rt.probed(.{ .while_running = task });
                 return rt.snapshot();
             }
-            return switch (try rt.beginTask(w, task)) {
+            return switch (try rt.beginTask(in, task)) {
                 .begun => rt.snapshot(),
                 .not_available => reject(message, .not_available, "not available in the current state"),
             };
         }
 
         /// The call of a task that ended, taken out of the table: one that was marked starts its
-        /// task again, unless it ended `cancelled`. Where the task's condition no longer holds,
-        /// the mark goes, and nothing tells of it.
+        /// task again, in its window or in none, unless it ended `cancelled`. Where the task's
+        /// condition no longer holds, or its window shows no view or a close waits there, the
+        /// mark goes, and nothing tells of it.
         fn endedTask(rt: *Self, box: *const Box, cancelled: bool) Broken!void {
             if (!box.once_more or cancelled) return;
             const task = box.request.call.task.?;
-            const w = rt.windowOfCall(box);
-            if (w.top() == null) return;
-            if (try rt.beginTask(w, task) == .begun) rt.probed(.{ .once_more = task });
+            const in = rt.windowOfCall(box);
+            if (in) |w| if (w.top() == null or w.closing) return;
+            if (try rt.beginTask(in, task) == .begun) rt.probed(.{ .once_more = task });
         }
 
-        /// Makes a call of `task`, which no call of runs, with a view of `w` open, where its
-        /// condition holds. One that ends at its first step is the app core's, as is an error
-        /// `prepare` fails it with: it is begun all the same.
-        fn beginTask(rt: *Self, w: *Window, task: M.Task) Broken!enum { begun, not_available } {
+        /// Makes a call of `task`, which no call of runs there, in `in` with a view open, or in
+        /// no window, where its condition holds. One that ends at its first step is the app
+        /// core's, as is an error `prepare` fails it with: it is begun all the same.
+        fn beginTask(rt: *Self, in: ?*Window, task: M.Task) Broken!enum { begun, not_available } {
             const a = rt.scratch.allocator();
-            const frame = w.top().?;
-            const cx: StateCx = .{ .state = rt.liveState(), .view = frame.view };
+            const frame: ?Frame = if (in) |w| w.top().? else null;
+            const cx: StateCx = .{
+                .state = rt.liveState(),
+                .view = if (frame) |f| f.view else null,
+                .window = if (in) |w| .{ .rt = rt, .w = w } else null,
+            };
             if (!M.conditions.taskWhen(task, cx)) return .not_available;
             const op = toEnum(M.Operation, taskDef(task).operation);
-            const none: M.Context = .{};
-            const params = typed.pickCase(M.OpParams, op, none) orelse
+            const context: M.Context = if (in) |w| windowContext(w) else .{};
+            const params = typed.pickCase(M.OpParams, op, context) orelse
                 return rt.broken(print(a, "the task {t} supplies no params for {t}", .{ task, op }));
             const box = rt.newBox();
             var keep = false;
             defer if (!keep) rt.freeBox(box);
             const ba = box.arena.allocator();
+            box.window = if (in) |w| w.id else null;
             box.request.call = .{
                 .op = op,
                 .action = null,
                 .payload = .none,
-                .params = params,
-                .view = frame.view,
-                .stack = w.stackViews(ba),
+                .params = typed.clone(ba, params),
+                .view = if (frame) |f| f.view else null,
+                .stack = if (in) |w| w.stackViews(ba) else &.{},
                 .task = task,
                 .mode = .concurrent,
                 .id = rt.next_id,
+                .window = if (in) |w| typed.clone(ba, w.ref()) else null,
             };
             const call = &box.request.call;
             switch (rt.prepareCall(ba, call)) {
@@ -2350,7 +2930,7 @@ pub fn Runtime(comptime M: type) type {
             }
             rt.draining.clearRetainingCapacity();
             rt.changed();
-            if (rt.window.pending == null and rt.background.count() == 0) {
+            if (!rt.hasCalls()) {
                 rt.status = .finished;
                 return .finished;
             }
@@ -2359,30 +2939,109 @@ pub fn Runtime(comptime M: type) type {
             return rt.snapshot();
         }
 
+        /// Does any call run, in a slot or in the background? One a newer call replaced, whose
+        /// effect is in flight, is not among them.
+        pub fn hasCalls(rt: *const Self) bool {
+            if (rt.app_slot.pending != null or rt.background.count() != 0) return true;
+            for (rt.opened.items) |w| if (w.slot.pending != null) return true;
+            return false;
+        }
+
         /// While quitting, the call of `box` reported how its effect ended: it
         /// ends with it, and takes no step. The session is finished once no
         /// call is left.
         fn endQuitting(rt: *Self, box: *Box) Broken!Event {
             rt.unlist(box);
             rt.freeBox(box);
-            if (rt.window.pending == null and rt.background.count() == 0) {
+            if (!rt.hasCalls()) {
                 rt.status = .finished;
                 return .finished;
             }
             return rt.snapshot();
         }
 
+        /// The window `w` closes: at once where no call of it runs, its views closing; where
+        /// some do, it is `closing`, and takes no action: a call of it that waits for its turn
+        /// ends now, the turn of its subject or that of the effect of its step, no marked task
+        /// starts again, and each that waits for an effect, one a newer one replaced among
+        /// them, ends with its report, taking no further step. It closes when the last has
+        /// ended. Its runs of sources are turned off at the close.
+        fn close(rt: *Self, w: *Window) Broken!Event {
+            for (rt.calls(rt.scratch.allocator())) |held| {
+                const box: *Box = @alignCast(@fieldParentPtr("request", @constCast(held.request)));
+                if (box.window != w.id) continue;
+                box.once_more = false;
+                if (held.turn == .draining) continue;
+                if (held.turn != .waiting and box.in_effect_turn != .waits) continue;
+                rt.unlist(box);
+                rt.freeBox(box);
+            }
+            rt.turn(.{ .window = w.id }, &.{});
+            rt.changed();
+            if (!rt.windowHasCalls(w.id)) {
+                rt.closeNow(w);
+                // A writer of another window may begin now.
+                return try rt.beginWaiting() orelse rt.snapshot();
+            }
+            w.closing = true;
+            rt.probed(.{ .closing = w.kind() });
+            return try rt.beginWaiting() orelse rt.snapshot();
+        }
+
+        /// Does a call of the window `id` run, or wait for an effect a newer call replaced?
+        fn windowHasCalls(rt: *Self, id: u64) bool {
+            for (rt.calls(rt.scratch.allocator())) |held| {
+                const box: *const Box = @alignCast(@fieldParentPtr("request", held.request));
+                if (box.window == id) return true;
+            }
+            return false;
+        }
+
+        /// While a close waits, the call of `box` of the window closing reported how its effect
+        /// ended: it ends with it, and takes no step, handing on the turns it held. The window
+        /// closes once no call of it is left.
+        fn endClosing(rt: *Self, box: *Box) Broken!Event {
+            const id = box.window.?;
+            rt.release(box);
+            rt.unlist(box);
+            rt.freeBox(box);
+            rt.closeIfDone(id);
+            return try rt.beginWaiting() orelse rt.snapshot();
+        }
+
+        /// Closes the window `id` where a close waits for its calls and none is left.
+        fn closeIfDone(rt: *Self, id: u64) void {
+            const w = rt.openWindow(id) orelse return;
+            if (w.closing and !rt.windowHasCalls(id)) rt.closeNow(w);
+        }
+
+        /// Closes `w`, whose calls ended: its views close, the app core hears of it, its runs
+        /// are off, and it is freed when the next message begins.
+        fn closeNow(rt: *Self, w: *Window) void {
+            while (w.stack.items.len != 0) rt.pop(w);
+            rt.app.vtable.onCloseWindow(rt.app.ptr, w.ref());
+            rt.turn(.{ .window = w.id }, &.{});
+            rt.probed(.{ .window_closed = w.kind() });
+            const at = std.mem.indexOfScalar(*Window, rt.opened.items, w).?;
+            _ = rt.opened.orderedRemove(at);
+            must(rt.closed_windows.append(rt.gpa, w));
+            rt.changed();
+        }
+
         fn resolveInner(rt: *Self, request_id: u64, outcome: Outcome) Broken!Event {
             if (rt.draining.fetchOrderedRemove(request_id)) |entry| {
                 // The replaced call's effect ended, and with it its hold on the subject and on
                 // the turn of the effect.
+                const of_window = entry.value.window;
                 rt.release(entry.value);
                 rt.freeBox(entry.value);
                 rt.changed();
+                if (of_window) |id| rt.closeIfDone(id);
                 return try rt.beginWaiting() orelse rt.snapshot();
             }
             const box = rt.findBox(request_id) orelse return rt.snapshot(); // late: the call ended
             if (rt.status == .quitting) return rt.endQuitting(box);
+            if (box.window) |id| if (rt.openWindow(id).?.closing) return rt.endClosing(box);
             rt.release(box);
             return rt.stepEnded(box, outcome);
         }
@@ -2511,7 +3170,7 @@ pub fn Runtime(comptime M: type) type {
                 .done => {
                     if (call.mode == .detached) return rt.snapshot();
                     const then = box.then_override orelse opDef(call.op).then;
-                    return rt.resolveTarget(w, then, call.action, call.payload, box.context, null, null);
+                    return rt.resolveTarget(w, then, call.action, call.payload, box.context, null, null, call.op);
                 },
                 .going => unreachable,
             }
@@ -2585,23 +3244,28 @@ pub fn Runtime(comptime M: type) type {
         fn unlist(rt: *Self, box: *Box) void {
             const id = box.request.call.id;
             _ = rt.cancelling.remove(id);
-            const w = rt.windowOfCall(box);
-            if (w.pending == box) w.pending = null else _ = rt.background.orderedRemove(id);
+            const slot = rt.slotOf(rt.windowOfCall(box));
+            if (slot.pending == box) slot.pending = null else _ = rt.background.orderedRemove(id);
             rt.changed();
+        }
+
+        /// The slot of `in`, or the app's for null.
+        fn slotOf(rt: *Self, in: ?*Window) *Slot {
+            return if (in) |w| &w.slot else &rt.app_slot;
         }
 
         /// The call `onError` tells the app core of, with the request it
         /// made, if any.
         const Tell = struct { call: *const OpCall, made: ?*const Box = null };
 
-        /// Follows the error route of `err` in `w`, whose error it is, with
-        /// its name and cause copied there, once. The app core hears of it if
-        /// `tell` is set: for `Busy`, which no hook of the call saw, and for
-        /// the error `prepare` failed the call with, which a hook that only
-        /// reads could not keep.
+        /// Follows the error route of `err` in `in`, or in no window for null,
+        /// whose error it is, with its name and cause copied there, once. The
+        /// app core hears of it if `tell` is set: for `Busy`, which no hook of
+        /// the call saw, and for the error `prepare` failed the call with,
+        /// which a hook that only reads could not keep.
         fn onError(
             rt: *Self,
-            w: *Window,
+            in: ?*Window,
             op: M.Operation,
             err: OpError,
             tell: ?Tell,
@@ -2609,15 +3273,14 @@ pub fn Runtime(comptime M: type) type {
             payload: M.Payload,
             context: M.Context,
         ) Broken!Event {
-            w.err = null; // it points into the arena
-            _ = w.err_arena.reset(.retain_capacity);
-            w.err = .{ .name = err.name, .cause = must(w.err_arena.allocator().dupe(u8, err.cause)) };
+            const slot = rt.slotOf(in);
+            slot.setError(.{ .name = err.name, .cause = err.cause }, false);
             if (tell) |t| {
                 rt.app.vtable.applyError(rt.app.ptr, t.call, t.made, err);
                 rt.changed();
             }
             const id = indexOf(err.name);
-            const kept: OpError = .{ .name = err.name, .cause = w.err.?.cause, .data = err.data };
+            const kept: OpError = .{ .name = err.name, .cause = slot.err.?.cause, .data = err.data };
             const next = if (errorRoute(opDef(op).errors, id)) |found| blk: {
                 rt.probed(.{ .op_error = .{ .op = op, .route = found.place, .@"error" = kept } });
                 break :blk found;
@@ -2629,60 +3292,111 @@ pub fn Runtime(comptime M: type) type {
                 "{t}: {t} has no error route ({s})",
                 .{ op, err.name, err.cause },
             ));
-            w.err_quiet = next.quiet;
-            return rt.resolveTarget(w, next.target, action, payload, context, null, null);
+            slot.err_quiet = next.quiet;
+            return rt.resolveTarget(in, next.target, action, payload, context, null, null, op);
         }
 
-        /// Goes to `first` in `w` and on from there, until a view is shown or
-        /// the machine waits. `first_then` and `first_form` are for the first
+        /// Goes to `first` in `in`, or in no window for null, and on from
+        /// there, until a view is shown, a window opens or closes or the
+        /// machine waits. `first_then` and `first_form` are for the first
         /// operation on the way: the `then` that replaces its own, and the
-        /// form the action submitted. A case or the `otherwise` of a route
-        /// adds its constants to `context` for what follows it.
+        /// form the action submitted. `via` is the operation whose `then` or
+        /// error route `first` is, if any. A case or the `otherwise` of a
+        /// route adds its constants to `context` for what follows it.
         fn resolveTarget(
             rt: *Self,
-            w: *Window,
+            in: ?*Window,
             first: m.Target,
             action: ?M.Action,
             payload: M.Payload,
             context_in: M.Context,
             first_then: ?m.Target,
             first_form: ?M.Form,
+            via_in: ?M.Operation,
         ) Broken!Event {
             const a = rt.scratch.allocator();
             var context = context_in;
             var target = first;
             var then_override = first_then;
             var form = first_form;
+            var via = via_in;
             // The count is the message's, not this call's: an error route can lead back here.
             while (rt.steps < max_steps) {
                 rt.steps += 1;
                 switch (target) {
                     .replace => |inner| {
+                        const w = in orelse return rt.broken("a `replace` with no window");
                         if (w.top()) |f| if (viewDef(f.view).kind != .main) rt.pop(w);
                         target = inner.*;
                         continue;
                     },
                     .quit => return rt.quit(),
                     .stay, .back, .home => {
+                        // `.stay` with no window shows the windows again.
+                        const w = in orelse if (target == .stay) return rt.snapshot() else return rt.broken(
+                            print(a, "'{t}' with no window", .{target}),
+                        );
                         if (w.stack.items.len == 0)
                             return rt.fail(.no_view, print(a, "'{t}' with no view open", .{target}));
                         if (target == .back and w.stack.items.len > 1) rt.pop(w);
                         while (target == .home and w.stack.items.len > 1) rt.pop(w);
-                        return .{ .shown = try rt.makeShown() };
+                        return rt.snapshot();
                     },
                     .view => |v| {
+                        const w = in orelse return rt.broken(print(a, "{t} with no window", .{toEnum(M.View, v)}));
                         try rt.show(w, toEnum(M.View, v), context);
-                        return .{ .shown = try rt.makeShown() };
+                        return rt.snapshot();
+                    },
+                    .open => |k| {
+                        const opened = try rt.openKind(in, toEnum(M.WindowKind, k), context, true);
+                        if (opened.new) return rt.beginWindow(opened.w);
+                        return rt.snapshot();
+                    },
+                    .open_at => |o| {
+                        const opened = try rt.openKind(in, toEnum(M.WindowKind, o.kind), context, true);
+                        const w = opened.w;
+                        if (opened.new) {
+                            const started = try rt.beginWindow(w);
+                            if (started != .shown or rt.openWindow(w.id) == null) return started;
+                        }
+                        // Where a call holds the window's slot, it shows what it waits for.
+                        if (w.slot.pending != null) return rt.snapshot();
+                        var at = windowContext(w);
+                        typed.merge(&at, context);
+                        return rt.resolveTarget(w, o.target.*, action, payload, at, then_override, form, via);
+                    },
+                    .open_each => |k| {
+                        const kind = toEnum(M.WindowKind, k);
+                        const each = rt.app.vtable.opens(a, rt.app.ptr, kind);
+                        for (each, 0..) |params, i| {
+                            var of_window: M.Context = .{};
+                            typed.merge(&of_window, params);
+                            // An error of no window is shown in the last, which comes to the front last.
+                            const opened = try rt.openKind(in, kind, of_window, i == each.len - 1);
+                            if (!opened.new) continue;
+                            const started = try rt.beginWindow(opened.w);
+                            if (started != .shown) return started;
+                        }
+                        return rt.snapshot();
+                    },
+                    .reopen => |k| {
+                        const w = in orelse return rt.broken("a `.reopen` with no window");
+                        return rt.reopen(w, toEnum(M.WindowKind, k), context, via, action, payload);
+                    },
+                    .close => {
+                        const w = in orelse return rt.broken("a `.close` with no window");
+                        return rt.close(w);
                     },
                     .route => |r| {
                         const route = routeDef(r);
                         const cx: RouteCx = .{
                             .state = rt.liveState(),
-                            .view = if (w.top()) |f| f.view else null,
+                            .view = if (in) |w| if (w.top()) |f| f.view else null else null,
                             .context = context,
                             .payload = payload,
-                            .@"error" = w.err,
-                            .answers = rt,
+                            .@"error" = rt.slotOf(in).err,
+                            .answers = .{ .rt = rt, .w = in },
+                            .window = if (in) |w| .{ .rt = rt, .w = w } else null,
                         };
                         const which = toEnum(M.Route, r);
                         const taken: ?usize = for (0..route.cases.len) |i| {
@@ -2701,22 +3415,128 @@ pub fn Runtime(comptime M: type) type {
                     },
                     .operation => |o| {
                         const op = toEnum(M.Operation, o);
-                        if (try rt.runOperation(w, op, action, payload, context, then_override, form)) |event|
+                        if (try rt.runOperation(in, op, action, payload, context, then_override, form)) |event|
                             return event;
                         target = then_override orelse opDef(op).then;
                         then_override = null;
                         form = null;
+                        via = op;
                     },
                 }
             }
             return rt.fail(.loop, print(a, "more than {d} steps without showing a view", .{max_steps}));
         }
 
-        /// Runs an operation in `w`. Returns the event to stop at, or null to
-        /// continue with its `then`. A request it makes is noted in `started`.
-        fn runOperation(
+        /// The window of `kind` with the params `context` holds, from `from`,
+        /// or from no window for null: brought to the front where it is
+        /// open, opened where not, `new`, to begin at its kind's `start`. An
+        /// error of a call made in no window goes with it, where `carry`, to
+        /// be shown there.
+        fn openKind(rt: *Self, from: ?*Window, kind: M.WindowKind, context: M.Context, carry: bool) Broken!Opened {
+            const params = typed.pickCase(M.Window, kind, context) orelse return rt.broken(
+                print(rt.scratch.allocator(), "the window {t} is opened without a param it requires", .{kind}),
+            );
+            var out: Opened = undefined;
+            if (rt.windowWith(params)) |w| {
+                out = .{ .w = w, .new = false };
+            } else {
+                const w = must(rt.gpa.create(Window));
+                w.* = .{
+                    .id = rt.next_window,
+                    .window = undefined,
+                    .params_arena = .init(rt.gpa),
+                    .slot = .init(rt.gpa),
+                    .form_arena = .init(rt.gpa),
+                    .state_arena = .init(rt.gpa),
+                    .answered_arena = .init(rt.gpa),
+                };
+                w.window = typed.clone(w.params_arena.allocator(), params);
+                rt.next_window += 1;
+                must(rt.opened.append(rt.gpa, w));
+                rt.app.vtable.onOpenWindow(rt.app.ptr, w.ref());
+                rt.probed(.{ .window_opened = kind });
+                rt.changed();
+                out = .{ .w = w, .new = true };
+            }
+            rt.toFront(out.w);
+            if (from == null and carry) if (rt.app_slot.err) |err| {
+                out.w.slot.setError(err, rt.app_slot.err_quiet);
+                rt.app_slot.clearError();
+            };
+            return out;
+        }
+
+        /// A window `openKind` opened, `new`, or brought to the front.
+        const Opened = struct { w: *Window, new: bool };
+
+        /// The open window with the kind and the params of `params`, if any.
+        fn windowWith(rt: *const Self, params: M.Window) ?*Window {
+            for (rt.opened.items) |w| if (typed.eql(w.window, params)) return w;
+            return null;
+        }
+
+        fn toFront(rt: *Self, w: *Window) void {
+            rt.fronts += 1;
+            w.front = rt.fronts;
+        }
+
+        /// Begins `w`, which just opened or took new params, at its kind's
+        /// `start`, with its params as the context and nothing else.
+        fn beginWindow(rt: *Self, w: *Window) Broken!Event {
+            const start_of = tables.windows[indexOf(w.kind())].start;
+            return rt.resolveTarget(w, start_of, null, .none, windowContext(w), null, null, null);
+        }
+
+        /// `w` takes the params of `kind` `context` holds, keeping its id: its
+        /// views close, the app core hears of a close and an open, its runs of
+        /// sources are turned off, and it begins at the kind's `start`. Where
+        /// another window has those params, that one comes to the front and
+        /// `w` stays as it is. Where a call holds the slot of `w`, the
+        /// operation `via` it was reached from fails with `Busy`.
+        fn reopen(
             rt: *Self,
             w: *Window,
+            kind: M.WindowKind,
+            context: M.Context,
+            via: ?M.Operation,
+            action: ?M.Action,
+            payload: M.Payload,
+        ) Broken!Event {
+            const a = rt.scratch.allocator();
+            const params = typed.pickCase(M.Window, kind, context) orelse
+                return rt.broken(print(a, "the window {t} is reopened without a param it requires", .{kind}));
+            if (rt.windowWith(params)) |other| if (other != w) {
+                rt.toFront(other);
+                return rt.snapshot();
+            };
+            if (w.slot.pending) |p| {
+                const op = via orelse return rt.broken("a `.reopen` while the slot is taken, from no operation");
+                const cause = print(a, "waiting for {t}", .{p.request.call.op});
+                const busy_now: OpError = .{ .name = .Busy, .cause = cause };
+                return rt.onError(w, op, busy_now, null, action, payload, context);
+            }
+            while (w.stack.items.len != 0) rt.pop(w);
+            rt.app.vtable.onCloseWindow(rt.app.ptr, w.ref());
+            rt.turn(.{ .window = w.id }, &.{});
+            // The old params stay until the next message: the context may point into them.
+            const old = w.params_arena;
+            w.params_arena = .init(rt.gpa);
+            w.window = typed.clone(w.params_arena.allocator(), params);
+            must(rt.retired.append(rt.gpa, old));
+            w.slot.clearError();
+            rt.app.vtable.onOpenWindow(rt.app.ptr, w.ref());
+            rt.probed(.{ .window_reopened = kind });
+            rt.toFront(w);
+            rt.changed();
+            return rt.beginWindow(w);
+        }
+
+        /// Runs an operation in `in`, or in no window for null. Returns the
+        /// event to stop at, or null to continue with its `then`. A request it
+        /// makes is noted in `started`.
+        fn runOperation(
+            rt: *Self,
+            in: ?*Window,
             op: M.Operation,
             action: ?M.Action,
             payload: M.Payload,
@@ -2736,28 +3556,31 @@ pub fn Runtime(comptime M: type) type {
             // The checker makes sure every way to an operation supplies its params.
             const params = typed.pickCase(M.OpParams, op, box.context) orelse
                 return rt.broken(print(a, "{t} is called without a param it requires", .{op}));
+            box.window = if (in) |w| w.id else null;
             box.request.call = .{
                 .op = op,
                 .action = action,
                 .payload = typed.clone(ba, payload),
                 .params = params,
                 .form = form,
-                .view = if (w.top()) |f| f.view else null,
-                .stack = w.stackViews(ba),
+                .view = if (in) |w| if (w.top()) |f| f.view else null else null,
+                .stack = if (in) |w| w.stackViews(ba) else &.{},
                 .mode = mode,
                 .id = rt.next_id,
+                .window = if (in) |w| typed.clone(ba, w.ref()) else null,
             };
             const call = &box.request.call;
+            const slot = rt.slotOf(in);
             // The slot is taken: the call is not prepared, and fails with `Busy`.
-            if (mode != .concurrent) if (w.pending) |p| {
+            if (mode != .concurrent) if (slot.pending) |p| {
                 const cause = print(a, "waiting for {t}", .{p.request.call.op});
                 const busy_now: OpError = .{ .name = .Busy, .cause = cause };
-                return try rt.onError(w, op, busy_now, .{ .call = call }, action, payload, context);
+                return try rt.onError(in, op, busy_now, .{ .call = call }, action, payload, context);
             };
             switch (rt.prepareCall(ba, call)) {
                 .fail => |raised| {
                     const err = rt.checkError(op, raised);
-                    return try rt.onError(w, op, err, .{ .call = call }, action, payload, context);
+                    return try rt.onError(in, op, err, .{ .call = call }, action, payload, context);
                 },
                 .request => |request_of| {
                     rt.fillRequest(box, request_of);
@@ -2769,7 +3592,7 @@ pub fn Runtime(comptime M: type) type {
                         must(rt.background.put(rt.gpa, call.id, box));
                     } else {
                         box.then_override = then_override;
-                        w.pending = box;
+                        slot.pending = box;
                     }
                     keep = true;
                     rt.changed();
@@ -2784,7 +3607,7 @@ pub fn Runtime(comptime M: type) type {
                         .fail => |err| {
                             rt.unlist(box);
                             defer rt.freeBox(box);
-                            return try rt.onError(w, op, err, null, action, payload, context);
+                            return try rt.onError(in, op, err, null, action, payload, context);
                         },
                     }
                 },
@@ -2856,7 +3679,7 @@ pub fn Runtime(comptime M: type) type {
             fb.frame = .{ .view = view, .params = typed.clone(fb.arena.allocator(), params) };
             must(w.stack.append(rt.gpa, fb));
             w.revision += 1;
-            rt.app.vtable.onOpen(rt.app.ptr, fb.frame);
+            rt.app.vtable.onOpen(rt.app.ptr, w.ref(), fb.frame);
             rt.changed();
         }
 
@@ -2866,24 +3689,25 @@ pub fn Runtime(comptime M: type) type {
             const fb = w.stack.pop().?;
             must(rt.closed.append(rt.gpa, fb));
             w.revision += 1;
-            rt.app.vtable.onClose(rt.app.ptr, fb.frame);
+            rt.app.vtable.onClose(rt.app.ptr, w.ref(), fb.frame);
             rt.changed();
         }
 
         /// A view with `requires` is only shown while it holds; otherwise the
         /// machine goes where it says. Only the top view of `w` is checked,
-        /// and not while it waits for a blocking call.
+        /// and not while it waits for a blocking call or a close waits.
         fn leaveViewsThatLostTheirGround(rt: *Self, w: *Window) Broken!void {
             const a = rt.scratch.allocator();
             for (0..max_steps) |_| {
                 const frame = w.top() orelse return;
                 const otherwise = viewDef(frame.view).requires orelse return;
-                if (w.waiting() != null) return;
+                if (w.slot.waiting() != null or w.closing) return;
                 const cx: ViewCx = .{
                     .state = rt.liveState(),
                     .view = frame.view,
                     .params = frame.params,
-                    .answers = rt,
+                    .answers = .{ .rt = rt, .w = w },
+                    .window = .{ .rt = rt, .w = w },
                 };
                 if (M.conditions.requires(frame.view, cx)) return;
                 if (otherwise != .view and w.stack.items.len == 1) return rt.broken(print(
@@ -2894,7 +3718,7 @@ pub fn Runtime(comptime M: type) type {
                 switch (otherwise) {
                     .back => rt.pop(w),
                     .home => while (w.stack.items.len > 1) rt.pop(w),
-                    .view => |v| try rt.show(w, toEnum(M.View, v), .{}),
+                    .view => |v| try rt.show(w, toEnum(M.View, v), windowContext(w)),
                     else => unreachable, // the checks allow only back, home or a view
                 }
             }
@@ -2902,46 +3726,65 @@ pub fn Runtime(comptime M: type) type {
         }
 
         fn makeShown(rt: *Self) Broken!*const Shown {
-            const w = &rt.window;
             // While quitting, the views stay as they are.
-            if (rt.status != .quitting) try rt.leaveViewsThatLostTheirGround(w);
+            if (rt.status != .quitting) for (rt.opened.items) |w| try rt.leaveViewsThatLostTheirGround(w);
             _ = rt.shown_arena.reset(.retain_capacity);
             const a = rt.shown_arena.allocator();
             const in_flight = rt.running(a);
-            // Every open view shows what the model says now: its view model is built with each event.
-            const stack = must(a.alloc(OpenView, w.stack.items.len));
-            for (stack, w.stack.items) |*open, fb| open.* = .{
-                .view = fb.frame.view,
-                .kind = viewDef(fb.frame.view).kind,
-                .params = fb.frame.params,
-                .view_model = rt.app.vtable.viewModel(a, rt.app.ptr, fb.frame, in_flight),
-            };
-            const entries = rt.entriesOf(a, in_flight);
-            const offered = rt.offer(w, a, true);
+            const windows_shown = must(a.alloc(OpenWindow, rt.opened.items.len));
+            for (windows_shown, rt.opened.items) |*out, w| {
+                const ref = w.ref();
+                // Every open view shows what the model says now: its view model is built with each event.
+                const stack = must(a.alloc(OpenView, w.stack.items.len));
+                for (stack, w.stack.items) |*open, fb| open.* = .{
+                    .view = fb.frame.view,
+                    .kind = viewDef(fb.frame.view).kind,
+                    .params = fb.frame.params,
+                    .view_model = rt.app.vtable.viewModel(a, rt.app.ptr, ref, fb.frame, in_flight),
+                };
+                const offered = rt.offer(w, a, true);
+                out.* = .{
+                    .id = w.id,
+                    .kind = w.kind(),
+                    .params = w.window,
+                    .stack = stack,
+                    .@"error" = if (w.slot.err_quiet) null else w.slot.err,
+                    .form = if (rt.topForm(w)) |f| typed.clone(a, f.*) else null,
+                    .actions = offered.actions,
+                    .withheld = offered.withheld,
+                    .revision = w.revision,
+                    .closing = w.closing,
+                    .front = w.front,
+                };
+            }
             const shown = must(a.create(Shown));
             shown.* = .{
-                .stack = stack,
-                .@"error" = if (w.err_quiet) null else w.err,
-                .form = if (rt.topForm(w)) |f| typed.clone(a, f.*) else null,
-                .actions = offered.actions,
-                .withheld = offered.withheld,
-                .running = entries,
-                .revision = w.revision,
+                .windows = windows_shown,
+                .app_actions = rt.offerApp(a),
+                .running = rt.entriesOf(a, in_flight),
                 .quitting = rt.status == .quitting,
             };
             return shown;
         }
 
+        /// The event of the windows as they are, unless the machine failed
+        /// or the session finished. A window with no view open and no blocking
+        /// call of its own fails the machine with `no_view`, but while a quit
+        /// waits.
         fn snapshot(rt: *Self) Broken!Event {
             switch (rt.status) {
                 .failed => return .{ .failed = rt.failed },
                 .finished => return .finished,
                 .new, .running, .quitting => {},
             }
-            if (rt.window.stack.items.len == 0) {
-                if (rt.window.pending != null or rt.status == .quitting) return .waiting;
-                return rt.fail(.no_view, "no view is open");
-            }
+            if (rt.status != .quitting) for (rt.opened.items) |w| {
+                if (w.stack.items.len != 0 or w.slot.waiting() != null) continue;
+                return rt.fail(.no_view, print(
+                    rt.scratch.allocator(),
+                    "no view is open in the window {d} of {t}",
+                    .{ w.id, w.kind() },
+                ));
+            };
             return .{ .shown = try rt.makeShown() };
         }
 
@@ -2951,13 +3794,22 @@ pub fn Runtime(comptime M: type) type {
         /// for a reason of their condition, each with its words.
         const Offer = struct { actions: []const M.Action, withheld: []const Withheld };
 
-        /// What the top view of `w` offers now, in `a`; the actions withheld
-        /// only `with_withheld`, since each asks the app core for its words.
+        /// What the window `w` offers now, in `a`: the actions of its top view,
+        /// global and the app's among them, or with no view the action that
+        /// closes and the app's; nothing while a close waits. The actions
+        /// withheld only `with_withheld`, since each asks the app core for its
+        /// words.
         fn offer(rt: *Self, w: *Window, a: Allocator, with_withheld: bool) Offer {
-            if (rt.status != .running) return .{ .actions = &.{}, .withheld = &.{} };
-            const frame = w.top() orelse return .{ .actions = &.{}, .withheld = &.{} };
+            if (rt.status != .running or w.closing) return .{ .actions = &.{}, .withheld = &.{} };
             const live = rt.liveState();
             var actions: std.ArrayList(M.Action) = .empty;
+            const frame = w.top() orelse {
+                for (closer_accepted) |*info| must(actions.append(a, toEnum(M.Action, info.def.action)));
+                for (tables.app) |*info| if (rt.appRefusal(info, live) == null) {
+                    must(actions.append(a, toEnum(M.Action, info.def.action)));
+                };
+                return .{ .actions = actions.items, .withheld = &.{} };
+            };
             var held: std.ArrayList(Withheld) = .empty;
             for (viewDef(frame.view).accepts) |*info| {
                 const action = toEnum(M.Action, info.def.action);
@@ -2971,10 +3823,33 @@ pub fn Runtime(comptime M: type) type {
                     .not_available => |why| why orelse continue,
                     .busy, .form => continue,
                 };
-                const why = rt.app.vtable.whyNot(a, rt.app.ptr, reason, action);
+                const why = rt.app.vtable.whyNot(a, rt.app.ptr, w.ref(), reason, action);
                 must(held.append(a, .{ .action = action, .reason = reason, .why = why }));
             }
             return .{ .actions = actions.items, .withheld = held.items };
+        }
+
+        /// The app's actions offered with no window now, in `a`.
+        fn offerApp(rt: *Self, a: Allocator) []const M.Action {
+            if (rt.status != .running) return &.{};
+            const live = rt.liveState();
+            var actions: std.ArrayList(M.Action) = .empty;
+            for (tables.app) |*info| if (rt.appRefusal(info, live) == null) {
+                must(actions.append(a, toEnum(M.Action, info.def.action)));
+            };
+            return actions.items;
+        }
+
+        /// Why the app's action `info` can't run now, or null if it can: the
+        /// app's slot keeps it out, or its `when` doesn't hold, with the
+        /// reason of a condition that names its reasons. The reason is null
+        /// for one kept out.
+        fn appRefusal(rt: *Self, info: *const m.Accepted, live: *const State) ?(?M.Reason) {
+            if (rt.app_slot.busy(info)) return @as(?M.Reason, null);
+            return switch (M.conditions.appVerdict(info.place, .{ .state = live })) {
+                .yes => null,
+                .no => |why| why,
+            };
         }
 
         fn findAction(view: M.View, action: M.Action) ?*const m.Accepted {
@@ -2982,23 +3857,32 @@ pub fn Runtime(comptime M: type) type {
             return null;
         }
 
-        /// The view that declares an action it accepts, or null for a global one.
-        fn sourceOf(info: *const m.Accepted) ?M.View {
-            return if (info.source) |view| toEnum(M.View, view) else null;
+        /// The detail of a `busy` rejection by `slot`, in the scratch arena.
+        fn waitingFor(rt: *Self, slot: *const Slot) []const u8 {
+            return print(rt.scratch.allocator(), "waiting for {t}", .{slot.pending.?.request.call.op});
         }
 
-        /// The detail of a `busy` rejection in `w`, in the scratch arena.
-        fn waitingFor(rt: *Self, w: *const Window) []const u8 {
-            return print(rt.scratch.allocator(), "waiting for {t}", .{w.pending.?.request.call.op});
-        }
-
-        /// Why an action of the top view of `w` can't run now, or null if it can.
-        /// A call that keeps it out comes first, then its `when`, then its form.
+        /// Why an action `w` takes, of its top view or the one that closes with
+        /// no view open, can't run now, or null if it can. An app action is
+        /// the app's to refuse. A call that keeps it out comes first, then its
+        /// `when`, then its form.
         fn refusal(rt: *Self, w: *Window, info: *const m.Accepted, live: *const State) ?Refusal(M.Reason) {
-            if (w.busy(info)) return .busy;
-            const frame = w.top().?;
-            const cx: ViewCx = .{ .state = live, .view = frame.view, .params = frame.params, .answers = rt };
-            switch (M.conditions.verdict(sourceOf(info), info.place, cx)) {
+            if (info.app) {
+                if (rt.app_slot.busy(info)) return .busy;
+                const why = rt.appRefusal(info, live) orelse return null;
+                return .{ .not_available = why };
+            }
+            if (w.slot.busy(info)) return .busy;
+            // With no view open, the action that closes is taken whatever its `when`.
+            const frame = w.top() orelse return null;
+            const cx: ViewCx = .{
+                .state = live,
+                .view = frame.view,
+                .params = frame.params,
+                .answers = .{ .rt = rt, .w = w },
+                .window = .{ .rt = rt, .w = w },
+            };
+            switch (M.conditions.verdict(.of(info), info.place, cx)) {
                 .yes => {},
                 .no => |why| return .{ .not_available = why },
             }
@@ -3018,7 +3902,7 @@ pub fn Runtime(comptime M: type) type {
         fn refuseSubmit(rt: *Self, w: *Window, view: M.View) Broken!Event {
             const form = M.formOf(view).?;
             w.refused[indexOf(form)] += 1;
-            rt.app.vtable.onRefused(rt.app.ptr, form);
+            rt.app.vtable.onRefused(rt.app.ptr, w.ref(), form);
             rt.changed();
             return rt.snapshot();
         }
@@ -3037,7 +3921,7 @@ pub fn Runtime(comptime M: type) type {
                 return held;
             };
             _ = w.form_arena.reset(.retain_capacity);
-            const checked = rt.app.vtable.validate(w.form_arena.allocator(), rt.app.ptr, form);
+            const checked = rt.app.vtable.validate(w.form_arena.allocator(), rt.app.ptr, w.ref(), form);
             const valid = switch (checked) {
                 inline else => |c| c.valid(),
             };
@@ -3126,14 +4010,28 @@ pub fn Runtime(comptime M: type) type {
             return &rt.live.?;
         }
 
+        /// The live state of `w`: built by the app core when a condition first
+        /// reads it, and again after `changed`. Valid until then.
+        fn windowStateOf(rt: *Self, w: *Window) *const M.WindowState {
+            if (w.state == null) {
+                _ = w.state_arena.reset(.retain_capacity);
+                const a = w.state_arena.allocator();
+                w.state = rt.app.vtable.windowState(a, rt.app.ptr, w.ref(), rt.running(a));
+            }
+            return &w.state.?;
+        }
+
         /// A hook that can change the model was called, or the requests in
         /// flight changed: the live state is no longer the one held, nor are
-        /// the answers of the projections.
+        /// those of the windows, the forms or the answers of the projections.
         fn changed(rt: *Self) void {
             rt.live = null;
-            rt.window.form = null;
-            rt.answered = .empty;
-            _ = rt.answered_arena.reset(.retain_capacity);
+            for (rt.opened.items) |w| {
+                w.form = null;
+                w.state = null;
+                w.answered = .empty;
+                _ = w.answered_arena.reset(.retain_capacity);
+            }
         }
 
         /// The request `prepare` makes of `call`. The model stays as it was.
@@ -3183,7 +4081,8 @@ pub fn Runtime(comptime M: type) type {
 
         fn findBox(rt: *const Self, request_id: u64) ?*Box {
             if (rt.background.get(request_id)) |b| return b;
-            if (rt.window.pending) |p| if (p.request.call.id == request_id) return p;
+            if (rt.app_slot.pending) |p| if (p.request.call.id == request_id) return p;
+            for (rt.opened.items) |w| if (w.slot.pending) |p| if (p.request.call.id == request_id) return p;
             return null;
         }
 
@@ -3197,7 +4096,7 @@ pub fn Runtime(comptime M: type) type {
         fn entriesOf(rt: *Self, a: Allocator, in_flight: []const Running) []const Entry {
             var out: std.ArrayList(Entry) = .empty;
             const doing = rt.app.vtable.doing;
-            if (rt.window.pending) |p| must(out.append(a, .of(in_flight[out.items.len], doing(a, rt.app.ptr, p))));
+            for (rt.slotted(a)) |p| must(out.append(a, .of(in_flight[out.items.len], doing(a, rt.app.ptr, p))));
             for (rt.background.values()) |b|
                 must(out.append(a, .of(in_flight[out.items.len], doing(a, rt.app.ptr, b))));
             std.debug.assert(out.items.len == in_flight.len);
@@ -3210,9 +4109,11 @@ pub fn Runtime(comptime M: type) type {
                 .id = r.call.id,
                 .op = r.call.op,
                 .mode = r.call.mode,
+                .window = box.window,
                 .task = r.call.task,
-                // While quitting, every executor is told to stop, and nothing is left to cancel.
-                .cancellable = r.cancellable and rt.status != .quitting,
+                // While quitting, or a close of its window waits, every executor of it is told to
+                // stop, and nothing is left to cancel.
+                .cancellable = r.cancellable and rt.status != .quitting and !rt.closingCall(box),
                 .cancelling = rt.cancelling.contains(r.call.id),
                 .subject = r.subject,
                 // A step that waits for the turn of its effect has none handed out.
@@ -3222,10 +4123,24 @@ pub fn Runtime(comptime M: type) type {
             };
         }
 
-        /// The window the call of `box` was made in: the runtime's one window.
-        fn windowOfCall(rt: *Self, box: *const Box) *Window {
-            _ = box;
-            return &rt.window;
+        /// The window the call of `box` was made in, null for no window. A
+        /// window's calls end before it closes.
+        fn windowOfCall(rt: *const Self, box: *const Box) ?*Window {
+            const id = box.window orelse return null;
+            return rt.openWindow(id).?;
+        }
+
+        /// Is the call of `box` one of a window a close waits for?
+        fn closingCall(rt: *const Self, box: *const Box) bool {
+            const w = rt.windowOfCall(box) orelse return false;
+            return w.closing;
+        }
+
+        /// Is the call `request_id` one of a window a close waits for? Its
+        /// executor is told to stop, as at a quit.
+        pub fn isClosing(rt: *const Self, request_id: u64) bool {
+            const box = rt.draining.get(request_id) orelse rt.findBox(request_id) orelse return false;
+            return rt.closingCall(box);
         }
 
         fn newBox(rt: *Self) *Box {
@@ -3274,9 +4189,13 @@ pub fn Runtime(comptime M: type) type {
         fn freeWindow(rt: *Self, w: *Window) void {
             for (w.stack.items) |f| rt.freeFrame(f);
             w.stack.deinit(rt.gpa);
-            if (w.pending) |b| rt.freeBox(b);
-            w.err_arena.deinit();
+            if (w.slot.pending) |b| rt.freeBox(b);
+            w.slot.err_arena.deinit();
             w.form_arena.deinit();
+            w.params_arena.deinit();
+            w.state_arena.deinit();
+            w.answered_arena.deinit();
+            rt.gpa.destroy(w);
         }
 
         // ---- the tables ----

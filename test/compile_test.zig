@@ -17,7 +17,13 @@ fn state(status: t.Status, repo: ?t.Repo) t.State {
 }
 
 /// What a `when` and a `requires` read. The machine has no projections: nothing answers them.
-const ViewCx = struct { state: *const t.State, view: ?g.View, params: g.ViewParams, answers: void = {} };
+const ViewCx = struct {
+    state: *const t.State,
+    view: ?g.View,
+    params: g.ViewParams,
+    answers: void = {},
+    window: ?void = null,
+};
 
 fn at(s: *const t.State, params: g.ViewParams) ViewCx {
     return .{ .state = s, .view = std.meta.activeTag(params), .params = params };
@@ -43,7 +49,12 @@ test "the enums name the views, routes, operations, tasks and actions in their o
 
 test "the tables hold targets, modes and the case of each payload" {
     const tables = g.machine;
-    try expectEqual(uim.machine.Target{ .view = 0 }, tables.start);
+    // A machine that names no windows opens its one window, of the kind `main`, at its start.
+    try expectEqual(uim.machine.Target{ .open = 0 }, tables.start);
+    try expectEqualStrings("main", tables.windows[0].name);
+    try expectEqual(uim.machine.Target{ .view = 0 }, tables.windows[0].start);
+    try expectEqual(1, @typeInfo(g.WindowKind).@"enum".field_names.len);
+    try expectEqual(1, g.kindsOf(.Home).len);
     const home = tables.views[0];
     try expectEqualStrings("Home", home.name);
     try expect(home.global and home.kind == .main and home.requires == null);
@@ -96,19 +107,19 @@ test "the unions of the hooks have a case for each view, operation and effect" {
 }
 
 test "the constant params of an action" {
-    const fixed = g.actionConstants(.Home, 5);
+    const fixed = g.actionConstants(.{ .view = .Home }, 5);
     try expectEqualStrings("/fixed", fixed.path.?);
     try expectEqualStrings("f", fixed.label.?);
-    const tagged = g.actionConstants(.Home, 6);
+    const tagged = g.actionConstants(.{ .view = .Home }, 6);
     try expectEqualStrings("a", tagged.tags.?[0].key);
     try expectEqual(t.Status.idle, tagged.tags.?[0].value);
     try expectEqual(3, tagged.where.?.next.?.x);
-    try expectEqual(null, g.actionConstants(.Home, 0).path);
-    try expectEqual(null, g.actionConstants(null, 0).path);
+    try expectEqual(null, g.actionConstants(.{ .view = .Home }, 0).path);
+    try expectEqual(null, g.actionConstants(.global, 0).path);
 }
 
 test "a view takes its params from a context, and a context takes a view's params" {
-    var ctx = g.actionConstants(.Home, 5);
+    var ctx = g.actionConstants(.{ .view = .Home }, 5);
     const params = uim.typed.pickCase(g.ViewParams, .Detail, ctx).?;
     try expectEqualStrings("/fixed", params.Detail.path);
     try expect(uim.typed.pickCase(g.ViewParams, .Home, ctx) != null);
@@ -127,19 +138,19 @@ test "a view takes its params from a context, and a context takes a view's param
 test "the when of an action reads the state, and the params of its view" {
     const idle = state(.idle, null);
     const busy = state(.busy, null);
-    try expect(c.when(.Home, 2, at(&idle, .{ .Home = {} })));
-    try expect(!c.when(.Home, 2, at(&busy, .{ .Home = {} })));
-    try expect(c.when(.Home, 0, at(&busy, .{ .Home = {} }))); // no condition
-    try expect(c.when(.Home, 1, at(&busy, .{ .Home = {} }))); // one that reads nothing
-    try expect(c.when(.Detail, 1, at(&idle, .{ .Detail = .{ .path = "/a" } })));
-    try expect(!c.when(.Detail, 1, at(&idle, .{ .Detail = .{ .path = "a" } })));
+    try expect(c.when(.{ .view = .Home }, 2, at(&idle, .{ .Home = {} })));
+    try expect(!c.when(.{ .view = .Home }, 2, at(&busy, .{ .Home = {} })));
+    try expect(c.when(.{ .view = .Home }, 0, at(&busy, .{ .Home = {} }))); // no condition
+    try expect(c.when(.{ .view = .Home }, 1, at(&busy, .{ .Home = {} }))); // one that reads nothing
+    try expect(c.when(.{ .view = .Detail }, 1, at(&idle, .{ .Detail = .{ .path = "/a" } })));
+    try expect(!c.when(.{ .view = .Detail }, 1, at(&idle, .{ .Detail = .{ .path = "a" } })));
 }
 
 test "a global action's when reads the top view and the params of whichever view it is" {
     const idle = state(.idle, null);
-    try expect(c.when(null, 0, at(&idle, .{ .Detail = .{ .path = "/a" } })));
-    try expect(!c.when(null, 0, at(&idle, .{ .Detail = .{ .path = "" } })));
-    try expect(!c.when(null, 0, at(&idle, .{ .Home = {} })));
+    try expect(c.when(.global, 0, at(&idle, .{ .Detail = .{ .path = "/a" } })));
+    try expect(!c.when(.global, 0, at(&idle, .{ .Detail = .{ .path = "" } })));
+    try expect(!c.when(.global, 0, at(&idle, .{ .Home = {} })));
 }
 
 test "requires, routes and tasks" {
@@ -220,18 +231,24 @@ test "a condition that reads a param the top view doesn't hold doesn't hold, nor
     const R = @import("sim_machines.zig").reads.M;
     const r = R.conditions;
     const s: R.State = .{ .ok = true };
-    const At = struct { state: *const R.State, view: ?R.View, params: R.ViewParams, answers: void = {} };
+    const At = struct {
+        state: *const R.State,
+        view: ?R.View,
+        params: R.ViewParams,
+        answers: void = {},
+        window: ?void = null,
+    };
     const home: At = .{ .state = &s, .view = .Home, .params = .{ .Home = {} } };
     const empty: At = .{ .state = &s, .view = .Maybe, .params = .{ .Maybe = .{} } };
     const filled: At = .{ .state = &s, .view = .Maybe, .params = .{ .Maybe = .{ .path = "a" } } };
     // `reveal` takes the path as a `[]const u8`: not in Home, nor where it is null.
-    try expect(!r.when(null, 0, home) and !r.when(null, 0, empty) and r.when(null, 0, filled));
+    try expect(!r.when(.global, 0, home) and !r.when(.global, 0, empty) and r.when(.global, 0, filled));
     // `forget` takes it as a `?[]const u8`, and gets the null.
-    try expect(!r.when(null, 1, home) and r.when(null, 1, empty) and !r.when(null, 1, filled));
+    try expect(!r.when(.global, 1, home) and r.when(.global, 1, empty) and !r.when(.global, 1, filled));
     // `home` and `stay` read nothing but the view: worked out at compile time.
-    try expect(!r.when(null, 2, home) and r.when(null, 2, empty));
-    try expect(!r.when(.Home, 2, home));
-    try expect(comptime !r.canHold(.Home, .Home, 2) and r.canHold(.Maybe, null, 2));
+    try expect(!r.when(.global, 2, home) and r.when(.global, 2, empty));
+    try expect(!r.when(.{ .view = .Home }, 2, home));
+    try expect(comptime !r.canHold(.Home, .{ .view = .Home }, 2) and r.canHold(.Maybe, .global, 2));
 }
 
 /// The fields of a form whose type labels each of them.

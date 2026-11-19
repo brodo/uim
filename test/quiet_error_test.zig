@@ -51,6 +51,7 @@ pub const machine: uim.Machine = .{
 
 pub const M = uim.Compiled(machine);
 const Rt = uim.Runtime(M);
+const One = @import("one_window.zig").OneWindow(M);
 
 pub const conditions = struct {
     /// It takes `anytype`, so that a machine made from this one reads it too.
@@ -62,13 +63,13 @@ pub const conditions = struct {
 
 /// The app core: it asks for the operation's one effect, and keeps the errors `step` is handed.
 const Core = struct {
-    runtime: *Rt,
+    runtime: One,
     told: std.ArrayList(M.Error) = .empty,
 
     fn create() *Core {
         const c = must(gpa.create(Core));
         c.* = .{ .runtime = undefined };
-        c.runtime = Rt.create(gpa, .of(c));
+        c.runtime = .create(gpa, .of(c));
         _ = c.runtime.start();
         return c;
     }
@@ -110,14 +111,14 @@ const Core = struct {
         return list[0];
     }
 
-    fn fail(c: *Core, r: *const Rt.Request, name: M.Error) !*const Rt.Shown {
+    fn fail(c: *Core, r: *const Rt.Request, name: M.Error) !*const One.Shown {
         const ev = c.runtime.resolve(r.call.id, r.step, .{ .failure = .{ .name = name, .cause = "" } });
         if (ev != .shown) return error.TestExpectedShown;
         return ev.shown;
     }
 };
 
-fn shown(ev: Rt.Event) !*const Rt.Shown {
+fn shown(ev: One.Event) !*const One.Shown {
     if (ev != .shown) return error.TestExpectedShown;
     return ev.shown;
 }

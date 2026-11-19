@@ -61,6 +61,8 @@ pub const conditions = struct {
 
 pub const M = uim.Compiled(machine);
 const Rt = uim.runtime.Runtime(M);
+/// The runtime driven as the host drives the one window of a machine that names none.
+const One = @import("one_window.zig").OneWindow(M);
 
 const Core = struct {
     edited: bool = false,
@@ -82,7 +84,7 @@ const Core = struct {
 
 /// The last message started one call, of `op`, which holds `target`; its effects are answered
 /// until it ends, back on `Home`.
-fn expectCall(rt: *Rt, op: M.Operation, target: Target) !void {
+fn expectCall(rt: One, op: M.Operation, target: Target) !void {
     const list = rt.takeStarted();
     if (list.len != 1) return error.TestExpectedOneCall;
     const call = list[0].call;
@@ -113,7 +115,7 @@ fn expectTarget(expected: Target, held: Target) !void {
 }
 
 /// `SaveFirstDialog` is the top view and holds `target`, and no call started.
-fn expectDialog(rt: *Rt, target: Target) !void {
+fn expectDialog(rt: One, target: Target) !void {
     const top = rt.top() orelse return error.TestExpectedView;
     try expectEqual(.SaveFirstDialog, top.view);
     try expectTarget(target, top.params.SaveFirstDialog);
@@ -122,7 +124,7 @@ fn expectDialog(rt: *Rt, target: Target) !void {
 
 test "an operation a route leads to takes the params of whichever payload reached it" {
     var core: Core = .{};
-    const rt = Rt.create(gpa, .of(&core));
+    const rt = One.create(gpa, .of(&core));
     defer rt.destroy();
     _ = rt.start();
 
@@ -134,7 +136,7 @@ test "an operation a route leads to takes the params of whichever payload reache
 
 test "a dialog a route leads to holds the params of whichever payload reached it, and hands them on" {
     var core: Core = .{ .edited = true };
-    const rt = Rt.create(gpa, .of(&core));
+    const rt = One.create(gpa, .of(&core));
     defer rt.destroy();
     _ = rt.start();
 

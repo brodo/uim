@@ -522,13 +522,13 @@ pub fn MessageLog(comptime M: type) type {
                 const rt = r.rt;
                 const event = switch (line.input) {
                     .start => rt.start(),
-                    .send => |s| rt.sendAny(s.action, s.payload, s.revision),
-                    .edit => |e| rt.edit(e.fields, e.revision),
+                    .send => |s| rt.sendAny(s.window, s.action, s.payload, s.revision),
+                    .edit => |e| rt.edit(e.window, e.fields, e.revision),
                     .resolve => |o| rt.resolve(o.id, o.step, o.outcome),
                     .progress => |p| rt.progress(p.id, p.step, p.data),
                     .cancel => |id| rt.cancel(id),
                     .notify => |n| rt.notify(n),
-                    .start_task => |t| rt.startTask(t),
+                    .start_task => |t| rt.startTask(t.window, t.task),
                     .post => |p| rt.post(p.run, p.notification),
                     .post_task => |p| rt.postTask(p.run, p.task),
                     .end_run => |e| rt.endRun(e.run, e.@"error"),

@@ -28,8 +28,10 @@ The API of each part is described at the top of its file and on its declarations
   argument the params of a view hold (`M.conditions.argumentOf`), the request of a source
   (`M.SourceRequestOf(source)`), what the app core gives for a source of one run or of many
   (`M.SourceRequestsOf(source)`) and the source of a kind or a task
-  (`M.sourceOfKind(kind)`, `M.sourceOfTask(task)`), the machine's texts (`M.texts`) and its
-  digest (`M.digest`)
+  (`M.sourceOfKind(kind)`, `M.sourceOfTask(task)`), the kinds of windows, a window with its
+  params and with its id (`M.WindowKind`, `M.Window`, `M.WindowRef`), the params and the live
+  state of a kind (`M.WindowParamsOf(kind)`, `M.WindowStateOf(kind)`), the kinds a view is shown
+  in (`M.kindsOf(view)`), the machine's texts (`M.texts`) and its digest (`M.digest`)
 - `src/digest.zig`: The digest of a compiled machine, a hash of its names, types and tables made
   when it is compiled, by which a log names the machine it was recorded on
 - `src/check.zig`: The checks Zig's compiler doesn't make, run at compile time, which actions
@@ -46,11 +48,15 @@ The API of each part is described at the top of its file and on its declarations
   asked for them (`turns`, `Effect.turn`), the runs of the sources, turned on and off after
   each message by their condition and the requests the app core gives (`takeSources`), whose
   messages name
-  their run, and
-  `App.of(&impl)` for the hooks of an app core, each called with the types of the operation,
+  their run, the windows of a machine, each of a kind it names, with its own stack, error, form
+  and slot of calls, opened, brought to the front, reopened and closed by the targets of the
+  windows, the app's actions and calls in no window, and the event of the one window of a
+  machine that names none, which the host, the C ABI and the simulator hand on (`One`), and
+  `App.of(&impl)` for the hooks of an app core, each handed the window it is about, each called with the types of the operation,
   view, list or form it is for, the hooks that only read on a `*const` app core, and what
   `validate` says of a form (`Checked(form)`), whose fields are each valid, quiet or in error
-  (`FieldState`), and the `Shown` event, with an entry for each open view (`OpenView`), each
+  (`FieldState`), and the `Shown` event, with an entry for each open window (`OpenWindow`), each
+  with an entry for each open view (`OpenView`), each
   with the view model the app core built for it with that event, and the actions withheld for
   a reason of their condition (`Withheld`), each with the words of the app core's `whyNot`, and
   the answers of the app core's `project` to the projections the conditions read, kept while

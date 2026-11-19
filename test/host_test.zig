@@ -33,7 +33,12 @@ const Core = struct {
     }
 
     /// An interval while one is wanted, and a run per folder.
-    pub fn sources(c: *const Core, _: Allocator, comptime source: g.Source) g.SourceRequestsOf(source) {
+    pub fn sources(
+        c: *const Core,
+        _: Allocator,
+        comptime source: g.Source,
+        _: ?g.WindowRef,
+    ) g.SourceRequestsOf(source) {
         return switch (source) {
             .Ticking, .Pulse => {
                 const ms = if (source == .Ticking) c.wanted.tick else c.wanted.pulse;
@@ -48,6 +53,7 @@ const Core = struct {
     pub fn onSourceEnded(
         c: *Core,
         comptime source: g.Source,
+        _: ?g.WindowRef,
         request: g.SourceRequestOf(source),
         err: ?Rt.OpError,
     ) void {
@@ -100,7 +106,7 @@ const Core = struct {
         }
     }
 
-    pub fn onExternal(c: *Core, comptime kind: g.NotificationKind, data: g.NotificationOf(kind)) void {
+    pub fn onExternal(c: *Core, comptime kind: g.NotificationKind, _: ?g.WindowRef, data: g.NotificationOf(kind)) void {
         c.external += 1;
         switch (kind) {
             .want => {
@@ -115,7 +121,7 @@ const Core = struct {
     }
 
     /// No view has the form, so it is never asked for.
-    pub fn validate(_: *const Core, _: Allocator, comptime form: g.Form) Rt.Checked(form) {
+    pub fn validate(_: *const Core, _: Allocator, comptime form: g.Form, _: g.WindowRef) Rt.Checked(form) {
         unreachable;
     }
 
@@ -124,6 +130,7 @@ const Core = struct {
         c: *const Core,
         a: Allocator,
         comptime view: g.View,
+        _: g.WindowRef,
         _: g.ViewParamsOf(view),
         _: []const Rt.Running,
     ) g.ViewModelOf(view) {
@@ -141,6 +148,7 @@ const Core = struct {
         a: Allocator,
         comptime view: g.View,
         comptime list: g.List,
+        _: g.WindowRef,
         _: g.ViewParamsOf(view),
         offset: usize,
         limit: usize,
@@ -458,7 +466,7 @@ const Recorder = struct {
         return r.runs.items[index];
     }
 
-    fn onEvent(ctx: ?*anyopaque, event: Rt.Event, answered: Host.Answers) void {
+    fn onEvent(ctx: ?*anyopaque, event: Rt.One.Event, answered: Host.Answers) void {
         const r: *Recorder = @ptrCast(@alignCast(ctx.?));
         if (r.slice_from_callback) |host| {
             r.slice_from_callback = null;
@@ -1807,7 +1815,10 @@ test "the C ABI: a session it records, read back and replayed on a fresh runtime
     try expectEqual(lines.count, lines.zero_ended);
     try expectEqual(lines.count, std.mem.count(u8, text, "\n"));
     try expectContains(text, "{\"message\":{\"refuse\":{\"message\":{\"send\":null},\"reason\":\"unreadable\"");
-    try expectContains(text, "{\"message\":{\"send\":{\"action\":\"quit\",\"payload\":{\"none\":{}},\"revision\":5}}");
+    try expectContains(
+        text,
+        "{\"message\":{\"send\":{\"window\":1,\"action\":\"quit\",\"payload\":{\"none\":{}},\"revision\":5}}",
+    );
 
     var read = try uim.MessageLog(g).Reader.init(gpa, text);
     defer read.deinit();
@@ -1829,7 +1840,9 @@ test "the C ABI: a session it records, read back and replayed on a fresh runtime
     try expectEqual(original.applied.items.len, fresh.applied.items.len);
     for (original.applied.items, fresh.applied.items) |a, b| try expectEqualStrings(a, b);
     try expectEqual(.{ original.external, original.progress }, .{ fresh.external, fresh.progress });
-    try expectEqual(core.runtime.window.revision, rt.window.revision);
+    const main = uim.runtime.main_window;
+    try expectEqual(core.runtime.depth(main), rt.depth(main));
+    try expectEqual(core.runtime.top(main).?.view, rt.top(main).?.view);
     try expectEqualStrings(text, out.written());
 }
 
@@ -1977,6 +1990,7 @@ fn inFlight(
         .id = id,
         .op = op,
         .mode = mode,
+        .window = uim.runtime.main_window,
         .task = task,
         .cancellable = cancellable,
         .cancelling = cancelling,
@@ -1995,7 +2009,7 @@ fn modelOf(shown: *const abi.Shown) *const Held(types.Model) {
 test "a shown event as a struct: strings, arrays, and what can be absent" {
     const gpa = std.testing.allocator;
 
-    const full: Rt.Shown = .{
+    const full: Rt.One.Shown = .{
         .stack = &.{
             .{
                 .view = .Home,
@@ -2081,7 +2095,7 @@ test "a shown event as a struct: strings, arrays, and what can be absent" {
     try expectEqual(2, step.n);
 
     // Now with everything absent or empty.
-    const bare: Rt.Shown = .{
+    const bare: Rt.One.Shown = .{
         .stack = &.{.{
             .view = .Home,
             .kind = .menu,
@@ -2177,7 +2191,7 @@ const sample_open: Rt.OpenView = .{
     } },
 };
 
-const sample_shown: Rt.Shown = .{
+const sample_shown: Rt.One.Shown = .{
     .stack = &.{ sample_open, sample_open, sample_open },
     .@"error" = .{ .name = .@"Git.Failed", .cause = "because" },
     .actions = &.{ .save, .load },
@@ -2198,7 +2212,7 @@ fn releaseAll(events: []const *const abi.Event) void {
 test "every event is an allocation of its own, which its release frees whole, on any thread" {
     var counting: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
     const gpa = counting.allocator();
-    const kinds = [_]Rt.Event{
+    const kinds = [_]Rt.One.Event{
         .{ .shown = &sample_shown },
         .{ .rejected = .{ .message = .{ .send = .save }, .reason = .stale, .detail = "sent for revision 1" } },
         .finished,

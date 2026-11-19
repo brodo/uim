@@ -31,6 +31,7 @@ pub const machine: uim.Machine = .{
 pub const M = uim.Compiled(machine);
 const S = uim.sim.Simulation(M);
 const Rt = S.Rt;
+const One = @import("one_window.zig").OneWindow(M);
 
 /// The app core, and the world of the simulator. With `breaks`, the world's load fails with an
 /// error of its own, which the simulator makes `Internal`.
@@ -45,6 +46,11 @@ const Core = struct {
         c.* = .{ .gpa = a, .runtime = undefined, .world = .of(c), .breaks = breaks };
         c.runtime = Rt.create(a, .of(c));
         return c;
+    }
+
+    /// The runtime, driven as the host drives its one window.
+    fn one(c: *Core) One {
+        return .of(c.runtime);
     }
 
     pub fn destroy(c: *Core) void {
@@ -98,11 +104,11 @@ test "the probe is told the error a call ended with, which a quiet route doesn't
     defer c.destroy();
     var heard: Heard = .{};
     c.runtime.probe = .{ .ptr = &heard, .took = Heard.took };
-    _ = c.runtime.start();
-    _ = c.runtime.send(.load, {}, null);
+    _ = c.one().start();
+    _ = c.one().send(.load, {}, null);
     const started = c.runtime.takeStarted();
     try expectEqual(1, started.len);
-    const ev = c.runtime.resolve(started[0].call.id, started[0].step, .{
+    const ev = c.one().resolve(started[0].call.id, started[0].step, .{
         .failure = .{ .name = .Internal, .cause = "the executor crashed" },
     });
     try expect(ev == .shown);

@@ -95,12 +95,24 @@ const Core = struct {
     }
 
     /// Nothing is ever withheld: the lock stays open.
-    pub fn whyNot(_: *const Core, _: Allocator, comptime c: g.Condition, _: g.ReasonOf(c), _: g.Action) []const u8 {
+    pub fn whyNot(
+        _: *const Core,
+        _: Allocator,
+        comptime c: g.Condition,
+        _: g.WindowRef,
+        _: g.ReasonOf(c),
+        _: g.Action,
+    ) []const u8 {
         return "";
     }
 
     /// No source is on: these tests are of executors.
-    pub fn sources(_: *const Core, _: Allocator, comptime source: g.Source) g.SourceRequestsOf(source) {
+    pub fn sources(
+        _: *const Core,
+        _: Allocator,
+        comptime source: g.Source,
+        _: ?g.WindowRef,
+    ) g.SourceRequestsOf(source) {
         return null;
     }
 
@@ -149,13 +161,14 @@ const Core = struct {
         _: *const Core,
         _: Allocator,
         comptime view: g.View,
+        _: g.WindowRef,
         _: g.ViewParamsOf(view),
         _: []const Rt.Running,
     ) g.ViewModelOf(view) {
         return .{};
     }
 
-    pub fn validate(_: *const Core, _: Allocator, comptime form: g.Form) Rt.Checked(form) {
+    pub fn validate(_: *const Core, _: Allocator, comptime form: g.Form, _: g.WindowRef) Rt.Checked(form) {
         return .{ .fields = .{} };
     }
 };
@@ -176,7 +189,7 @@ const Recorder = struct {
         r.* = undefined;
     }
 
-    fn onEvent(ctx: ?*anyopaque, event: Rt.Event, _: Host.Answers) void {
+    fn onEvent(ctx: ?*anyopaque, event: Host.Event, _: Host.Answers) void {
         const r: *Recorder = @ptrCast(@alignCast(ctx.?));
         const shown = switch (event) {
             .shown => |s| s,

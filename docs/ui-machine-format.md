@@ -33,6 +33,8 @@ pub const machine: uim.Machine = .{
     .notifications = &.{ … }, // the type of the data of each kind of notify
     .forms = &.{ … }, // the type of the fields of each form
     .texts = texts, // the namespace of the app's constant words
+    .windows = &.{ … }, // the kinds of windows, each with its params, its state and its start
+    .app = &.{ … }, // actions of the app, offered whatever window is in front and with none
     .global = &.{ … }, // actions
     .views = &.{ … },
     .routes = &.{ … },
@@ -48,8 +50,15 @@ pub const M = uim.Compiled(machine);
 ```
 
 - `start` (required): Where the machine starts (a [target](#2-names-and-targets)), usually an
-  operation that loads app state
-- `state` (required): The type of the live state the core publishes, a struct (section 7)
+  operation that loads app state. In a machine with `windows` it runs in no window and goes on
+  to a target that opens windows; in one without, it is where its one window begins (section 3.5)
+- `state` (required): The type of the live state of the app the core publishes, a struct
+  (section 7)
+- `windows` (optional): The kinds of windows, each with the type of its params, the type of its
+  live state and the target a new window of it begins at. A machine without has one kind, `main`,
+  whose one window opens at the start and never closes (section 3.5)
+- `app` (optional): The app's actions, offered whatever window is in front and with none, which
+  act in no window: the menu bar's items that need no window (section 3.5)
 - `views` (required): The screens, dialogs, foldouts, popovers and menus (section 3)
 - `conditions` (optional): The conditions the machine names, each with the variables it reads,
   and the reasons it fails for where it names them (section 6)
@@ -218,6 +227,7 @@ pub const SortOrder = enum {
   called `done` or `fail`, which `step` answers with.
 - **Turn names** are `PascalCase` too, in a namespace of their own, such as `Library`: the
   thing the effects that take the turn touch.
+- **Kinds of windows** are `PascalCase`, in a namespace of their own, such as `Notebook`.
 - **Action names** are lowerCamel segments joined by dots, such as `note.save` or `dismiss`.
 
 A **target** says where to go next. It can be any of these:
@@ -232,6 +242,14 @@ A **target** says where to go next. It can be any of these:
 - `.replace(.Name)`: Close the top view unless it's a main view, then continue with the view,
   route or operation of that name. Used when a result dialog takes the place of the dialog that
   caused it (a sync conflict)
+- `.open(.Kind)`, `.openAt(.Kind, target)`, `.openEach(.Kind)`, `.reopen(.Kind)` and `.close`:
+  Open a window, bring it to the front, go on in it, give the window the machine is in other
+  params, and close it (section 3.5)
+
+`.back`, `.home`, `.stay`, `.replace` and a view act in the window the machine is in. What runs
+in no window, the start, the app's actions and tasks and what they lead to, goes on only to
+`.open`, `.openAt`, `.openEach`, `.quit`, `.stay`, which shows the windows again, a route or an
+operation.
 
 ## 3. Views and the view stack
 
@@ -258,7 +276,10 @@ A **target** says where to go next. It can be any of these:
   every view, one without `global` too, so an app names the action that quits once and every
   view takes it, whatever is on top and whatever call blocks. An app that asks before it quits
   gives that action a route to its question, which is no action that quits
-  ([ADR 0200](../../docs/adr/0200-a-quit-waits-for-the-calls-that-run-and-says-what-it-waits-for.md))
+  ([ADR 0200](../../docs/adr/0200-a-quit-waits-for-the-calls-that-run-and-says-what-it-waits-for.md)).
+  So is the global action whose `do` is `.close`, the one that closes a window, of which a machine
+  has one at most (section 3.5). Every view also accepts the app's actions, where neither its own
+  nor a global one it takes has the name
 - `form`: The name of one of the machine's `forms`. While the view is on top, every `Shown`
   carries the form (section 8)
 - `params`: The type of the params the view holds (section 3.2). Without it the view holds none
@@ -278,9 +299,10 @@ always a main view. Showing a view changes the stack according to its kind:
   on top whose rank is the same or higher, then opens on top. So a menu can open over a foldout,
   while a second foldout replaces the first
 
-For each view opened or closed the runtime calls the app core's `on_open(view, params)` and
-`on_close(view, params)`. The core uses these to set up and discard per-view state, such as a
-dialog's form, which opens with the params of its view (section 7).
+Each window has a stack of its own (section 3.5). For each view opened or closed the runtime
+calls the app core's `on_open(view, window, params)` and `on_close(view, window, params)`. The
+core uses these to set up and discard per-view state, such as a dialog's form, which opens with
+the params of its view (section 7).
 
 ### 3.1 Actions
 
@@ -326,7 +348,8 @@ condition names no reasons, or can't hold in the view; one a call in flight keep
 `running` says, whatever its condition gives; and a submit whose form is not valid while its
 condition holds, whose fields' errors and hints say why.
 
-**Sending** an action, `send(action, payload)`, works like this:
+**Sending** an action, `send(window, action, payload)`, to a window or to the app with none
+(section 3.5), works like this:
 1. The action is rejected, and nothing happens, if it isn't available or the payload isn't a
    value of its type. The result is a `Rejected` event that gives the reason (section 10); for
    a withheld action, `not_available` with a detail that names the condition and the reason. A
@@ -348,9 +371,9 @@ Params carry context from one view to the next, such as the note a context menu 
 .{ .name = .ConfirmDeleteNoteDialog, .kind = .dialog, .params = NoteTitle, .actions = &.{ … } },
 ```
 
-- **Context.** Each action has a context: the top view's params, plus the action's `params`,
-  plus its payload, plus the `params` of each way of a route it takes (section 4). Later ones
-  win. The context stays with the action while it is resolved, through routes, operations and
+- **Context.** Each action has a context: the params of its window (section 3.5), plus the top
+  view's params, plus the action's `params`, plus its payload, plus the `params` of each way of
+  a route it takes (section 4). Later ones win. An app action's context starts empty. The context stays with the action while it is resolved, through routes, operations and
   their error routes, and only a way of a route adds to it.
 - **Declaring.** A view or an operation declares the params it holds with `params`, a struct
   like `payload`, here `const NoteTitle = struct { id: []const u8, title: ?[]const u8 = null };`.
@@ -370,8 +393,9 @@ Params carry context from one view to the next, such as the note a context menu 
   view or operation (section 9). An action that only makes sense with an optional param says so
   in its `when`.
 - **One type per name.** A param or payload field has the same type wherever its name appears
-  in the machine, up to `?`: `id: []const u8` in one view and `id: ?[]const u8` in another is
-  fine, `id: u32` is not. They are fields of one context.
+  in the machine, up to `?`, the params of the kinds of windows among them: `id: []const u8` in
+  one view and `id: ?[]const u8` in another is fine, `id: u32` is not. They are fields of one
+  context.
 
 For example, `notes.item.contextMenu {id}` opens `NoteContextMenu`, which holds `{id}`. Its
 `note.delete` opens `ConfirmDeleteNoteDialog`, which also declares `id`, and the submit hands
@@ -437,6 +461,92 @@ and gives the type of their items.
   The machine doesn't change.
 - **One item type per name.** A list has the same item type in every view that names it
   (section 9).
+
+### 3.5 Windows
+
+A core serves every window of the app: one machine and one session, which opens a window per
+document and many at once
+([ADR 0216](../../docs/adr/0216-a-machine-has-windows-each-with-its-own-views-and-calls.md),
+[ADR 0220](../../docs/adr/0220-a-window-with-no-view-the-close-that-asks-and-the-steps-of-the-windows.md),
+[ADR 0221](../../docs/adr/0221-what-a-busy-window-takes-and-what-a-message-to-no-window-is.md)).
+
+```zig
+.windows = &.{
+    .{ .name = .Notebook, .params = NotebookRef, .state = NotebookState, .start = .to(.@"Op.OpenNotebook") },
+    .{ .name = .Settings, .start = .to(.SettingsView) },
+},
+.app = &.{
+    .{ .name = .@"notebook.open", .do = .open(.Notebook), .payload = NotebookRef },
+    .{ .name = .@"settings.open", .do = .open(.Settings) },
+    .{ .name = .quit, .do = .quit },
+},
+.global = &.{.{ .name = .close, .do = .close }},
+```
+
+- **Kinds.** A window is of a kind the machine names in `windows`, each with the type of its
+  `params`, a struct (none for a kind with one window at most), the type of its live `state`
+  (none for a kind with no state of its own) and its `start`, where a new window of it begins,
+  with its params as its context and nothing else. Two windows of one kind never have equal
+  params: opening one that is open brings that one to the front. The runtime gives each window an
+  id, which grows and is never given again; `M.Window` is the union of the kinds, each holding its
+  params, and `M.WindowRef` a window with its id. A machine without `windows` has one kind,
+  `main`, whose one window opens at the start at the machine's `start` and never closes: its
+  runtime, events and log are those of one window. Its sources and tasks are of the kind `main`.
+- **What a window has.** Its stack of views and its revision, its error, the form of its top
+  view with the edits and refusals of each form, and its slot of blocking and detached calls. A
+  blocking call keeps out the actions of its window and of no other. The calls of one subject
+  still run one at a time across every window (section 5).
+- **Where views are shown.** Views belong to no kind. Following targets from each kind's
+  `start`, from the target of each `.openAt` and from the actions of the views it reaches, the
+  checks know the kinds each view is shown in, `M.kindsOf(view)`; a view reached in no kind
+  doesn't compile.
+- **Targets.** `.open(.Kind)` brings the window of `Kind` with the params of the context to the
+  front, or opens it at its kind's `start`. `.openAt(.Kind, target)` does the same, then goes on
+  in that window at `target`, with the action's context over the window's params, where the
+  window's slot is free; where a call holds it, the window comes to the front and the target is
+  not followed, and the checks refuse an `.openAt` of a kind whose `start` can take the slot
+  before a view. `.openEach(.Kind)` opens a window of `Kind` for each params the app core's
+  `opens` gives, in its order, each that is not open at its kind's `start`: the windows a session
+  restores. `.reopen(.Kind)` gives the window the machine is in the params of the context, keeping
+  its id: its views close and it begins at the kind's `start`, unless another window has those
+  params, which comes to the front. It is reached from an action or an operation and nowhere else,
+  is not offered while the window's slot is taken, and reached from an operation while it is,
+  fails the operation with `Busy`. `.close` closes the window it is reached in.
+- **The start and the app.** The machine's `start` runs in no window. So do the app's actions,
+  offered whatever window is in front and with none, with an empty context and a condition that
+  reads the live state of the app alone, and the app's tasks and sources. A call made in no window
+  holds the app's slot, which keeps out the app's actions but the quit and no action of a window;
+  an error of one routed to a target that opens a window is shown in that window. Every view
+  accepts the app's actions beside its own; sent to a window, an app action whose name no action
+  of the window has is the app's, and is checked against no revision. The action that quits is an
+  app action or a global one; a global one is offered in a window only.
+- **The close.** The one global action whose `do` is `.close` is taken by every view, whatever is
+  on top and whatever blocks; a window with no view offers it and the app's actions. With no call
+  of its window running, the window closes at the message. With some, it is `closing`: it takes no
+  action, each call of it, one a newer call replaced among them, ends with the report of the
+  effect it is at, taking no further step, and the window closes when the last has ended. Its runs
+  of sources are off at the close. An app that asks before a window closes gives its shell another
+  action for the close, with a route to its question, which a blocking call keeps out.
+- **Live state.** The machine's `state` is the app's, read with `.state(…)`; a kind's `state` is
+  its windows', read with `.window(.@"a.b")` where a window is: a view's actions and `requires`, a
+  route reached in a window, a task or a source of a kind. It has one type in every kind it is read
+  in. The app core gives it with `windowState(kind, window, running)`, asked once per message for
+  each window a condition reads it in.
+- **Hooks.** Each hook is handed the window it is about, or none: `viewModel`, `validate`, `edit`,
+  `onRefused`, `onOpen`, `onClose`, `whyNot`, `project` and `slice` get the window of the view; a
+  call has `call.window`, the window it was made in, null for none; `onExternal`, `sources` and
+  `onSourceEnded` get the window of the run, null for a source of the app or a `notify`;
+  `onOpenWindow(window)` and `onCloseWindow(window)` hear of a window that opens and closes, a
+  `.reopen` being a close and an open of the same id.
+- **No window.** A session with no window open is a normal state: the event lists no window, and
+  the app's actions. A window with no view open while its own blocking call runs is listed with an
+  empty stack; one with no view and no blocking call of its own fails the machine with `no_view`.
+- **The event.** One `Shown` event holds every open window, in the order they opened, each with
+  its id, kind, params, stack, error, form, actions, withheld, revision, whether it is `closing`
+  and `front`, the count of the windows opened or brought to the front at its last time: a shell
+  brings forward, in the order of their numbers, the windows whose number grew since it drew them.
+  It also holds the app's actions offered with no window, every call in flight with its window,
+  and `quitting` (section 10).
 
 ## 4. Routes
 
@@ -678,9 +788,17 @@ the machine names, and an effect that touches it takes the turn
 
 - **Starting.** A run of the source that names the task starts it, `post_task(run, name)`, such
   as an interval each time it is due (section 7.3); a task no source names is started with
-  `start_task(name)`, and one a source names is refused so. The task runs its operation as a
-  **concurrent** call (section 5.2), whatever the operation's `mode`. It is rejected if its
-  `when` doesn't hold (`when` may read the live state and the top view, and no param).
+  `start_task(window, name)`, and one a source names is refused so. The task runs its operation
+  as a **concurrent** call (section 5.2), whatever the operation's `mode`. It is rejected if its
+  `when` doesn't hold (`when` may read the live state, the top view and the window's state, and
+  no param).
+- **Of a window or of the app.** `window` names the kind a task runs in, once per window of it at
+  most, with the window's params as its context: a run of a window starts it there, and
+  `start_task` names the window. A task without one is the app's, runs in no window and reads the
+  live state of the app alone; `start_task` names no window for it. A start with a window for a
+  task of the app, or with none or one of another kind for a task of a kind, is refused as
+  `not_available` (section 3.5). In a machine that names no windows every task is of the kind
+  `main`.
 - **A start while it runs** does what the task's `while_running` says
   ([ADR 0198](../../docs/adr/0198-a-task-asked-for-while-it-runs-runs-once-more-where-it-says-so.md)):
   - `.refused`, the default: it is rejected as `already_running`. The call that runs covers it,
@@ -835,6 +953,11 @@ The variables:
 | `.context` | the action's context: `Context` | a route |
 | `.payload` | the action's payload: `Payload` | a route |
 | `.@"error"` | the error that led there: `?ErrorInfo` | a route |
+| `.window(.@"a.b")` | the value of the live state of the window at the path through the structs of its kind's `state`, of one type in every kind it is read in (section 3.5) | where a window is: not in an app action, task or source, nor in a route reached in no window |
+
+What stands in no window, an app action and a task or a source of the app, reads the live state
+of the app alone: no `.view`, param, params, projection or `.window`. A route reached in no
+window reads no projection and no `.window`.
 
 `View`, `ViewParams`, `Context`, `Payload` and `ErrorInfo` are those of the compiled machine,
 `M = uim.Compiled(machine)`. A function can name them because the machine names its namespace,
@@ -1022,8 +1145,15 @@ of request, and how many runs it has, `runs`
   `M.SourceRequestsOf(source)`. Each request is a **run** of the source, with an id of its own:
   a request that is new is turned on, one that is gone is turned off, one given again runs on,
   and every run of the source is turned off when the condition stops holding. Requests are
-  compared by their values, and one given twice is one run. Every run is off while no view is
-  open, and after the session ended.
+  compared by their values, and one given twice is one run. Every run is off after the session
+  ended.
+- **Of a window or of the app.** `window` names the kind a source is on in: it is on per window
+  of that kind, while its condition holds there, reading that window's state and top view; the
+  hook is asked with the window, `sources(source, window)`, and each run belongs to it. Its runs
+  are off while the window has no view open, and from its close and its `.reopen` on. A source
+  without one is the app's: it is on with no window open, reads the live state of the app alone,
+  and its runs start the app's tasks. In a machine that names no windows every source is of the
+  kind `main`.
 - **A source has one run or many.** `runs` is `.one` by default: the hook answers `?R`, where
   `R` is the source's type of request, a request or none, so the source is on at most once by
   the type of its hook. A source of `.many` runs, such as one that watches each mailbox of a
@@ -1240,14 +1370,29 @@ such as `views.Home.actions.open: reaches Item without its required params: id`:
 - `error_data` declares an error the runtime raises itself (section 5.3).
 - `core_errors` names an error the runtime raises itself, one twice, or one of `other_errors`
   (section 5.4).
-- A view, route or operation can't be reached from `start` or from a task.
+- A view, route or operation can't be reached from `start`, an app action or a task; no target
+  opens a kind of window.
+- Of the windows (section 3.5): a kind is named twice, or its params or state are not a struct;
+  a task or a source names a kind the machine doesn't; a source of the app starts a task of a
+  kind, or one of a kind a task of another; a machine that names no windows closes one; two
+  global actions close a window, or an app action does; a `.reopen` is reached with no action or
+  operation on the way, from a kind's or the machine's `start` or the target of an `.openAt`; an
+  `.openAt` opens a kind whose `start` can take the window's slot before a view; what runs in no
+  window goes on to a view, `.back`, `.home`, `.replace`, `.reopen` or `.close`, such as
+  `app.actions.home: it goes on to the view Home where it runs in no window: from the start, an
+  app action or an app task`; a condition of an app action, task or source reads the view, a
+  param, the params, a projection or the window's state, or one of a route reached in no window
+  a projection or the window's state; a variable `.window` is read in a kind whose state lacks it,
+  or has two types in the kinds it is read in.
 - A detached operation's `then` leads to a blocking or detached operation, or one of its error
   routes closes a view (section 5.2).
 - An action, a case of a route or its `otherwise` has a constant that is null.
 - A view or operation can be reached without one of its required params. A param counts as
   supplied if the view the action is sent in requires it, if the action sets it in `params`,
-  if the action's payload requires it, or if a way of a route on the way to it sets it. Each
-  way is followed with what it supplies. `start`, a task and a `requires` supply none.
+  if the action's payload requires it, if the window it is in requires it, or if a way of a route
+  on the way to it sets it. Each way is followed with what it supplies. A window opened or
+  reopened needs the required params of its kind the same way. `start`, a task of the app and a
+  `requires` supply none but the window's.
 - `texts` is not a struct, has a field, or declares something that is not a constant text; a
   text is not UTF-8 or holds a zero byte. The `text` of an enum among the types that cross is
   not `fn (E) []const u8`, the `text` of a union is not `fn (std.meta.Tag(U)) []const u8`, or
@@ -1293,8 +1438,9 @@ carries nothing or a uim.Instant, but tick carries a Count`.
 `App.of` checks the app core against the machine (`uim.check.appCore`): it has the hooks the
 machine needs, such as `step` for a machine with effects, `prepare` for one whose operations
 have a request type, `sources` for one with a source with a type of request, `whyNot` for
-one with a condition that names its reasons and `project` for one that declares projections.
-One without is
+one with a condition that names its reasons, `project` for one that declares projections,
+`windowState` for one with a kind of window with a state and `opens` for one with an
+`.openEach`. One without is
 a compile error that names the hook, such as
 ``App has no `step` hook for the machine's effects``. A reading hook (section 10) takes
 `*const T` or `T` by value; one whose first parameter is a pointer it can write through is a
@@ -1305,26 +1451,34 @@ compile error that names the hook and what it must take, such as
 
 These are the events the runtime produces, in the reference runtime's names:
 
-- `Shown(stack, error, form, actions, withheld, running, revision, quitting)`:
-  A view opened or closed, was shown again, or the data of an open view changed. `stack` has
-  an entry for each open view, the bottom one first and the top one last, never empty: its
-  view, its kind, its params and its view model (section 3.4). Render each from its entry and
-  `form` (section 8), and enable exactly `actions`: the form and the actions are the top
-  view's, and the global ones. `withheld` are the actions of the top view not available for a
-  reason of their condition, each with its reason and `why`, its words (section 3.1); none of
-  them is in `actions`. `top()` is the last entry, `find(view)` and `modelOf(view)`
-  find a view's entry wherever it is in the stack. `revision` changes whenever the view
-  stack changes. `running` lists every call in flight with its `mode`, `cancellable`,
-  `cancelling`, its subject, the effect it waits for (none while it waits for a call of its
-  subject, or for the turn of the effect of its step), the data of that effect's latest
-  progress report and `doing`, what it is doing in the app's words (empty for an app core
-  without the `doing` hook). The entry whose mode is
-  `blocking`, if there is one, is the call the machine waits for; then `actions` holds at
-  most actions that quit. `quitting` says that a quit waits for the calls of `running` to end
-  (below): `actions` and `withheld` are empty, no entry is `cancellable`, and the views stay
-  as the quit left them. A shell draws it as it draws a blocking call, with nothing to cancel
-- `Waiting`: The machine waits for a blocking call and no view is open yet, as it can at
-  `start`. There is nothing to show
+- `Shown(windows, app_actions, running, quitting)`:
+  A window opened, closed or came to the front, a view opened or closed, was shown again, or the
+  data of an open view changed. `windows` has an entry for each open window, in the order they
+  opened, none at all a normal state (section 3.5): its id, its kind, its params, its stack,
+  error, form, actions, withheld and revision, whether it is `closing`, and `front`. Its `stack`
+  has an entry for each open view, the bottom one first and the top one last, empty only while
+  a blocking call of the window runs before its first view: its view, its kind, its params and
+  its view model (section 3.4). Render each from its entry and `form` (section 8), and enable
+  exactly `actions`: the form and the actions are the top view's, its global ones and the app's;
+  with no view open, the action that closes and the app's. `withheld` are the actions of the top
+  view not available for a reason of their condition, each with its reason and `why`, its words
+  (section 3.1); none of them is in `actions`. `top()` is the last entry, `find(view)` and
+  `modelOf(view)` find a view's entry wherever it is in the stack. `revision` changes whenever
+  the window's view stack changes. `app_actions` are the app's actions offered with no window.
+  `running` lists every call in flight with its window, none for one made in no window, its
+  `mode`, `cancellable`, `cancelling`, its subject, the effect it waits for (none while it waits
+  for a call of its subject, or for the turn of the effect of its step), the data of that
+  effect's latest progress report and `doing`, what it is doing in the app's words (empty for an
+  app core without the `doing` hook). The entry of a window whose mode is `blocking`, if there is
+  one, is the call the window waits for (`blocking(window)`); then its `actions` hold at most the
+  action that quits, the one that closes and the app's. A `closing` window offers no action,
+  and none of its calls is `cancellable`. `quitting` says that a quit waits for the calls of
+  `running` to end (below): no window offers an action or withholds one, no entry is
+  `cancellable`, and the views stay as the quit left them. A shell draws it as it draws a
+  blocking call, with nothing to cancel. For a machine that names no windows, the host, the C ABI
+  and the simulator hand on the event of its one window, `Runtime(M).One`: its stack, error, form,
+  actions, withheld and revision with `running` and `quitting`, and `Waiting` where it has no view
+  while a blocking call runs, as at `start`
 - `Rejected(message, reason, detail)`: The message was refused and nothing ran. It is the one
   way a message is refused. `message` says which message it was and what it was about.
   `reason` is one of the library's reasons, which a shell and a test compare; `detail` is text
@@ -1332,20 +1486,22 @@ These are the events the runtime produces, in the reference runtime's names:
   refuses it, and the event is `Shown` (section 8). The reasons:
   - `not_running`: a message before `start`, or an action or a task after the session finished
   - `already_started`: a second `start`
-  - `stale`: sent for an older view stack (below), or a `resolve` or a `progress` of a step
-    its call has left; a host drops the second without an event
-  - `busy`: the machine waits for a call that keeps the action out (section 5.1), no view
-    is open yet, or a quit waits: then every action is refused, a second quit among them, and
-    so are an edit, a `notify`, a `cancel` and a start of a task
+  - `stale`: sent for an older view stack of its window (below), or to a window that closed, or a
+    `resolve` or a `progress` of a step its call has left; a host drops the last without an event
+  - `busy`: the window, or the app, waits for a call that keeps the action out (section 5.1), no
+    view is open yet in the window, the window is closing, or a quit waits: then every action is
+    refused, a second quit among them, and so are an edit, a `notify`, a `cancel` and a start of
+    a task
   - `no_such_action`: the top view has no such action
   - `not_available`: the `when` of the action or the task doesn't hold, and for a withheld
-    action `detail` names the condition and the reason; from a host, also a shell's `resolve`
-    or `progress` of an effect an executor runs
+    action `detail` names the condition and the reason; a `start_task` with a window for a task
+    of the app, or with none or one of another kind for a task of a kind; from a host, also a
+    shell's `resolve` or `progress` of an effect an executor runs
   - `wrong_payload`: the payload is not a value of the action's type, or the progress data is
     not that of the effect in flight
   - `no_form`: no open view has the form of the edit
-  - `unknown_request`: a call id or a run id the runtime never handed out, or a step its call
-    has not reached, as a call that waits for one of its subject has none, or whose effect waits
+  - `unknown_request`: a call id, a run id or a window id the runtime never handed out, or a step
+    its call has not reached, as a call that waits for one of its subject has none, or whose effect waits
     for its turn and was not handed out
   - `not_cancellable`: `cancel` for an operation that isn't `cancellable`
   - `already_running`: the task runs already, and a start while it runs is refused
@@ -1358,17 +1514,20 @@ These are the events the runtime produces, in the reference runtime's names:
   ended
 - `Failed(error, cause)`: The machine is broken: an error with no route, a view opened with a param
   of the wrong type, more than 1000 steps through routes and operations in one message (also when
-  an error route leads back to the operation that failed), or a view whose `requires` doesn't hold
-  with no view below it to go back to. Every later
-  message returns the same event
+  an error route leads back to the operation that failed), a view whose `requires` doesn't hold
+  with no view below it to go back to, or a window with no view open and no blocking call of its
+  own (`no_view`). Every later message returns the same event
 
 The runtime has this API. A message carries no time: the time reaches the app core as the data
 of a notification an interval posts (section 7.3).
 - `start()` begins.
-- `send(action, payload, revision)` delivers a user action.
+- `send(window, action, payload, revision)` delivers a user action to a window, or to the app
+  for none; `revision` is that of the window, and an app action is checked against none.
+- `windows()` lists the open windows, `window_of(id)` one of them, and `top(window)`,
+  `depth(window)` and `revision_of(window)` read one.
 - `request(request_id)` returns a call while it is in flight, and nothing after.
-- `edit(form, fields, revision)` reports edited form fields, counts the edit, and shows the top
-  view again.
+- `edit(window, form, fields, revision)` reports edited form fields of a window, counts the edit,
+  and shows the windows again.
 - `resolve(request_id, step, result=… | error=…)` reports how the effect at `step` of a call,
   the step it waits at, ended; the call's `step` hook is handed it.
 - `step_at(request_id)` is the step a call waits at while the runtime holds it, 0 while it
@@ -1395,18 +1554,20 @@ of a notification an interval posts (section 7.3).
   itself, with its error or none.
 - `runs()` lists the runs that are on.
 - `refresh()` shows the open views again.
-- `available_actions()` and `is_available(action)` report what can be done in the top view, and
-  `withheld()` the actions withheld there for a reason, with their words, as `Shown` lists them.
-- `start_task(name)` starts a background task no source starts.
+- `available_actions(window)` and `is_available(window, action)` report what can be done in a
+  window, or with none, and `withheld(window)` the actions withheld there for a reason, with
+  their words, as `Shown` lists them.
+- `start_task(window, name)` starts a background task no source starts, in a window of its kind,
+  or with none for a task of the app.
 - `progress(request_id, step, data)` reports progress for the effect at `step` of a call, the
   step it waits at. Data of another effect is refused (section 5).
 - `cancel(request_id)` marks a cancellable call as cancelling and shows the top view again;
   the host then tells the executor of its effect in flight, whatever step it is at. A call
   whose step waits for the turn of its effect is not marked: its step ends with `Cancelled`,
   which `step` is handed, as from an executor (section 5).
-- `slice(list, offset, limit, revision)` returns the items of a range of a long list in the view
-  model of the open view nearest the top that declares it (section 3.4), or nothing if it is
-  stale. A list no open view declares, or
+- `slice(window, list, offset, limit, revision)` returns the items of a range of a long list in
+  the view model of the open view of the window nearest the top that declares it (section 3.4),
+  or nothing if it is stale. A list no open view declares, or
   the app core has no items for, returns nothing too: the shell may ask by a name that is out of
   date. It is a view-model call, so it does no IO and the machine doesn't change state.
 - `recorder`, if a driver sets one, is told each message with its data and its time before the

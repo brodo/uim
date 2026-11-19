@@ -72,7 +72,12 @@ fn Core(comptime M: type) type {
         }
 
         /// The lines of `busy`, and an interval of a second.
-        pub fn sources(c: *const Self, _: Allocator, comptime source: M.Source) M.SourceRequestsOf(source) {
+        pub fn sources(
+            c: *const Self,
+            _: Allocator,
+            comptime source: M.Source,
+            _: ?M.WindowRef,
+        ) M.SourceRequestsOf(source) {
             if (comptime M.SourceRequestOf(source) == uim.Every) return .{ .milliseconds = 1000 };
             return machines.busy.lines(c.ok);
         }
@@ -130,6 +135,7 @@ fn Core(comptime M: type) type {
             c: *const Self,
             _: Allocator,
             comptime view: M.View,
+            _: M.WindowRef,
             _: M.ViewParamsOf(view),
             _: []const Rt.Running,
         ) M.ViewModelOf(view) {
@@ -137,19 +143,19 @@ fn Core(comptime M: type) type {
             return .{ .ok = c.ok };
         }
 
-        pub fn edit(c: *Self, comptime form: M.Form, fields: M.FieldsOf(form)) void {
+        pub fn edit(c: *Self, comptime form: M.Form, _: M.WindowRef, fields: M.FieldsOf(form)) void {
             c.forms.edit(form, fields);
         }
 
-        pub fn onOpen(c: *Self, comptime view: M.View, params: M.ViewParamsOf(view)) void {
+        pub fn onOpen(c: *Self, comptime view: M.View, _: M.WindowRef, params: M.ViewParamsOf(view)) void {
             c.forms.openFor(view, params);
         }
 
-        pub fn onClose(c: *Self, comptime view: M.View, _: M.ViewParamsOf(view)) void {
+        pub fn onClose(c: *Self, comptime view: M.View, _: M.WindowRef, _: M.ViewParamsOf(view)) void {
             if (comptime M.formOf(view) != null) c.forms.close(.F);
         }
 
-        pub fn validate(c: *const Self, _: Allocator, comptime form: M.Form) Rt.Checked(form) {
+        pub fn validate(c: *const Self, _: Allocator, comptime form: M.Form, _: M.WindowRef) Rt.Checked(form) {
             const fields = c.forms.get(form).?; // the form of the top view is open
             const title = fields.title orelse "";
             return .{ .fields = fields, .errors = .{ .title = if (title.len == 0) "Required" else null } };
@@ -168,7 +174,7 @@ fn Core(comptime M: type) type {
             _: Allocator,
             place: S.Place,
             field: []const u8,
-            _: *const Rt.Shown,
+            _: *const Rt.One.Shown,
         ) !?sim.Candidates {
             const asks = std.mem.eql(u8, field, "path") or std.mem.eql(u8, field, "title");
             if (asks) try c.asked.append(c.gpa, place);
@@ -208,7 +214,7 @@ fn Core(comptime M: type) type {
             return .{ .notification = @unionInit(M.Notification, "seen", request) };
         }
 
-        pub fn check(c: *Self, _: *const S.Simulator, shown: *const Rt.Shown, problems: *sim.Problems) !void {
+        pub fn check(c: *Self, _: *const S.Simulator, shown: *const Rt.One.Shown, problems: *sim.Problems) !void {
             if (c.never_in_dialog and shown.top().view == .Dlg) try problems.add("a dialog is open", .{});
             if (c.always_ok and !c.ok) try problems.add("ok is off", .{});
             // What a view under the top one shows, from its entry.
@@ -596,7 +602,7 @@ const Quiet = struct {
         return if (drawn == 1) .changed else .{ .notified = .{ .watcher = .{} } };
     }
 
-    pub fn check(q: *Quiet, _: *const Busy.Simulator, _: *const Rt.Shown, problems: *sim.Problems) !void {
+    pub fn check(q: *Quiet, _: *const Busy.Simulator, _: *const Rt.One.Shown, problems: *sim.Problems) !void {
         if (q.forbidden) |n| if (q.changes.items.len >= n) try problems.add("{d} changes from outside", .{n});
     }
 };
@@ -773,7 +779,14 @@ const Tallies = struct {
         return .{ .ok = true };
     }
 
-    pub fn viewModel(t: *const Tallies, _: Allocator, comptime _: U.M.View, _: void, _: []const Rt.Running) U.Tally {
+    pub fn viewModel(
+        t: *const Tallies,
+        _: Allocator,
+        comptime _: U.M.View,
+        _: U.M.WindowRef,
+        _: void,
+        _: []const Rt.Running,
+    ) U.Tally {
         return .{ .count = t.count };
     }
 
@@ -798,7 +811,7 @@ test "a type without a C layout runs on the runtime and in the simulator" {
     // a compile error, which a test can't catch. The runtime and the simulator take it.
     const U = machines.unlaid;
     var tallies: Tallies = .{};
-    const rt = Tallies.Rt.create(gpa, .of(&tallies));
+    const rt = @import("one_window.zig").OneWindow(U.M).create(gpa, .of(&tallies));
     defer rt.destroy();
     try expectEqual(0, rt.start().shown.top().view_model.Home.count);
     try expect(rt.send(.bump, {}, null) == .shown);
@@ -904,7 +917,7 @@ const Folders = struct {
 
     /// Counts the calls seen waiting for one of their folder, and the readers seen with an effect
     /// in flight beside a writer of their folder with one.
-    pub fn check(f: *Folders, _: *const S.Simulator, shown: *const Rt.Shown, _: *sim.Problems) !void {
+    pub fn check(f: *Folders, _: *const S.Simulator, shown: *const Rt.One.Shown, _: *sim.Problems) !void {
         for (shown.running) |r| {
             f.waits += @intFromBool(r.effect == null);
             const reads = r.op == .@"Op.Look" or r.op == .@"Op.Survey";
@@ -923,7 +936,7 @@ const Folders = struct {
         _: Allocator,
         place: S.Place,
         field: []const u8,
-        _: *const Rt.Shown,
+        _: *const Rt.One.Shown,
     ) !?sim.Candidates {
         if (place == .payload and std.mem.eql(u8, field, "path")) return .{ .bytes = &.{ "a", "b" } };
         return null;
@@ -1008,7 +1021,7 @@ const Locks = struct {
         };
     }
 
-    pub fn check(l: *Locks, _: *const S.Simulator, shown: *const Rt.Shown, _: *sim.Problems) !void {
+    pub fn check(l: *Locks, _: *const S.Simulator, shown: *const Rt.One.Shown, _: *sim.Problems) !void {
         l.seen.insert(shown.top().view);
     }
 
@@ -1074,10 +1087,10 @@ test "an action whose condition can't hold in a view has no point there, and is 
     const c = Reads.R.conditions;
     // In Home, `reveal` and `forget` read a path it doesn't hold, and `home` and `stay` read
     // nothing but the view, and don't hold in it.
-    try expect(!c.canHold(.Home, null, 0) and !c.canHold(.Home, null, 1) and !c.canHold(.Home, null, 2));
-    try expect(!c.canHold(.Home, .Home, 2));
+    try expect(!c.canHold(.Home, .global, 0) and !c.canHold(.Home, .global, 1) and !c.canHold(.Home, .global, 2));
+    try expect(!c.canHold(.Home, .{ .view = .Home }, 2));
     // In Maybe the path may be null: `reveal` may hold, as may `forget`, which takes a `?T`.
-    try expect(c.canHold(.Maybe, null, 0) and c.canHold(.Maybe, null, 1) and c.canHold(.Maybe, null, 2));
+    try expect(c.canHold(.Maybe, .global, 0) and c.canHold(.Maybe, .global, 1) and c.canHold(.Maybe, .global, 2));
     // 3 views; Home offers `open` and `maybe`, File `close`, Maybe its two actions and the three global ones;
     // and a change from outside that notified nothing.
     try expectEqual(12, S.points.len);
@@ -1243,21 +1256,22 @@ test "an action whose condition holds in a view for no values of what it reads h
     const S = Values.S;
     const c = Values.V.conditions;
     // `peek` holds in Home for neither value of the flag; `pick` holds there for a mode.
-    try expect(comptime !c.canHold(.Home, null, 0) and c.canHold(.Home, null, 1));
-    try expect(c.canHold(.Dialog, null, 0) and c.canHold(.Dialog, null, 1));
+    try expect(comptime !c.canHold(.Home, .global, 0) and c.canHold(.Home, .global, 1));
+    try expect(c.canHold(.Dialog, .global, 0) and c.canHold(.Dialog, .global, 1));
     // `wide` reads 16 * 16 * 16 combinations, more than are tried: it is taken as able to hold.
     try expect(16 * 16 * 16 > uim.compile.tried_values);
-    try expect(c.canHold(.Home, null, 2) and c.canHold(.Dialog, null, 2));
+    try expect(c.canHold(.Home, .global, 2) and c.canHold(.Dialog, .global, 2));
     // The runtime agrees: `peek` doesn't hold in Home, whatever the flag.
     const At = struct {
         state: *const Values.V.State,
         view: ?Values.V.View,
         params: Values.V.ViewParams,
         answers: void = {},
+        window: ?void = null,
     };
     const on: Values.V.State = .{ .ok = true };
-    try expect(!c.when(null, 0, At{ .state = &on, .view = .Home, .params = .{ .Home = {} } }));
-    try expect(c.when(null, 0, At{ .state = &on, .view = .Dialog, .params = .{ .Dialog = {} } }));
+    try expect(!c.when(.global, 0, At{ .state = &on, .view = .Home, .params = .{ .Home = {} } }));
+    try expect(c.when(.global, 0, At{ .state = &on, .view = .Dialog, .params = .{ .Dialog = {} } }));
     // 2 views; Home offers `open`, `pick` and `wide`, Dialog `close` and the three global ones;
     // and a change from outside that notified nothing.
     try expectEqual(10, S.points.len);
@@ -1365,7 +1379,7 @@ const Dial = struct {
         }
     }
 
-    pub fn check(d: *Dial, _: *const S.Simulator, shown: *const Rt.Shown, _: *sim.Problems) !void {
+    pub fn check(d: *Dial, _: *const S.Simulator, shown: *const Rt.One.Shown, _: *sim.Problems) !void {
         if (shown.top().view == .Vault) d.opened.* = true;
     }
 
@@ -1471,7 +1485,7 @@ const Prompted = struct {
         return .done;
     }
 
-    pub fn check(p: *Prompted, _: *const S.Simulator, shown: *const Rt.Shown, _: *sim.Problems) !void {
+    pub fn check(p: *Prompted, _: *const S.Simulator, shown: *const Rt.One.Shown, _: *sim.Problems) !void {
         p.seen.insert(shown.top().view);
     }
 
@@ -1616,7 +1630,7 @@ const Seeded = struct {
         l.notes.opened = l.opened;
     }
 
-    pub fn check(l: *Seeded, _: *const S.Simulator, _: *const Rt.Shown, problems: *sim.Problems) !void {
+    pub fn check(l: *Seeded, _: *const S.Simulator, _: *const Rt.One.Shown, problems: *sim.Problems) !void {
         if (l.limit) |limit| if (l.opened > limit) try problems.add("the vault opened more than {d} times", .{limit});
     }
 
@@ -1752,7 +1766,7 @@ const Lottery = struct {
         l.ok = seed % odds == 0;
     }
 
-    pub fn check(l: *Lottery, _: *const S.Simulator, shown: *const Rt.Shown, _: *sim.Problems) !void {
+    pub fn check(l: *Lottery, _: *const S.Simulator, shown: *const Rt.One.Shown, _: *sim.Problems) !void {
         if (l.seen) |seen| seen.insert(shown.top().view);
     }
 
@@ -1859,7 +1873,7 @@ const Signup = struct {
         return .{ .ok = true };
     }
 
-    pub fn edit(c: *Signup, comptime form: U.Form, fields: U.FieldsOf(form)) void {
+    pub fn edit(c: *Signup, comptime form: U.Form, _: U.WindowRef, fields: U.FieldsOf(form)) void {
         c.forms.edit(form, fields);
         if (form == .Member) if (c.visits) |v| {
             v.edits += 1;
@@ -1868,7 +1882,7 @@ const Signup = struct {
         };
     }
 
-    pub fn onOpen(c: *Signup, comptime view: U.View, params: U.ViewParamsOf(view)) void {
+    pub fn onOpen(c: *Signup, comptime view: U.View, _: U.WindowRef, params: U.ViewParamsOf(view)) void {
         c.forms.openFor(view, params);
         if (view == .Sign) if (c.visits) |v| {
             v.count += 1;
@@ -1876,11 +1890,11 @@ const Signup = struct {
         };
     }
 
-    pub fn onClose(c: *Signup, comptime view: U.View, _: U.ViewParamsOf(view)) void {
+    pub fn onClose(c: *Signup, comptime view: U.View, _: U.WindowRef, _: U.ViewParamsOf(view)) void {
         if (comptime U.formOf(view)) |form| c.forms.close(form);
     }
 
-    pub fn validate(c: *const Signup, _: Allocator, comptime form: U.Form) Rt.Checked(form) {
+    pub fn validate(c: *const Signup, _: Allocator, comptime form: U.Form, _: U.WindowRef) Rt.Checked(form) {
         const fields = c.forms.get(form).?; // the form of the top view is open
         if (form == .Note) return .{ .fields = fields };
         var errors: U.NotesOf(form) = .{};
@@ -1897,14 +1911,14 @@ const Signup = struct {
         _: Allocator,
         place: S.Place,
         field: []const u8,
-        _: *const Rt.Shown,
+        _: *const Rt.One.Shown,
     ) !?sim.Candidates {
         if (place == .form and std.mem.eql(u8, field, "mail"))
             return .{ .bytes = if (c.without_mail) &.{} else &.{ "a@b.c", "d@e.f" } };
         return null;
     }
 
-    pub fn check(c: *Signup, _: *const S.Simulator, shown: *const Rt.Shown, _: *sim.Problems) !void {
+    pub fn check(c: *Signup, _: *const S.Simulator, shown: *const Rt.One.Shown, _: *sim.Problems) !void {
         c.seen.insert(shown.top().view);
     }
 

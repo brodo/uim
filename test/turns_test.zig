@@ -89,6 +89,7 @@ pub const machine: uim.Machine = .{
 pub const M = uim.Compiled(machine);
 const S = uim.sim.Simulation(M);
 const Rt = S.Rt;
+const One = @import("one_window.zig").OneWindow(M);
 const Host = uim.Host(M);
 const Log = uim.MessageLog(M);
 
@@ -114,6 +115,11 @@ const Core = struct {
         c.* = .{ .gpa = a, .runtime = undefined, .world = .of(c) };
         c.runtime = Rt.create(a, .of(c));
         return c;
+    }
+
+    /// The runtime, driven as the host drives its one window.
+    fn one(c: *Core) One {
+        return .of(c.runtime);
     }
 
     pub fn destroy(c: *Core) void {
@@ -169,8 +175,8 @@ const Core = struct {
         return out;
     }
 
-    fn done(c: *Core, h: Held) Rt.Event {
-        return c.runtime.resolve(h.id, h.step, ok(h.effect));
+    fn done(c: *Core, h: Held) One.Event {
+        return c.one().resolve(h.id, h.step, ok(h.effect));
     }
 };
 
@@ -183,17 +189,17 @@ fn ok(effect: M.Effect) Rt.Outcome {
     } };
 }
 
-fn shown(ev: Rt.Event) !*const Rt.Shown {
+fn shown(ev: One.Event) !*const One.Shown {
     if (ev != .shown) return error.TestExpectedShown;
     return ev.shown;
 }
 
-fn rejected(ev: Rt.Event) !uim.runtime.RejectedReason {
+fn rejected(ev: One.Event) !uim.runtime.RejectedReason {
     if (ev != .rejected) return error.TestExpectedRejected;
     return ev.rejected.reason;
 }
 
-fn entryOf(s: *const Rt.Shown, id: u64) !Rt.Entry {
+fn entryOf(s: *const One.Shown, id: u64) !Rt.Entry {
     for (s.running) |r| if (r.id == id) return r;
     return error.TestExpectedEntry;
 }
@@ -206,10 +212,10 @@ fn inTurnOf(c: *Core, a: Allocator, id: u64) !Rt.InTurn {
 /// A save of `a` written, waiting to store while a note of `b` stores: the save's id, the note's
 /// store.
 fn saveWaits(c: *Core) !struct { save: u64, store: Held } {
-    _ = try shown(c.runtime.send(.note, .{ .doc = .b }, null));
+    _ = try shown(c.one().send(.note, .{ .doc = .b }, null));
     const store = (try c.started(1))[0];
     try expectEqual(.Store, store.effect);
-    _ = try shown(c.runtime.send(.save, .{ .doc = .a }, null));
+    _ = try shown(c.one().send(.save, .{ .doc = .a }, null));
     const write = (try c.started(1))[0];
     try expectEqual(.Write, write.effect);
     _ = try shown(c.done(write));
@@ -223,18 +229,18 @@ test "steps of one turn wait in the order they asked, across calls of two subjec
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    _ = c.runtime.start();
+    _ = c.one().start();
     const w = try saveWaits(c);
 
     // The save is at its second step with no effect handed out, worded by the step it waits to take.
-    const waiting = try shown(c.runtime.refresh());
+    const waiting = try shown(c.one().refresh());
     const entry = try entryOf(waiting, w.save);
     try expectEqual(null, entry.effect);
     try expectEqualStrings("Op.Save: Store", entry.doing);
     try expectEqual(2, c.runtime.stepAt(w.save).?);
     try expect(!c.runtime.awaits(w.save));
     try expect(c.runtime.isInFlight(w.save));
-    try expectEqual(.unknown_request, try rejected(c.runtime.resolve(w.save, 2, ok(.Store))));
+    try expectEqual(.unknown_request, try rejected(c.one().resolve(w.save, 2, ok(.Store))));
     const save_turn = (try inTurnOf(c, a, w.save)).effect_turn.?;
     const note_turn = (try inTurnOf(c, a, w.store.id)).effect_turn.?;
     try expectEqual(M.Turn.Library, save_turn.turn);
@@ -242,7 +248,7 @@ test "steps of one turn wait in the order they asked, across calls of two subjec
     try expect(note_turn.asked < save_turn.asked);
 
     // A third step of the turn, an ask of `b`, waits for its subject: the note writes it.
-    _ = try shown(c.runtime.send(.ask, .{ .doc = .b }, null));
+    _ = try shown(c.one().send(.ask, .{ .doc = .b }, null));
     try expectEqual(0, c.runtime.takeStarted().len);
 
     // The note's store ends: the save, which asked first, is handed its store before the note's
@@ -270,10 +276,10 @@ test "a call holds its subject while its step waits for a turn another call's st
     defer c.destroy();
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    _ = c.runtime.start();
+    _ = c.one().start();
     const w = try saveWaits(c);
     // An ask of `a` waits for the save, which holds `a` though its step waits for the library.
-    const asking = try shown(c.runtime.send(.ask, .{ .doc = .a }, null));
+    const asking = try shown(c.one().send(.ask, .{ .doc = .a }, null));
     try expectEqual(0, c.runtime.takeStarted().len);
     const ask = c.runtime.calls(arena.allocator())[2];
     try expectEqual(Rt.Turn.waiting, ask.turn);
@@ -294,9 +300,9 @@ test "a quit ends a call that waits for a turn at once" {
     defer c.destroy();
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    _ = c.runtime.start();
+    _ = c.one().start();
     const w = try saveWaits(c);
-    const quitting = try shown(c.runtime.send(.quit, {}, null));
+    const quitting = try shown(c.one().send(.quit, {}, null));
     try expect(quitting.quitting);
     try expectEqual(1, quitting.running.len);
     try expect(!c.runtime.isInFlight(w.save));
@@ -309,12 +315,12 @@ test "a newer call ends a replaced one whose step waits for its turn" {
     defer c.destroy();
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    _ = c.runtime.start();
+    _ = c.one().start();
     const w = try saveWaits(c);
     // A note of `a` waits for the save, which holds `a`; the note of `b` it replaces holds its store.
-    _ = try shown(c.runtime.send(.note, .{ .doc = .a }, null));
+    _ = try shown(c.one().send(.note, .{ .doc = .a }, null));
     try expectEqual(0, c.runtime.takeStarted().len);
-    _ = try shown(c.runtime.send(.save, .{ .doc = .b }, null));
+    _ = try shown(c.one().send(.save, .{ .doc = .b }, null));
     // It had no effect in flight, so nothing is left of it, and the note of `a` begins: its store
     // waits for the turn, which the replaced note's store holds.
     try expectEqual(null, c.runtime.turnOf(w.save));
@@ -331,9 +337,9 @@ test "a newer call ends a replaced one whose step waits for its turn" {
 test "a cancel ends a step that waits for its turn with Cancelled, its effect never handed out" {
     const c = Core.create(gpa);
     defer c.destroy();
-    _ = c.runtime.start();
+    _ = c.one().start();
     const w = try saveWaits(c);
-    const after = try shown(c.runtime.cancel(w.save));
+    const after = try shown(c.one().cancel(w.save));
     try expectEqual(0, c.runtime.takeStarted().len);
     try expect(!c.runtime.isInFlight(w.save));
     try expect(!c.runtime.isCancelling(w.save));
@@ -351,16 +357,16 @@ test "a log of a session whose steps waited for their turn replays with every ch
     defer out.deinit();
     var log: Log = .init(&out.writer, {});
     c.runtime.recorder = log.recorder();
-    _ = c.runtime.start();
+    _ = c.one().start();
     const w = try saveWaits(c);
-    _ = c.runtime.send(.ask, .{ .doc = .a }, null);
+    _ = c.one().send(.ask, .{ .doc = .a }, null);
     _ = c.done(w.store);
     const handed = try c.started(2);
-    _ = c.runtime.cancel(handed[1].id);
+    _ = c.one().cancel(handed[1].id);
     _ = c.done(handed[0]);
-    for (c.runtime.takeStarted()) |r| _ = c.runtime.resolve(r.call.id, r.step, ok(r.waitsFor().?));
-    _ = c.runtime.send(.quit, {}, null);
-    for (c.runtime.takeStarted()) |r| _ = c.runtime.resolve(r.call.id, r.step, ok(r.waitsFor().?));
+    for (c.runtime.takeStarted()) |r| _ = c.one().resolve(r.call.id, r.step, ok(r.waitsFor().?));
+    _ = c.one().send(.quit, {}, null);
+    for (c.runtime.takeStarted()) |r| _ = c.one().resolve(r.call.id, r.step, ok(r.waitsFor().?));
     c.runtime.recorder = null;
 
     var reader = try Log.Reader.init(gpa, out.written());
@@ -410,7 +416,7 @@ test "through a host, the effects of an executor and of the shell take the turn 
         handed: std.ArrayList(Held) = .empty,
         finished: bool = false,
 
-        fn onEvent(ctx: ?*anyopaque, event: Rt.Event, _: Host.Answers) void {
+        fn onEvent(ctx: ?*anyopaque, event: One.Event, _: Host.Answers) void {
             const s: *@This() = @ptrCast(@alignCast(ctx.?));
             s.mutex.lockUncancelable(io);
             defer s.mutex.unlock(io);

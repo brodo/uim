@@ -418,13 +418,14 @@ const EventParts = struct {
 
 const OwnedEvent = Owned(EventParts);
 
-/// The `Event` of an event of `Runtime(M)` that answers the message
-/// `answers`, in an allocation of its own in `gpa`, which `releaseEvent`
-/// frees. `event` is not `waiting`, which the host doesn't pass on.
+/// The `Event` of an event of the one window of a machine of one kind
+/// (`Runtime(M).One`) that answers the message `answers`, in an allocation
+/// of its own in `gpa`, which `releaseEvent` frees. `event` is not
+/// `waiting`, which the host doesn't pass on.
 pub fn writeEvent(
     comptime M: type,
     gpa: Allocator,
-    event: rt_mod.Runtime(M).Event,
+    event: rt_mod.Runtime(M).One.Event,
     answers: host_mod.Host(M).Answers,
 ) Allocator.Error!*const Event {
     const owned = try OwnedEvent.create(gpa);
@@ -1123,7 +1124,7 @@ pub fn Abi(comptime Project: type) type {
 
         // ---- callbacks, on the core thread ----
 
-        fn onEvent(ctx: ?*anyopaque, event: Rt.Event, answers: H.Answers) void {
+        fn onEvent(ctx: ?*anyopaque, event: Rt.One.Event, answers: H.Answers) void {
             const core: *Core = @ptrCast(@alignCast(ctx.?));
             if (!core.started.load(.acquire)) return;
             const cb = core.callbacks;

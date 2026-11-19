@@ -56,11 +56,11 @@ fn expectFine(comptime machine: Machine) !void {
 test "everything can be reached from start or a task" {
     try expectProblem(
         machineOf(&.{ home(&.{}), .{ .name = .Lost, .kind = .main } }, &.{}),
-        "views.Lost: can't be reached from \"start\" or a task",
+        "views.Lost: can't be reached from \"start\", an app action or a task",
     );
     try expectProblem(
         machineOf(&.{home(&.{})}, &.{.{ .name = .@"Op.Idle", .then = .stay }}),
-        "operations.Op.Idle: can't be reached from \"start\" or a task",
+        "operations.Op.Idle: can't be reached from \"start\", an app action or a task",
     );
     // A task reaches its operation, an error route its view, a requires its otherwise.
     comptime var machine = machineOf(
@@ -644,7 +644,7 @@ test "every required param is supplied on every way to a view or operation" {
     // `start`, a task and a `requires` supply nothing.
     comptime var started = machineOf(&.{ home(&.{}), item }, &.{});
     started.start = comptime .to(.Item);
-    try expectProblem(started, "views.Home: can't be reached from \"start\" or a task");
+    try expectProblem(started, "views.Home: can't be reached from \"start\", an app action or a task");
     comptime var ticking = machineOf(&.{home(&.{})}, &.{.{ .name = .@"Op.X", .then = .stay, .params = Id }});
     ticking.tasks = comptime &.{.{ .name = .Tick, .op = .@"Op.X" }};
     try expectProblem(ticking, "tasks.Tick: reaches Op.X without its required params: id");
@@ -1216,5 +1216,108 @@ test "`uim.host.every` runs a source with an interval that posts one kind of not
         "sources.Clock: uim.host.every runs a source that posts a kind that carries nothing or a uim.Instant, " ++
             "but tock carries a check_test.Id",
         comptime every(withSources(&.{.{ .name = .Clock, .posts = &.{.tock}, .request = uim.Every }}), "Clock").?,
+    );
+}
+
+// ---- the windows ----
+
+const DocRef = struct { doc: []const u8 };
+const DocState = struct { dirty: bool };
+const LibState = struct { dirty: u8 };
+
+const window_conditions = struct {
+    pub fn ok(value: bool) bool {
+        return value;
+    }
+    pub fn clean(dirty: anytype) bool {
+        return dirty == 0 or dirty == false;
+    }
+};
+
+/// A machine of two kinds, `Doc`, with params and a state, and `Lib`, which the app's actions
+/// `new` and `lib` open; with `app` and `global` beside them.
+fn windowed(comptime app: []const Action, comptime global: []const Action) Machine {
+    const own = [_]Action{
+        .{ .name = .new, .do = .open(.Doc), .payload = DocRef },
+        .{ .name = .lib, .do = .open(.Lib) },
+    };
+    return .{
+        .start = .stay,
+        .state = State,
+        .conditions = &.{
+            .{ .name = .ok, .reads = &.{.state(.ok)} },
+            .{ .name = .clean, .reads = &.{.window(.dirty)} },
+        },
+        .holds = window_conditions,
+        .windows = &.{
+            .{ .name = .Doc, .params = DocRef, .state = DocState, .start = .to(.Home) },
+            .{ .name = .Lib, .state = LibState, .start = .to(.Shelf) },
+        },
+        .app = &(own ++ app[0..app.len].*),
+        .global = global,
+        .views = &.{
+            .{ .name = .Home, .kind = .main, .global = true, .actions = &.{
+                .{ .name = .save, .do = .stay, .when = .clean },
+            } },
+            .{ .name = .Shelf, .kind = .main, .global = true },
+        },
+    };
+}
+
+test "with windows: what runs in no window goes to no view, nor closes or reopens one" {
+    try expectFine(windowed(&.{}, &.{.{ .name = .close, .do = .close }}));
+    try expectProblem(
+        windowed(&.{.{ .name = .home, .do = .to(.Home) }}, &.{}),
+        "app.actions.home: it goes on to the view Home where it runs in no window: " ++
+            "from the start, an app action or an app task",
+    );
+    try expectProblem(
+        windowed(&.{.{ .name = .shut, .do = .close }}, &.{}),
+        "app.actions.shut: an app action acts in no window, so it closes none: the action that closes is a global one",
+    );
+    try expectProblem(
+        windowed(&.{}, &.{ .{ .name = .close, .do = .close }, .{ .name = .shut, .do = .close } }),
+        "global: one global action closes a window at most",
+    );
+    try expectProblem(
+        windowed(&.{.{ .name = .again, .do = .openAt(.Doc, .reopen(.Lib)), .payload = DocRef }}, &.{}),
+        "app.actions.again: it reaches a .reopen with no action or operation on the way, which has no window to reopen",
+    );
+}
+
+test "with windows: an app action reads nothing of a window, and .window has one type in each kind read in" {
+    try expectProblem(
+        windowed(&.{.{ .name = .check, .do = .stay, .when = .clean }}, &.{}),
+        "app.actions.check: the condition \"clean\" reads the window's dirty, which an app action, " ++
+            "which acts in no window, doesn't have",
+    );
+    // A global action every view takes reads `dirty` in `Lib` too, where it is a u8.
+    try expectProblem(
+        windowed(&.{}, &.{.{ .name = .tidy, .do = .stay, .when = .clean }}),
+        "global.actions.tidy in views.Shelf: it reads the window's dirty, a u8 in Lib but a bool elsewhere; " ++
+            "a value of a window's state has one type in every kind it is read in",
+    );
+    try std.testing.expectEqual(bool, uim.Compiled(windowed(&.{}, &.{})).WindowValue("dirty"));
+}
+
+test "a machine that names no windows closes none, and an openAt opens a kind whose start takes no slot" {
+    try expectProblem(
+        machineOf(&.{home(&.{.{ .name = .shut, .do = .close }})}, &.{}),
+        "views.Home.actions.shut: the machine names no windows: its one window is never closed",
+    );
+    const find: []const Action = &.{.{ .name = .find, .do = .openAt(.Doc, .to(.Home)), .payload = DocRef }};
+    try expectFine(windowed(find, &.{}));
+    const loading = comptime blk: {
+        var m = windowed(find, &.{});
+        var kinds = m.windows[0..2].*;
+        kinds[0].start = .to(.@"Op.Load");
+        const done = kinds;
+        m.windows = &done;
+        m.operations = &.{.{ .name = .@"Op.Load", .then = .to(.Home) }};
+        break :blk m;
+    };
+    try expectProblem(
+        loading,
+        "app.actions.find: it opens Doc at a target, but the kind's start can take the window's slot before a view",
     );
 }

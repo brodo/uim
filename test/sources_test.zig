@@ -71,7 +71,12 @@ const App = struct {
         return .{ .open = app.open };
     }
 
-    pub fn sources(app: *const App, _: Allocator, comptime source: M.Source) M.SourceRequestsOf(source) {
+    pub fn sources(
+        app: *const App,
+        _: Allocator,
+        comptime source: M.Source,
+        _: ?M.WindowRef,
+    ) M.SourceRequestsOf(source) {
         return switch (source) {
             .Watch => app.folders,
             .Due => app.due,
@@ -85,13 +90,19 @@ const App = struct {
         return .done;
     }
 
-    pub fn onExternal(app: *App, comptime kind: M.NotificationKind, data: M.NotificationOf(kind)) void {
+    pub fn onExternal(
+        app: *App,
+        comptime kind: M.NotificationKind,
+        _: ?M.WindowRef,
+        data: M.NotificationOf(kind),
+    ) void {
         if (kind == .changed) app.note("changed {s}", .{data.path}) else app.note("{t}", .{kind});
     }
 
     pub fn onSourceEnded(
         app: *App,
         comptime source: M.Source,
+        _: ?M.WindowRef,
         request: M.SourceRequestOf(source),
         err: ?Rt.OpError,
     ) void {
@@ -105,12 +116,12 @@ const App = struct {
 /// A session: the runtime, its app core, and what the runtime turned on and off, as text.
 const Session = struct {
     app: App = .{},
-    rt: *Rt = undefined,
+    rt: @import("one_window.zig").OneWindow(M) = undefined,
 
     fn create() *Session {
         const s = must(gpa.create(Session));
         s.* = .{};
-        s.rt = Rt.create(gpa, .of(&s.app));
+        s.rt = .create(gpa, .of(&s.app));
         return s;
     }
 
@@ -216,7 +227,7 @@ test "a source of one run whose request changes is never on twice, and none is n
     const s = Session.create();
     defer s.destroy();
     var ways: Twice = .{};
-    s.rt.probe = .{ .ptr = &ways, .took = Twice.took };
+    s.rt.inner.probe = .{ .ptr = &ways, .took = Twice.took };
     _ = s.rt.start();
     s.app.open = true;
     _ = s.rt.refresh();
@@ -231,7 +242,7 @@ test "a source of one run whose request changes is never on twice, and none is n
     try expectEqual(.{ 2, 0 }, .{ ways.on, ways.twice });
 }
 
-fn rejected(ev: Rt.Event) !uim.runtime.RejectedReason {
+fn rejected(ev: Rt.One.Event) !uim.runtime.RejectedReason {
     if (ev != .rejected) return error.TestExpectedRejected;
     return ev.rejected.reason;
 }
@@ -369,7 +380,7 @@ test "the probe hears of a run turned on and off, and of a source on twice" {
     const s = Session.create();
     defer s.destroy();
     var ways: Ways = .{};
-    s.rt.probe = .{ .ptr = &ways, .took = Ways.took };
+    s.rt.inner.probe = .{ .ptr = &ways, .took = Ways.took };
     _ = s.rt.start();
     s.app.open = true;
     s.app.folders = &.{ .{ .path = "a" }, .{ .path = "b" } };
