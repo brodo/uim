@@ -186,6 +186,19 @@ anything else. The time is a wall clock's: it jumps, and may go back, so an app 
 negative difference of two times as none. A test posts the time for the run, a replay posts
 what the log holds (§5.2), and in an exploration the world gives it (§5.1).
 
+**A quit waits for the calls that run**
+([ADR 0200](../../docs/adr/0200-a-quit-waits-for-the-calls-that-run-and-says-what-it-waits-for.md)).
+The action that quits is named once, among the machine's global actions, and every view takes
+it, one that takes no other global action too, whatever is on top and whatever call blocks.
+With no call in flight the session is finished at the quit. With some, the runtime is
+quitting: it refuses every action, a second quit among them, as `busy`, the host tells every
+job to stop, and each call ends with the report of the effect it is at, whatever that reports,
+asking for no further step. A `Shown` with `quitting` follows the quit and each call that ends
+while others run, its `running` the calls waited for with their words, and `finished` follows
+the last ([format](ui-machine-format.md), section 10). What stopping means is the executor's: it
+ends at once, or goes on to the end of what it does. A shell draws the event as it draws a
+blocking call, with nothing to cancel, and ends at `finished`.
+
 **Form edits** go through `edit(form, fields)`, which the runtime checks against the type the
 machine declares for the form's fields and hands to the app core (`App.edit`, §4). They are not
 actions: they change the model, the runtime asks the app core's `validate` for the form again
@@ -315,10 +328,10 @@ An app with several windows creates a core for each.
     sources, turned on and off by request and condition, and the messages of a run; the
     actions withheld for a reason of their condition, with their words; the conditions that
     read a projection of the model that takes a param, and the answers kept while the live
-    state stands
+    state stands; a quit taken on every view, which waits for the calls that run
   - Uses: A toy `App`; the test acts as the host
   - Zig: `test/runtime_test.zig`, `test/steps_test.zig`, `test/sources_test.zig`,
-    `test/reasons_test.zig`, `test/projections_test.zig`
+    `test/reasons_test.zig`, `test/projections_test.zig`, `test/quit_test.zig`
 - App core
   - What: **Journeys**: send an action, check each effect its call asks for, resolve it with a
     prepared result, check the view, view model and state
@@ -413,6 +426,14 @@ while a context menu is open.
   `already_running`, from a run or with `start_task`; after a message that ended a call of it a
   start marked, not cancelled, a call of the task runs where a view is open and its `when`
   holds. Either is a violation otherwise.
+- **A quit that waits.** The simulator sends the action that quits as any other, with calls in
+  flight or none. While a quit waits, it goes on answering the effects held, failing them,
+  reporting their progress and late reports, and the executor of a call that can be cancelled
+  gives up with `Cancelled`, as one told to stop does; it also sends what a shell may send
+  meanwhile, an edit, a task, a notification, which the runtime must refuse as `busy` and which
+  may change nothing shown. It holds that no action is offered or withheld, no call can be
+  cancelled, the views stay as the quit left them, and that every call ends: once every
+  executor has answered, the session is finished. A world implements nothing for it.
 - **Time.** The simulator has no time of its own. The world is asked what a run of an interval
   posts whose kind carries a time, a `uim.Instant`, as it is asked for any source, so the time
   is the world's: it moves it as a wall clock moves, forward and now and then back, keeps it
@@ -483,7 +504,9 @@ from where earlier sessions reached something new, and says what no session reac
   where an action that needs a valid form is available. A run of a source was turned on, one
   was turned off, and a source with a type of request had two runs on at once; a source without
   one is on at most once, and has no such point. The kinds a source posts and the tasks it
-  starts are points as every kind and task are. A task that runs once more was started while a
+  starts are points as every kind and task are. A quit was reached while calls ran, and waited
+  for them (`quitting`, one for a machine where an action quits and effects are asked for). A
+  task that runs once more was started while a
   call of it ran (`while_running`), and ran once more (`once_more`); a task refused while it
   runs has neither point. An action of a view was withheld for a reason
   while the view was the top one: a view has a point for each reason the `when` of an action it
@@ -578,8 +601,10 @@ The invariants live in two places:
     in `Internal`. Every view other than a main view can be left. An effect in flight is held by
     an executor. No two writers of one subject hold its turn at once, a writer waits only behind
     a writer of its subject, and a call that only reads its subject never waits. Once every
-    executor has answered, nothing is running. The stack of a shown event is the open views,
-    each with its params and a view model of its view
+    executor has answered, nothing is running, and a session a quit waited for is finished.
+    While a quit waits, no action is offered or withheld, no call can be cancelled and the views
+    don't change. The stack of a shown event is the open views, each with its params and a view
+    model of its view
 - The project's own
   - Where: The project's simulation code (the `check` hook of its `World`), which is handed the
     shown event with an entry for every open view, so it holds a view under a dialog to the
@@ -630,8 +655,9 @@ on, so a replay refuses a log of another machine and says where it takes another
   with its check: a hash of each part of what it led to, the event, the effects and the runs
   of sources, 16 hex digits each. The event's hash takes in every entry of a shown event's
   stack, so a message that changed only what a view under the top one shows differs in it,
-  and the actions withheld with their reasons and words. The digest takes in the reasons of
-  the conditions.
+  and the actions withheld with their reasons and words, and whether a quit waits. The digest
+  takes in the reasons of the conditions, and the actions each view accepts, the quit among
+  them.
 
   ```json
   {"machine":"5e0c7d2a91f3b4e8","settings":{"dir":"/tmp/app"}}
@@ -809,6 +835,10 @@ the effects and of the sources, and three callbacks, and it has one function per
 - **Events.** Each message ends in at most one event for the callback: `shown`, `rejected`,
   `finished` or `failed`. While the machine waits for a blocking call, the event is a `shown`
   whose `running` holds that call with its mode, blocking.
+- **Quitting.** At a quit that waits, and after every message while it waits, the host tells
+  every job to stop, and the executor ends at once or goes on to its end. It hands the runtime
+  each report, and the shell a `shown` with `quitting` as each call ends while others run, and
+  `finished` after the last (§2). The shell destroys the host after `finished`.
 - **Data.** A message carries its data as values of the machine's Zig types. The host copies
   them when the message is queued. The C ABI builds them from C structs in the message's own
   memory (§6.5), so the runtime and the app core only see Zig values.
@@ -897,6 +927,8 @@ typedef struct app_shown {
                                    // flight, the effect it waits for and its latest progress;
                                    // app_blocking finds the one the machine waits for
     size_t running_len;
+    uint8_t quitting;              // 1 while a quit waits for the calls of `running` to end: draw
+                                   // it as a blocking call, with nothing to cancel (§2)
 } app_shown;
 
 // The form of the top view: app_form_<Form> reads `fields` as its struct; `errors` and `hints`
@@ -1391,7 +1423,8 @@ It says what the machine does while its call runs, whatever steps the call takes
      if it was too late.
   4. `step` is handed the step that ended, so the app core says what is left to do before the
      operation ends. The mark holds until a step ends with `Cancelled`: an effect asked for while
-     it holds starts cancelled.
+     it holds starts cancelled. While a quit waits, a cancel is refused: every executor has
+     been told to stop, and the call ends with its report (§2).
   5. The operation's error, `Cancelled` or another, is routed like any other error. Routed to
      `stay`, a cancelled operation leaves its dialog open with its input.
 - **Late messages.** `progress`, `cancel` and `resolve` for a call that is no longer in flight

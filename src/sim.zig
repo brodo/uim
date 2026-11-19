@@ -186,6 +186,12 @@ pub fn Simulation(comptime M: type) type {
         const has_any_tasks = tables.tasks.len != 0;
         const has_forms = @typeInfo(M.Form).@"enum".field_names.len != 0;
         const has_sources = tables.sources.len != 0;
+        /// Can a quit wait for calls: an action quits, and calls of operations run? Such a
+        /// machine has the point `quitting`.
+        const can_wait_to_quit = has_effects and blk: {
+            for (tables.views) |v| for (v.accepts) |info| if (info.def.do == .quit) break :blk true;
+            break :blk false;
+        };
 
         /// The tasks no source starts: those a `start_task` starts.
         const free_tasks: []const M.Task = blk: {
@@ -334,6 +340,9 @@ pub fn Simulation(comptime M: type) type {
             /// `when` of an action it accepts can give there
             /// (`M.conditions.reasonsIn`).
             reason: struct { view: M.View, reason: M.Reason },
+            /// A quit was reached while calls ran, and waited for them. A machine where no
+            /// action quits, or that asks for no effect, has no such point.
+            quitting,
 
             /// The point as a Zig literal, the way a test lists it.
             pub fn format(p: Point, w: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -376,6 +385,7 @@ pub fn Simulation(comptime M: type) type {
                             .{ id(x.view), id(condition), id(why) },
                         ),
                     },
+                    .quitting => try w.writeAll(".quitting"),
                 }
             }
 
@@ -406,6 +416,7 @@ pub fn Simulation(comptime M: type) type {
             while_running: usize,
             once_more: usize,
             reason: [tables.views.len]usize,
+            quitting: usize,
             len: usize,
         };
 
@@ -547,6 +558,8 @@ pub fn Simulation(comptime M: type) type {
                 l.reason[i] = at;
                 at += given.len;
             }
+            l.quitting = at;
+            at += @intFromBool(can_wait_to_quit);
             l.len = at;
             break :blk l;
         };
@@ -607,6 +620,7 @@ pub fn Simulation(comptime M: type) type {
             for (view_reasons, 0..) |given, i| for (given, 0..) |id, k| {
                 out[layout.reason[i] + k] = .{ .reason = .{ .view = @fromBackingInt(i), .reason = M.reasons[id] } };
             };
+            if (can_wait_to_quit) out[layout.quitting] = .quitting;
             break :blk out;
         };
 
@@ -848,6 +862,7 @@ pub fn Simulation(comptime M: type) type {
                     if (comptime !M.has_reasons) unreachable;
                     return layout.reason[@backingInt(x.view)] + (reasonPlace(x.view, x.reason) orelse return null);
                 },
+                .quitting => return if (can_wait_to_quit) layout.quitting else null,
             }
         }
 
@@ -864,6 +879,7 @@ pub fn Simulation(comptime M: type) type {
                 .source_twice => |s| .{ .source_twice = s },
                 .while_running => |t| .{ .while_running = t },
                 .once_more => |t| .{ .once_more = t },
+                .quitting => .quitting,
             };
         }
 
@@ -1179,6 +1195,8 @@ pub fn Simulation(comptime M: type) type {
             last_stack: std.ArrayList(M.View) = .empty,
             /// The session ended with `quit`.
             finished: bool = false,
+            /// The revision of the views while a quit waits, as it was first shown.
+            quit_revision: ?u64 = null,
             /// The deferral decisions of the step that runs.
             defers: std.ArrayList(bool) = .empty,
             /// The recorded decisions, while replaying a step.
@@ -1478,6 +1496,7 @@ pub fn Simulation(comptime M: type) type {
                 }
                 sim.between();
                 if (sim.finished) return;
+                if (sim.rt.quitting()) return sim.violate("a quit still waits after every executor answered", .{});
                 const shown = try sim.shownNow();
                 if (shown == null or shown.?.running.len != 0) {
                     const count = if (shown) |s| s.running.len else 0;
@@ -1791,7 +1810,7 @@ pub fn Simulation(comptime M: type) type {
                     if (sim.inFlight(marked)) continue;
                     mark.* = null;
                     if (cancelled and marked == id) continue;
-                    if (ev == .finished or ev == .failed or sim.rt.depth() == 0) continue;
+                    if (ev == .finished or ev == .failed or sim.rt.quitting() or sim.rt.depth() == 0) continue;
                     const which: M.Task = @fromBackingInt(@intCast(i));
                     if (sim.callOfTask(which) != null) continue;
                     const cx = .{ .state = sim.rt.state(), .view = @as(?M.View, sim.rt.top().?.view) };
@@ -2048,12 +2067,14 @@ pub fn Simulation(comptime M: type) type {
                     if (M.formOf(sim.rt.frameAt(i).view) == form) break true;
                 } else false;
                 if (!open) return false;
+                const quitting = sim.rt.quitting();
                 try sim.begin(.{ .edit = fields });
                 const ev = sim.rt.edit(fields, shown.revision);
                 const reason = try whyRejected(a, ev);
                 const text = switch (fields) {
                     inline else => |x| try show(a, x),
                 };
+                if (quitting) return sim.refusedWhileQuitting(try a.print("edit {t} {s}", .{ form, text }), ev, shown);
                 if (sim.explorer != null and sim.replaying == null and ev == .shown) if (ev.shown.form) |f| {
                     const at = &sim.invalid_edits[@backingInt(ev.shown.top().view)];
                     if (f.form() == form and !f.valid) at.* +|= 1;
@@ -2223,7 +2244,10 @@ pub fn Simulation(comptime M: type) type {
                 const id = sim.held.items[index].request.call.id;
                 if (!sim.inFlight(id) or !sim.held.items[index].request.cancellable) return false;
                 try sim.begin(.{ .cancel = .{ .ref = ref, .seed = seed } });
-                const marked = sim.rt.cancel(id);
+                // While a quit waits, every executor was told to stop, and the runtime takes no
+                // cancel: the executor of a call that can be cancelled gives up at once.
+                const quitting = sim.rt.quitting();
+                const marked = if (quitting) sim.rt.refresh() else sim.rt.cancel(id);
                 const reason = try whyRejected(a, marked);
                 const ev = if (marked != .shown) marked else blk: {
                     const h = sim.held.orderedRemove(index);
@@ -2260,10 +2284,12 @@ pub fn Simulation(comptime M: type) type {
             fn task(sim: *Simulator, which: M.Task) Err!bool {
                 if (comptime !has_tasks) unreachable;
                 if (sim.rt.depth() == 0) return false;
+                const before = if (sim.rt.quitting()) try sim.shownNow() else null;
                 try sim.begin(.{ .task = which });
                 const what = try sim.scratch.allocator().print("task {t}", .{which});
                 const running = sim.callOfTask(which);
                 const ev = try sim.drive(sim.rt.startTask(which));
+                if (before) |shown| return sim.refusedWhileQuitting(what, ev, shown);
                 if (ev != .rejected) sim.reach(.{ .task = which });
                 try sim.did(what, ev, true);
                 return sim.startedWhileRunning(which, running, ev);
@@ -2279,6 +2305,19 @@ pub fn Simulation(comptime M: type) type {
                 if (running) |id| if (ev != .rejected and sim.inFlight(id)) {
                     sim.marked[@backingInt(which)] = id;
                 };
+                return true;
+            }
+
+            /// While a quit waited, a message other than a report of a call was sent: the runtime
+            /// must refuse it as `busy`, and nothing it shows may change.
+            fn refusedWhileQuitting(sim: *Simulator, what: []const u8, ev: Event, before: *const Shown) Err!bool {
+                try sim.did(what, ev, false);
+                if (ev != .rejected or ev.rejected.reason != .busy)
+                    return sim.violate("{s} was taken while a quit waited", .{what});
+                const after = try sim.shownNow();
+                if (after == null or !typed.eql(after.?.*, before.*))
+                    return sim.violate("{s}, refused while a quit waited, changed what is shown", .{what});
+                try sim.check(after);
                 return true;
             }
 
@@ -2301,8 +2340,11 @@ pub fn Simulation(comptime M: type) type {
                     },
                     .notified => |notification| {
                         const kind = std.meta.activeTag(notification);
+                        const before = if (sim.rt.quitting()) try sim.shownNow() else null;
                         try sim.begin(.{ .change = seed });
                         const ev = try sim.drive(sim.rt.notify(notification));
+                        if (before) |shown|
+                            return sim.refusedWhileQuitting(try a.print("change, notify {t}", .{kind}), ev, shown);
                         const reason = try whyRejected(a, ev);
                         if (reason == null) sim.reach(.{ .notification = kind });
                         try sim.did(try a.print("change, notify {t}", .{kind}), ev, true);
@@ -2607,12 +2649,22 @@ pub fn Simulation(comptime M: type) type {
                     const to_main = do == .view and tables.views[do.view].kind == .main;
                     leaves = leaves or do == .back or do == .home or to_main;
                 }
-                if (M.has_reasons) try sim.withheldHolds(shown, problems);
-                if (shown.blocking()) |request| {
-                    if (acts) try problems.add("actions are available while the machine waits for {t}", .{request.op});
-                } else if (shown.top().kind != .main and !leaves) {
-                    const stuck = "{t} cannot be left: no available action goes back, home or to a main view";
-                    try problems.add(stuck, .{view});
+                if (shown.quitting != sim.rt.quitting())
+                    try problems.add("Shown.quitting is {}, but the runtime is {s}quitting", .{
+                        shown.quitting,
+                        if (sim.rt.quitting()) "" else "not ",
+                    });
+                if (sim.rt.quitting()) {
+                    try sim.quittingHolds(shown, problems);
+                } else {
+                    if (M.has_reasons) try sim.withheldHolds(shown, problems);
+                    if (shown.blocking()) |request| {
+                        const waits = "actions are available while the machine waits for {t}";
+                        if (acts) try problems.add(waits, .{request.op});
+                    } else if (shown.top().kind != .main and !leaves) {
+                        const stuck = "{t} cannot be left: no available action goes back, home or to a main view";
+                        try problems.add(stuck, .{view});
+                    }
                 }
 
                 if (has_forms) {
@@ -2683,6 +2735,22 @@ pub fn Simulation(comptime M: type) type {
                 }
                 if (matched != shown.withheld.len)
                     try problems.add("Shown.withheld holds an action twice, or one {t} doesn't accept", .{frame.view});
+            }
+
+            /// While a quit waits, the runtime takes nothing but the reports of its calls: no
+            /// action is offered or withheld, no call can be cancelled, a call is in flight, and
+            /// the views are those the quit left.
+            fn quittingHolds(sim: *Simulator, shown: *const Shown, problems: *Problems) Err!void {
+                if (shown.actions.len != 0 or shown.withheld.len != 0)
+                    try problems.add("actions are offered or withheld while a quit waits", .{});
+                if (shown.running.len == 0) try problems.add("a quit waits, and no call runs", .{});
+                for (shown.running) |r| if (r.cancellable)
+                    try problems.add("{t} can be cancelled while a quit waits", .{r.op});
+                const at = sim.quit_revision orelse {
+                    sim.quit_revision = shown.revision;
+                    return;
+                };
+                if (at != shown.revision) try problems.add("the views changed while a quit waited", .{});
             }
 
             /// Does a call in flight keep the action `info` of the top view
@@ -3491,23 +3559,16 @@ pub fn Simulation(comptime M: type) type {
             return &tables.views[@backingInt(view)];
         }
 
-        /// The action `action` of a view: its own, or a global one if the view takes those.
+        /// The action `action` a view accepts: its own, or a global one it takes.
         fn findAction(view: M.View, action: M.Action) ?*const m.Action {
-            const v = viewOf(view);
-            for (v.actions) |*act| if (act.action == @backingInt(action)) return act;
-            if (v.global) for (tables.global) |*act| if (act.action == @backingInt(action)) return act;
+            for (viewOf(view).accepts) |info| if (info.def.action == @backingInt(action)) return info.def;
             return null;
         }
 
-        /// Every action a view has, available or not.
+        /// Every action a view accepts, available or not.
         fn actionsOf(a: Allocator, view: M.View) Allocator.Error![]const M.Action {
-            const v = viewOf(view);
             var out: std.ArrayList(M.Action) = .empty;
-            if (v.global) for (tables.global) |act| try out.append(a, @fromBackingInt(@intCast(act.action)));
-            for (v.actions) |act| {
-                const action: M.Action = @fromBackingInt(@intCast(act.action));
-                if (!contains(out.items, action)) try out.append(a, action);
-            }
+            for (viewOf(view).accepts) |info| try out.append(a, @fromBackingInt(@intCast(info.def.action)));
             return out.items;
         }
 

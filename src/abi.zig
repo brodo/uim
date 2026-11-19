@@ -166,6 +166,10 @@ pub const Shown = extern struct {
     /// the one the machine waits for.
     running: [*]const Running,
     running_len: usize,
+    /// 1 while a quit waits for the calls of `running` to end: no action is
+    /// offered and none of them can be cancelled; `finished` follows the
+    /// last. A shell draws it as a blocking call, with nothing to cancel.
+    quitting: u8,
 
     /// The top view: the last entry of `stack`.
     pub fn top(shown: *const Shown) *const OpenView {
@@ -452,6 +456,7 @@ pub fn writeEvent(comptime M: type, gpa: Allocator, event: rt_mod.Runtime(M).Eve
                 .withheld_len = withheld.len,
                 .running = running.ptr,
                 .running_len = running.len,
+                .quitting = @intFromBool(shown.quitting),
             };
             b.event = .{ .type = .shown, .shown = &b.shown };
         },

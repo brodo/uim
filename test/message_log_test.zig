@@ -651,6 +651,7 @@ test "the check of a message hashes every open view: one that differs only under
             .withheld = &.{},
             .running = &.{},
             .revision = 2,
+            .quitting = false,
         };
         check.* = .of(.{ .event = .{ .shown = s }, .started = &.{}, .switched = &.{} });
     }

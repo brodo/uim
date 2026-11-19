@@ -1161,7 +1161,9 @@ const fixed_types =
     \\ * `withheld` is not, and pass `revision` back with each message. An
     \\ * action in neither is not offered, and nothing says why: a call in
     \\ * flight keeps it out, its form is not valid, or its condition names no
-    \\ * reasons or can't hold in the view. */
+    \\ * reasons or can't hold in the view. `quitting` is 1 while a quit waits
+    \\ * for the calls of `running` to end: draw it as a blocking call, with
+    \\ * nothing to cancel; $P_EVENT_FINISHED follows the last. */
     \\typedef struct $p_shown {
     \\    uint64_t revision;
     \\    const $p_open_view *stack; /* the open views, the top one last */
@@ -1174,6 +1176,7 @@ const fixed_types =
     \\    size_t withheld_len;
     \\    const $p_running *running; /* the calls in flight; $p_blocking finds the one the machine waits for */
     \\    size_t running_len;
+    \\    uint8_t quitting; /* 1 while a quit waits for the calls of `running` to end */
     \\} $p_shown;
     \\
     \\/* The functions whose message can be refused. */

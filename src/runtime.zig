@@ -110,7 +110,8 @@ pub const RejectedReason = enum(u32) {
     /// step its call has left: a result, a failure or progress of an
     /// effect the call asked for before the one it waits for.
     stale = 2,
-    /// The machine waits for a call that keeps the action out.
+    /// The machine waits for a call that keeps the action out, or the app
+    /// is quitting and takes nothing but the reports of its calls.
     busy = 3,
     /// The top view has no such action.
     no_such_action = 4,
@@ -588,7 +589,9 @@ pub fn Runtime(comptime M: type) type {
         /// `blocking` finds the one the machine waits for. `revision` changes
         /// whenever the view stack changes; the shell passes it back with
         /// `send`, `edit` and `slice`. `error` is the runtime's, not a copy.
-        /// `form` is the form of the top view, if it has one.
+        /// `form` is the form of the top view, if it has one. `quitting`
+        /// says that a quit waits for the calls of `running` to end: no
+        /// action is offered, and none of them can be cancelled.
         pub const Shown = struct {
             stack: []const OpenView,
             @"error": ?ErrorInfo,
@@ -597,6 +600,7 @@ pub fn Runtime(comptime M: type) type {
             withheld: []const Withheld,
             running: []const Entry,
             revision: u64,
+            quitting: bool,
 
             /// The top view: the last entry of `stack`, which takes the input.
             pub fn top(shown: *const Shown) *const OpenView {
@@ -1226,6 +1230,8 @@ pub fn Runtime(comptime M: type) type {
             while_running: M.Task,
             /// A marked call of the task ended, and a call of it began in its place.
             once_more: M.Task,
+            /// A quit was reached while calls ran: the runtime waits for them.
+            quitting,
         };
 
         /// What the runtime tells of the ways it goes: a simulator counts
@@ -1283,7 +1289,9 @@ pub fn Runtime(comptime M: type) type {
         stack: std.ArrayList(*FrameBox) = .empty,
         /// The views the current message closed. Freed when the next one begins.
         closed: std.ArrayList(*FrameBox) = .empty,
-        status: enum { new, running, finished, failed } = .new,
+        /// `quitting` while a quit waits for the calls that run: the session
+        /// takes their reports, and finishes when the last has ended.
+        status: enum { new, running, quitting, finished, failed } = .new,
         failed: Self.Failed = .{ .reason = .internal, .cause = "" },
         err: ?ErrorInfo = null,
         err_arena: ArenaAllocator,
@@ -1438,6 +1446,18 @@ pub fn Runtime(comptime M: type) type {
             return rt.stack.items[rt.stack.items.len - 1].frame;
         }
 
+        /// Does a quit wait for the calls that run? The runtime then takes
+        /// nothing but their reports, and finishes when the last has ended.
+        pub fn quitting(rt: *const Self) bool {
+            return rt.status == .quitting;
+        }
+
+        /// Is the session on: started, and not finished or failed? It is
+        /// while a quit waits.
+        fn inSession(rt: *const Self) bool {
+            return rt.status == .running or rt.status == .quitting;
+        }
+
         /// The blocking call the machine waits for, if any.
         pub fn waiting(rt: *const Self) ?*const Request {
             const p = rt.pending orelse return null;
@@ -1478,7 +1498,7 @@ pub fn Runtime(comptime M: type) type {
         /// or a newer one replaced it, and outside a running session. Valid
         /// until the next call that changes the runtime.
         pub fn request(rt: *const Self, request_id: u64) ?*const Request {
-            if (rt.status != .running) return null;
+            if (!rt.inSession()) return null;
             return rt.find(request_id);
         }
 
@@ -1487,7 +1507,7 @@ pub fn Runtime(comptime M: type) type {
         /// while an effect of it was in flight: its outcome ends that
         /// effect, and a writer's hold on the subject.
         pub fn awaits(rt: *const Self, request_id: u64) bool {
-            if (rt.status != .running) return false;
+            if (!rt.inSession()) return false;
             if (rt.draining.contains(request_id)) return true;
             const box = rt.findBox(request_id) orelse return false;
             return box.turn == .begun;
@@ -1504,7 +1524,7 @@ pub fn Runtime(comptime M: type) type {
         /// replaced ones among them: that of the effect it waits for, 0 while
         /// it waits for a call of its subject. Null for one it no longer holds.
         pub fn stepAt(rt: *const Self, request_id: u64) ?u32 {
-            if (rt.status != .running) return null;
+            if (!rt.inSession()) return null;
             const box = rt.draining.get(request_id) orelse rt.findBox(request_id) orelse return null;
             return box.request.step;
         }
@@ -1822,7 +1842,7 @@ pub fn Runtime(comptime M: type) type {
             revision: ?u64,
         ) ?[]const M.Item {
             if (revision != null and revision.? != rt.revision) return null;
-            if (rt.status != .running) return null;
+            if (!rt.inSession()) return null;
             const frame = rt.openWithList(list) orelse return null;
             return rt.app.vtable.slice(arena, rt.app.ptr, frame, list, offset, limit);
         }
@@ -1937,12 +1957,19 @@ pub fn Runtime(comptime M: type) type {
         /// What a message returns without doing anything, or null while the
         /// session runs. `late` says whether it may arrive after the session
         /// finished, as an outcome or a notification may; an action or a
-        /// task may not.
+        /// task may not. While a quit waits, the reports of the calls, a
+        /// refresh and what a run posts get through, and every run is off;
+        /// any other message is refused as `busy`.
         fn gate(rt: *const Self, message: Message, late: bool) ?Event {
             const not_running = reject(message, .not_running, "no session is running");
             return switch (rt.status) {
                 .new => not_running,
                 .running => null,
+                .quitting => switch (message) {
+                    // `refresh` names `start`, which `start` itself never asks the gate of.
+                    .resolve, .progress, .start, .post, .post_task, .end_run => null,
+                    .send, .edit, .notify, .cancel, .start_task => reject(message, .busy, "the app is quitting"),
+                },
                 .finished => if (late) .finished else not_running,
                 .failed => .{ .failed = rt.failed },
             };
@@ -2184,6 +2211,48 @@ pub fn Runtime(comptime M: type) type {
             }
         }
 
+        /// A quit was reached. With no call that waits for an effect, the
+        /// session is finished. With some, the runtime is quitting: a call
+        /// that waits for its turn ends now, as does one a newer one
+        /// replaced, and each that waits for an effect ends with its report,
+        /// asking for no further step; no marked task starts again. The
+        /// session is finished when the last has ended.
+        fn quit(rt: *Self) Broken!Event {
+            for (rt.calls(rt.scratch.allocator())) |held| {
+                const box: *Box = @alignCast(@fieldParentPtr("request", @constCast(held.request)));
+                box.once_more = false;
+                if (held.turn != .waiting) continue;
+                rt.unlist(box);
+                rt.freeBox(box);
+            }
+            for (rt.draining.values()) |b| {
+                _ = rt.cancelling.remove(b.request.call.id);
+                rt.freeBox(b);
+            }
+            rt.draining.clearRetainingCapacity();
+            rt.changed();
+            if (rt.pending == null and rt.background.count() == 0) {
+                rt.status = .finished;
+                return .finished;
+            }
+            rt.status = .quitting;
+            rt.probed(.quitting);
+            return rt.snapshot();
+        }
+
+        /// While quitting, the call of `box` reported how its effect ended: it
+        /// ends with it, and takes no step. The session is finished once no
+        /// call is left.
+        fn endQuitting(rt: *Self, box: *Box) Broken!Event {
+            rt.unlist(box);
+            rt.freeBox(box);
+            if (rt.pending == null and rt.background.count() == 0) {
+                rt.status = .finished;
+                return .finished;
+            }
+            return rt.snapshot();
+        }
+
         fn resolveInner(rt: *Self, request_id: u64, outcome: Outcome) Broken!Event {
             if (rt.draining.fetchOrderedRemove(request_id)) |entry| {
                 // The replaced call's effect ended, and with it its hold on the subject.
@@ -2192,6 +2261,7 @@ pub fn Runtime(comptime M: type) type {
                 return try rt.beginWaiting() orelse rt.snapshot();
             }
             const box = rt.findBox(request_id) orelse return rt.snapshot(); // late: the call ended
+            if (rt.status == .quitting) return rt.endQuitting(box);
             // At a step it reached, the call waits for an effect.
             const effect = box.request.waitsFor().?;
             const checked: Outcome = switch (outcome) {
@@ -2401,10 +2471,7 @@ pub fn Runtime(comptime M: type) type {
                         target = inner.*;
                         continue;
                     },
-                    .quit => {
-                        rt.status = .finished;
-                        return .finished;
-                    },
+                    .quit => return rt.quit(),
                     .stay, .back, .home => {
                         if (rt.stack.items.len == 0)
                             return rt.fail(.no_view, print(a, "'{t}' with no view open", .{target}));
@@ -2632,7 +2699,8 @@ pub fn Runtime(comptime M: type) type {
         }
 
         fn makeShown(rt: *Self) Broken!*const Shown {
-            try rt.leaveViewsThatLostTheirGround();
+            // While quitting, the views stay as they are.
+            if (rt.status != .quitting) try rt.leaveViewsThatLostTheirGround();
             _ = rt.shown_arena.reset(.retain_capacity);
             const a = rt.shown_arena.allocator();
             const running = rt.runningList(a);
@@ -2655,6 +2723,7 @@ pub fn Runtime(comptime M: type) type {
                 .withheld = offered.withheld,
                 .running = entries,
                 .revision = rt.revision,
+                .quitting = rt.status == .quitting,
             };
             return shown;
         }
@@ -2663,10 +2732,10 @@ pub fn Runtime(comptime M: type) type {
             switch (rt.status) {
                 .failed => return .{ .failed = rt.failed },
                 .finished => return .finished,
-                .new, .running => {},
+                .new, .running, .quitting => {},
             }
             if (rt.stack.items.len == 0) {
-                if (rt.pending != null) return .waiting;
+                if (rt.pending != null or rt.status == .quitting) return .waiting;
                 return rt.fail(.no_view, "no view is open");
             }
             return .{ .shown = try rt.makeShown() };
@@ -2954,7 +3023,8 @@ pub fn Runtime(comptime M: type) type {
                 .op = r.call.op,
                 .mode = r.call.mode,
                 .task = r.call.task,
-                .cancellable = r.cancellable,
+                // While quitting, every executor is told to stop, and nothing is left to cancel.
+                .cancellable = r.cancellable and rt.status != .quitting,
                 .cancelling = rt.cancelling.contains(r.call.id),
                 .subject = r.subject,
                 .effect = r.waitsFor(),

@@ -963,8 +963,11 @@ pub fn Host(comptime M: type) type {
                     q.result = host.answer(q);
                 },
             }
-            // Work nobody waits for any more is told to stop.
-            if (has_effects) for (host.jobs.values()) |work| if (!rt.isInFlight(work.job.id)) work.cancel();
+            // Work nobody waits for any more is told to stop, and every job while a quit waits: what
+            // stopping means is the executor's, which ends at once or goes on to its end.
+            if (has_effects) for (host.jobs.values()) |work| {
+                if (rt.quitting() or !rt.isInFlight(work.job.id)) work.cancel();
+            };
         }
 
         /// Refuses a shell's message about a call whose effect an executor

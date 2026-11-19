@@ -295,6 +295,8 @@ fn describe(w: *Io.Writer, event: *const abi.Event) Io.Writer.Error!void {
             try s.endArray();
             try s.objectField("revision");
             try s.write(shown.revision);
+            try s.objectField("quitting");
+            try s.write(shown.quitting == 1);
         },
         .rejected => {
             try s.objectField("action");
@@ -822,15 +824,20 @@ test "the host passes on what the runtime refuses" {
     try expectEqual(0, f.gate.told.load(.monotonic)); // the executor was not told
 }
 
-test "after quit, actions are rejected and results are dropped" {
+test "a quit tells every job to stop and waits for its report; after it, actions are rejected" {
     const f = try Fixture.started(.{});
     defer f.destroy();
     f.gate.held.store(true, .release);
     f.host.send(.load, .{}, null);
     _ = try f.recorder.next("\"op\":\"Op.Load\"");
     f.host.send(.quit, {}, null);
+    const quitting = try f.recorder.next("\"quitting\":true");
+    try expectContains(quitting, "\"actions\":[]");
+    try expectContains(quitting, "\"cancellable\":false");
+    // The executor is told to stop, ends with `Cancelled`, and the session finishes with its report.
     _ = try f.recorder.next("\"type\":\"finished\"");
-    try f.stopped(1); // work nobody waits for is told to stop
+    try f.stopped(1);
+    try expectEqual(1, f.gate.told.load(.monotonic));
     f.host.send(.save, {}, null);
     try expectContains(try f.recorder.next("rejected"), "\"reason\":\"not_running\"");
 }
@@ -1122,7 +1129,7 @@ test "the C ABI: a session through the exported functions" {
             "\"error\":null," ++
             "\"viewModel\":{\"last\":[],\"settled\":0,\"progress\":0,\"external\":0}," ++
             "\"actions\":[\"save\",\"load\",\"push\",\"copy\",\"quit\"]," ++
-            "\"blocking\":null,\"running\":[],\"revision\":1}",
+            "\"blocking\":null,\"running\":[],\"revision\":1,\"quitting\":false}",
         try recorder.next("shown"),
     );
 
@@ -1436,7 +1443,8 @@ test "the event structs are laid out as C lays them out" {
     try expectEqual(8 + 7 * word, @offsetOf(abi.Shown, "withheld_len"));
     try expectEqual(8 + 8 * word, @offsetOf(abi.Shown, "running"));
     try expectEqual(8 + 9 * word, @offsetOf(abi.Shown, "running_len"));
-    try expectEqual(8 + 10 * word, @sizeOf(abi.Shown));
+    try expectEqual(8 + 10 * word, @offsetOf(abi.Shown, "quitting"));
+    try expectEqual(8 + 11 * word, @sizeOf(abi.Shown));
     try expectEqual(
         .{ 0, 4, 8, 8 + word },
         .{
@@ -1566,6 +1574,7 @@ test "a shown event as a struct: strings, arrays, and what can be absent" {
             inFlight(9, .@"Op.Push", .detached, null, true, false, "Pushing 2 of 3", .{ .Push = .{ .n = 2 } }),
         },
         .revision = 12,
+        .quitting = false,
         .form = null,
     };
     const event = try abi.writeEvent(g, gpa, .{ .shown = &full });
@@ -1639,6 +1648,7 @@ test "a shown event as a struct: strings, arrays, and what can be absent" {
         .withheld = &.{},
         .running = &.{},
         .revision = 13,
+        .quitting = false,
         .form = null,
     };
     const again = try abi.writeEvent(g, gpa, .{ .shown = &bare });
@@ -1701,6 +1711,7 @@ const sample_shown: Rt.Shown = .{
         inFlight(1, .@"Op.Save", .blocking, .Tick, false, false, "Saving", null),
     },
     .revision = 1,
+    .quitting = false,
     .form = null,
 };
 

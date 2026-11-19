@@ -1565,8 +1565,12 @@ test "quit gets through a blocking request" {
     _ = s.rt.start();
     const save = (try s.requested(s.send(.save, {}))).call.id;
     try expectEqualSlices(s.rt.availableActions(), &.{.quit});
-    try expect(s.send(.quit, {}) == .finished);
-    try expect(s.resolveOk(save, .@"Op.Save") == .finished); // its outcome no longer matters
+    // The quit waits for the call, which ends with its report and takes no step after it.
+    const quitting = try Modes.shown(s.send(.quit, {}));
+    try expect(quitting.quitting);
+    try expectEqual(save, quitting.blocking().?.id);
+    try expectEqual(0, quitting.actions.len);
+    try expect(s.resolveOk(save, .@"Op.Save") == .finished);
     try expectEqual(0, s.world.applied.items.len);
 }
 

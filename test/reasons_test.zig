@@ -402,6 +402,7 @@ test "the check of a log's line hashes what is withheld and its words" {
             .withheld = held,
             .running = &.{},
             .revision = 1,
+            .quitting = false,
         };
         check.* = .of(.{ .event = .{ .shown = e }, .started = &.{}, .switched = &.{} });
     }

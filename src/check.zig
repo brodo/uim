@@ -423,14 +423,16 @@ fn Checker(comptime compiled: Types) type {
                 if (unique(at ++ ".lists", v.lists)) |p| return p;
                 const view_params: ?type = v.params orelse void;
                 if (c.actions(at, v.actions, v.form != null, view_params)) |p| return p;
-                if (v.global) for (d.global) |a| {
+                // A view takes a global action that quits whether it takes the others or not.
+                for (d.global) |a| {
+                    if (!v.global and a.do.where != .quit) continue;
                     const name = a.when orelse continue;
                     const cond = for (d.conditions) |cond| {
                         if (std.mem.eql(u8, @tagName(cond.name), @tagName(name))) break cond;
                     } else continue;
                     const here = "global.actions." ++ @tagName(a.name) ++ " in " ++ at;
                     if (c.nullParam(here, cond, view_params.?)) |p| return p;
-                };
+                }
                 if (v.requires) |r| {
                     if (c.condition(at ++ ".requires", r.holds, .requires, view_params)) |p| return p;
                     const leads_to_view = r.otherwise.where == .name and !r.otherwise.replaces and
@@ -752,9 +754,10 @@ fn Checker(comptime compiled: Types) type {
             return "operations." ++ c.t.operations[n - views - routes].name;
         }
 
-        /// Is the global action `g` one that `view` doesn't define itself?
+        /// Is the global action `g` one that `view` takes and doesn't define itself? A view takes
+        /// one that quits whether it takes the others or not.
         fn inherits(comptime view: m.View, comptime g: m.Action) bool {
-            if (!view.global) return false;
+            if (!view.global and g.do != .quit) return false;
             for (view.actions) |own| if (own.action == g.action) return false;
             return true;
         }

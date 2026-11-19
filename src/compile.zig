@@ -1441,17 +1441,20 @@ pub fn Compiled(comptime d: def.Machine) type {
             };
             var global: [base.global.len]m.Accepted = undefined;
             for (&global, base.global, 0..) |*out, *g, i| out.* = accepted(&base, g, null, i);
+            // A global action that quits is taken on every view, one that takes no other global
+            // action too.
             for (&views, 0..) |*v, vi| {
                 var accepts: []const m.Accepted = &.{};
-                if (v.global) for (global) |g| {
+                for (global) |g| {
+                    if (!v.global and g.def.do != .quit) continue;
                     const own = for (v.actions, 0..) |*a, ai| {
                         if (a.action == g.def.action) break accepted(&base, a, vi, ai);
                     } else g;
                     accepts = accepts ++ .{own};
-                };
+                }
                 for (v.actions, 0..) |*a, ai| {
-                    const replaced = v.global and for (global) |g| {
-                        if (g.def.action == a.action) break true;
+                    const replaced = for (global) |g| {
+                        if (g.def.action == a.action and (v.global or g.def.do == .quit)) break true;
                     } else false;
                     if (!replaced) accepts = accepts ++ .{accepted(&base, a, vi, ai)};
                 }

@@ -169,6 +169,7 @@ fn shownWith(stack: *[2]Rt.OpenView, path: []const u8) Rt.Shown {
         .withheld = &.{},
         .running = &.{},
         .revision = 2,
+        .quitting = false,
         .form = .{ .valid = false, .edits = 3, .refused = 1, .checked = .{ .Rename = .{
             .fields = .{ .name = "a.txt", .keep = true },
             .errors = .{ .name = "Taken" },
@@ -240,6 +241,7 @@ test "the typed functions read the view model of an event by its type, whichever
             .withheld = &.{},
             .running = &.{},
             .revision = 3,
+            .quitting = false,
         },
         .{
             .stack = &.{
@@ -254,6 +256,7 @@ test "the typed functions read the view model of an event by its type, whichever
             .withheld = &.{},
             .running = &.{},
             .revision = 4,
+            .quitting = true,
         },
     };
     var events: [views.len]*const h.t_event = undefined;
@@ -279,6 +282,9 @@ test "the typed functions read the view model of an event by its type, whichever
     try expectEqual(7, tally.count);
     try expectEqualStrings("counted", std.mem.span(tally.last));
     try expect(h.t_shown_as_Tally(events[0]) == null and h.t_shown_as_Tally(events[1]) == null);
+    // An event that says a quit waits.
+    try expectEqual(0, events[1].shown.*.quitting);
+    try expectEqual(1, events[2].shown.*.quitting);
     // Another event, and none.
     const rejected = try abi.writeEvent(g, std.testing.allocator, .{ .rejected = .{
         .message = .{ .send = .pick },

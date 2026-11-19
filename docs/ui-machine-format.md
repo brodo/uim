@@ -222,7 +222,7 @@ A **target** says where to go next. It can be any of these:
 - `.back`: Close the top view. The bottom main view is never closed
 - `.home`: Close everything above the main view
 - `.stay`: Show the top view again (for example after an operation that changed its data)
-- `.quit`: End the session
+- `.quit`: End the session, once the calls that run have ended (section 10)
 - `.replace(.Name)`: Close the top view unless it's a main view, then continue with the view,
   route or operation of that name. Used when a result dialog takes the place of the dialog that
   caused it (a sync conflict)
@@ -248,7 +248,11 @@ A **target** says where to go next. It can be any of these:
 - `actions`: The actions this view accepts (section 3.1). Every view other than a main view
   needs at least one action, so it can be left
 - `global`: `true` to also accept the top-level `global` actions. If a view and `global` define
-  the same action, the view's version wins
+  the same action, the view's version wins. A global action whose `do` is `.quit` is accepted by
+  every view, one without `global` too, so an app names the action that quits once and every
+  view takes it, whatever is on top and whatever call blocks. An app that asks before it quits
+  gives that action a route to its question, which is no action that quits
+  ([ADR 0200](../../docs/adr/0200-a-quit-waits-for-the-calls-that-run-and-says-what-it-waits-for.md))
 - `form`: The name of one of the machine's `forms`. While the view is on top, every `Shown`
   carries the form (section 8)
 - `params`: The type of the params the view holds (section 3.2). Without it the view holds none
@@ -1237,7 +1241,7 @@ compile error that names the hook and what it must take, such as
 
 These are the events the runtime produces, in the reference runtime's names:
 
-- `Shown(stack, error, form, actions, withheld, running, revision)`:
+- `Shown(stack, error, form, actions, withheld, running, revision, quitting)`:
   A view opened or closed, was shown again, or the data of an open view changed. `stack` has
   an entry for each open view, the bottom one first and the top one last, never empty: its
   view, its kind, its params and its view model (section 3.4). Render each from its entry and
@@ -1251,7 +1255,9 @@ These are the events the runtime produces, in the reference runtime's names:
   subject), the data of that effect's latest progress report and `doing`, what it is doing in
   the app's words (empty for an app core without the `doing` hook). The entry whose mode is
   `blocking`, if there is one, is the call the machine waits for; then `actions` holds at
-  most actions that quit
+  most actions that quit. `quitting` says that a quit waits for the calls of `running` to end
+  (below): `actions` and `withheld` are empty, no entry is `cancellable`, and the views stay
+  as the quit left them. A shell draws it as it draws a blocking call, with nothing to cancel
 - `Waiting`: The machine waits for a blocking call and no view is open yet, as it can at
   `start`. There is nothing to show
 - `Rejected(message, reason, detail)`: The message was refused and nothing ran. It is the one
@@ -1259,12 +1265,13 @@ These are the events the runtime produces, in the reference runtime's names:
   `reason` is one of the library's reasons, which a shell and a test compare; `detail` is text
   that says more, for logs. A submit whose form is not valid is not one of them: the form
   refuses it, and the event is `Shown` (section 8). The reasons:
-  - `not_running`: a message before `start`, or an action or a task after `quit`
+  - `not_running`: a message before `start`, or an action or a task after the session finished
   - `already_started`: a second `start`
   - `stale`: sent for an older view stack (below), or a `resolve` or a `progress` of a step
     its call has left; a host drops the second without an event
-  - `busy`: the machine waits for a call that keeps the action out (section 5.1), or no view
-    is open yet
+  - `busy`: the machine waits for a call that keeps the action out (section 5.1), no view
+    is open yet, or a quit waits: then every action is refused, a second quit among them, and
+    so are an edit, a `notify`, a `cancel` and a start of a task
   - `no_such_action`: the top view has no such action
   - `not_available`: the `when` of the action or the task doesn't hold, and for a withheld
     action `detail` names the condition and the reason; from a host, also a shell's `resolve`
@@ -1281,7 +1288,8 @@ These are the events the runtime produces, in the reference runtime's names:
   - `run_off`: a message of a run of a source that is off
   - `wrong_source`: a message of a run of a kind or a task its source doesn't name, or a
     `notify` or a `start_task` of one a source names
-- `Finished`: `quit` was reached
+- `Finished`: `quit` was reached with no call in flight, or the last call a quit waited for
+  ended
 - `Failed(error, cause)`: The machine is broken: an error with no route, a view opened with a param
   of the wrong type, more than 1000 steps through routes and operations in one message (also when
   an error route leads back to the operation that failed), or a view whose `requires` doesn't hold
@@ -1341,9 +1349,22 @@ of a notification an interval posts (section 7.3).
 
 Every message returns an event; none returns an error.
 
+**A quit waits for the calls that run**
+([ADR 0200](../../docs/adr/0200-a-quit-waits-for-the-calls-that-run-and-says-what-it-waits-for.md)).
+With no call that waits for an effect, `quit` finishes the session at once. With some, the
+runtime is quitting, and the event is a `Shown` with `quitting`. A call that waits for one of
+its subject ends at once, as does one a newer one replaced, and no marked task starts again.
+Each that waits for an effect ends with the report of that effect, a result or a failure,
+whatever it reports, and asks for no further step: `step` is not handed it, and neither its
+`then` nor an error route is followed. Each that ends while others run shows the views again,
+and `Finished` follows the last. Meanwhile the runtime takes nothing but the reports of the
+calls, their progress among them, and `refresh`; every run of a source is off, so what a run
+posts is `Rejected` as `run_off`, and any other message as `busy` (above). The driver tells every executor to stop, and what
+stopping means is the executor's: it ends at once, or goes on to the end of what it does.
+
 **Outside a session.** A message before `start` is a bug in the caller, and so is an action or
-a task after `quit`: both are `Rejected` as `not_running`. Over the C ABI a message before
-`start` never reaches the runtime: it is dropped where it is sent, and no event answers it. After `quit`, `notify`, `refresh`,
+a task after the session finished: both are `Rejected` as `not_running`. Over the C ABI a message before
+`start` never reaches the runtime: it is dropped where it is sent, and no event answers it. After the session finished, `notify`, `refresh`,
 `edit`, `progress`, `resolve`, `cancel`, `post` and `end_run` return `Finished` and call no
 hook, and `post_task` is `Rejected` as `not_running`, as `start_task` is. `slice` returns
 nothing outside a session.
