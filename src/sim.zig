@@ -53,8 +53,8 @@
 //! source turned on and off, a source of many runs on twice, a task
 //! that runs once more started while it ran and run once more, and an
 //! action of a view withheld for a reason its condition can give there. The
-//! runtime's `probe` tells it the routes, the error routes, the calls that
-//! ended and the tasks run once more. The steps up to the message that first
+//! runtime's `probe` tells it the routes, the error routes with the error each
+//! call ended with, the calls that ended and the tasks run once more. The steps up to the message that first
 //! reached a point are its prefix; so are those up to the message after which
 //! an action never sent in a view was first available, there or in any view,
 //! and those up to the first message that ended with a combination of values
@@ -1304,6 +1304,11 @@ pub fn Simulation(comptime M: type) type {
             /// A task whose marked call ended in the message that runs, where its condition held
             /// after, and no call of it began: the generic invariants report it.
             not_run: ?M.Task = null,
+            /// The first call the runtime's probe told of that ended in `Internal`, by whatever
+            /// route, since the generic invariants were last checked: they report it. Its cause
+            /// is in `internal_arena`.
+            internal: ?OpError = null,
+            internal_arena: ArenaAllocator,
             /// The hosted session this simulator chooses the messages of: it sends them through
             /// its host, and holds the effects in flight that no executor has run yet.
             session: ?*Session = null,
@@ -1315,7 +1320,8 @@ pub fn Simulation(comptime M: type) type {
             waits: bool = false,
 
             /// A simulator for a runtime that has not been started. `rt` and
-            /// what `world` points to must outlive it.
+            /// what `world` points to must outlive it. While it runs, it is the
+            /// runtime's probe.
             pub fn init(gpa: Allocator, rt: *Rt, world: World, seed: u64, options: Options) Simulator {
                 return .{
                     .gpa = gpa,
@@ -1326,6 +1332,7 @@ pub fn Simulation(comptime M: type) type {
                     .prng = .init(seed),
                     .record = .init(gpa),
                     .scratch = .init(gpa),
+                    .internal_arena = .init(gpa),
                 };
             }
 
@@ -1337,7 +1344,13 @@ pub fn Simulation(comptime M: type) type {
                 sim.last_stack.deinit(sim.gpa);
                 sim.record.deinit();
                 sim.scratch.deinit();
+                sim.internal_arena.deinit();
                 sim.* = undefined;
+            }
+
+            /// Makes the simulator the runtime's probe, where it is in place now.
+            fn listen(sim: *Simulator) void {
+                sim.rt.probe = .{ .ptr = sim, .took = took };
             }
 
             // ---- running ----
@@ -1346,6 +1359,7 @@ pub fn Simulation(comptime M: type) type {
             /// lets every request finish. Returns the violation, if an
             /// invariant did not hold; the simulator can then only be destroyed.
             pub fn run(sim: *Simulator, steps: usize) Error!?Violation {
+                sim.listen();
                 sim.runInner(steps) catch |e| switch (e) {
                     error.Violation => return sim.takeViolation(),
                     else => |other| return other,
@@ -1357,6 +1371,7 @@ pub fn Simulation(comptime M: type) type {
             /// the action is not available or the request is not held), then
             /// lets every request finish.
             pub fn replay(sim: *Simulator, steps: []const Recorded) Error!?Violation {
+                sim.listen();
                 sim.replayInner(steps) catch |e| switch (e) {
                     error.Violation => return sim.takeViolation(),
                     else => |other| return other,
@@ -1398,6 +1413,7 @@ pub fn Simulation(comptime M: type) type {
                 mark: ?Explorer.Mark,
                 messages: usize,
             ) Error!?Violation {
+                sim.listen();
                 sim.roundInner(prefix, mark, messages) catch |e| switch (e) {
                     error.Violation => return sim.takeViolation(),
                     else => |other| return other,
@@ -1553,10 +1569,25 @@ pub fn Simulation(comptime M: type) type {
                 if (sim.explorer) |ex| ex.reach(p);
             }
 
-            /// The runtime's probe: the way it took is a point.
+            /// The runtime's probe: the way it took is a point, and a call that ended in
+            /// `Internal` is kept for the generic invariants.
             fn took(ptr: *anyopaque, way: Rt.Way) void {
                 const sim: *Simulator = @ptrCast(@alignCast(ptr));
+                switch (way) {
+                    .op_error => |x| sim.endedWith(x.@"error"),
+                    .machine_error => |x| sim.endedWith(x.@"error"),
+                    else => {},
+                }
                 sim.reach(pointOf(way));
+            }
+
+            /// A call ended with `err`: where it is `Internal`, and none is kept, it is, with a
+            /// copy of its cause.
+            fn endedWith(sim: *Simulator, err: OpError) void {
+                if (err.name != .Internal or sim.internal != null) return;
+                const cause = sim.internal_arena.allocator().dupe(u8, err.cause) catch
+                    "(not kept: the simulator ran out of memory)";
+                sim.internal = .{ .name = .Internal, .cause = cause };
             }
 
             /// A point the maker names as one no round can reach was reached: a violation.
@@ -2910,12 +2941,17 @@ pub fn Simulation(comptime M: type) type {
             /// The invariants that hold for every machine. Beside them, a start of a task that
             /// runs once more is never refused as `already_running`, and after a message that
             /// ended a call of one that a start marked, but cancelled, a call of the task began in
-            /// it where a view is open and its condition holds (`endedMarked`).
+            /// it where a view is open and its condition holds (`endedMarked`). A call that ended
+            /// in `Internal` is reported once, by what the probe was told, whether its route shows
+            /// the error or not.
             fn generic(sim: *Simulator, shown: *const Shown, problems: *Problems) Err!void {
+                if (sim.internal) |e| {
+                    try problems.add("an operation ended in Internal: {s}", .{e.cause});
+                    sim.internal = null;
+                    _ = sim.internal_arena.reset(.retain_capacity);
+                }
                 const depth = sim.rt.depth();
                 if (depth == 0) return;
-                if (shown.@"error") |e| if (e.name == .Internal)
-                    try problems.add("an operation ended in Internal: {s}", .{e.cause});
                 if (sim.not_run) |unrun| try problems.add(
                     "{t} was started while it ran, and didn't run once more after its call ended, its condition held",
                     .{unrun},
@@ -3812,7 +3848,6 @@ pub fn Simulation(comptime M: type) type {
                 defer sim.deinit();
                 sim.explorer = &ex;
                 sim.never = never;
-                core.runtime.probe = .{ .ptr = &sim, .took = Simulator.took };
                 for (&ex.first) |f| @memset(f, 0);
                 @memset(ex.anywhere, 0);
                 ex.ends.clearRetainingCapacity();
@@ -3837,8 +3872,6 @@ pub fn Simulation(comptime M: type) type {
             var sim: Simulator = .init(gpa, core.runtime, core.world, seed, .{});
             defer sim.deinit();
             sim.never = comptime namedBy(@TypeOf(maker.*));
-            const names = comptime @hasDecl(@TypeOf(maker.*), "never");
-            if (names) core.runtime.probe = .{ .ptr = &sim, .took = Simulator.took };
             return sim.replay(steps);
         }
 
@@ -4531,6 +4564,7 @@ pub fn Simulation(comptime M: type) type {
             defer session.deinit();
             sim.session = &session;
             sim.hosted = true;
+            sim.listen();
             core.runtime.recorder = .{ .ptr = &session, .heard = Session.heard, .led = Session.led };
 
             const world_seed = sim.random().int(u64);
@@ -4572,6 +4606,7 @@ pub fn Simulation(comptime M: type) type {
             var sim: Simulator = .init(gpa, core.runtime, core.world, 0, .{});
             defer sim.deinit();
             sim.hosted = true;
+            sim.listen();
             var again: Replay = .{ .sim = &sim, .last_arena = .init(gpa) };
             defer again.last_arena.deinit();
             for (history, 1..) |entry, n| again.run(entry) catch |e| switch (e) {

@@ -699,8 +699,12 @@ The invariants live in two places:
     hold in its view. `withheld` is exactly the actions of the top view whose condition gives
     `.no` with a reason, each with that reason, but those a call in flight keeps out; none of
     them is available, and each reason is one the condition can give in the view. The machine
-    never fails and no operation ends
-    in `Internal`. Every view other than a main view can be left. An effect in flight is held by
+    never fails and no call ends in `Internal`: the runtime tells its probe the error each call
+    ended with, by the error route it follows, and the simulator, the probe while it runs,
+    reports an `Internal` once, with its cause, at the check after the message the call ended
+    in, whether the route shows the error or is quiet; what the event carries is not read for it
+    ([ADR 0211](../../docs/adr/0211-the-simulator-holds-an-internal-error-by-the-call-that-ended-with-it.md)).
+    A session through a host holds it the same way. Every view other than a main view can be left. An effect in flight is held by
     an executor. No two writers of one subject hold its turn at once, a writer waits only behind
     a writer of its subject, and a call that only reads its subject never waits. Once every
     executor has answered, nothing is running, and a session a quit waited for is finished.

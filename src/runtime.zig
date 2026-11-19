@@ -1207,10 +1207,12 @@ pub fn Runtime(comptime M: type) type {
             case: struct { route: M.Route, case: m.Index },
             /// The `otherwise` of a route.
             otherwise: M.Route,
-            /// An error route of the operation's own, by its place among them.
-            op_error: struct { op: M.Operation, route: m.Index },
-            /// An error route of the machine's, by its place among them, for an error of `op`.
-            machine_error: struct { op: M.Operation, route: m.Index },
+            /// An error route of the operation's own, by its place among them, and the error the
+            /// call ended with, whose cause is valid while the probe is told.
+            op_error: struct { op: M.Operation, route: m.Index, @"error": OpError },
+            /// An error route of the machine's, by its place among them, for the error a call of
+            /// `op` ended with, whose cause is valid while the probe is told.
+            machine_error: struct { op: M.Operation, route: m.Index, @"error": OpError },
             /// A call of the operation ended without an error.
             ended: M.Operation,
             /// A run of the source was turned on.
@@ -2448,11 +2450,12 @@ pub fn Runtime(comptime M: type) type {
                 rt.changed();
             }
             const id = indexOf(err.name);
+            const kept: OpError = .{ .name = err.name, .cause = rt.err.?.cause, .data = err.data };
             const next = if (errorRoute(opDef(op).errors, id)) |found| blk: {
-                rt.probed(.{ .op_error = .{ .op = op, .route = found.place } });
+                rt.probed(.{ .op_error = .{ .op = op, .route = found.place, .@"error" = kept } });
                 break :blk found;
             } else if (errorRoute(tables.errors, id)) |found| blk: {
-                rt.probed(.{ .machine_error = .{ .op = op, .route = found.place } });
+                rt.probed(.{ .machine_error = .{ .op = op, .route = found.place, .@"error" = kept } });
                 break :blk found;
             } else return rt.fail(.no_error_route, print(
                 rt.scratch.allocator(),

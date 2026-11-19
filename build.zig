@@ -21,13 +21,13 @@ pub fn build(b: *std.Build) void {
 
     // The tests, each on machines written in Zig beside it.
     for ([_][]const u8{
-        "test/compile_test.zig",        "test/check_test.zig",       "test/runtime_test.zig",
-        "test/steps_test.zig",          "test/host_test.zig",        "test/sim_test.zig",
-        "test/typed_executor_test.zig", "test/message_log_test.zig", "test/large_test.zig",
-        "test/time_test.zig",           "test/sources_test.zig",     "test/reasons_test.zig",
-        "test/projections_test.zig",    "test/once_more_test.zig",   "test/quit_test.zig",
-        "test/many_actions_test.zig",   "test/hosted_test.zig",      "test/ends_call_test.zig",
-        "test/quiet_error_test.zig",
+        "test/compile_test.zig",        "test/check_test.zig",          "test/runtime_test.zig",
+        "test/steps_test.zig",          "test/host_test.zig",           "test/sim_test.zig",
+        "test/typed_executor_test.zig", "test/message_log_test.zig",    "test/large_test.zig",
+        "test/time_test.zig",           "test/sources_test.zig",        "test/reasons_test.zig",
+        "test/projections_test.zig",    "test/once_more_test.zig",      "test/quit_test.zig",
+        "test/many_actions_test.zig",   "test/hosted_test.zig",         "test/ends_call_test.zig",
+        "test/quiet_error_test.zig",    "test/internal_error_test.zig",
     }) |path| {
         const tests = b.addTest(.{
             .root_module = b.createModule(.{
