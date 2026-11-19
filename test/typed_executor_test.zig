@@ -176,7 +176,7 @@ const Recorder = struct {
         r.* = undefined;
     }
 
-    fn onEvent(ctx: ?*anyopaque, event: Rt.Event) void {
+    fn onEvent(ctx: ?*anyopaque, event: Rt.Event, _: Host.Answers) void {
         const r: *Recorder = @ptrCast(@alignCast(ctx.?));
         const shown = switch (event) {
             .shown => |s| s,
@@ -250,7 +250,7 @@ const Fixture = struct {
             .onEvent = Recorder.onEvent,
         });
         errdefer f.host.destroy();
-        f.host.start();
+        _ = f.host.start();
         _ = try f.recorder.next();
         return f;
     }
@@ -265,7 +265,7 @@ const Fixture = struct {
 
     /// Sends `action` with `payload` and returns the view shown once the operation is done.
     fn run(f: *Fixture, comptime action: g.Action, payload: g.PayloadOf(action)) ![]const u8 {
-        f.host.send(action, payload, null);
+        _ = f.host.send(action, payload, null);
         return f.recorder.next();
     }
 };

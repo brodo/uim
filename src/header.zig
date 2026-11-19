@@ -256,6 +256,12 @@ const intro =
     \\ * wherever it is in the stack; $p_model_<View>, $p_view_params_<View> and
     \\ * $p_model_as_<Type> read one entry, an open view.
     \\ *
+    \\ * Each function that sends a message, a typed one among them, returns
+    \\ * the number of the message, and `answers` of each event names the
+    \\ * message it answers by its number, the function that sent it, who sent
+    \\ * it and what it was about. A shell that waits for what a message of its
+    \\ * own led to waits for the event that answers its number.
+    \\ *
     \\ * An operation runs as a call, whose steps the core orders: each is one
     \\ * effect. A shell effect is the step `step` of the call `request_id`, 1
     \\ * for the first effect the call asks for, whose progress the shell
@@ -510,8 +516,8 @@ fn typedFunctions(comptime M: type, h: Header) Writer.Error!void {
     // The messages, each with its struct.
     inline for (comptime compile.tagNames(M.Action)) |action| {
         const name = comptime ident(action);
-        const begin = "static inline void $p_send_" ++ name;
-        const call = "    $p_send(core, revision, $P_ACTION_" ++ name;
+        const begin = "static inline uint64_t $p_send_" ++ name;
+        const call = "    return $p_send(core, revision, $P_ACTION_" ++ name;
         const args = "($p_core *core, uint64_t revision";
         if (comptime pointer(S, M.PayloadOf(@field(M.Action, action)))) |payload| {
             try h.fixed("/* Sends " ++ action ++ " with its payload. */\n" ++
@@ -547,10 +553,10 @@ fn typedFunctions(comptime M: type, h: Header) Writer.Error!void {
             };
             const has = if (shape == .box) "" else "    fields.has_" ++ field ++ " = 1;\n";
             try h.fixed("/* An edit of the field " ++ field ++ " of " ++ @tagName(f.name) ++ ". */\n" ++
-                "static inline void $p_edit_" ++ form ++ "_" ++ ident(field) ++
+                "static inline uint64_t $p_edit_" ++ form ++ "_" ++ ident(field) ++
                 "($p_core *core, uint64_t revision, " ++ value[0] ++ ") {\n" ++
                 "    " ++ fields_type ++ " fields = $P_ZERO;\n" ++ has ++ value[1] ++
-                "    $p_edit(core, revision, $P_FORM_" ++ form ++ ", &fields);\n}\n\n");
+                "    return $p_edit(core, revision, $P_FORM_" ++ form ++ ", &fields);\n}\n\n");
         }
     }
     inline for (d.effects) |e| {
@@ -558,29 +564,30 @@ fn typedFunctions(comptime M: type, h: Header) Writer.Error!void {
         if (comptime pointer(S, e.result)) |P| try h.fixed(
             "/* Resolves the step `step` of the call `request_id`, an effect " ++ @tagName(e.name) ++
                 ", with its result. */\n" ++
-                "static inline void $p_resolve_" ++ name ++
+                "static inline uint64_t $p_resolve_" ++ name ++
                 "($p_core *core, uint64_t request_id, uint32_t step, const " ++ P ++ " *result) {\n" ++
                 "    $p_outcome outcome = {NULL, result};\n" ++
-                "    $p_resolve(core, request_id, step, $P_EFFECT_" ++ name ++ ", &outcome);\n}\n\n",
+                "    return $p_resolve(core, request_id, step, $P_EFFECT_" ++ name ++ ", &outcome);\n}\n\n",
         ) else try h.fixed(
             "/* Resolves the step `step` of the call `request_id`, an effect " ++ @tagName(e.name) ++
                 ", which has no result. */\n" ++
-                "static inline void $p_resolve_" ++ name ++
+                "static inline uint64_t $p_resolve_" ++ name ++
                 "($p_core *core, uint64_t request_id, uint32_t step) {\n" ++
                 "    $p_outcome outcome = {NULL, NULL};\n" ++
-                "    $p_resolve(core, request_id, step, $P_EFFECT_" ++ name ++ ", &outcome);\n}\n\n",
+                "    return $p_resolve(core, request_id, step, $P_EFFECT_" ++ name ++ ", &outcome);\n}\n\n",
         );
         if (e.progress != null) if (comptime pointer(S, e.progress)) |P| try h.fixed(
             "/* Reports progress of the step `step` of the call `request_id`, an effect " ++ @tagName(e.name) ++
                 ", with its progress type. */\n" ++
-                "static inline void $p_report_" ++ name ++
+                "static inline uint64_t $p_report_" ++ name ++
                 "($p_core *core, uint64_t request_id, uint32_t step, const " ++ P ++ " *data) {\n" ++
-                "    $p_progress(core, request_id, step, $P_EFFECT_" ++ name ++ ", data);\n}\n\n",
+                "    return $p_progress(core, request_id, step, $P_EFFECT_" ++ name ++ ", data);\n}\n\n",
         ) else try h.fixed(
             "/* Reports progress of the step `step` of the call `request_id`, an effect " ++ @tagName(e.name) ++
                 ", whose progress type has no fields. */\n" ++
-                "static inline void $p_report_" ++ name ++ "($p_core *core, uint64_t request_id, uint32_t step) {\n" ++
-                "    $p_progress(core, request_id, step, $P_EFFECT_" ++ name ++ ", NULL);\n}\n\n",
+                "static inline uint64_t $p_report_" ++ name ++
+                "($p_core *core, uint64_t request_id, uint32_t step) {\n" ++
+                "    return $p_progress(core, request_id, step, $P_EFFECT_" ++ name ++ ", NULL);\n}\n\n",
         );
     }
     inline for (d.notifications) |n| {
@@ -588,18 +595,19 @@ fn typedFunctions(comptime M: type, h: Header) Writer.Error!void {
         if (comptime postedBy(d, n.name)) |source| {
             const by = "/* Posts the notification " ++ @tagName(n.name) ++ " for a run of " ++ source ++ ". */\n";
             if (comptime pointer(S, n.type)) |P| {
-                try h.fixed(by ++ "static inline void $p_post_" ++ name ++
+                try h.fixed(by ++ "static inline uint64_t $p_post_" ++ name ++
                     "($p_core *core, uint64_t run_id, const " ++ P ++ " *data) {\n" ++
-                    "    $p_post(core, run_id, $P_NOTIFICATION_" ++ name ++ ", data);\n}\n\n");
-            } else try h.fixed(by ++ "static inline void $p_post_" ++ name ++ "($p_core *core, uint64_t run_id) {\n" ++
-                "    $p_post(core, run_id, $P_NOTIFICATION_" ++ name ++ ", NULL);\n}\n\n");
+                    "    return $p_post(core, run_id, $P_NOTIFICATION_" ++ name ++ ", data);\n}\n\n");
+            } else try h.fixed(by ++ "static inline uint64_t $p_post_" ++ name ++
+                "($p_core *core, uint64_t run_id) {\n" ++
+                "    return $p_post(core, run_id, $P_NOTIFICATION_" ++ name ++ ", NULL);\n}\n\n");
         } else if (comptime pointer(S, n.type)) |P| {
             try h.fixed("/* Sends the notification " ++ @tagName(n.name) ++ ". */\n" ++
-                "static inline void $p_notify_" ++ name ++ "($p_core *core, const " ++ P ++ " *data) {\n" ++
-                "    $p_notify(core, $P_NOTIFICATION_" ++ name ++ ", data);\n}\n\n");
+                "static inline uint64_t $p_notify_" ++ name ++ "($p_core *core, const " ++ P ++ " *data) {\n" ++
+                "    return $p_notify(core, $P_NOTIFICATION_" ++ name ++ ", data);\n}\n\n");
         } else try h.fixed("/* Sends the notification " ++ @tagName(n.name) ++ ". */\n" ++
-            "static inline void $p_notify_" ++ name ++ "($p_core *core) {\n" ++
-            "    $p_notify(core, $P_NOTIFICATION_" ++ name ++ ", NULL);\n}\n\n");
+            "static inline uint64_t $p_notify_" ++ name ++ "($p_core *core) {\n" ++
+            "    return $p_notify(core, $P_NOTIFICATION_" ++ name ++ ", NULL);\n}\n\n");
     }
     inline for (d.sources) |s| {
         const source = comptime ident(@tagName(s.name));
@@ -612,8 +620,8 @@ fn typedFunctions(comptime M: type, h: Header) Writer.Error!void {
         inline for (s.starts) |task| {
             const name = comptime ident(@tagName(task));
             try h.fixed("/* Starts the task " ++ @tagName(task) ++ " for a run of " ++ @tagName(s.name) ++ ". */\n" ++
-                "static inline void $p_post_task_" ++ name ++ "($p_core *core, uint64_t run_id) {\n" ++
-                "    $p_post_task(core, run_id, $P_TASK_" ++ name ++ ");\n}\n\n");
+                "static inline uint64_t $p_post_task_" ++ name ++ "($p_core *core, uint64_t run_id) {\n" ++
+                "    return $p_post_task(core, run_id, $P_TASK_" ++ name ++ ");\n}\n\n");
         }
     }
 
@@ -1179,7 +1187,7 @@ const fixed_types =
     \\    uint8_t quitting; /* 1 while a quit waits for the calls of `running` to end */
     \\} $p_shown;
     \\
-    \\/* The functions whose message can be refused. */
+    \\/* The functions that send a message; $p_fail sends a resolve. */
     \\typedef enum $p_message {
     \\    $P_MESSAGE_START = 0,
     \\    $P_MESSAGE_SEND = 1,
@@ -1193,6 +1201,27 @@ const fixed_types =
     \\    $P_MESSAGE_POST_TASK = 9,
     \\    $P_MESSAGE_END_RUN = 10
     \\} $p_message;
+    \\
+    \\/* Who sent a message: the shell, an executor of the core (the outcome
+    \\ * and the progress of an effect it runs), or a runner of the core (what
+    \\ * a run of a source with a runner posts, and that it ended). */
+    \\typedef enum $p_sender { $P_SENDER_SHELL = 0, $P_SENDER_EXECUTOR = 1, $P_SENDER_RUNNER = 2 } $p_sender;
+    \\
+    \\/* The message an event answers: `number` as the function that sent it
+    \\ * returned it, `message` which function sent it, `sender` who did, and
+    \\ * `id` what it was about: the id of the action of a send, of the form of
+    \\ * an edit, of the kind of a notify and of the task of a start_task, the
+    \\ * request id of a progress, a resolve and a cancel, an executor's among
+    \\ * them, and the run id of a post, a post_task and an end_run, a runner's
+    \\ * among them. A message leads to one event or none: an event that answers
+    \\ * a later number tells that a message before it was handled with none. */
+    \\typedef struct $p_answers {
+    \\    uint64_t number;
+    \\    $p_message message;
+    \\    $p_sender sender;
+    \\    uint8_t has_id; /* 0 for a start, and for an id the machine doesn't have */
+    \\    uint64_t id;
+    \\} $p_answers;
     \\
     \\/* Why a message was refused: no session runs; the session has already
     \\ * started; it was sent for an older revision; the machine waits for a
@@ -1227,16 +1256,9 @@ const fixed_types =
     \\    $P_REJECTED_WRONG_SOURCE = 13
     \\} $p_rejected_reason;
     \\
-    \\/* A message was refused and nothing ran. `message` says which function
-    \\ * sent it, and `id` what it was about: the id of the action of a send, of
-    \\ * the form of an edit, of the kind of a notify and of the task of a
-    \\ * start_task, the request id of a progress, a resolve and a cancel, and
-    \\ * the run id of a post, a post_task and an end_run.
+    \\/* A message was refused and nothing ran: the event's `answers` says which.
     \\ * Compare `reason`; `detail` says more, for logs. */
     \\typedef struct $p_rejected {
-    \\    $p_message message;
-    \\    uint8_t has_id; /* 0 for a start, and for an id the machine doesn't have */
-    \\    uint64_t id;
     \\    $p_rejected_reason reason;
     \\    const char *detail;
     \\} $p_rejected;
@@ -1255,9 +1277,11 @@ const fixed_types =
     \\} $p_failed;
     \\
     \\/* `type` says which of the pointers is set; the others are NULL, and
-    \\ * $P_EVENT_FINISHED sets none. The shell's until $p_release_event. */
+    \\ * $P_EVENT_FINISHED sets none. `answers` is the message it answers. The
+    \\ * shell's until $p_release_event. */
     \\typedef struct $p_event {
     \\    $p_event_type type;
+    \\    $p_answers answers;
     \\    const $p_shown *shown;
     \\    const $p_rejected *rejected;
     \\    const $p_failed *failed;
@@ -1336,48 +1360,54 @@ const fixed_functions =
     \\ * The events, effects and windows the shell holds stay valid. */
     \\void $p_destroy($p_core *core);
     \\
-    \\/* Passes the callbacks and their context, and begins the session.
-    \\ * `on_effect` may be NULL: a shell effect then fails as Internal; and
-    \\ * `on_run`: a run of a source of the shell's then posts nothing. A
-    \\ * second $p_start keeps the callbacks of the first. */
-    \\void $p_start($p_core *core, $p_event_fn on_event, $p_effect_fn on_effect, $p_run_fn on_run, void *ctx);
+    \\/* Passes the callbacks and their context, and begins the session: the
+    \\ * number of its message, as for the messages below. `on_effect` may be
+    \\ * NULL: a shell effect then fails as Internal; and `on_run`: a run of a
+    \\ * source of the shell's then posts nothing. A second $p_start keeps the
+    \\ * callbacks of the first. */
+    \\uint64_t $p_start($p_core *core, $p_event_fn on_event, $p_effect_fn on_effect, $p_run_fn on_run, void *ctx);
     \\
-    \\/* Messages: queued for the core thread; they return at once. Before
-    \\ * $p_start each returns at once and queues nothing: the message is
-    \\ * dropped, and no event ever answers it. $p_slice then returns NULL. */
+    \\/* Messages: queued for the core thread; they return at once, with the
+    \\ * number of the message, which `answers` of the event that answers it
+    \\ * holds: 1 for the first, one more for each after it, the messages of
+    \\ * the core's executors and runners among them, in the order the core
+    \\ * handles them. A shell that draws may ignore it. Before $p_start each
+    \\ * returns 0, a number no message gets, and queues nothing: the message
+    \\ * is dropped, and no event ever answers it. $p_slice then returns NULL. */
     \\/* `revision` is that of the $p_shown the user acted on. `action` says
     \\ * what `payload` points to: the action has one payload type. */
-    \\void $p_send($p_core *core, uint64_t revision, $p_action_id action, const void *payload);
+    \\uint64_t $p_send($p_core *core, uint64_t revision, $p_action_id action, const void *payload);
     \\/* `form` says what `fields` points to. */
-    \\void $p_edit($p_core *core, uint64_t revision, $p_form_id form, const void *fields);
+    \\uint64_t $p_edit($p_core *core, uint64_t revision, $p_form_id form, const void *fields);
     \\/* Reports progress of the shell effect at `step` of the call
     \\ * `request_id`, as an executor does. `effect_id` is the one of the
     \\ * effect, and says what `data` points to: its progress type.
     \\ * $p_report_<Effect> passes both. Progress for a call that ended, or for
     \\ * a step it has left, is dropped. */
-    \\void $p_progress($p_core *core, uint64_t request_id, uint32_t step, $p_effect_id effect_id, const void *data);
+    \\uint64_t $p_progress($p_core *core, uint64_t request_id, uint32_t step, $p_effect_id effect_id,
+    \\    const void *data);
     \\/* The outcome of the shell effect at `step` of the call `request_id`.
     \\ * `effect_id` is the one of the effect. $p_resolve_<Effect> passes it. An
     \\ * outcome for a call that ended, or for a step it has left, is dropped. */
-    \\void $p_resolve($p_core *core, uint64_t request_id, uint32_t step, $p_effect_id effect_id,
+    \\uint64_t $p_resolve($p_core *core, uint64_t request_id, uint32_t step, $p_effect_id effect_id,
     \\    const $p_outcome *outcome);
     \\/* Fails the shell effect at `step` of the call `request_id` with an error
     \\ * that carries no data, and `cause`, NULL for none. An error with data is
     \\ * passed with $p_resolve. */
-    \\void $p_fail($p_core *core, uint64_t request_id, uint32_t step, $p_error_id error_id, const char *cause);
+    \\uint64_t $p_fail($p_core *core, uint64_t request_id, uint32_t step, $p_error_id error_id, const char *cause);
     \\/* Asks to cancel the call `request_id`, whatever step it is at. */
-    \\void $p_cancel($p_core *core, uint64_t request_id);
+    \\uint64_t $p_cancel($p_core *core, uint64_t request_id);
     \\/* `kind` says what `data` points to: a kind no source posts. */
-    \\void $p_notify($p_core *core, $p_notification_id kind, const void *data);
+    \\uint64_t $p_notify($p_core *core, $p_notification_id kind, const void *data);
     \\/* What a run of a source of the shell's posts, under its `run_id`: a
     \\ * notification of a kind its source names, `kind` saying what `data`
     \\ * points to ($p_post_<kind> passes both), or a task it names to start
     \\ * ($p_post_task_<Task>). One of a run that is off is dropped. */
-    \\void $p_post($p_core *core, uint64_t run_id, $p_notification_id kind, const void *data);
-    \\void $p_post_task($p_core *core, uint64_t run_id, $p_task_id task);
+    \\uint64_t $p_post($p_core *core, uint64_t run_id, $p_notification_id kind, const void *data);
+    \\uint64_t $p_post_task($p_core *core, uint64_t run_id, $p_task_id task);
     \\/* A run of a source of the shell's ended by itself, with `error`, NULL
     \\ * for none. */
-    \\void $p_end_run($p_core *core, uint64_t run_id, const $p_op_error *error);
+    \\uint64_t $p_end_run($p_core *core, uint64_t run_id, const $p_op_error *error);
     \\
     \\/* Queries: answered by the core thread; not from inside a callback. */
     \\/* A window of a long list of the views shown at `revision`, that of the open
@@ -1413,6 +1443,7 @@ const fixed_names = [_][]const u8{
     "message",  "rejected",   "failed",    "failed_reason",   "event",      "op_error",  "outcome",
     "event_fn", "effect_fn",  "window",    "rejected_reason", "form",       "effect",    "line_fn",
     "run",      "run_fn",     "open_view", "blocking",        "top",        "find_view", "withheld",
+    "sender",   "answers",
 } ++ abi.function_names;
 
 const fixed_constants = [_][]const u8{
@@ -1421,7 +1452,8 @@ const fixed_constants = [_][]const u8{
     "MODE_DETACHED",         "MODE_CONCURRENT", "FAILED_INTERNAL", "FAILED_NO_VIEW",     "FAILED_LOOP",
     "FAILED_NO_ERROR_ROUTE", "MESSAGE_START",   "MESSAGE_SEND",    "MESSAGE_EDIT",       "MESSAGE_NOTIFY",
     "MESSAGE_PROGRESS",      "MESSAGE_RESOLVE", "MESSAGE_CANCEL",  "MESSAGE_START_TASK", "MESSAGE_POST",
-    "MESSAGE_POST_TASK",     "MESSAGE_END_RUN", "UIM_H",           "ZERO",
+    "MESSAGE_POST_TASK",     "MESSAGE_END_RUN", "SENDER_SHELL",    "SENDER_EXECUTOR",    "SENDER_RUNNER",
+    "UIM_H",                 "ZERO",
 } ++ rejected_constants;
 
 /// `REJECTED_<REASON>` for every reason a message is refused with.

@@ -195,7 +195,7 @@ const Watcher = struct {
         _ = w.began.fetchAdd(1, .monotonic);
         defer _ = w.returned.fetchAdd(1, .monotonic);
         if (std.mem.eql(u8, folder.repo, "/gone")) return run_of.fail(.@"Git.Failed", "the folder is gone");
-        run_of.post(.changed, .{ .n = @intCast(folder.repo.len) });
+        _ = run_of.post(.changed, .{ .n = @intCast(folder.repo.len) });
         while (!run_of.isOff()) try w.io.sleep(.fromMilliseconds(1), .awake);
     }
 
@@ -301,24 +301,26 @@ fn describe(w: *Io.Writer, event: *const abi.Event) Io.Writer.Error!void {
         .rejected => {
             try s.objectField("action");
             const r = event.rejected.?;
+            // What a refusal says of its message is in `answers`, as for every event.
+            const m = event.answers;
             var buf: [64]u8 = undefined;
-            const known = r.has_id != 0;
-            try s.write(switch (r.message) {
-                .send => if (known) nameOf(g.Action, r.id) else "send",
+            const known = m.has_id != 0;
+            try s.write(switch (m.message) {
+                .send => if (known) nameOf(g.Action, m.id) else "send",
                 .edit => if (known)
-                    std.fmt.bufPrint(&buf, "edit:{s}", .{nameOf(g.Form, r.id)}) catch unreachable
+                    std.fmt.bufPrint(&buf, "edit:{s}", .{nameOf(g.Form, m.id)}) catch unreachable
                 else
                     "edit",
                 .notify => if (known)
-                    std.fmt.bufPrint(&buf, "notify:{s}", .{nameOf(g.NotificationKind, r.id)}) catch unreachable
+                    std.fmt.bufPrint(&buf, "notify:{s}", .{nameOf(g.NotificationKind, m.id)}) catch unreachable
                 else
                     "notify",
                 .progress, .resolve, .cancel, .post, .post_task, .end_run => std.fmt.bufPrint(
                     &buf,
                     "{t}:{d}",
-                    .{ r.message, r.id },
+                    .{ m.message, m.id },
                 ) catch unreachable,
-                .start, .start_task => @tagName(r.message),
+                .start, .start_task => @tagName(m.message),
             });
             try s.objectField("reason");
             try s.write(@tagName(r.reason));
@@ -355,6 +357,8 @@ const Recorder = struct {
     mutex: Io.Mutex = .init,
     changed: Io.Condition = .init,
     events: std.ArrayList([]const u8) = .empty,
+    /// The message each event of `events` answers.
+    answered: std.ArrayList(abi.Answers) = .empty,
     /// Events before this one were returned by `next`.
     cursor: usize = 0,
     effects: std.ArrayList(Effect) = .empty,
@@ -370,6 +374,7 @@ const Recorder = struct {
     fn deinit(r: *Recorder) void {
         for (r.events.items) |e| r.gpa.free(e);
         r.events.deinit(r.gpa);
+        r.answered.deinit(r.gpa);
         for (r.effects.items) |e| {
             r.gpa.free(e.effect);
             r.gpa.free(e.payload);
@@ -396,13 +401,13 @@ const Recorder = struct {
         return r.runs.items[index];
     }
 
-    fn onEvent(ctx: ?*anyopaque, event: Rt.Event) void {
+    fn onEvent(ctx: ?*anyopaque, event: Rt.Event, answered: Host.Answers) void {
         const r: *Recorder = @ptrCast(@alignCast(ctx.?));
         if (r.slice_from_callback) |host| {
             r.slice_from_callback = null;
             if (host.slice(r.gpa, .rows, 0, 1, null)) |_| {} else |e| r.slice_error = e;
         }
-        const written = abi.writeEvent(g, r.gpa, event) catch @panic("out of memory");
+        const written = abi.writeEvent(g, r.gpa, event, answered) catch @panic("out of memory");
         defer abi.releaseEvent(written);
         r.addEvent(written);
     }
@@ -410,14 +415,36 @@ const Recorder = struct {
     fn addEvent(r: *Recorder, event: *const abi.Event) void {
         var out: Io.Writer.Allocating = .init(r.gpa);
         describe(&out.writer, event) catch @panic("out of memory");
-        r.add(out.toOwnedSlice() catch @panic("out of memory"));
-    }
-
-    fn add(r: *Recorder, text: []const u8) void {
+        const text = out.toOwnedSlice() catch @panic("out of memory");
         r.mutex.lockUncancelable(r.io);
         r.events.append(r.gpa, text) catch @panic("out of memory");
+        r.answered.append(r.gpa, event.answers) catch @panic("out of memory");
         r.mutex.unlock(r.io);
         r.changed.broadcast(r.io);
+    }
+
+    /// An event and the message it answers.
+    const Answered = struct { text: []const u8, answers: abi.Answers };
+
+    /// The event that answers the message `number`, once it came, wherever it is among the events.
+    fn answering(r: *Recorder, number: u64) !Answered {
+        r.mutex.lockUncancelable(r.io);
+        defer r.mutex.unlock(r.io);
+        while (true) {
+            for (r.events.items, r.answered.items) |text, of_event|
+                if (of_event.number == number) return .{ .text = text, .answers = of_event };
+            r.changed.waitTimeout(r.io, &r.mutex, timeout) catch |e| {
+                std.debug.print("no event answers message {d}\n", .{number});
+                return e;
+            };
+        }
+    }
+
+    /// The messages the events so far answer, in order.
+    fn answers(r: *Recorder, a: Allocator) ![]const abi.Answers {
+        r.mutex.lockUncancelable(r.io);
+        defer r.mutex.unlock(r.io);
+        return a.dupe(abi.Answers, r.answered.items);
     }
 
     fn onEffect(ctx: ?*anyopaque, request: *const Rt.Request) void {
@@ -543,7 +570,7 @@ const Fixture = struct {
     fn started(config: Config) !*Fixture {
         const f = try create(config);
         errdefer f.destroy();
-        f.host.start();
+        _ = f.host.start();
         _ = try f.recorder.next("\"view\":\"Home\"");
         return f;
     }
@@ -582,7 +609,7 @@ fn runningId(event: []const u8) !u64 {
 test "a blocking request is shown as busy, run by its executor and followed" {
     const f = try Fixture.started(.{});
     defer f.destroy();
-    f.host.send(.save, {}, 1);
+    _ = f.host.send(.save, {}, 1);
     const busy = try f.recorder.next("\"type\":\"shown\"");
     try expectContains(busy, "\"view\":\"Home\"");
     try expectContains(busy, "\"blocking\":\"Op.Save\"");
@@ -599,7 +626,7 @@ test "a concurrent request runs beside the user; its payload reaches the executo
     const f = try Fixture.started(.{});
     defer f.destroy();
     f.gate.held.store(true, .release);
-    f.host.send(.load, .{ .n = 7 }, null);
+    _ = f.host.send(.load, .{ .n = 7 }, null);
     const running = try f.recorder.next("\"op\":\"Op.Load\"");
     try expectContains(running, "\"blocking\":null");
     try expectContains(running, "\"mode\":\"concurrent\"");
@@ -610,7 +637,7 @@ test "a concurrent request runs beside the user; its payload reaches the executo
 test "an executor that fails with an error only the app core raises ends its request with Internal" {
     const f = try Fixture.started(.{});
     defer f.destroy();
-    f.host.send(.load, .{ .n = 13 }, null);
+    _ = f.host.send(.load, .{ .n = 13 }, null);
     _ = try f.recorder.next("\"last\":[\"Op.Load Internal\"]");
 }
 
@@ -618,8 +645,8 @@ test "a request that a newer one replaced is told to stop, and its outcome is dr
     const f = try Fixture.started(.{});
     defer f.destroy();
     f.gate.held.store(true, .release);
-    f.host.send(.load, .{}, null);
-    f.host.send(.load, .{ .n = 2 }, null);
+    _ = f.host.send(.load, .{}, null);
+    _ = f.host.send(.load, .{ .n = 2 }, null);
     try f.stopped(1);
     try expectEqual(1, f.gate.told.load(.monotonic));
     f.gate.held.store(false, .release);
@@ -632,11 +659,11 @@ test "cancelling tells the executor, and the error Cancelled is routed" {
     const f = try Fixture.started(.{});
     defer f.destroy();
     f.gate.held.store(true, .release);
-    f.host.send(.push, {}, null);
+    _ = f.host.send(.push, {}, null);
     const running = try f.recorder.next("\"op\":\"Op.Push\"");
     try expectContains(running, "\"cancellable\":true,\"cancelling\":false");
     const id = try runningId(running);
-    f.host.cancel(id);
+    _ = f.host.cancel(id);
     _ = try f.recorder.next("\"cancelling\":true");
     const done = try f.recorder.next("\"running\":[]");
     try expectContains(done, "\"view\":\"Home\"");
@@ -644,8 +671,8 @@ test "cancelling tells the executor, and the error Cancelled is routed" {
     try expectEqual(1, f.gate.told.load(.monotonic));
     // Late: the request is gone, so nothing is reported.
     const before = f.recorder.count();
-    f.host.cancel(id);
-    f.host.send(.quit, {}, null);
+    _ = f.host.cancel(id);
+    _ = f.host.send(.quit, {}, null);
     _ = try f.recorder.next("\"type\":\"finished\"");
     try expectEqual(before + 1, f.recorder.count());
 }
@@ -653,7 +680,7 @@ test "cancelling tells the executor, and the error Cancelled is routed" {
 test "progress from an executor reaches the app core" {
     const f = try Fixture.started(.{});
     defer f.destroy();
-    f.host.send(.push, {}, null);
+    _ = f.host.send(.push, {}, null);
     _ = try f.recorder.next("\"progress\":5");
     _ = try f.recorder.next("\"last\":[\"Op.Push ok\"]");
 }
@@ -661,9 +688,9 @@ test "progress from an executor reaches the app core" {
 test "notify and edit are handled in order" {
     const f = try Fixture.started(.{});
     defer f.destroy();
-    f.host.notify(.{ .watcher = .{} });
-    f.host.notify(.{ .watcher = .{} });
-    f.host.edit(.{ .Rename = .{} }, null);
+    _ = f.host.notify(.{ .watcher = .{} });
+    _ = f.host.notify(.{ .watcher = .{} });
+    _ = f.host.edit(.{ .Rename = .{} }, null);
     _ = try f.recorder.next("\"external\":1");
     _ = try f.recorder.next("\"external\":2");
     const rejected = try f.recorder.next("\"type\":\"rejected\"");
@@ -675,21 +702,21 @@ test "notify and edit are handled in order" {
 test "an operation without a route is a shell effect, resolved by the shell" {
     const f = try Fixture.started(.{});
     defer f.destroy();
-    f.host.send(.copy, {}, null);
+    _ = f.host.send(.copy, {}, null);
     const effect = try f.recorder.effect(0);
     try expectEqualStrings("Copy", effect.effect);
     try expectEqualStrings("{}", effect.payload);
     try expectEqual(1, effect.step);
     _ = try f.recorder.next("\"blocking\":\"Op.Copy\"");
-    f.host.resolve(effect.id, effect.step, .{ .result = .{ .Copy = .{ .n = 4 } } });
+    _ = f.host.resolve(effect.id, effect.step, .{ .result = .{ .Copy = .{ .n = 4 } } });
     const done = try f.recorder.next("\"blocking\":null");
     try expectContains(done, "\"last\":[\"Op.Copy ok 4\"]");
     // Late: the effect was resolved already.
-    f.host.resolve(effect.id, effect.step, .{ .result = .{ .Copy = .{} } });
+    _ = f.host.resolve(effect.id, effect.step, .{ .result = .{ .Copy = .{} } });
 
-    f.host.send(.copy, {}, null);
+    _ = f.host.send(.copy, {}, null);
     const second = try f.recorder.effect(1);
-    f.host.resolve(second.id, second.step, .{ .failure = .{ .name = .@"Clipboard.Denied", .cause = "no" } });
+    _ = f.host.resolve(second.id, second.step, .{ .failure = .{ .name = .@"Clipboard.Denied", .cause = "no" } });
     const failed = try f.recorder.next("\"view\":\"Err\"");
     try expectContains(failed, "\"error\":{\"name\":\"Clipboard.Denied\",\"cause\":\"no\"}");
     try expectContains(failed, "\"stack\":[\"Home\",\"Err\"]");
@@ -703,19 +730,19 @@ test "an outcome of another effect, or data of another error, fails the effect a
         .{ .failure = .{ .name = .@"Clipboard.Denied", .data = .{ .@"Clipboard.Busy" = .{ .repo = "/r" } } } },
     };
     for (outcomes, 0..) |outcome, i| {
-        f.host.send(.copy, {}, null);
+        _ = f.host.send(.copy, {}, null);
         const effect = try f.recorder.effect(i);
-        f.host.resolve(effect.id, effect.step, outcome);
+        _ = f.host.resolve(effect.id, effect.step, outcome);
         const failed = try f.recorder.next("\"view\":\"Err\"");
         try expectContains(failed, "\"error\":{\"name\":\"Internal\"");
-        f.host.send(.close, {}, null);
+        _ = f.host.send(.close, {}, null);
     }
 }
 
 test "without a shell, an effect without a route fails as Internal" {
     const f = try Fixture.started(.{ .shell = false });
     defer f.destroy();
-    f.host.send(.copy, {}, null);
+    _ = f.host.send(.copy, {}, null);
     const failed = try f.recorder.next("\"view\":\"Err\"");
     try expectContains(failed, "no executor and no shell runs this effect");
 }
@@ -724,9 +751,9 @@ test "the shell can't resolve an effect an executor runs" {
     const f = try Fixture.started(.{});
     defer f.destroy();
     f.gate.held.store(true, .release);
-    f.host.send(.push, {}, null);
+    _ = f.host.send(.push, {}, null);
     const id = try runningId(try f.recorder.next("\"op\":\"Op.Push\""));
-    f.host.resolve(id, 1, .{ .result = .{ .Push = .{} } });
+    _ = f.host.resolve(id, 1, .{ .result = .{ .Push = .{} } });
     const rejected = try f.recorder.next("\"type\":\"rejected\"");
     try expectContains(rejected, "\"reason\":\"not_available\"");
     try expectContains(rejected, "\"detail\":\"an executor runs the effect of this call\"");
@@ -735,13 +762,13 @@ test "the shell can't resolve an effect an executor runs" {
 test "the shell reports the progress of its effect, which reaches the app core" {
     const f = try Fixture.started(.{ .shell_push = true });
     defer f.destroy();
-    f.host.send(.push, {}, null);
+    _ = f.host.send(.push, {}, null);
     const effect = try f.recorder.effect(0);
     try expectEqualStrings("Push", effect.effect);
     _ = try f.recorder.next("\"op\":\"Op.Push\"");
-    f.host.progress(effect.id, effect.step, .{ .Push = .{ .n = 3 } });
+    _ = f.host.progress(effect.id, effect.step, .{ .Push = .{ .n = 3 } });
     _ = try f.recorder.next("\"progress\":3");
-    f.host.resolve(effect.id, effect.step, .{ .result = .{ .Push = .{} } });
+    _ = f.host.resolve(effect.id, effect.step, .{ .result = .{ .Push = .{} } });
     _ = try f.recorder.next("\"last\":[\"Op.Push ok\"]");
     try expectEqual(0, f.gate.runs.load(.monotonic));
 }
@@ -749,27 +776,27 @@ test "the shell reports the progress of its effect, which reaches the app core" 
 test "the host drops a result and progress of a step the call has left, without an event" {
     const f = try Fixture.started(.{ .shell_push = true });
     defer f.destroy();
-    f.host.send(.push, {}, null);
+    _ = f.host.send(.push, {}, null);
     const first = try f.recorder.effect(0);
     _ = try f.recorder.next("\"op\":\"Op.Push\"");
-    f.host.progress(first.id, first.step, .{ .Push = .{ .n = 3 } });
+    _ = f.host.progress(first.id, first.step, .{ .Push = .{ .n = 3 } });
     _ = try f.recorder.next("\"progress\":3");
     // The failure asks for the effect again, as the call's next step.
-    f.host.resolve(first.id, first.step, .{ .failure = .{ .name = .@"Git.Failed", .cause = "again" } });
+    _ = f.host.resolve(first.id, first.step, .{ .failure = .{ .name = .@"Git.Failed", .cause = "again" } });
     _ = try f.recorder.next("\"op\":\"Op.Push\"");
     const second = try f.recorder.effect(1);
     try expectEqual(.{ first.id, @as(u32, 2) }, .{ second.id, second.step });
     try expectEqualStrings("Push", second.effect);
     // The first step's result and progress come late: the host drops them, and nothing is heard.
     const before = f.recorder.count();
-    f.host.resolve(first.id, first.step, .{ .result = .{ .Push = .{ .n = 1 } } });
-    f.host.progress(first.id, first.step, .{ .Push = .{ .n = 4 } });
+    _ = f.host.resolve(first.id, first.step, .{ .result = .{ .Push = .{ .n = 1 } } });
+    _ = f.host.progress(first.id, first.step, .{ .Push = .{ .n = 4 } });
     // A step the call has not reached is a bug of the shell's.
-    f.host.progress(first.id, 3, .{ .Push = .{ .n = 4 } });
+    _ = f.host.progress(first.id, 3, .{ .Push = .{ .n = 4 } });
     const rejected = try f.recorder.next("\"type\":\"rejected\"");
     try expectContains(rejected, "\"reason\":\"unknown_request\"");
     try expectEqual(before + 1, f.recorder.count());
-    f.host.resolve(second.id, second.step, .{ .result = .{ .Push = .{ .n = 2 } } });
+    _ = f.host.resolve(second.id, second.step, .{ .result = .{ .Push = .{ .n = 2 } } });
     const done = try f.recorder.next("\"Op.Push ok 2\"");
     // The second step reported no progress of its own: the first's 3 is all the app core heard.
     try expectContains(done, "\"progress\":3");
@@ -779,9 +806,9 @@ test "the shell can't report progress of an effect an executor runs; the executo
     const f = try Fixture.started(.{});
     defer f.destroy();
     f.gate.held.store(true, .release);
-    f.host.send(.push, {}, null);
+    _ = f.host.send(.push, {}, null);
     const id = try runningId(try f.recorder.next("\"op\":\"Op.Push\""));
-    f.host.progress(id, 1, .{ .Push = .{ .n = 3 } });
+    _ = f.host.progress(id, 1, .{ .Push = .{ .n = 3 } });
     const rejected = try f.recorder.next("\"type\":\"rejected\"");
     var buf: [64]u8 = undefined;
     try expectContains(rejected, try std.fmt.bufPrint(&buf, "\"action\":\"progress:{d}\"", .{id}));
@@ -799,27 +826,27 @@ test "the shell can't report progress of an effect an executor runs; the executo
 test "the host passes on what the runtime refuses" {
     const f = try Fixture.create(.{});
     defer f.destroy();
-    f.host.send(.save, {}, null);
+    _ = f.host.send(.save, {}, null);
     try expectContains(try f.recorder.next("rejected"), "\"action\":\"save\",\"reason\":\"not_running\"");
-    f.host.cancel(1);
+    _ = f.host.cancel(1);
     try expectContains(try f.recorder.next("rejected"), "\"action\":\"cancel:1\",\"reason\":\"not_running\"");
-    f.host.start();
-    f.host.start();
+    _ = f.host.start();
+    _ = f.host.start();
     try expectContains(try f.recorder.next("rejected"), "\"action\":\"start\",\"reason\":\"already_started\"");
-    f.host.send(.save, {}, 99);
+    _ = f.host.send(.save, {}, 99);
     try expectContains(try f.recorder.next("rejected"), "\"reason\":\"stale\"");
     // A request the runtime never made is a bug of the caller, unlike a late one.
-    f.host.cancel(99);
+    _ = f.host.cancel(99);
     try expectContains(try f.recorder.next("rejected"), "\"action\":\"cancel:99\",\"reason\":\"unknown_request\"");
-    f.host.resolve(99, 1, .{ .result = .{ .Copy = .{} } });
+    _ = f.host.resolve(99, 1, .{ .result = .{ .Copy = .{} } });
     try expectContains(try f.recorder.next("rejected"), "\"action\":\"resolve:99\",\"reason\":\"unknown_request\"");
-    f.host.progress(99, 1, .{ .Push = .{ .n = 1 } });
+    _ = f.host.progress(99, 1, .{ .Push = .{ .n = 1 } });
     try expectContains(try f.recorder.next("rejected"), "\"action\":\"progress:99\",\"reason\":\"unknown_request\"");
 
     f.gate.held.store(true, .release);
-    f.host.send(.save, {}, null);
+    _ = f.host.send(.save, {}, null);
     const id = try runningId(try f.recorder.next("\"blocking\":\"Op.Save\""));
-    f.host.cancel(id);
+    _ = f.host.cancel(id);
     try expectContains(try f.recorder.next("rejected"), "\"reason\":\"not_cancellable\"");
     try expectEqual(0, f.gate.told.load(.monotonic)); // the executor was not told
 }
@@ -828,9 +855,9 @@ test "a quit tells every job to stop and waits for its report; after it, actions
     const f = try Fixture.started(.{});
     defer f.destroy();
     f.gate.held.store(true, .release);
-    f.host.send(.load, .{}, null);
+    _ = f.host.send(.load, .{}, null);
     _ = try f.recorder.next("\"op\":\"Op.Load\"");
-    f.host.send(.quit, {}, null);
+    _ = f.host.send(.quit, {}, null);
     const quitting = try f.recorder.next("\"quitting\":true");
     try expectContains(quitting, "\"actions\":[]");
     try expectContains(quitting, "\"cancellable\":false");
@@ -838,7 +865,7 @@ test "a quit tells every job to stop and waits for its report; after it, actions
     _ = try f.recorder.next("\"type\":\"finished\"");
     try f.stopped(1);
     try expectEqual(1, f.gate.told.load(.monotonic));
-    f.host.send(.save, {}, null);
+    _ = f.host.send(.save, {}, null);
     try expectContains(try f.recorder.next("rejected"), "\"reason\":\"not_running\"");
 }
 
@@ -858,7 +885,7 @@ test "slice answers from the core thread, and refuses to wait for itself" {
     try expect(try f.host.slice(arena.allocator(), .rows, 0, 1, 99) == null); // stale
 
     f.recorder.slice_from_callback = f.host;
-    f.host.notify(.{ .watcher = .{} });
+    _ = f.host.notify(.{ .watcher = .{} });
     _ = try f.recorder.next("\"external\":1");
     try expectEqual(error.WouldDeadlock, f.recorder.slice_error.?);
 }
@@ -868,11 +895,11 @@ test "slice answers from the core thread, and refuses to wait for itself" {
 test "an interval starts its source's task again and again, until it is off" {
     const f = try Fixture.started(.{});
     defer f.destroy();
-    f.host.notify(.{ .want = .{ .tick = 1 } });
+    _ = f.host.notify(.{ .want = .{ .tick = 1 } });
     _ = try f.recorder.next("\"settled\":3");
     try expect(f.gate.runs.load(.monotonic) >= 3);
     // Off, it starts nothing more: the count stays once the calls in flight ended.
-    f.host.notify(.{ .want = .{ .tick = 0 } });
+    _ = f.host.notify(.{ .want = .{ .tick = 0 } });
     _ = try f.recorder.next("\"external\":2");
     try std.testing.io.sleep(.fromMilliseconds(20), .awake);
     const settled = f.gate.runs.load(.monotonic);
@@ -883,7 +910,7 @@ test "an interval starts its source's task again and again, until it is off" {
 test "an interval posts its source's kind without data" {
     const f = try Fixture.started(.{});
     defer f.destroy();
-    f.host.notify(.{ .want = .{ .pulse = 1 } });
+    _ = f.host.notify(.{ .want = .{ .pulse = 1 } });
     // The notification that turned it on, then three pulses.
     _ = try f.recorder.next("\"external\":4");
 }
@@ -892,14 +919,14 @@ test "a runner runs each run on a thread of its own, from on to off" {
     const f = try Fixture.started(.{});
     defer f.destroy();
     const w = &f.watcher;
-    f.host.notify(.{ .want = .{ .folders = &.{ .{ .repo = "/a" }, .{ .repo = "/bb" } } } });
+    _ = f.host.notify(.{ .want = .{ .folders = &.{ .{ .repo = "/a" }, .{ .repo = "/bb" } } } });
     _ = try f.recorder.next("changed 2");
     try w.wait(&w.began, 2);
     // A folder no longer given is off: its runner is told, and returns. The other runs on.
-    f.host.notify(.{ .want = .{ .folders = &.{.{ .repo = "/bb" }} } });
+    _ = f.host.notify(.{ .want = .{ .folders = &.{.{ .repo = "/bb" }} } });
     try w.wait(&w.told, 1);
     try w.wait(&w.returned, 1);
-    f.host.notify(.{ .want = .{ .folders = &.{.{ .repo = "/bb" }} } });
+    _ = f.host.notify(.{ .want = .{ .folders = &.{.{ .repo = "/bb" }} } });
     _ = try f.recorder.next("\"external\":5");
     try expectEqual(2, w.began.load(.monotonic));
 }
@@ -908,23 +935,23 @@ test "a run that ends by itself is off, and on again once its request is given a
     const f = try Fixture.started(.{});
     defer f.destroy();
     const w = &f.watcher;
-    f.host.notify(.{ .want = .{ .folders = &.{.{ .repo = "/gone" }} } });
+    _ = f.host.notify(.{ .want = .{ .folders = &.{.{ .repo = "/gone" }} } });
     _ = try f.recorder.next("ended Folder /gone Git.Failed");
     // Given again, it stays off.
-    f.host.notify(.{ .want = .{ .folders = &.{.{ .repo = "/gone" }} } });
+    _ = f.host.notify(.{ .want = .{ .folders = &.{.{ .repo = "/gone" }} } });
     _ = try f.recorder.next("\"external\":2");
     try expectEqual(1, w.began.load(.monotonic));
     try expectEqual(0, w.told.load(.monotonic));
     // After a message without it, it is on again.
-    f.host.notify(.{ .want = .{ .folders = &.{} } });
-    f.host.notify(.{ .want = .{ .folders = &.{.{ .repo = "/gone" }} } });
+    _ = f.host.notify(.{ .want = .{ .folders = &.{} } });
+    _ = f.host.notify(.{ .want = .{ .folders = &.{.{ .repo = "/gone" }} } });
     try w.wait(&w.began, 2);
 }
 
 test "destroy turns every run off and waits for its runner" {
     const f = try Fixture.started(.{});
     const w = &f.watcher;
-    f.host.notify(.{ .want = .{ .folders = &.{ .{ .repo = "/a" }, .{ .repo = "/b" } }, .pulse = 1 } });
+    _ = f.host.notify(.{ .want = .{ .folders = &.{ .{ .repo = "/a" }, .{ .repo = "/b" } }, .pulse = 1 } });
     try w.wait(&w.began, 2);
     f.host.destroy();
     defer f.free();
@@ -935,21 +962,21 @@ test "destroy turns every run off and waits for its runner" {
 test "the shell hears of a run of its source and posts for it" {
     const f = try Fixture.started(.{});
     defer f.destroy();
-    f.host.notify(.{ .want = .{ .shell = true } });
+    _ = f.host.notify(.{ .want = .{ .shell = true } });
     const on = try f.recorder.run(0);
     try expect(on == .on);
     try expectEqual(.Shell, on.on.source);
-    f.host.post(on.on.id, .{ .seen = .{ .n = 4 } });
+    _ = f.host.post(on.on.id, .{ .seen = .{ .n = 4 } });
     _ = try f.recorder.next("seen 4");
     // A kind its source doesn't post is refused.
-    f.host.post(on.on.id, .{ .changed = .{ .n = 1 } });
+    _ = f.host.post(on.on.id, .{ .changed = .{ .n = 1 } });
     _ = try f.recorder.next("\"reason\":\"wrong_source\"");
     // Off, the shell is told, and what it posts for the run is dropped.
-    f.host.notify(.{ .want = .{ .shell = false } });
+    _ = f.host.notify(.{ .want = .{ .shell = false } });
     const off = try f.recorder.run(1);
     try expectEqual(on.on.id, off.off.id);
-    f.host.post(on.on.id, .{ .seen = .{ .n = 5 } });
-    f.host.notify(.{ .appActivated = .{} });
+    _ = f.host.post(on.on.id, .{ .seen = .{ .n = 5 } });
+    _ = f.host.notify(.{ .appActivated = .{} });
     const last = try f.recorder.next("\"external\":4");
     try expect(std.mem.indexOf(u8, last, "seen 5") == null);
 }
@@ -957,14 +984,15 @@ test "the shell hears of a run of its source and posts for it" {
 test "a shell's message about a run of a runner is refused, and so is a source's kind without a run" {
     const f = try Fixture.started(.{});
     defer f.destroy();
-    f.host.notify(.{ .want = .{ .folders = &.{.{ .repo = "/a" }} } });
+    _ = f.host.notify(.{ .want = .{ .folders = &.{.{ .repo = "/a" }} } });
     _ = try f.recorder.next("changed 2");
     // The run of the folder has the id 1: the first the runtime turned on.
-    f.host.post(1, .{ .changed = .{ .n = 9 } });
+    const refused = f.host.post(1, .{ .changed = .{ .n = 9 } });
     _ = try f.recorder.next("a runner of the core runs this run");
-    f.host.notify(.{ .changed = .{ .n = 9 } });
+    try expectContains(try shells(&f.recorder, refused, .post, 1), "\"reason\":\"not_available\"");
+    _ = f.host.notify(.{ .changed = .{ .n = 9 } });
     _ = try f.recorder.next("\"action\":\"notify:changed\",\"reason\":\"wrong_source\"");
-    f.host.startTask(.Tick);
+    _ = f.host.startTask(.Tick);
     _ = try f.recorder.next("\"action\":\"start_task\",\"reason\":\"wrong_source\"");
 }
 
@@ -973,10 +1001,10 @@ test "a shell's message about a run of a runner is refused, and so is a source's
 test "destroy stops requests in flight and frees what is queued" {
     const f = try Fixture.started(.{});
     f.gate.held.store(true, .release);
-    f.host.send(.push, {}, null);
-    f.host.send(.load, .{ .n = 1 }, null);
+    _ = f.host.send(.push, {}, null);
+    _ = f.host.send(.load, .{ .n = 1 }, null);
     _ = try f.recorder.next("\"op\":\"Op.Load\"");
-    for (0..50) |_| f.host.notify(.{ .watcher = .{ .a = &.{ 1, 2, 3 } } });
+    for (0..50) |_| _ = f.host.notify(.{ .watcher = .{ .a = &.{ 1, 2, 3 } } });
     f.destroy();
 }
 
@@ -987,7 +1015,7 @@ const sends_each = 150;
 
 fn sender(host: *Host, index: usize) void {
     for (0..sends_each) |i| {
-        if (i % 3 == index % 3)
+        _ = if (i % 3 == index % 3)
             host.notify(.{ .watcher = .{} })
         else
             host.send(.load, .{ .n = 1 }, null);
@@ -1009,6 +1037,158 @@ test "messages from many threads are each handled once, one at a time" {
     // The loads of one repository run one at a time: one replaced before its turn came never ran.
     const runs = f.gate.runs.load(.monotonic);
     try expect(runs >= 1 and runs <= loads);
+}
+
+/// Sends `sends_each` notifications, keeping the number each was returned.
+fn numberedSender(host: *Host, numbers: *[sends_each]u64) void {
+    for (numbers) |*number| number.* = host.notify(.{ .watcher = .{} });
+}
+
+test "messages sent from many threads are numbered in the order their events answer them" {
+    const gpa = std.testing.allocator;
+    const f = try Fixture.started(.{});
+    defer f.destroy();
+    var numbers: [senders][sends_each]u64 = undefined;
+    var threads: [senders]std.Thread = undefined;
+    for (&threads, &numbers) |*t, *of_thread| t.* = try std.Thread.spawn(.{}, numberedSender, .{ f.host, of_thread });
+    for (threads) |t| t.join();
+    const all = senders * sends_each;
+    _ = try f.recorder.next(std.fmt.comptimePrint("\"external\":{d}}}", .{all}));
+
+    // Each thread's numbers rise, and together they are every number after the start's, once.
+    var seen: [all + 2]bool = @splat(false);
+    for (numbers) |of_thread| {
+        for (of_thread[1..], of_thread[0 .. of_thread.len - 1]) |later, earlier| try expect(later > earlier);
+        for (of_thread) |number| {
+            try expect(number >= 2 and number <= all + 1 and !seen[number]);
+            seen[number] = true;
+        }
+    }
+    // A notification leads to one event: the events answer the start, then each number in turn.
+    const answered = try f.recorder.answers(gpa);
+    defer gpa.free(answered);
+    try expectEqual(1 + all, answered.len);
+    try expectEqual(abi.MessageKind.start, answered[0].message);
+    for (answered, 1..) |a, number| try expectEqual(number, a.number);
+    for (answered[1..]) |a| try expectEqual(abi.Answers{
+        .number = a.number,
+        .message = .notify,
+        .sender = .shell,
+        .has_id = 1,
+        .id = @backingInt(g.NotificationKind.watcher),
+    }, a);
+}
+
+// ---- what an event answers ----
+
+/// An event so far that answers a message `message` that `by` sent.
+fn answerOf(r: *Recorder, message: abi.MessageKind, by: abi.Sender) !abi.Answers {
+    const all = try r.answers(std.testing.allocator);
+    defer std.testing.allocator.free(all);
+    for (all) |a| if (a.message == message and a.sender == by) return a;
+    std.debug.print("no event answers a {t} of the {t}\n", .{ message, by });
+    return error.TestNoAnswer;
+}
+
+/// The event that answers the shell's message `number`, a `message` about `id`, once it came.
+fn shells(r: *Recorder, number: u64, message: abi.MessageKind, id: ?u64) ![]const u8 {
+    const got = try r.answering(number);
+    try expectEqual(abi.Answers{
+        .number = number,
+        .message = message,
+        .sender = .shell,
+        .has_id = @intFromBool(id != null),
+        .id = id orelse 0,
+    }, got.answers);
+    return got.text;
+}
+
+test "an event names the message it answers: its number, its function, its sender and its id" {
+    const f = try Fixture.started(.{});
+    defer f.destroy();
+    const r = &f.recorder;
+    // The first event answers the first message, the start, which is about nothing.
+    _ = try shells(r, 1, .start, null);
+
+    // An action that begins a call holds it in `running`; the executor's outcome names the call.
+    const save = f.host.send(.save, {}, null);
+    const call = try runningId(try shells(r, save, .send, @backingInt(g.Action.save)));
+    _ = try r.next("\"view\":\"Saved\"");
+    const saved = try answerOf(r, .resolve, .executor);
+    try expect(saved.number > save);
+    try expectEqual(.{ @as(u8, 1), call }, .{ saved.has_id, saved.id });
+
+    // A notification, an edit and a start of a task, each answered while a view is open.
+    _ = try shells(r, f.host.send(.home, {}, null), .send, @backingInt(g.Action.home));
+    _ = try shells(r, f.host.notify(.{ .appActivated = .{} }), .notify, @backingInt(g.NotificationKind.appActivated));
+    const edit = try shells(r, f.host.edit(.{ .Rename = .{} }, null), .edit, @backingInt(g.Form.Rename));
+    try expectContains(edit, "\"reason\":\"no_form\"");
+    const task = try shells(r, f.host.startTask(.Tick), .start_task, @backingInt(g.Task.Tick));
+    try expectContains(task, "\"reason\":\"wrong_source\"");
+
+    // The shell's effect: a cancel and a resolve of its call name it.
+    _ = try shells(r, f.host.send(.copy, {}, null), .send, @backingInt(g.Action.copy));
+    const effect = try r.effect(0);
+    try expectContains(try shells(r, f.host.cancel(effect.id), .cancel, effect.id), "\"reason\":\"not_cancellable\"");
+    const outcome: Host.Outcome = .{ .result = .{ .Copy = .{ .n = 4 } } };
+    const resolved = f.host.resolve(effect.id, effect.step, outcome);
+    try expectContains(try shells(r, resolved, .resolve, effect.id), "Op.Copy ok 4");
+
+    // An executor's progress names its call.
+    const push = f.host.send(.push, {}, null);
+    const pushed = try runningId(try shells(r, push, .send, @backingInt(g.Action.push)));
+    _ = try r.next("Op.Push ok");
+    const reported = try answerOf(r, .progress, .executor);
+    try expect(reported.number > push);
+    try expectEqual(.{ @as(u8, 1), pushed }, .{ reported.has_id, reported.id });
+
+    // A runner's post, and a runner that returned, name their runs.
+    _ = f.host.notify(.{ .want = .{ .folders = &.{.{ .repo = "/a" }} } });
+    _ = try r.next("changed 2");
+    const posted = try answerOf(r, .post, .runner);
+    try expectEqual(1, posted.has_id);
+    _ = f.host.notify(.{ .want = .{ .folders = &.{.{ .repo = "/gone" }} } });
+    _ = try r.next("ended Folder /gone Git.Failed");
+    const ended = try answerOf(r, .end_run, .runner);
+    try expect(ended.number > posted.number and ended.id != posted.id);
+
+    // A task a runner started names its run.
+    _ = f.host.notify(.{ .want = .{ .tick = 1 } });
+    _ = try r.next("Op.Bg ok");
+    _ = f.host.notify(.{ .want = .{ .tick = 0 } });
+    const ticked = try answerOf(r, .post_task, .runner);
+    try expect(ticked.has_id == 1 and ticked.id != posted.id and ticked.id != ended.id);
+
+    // The shell's run: what it posts for it, and that it ended.
+    _ = f.host.notify(.{ .want = .{ .shell = true } });
+    const run = (try r.run(0)).on.id;
+    try expectContains(try shells(r, f.host.post(run, .{ .seen = .{ .n = 4 } }), .post, run), "seen 4");
+    try expectContains(try shells(r, f.host.postTask(run, .Tick), .post_task, run), "\"reason\":\"wrong_source\"");
+    try expectContains(try shells(r, f.host.endRun(run, null), .end_run, run), "ended Shell  nothing");
+
+    // Whatever sent them, the events answer rising numbers.
+    const all = try r.answers(std.testing.allocator);
+    defer std.testing.allocator.free(all);
+    for (all[1..], all[0 .. all.len - 1]) |later, earlier| try expect(later.number > earlier.number);
+}
+
+test "a message handled without an event is passed over: the next event answers a later number" {
+    const f = try Fixture.started(.{});
+    defer f.destroy();
+    const r = &f.recorder;
+    _ = f.host.send(.copy, {}, null);
+    const effect = try r.effect(0);
+    _ = try r.answering(f.host.resolve(effect.id, effect.step, .{ .result = .{ .Copy = .{} } }));
+    // A result and a cancel of a call that ended are races the host drops.
+    const late = f.host.resolve(effect.id, effect.step, .{ .result = .{ .Copy = .{} } });
+    const cancelled = f.host.cancel(effect.id);
+    const after = f.host.notify(.{ .appActivated = .{} });
+    try expectEqual(.{ late + 1, late + 2 }, .{ cancelled, after });
+    _ = try shells(r, after, .notify, @backingInt(g.NotificationKind.appActivated));
+    const all = try r.answers(std.testing.allocator);
+    defer std.testing.allocator.free(all);
+    for (all) |a| try expect(a.number != late and a.number != cancelled);
+    try expectEqual(after, all[all.len - 1].number);
 }
 
 // ---- an executor without a host ----
@@ -1123,7 +1303,10 @@ test "the C ABI: a session through the exported functions" {
     const core = C.create(null).?;
     defer C.destroy(core);
 
-    C.start(core, cEvent, cEffect, null, &recorder);
+    // Before the start a message is dropped where it is sent: its number is 0, which no message gets.
+    try expectEqual(0, C.send(core, 1, act(.save), null));
+    try expectEqual(0, C.notify(core, @backingInt(g.NotificationKind.appActivated), null));
+    try expectEqual(1, C.start(core, cEvent, cEffect, null, &recorder));
     try expectEqualStrings(
         "{\"type\":\"shown\",\"view\":\"Home\",\"kind\":\"main\",\"params\":false,\"stack\":[\"Home\"]," ++
             "\"error\":null," ++
@@ -1133,12 +1316,12 @@ test "the C ABI: a session through the exported functions" {
         try recorder.next("shown"),
     );
 
-    C.send(core, 0, act(.save), null);
+    _ = C.send(core, 0, act(.save), null);
     try expectEqualStrings(
         "{\"type\":\"rejected\",\"action\":\"save\",\"reason\":\"stale\",\"detail\":\"sent for revision 0, now at 1\"}",
         try recorder.next("rejected"),
     );
-    C.send(core, 1, act(.save), null);
+    _ = C.send(core, 1, act(.save), null);
     try expectContains(
         try recorder.next("\"blocking\":\"Op.Save\""),
         // The app core has no `doing` hook: the text is empty.
@@ -1160,55 +1343,60 @@ test "the C ABI: a session through the exported functions" {
     C.release_window(none);
     C.release_window(null);
 
-    C.send(core, 3, act(.home), null);
-    C.notify(core, @backingInt(g.NotificationKind.appActivated), null);
+    _ = C.send(core, 3, act(.home), null);
+    _ = C.notify(core, @backingInt(g.NotificationKind.appActivated), null);
     try expectContains(try recorder.next("\"external\":1"), "\"revision\":5");
-    C.notify(core, 99, null);
+    _ = C.notify(core, 99, null);
     try expectContains(
         try recorder.next("rejected"),
         "\"action\":\"notify\",\"reason\":\"unreadable\",\"detail\":\"the machine declares no such notification\"",
     );
-    C.edit(core, 5, @backingInt(g.Form.Rename), null);
+    _ = C.edit(core, 5, @backingInt(g.Form.Rename), null);
     try expectContains(try recorder.next("rejected"), "\"action\":\"edit:Rename\",\"reason\":\"no_form\"");
-    C.edit(core, 5, 99, null);
+    _ = C.edit(core, 5, 99, null);
     try expectContains(
         try recorder.next("rejected"),
         "\"edit\",\"reason\":\"unreadable\",\"detail\":\"the machine has no such form\"",
     );
 
-    C.send(core, 5, act(.copy), null);
+    _ = C.send(core, 5, act(.copy), null);
     const effect = try recorder.effect(0);
     try expectEqualStrings("Copy", effect.effect);
     try expectEqualStrings("{}", effect.payload);
-    C.cancel(core, effect.id);
+    _ = C.cancel(core, effect.id);
     try expectContains(try recorder.next("rejected"), "\"reason\":\"not_cancellable\"");
-    C.resolve(core, effect.id, effect.step, effectId("Copy"), &.{ .result = &numbered(9) });
+    _ = C.resolve(core, effect.id, effect.step, effectId("Copy"), &.{ .result = &numbered(9) });
     _ = try recorder.next("\"last\":[\"Op.Save ok\",\"Op.Copy ok 9\"]");
 
     // The action says what the payload points to.
-    C.send(core, 5, act(.load), &numbered(2));
+    _ = C.send(core, 5, act(.load), &numbered(2));
     const load = try recorder.effect(1);
     try expectEqualStrings("{\"n\":2}", load.payload);
-    C.resolve(core, load.id, load.step, effectId("Load"), &.{ .result = &numbered(2) });
+    _ = C.resolve(core, load.id, load.step, effectId("Load"), &.{ .result = &numbered(2) });
     _ = try recorder.next("\"last\":[\"Op.Save ok\",\"Op.Copy ok 9\",\"Op.Load ok 2\"]");
-    C.send(core, 5, 99, null);
+    // A message the core can't read is refused under a number of its own.
+    const unread = C.send(core, 5, 99, null);
     try expectContains(
         try recorder.next("rejected"),
         "\"send\",\"reason\":\"unreadable\",\"detail\":\"the machine has no such action\"",
     );
-    C.send(core, 5, act(.load), null);
+    const refusal = try recorder.answering(unread);
+    const named: abi.Answers = .{ .number = unread, .message = .send, .sender = .shell, .has_id = 0, .id = 0 };
+    try expectEqual(named, refusal.answers);
+    try expectContains(refusal.text, "\"reason\":\"unreadable\"");
+    _ = C.send(core, 5, act(.load), null);
     try expectContains(
         try recorder.next("rejected"),
         "\"action\":\"load\",\"reason\":\"unreadable\",\"detail\":\"the payload is NULL\"",
     );
 
-    C.send(core, 5, act(.copy), null);
+    _ = C.send(core, 5, act(.copy), null);
     const failing = try recorder.effect(2);
     const denied: abi.OpError = .{ .error_id = @backingInt(g.Error.@"Clipboard.Denied"), .cause = "no" };
-    C.resolve(core, failing.id, failing.step, effectId("Copy"), &.{ .@"error" = &denied });
+    _ = C.resolve(core, failing.id, failing.step, effectId("Copy"), &.{ .@"error" = &denied });
     const refused = try recorder.next("\"view\":\"Err\"");
     try expectContains(refused, "\"error\":{\"name\":\"Clipboard.Denied\",\"cause\":\"no\"}");
-    C.send(core, 6, act(.close), null);
+    _ = C.send(core, 6, act(.close), null);
     try expectContains(try recorder.next("\"view\":\"Home\""), "\"revision\":7");
 
     // An outcome the core can't read fails the effect.
@@ -1225,15 +1413,15 @@ test "the C ABI: a session through the exported functions" {
         .{ effectId("Copy"), &.{ .@"error" = &busy }, "Subject.repo is not UTF-8" },
     };
     for (unreadable, 3..) |case, index| {
-        C.send(core, revision, act(.copy), null);
+        _ = C.send(core, revision, act(.copy), null);
         const effect_at = try recorder.effect(index);
-        C.resolve(core, effect_at.id, effect_at.step, case[0], case[1]);
+        _ = C.resolve(core, effect_at.id, effect_at.step, case[0], case[1]);
         try expectContains(try recorder.next("\"view\":\"Err\""), case[2]);
-        C.send(core, revision + 1, act(.close), null);
+        _ = C.send(core, revision + 1, act(.close), null);
         revision += 2;
     }
 
-    C.send(core, revision, act(.quit), null);
+    _ = C.send(core, revision, act(.quit), null);
     try expectEqualStrings("{\"type\":\"finished\"}", try recorder.next("finished"));
 }
 
@@ -1243,18 +1431,18 @@ test "the C ABI: a shell reports the progress of its effect, which reaches the a
     defer recorder.deinit();
     const core = C.create(null).?;
     defer C.destroy(core);
-    C.start(core, cEvent, cEffect, null, &recorder);
+    _ = C.start(core, cEvent, cEffect, null, &recorder);
     _ = try recorder.next("shown");
 
     // Push has no route in this project: the shell runs it.
-    C.send(core, 1, act(.push), null);
+    _ = C.send(core, 1, act(.push), null);
     const push = try recorder.effect(0);
     try expectEqualStrings("Push", push.effect);
     _ = try recorder.next("\"op\":\"Op.Push\"");
     try expectEqual(1, push.step);
-    C.progress(core, push.id, push.step, effectId("Push"), &Held(types.Step){ .n = 5 });
+    _ = C.progress(core, push.id, push.step, effectId("Push"), &Held(types.Step){ .n = 5 });
     _ = try recorder.next("\"progress\":5");
-    C.progress(core, push.id, push.step, effectId("Push"), &Held(types.Step){ .n = 2 });
+    _ = C.progress(core, push.id, push.step, effectId("Push"), &Held(types.Step){ .n = 2 });
     _ = try recorder.next("\"progress\":7");
 
     const refused = [_]struct { u32, abi.Shaped, []const u8 }{
@@ -1268,21 +1456,28 @@ test "the C ABI: a shell reports the progress of its effect, which reaches the a
         },
     };
     for (refused) |case| {
-        C.progress(core, push.id, push.step, case[0], case[1]);
+        const number = C.progress(core, push.id, push.step, case[0], case[1]);
         const rejected = try recorder.next("rejected");
+        try expectEqual(
+            abi.Answers{ .number = number, .message = .progress, .sender = .shell, .has_id = 1, .id = push.id },
+            (try recorder.answering(number)).answers,
+        );
         var buf: [64]u8 = undefined;
         try expectContains(rejected, try std.fmt.bufPrint(&buf, "\"action\":\"progress:{d}\"", .{push.id}));
         try expectContains(rejected, case[2]);
     }
 
-    C.resolve(core, push.id, push.step, effectId("Push"), &.{ .result = &numbered(1) });
+    _ = C.resolve(core, push.id, push.step, effectId("Push"), &.{ .result = &numbered(1) });
     _ = try recorder.next("\"last\":[\"Op.Push ok 1\"]");
     // Late: the call ended, so its progress is dropped.
     const before = recorder.count();
-    C.progress(core, push.id, push.step, effectId("Push"), &Held(types.Step){ .n = 1 });
-    C.send(core, 1, act(.quit), null);
+    const late = C.progress(core, push.id, push.step, effectId("Push"), &Held(types.Step){ .n = 1 });
+    const quit = C.send(core, 1, act(.quit), null);
     _ = try recorder.next("finished");
     try expectEqual(before + 1, recorder.count());
+    // The event after the late one answers the next number: the late one was handled without one.
+    try expectEqual(late + 1, quit);
+    try expectEqual(quit, (try recorder.answering(quit)).answers.number);
 }
 
 /// Where a shell that records appends its log: each line it is handed, and
@@ -1328,7 +1523,7 @@ test "the C ABI: a session it records, read back and replayed on a fresh runtime
     const core = C.create(null).?;
     defer C.destroy(core);
     C.record(core, Lines.onLine, &lines);
-    C.start(core, cEvent, cEffect, null, &r);
+    _ = C.start(core, cEvent, cEffect, null, &r);
     _ = try r.next("shown");
     // The first line, which names the machine, and the line of `start`, before its event.
     const first = try lines.copy();
@@ -1340,22 +1535,22 @@ test "the C ABI: a session it records, read back and replayed on a fresh runtime
     try expectEqual(2, std.mem.count(u8, first, "\n"));
 
     // An executor runs Save; the shell runs Copy and Load.
-    C.send(core, 1, act(.save), null);
+    _ = C.send(core, 1, act(.save), null);
     _ = try r.next("\"view\":\"Saved\"");
-    C.send(core, 3, act(.home), null);
-    C.notify(core, @backingInt(g.NotificationKind.appActivated), null);
+    _ = C.send(core, 3, act(.home), null);
+    _ = C.notify(core, @backingInt(g.NotificationKind.appActivated), null);
     _ = try r.next("\"external\":1");
-    C.send(core, 5, 99, null);
+    _ = C.send(core, 5, 99, null);
     _ = try r.next("rejected");
-    C.send(core, 5, act(.copy), null);
+    _ = C.send(core, 5, act(.copy), null);
     const copy = try r.effect(0);
-    C.resolve(core, copy.id, copy.step, effectId("Copy"), &.{ .result = &numbered(9) });
+    _ = C.resolve(core, copy.id, copy.step, effectId("Copy"), &.{ .result = &numbered(9) });
     _ = try r.next("\"Op.Copy ok 9\"");
-    C.send(core, 5, act(.load), &numbered(2));
+    _ = C.send(core, 5, act(.load), &numbered(2));
     const load = try r.effect(1);
-    C.fail(core, load.id, load.step, @backingInt(g.Error.@"Clipboard.Denied"), "no");
+    _ = C.fail(core, load.id, load.step, @backingInt(g.Error.@"Clipboard.Denied"), "no");
     _ = try r.next("\"Op.Load Clipboard.Denied\"");
-    C.send(core, 5, act(.quit), null);
+    _ = C.send(core, 5, act(.quit), null);
     _ = try r.next("finished");
 
     // Every line came as its message was done, before its event, each ended with a zero byte.
@@ -1397,7 +1592,7 @@ test "the C ABI: recording is turned on before the session starts, or not at all
     var lines: Lines = .{ .gpa = std.testing.allocator, .io = std.testing.io };
     defer lines.deinit();
     const core = C.create(null).?;
-    C.start(core, cEvent, cEffect, null, &seen);
+    _ = C.start(core, cEvent, cEffect, null, &seen);
     C.record(core, Lines.onLine, &lines);
     _ = try seen.next("shown");
     C.destroy(core);
@@ -1426,11 +1621,20 @@ test "the event structs are laid out as C lays them out" {
     try expectEqual(.{ 0, 1, 2 }, .{
         @backingInt(abi.Mode.blocking), @backingInt(abi.Mode.detached), @backingInt(abi.Mode.concurrent),
     });
+    try expectEqual(.{ 4, 0, 1, 2 }, .{
+        @sizeOf(abi.Sender),              @backingInt(abi.Sender.shell),
+        @backingInt(abi.Sender.executor), @backingInt(abi.Sender.runner),
+    });
+    try expectEqual(.{ 0, 8, 12, 16, 24, 32 }, .{
+        @offsetOf(abi.Answers, "number"), @offsetOf(abi.Answers, "message"), @offsetOf(abi.Answers, "sender"),
+        @offsetOf(abi.Answers, "has_id"), @offsetOf(abi.Answers, "id"),      @sizeOf(abi.Answers),
+    });
     try expectEqual(0, @offsetOf(abi.Event, "type"));
-    try expectEqual(word, @offsetOf(abi.Event, "shown"));
-    try expectEqual(2 * word, @offsetOf(abi.Event, "rejected"));
-    try expectEqual(3 * word, @offsetOf(abi.Event, "failed"));
-    try expectEqual(4 * word, @sizeOf(abi.Event));
+    try expectEqual(8, @offsetOf(abi.Event, "answers"));
+    try expectEqual(40, @offsetOf(abi.Event, "shown"));
+    try expectEqual(40 + word, @offsetOf(abi.Event, "rejected"));
+    try expectEqual(40 + 2 * word, @offsetOf(abi.Event, "failed"));
+    try expectEqual(std.mem.alignForward(usize, 40 + 3 * word, 8), @sizeOf(abi.Event));
 
     try expectEqual(0, @offsetOf(abi.Shown, "revision"));
     try expectEqual(8, @offsetOf(abi.Shown, "stack"));
@@ -1501,14 +1705,7 @@ test "the event structs are laid out as C lays them out" {
     try expectEqual(std.mem.alignForward(usize, progress + word, 8), @sizeOf(abi.Running));
 
     try expectEqual(.{ word, 2 * word }, .{ @offsetOf(abi.ErrorInfo, "cause"), @sizeOf(abi.ErrorInfo) });
-    try expectEqual(
-        .{ 4, 8, 16, 16 + word, 16 + 2 * word },
-        .{
-            @offsetOf(abi.Rejected, "has_id"), @offsetOf(abi.Rejected, "id"),
-            @offsetOf(abi.Rejected, "reason"), @offsetOf(abi.Rejected, "detail"),
-            @sizeOf(abi.Rejected),
-        },
-    );
+    try expectEqual(.{ word, 2 * word }, .{ @offsetOf(abi.Rejected, "detail"), @sizeOf(abi.Rejected) });
     try expectEqual(.{ word, 2 * word }, .{ @offsetOf(abi.Failed, "cause"), @sizeOf(abi.Failed) });
     try expectEqual(.{ word, 2 * word }, .{ @offsetOf(abi.Outcome, "result"), @sizeOf(abi.Outcome) });
     try expectEqual(
@@ -1577,7 +1774,7 @@ test "a shown event as a struct: strings, arrays, and what can be absent" {
         .quitting = false,
         .form = null,
     };
-    const event = try abi.writeEvent(g, gpa, .{ .shown = &full });
+    const event = try abi.writeEvent(g, gpa, .{ .shown = &full }, sent_first);
     defer abi.releaseEvent(event);
     try expectEqual(abi.EventType.shown, event.type);
     try expectEqual(null, event.rejected);
@@ -1651,7 +1848,7 @@ test "a shown event as a struct: strings, arrays, and what can be absent" {
         .quitting = false,
         .form = null,
     };
-    const again = try abi.writeEvent(g, gpa, .{ .shown = &bare });
+    const again = try abi.writeEvent(g, gpa, .{ .shown = &bare }, sent_first);
     defer abi.releaseEvent(again);
     try expect(event != again);
     try expectEqual(null, again.shown.?.form);
@@ -1667,28 +1864,58 @@ test "a shown event as a struct: strings, arrays, and what can be absent" {
 test "rejected, finished and failed events as structs" {
     const gpa = std.testing.allocator;
     const refused: Rt.Rejected = .{ .message = .{ .send = .save }, .reason = .stale, .detail = "sent for revision 1" };
-    const rejected = try abi.writeEvent(g, gpa, .{ .rejected = refused });
+    const send: Host.Answers = .{ .number = 4, .message = .{ .send = .save }, .sender = .shell };
+    const rejected = try abi.writeEvent(g, gpa, .{ .rejected = refused }, send);
     defer abi.releaseEvent(rejected);
     try expectEqual(abi.EventType.rejected, rejected.type);
-    try expectEqual(abi.MessageKind.send, rejected.rejected.?.message);
-    try expectEqual(.{ 1, @backingInt(g.Action.save) }, .{ rejected.rejected.?.has_id, rejected.rejected.?.id });
+    // What the refusal says of its message is in `answers`.
+    try expectEqual(abi.Answers{
+        .number = 4,
+        .message = .send,
+        .sender = .shell,
+        .has_id = 1,
+        .id = @backingInt(g.Action.save),
+    }, rejected.answers);
     try expectEqual(.stale, rejected.rejected.?.reason);
     try expectEqual(2, @backingInt(rejected.rejected.?.reason));
     try expectEqualStrings("sent for revision 1", std.mem.span(rejected.rejected.?.detail));
     try expectEqual(.{ null, null }, .{ rejected.shown, rejected.failed });
 
-    const finished = try abi.writeEvent(g, gpa, .finished);
+    // A message about an id the machine doesn't have, and a start, which is about nothing.
+    const unknown: Host.Answers = .{ .number = 5, .message = .{ .notify = null }, .sender = .shell };
+    const unreadable: Rt.Rejected = .{ .message = .{ .notify = null }, .reason = .unreadable };
+    const unread = try abi.writeEvent(g, gpa, .{ .rejected = unreadable }, unknown);
+    defer abi.releaseEvent(unread);
+    const unknown_kind: abi.Answers = .{ .number = 5, .message = .notify, .sender = .shell, .has_id = 0, .id = 0 };
+    try expectEqual(unknown_kind, unread.answers);
+
+    const finished = try abi.writeEvent(g, gpa, .finished, .{
+        .number = 9,
+        .message = .{ .resolve = 3 },
+        .sender = .executor,
+    });
     defer abi.releaseEvent(finished);
     try expectEqual(abi.EventType.finished, finished.type);
     try expectEqual(.{ null, null, null }, .{ finished.shown, finished.rejected, finished.failed });
+    const executors: abi.Answers = .{ .number = 9, .message = .resolve, .sender = .executor, .has_id = 1, .id = 3 };
+    try expectEqual(executors, finished.answers);
 
-    const failed = try abi.writeEvent(g, gpa, .{ .failed = .{ .reason = .no_view, .cause = "no view is open" } });
+    const failed = try abi.writeEvent(g, gpa, .{ .failed = .{ .reason = .no_view, .cause = "no view is open" } }, .{
+        .number = 1,
+        .message = .start,
+        .sender = .shell,
+    });
     defer abi.releaseEvent(failed);
     try expectEqual(abi.EventType.failed, failed.type);
     try expectEqual(.no_view, failed.failed.?.reason);
     try expectEqualStrings("no view is open", std.mem.span(failed.failed.?.cause));
     try expectEqual(.{ null, null }, .{ failed.shown, failed.rejected });
+    const start: abi.Answers = .{ .number = 1, .message = .start, .sender = .shell, .has_id = 0, .id = 0 };
+    try expectEqual(start, failed.answers);
 }
+
+/// What a hand-made event answers: the first message, a start.
+const sent_first: Host.Answers = .{ .number = 1, .message = .start, .sender = .shell };
 
 const sample_open: Rt.OpenView = .{
     .view = .Home,
@@ -1730,7 +1957,7 @@ test "every event is an allocation of its own, which its release frees whole, on
         .{ .failed = .{ .reason = .no_view, .cause = "no view is open" } },
     };
     var events: [2 * kinds.len]*const abi.Event = undefined;
-    for (&events, 0..) |*event, i| event.* = try abi.writeEvent(g, gpa, kinds[i % kinds.len]);
+    for (&events, 0..) |*event, i| event.* = try abi.writeEvent(g, gpa, kinds[i % kinds.len], sent_first);
     // Each event keeps what it was written with while the others are written.
     try expectEqualStrings("because", std.mem.span(events[0].shown.?.@"error".?.cause));
     try expect(events[0] != events[kinds.len]);

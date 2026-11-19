@@ -43,8 +43,10 @@
 //! - optionally `allocator() Allocator`; the default is `std.heap.smp_allocator`
 //!
 //! The callbacks come with `start`, after `create`, so their context can be
-//! the object that owns the core. A message function called before `start`
-//! returns at once and the message is dropped.
+//! the object that owns the core. A message function, `start` among them,
+//! returns the number the host gave its message, and every event names in
+//! `answers` the message it answers, by that number. A message function
+//! called before `start` returns 0 at once and the message is dropped.
 //!
 //! A core reads nothing of the process it runs in, and is handed no
 //! environment: what a project uses of the shell's is a field of its
@@ -122,12 +124,32 @@ pub const Kind = enum(u32) { main = 0, dialog = 1, foldout = 2, popover = 3, men
 pub const Mode = enum(u32) { blocking = 0, detached = 1, concurrent = 2 };
 
 /// An event. `type` says which of the pointers is set; the others are null,
-/// and `finished` sets none.
+/// and `finished` sets none. `answers` is the message it answers.
 pub const Event = extern struct {
     type: EventType,
+    answers: Answers,
     shown: ?*const Shown = null,
     rejected: ?*const Rejected = null,
     failed: ?*const Failed = null,
+};
+
+/// Who sent a message: the shell, an executor or a runner of the core.
+pub const Sender = host_mod.Sender;
+
+/// The message an event answers: `number` as the function that sent it
+/// returned it, `message` which function sent it, `sender` who did, and
+/// `id` what it was about: the id of the action of a `send`, of the form of
+/// an `edit`, of the kind of a `notify` and of the task of a `start_task`,
+/// the request id of a `progress`, a `resolve` and a `cancel`, an
+/// executor's among them, and the run id of a `post`, a `post_task` and an
+/// `end_run`, a runner's among them. `has_id` is 0 for a `start`, and for an
+/// id the machine doesn't have.
+pub const Answers = extern struct {
+    number: u64,
+    message: MessageKind,
+    sender: Sender,
+    has_id: u8,
+    id: u64,
 };
 
 /// An open view of a shown event: which view, its kind, its params and its
@@ -278,7 +300,7 @@ pub const Running = extern struct {
     progress: Shaped,
 };
 
-/// The functions whose message can be refused.
+/// The functions that send a message. `fail` sends a `resolve`.
 pub const MessageKind = enum(u32) {
     start = 0,
     send = 1,
@@ -293,18 +315,10 @@ pub const MessageKind = enum(u32) {
     end_run = 10,
 };
 
-/// A message was refused and nothing ran. `message` says which function
-/// sent it, and `id` what it was about: the id of the action of a `send`,
-/// of the form of an `edit`, of the kind of a `notify` and of the task of
-/// a `start_task`, the request id of a `progress`, a `resolve` and a
-/// `cancel`, and the run id of a `post`, a `post_task` and an `end_run`.
-/// `has_id` is 0 for a `start`, and for an id the machine doesn't have.
+/// A message was refused and nothing ran: the event's `answers` says which.
 /// `reason` says why, and is what a shell compares; `detail` says more, for
 /// logs.
 pub const Rejected = extern struct {
-    message: MessageKind,
-    has_id: u8,
-    id: u64,
     reason: rt_mod.RejectedReason,
     detail: [*:0]const u8,
 };
@@ -388,14 +402,29 @@ const EventParts = struct {
 
 const OwnedEvent = Owned(EventParts);
 
-/// The `Event` of an event of `Runtime(M)`, in an allocation of its own in
-/// `gpa`, which `releaseEvent` frees. `event` is not `waiting`, which the
-/// host doesn't pass on.
-pub fn writeEvent(comptime M: type, gpa: Allocator, event: rt_mod.Runtime(M).Event) Allocator.Error!*const Event {
+/// The `Event` of an event of `Runtime(M)` that answers the message
+/// `answers`, in an allocation of its own in `gpa`, which `releaseEvent`
+/// frees. `event` is not `waiting`, which the host doesn't pass on.
+pub fn writeEvent(
+    comptime M: type,
+    gpa: Allocator,
+    event: rt_mod.Runtime(M).Event,
+    answers: host_mod.Host(M).Answers,
+) Allocator.Error!*const Event {
     const owned = try OwnedEvent.create(gpa);
     errdefer OwnedEvent.release(&owned.value);
     const a = owned.allocator();
     const b = &owned.value;
+    const about = idOfMessage(M, answers.message);
+    const answered: Answers = .{
+        .number = answers.number,
+        .message = switch (answers.message) {
+            inline else => |_, tag| @field(MessageKind, @tagName(tag)),
+        },
+        .sender = answers.sender,
+        .has_id = @intFromBool(about != null),
+        .id = about orelse 0,
+    };
     switch (event) {
         .shown => |shown| {
             const stack = try a.alloc(OpenView, shown.stack.len);
@@ -458,37 +487,34 @@ pub fn writeEvent(comptime M: type, gpa: Allocator, event: rt_mod.Runtime(M).Eve
                 .running_len = running.len,
                 .quitting = @intFromBool(shown.quitting),
             };
-            b.event = .{ .type = .shown, .shown = &b.shown };
+            b.event = .{ .type = .shown, .answers = answered, .shown = &b.shown };
         },
         .rejected => |rejected| {
-            const id: ?u64 = switch (rejected.message) {
-                .start => null,
-                .send => |action| if (action) |x| idOf(x) else null,
-                .edit => |form| if (form) |x| idOf(x) else null,
-                .notify => |kind| if (kind) |x| idOf(x) else null,
-                .progress, .resolve, .cancel => |request_id| request_id,
-                .start_task => |task| idOf(task),
-                .post, .post_task, .end_run => |run_id| run_id,
-            };
-            b.rejected = .{
-                .message = switch (rejected.message) {
-                    inline else => |_, tag| @field(MessageKind, @tagName(tag)),
-                },
-                .has_id = @intFromBool(id != null),
-                .id = id orelse 0,
-                .reason = rejected.reason,
-                .detail = try text(a, rejected.detail),
-            };
-            b.event = .{ .type = .rejected, .rejected = &b.rejected };
+            b.rejected = .{ .reason = rejected.reason, .detail = try text(a, rejected.detail) };
+            b.event = .{ .type = .rejected, .answers = answered, .rejected = &b.rejected };
         },
-        .finished => b.event = .{ .type = .finished },
+        .finished => b.event = .{ .type = .finished, .answers = answered },
         .failed => |failed| {
             b.failed = .{ .reason = failed.reason, .cause = try text(a, failed.cause) };
-            b.event = .{ .type = .failed, .failed = &b.failed };
+            b.event = .{ .type = .failed, .answers = answered, .failed = &b.failed };
         },
         .waiting => unreachable,
     }
     return &b.event;
+}
+
+/// What `message` was about, as `Answers.id` holds it: null for a `start`,
+/// and for an id the machine doesn't have.
+fn idOfMessage(comptime M: type, message: rt_mod.Runtime(M).Message) ?u64 {
+    return switch (message) {
+        .start => null,
+        .send => |action| if (action) |x| idOf(x) else null,
+        .edit => |form| if (form) |x| idOf(x) else null,
+        .notify => |kind| if (kind) |x| idOf(x) else null,
+        .progress, .resolve, .cancel => |request_id| request_id,
+        .start_task => |task| idOf(task),
+        .post, .post_task, .end_run => |run_id| run_id,
+    };
 }
 
 /// The progress of an entry of `running`, in `a`: whether there is any, and
@@ -675,7 +701,8 @@ pub fn Abi(comptime Project: type) type {
             c.gpa.destroy(c);
         }
 
-        /// Passes the callbacks and their context, and begins the session.
+        /// Passes the callbacks and their context, and begins the session:
+        /// the number of its message, as a message function returns it.
         /// `on_effect` may be null: a shell effect then fails as `Internal`;
         /// and `on_run`: a run of a source of the shell's then posts nothing.
         /// It sets the flag the message functions read before it queues
@@ -688,22 +715,25 @@ pub fn Abi(comptime Project: type) type {
             on_effect: ?EffectFn,
             on_run: ?RunFn,
             ctx: ?*anyopaque,
-        ) callconv(.c) void {
+        ) callconv(.c) u64 {
             if (!core.started.load(.acquire)) {
                 core.callbacks = .{ .on_event = on_event, .on_effect = on_effect, .on_run = on_run, .ctx = ctx };
                 core.started.store(true, .release);
             }
-            core.host.start();
+            return core.host.start();
         }
 
         // ---- messages: queued for the core thread; they return at once ----
         //
-        // Before `start` each of them returns at once and queues nothing: such
-        // a message is dropped where it is sent.
+        // Each returns the number of its message, which the event that
+        // answers it names in `answers`. Before `start` each of them returns
+        // 0, a number no message gets, and queues nothing: such a message is
+        // dropped where it is sent.
 
-        /// Queues the message `build` makes in the draft's arena. One it
-        /// can't read is queued as refused, as the message `label`.
-        fn queue(core: *Core, label: Rt.Message, build: anytype, args: anytype) void {
+        /// Queues the message `build` makes in the draft's arena, and
+        /// returns its number. One it can't read is queued as refused, as
+        /// the message `label`, with a number of its own.
+        fn queue(core: *Core, label: Rt.Message, build: anytype, args: anytype) u64 {
             const d = core.host.draft();
             var why: []const u8 = "";
             const body = @call(.auto, build, .{ d.arena, &why } ++ args) catch |e| switch (e) {
@@ -714,7 +744,7 @@ pub fn Abi(comptime Project: type) type {
                     .detail = why,
                 } }),
             };
-            d.post(body);
+            return d.post(body);
         }
 
         fn invalid(why: *[]const u8, reason: []const u8) cabi.ReadError {
@@ -725,10 +755,10 @@ pub fn Abi(comptime Project: type) type {
         /// `revision` is that of the `shown` event the user acted on, and
         /// `action` is the id of the action, which says what `payload` points
         /// to: the one payload type of the action.
-        pub fn send(core: *Core, revision: u64, action: u32, payload: Shaped) callconv(.c) void {
-            if (!core.started.load(.acquire)) return;
+        pub fn send(core: *Core, revision: u64, action: u32, payload: Shaped) callconv(.c) u64 {
+            if (!core.started.load(.acquire)) return 0;
             const known: ?M.Action = if (action < count(M.Action)) @fromBackingInt(@intCast(action)) else null;
-            queue(core, .{ .send = known }, sendBody, .{ revision, action, payload });
+            return queue(core, .{ .send = known }, sendBody, .{ revision, action, payload });
         }
 
         fn sendBody(
@@ -762,10 +792,10 @@ pub fn Abi(comptime Project: type) type {
         }
 
         /// `form` is the id of the form. It says what `fields` points to.
-        pub fn edit(core: *Core, revision: u64, form: u32, fields: Shaped) callconv(.c) void {
-            if (!core.started.load(.acquire)) return;
+        pub fn edit(core: *Core, revision: u64, form: u32, fields: Shaped) callconv(.c) u64 {
+            if (!core.started.load(.acquire)) return 0;
             const known: ?M.Form = if (form < count(M.Form)) @fromBackingInt(@intCast(form)) else null;
-            queue(core, .{ .edit = known }, editBody, .{ revision, form, fields });
+            return queue(core, .{ .edit = known }, editBody, .{ revision, form, fields });
         }
 
         fn editBody(
@@ -795,12 +825,13 @@ pub fn Abi(comptime Project: type) type {
             step: u32,
             effect_id: u32,
             outcome: ?*const Outcome,
-        ) callconv(.c) void {
-            if (comptime !has_effects) return;
-            if (!core.started.load(.acquire)) return;
+        ) callconv(.c) u64 {
+            // A machine without effects has no call to resolve: the message is dropped.
+            if (comptime !has_effects) return 0;
+            if (!core.started.load(.acquire)) return 0;
             const d = core.host.draft();
             const reported = outcomeOf(d.arena, effect_id, outcome) catch oom();
-            d.post(.{ .resolve = .{ .id = request_id, .step = step, .outcome = reported } });
+            return d.post(.{ .resolve = .{ .id = request_id, .step = step, .outcome = reported } });
         }
 
         /// Reports progress of the shell effect at `step` of the call
@@ -813,10 +844,10 @@ pub fn Abi(comptime Project: type) type {
         /// (`not_available`) and of a step the call has not reached
         /// (`unknown_request`). Progress for a call that ended, or for a step
         /// it has left, is dropped.
-        pub fn progress(core: *Core, request_id: u64, step: u32, effect_id: u32, data: Shaped) callconv(.c) void {
-            if (comptime !has_effects) return;
-            if (!core.started.load(.acquire)) return;
-            queue(core, .{ .progress = request_id }, progressBody, .{ request_id, step, effect_id, data });
+        pub fn progress(core: *Core, request_id: u64, step: u32, effect_id: u32, data: Shaped) callconv(.c) u64 {
+            if (comptime !has_effects) return 0;
+            if (!core.started.load(.acquire)) return 0;
+            return queue(core, .{ .progress = request_id }, progressBody, .{ request_id, step, effect_id, data });
         }
 
         fn progressBody(
@@ -842,12 +873,12 @@ pub fn Abi(comptime Project: type) type {
         /// none. An unknown `error_id`, an error that carries data, which
         /// `resolve` passes with its outcome, or a cause that can't be read
         /// fails it as `Internal`.
-        pub fn fail(core: *Core, request_id: u64, step: u32, error_id: u32, cause: ?[*:0]const u8) callconv(.c) void {
-            if (comptime !has_effects) return;
-            if (!core.started.load(.acquire)) return;
+        pub fn fail(core: *Core, request_id: u64, step: u32, error_id: u32, cause: ?[*:0]const u8) callconv(.c) u64 {
+            if (comptime !has_effects) return 0;
+            if (!core.started.load(.acquire)) return 0;
             const d = core.host.draft();
             const failure = failureWithout(d.arena, error_id, cause) catch oom();
-            d.post(.{ .resolve = .{ .id = request_id, .step = step, .outcome = failure } });
+            return d.post(.{ .resolve = .{ .id = request_id, .step = step, .outcome = failure } });
         }
 
         fn failureWithout(a: Allocator, error_id: u32, cause: ?[*:0]const u8) Allocator.Error!Rt.Outcome {
@@ -900,17 +931,17 @@ pub fn Abi(comptime Project: type) type {
             return .{ .name = name, .cause = cause };
         }
 
-        pub fn cancel(core: *Core, request_id: u64) callconv(.c) void {
-            if (!core.started.load(.acquire)) return;
-            core.host.cancel(request_id);
+        pub fn cancel(core: *Core, request_id: u64) callconv(.c) u64 {
+            if (!core.started.load(.acquire)) return 0;
+            return core.host.cancel(request_id);
         }
 
         /// `kind` is the id of the notification kind. It says what `data` points to.
-        pub fn notify(core: *Core, kind: u32, data: Shaped) callconv(.c) void {
-            if (!core.started.load(.acquire)) return;
+        pub fn notify(core: *Core, kind: u32, data: Shaped) callconv(.c) u64 {
+            if (!core.started.load(.acquire)) return 0;
             const known: ?M.NotificationKind =
                 if (kind < count(M.NotificationKind)) @fromBackingInt(@intCast(kind)) else null;
-            queue(core, .{ .notify = known }, notifyBody, .{ kind, data });
+            return queue(core, .{ .notify = known }, notifyBody, .{ kind, data });
         }
 
         fn notifyBody(a: Allocator, why: *[]const u8, kind_id: u32, data: Shaped) cabi.ReadError!H.Message.Body {
@@ -924,9 +955,9 @@ pub fn Abi(comptime Project: type) type {
         /// `kind` is the id of the notification kind, one the source names,
         /// and says what `data` points to. One for a run that is off is
         /// dropped.
-        pub fn post(core: *Core, run_id: u64, kind: u32, data: Shaped) callconv(.c) void {
-            if (!core.started.load(.acquire)) return;
-            queue(core, .{ .post = run_id }, postBody, .{ run_id, kind, data });
+        pub fn post(core: *Core, run_id: u64, kind: u32, data: Shaped) callconv(.c) u64 {
+            if (!core.started.load(.acquire)) return 0;
+            return queue(core, .{ .post = run_id }, postBody, .{ run_id, kind, data });
         }
 
         fn postBody(
@@ -948,9 +979,9 @@ pub fn Abi(comptime Project: type) type {
 
         /// Starts the task `task`, one its source names, for the shell's run
         /// `run_id` of a source. Nothing is heard of a task that can't start now.
-        pub fn post_task(core: *Core, run_id: u64, task: u32) callconv(.c) void {
-            if (!core.started.load(.acquire)) return;
-            queue(core, .{ .post_task = run_id }, postTaskBody, .{ run_id, task });
+        pub fn post_task(core: *Core, run_id: u64, task: u32) callconv(.c) u64 {
+            if (!core.started.load(.acquire)) return 0;
+            return queue(core, .{ .post_task = run_id }, postTaskBody, .{ run_id, task });
         }
 
         fn postTaskBody(_: Allocator, why: *[]const u8, run_id: u64, task_id: u32) cabi.ReadError!H.Message.Body {
@@ -961,15 +992,15 @@ pub fn Abi(comptime Project: type) type {
         /// The shell's run `run_id` of a source ended by itself, with
         /// `error`, NULL for none. An error the core can't read ends it with
         /// `Internal`.
-        pub fn end_run(core: *Core, run_id: u64, err: ?*const OpError) callconv(.c) void {
-            if (!core.started.load(.acquire)) return;
+        pub fn end_run(core: *Core, run_id: u64, err: ?*const OpError) callconv(.c) u64 {
+            if (!core.started.load(.acquire)) return 0;
             const d = core.host.draft();
             var why: []const u8 = "";
             const ended: ?Rt.OpError = if (err) |e| failureOf(d.arena, e, &why) catch |x| switch (x) {
                 error.OutOfMemory => oom(),
                 error.Invalid => .{ .name = .Internal, .cause = why },
             } else null;
-            d.post(.{ .end_run = .{ .run = run_id, .@"error" = ended } });
+            return d.post(.{ .end_run = .{ .run = run_id, .@"error" = ended } });
         }
 
         // ---- queries: answered by the core thread; not from inside a callback ----
@@ -1061,21 +1092,24 @@ pub fn Abi(comptime Project: type) type {
 
         // ---- callbacks, on the core thread ----
 
-        fn onEvent(ctx: ?*anyopaque, event: Rt.Event) void {
+        fn onEvent(ctx: ?*anyopaque, event: Rt.Event, answers: H.Answers) void {
             const core: *Core = @ptrCast(@alignCast(ctx.?));
             if (!core.started.load(.acquire)) return;
             const cb = core.callbacks;
-            cb.on_event(cb.ctx, writeEvent(M, core.gpa, event) catch oom());
+            cb.on_event(cb.ctx, writeEvent(M, core.gpa, event, answers) catch oom());
         }
 
         fn onEffect(ctx: ?*anyopaque, request: *const Rt.Request) void {
             if (comptime !has_effects) unreachable;
             const core: *Core = @ptrCast(@alignCast(ctx.?));
             const on_effect = if (core.started.load(.acquire)) core.callbacks.on_effect else null;
-            const run = on_effect orelse return core.host.resolve(request.call.id, request.step, .{ .failure = .{
-                .name = .Internal,
-                .cause = "no executor and no shell runs this effect",
-            } });
+            const run = on_effect orelse {
+                _ = core.host.resolve(request.call.id, request.step, .{ .failure = .{
+                    .name = .Internal,
+                    .cause = "no executor and no shell runs this effect",
+                } });
+                return;
+            };
             run(core.callbacks.ctx, writeEffect(core.gpa, request) catch oom());
         }
 

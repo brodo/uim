@@ -179,7 +179,7 @@ const Watch = struct {
     /// Set once the time, a beat and a task came.
     all: Io.Event = .unset,
 
-    fn onEvent(ctx: ?*anyopaque, event: Rt.Event) void {
+    fn onEvent(ctx: ?*anyopaque, event: Rt.Event, _: Host.Answers) void {
         const w: *Watch = @ptrCast(@alignCast(ctx.?));
         const model = modelOf(event) catch return;
         w.mutex.lockUncancelable(w.io);
@@ -218,7 +218,7 @@ test "an interval posts the time it reads from the clock of the host's Io as it 
         .ctx = &watch,
         .onEvent = Watch.onEvent,
     });
-    host.start();
+    _ = host.start();
     try watch.all.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } });
     host.destroy();
     const after = Io.Clock.real.now(io).toMilliseconds();
@@ -242,7 +242,7 @@ test "an interval at once posts as its run is turned on, for a kind and a task; 
             .ctx = &watch,
             .onEvent = Watch.onEvent,
         });
-        host.start();
+        _ = host.start();
         // An hour has not passed: each came at once.
         try watch.all.waitTimeout(io, timeout);
         host.destroy();
@@ -262,7 +262,7 @@ test "an interval at once posts as its run is turned on, for a kind and a task; 
             .ctx = &watch,
             .onEvent = Watch.onEvent,
         });
-        host.start();
+        _ = host.start();
         try io.sleep(.fromMilliseconds(50), .awake);
         // Destroying the host turns every run off: none waits the hour.
         host.destroy();
@@ -275,7 +275,7 @@ const FixedClock = struct {
     at: i64,
 
     pub fn run(c: *FixedClock, run_of: *Host.Run, _: uim.Every) !void {
-        run_of.post(.tick, .{ .milliseconds = c.at });
+        _ = run_of.post(.tick, .{ .milliseconds = c.at });
         while (true) run_of.sleep(.fromSeconds(3600)) catch return;
     }
 };
@@ -297,7 +297,7 @@ test "a host test that needs a time of its own routes the source to a runner of 
         .ctx = &watch,
         .onEvent = Watch.onEvent,
     });
-    host.start();
+    _ = host.start();
     try watch.all.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } });
     host.destroy();
     try expectEqual(1_767_225_600_000, watch.seen()[0]);

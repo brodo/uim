@@ -1,6 +1,8 @@
 //! The host: drives a `Runtime(M)` from one core thread. Messages from any
-//! thread are queued in a mailbox and handled in arrival order. Events are
-//! pushed to a callback on the core thread; each effect a call asks for goes
+//! thread are queued in a mailbox and handled in arrival order, each with
+//! the number the mailbox gave it, which the function that queued it
+//! returns. Events are pushed to a callback on the core thread, each with
+//! the message it answers (`Answers`); each effect a call asks for goes
 //! to the executor of that effect on the threads of an `Io`, or to the shell.
 //! Each run of a source the runtime turns on goes to the runner of its
 //! source, on a thread of its own until it is off, or to the shell: `every`
@@ -35,7 +37,10 @@ const check = @import("check.zig");
 const must = @import("must.zig").must;
 
 /// Messages in arrival order. Queuing never fails and never waits for the
-/// core thread.
+/// core thread. Each message is numbered as it is queued, under the lock:
+/// 1 for the first, one more for each after it, so the numbers are in the
+/// order the core thread handles the messages, whichever thread queued
+/// each. A query and the host's stop are not messages, and take none.
 fn Mailbox(comptime Message: type) type {
     return struct {
         const Self = @This();
@@ -44,14 +49,22 @@ fn Mailbox(comptime Message: type) type {
         filled: Io.Condition = .init,
         head: ?*Message = null,
         tail: ?*Message = null,
+        /// The number of the last message queued.
+        numbered: u64 = 0,
 
-        fn push(mb: *Self, io: Io, msg: *Message) void {
+        /// Queues `msg`, and returns its number: 0 for a query and the stop.
+        fn push(mb: *Self, io: Io, msg: *Message) u64 {
             msg.next = null;
             mb.mutex.lockUncancelable(io);
+            // Read under the lock: once it is queued, the core thread may handle and free the message.
+            const number: u64 = if (msg.takesNumber()) mb.numbered + 1 else 0;
+            if (number != 0) mb.numbered = number;
+            msg.number = number;
             if (mb.tail) |t| t.next = msg else mb.head = msg;
             mb.tail = msg;
             mb.mutex.unlock(io);
             mb.filled.signal(io);
+            return number;
         }
 
         /// Waits for a message.
@@ -91,6 +104,11 @@ pub const Every = struct {};
 /// What `every`'s runner points to: it holds nothing.
 var every_state: u8 = 0;
 
+/// Who sent a message: the shell, an executor (the outcome and the progress
+/// of a job, and an effect the host fails itself), or a runner (what a run
+/// posts, and a runner that returned).
+pub const Sender = enum(u32) { shell = 0, executor = 1, runner = 2 };
+
 /// The host of the compiled machine `M`.
 pub fn Host(comptime M: type) type {
     return struct {
@@ -101,6 +119,18 @@ pub fn Host(comptime M: type) type {
         pub const Request = Rt.Request;
         pub const Outcome = Rt.Outcome;
         pub const OpError = Rt.OpError;
+
+        /// The message an event answers: its `number`, as the function
+        /// that queued it returned it; `message`, which function sent it
+        /// and what it was about, as a refusal names it; and who sent it.
+        /// `message` is `progress` for a job's progress, `resolve` for its
+        /// outcome, `post` and `post_task` for what a run posted, and
+        /// `end_run` for a runner that returned.
+        pub const Answers = struct {
+            number: u64,
+            message: Rt.Message,
+            sender: Sender,
+        };
 
         /// A machine without operations has no value of `M.Operation`, and
         /// so no call, no outcome and no message about one.
@@ -222,7 +252,8 @@ pub fn Host(comptime M: type) type {
             fn reportProgress(ptr: ?*anyopaque, job: *Job, data: M.Progress) void {
                 const host: *Self = @ptrCast(@alignCast(ptr.?));
                 const d = host.draft();
-                d.post(.{ .job_progress = .{ .id = job.id, .step = job.step, .data = typed.clone(d.arena, data) } });
+                const copy = typed.clone(d.arena, data);
+                _ = d.post(.{ .job_progress = .{ .id = job.id, .step = job.step, .data = copy } });
             }
         };
 
@@ -251,17 +282,17 @@ pub fn Host(comptime M: type) type {
             }
 
             /// On the thread of the runner.
-            fn reportPost(ptr: ?*anyopaque, run: *Run, posted: Run.Posted) void {
+            fn reportPost(ptr: ?*anyopaque, run: *Run, posted: Run.Posted) u64 {
                 const host: *Self = @ptrCast(@alignCast(ptr.?));
                 const d = host.draft();
-                switch (posted) {
+                return switch (posted) {
                     .notification => |n| d.post(.{ .post = .{
                         .run = run.id,
                         .notification = typed.clone(d.arena, n),
                         .by_shell = false,
                     } }),
                     .task => |task| d.post(.{ .post_task = .{ .run = run.id, .task = task, .by_shell = false } }),
-                }
+                };
             }
         };
 
@@ -473,10 +504,11 @@ pub fn Host(comptime M: type) type {
             /// The error `fail` ended the run with.
             failure: ?OpError = null,
 
-            /// Takes what a run posts, on the thread of its runner.
+            /// Takes what a run posts, on the thread of its runner, and
+            /// returns the number of its message.
             pub const Poster = struct {
                 ptr: ?*anyopaque,
-                post: *const fn (ptr: ?*anyopaque, run: *Run, posted: Posted) void,
+                post: *const fn (ptr: ?*anyopaque, run: *Run, posted: Posted) u64,
             };
 
             /// What a run posts: a notification, or a task to start.
@@ -490,25 +522,28 @@ pub fn Host(comptime M: type) type {
                 return run.off.isSet();
             }
 
-            /// Posts a notification of `kind`, one its source names, with its data.
-            pub fn post(run: *Run, comptime kind: M.NotificationKind, data: M.NotificationOf(kind)) void {
-                run.postAny(@unionInit(M.Notification, @tagName(kind), data));
+            /// Posts a notification of `kind`, one its source names, with
+            /// its data, and returns the number of its message.
+            pub fn post(run: *Run, comptime kind: M.NotificationKind, data: M.NotificationOf(kind)) u64 {
+                return run.postAny(@unionInit(M.Notification, @tagName(kind), data));
             }
 
             /// Posts a notification: the case of a kind its source names.
-            /// Nothing is posted once the run is off.
-            pub fn postAny(run: *Run, notification: M.Notification) void {
-                if (run.isOff()) return;
-                run.poster.post(run.poster.ptr, run, .{ .notification = notification });
+            /// Nothing is posted once the run is off: then 0, a number no
+            /// message gets.
+            pub fn postAny(run: *Run, notification: M.Notification) u64 {
+                if (run.isOff()) return 0;
+                return run.poster.post(run.poster.ptr, run, .{ .notification = notification });
             }
 
-            /// Starts `task`, one its source names. A task that can't start
-            /// now doesn't, and one that runs once more, started while it
-            /// runs, starts again once its call ends: the run hears nothing
-            /// of which. Nothing is started once the run is off.
-            pub fn start(run: *Run, task: M.Task) void {
-                if (run.isOff()) return;
-                run.poster.post(run.poster.ptr, run, .{ .task = task });
+            /// Starts `task`, one its source names, and returns the number
+            /// of its message. A task that can't start now doesn't, and one
+            /// that runs once more, started while it runs, starts again once
+            /// its call ends: no event says which. Nothing is started once
+            /// the run is off: then 0.
+            pub fn start(run: *Run, task: M.Task) u64 {
+                if (run.isOff()) return 0;
+                return run.poster.post(run.poster.ptr, run, .{ .task = task });
             }
 
             /// Waits for `duration`, or until the run is off: then `error.Off`.
@@ -606,9 +641,9 @@ pub fn Host(comptime M: type) type {
                         const kind = @field(M.NotificationKind, @tagName(s.posts[0]));
                         const T = M.NotificationOf(kind);
                         if (comptime T == def.Instant) {
-                            r.post(kind, .{ .milliseconds = Io.Clock.real.now(r.io).toMilliseconds() });
-                        } else r.post(kind, typed.blank(T));
-                    } else r.start(@field(M.Task, @tagName(s.starts[0])));
+                            _ = r.post(kind, .{ .milliseconds = Io.Clock.real.now(r.io).toMilliseconds() });
+                        } else _ = r.post(kind, typed.blank(T));
+                    } else _ = r.start(@field(M.Task, @tagName(s.starts[0])));
                 }
                 fn off(_: *anyopaque, _: *Run) void {}
                 const vtable: Runner.VTable = .{ .run = run, .off = off };
@@ -623,9 +658,12 @@ pub fn Host(comptime M: type) type {
             /// Passed to the callbacks.
             ctx: ?*anyopaque = null,
             /// Called on the core thread with `shown`, `rejected`, `finished`
-            /// and `failed` events, never with `waiting`. A `rejected` event
-            /// is the runtime's, passed on as it is.
-            onEvent: *const fn (ctx: ?*anyopaque, event: Event) void,
+            /// and `failed` events, never with `waiting`, each with the
+            /// message it answers. A `rejected` event is the runtime's,
+            /// passed on as it is. A message leads to one event or none: an
+            /// event that answers a later number tells that a message before
+            /// it was handled with none.
+            onEvent: *const fn (ctx: ?*anyopaque, event: Event, answers: Answers) void,
             /// Called on the core thread with a call that asks for an effect
             /// of the shell's: its `effect`, at its `step`. The shell reports
             /// back with `resolve`, under the id of the call and that step.
@@ -642,9 +680,45 @@ pub fn Host(comptime M: type) type {
         pub const Message = struct {
             next: ?*Message = null,
             body: Body,
+            /// Given by the mailbox as it queues the message; 0 for a query and the stop.
+            number: u64 = 0,
             /// Owns the message and what its body points to. Null for a
             /// message that is part of something else.
             arena: ?ArenaAllocator = null,
+
+            /// Is it numbered as it is queued? A query and the stop are not messages.
+            fn takesNumber(msg: *const Message) bool {
+                return switch (msg.body) {
+                    .slice, .stop => false,
+                    else => true,
+                };
+            }
+
+            /// What an event of the message says it answers.
+            fn answers(msg: *const Message) Answers {
+                const about: struct { Rt.Message, Sender } = switch (msg.body) {
+                    .start => .{ .start, .shell },
+                    .send => |s| .{ .{ .send = s.action }, .shell },
+                    .edit => |e| .{ .{ .edit = std.meta.activeTag(e.fields) }, .shell },
+                    .resolve => |r| if (comptime has_operations) .{ .{ .resolve = r.id }, .shell } else unreachable,
+                    .progress => |p| if (comptime has_operations) .{ .{ .progress = p.id }, .shell } else unreachable,
+                    .job_progress => |p| if (comptime has_operations)
+                        .{ .{ .progress = p.id }, .executor }
+                    else
+                        unreachable,
+                    .cancel => |id| .{ .{ .cancel = id }, .shell },
+                    .notify => |n| .{ .{ .notify = std.meta.activeTag(n) }, .shell },
+                    .start_task => |task| .{ .{ .start_task = task }, .shell },
+                    .post => |p| .{ .{ .post = p.run }, if (p.by_shell) .shell else .runner },
+                    .post_task => |p| .{ .{ .post_task = p.run }, if (p.by_shell) .shell else .runner },
+                    .end_run => |e| .{ .{ .end_run = e.run }, .shell },
+                    .run_done => |work| .{ .{ .end_run = work.run.id }, .runner },
+                    .refuse => |r| .{ r.message, .shell },
+                    .done => |work| .{ .{ .resolve = work.job.id }, .executor },
+                    .slice, .stop => unreachable,
+                };
+                return .{ .number = msg.number, .message = about[0], .sender = about[1] };
+            }
 
             /// What a message says. What it points to is in the message's arena.
             pub const Body = union(enum) {
@@ -716,7 +790,7 @@ pub fn Host(comptime M: type) type {
         }
 
         fn shutDown(host: *Self) void {
-            host.mailbox.push(host.io, &host.stop);
+            _ = host.mailbox.push(host.io, &host.stop);
             host.core.await(host.io);
             if (has_effects) for (host.jobs.values()) |work| work.cancel();
             for (host.runs.values()) |work| work.turnOff();
@@ -742,10 +816,10 @@ pub fn Host(comptime M: type) type {
             message: *Message,
             arena: Allocator,
 
-            /// Queues the message.
-            pub fn post(d: Draft, body: Message.Body) void {
+            /// Queues the message, and returns its number.
+            pub fn post(d: Draft, body: Message.Body) u64 {
                 d.message.body = body;
-                d.host.mailbox.push(d.host.io, d.message);
+                return d.host.mailbox.push(d.host.io, d.message);
             }
 
             pub fn discard(d: Draft) void {
@@ -759,23 +833,26 @@ pub fn Host(comptime M: type) type {
             return .{ .host = host, .message = msg, .arena = msg.arena.?.allocator() };
         }
 
+        // Each function queues one message and returns its number, which the
+        // event that answers it names (`Answers`). It returns at once.
+
         /// Begins the session.
-        pub fn start(host: *Self) void {
-            host.draft().post(.start);
+        pub fn start(host: *Self) u64 {
+            return host.draft().post(.start);
         }
 
         /// Delivers a user action with the payload of its type, `{}` for an
         /// action without one (`M.PayloadOf(action)`). `revision` is that of
         /// the `shown` event the user acted on.
-        pub fn send(host: *Self, comptime action: M.Action, payload: M.PayloadOf(action), revision: ?u64) void {
-            host.sendAny(action, M.payloadOf(action, payload), revision);
+        pub fn send(host: *Self, comptime action: M.Action, payload: M.PayloadOf(action), revision: ?u64) u64 {
+            return host.sendAny(action, M.payloadOf(action, payload), revision);
         }
 
         /// Delivers a user action that arrives at run time: `payload` is any
         /// case of `M.Payload`, and the runtime rejects one of the wrong type.
-        pub fn sendAny(host: *Self, action: M.Action, payload: M.Payload, revision: ?u64) void {
+        pub fn sendAny(host: *Self, action: M.Action, payload: M.Payload, revision: ?u64) u64 {
             const d = host.draft();
-            d.post(.{ .send = .{
+            return d.post(.{ .send = .{
                 .action = action,
                 .payload = typed.clone(d.arena, payload),
                 .revision = revision,
@@ -783,64 +860,65 @@ pub fn Host(comptime M: type) type {
         }
 
         /// Reports edited form fields.
-        pub fn edit(host: *Self, fields: M.Fields, revision: ?u64) void {
+        pub fn edit(host: *Self, fields: M.Fields, revision: ?u64) u64 {
             const d = host.draft();
-            d.post(.{ .edit = .{ .fields = typed.clone(d.arena, fields), .revision = revision } });
+            return d.post(.{ .edit = .{ .fields = typed.clone(d.arena, fields), .revision = revision } });
         }
 
         /// Reports the outcome of the shell effect at `step` of the call
         /// `request_id`, the step `onEffect` was handed: a result of the case
         /// of the effect, or an error. One for a step the call has left is
         /// dropped, as one for a call that ended is.
-        pub fn resolve(host: *Self, request_id: u64, step: u32, outcome: Outcome) void {
+        pub fn resolve(host: *Self, request_id: u64, step: u32, outcome: Outcome) u64 {
             const d = host.draft();
-            d.post(.{ .resolve = .{ .id = request_id, .step = step, .outcome = typed.clone(d.arena, outcome) } });
+            const copy = typed.clone(d.arena, outcome);
+            return d.post(.{ .resolve = .{ .id = request_id, .step = step, .outcome = copy } });
         }
 
         /// Reports progress of the shell effect at `step` of the call
         /// `request_id`: the case of the effect. One for a step the call has
         /// left is dropped. An executor reports its own through its job.
-        pub fn progress(host: *Self, request_id: u64, step: u32, data: M.Progress) void {
+        pub fn progress(host: *Self, request_id: u64, step: u32, data: M.Progress) u64 {
             const d = host.draft();
-            d.post(.{ .progress = .{ .id = request_id, .step = step, .data = typed.clone(d.arena, data) } });
+            return d.post(.{ .progress = .{ .id = request_id, .step = step, .data = typed.clone(d.arena, data) } });
         }
 
         /// Asks to cancel a call in flight. The executor of its effect is told.
-        pub fn cancel(host: *Self, request_id: u64) void {
-            host.draft().post(.{ .cancel = request_id });
+        pub fn cancel(host: *Self, request_id: u64) u64 {
+            return host.draft().post(.{ .cancel = request_id });
         }
 
         /// Reports a change from outside, such as a file watcher.
-        pub fn notify(host: *Self, notification: M.Notification) void {
+        pub fn notify(host: *Self, notification: M.Notification) u64 {
             const d = host.draft();
-            d.post(.{ .notify = typed.clone(d.arena, notification) });
+            return d.post(.{ .notify = typed.clone(d.arena, notification) });
         }
 
         /// Starts a background task that no source starts. Nothing is
         /// reported if it can't start now.
-        pub fn startTask(host: *Self, task: M.Task) void {
-            host.draft().post(.{ .start_task = task });
+        pub fn startTask(host: *Self, task: M.Task) u64 {
+            return host.draft().post(.{ .start_task = task });
         }
 
         /// Posts a notification for the shell's run `run_id` of a source: a
         /// kind its source names. One for a run that is off is dropped.
-        pub fn post(host: *Self, run_id: u64, notification: M.Notification) void {
+        pub fn post(host: *Self, run_id: u64, notification: M.Notification) u64 {
             const d = host.draft();
             const copy = typed.clone(d.arena, notification);
-            d.post(.{ .post = .{ .run = run_id, .notification = copy, .by_shell = true } });
+            return d.post(.{ .post = .{ .run = run_id, .notification = copy, .by_shell = true } });
         }
 
         /// Starts a task for the shell's run `run_id` of a source: one its
         /// source names. Nothing is reported if it can't start now.
-        pub fn postTask(host: *Self, run_id: u64, task: M.Task) void {
-            host.draft().post(.{ .post_task = .{ .run = run_id, .task = task, .by_shell = true } });
+        pub fn postTask(host: *Self, run_id: u64, task: M.Task) u64 {
+            return host.draft().post(.{ .post_task = .{ .run = run_id, .task = task, .by_shell = true } });
         }
 
         /// The shell's run `run_id` of a source ended by itself, with the
         /// error it ended with or null.
-        pub fn endRun(host: *Self, run_id: u64, err: ?OpError) void {
+        pub fn endRun(host: *Self, run_id: u64, err: ?OpError) u64 {
             const d = host.draft();
-            d.post(.{ .end_run = .{ .run = run_id, .@"error" = typed.clone(d.arena, err) } });
+            return d.post(.{ .end_run = .{ .run = run_id, .@"error" = typed.clone(d.arena, err) } });
         }
 
         // ---- queries; they wait for the core thread ----
@@ -876,7 +954,7 @@ pub fn Host(comptime M: type) type {
                 .message = .{ .body = undefined },
             };
             query.message.body = .{ .slice = &query };
-            host.mailbox.push(host.io, &query.message);
+            _ = host.mailbox.push(host.io, &query.message);
             query.done.waitUncancelable(host.io);
             return query.result;
         }
@@ -902,61 +980,61 @@ pub fn Host(comptime M: type) type {
             const rt = host.runtime;
             switch (msg.body) {
                 .stop => return,
-                .start => host.emit(rt.start()),
-                .refuse => |r| host.emit(rt.refuse(r)),
-                .send => |s| host.emit(rt.sendAny(s.action, s.payload, s.revision)),
-                .edit => |e| host.emit(rt.edit(e.fields, e.revision)),
-                .notify => |n| host.emit(rt.notify(n)),
+                .start => host.emit(msg, rt.start()),
+                .refuse => |r| host.emit(msg, rt.refuse(r)),
+                .send => |s| host.emit(msg, rt.sendAny(s.action, s.payload, s.revision)),
+                .edit => |e| host.emit(msg, rt.edit(e.fields, e.revision)),
+                .notify => |n| host.emit(msg, rt.notify(n)),
                 // A message about a call that ended or was replaced, or about a step the call has left
                 // (`dropped`), is an ordinary race, and dropped.
                 .progress => |p| {
                     if (comptime !has_operations) unreachable;
                     if (gone(rt, p.id)) return;
-                    if (host.jobs.contains(p.id)) return host.notTheShells(.{ .progress = p.id });
-                    host.emit(rt.progress(p.id, p.step, p.data));
+                    if (host.jobs.contains(p.id)) return host.notTheShells(msg);
+                    host.emit(msg, rt.progress(p.id, p.step, p.data));
                 },
                 .job_progress => |p| {
                     if (comptime !has_operations) unreachable;
                     if (gone(rt, p.id)) return;
-                    host.emit(rt.progress(p.id, p.step, p.data));
+                    host.emit(msg, rt.progress(p.id, p.step, p.data));
                 },
                 .resolve => |r| {
                     if (comptime !has_operations) unreachable;
                     if (rt.isLate(r.id)) return;
-                    if (host.jobs.contains(r.id)) return host.notTheShells(.{ .resolve = r.id });
-                    host.emit(rt.resolve(r.id, r.step, r.outcome));
+                    if (host.jobs.contains(r.id)) return host.notTheShells(msg);
+                    host.emit(msg, rt.resolve(r.id, r.step, r.outcome));
                 },
                 .cancel => |id| {
                     if (gone(rt, id)) return;
                     const event = rt.cancel(id);
                     if (event == .shown) if (host.jobs.get(id)) |work| work.cancel();
-                    host.emit(event);
+                    host.emit(msg, event);
                 },
-                .start_task => |task| host.emit(rt.startTask(task)),
+                .start_task => |task| host.emit(msg, rt.startTask(task)),
                 .post => |p| {
-                    if (p.by_shell and host.runs.contains(p.run)) return host.notTheShells(.{ .post = p.run });
-                    host.emit(rt.post(p.run, p.notification));
+                    if (p.by_shell and host.runs.contains(p.run)) return host.notTheShells(msg);
+                    host.emit(msg, rt.post(p.run, p.notification));
                 },
                 .post_task => |p| {
-                    if (p.by_shell and host.runs.contains(p.run)) return host.notTheShells(.{ .post_task = p.run });
-                    host.emit(rt.postTask(p.run, p.task));
+                    if (p.by_shell and host.runs.contains(p.run)) return host.notTheShells(msg);
+                    host.emit(msg, rt.postTask(p.run, p.task));
                 },
                 .end_run => |e| {
-                    if (host.runs.contains(e.run)) return host.notTheShells(.{ .end_run = e.run });
-                    host.emit(rt.endRun(e.run, e.@"error"));
+                    if (host.runs.contains(e.run)) return host.notTheShells(msg);
+                    host.emit(msg, rt.endRun(e.run, e.@"error"));
                 },
                 .run_done => |work| {
                     _ = host.runs.swapRemove(work.run.id);
                     defer host.freeRunWork(work);
                     // A run the host turned off is off in the runtime already.
-                    if (!work.turned_off.load(.acquire)) host.emit(rt.endRun(work.run.id, work.ended));
+                    if (!work.turned_off.load(.acquire)) host.emit(msg, rt.endRun(work.run.id, work.ended));
                 },
                 .done => |work| {
                     if (comptime !has_effects) unreachable;
                     // The call's next effect may be its job before this one is freed.
                     if (host.jobs.get(work.job.id) == work) _ = host.jobs.swapRemove(work.job.id);
                     defer host.freeWork(work);
-                    if (rt.awaits(work.job.id)) host.emit(rt.resolve(work.job.id, work.job.step, work.outcome));
+                    if (rt.awaits(work.job.id)) host.emit(msg, rt.resolve(work.job.id, work.job.step, work.outcome));
                 },
                 .slice => |q| {
                     defer q.done.set(host.io);
@@ -972,15 +1050,16 @@ pub fn Host(comptime M: type) type {
 
         /// Refuses a shell's message about a call whose effect an executor
         /// runs, or about a run a runner runs.
-        fn notTheShells(host: *Self, message: Rt.Message) void {
+        fn notTheShells(host: *Self, msg: *const Message) void {
+            const answers = msg.answers();
             host.options.onEvent(host.options.ctx, .{ .rejected = .{
-                .message = message,
+                .message = answers.message,
                 .reason = .not_available,
-                .detail = switch (message) {
+                .detail = switch (answers.message) {
                     .post, .post_task, .end_run => "a runner of the core runs this run",
                     else => "an executor runs the effect of this call",
                 },
-            } });
+            } }, answers);
         }
 
         /// Is the id that of a call that ended, or that a newer one replaced?
@@ -990,12 +1069,13 @@ pub fn Host(comptime M: type) type {
         }
 
         /// Runs the effects the message asked for, turns the runs of the
-        /// sources on and off as it left them, and pushes its event.
-        fn emit(host: *Self, event: Event) void {
+        /// sources on and off as it left them, and pushes its event, which
+        /// answers `msg`.
+        fn emit(host: *Self, msg: *const Message, event: Event) void {
             for (host.runtime.takeStarted()) |request| host.dispatch(request);
             for (host.runtime.takeSources()) |switched| host.switchRun(switched);
             // With no view open yet, there is nothing to show while the machine waits.
-            if (event != .waiting and !dropped(event)) host.options.onEvent(host.options.ctx, event);
+            if (event != .waiting and !dropped(event)) host.options.onEvent(host.options.ctx, event, msg.answers());
         }
 
         /// Is `event` one the shell doesn't hear of? A message of a run that
@@ -1059,7 +1139,7 @@ pub fn Host(comptime M: type) type {
             must(host.runs.put(host.gpa, r.id, work));
             host.group.concurrent(host.io, runSource, .{work}) catch {
                 work.ended = .{ .name = .Internal, .cause = "no thread to run the source on" };
-                host.mailbox.push(host.io, &work.done);
+                _ = host.mailbox.push(host.io, &work.done);
             };
         }
 
@@ -1067,7 +1147,7 @@ pub fn Host(comptime M: type) type {
         fn runSource(work: *RunWork) void {
             work.ended = work.runner.vtable.run(work.runner.ptr, &work.run);
             // The core thread may free the run as soon as it is queued.
-            work.host.mailbox.push(work.run.io, &work.done);
+            _ = work.host.mailbox.push(work.run.io, &work.done);
         }
 
         fn freeRunWork(host: *Self, work: *RunWork) void {
@@ -1099,7 +1179,7 @@ pub fn Host(comptime M: type) type {
             if (host.runtime.isCancelling(request.call.id)) work.job.cancelled.store(true, .release);
             host.group.concurrent(host.io, runWork, .{work}) catch {
                 work.outcome = .{ .failure = .{ .name = .Internal, .cause = "no thread to run the executor on" } };
-                host.mailbox.push(host.io, &work.done);
+                _ = host.mailbox.push(host.io, &work.done);
             };
         }
 
@@ -1107,14 +1187,14 @@ pub fn Host(comptime M: type) type {
         fn failLater(host: *Self, request: *const Request, cause: []const u8) void {
             const work = host.newWork(request, null);
             work.outcome = .{ .failure = .{ .name = .Internal, .cause = cause } };
-            host.mailbox.push(host.io, &work.done);
+            _ = host.mailbox.push(host.io, &work.done);
         }
 
         /// On a worker thread.
         fn runWork(work: *Work) void {
             work.outcome = work.executor.?.run(&work.job);
             // The core thread may free the work as soon as it is queued.
-            work.host.mailbox.push(work.job.io, &work.done);
+            _ = work.host.mailbox.push(work.job.io, &work.done);
         }
 
         /// The job copies the request of the effect and the subject of the

@@ -219,7 +219,9 @@ fn measure(io: Io, gpa: Allocator, entries: []const Entry, window: ?usize, under
         std.debug.assert(event.shown.stack.len == stack);
 
         const c_began = Io.Timestamp.now(io, .awake);
-        const c_event = uim.abi.writeEvent(M, abi_gpa.allocator(), event) catch @panic("out of memory");
+        // The host would number the notification after the start, one per message.
+        const answers: uim.Host(M).Answers = .{ .number = i + 2, .message = .{ .notify = .changed }, .sender = .shell };
+        const c_event = uim.abi.writeEvent(M, abi_gpa.allocator(), event, answers) catch @panic("out of memory");
         uim.abi.releaseEvent(c_event);
         abi_ns += c_began.durationTo(Io.Timestamp.now(io, .awake)).nanoseconds;
 

@@ -527,15 +527,15 @@ test "a log records what a host hands its runtime, a line as each message is don
     defer recorded.destroy();
     const Host = uim.Host(Busy.M);
     const host = try Host.create(gpa, std.testing.io, original.runtime, .{ .onEvent = struct {
-        fn onEvent(_: ?*anyopaque, _: Busy.Rt.Event) void {}
+        fn onEvent(_: ?*anyopaque, _: Busy.Rt.Event, _: Host.Answers) void {}
     }.onEvent });
-    host.start();
-    host.send(.open, {}, null);
+    _ = host.start();
+    _ = host.send(.open, {}, null);
     // A shell effect without a shell: the host fails it as `Internal`.
-    host.send(.run, {}, null);
-    host.send(.close, {}, null);
-    host.send(.flip, {}, null);
-    host.notify(.{ .watcher = .{} });
+    _ = host.send(.run, {}, null);
+    _ = host.send(.close, {}, null);
+    _ = host.send(.flip, {}, null);
+    _ = host.notify(.{ .watcher = .{} });
     // Handles what is queued, then stops the core thread.
     host.destroy();
     original.runtime.recorder = null;

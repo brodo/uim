@@ -289,7 +289,7 @@ test "a host tells every job to stop at a quit, shows each end, and finishes aft
         seen: [32]u8 = undefined,
         count: usize = 0,
 
-        fn onEvent(ctx: ?*anyopaque, event: Rt.Event) void {
+        fn onEvent(ctx: ?*anyopaque, event: Rt.Event, _: Host.Answers) void {
             const e: *@This() = @ptrCast(@alignCast(ctx.?));
             e.mutex.lockUncancelable(io);
             defer e.mutex.unlock(io);
@@ -324,10 +324,10 @@ test "a host tells every job to stop at a quit, shows each end, and finishes aft
     const routes = Host.routesOf(&.{ .Read, .Write }, &x);
     const host = try Host.create(gpa, io, c.runtime, .{ .routes = &routes, .ctx = &events, .onEvent = Events.onEvent });
     defer host.destroy();
-    host.start();
-    host.send(.write, {}, null);
-    host.send(.load, {}, null);
-    host.send(.quit, {}, null);
+    _ = host.start();
+    _ = host.send(.write, {}, null);
+    _ = host.send(.load, {}, null);
+    _ = host.send(.quit, {}, null);
     // The read is told to stop and ends; the write is told and goes on.
     const quitting = try events.wait("q2q1");
     try expectEqualStrings("sssq2q1", quitting);

@@ -54,7 +54,8 @@ The API of each part is described at the top of its file and on its declarations
 - `src/typed.zig`: Copying, comparing, hashing and picking values of a machine's types
 - `src/form_store.zig`: `FormStore(M)`, the values of a machine's forms as an app core holds
   them, each form opened with the params of its view
-- `src/host.zig`: `Host(M)`, the core thread, with `Executor`s, each written on the types of one
+- `src/host.zig`: `Host(M)`, the core thread, which numbers each message as it queues it and
+  hands each event with the message it answers (`Answers`), with `Executor`s, each written on the types of one
   effect and routed by effect, jobs, each with the step of its call, a job for tests, runners of
   the runs of sources, each on a
   thread of its own from on to off and routed by source, and `every`, the library's runner of an

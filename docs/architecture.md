@@ -741,6 +741,14 @@ one message at a time from its **mailbox**:
 Messages are handled in arrival order. When results arrive in an awkward order, call ids
 (§7.1) sort it out; no locks around the model are needed.
 
+**Each message has a number.** The mailbox numbers each message as it queues it, under its lock:
+1 for the first, one more for each after it, so the numbers are in the order the core thread
+handles the messages, whichever thread sent each. A message of an executor, of a runner and of
+the host itself is numbered as the shell's are; a query and the host's stop are not messages,
+and take none. Each function that queues a message returns its number, `run.post` and
+`run.start` among them, and each event names the message it answers (§6.3)
+([ADR 0199](../../docs/adr/0199-an-event-names-the-message-it-answers.md)).
+
 **Concurrency lives only in the executors.** File and network work runs on the threads of the
 host's `Io`, or whatever IO mechanism the executors use, and posts its outcome back to the
 mailbox. Work that must not overlap is ordered by the runtime: the calls that write one subject
@@ -773,9 +781,27 @@ return values:
   doesn't change the revision, so progress reports never invalidate a click. `app_send` also
   names the view the action was sent for, and an action for a view that isn't on top is refused
   (§6.5).
+- **What an event answers.** Every event says which message it answers: its number, as the
+  function that sent it returned it, which function sent it, who sent it (the shell, an
+  executor or a runner) and what it was about, as a refusal names it: the action, the form, the
+  kind, the task, the call or the run. A message leads to one event or none: none for a race the
+  host drops, a start of a task that can't start now, or a message handled while the machine
+  waits with no view open; an action, an edit and a notification lead to one while a view is
+  open. An event that answers a later number tells a shell that a message before it was handled
+  without one. What follows from a message is followed by its ids: the event of an action that
+  begins a call holds the call in `running`, and the event that answers the `resolve` of that
+  call, from an executor or the shell, says when it ended. A shell that draws may ignore it all:
+  it draws each `shown` whole, and `revision` guards what the user acted on. A shell that waits
+  for what its message led to, as a test does, waits for the event that answers the number it was
+  returned, and tells its own messages from a runner's or an executor's by the sender: the
+  numbers alone would not tell a shell's run's `post` from a runner's, nor a shell's `resolve`
+  from an executor's. The runtime numbers nothing: its functions return their event to their
+  caller, so a journey, a replay and the simulator have the event of each message already.
 - **No deadlocks.** Message calls (`app_send`, `app_edit`, …) only queue a message, so they are
   safe from anywhere, including inside the callback. Query calls like `app_slice` wait for the
-  core thread, so they must be made from the UI thread, never from inside the callback.
+  core thread, so they must be made from the UI thread, never from inside the callback. A
+  message call returns the number of its message, not its event: a UI thread would otherwise
+  wait for the core thread, and a callback that sends would wait for itself.
 
 ### 6.4 The host
 
@@ -815,9 +841,10 @@ the effects and of the sources, and three callbacks, and it has one function per
   start now doesn't, without an event, and a message of a run that is off is an ordinary race,
   dropped without one
   ([ADR 0156](../../docs/adr/0156-the-machine-names-its-sources-and-the-host-runs-them.md)).
-  `run.start(task)` returns nothing: whether the start was taken, marked a call that runs, or
-  was refused is the core's, and a runner that reports each change once relies on a task that
-  runs once more, not on starting again
+  `run.start(task)` returns the number of its message, as `run.post` does, 0 once the run is
+  off, when nothing is sent; whether the start was taken, marked a call that runs, or was
+  refused is the core's, and a runner that reports each change once relies on a task that runs
+  once more, not on starting again
   ([ADR 0198](../../docs/adr/0198-a-task-asked-for-while-it-runs-runs-once-more-where-it-says-so.md)).
 - **Intervals.** `uim.host.every` is the library's runner of a source whose request is an
   interval, `uim.Every`: each time the interval has passed, a run posts the one kind its source
@@ -833,8 +860,12 @@ the effects and of the sources, and three callbacks, and it has one function per
   shell posts for it with `post` and `post_task`, and tells of one that ended by itself with
   `end_run`, under the run's id; one of a run a runner runs is refused as `not_available`.
 - **Events.** Each message ends in at most one event for the callback: `shown`, `rejected`,
-  `finished` or `failed`. While the machine waits for a blocking call, the event is a `shown`
-  whose `running` holds that call with its mode, blocking.
+  `finished` or `failed`, handed to `onEvent` with the `Answers` of its message: its number, the
+  runtime's `Message` that names its function and its id, and its `Sender`. A job's progress is
+  a `progress` of its executor and its outcome a `resolve`, what a runner's run posts a `post` or
+  a `post_task` of the runner, and a runner that returned an `end_run` of it. While the machine
+  waits for a blocking call, the event is a `shown` whose `running` holds that call with its
+  mode, blocking.
 - **Quitting.** At a quit that waits, and after every message while it waits, the host tells
   every job to stop, and the executor ends at once or goes on to its end. It hands the runtime
   each report, and the shell a `shown` with `quitting` as each call ends while others run, and
@@ -873,8 +904,10 @@ settings, which the shell fills, and the project's `create` gets the settings. T
 holds no environment on any platform, so a child process started through it gets only the
 `environ_map` the project passes, and a project names its program by a path
 ([ADR 0056](../../docs/adr/0056-a-core-has-no-environment-and-its-settings-name-what-it-uses.md)).
-Until `app_start` every message function returns at once and queues nothing:
-a message sent before it is dropped, and no event answers it. The functions carry no time: the
+Every message function, `app_start` among them, returns the number of its message (§6.2), a
+`uint64_t`. Until `app_start` every message function returns 0, a number no message gets, at
+once and queues nothing: a message sent before it is dropped, and no event answers it. A message
+the core can't read is queued as refused, with a number of its own. The functions carry no time: the
 time comes from a source routed to `uim.host.every` (§2, §6.4).
 
 The shells get the ABI as one C header, which `uim-gen --prefix=app` writes from the machine
@@ -887,8 +920,23 @@ every kind of id, a struct for every type a value of the ABI uses, and typed `st
 functions for the machine at hand. These are its parts that are the same for every machine:
 
 ```c
+typedef enum app_sender { APP_SENDER_SHELL = 0, APP_SENDER_EXECUTOR = 1, APP_SENDER_RUNNER = 2 } app_sender;
+
+// The message an event answers: `number` as the function that sent it returned it, `message`
+// an APP_MESSAGE_ constant, which function sent it, and `id` what it was about: an action, a
+// form, a notification kind, a task, a call (an executor's among them) or a run (a runner's
+// among them). `has_id` is 0 for a start, and for an id the machine doesn't have.
+typedef struct app_answers {
+    uint64_t number;
+    app_message message;
+    app_sender sender;
+    uint8_t has_id;
+    uint64_t id;
+} app_answers;
+
 typedef struct app_event {
     app_event_type type;           // APP_EVENT_SHOWN | _REJECTED | _FINISHED | _FAILED
+    app_answers answers;           // the message it answers
     const app_shown *shown;        // the one that `type` names is set, the others are NULL;
     const app_rejected *rejected;  // APP_EVENT_FINISHED sets none
     const app_failed *failed;
@@ -945,13 +993,9 @@ typedef struct app_form {
     size_t fields_len;
 } app_form;
 
-// `message` is an APP_MESSAGE_ constant: which function was refused. `id` is what it was about:
-// an action, a form, a notification kind, a task or a request. `reason` is an APP_REJECTED_
-// constant, which a shell compares; `detail` says more, for logs.
-typedef struct app_rejected {
-    app_message message; uint8_t has_id; uint64_t id;
-    app_rejected_reason reason; const char *detail;
-} app_rejected;
+// The message refused is the one the event answers. `reason` is an APP_REJECTED_ constant,
+// which a shell compares; `detail` says more, for logs.
+typedef struct app_rejected { app_rejected_reason reason; const char *detail; } app_rejected;
 typedef struct app_failed { app_failed_reason reason; const char *cause; } app_failed;
 
 // A shell effect to run, the step `step` of the call `request_id`, 1 for the first effect the
@@ -1001,33 +1045,36 @@ typedef void (*app_line_fn)(void *ctx, const char *line, size_t len);
 // fails, or the settings are NULL or can't be read.
 app_core *app_create(const app_settings *settings);
 void      app_destroy(app_core *);  // stops every thread; not from inside a callback
-// Begins the session with the callbacks; `on_effect` and `on_run` may be NULL.
-void      app_start(app_core *, app_event_fn on_event, app_effect_fn on_effect, app_run_fn on_run,
+// Begins the session with the callbacks; `on_effect` and `on_run` may be NULL. The number of
+// its message, as for the messages below.
+uint64_t  app_start(app_core *, app_event_fn on_event, app_effect_fn on_effect, app_run_fn on_run,
                     void *ctx);
 
-// Messages: queued for the core thread; they return immediately. Outcomes arrive via on_event.
-// Before app_start each returns at once and queues nothing: the message is dropped.
+// Messages: queued for the core thread; they return immediately, with the number of the message,
+// which `answers` of the event that answers it holds. Outcomes arrive via on_event.
+// Before app_start each returns 0 at once and queues nothing: the message is dropped.
 // `revision` is that of the shown event the user acted on; a stale message is refused (§6.3).
 // `action` says what `payload` points to: an action has one payload type.
-void app_send  (app_core *, uint64_t revision, app_action_id action, const void *payload);
-void app_edit  (app_core *, uint64_t revision, app_form_id form, const void *fields);
+uint64_t app_send  (app_core *, uint64_t revision, app_action_id action, const void *payload);
+uint64_t app_edit  (app_core *, uint64_t revision, app_form_id form, const void *fields);
 // A shell effect names its call and its step, as app_effect holds them; one of a step the call
 // has left is dropped, as one of a call that ended is.
 // Progress of a shell effect; `effect_id` is the one of the effect and says what `data` points to:
 // its progress type.
-void app_progress(app_core *, uint64_t request_id, uint32_t step, app_effect_id effect_id, const void *data);
+uint64_t app_progress(app_core *, uint64_t request_id, uint32_t step, app_effect_id effect_id,
+                      const void *data);
 // `effect_id` is the one of the effect; it says what `outcome->result` points to.
-void app_resolve(app_core *, uint64_t request_id, uint32_t step, app_effect_id effect_id,
-                 const app_outcome *outcome);
-// Fails a shell effect with an error without data; `cause` may be NULL.
-void app_fail(app_core *, uint64_t request_id, uint32_t step, app_error_id error_id, const char *cause);
-void app_cancel(app_core *, uint64_t request_id);  // of the call, whatever step it is at
-void app_notify(app_core *, app_notification_id kind, const void *data);  // a kind no source posts
+uint64_t app_resolve(app_core *, uint64_t request_id, uint32_t step, app_effect_id effect_id,
+                     const app_outcome *outcome);
+// Fails a shell effect with an error without data; `cause` may be NULL. Its message is a resolve.
+uint64_t app_fail(app_core *, uint64_t request_id, uint32_t step, app_error_id error_id, const char *cause);
+uint64_t app_cancel(app_core *, uint64_t request_id);  // of the call, whatever step it is at
+uint64_t app_notify(app_core *, app_notification_id kind, const void *data);  // a kind no source posts
 // What the shell's run `run_id` posts: a kind or a task its source names; one of a run that is
 // off is dropped. And that it ended by itself, with an error or NULL.
-void app_post(app_core *, uint64_t run_id, app_notification_id kind, const void *data);
-void app_post_task(app_core *, uint64_t run_id, app_task_id task);
-void app_end_run(app_core *, uint64_t run_id, const app_op_error *error);
+uint64_t app_post(app_core *, uint64_t run_id, app_notification_id kind, const void *data);
+uint64_t app_post_task(app_core *, uint64_t run_id, app_task_id task);
+uint64_t app_end_run(app_core *, uint64_t run_id, const app_op_error *error);
 
 // Queries: answered by the core thread from memory (never IO). Call from the UI thread, not from a callback.
 app_window *app_slice(app_core *, uint64_t revision, app_list_id list,  // a window of a long list of
@@ -1091,18 +1138,18 @@ static inline const app_ClipboardText *app_effect_Clipboard_Copy(const app_effec
 static inline const app_Percent *app_progress_Notes_Download(const app_running *running);  /* NULL for another effect */
 static inline const app_Percent *app_progress_as_Percent(const app_running *running);  /* NULL for another type */
 static inline const app_NoteInfo *app_items_notes(const app_window *window);
-static inline void app_send_notes_item_select(app_core *, uint64_t revision, const app_NoteId *payload);
-static inline void app_edit_RenameNote_title(app_core *, uint64_t revision, const char *value);
+static inline uint64_t app_send_notes_item_select(app_core *, uint64_t revision, const app_NoteId *payload);
+static inline uint64_t app_edit_RenameNote_title(app_core *, uint64_t revision, const char *value);
 static inline const char *app_RenameNote_error(const app_form *form, app_RenameNote_field field);
 static inline const char *app_RenameNote_hint(const app_form *form, app_RenameNote_field field);
 static inline const char *app_RenameNote_label(app_RenameNote_field field);  /* NULL for a value that is no field */
-static inline void app_report_Notes_Download(app_core *, uint64_t request_id, uint32_t step,
-                                             const app_Percent *data);
-static inline void app_resolve_Clipboard_Copy(app_core *, uint64_t request_id, uint32_t step);  /* no result */
-static inline void app_notify_watcher(app_core *, const app_NotebookStatus *data);
+static inline uint64_t app_report_Notes_Download(app_core *, uint64_t request_id, uint32_t step,
+                                                 const app_Percent *data);
+static inline uint64_t app_resolve_Clipboard_Copy(app_core *, uint64_t request_id, uint32_t step);  /* no result */
+static inline uint64_t app_notify_watcher(app_core *, const app_NotebookStatus *data);
 static inline const app_Notebook *app_run_Notebook_Watch(const app_run *run);  /* NULL for another source */
-static inline void app_post_changed(app_core *, uint64_t run_id, const app_Notebook *data);
-static inline void app_post_task_AutoSync(app_core *, uint64_t run_id);
+static inline uint64_t app_post_changed(app_core *, uint64_t run_id, const app_Notebook *data);
+static inline uint64_t app_post_task_AutoSync(app_core *, uint64_t run_id);
 static inline const char *app_view_name(app_view_id id);   /* and one per kind of id, for logging */
 static inline const app_running *app_blocking(const app_event *event);  /* NULL if nothing blocks */
 static inline const app_open_view *app_top(const app_event *event);  /* the last entry of the stack */
@@ -1115,7 +1162,11 @@ static inline const char *app_SortOrder_text(app_SortOrder value);  /* NULL for 
   `x_len`; the pointer must not be read when the count is 0. What can be absent is a `NULL`
   pointer. An enum and an id are C enums, as wide as a `uint32_t`; a flag is a `uint8_t` that
   is 0 or 1.
-- **Events** are an `app_event`: `shown`, `rejected`, `finished` or `failed`.
+- **Events** are an `app_event`: `shown`, `rejected`, `finished` or `failed`, each with the
+  `app_answers` of the message it answers (§6.3). A shell that draws reads none of it; a shell
+  that waits for what one of its messages led to, such as a refusal, reads the event whose
+  `answers.number` is the number it was returned, and passes over one whose `sender` is a
+  runner's or an executor's where it waits for its own.
 - **Why a message was refused** is the `reason` of `app_rejected`, an `app_rejected_reason`
   with an `APP_REJECTED_` constant per reason: `NOT_RUNNING`, `ALREADY_STARTED`, `STALE`, `BUSY`,
   `NO_SUCH_ACTION`, `NOT_AVAILABLE`, `WRONG_PAYLOAD`, `NO_FORM`, `UNKNOWN_REQUEST`,
@@ -1188,7 +1239,8 @@ static inline const char *app_SortOrder_text(app_SortOrder value);  /* NULL for 
   `app_resolve_<Effect>` with a result, or
   without one for an effect that has none, `app_notify_<kind>` with the data, one per kind no
   source posts (ADR 0046), `app_post_<kind>` with a run's id and the data, one per kind a source
-  posts, and `app_post_task_<Task>` with a run's id, one per task a source starts.
+  posts, and `app_post_task_<Task>` with a run's id, one per task a source starts. Each returns
+  the number of its message, as the function it calls does.
   `app_fail` fails an effect
   with an error that carries no data; a shell builds no `app_outcome` but for an error with
   data. `app_<Form>_error` and `app_<Form>_hint` read the text of a field, named by the enum
