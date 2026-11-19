@@ -339,11 +339,13 @@ the runs of the sources and whether the session runs, quits or has ended
     sources, turned on and off by request and condition, and the messages of a run; the
     actions withheld for a reason of their condition, with their words; the conditions that
     read a projection of the model that takes a param, and the answers kept while the live
-    state stands; a quit taken on every view, which waits for the calls that run
+    state stands; a quit taken on every view, which waits for the calls that run; one route
+    reached by two actions whose payloads differ, whose dialog and operations take the params
+    each payload fills
   - Uses: A toy `App`; the test acts as the host
   - Zig: `test/runtime_test.zig`, `test/steps_test.zig`, `test/sources_test.zig`,
     `test/reasons_test.zig`, `test/projections_test.zig`, `test/quit_test.zig`,
-    `test/turns_test.zig`, `test/turns_spike_test.zig`
+    `test/turns_test.zig`, `test/turns_spike_test.zig`, `test/two_payloads_spike_test.zig`
 - App core
   - What: **Journeys**: send an action, check each effect its call asks for, resolve it with a
     prepared result, check the view, view model and state
