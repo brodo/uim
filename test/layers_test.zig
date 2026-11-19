@@ -118,6 +118,39 @@ test "a type of the library is known by its path when a project names the module
     try std.testing.expectEqual(0, comptime check.typeViolations(refuses_sim, &.{HoldsSimulator}).len);
 }
 
+/// A chain of types made in a loop at compile time, each holding a pointer to the one before
+/// and taking it in a public function that returns an array. The first holds IO.
+const chain_length = 2000;
+const chain = chain: {
+    @setEvalBranchQuota(20 * chain_length);
+    var links: [chain_length]type = undefined;
+    links[0] = struct { io: std.Io };
+    for (1..chain_length) |i| {
+        const Before = links[i - 1];
+        links[i] = struct {
+            before: ?*const Before,
+            pub fn take(link: Before) [i % 7 + 1]u8 {
+                _ = link;
+                return @splat(0);
+            }
+        };
+    }
+    break :chain links;
+};
+
+test "the check by type walks a chain of types as long as a project makes, and raises its own limit" {
+    const Last = chain[chain_length - 1];
+    const found = comptime check.typeViolations(rules.machine, &.{Last});
+    try std.testing.expectEqual(1, found.len);
+    const gpa = std.testing.allocator;
+    var words: std.ArrayList(u8) = .empty;
+    defer words.deinit(gpa);
+    try words.appendSlice(gpa, @typeName(Last));
+    for (1..chain_length) |_| try words.appendSlice(gpa, ".before");
+    try words.appendSlice(gpa, ".io holds std.Io");
+    try std.testing.expectEqualStrings(words.items, found[0]);
+}
+
 test "the types of each layer hold no IO it may not do" {
     try check.expectTypes(rules.machine, &.{ uim.def, uim.machine, uim.check, uim.compile, uim.typed, uim.form_store });
     try check.expectTypes(rules.c_layout, &.{uim.cabi});

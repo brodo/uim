@@ -262,10 +262,16 @@ An app with several windows creates a core for each.
     source from `@embedFile`, or from `readFolder` for a folder whose files are all of one
     layer, read when the test runs
     ([ADR 0128](../../docs/adr/0128-a-folder-of-one-layer-is-read-when-the-check-runs.md));
-    the build copies `src/` beside the test and gives it the copy's path. `expectTypes` on the
-    namespaces of each layer, with the same rules, or `expectTypesKnowing` with the modules whose
-    types it knows by path; a namespace a root imports privately through the copy of its file
-    ([ADR 0129](../../docs/adr/0129-the-check-by-type-knows-the-modules-a-project-names.md))
+    the build copies `src/` beside the test and gives it the copy's path. `expectTypes` on all
+    the namespaces of each layer in one call, with the same rules, or `expectTypesKnowing` with
+    the modules whose types it knows by path; a namespace a root imports privately through the
+    copy of its file
+    ([ADR 0129](../../docs/adr/0129-the-check-by-type-knows-the-modules-a-project-names.md)).
+    The check by type keeps the types it has seen in a table and what is left to look at on a
+    stack of its own, so its work grows with the types and places it reaches, and a chain of
+    types as long as a project makes is no deeper for the compiler; it raises the compiler's
+    limit of branches by that work itself
+    ([ADR 0195](../../docs/adr/0195-the-check-by-type-keeps-the-types-seen-in-a-table-and-raises-its-own-limit.md))
   - Zig: `src/layers.zig`, `test/layers_test.zig`
 - Machine
   - What: What a machine compiles into, and the mistakes that keep one from compiling

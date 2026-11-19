@@ -37,7 +37,9 @@
 //! `expectTypes` checks a layer by type besides: what the public declarations
 //! of its namespaces hold, take and return, whatever name the source gives it
 //! (ADR 0073). `expectTypesKnowing` knows the types of other modules than
-//! `std` by their path too (ADR 0129).
+//! `std` by their path too (ADR 0129). A project names all the namespaces of
+//! a layer in one call, and the check raises the compiler's limit of branches
+//! its own work needs (ADR 0195).
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -264,6 +266,11 @@ pub fn Layering(comptime Layer: type) type {
         /// body and an `anytype` say nothing, and nor does the function a
         /// pointer points at. A private declaration says nothing either: Zig
         /// shows a type's public declarations alone, even to its own file.
+        ///
+        /// A project names every namespace of a layer in one call. The work grows with the
+        /// types and the places the walk reaches, and the walk raises the compiler's limit of
+        /// backwards branches by that work itself, so the caller raises none for it
+        /// (ADR 0195).
         pub fn typeViolations(comptime rule: Rules, comptime namespaces: []const type) []const []const u8 {
             return typeViolationsKnowing(rule, &.{}, namespaces);
         }
@@ -271,18 +278,32 @@ pub fn Layering(comptime Layer: type) type {
         /// `typeViolations`, where a type of one of `modules` is known by its path too, as
         /// one of `std` is: a rule that refuses `lib.host` finds a type of `lib.host` by
         /// type. Unlike one of `std`, a type of a module that the rule doesn't refuse is
-        /// looked into (ADR 0129).
+        /// looked into (ADR 0129). Its work and its limit are those of `typeViolations`.
         pub fn typeViolationsKnowing(
             comptime rule: Rules,
             comptime modules: []const Module,
             comptime namespaces: []const type,
         ) []const []const u8 {
-            comptime {
-                @setEvalBranchQuota(1_000_000);
-                var walk: TypeWalk(rule, modules) = .{};
-                for (namespaces) |namespace| walk.namespace(namespace, @typeName(namespace));
-                return walk.found;
-            }
+            return TypeCheck(rule, modules, namespaces).found;
+        }
+
+        /// The walk over `namespaces`, in a declaration of its own. Zig counts the backwards
+        /// branches of all the compile-time work of one function together, such as a test
+        /// that checks two layers; a declaration's value is evaluated apart, with a count of
+        /// its own, so the limit the walk raises is its own.
+        fn TypeCheck(
+            comptime rule: Rules,
+            comptime modules: []const Module,
+            comptime namespaces: []const type,
+        ) type {
+            return struct {
+                const found = walked: {
+                    var walk: TypeWalk(rule, modules) = .{};
+                    walk.walk(namespaces);
+                    const walked = walk.found;
+                    break :walked walked;
+                };
+            };
         }
 
         /// Fails the test with what `typeViolations` finds.
@@ -301,64 +322,166 @@ pub fn Layering(comptime Layer: type) type {
             if (found.len != 0) return error.LayerViolated;
         }
 
+        /// The walk of the check by type (ADR 0195). It keeps what is left to look at on a stack
+        /// of its own, and pushes what a type holds last first, so it looks at the types depth
+        /// first, each in the order of its declarations, fields and parameters, and reports a
+        /// type where it first reaches it. It remembers the types it has seen in a `TypeSet`. A
+        /// place is its parent and a step, made into words only for a type that breaks the rule.
         fn TypeWalk(comptime rule: Rules, comptime modules: []const Module) type {
             return struct {
-                seen: []const type = &.{},
+                seen: TypeSet = .{},
+                places: Grown(Place) = .{},
+                todo: Grown(Item) = .{},
                 found: []const []const u8 = &.{},
+                /// The limit of backwards branches, raised by the walk's own work.
+                limit: u32 = 1000,
 
-                fn namespace(comptime w: *@This(), comptime T: type, comptime where: []const u8) void {
-                    w.value(T, where);
+                const Walk = @This();
+
+                /// Where a type was reached: the place it was reached from, by its index in
+                /// `places`, and how.
+                const Place = struct { parent: u32, step: Step };
+                const Step = union(enum) {
+                    /// A namespace the project names, by its type name.
+                    root: []const u8,
+                    declaration: []const u8,
+                    field: []const u8,
+                    /// A parameter of a function, by its number from 1.
+                    parameter: usize,
+                    returns,
+                };
+                /// A type left to look at, and the place it was reached at.
+                const Item = struct { T: type, place: u32, as: enum { namespace, value } };
+
+                fn walk(comptime w: *Walk, comptime namespaces: []const type) void {
+                    var i = namespaces.len;
+                    while (i > 0) {
+                        i -= 1;
+                        const root = w.place(0, .{ .root = @typeName(namespaces[i]) });
+                        w.push(.{ .T = namespaces[i], .place = root, .as = .namespace });
+                    }
+                    while (w.todo.pop()) |item| switch (item.as) {
+                        .namespace => w.namespace(item.T, item.place),
+                        .value => w.value(item.T, item.place),
+                    };
+                }
+
+                /// Pushes the declarations of `T`, then `T` itself, so that `T` is looked at
+                /// first and its declarations in their order.
+                fn namespace(comptime w: *Walk, comptime T: type, comptime at: u32) void {
                     const decls = switch (@typeInfo(T)) {
                         inline .@"struct", .@"union", .@"enum", .@"opaque" => |info| info.decl_names,
-                        else => return,
+                        else => &.{},
                     };
-                    for (decls) |name| {
-                        const at = where ++ "." ++ name;
+                    const prefix = @typeName(T) ++ ".";
+                    var i = decls.len;
+                    while (i > 0) {
+                        i -= 1;
+                        const name = decls[i];
+                        const here = w.place(at, .{ .declaration = name });
                         // A variable has no value at compile time, only a type.
                         if (@TypeOf(@field(T, name)) != type) {
-                            w.value(@TypeOf(@field(T, name)), at);
+                            w.push(.{ .T = @TypeOf(@field(T, name)), .place = here, .as = .value });
                             continue;
                         }
                         const decl = @field(T, name);
-                        if (std.mem.startsWith(u8, @typeName(decl), @typeName(T) ++ ".")) {
-                            w.namespace(decl, at);
-                        } else {
-                            w.value(decl, at);
-                        }
+                        const nested = std.mem.startsWith(u8, @typeName(decl), prefix);
+                        w.push(.{ .T = decl, .place = here, .as = if (nested) .namespace else .value });
                     }
+                    w.push(.{ .T = T, .place = at, .as = .value });
                 }
 
-                fn value(comptime w: *@This(), comptime T: type, comptime where: []const u8) void {
-                    for (w.seen) |s| if (s == T) return;
-                    w.seen = w.seen ++ .{T};
+                fn value(comptime w: *Walk, comptime T: type, comptime at: u32) void {
+                    if (!w.seen.add(T)) return;
                     if (pathIn(T, "std", std)) |path| {
-                        if (rule.refusal(path) != null) w.found = w.found ++ .{where ++ " holds " ++ path};
+                        if (rule.refusal(path) != null) w.found = w.found ++ .{w.words(at) ++ " holds " ++ path};
                         return;
                     }
                     for (modules) |m| if (pathIn(T, m.name, m.root)) |path| {
                         if (rule.refusal(path) != null) {
-                            w.found = w.found ++ .{where ++ " holds " ++ path};
+                            w.found = w.found ++ .{w.words(at) ++ " holds " ++ path};
                             return;
                         }
                         break;
                     };
                     switch (@typeInfo(T)) {
-                        .pointer => |p| w.value(p.child, where),
-                        .optional => |o| w.value(o.child, where),
-                        .array => |a| w.value(a.child, where),
-                        .vector => |v| w.value(v.child, where),
-                        .error_union => |e| w.value(e.payload, where),
+                        .pointer => |p| w.push(.{ .T = p.child, .place = at, .as = .value }),
+                        .optional => |o| w.push(.{ .T = o.child, .place = at, .as = .value }),
+                        .array => |a| w.push(.{ .T = a.child, .place = at, .as = .value }),
+                        .vector => |v| w.push(.{ .T = v.child, .place = at, .as = .value }),
+                        .error_union => |e| w.push(.{ .T = e.payload, .place = at, .as = .value }),
                         .@"fn" => |f| {
-                            for (f.param_types, 1..) |param, n| if (param) |P| {
-                                w.value(P, where ++ std.fmt.comptimePrint(", parameter {d},", .{n}));
+                            if (f.return_type) |R| w.push(.{ .T = R, .place = w.place(at, .returns), .as = .value });
+                            var n = f.param_types.len;
+                            while (n > 0) : (n -= 1) if (f.param_types[n - 1]) |P| {
+                                w.push(.{ .T = P, .place = w.place(at, .{ .parameter = n }), .as = .value });
                             };
-                            if (f.return_type) |R| w.value(R, where ++ ", what it returns,");
                         },
-                        inline .@"struct", .@"union" => |info| for (info.field_names, info.field_types) |name, F| {
-                            w.value(F, where ++ "." ++ name);
+                        inline .@"struct", .@"union" => |info| {
+                            var n = info.field_names.len;
+                            while (n > 0) {
+                                n -= 1;
+                                const here = w.place(at, .{ .field = info.field_names[n] });
+                                w.push(.{ .T = info.field_types[n], .place = here, .as = .value });
+                            }
                         },
                         else => {},
                     }
+                }
+
+                fn place(comptime w: *Walk, comptime parent: u32, comptime step: Step) u32 {
+                    w.places.push(.{ .parent = parent, .step = step });
+                    return @intCast(w.places.len - 1);
+                }
+
+                /// Pushes `item`, and raises the limit by the work of looking at it: an
+                /// allowance, and one for each character of the type's name, which the
+                /// table's hash reads, and `pathIn` once for `std` and once for each module.
+                fn push(comptime w: *Walk, comptime item: Item) void {
+                    w.raise(per_place + per_character * (1 + modules.len) * @typeName(item.T).len);
+                    w.todo.push(item);
+                }
+
+                fn raise(comptime w: *Walk, comptime by: usize) void {
+                    w.limit += by;
+                    @setEvalBranchQuota(w.limit);
+                }
+
+                /// The words of the place at `at`, such as `Context.files.items` or
+                /// `open, parameter 1,`: its chain of steps from the root.
+                fn words(comptime w: *Walk, comptime at: u32) []const u8 {
+                    var depth: usize = 1;
+                    var p = at;
+                    while (w.places.items[p].step != .root) : (depth += 1) {
+                        w.raise(per_step);
+                        p = w.places.items[p].parent;
+                    }
+                    var pieces: [depth][]const u8 = undefined;
+                    var len: usize = 0;
+                    p = at;
+                    var i = depth;
+                    while (i > 0) {
+                        i -= 1;
+                        w.raise(per_step);
+                        const of = w.places.items[p];
+                        pieces[i] = switch (of.step) {
+                            .root => |name| name,
+                            .declaration, .field => |name| "." ++ name,
+                            .parameter => |n| std.fmt.comptimePrint(", parameter {d},", .{n}),
+                            .returns => ", what it returns,",
+                        };
+                        len += pieces[i].len;
+                        p = of.parent;
+                    }
+                    var text: [len]u8 = undefined;
+                    var end: usize = 0;
+                    for (pieces) |piece| {
+                        w.raise(per_step);
+                        @memcpy(text[end..][0..piece.len], piece);
+                        end += piece.len;
+                    }
+                    const done = text;
+                    return &done;
                 }
             };
         }
@@ -439,6 +562,71 @@ pub fn Layering(comptime Layer: type) type {
                 }
             }
             return named.items;
+        }
+    };
+}
+
+/// The backwards branches the check by type allows itself for each place it reaches, besides
+/// `per_character` for each character of the type's name there, once for `std` and once for
+/// each module the walk knows types by, and `per_step` for each step of a place it makes into
+/// words (ADR 0195). About twice what a chain of 2000 types and a project's app core of 900
+/// types need, so that a walk that goes wrong still stops.
+const per_place = 100;
+const per_character = 12;
+const per_step = 20;
+
+/// A set of types at compile time: open addressing over `?type`, indexed by the hash of the
+/// type's name and compared by `==`, so two types of one name are two entries. It doubles
+/// when half full, into a new array that the rest of the evaluation points at.
+const TypeSet = struct {
+    slots: []?type = &.{},
+    count: usize = 0,
+
+    /// Adds `T`, and says whether it was new.
+    fn add(comptime s: *TypeSet, comptime T: type) bool {
+        if (2 * (s.count + 1) > s.slots.len) {
+            var bigger: [@max(16, 2 * s.slots.len)]?type = @splat(null);
+            for (s.slots) |slot| if (slot) |U| {
+                _ = insert(&bigger, U);
+            };
+            s.slots = &bigger;
+        }
+        if (!insert(s.slots, T)) return false;
+        s.count += 1;
+        return true;
+    }
+
+    fn insert(comptime slots: []?type, comptime T: type) bool {
+        const mask = slots.len - 1;
+        var i: usize = @truncate(std.hash.Wyhash.hash(0, @typeName(T)) & mask);
+        while (slots[i]) |slot| : (i = (i + 1) & mask) {
+            if (slot == T) return false;
+        }
+        slots[i] = T;
+        return true;
+    }
+};
+
+/// A list at compile time that doubles into a new array when full.
+fn Grown(comptime E: type) type {
+    return struct {
+        items: []E = &.{},
+        len: usize = 0,
+
+        fn push(comptime g: *@This(), comptime e: E) void {
+            if (g.len == g.items.len) {
+                var bigger: [@max(16, 2 * g.items.len)]E = undefined;
+                @memcpy(bigger[0..g.len], g.items);
+                g.items = &bigger;
+            }
+            g.items[g.len] = e;
+            g.len += 1;
+        }
+
+        fn pop(comptime g: *@This()) ?E {
+            if (g.len == 0) return null;
+            g.len -= 1;
+            return g.items[g.len];
         }
     };
 }
