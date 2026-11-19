@@ -108,6 +108,16 @@ pub const Operation = struct {
 pub const Task = struct {
     name: []const u8,
     operation: Index,
+    while_running: WhileRunning = .refused,
+};
+
+/// What a start of a task does while a call of it runs.
+pub const WhileRunning = enum {
+    /// It is refused as `already_running`: the call that runs covers it.
+    refused,
+    /// It is taken, and marks the call: once the call ends, but cancelled, the task starts
+    /// again, where its condition holds. A call is marked once.
+    once_more,
 };
 
 pub const Source = struct {

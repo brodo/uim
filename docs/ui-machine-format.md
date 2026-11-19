@@ -614,6 +614,7 @@ a blocking reader blocks it as any blocking call does
 ```zig
 .tasks = &.{
     .{ .name = .AutoSync, .op = .@"Op.Sync", .when = .signedIn },
+    .{ .name = .Reindex, .op = .@"Op.Index", .when = .notebookOpen, .while_running = .once_more },
 },
 ```
 
@@ -621,8 +622,21 @@ a blocking reader blocks it as any blocking call does
   as an interval each time it is due (section 7.3); a task no source names is started with
   `start_task(name)`, and one a source names is refused so. The task runs its operation as a
   **concurrent** call (section 5.2), whatever the operation's `mode`. It is rejected if its
-  `when` doesn't hold (`when` may read the live state and the top view, and no param) or if it's
-  already running.
+  `when` doesn't hold (`when` may read the live state and the top view, and no param).
+- **A start while it runs** does what the task's `while_running` says
+  ([ADR 0198](../../docs/adr/0198-a-task-asked-for-while-it-runs-runs-once-more-where-it-says-so.md)):
+  - `.refused`, the default: it is rejected as `already_running`. The call that runs covers it,
+    as a sync due while another runs.
+  - `.once_more`: it is taken, and the event is a fresh `Shown`; it marks the call that runs,
+    once, so a third start changes nothing. When the marked call ends, the task starts in the
+    message that ended it, as a start would then: where its `when` holds, a call of it begins,
+    and its first effect is handed out with that message's; where it doesn't, the mark goes,
+    and nothing tells of it. A call that ends cancelled drops its mark, as does every call the
+    end of the session takes. A read asked for while a read runs, which may have begun before
+    what it is asked for, is such a task: the call that runs once more begins after it.
+
+  Whatever became of a start, the run or the driver that sent it hears nothing more than the
+  event: a runner reports a fact from outside, and what the core does with it is the machine's.
 - **Never navigates.** The outcome of each step goes to the app core's `step` only. The
   operation's `then` and `errors` aren't used, and the top view is shown again.
 - **Errors** are the app core's business. It can show them as a notice in the view model, for
@@ -1261,7 +1275,8 @@ These are the events the runtime produces, in the reference runtime's names:
   - `unknown_request`: a call id or a run id the runtime never handed out, or a step its call
     has not reached, as a call that waits for one of its subject has none
   - `not_cancellable`: `cancel` for an operation that isn't `cancellable`
-  - `already_running`: the task runs already
+  - `already_running`: the task runs already, and a start while it runs is refused
+    (`while_running = .refused`, section 5.1); a start of one that runs once more is taken
   - `unreadable`: a value the C ABI can't read, or an id the machine doesn't have
   - `run_off`: a message of a run of a source that is off
   - `wrong_source`: a message of a run of a kind or a task its source doesn't name, or a

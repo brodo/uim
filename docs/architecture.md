@@ -165,7 +165,12 @@ source posts comes with `notify(kind, data)`. The machine declares each kind and
 its data; over the C ABI any other kind, and data that can't be read, is refused. The app core
 folds them in (`App.on_external`), and the runtime shows the open views again. **Background work
 that needs IO**, such as a periodic sync, is a *task* (§7.1), which a source with an interval
-starts.
+starts. A run that reports a change, such as a watcher, starts its task once per change: a
+task that runs once more (`while_running = .once_more`) started while its call runs begins
+again when that call ends, so the read after a change is never lost to the read before it
+([ADR 0198](../../docs/adr/0198-a-task-asked-for-while-it-runs-runs-once-more-where-it-says-so.md)).
+The run hears nothing of what became of a start: what the core does with a fact from outside
+is the machine's.
 
 **The time is posted by a source**
 ([ADR 0158](../../docs/adr/0158-a-source-posts-the-time-and-a-message-carries-none.md)). A
@@ -402,7 +407,12 @@ while a context menu is open.
   its one kind that carries nothing, or starts its one task, without asking the world; for a
   kind that carries a time, the world is asked (**Time**). A task a run
   starts that can't start now doesn't, as with a host; any other refusal of a message of a run
-  that is on is a violation.
+  that is on is a violation. The world says what a run posts, and the simulator posts it
+  whatever runs.
+- **Tasks that run once more.** A start of a task that runs once more is never refused as
+  `already_running`, from a run or with `start_task`; after a message that ended a call of it a
+  start marked, not cancelled, a call of the task runs where a view is open and its `when`
+  holds. Either is a violation otherwise.
 - **Time.** The simulator has no time of its own. The world is asked what a run of an interval
   posts whose kind carries a time, a `uim.Instant`, as it is asked for any source, so the time
   is the world's: it moves it as a wall clock moves, forward and now and then back, keeps it
@@ -473,7 +483,9 @@ from where earlier sessions reached something new, and says what no session reac
   where an action that needs a valid form is available. A run of a source was turned on, one
   was turned off, and a source with a type of request had two runs on at once; a source without
   one is on at most once, and has no such point. The kinds a source posts and the tasks it
-  starts are points as every kind and task are. An action of a view was withheld for a reason
+  starts are points as every kind and task are. A task that runs once more was started while a
+  call of it ran (`while_running`), and ran once more (`once_more`); a task refused while it
+  runs has neither point. An action of a view was withheld for a reason
   while the view was the top one: a view has a point for each reason the `when` of an action it
   accepts can give there (`M.conditions.reasonsIn`), so an exploration seeks each
   ([ADR 0178](../../docs/adr/0178-an-action-that-is-not-offered-says-why-by-a-reason-of-its-condition.md)).
@@ -588,9 +600,11 @@ on, so a replay refuses a log of another machine and says where it takes another
   with its data, before it handles it: a `Runtime(M).Input`, one case per message function
   (`start`, `send`, `edit`, `resolve`, `progress`, `cancel`, `notify`, `start_task`, `post`,
   `post_task`, `end_run`, `refresh`, `refuse`); a result, a failure and a progress report with
-  the step of their call they report for, beside its id. Refused messages are recorded too.
-  Once the message is handled it is told what the message led to, a `Runtime(M).Led`: the event, the
-  calls that asked for an effect in it and the runs of sources it turned on and off, as
+  the step of their call they report for, beside its id. Refused messages are recorded too. A
+  start of a task that marks the call that runs is a message as any start, and the message that
+  ends that call holds the call it began in its check of the effects: a replay marks and begins
+  the same calls under the same ids. Once the message is handled it is told what the message
+  led to, a `Runtime(M).Led`: the event, the calls that asked for an effect in it and the runs of sources it turned on and off, as
   `takeStarted` and `takeSources` hand them out after it. What a run of a source posted is
   recorded with its run's id. The time an app core read is in the log as what was posted: the
   data of the notification of an interval. Queries (`slice`, `state`, the available actions)
@@ -775,6 +789,10 @@ the effects and of the sources, and three callbacks, and it has one function per
   start now doesn't, without an event, and a message of a run that is off is an ordinary race,
   dropped without one
   ([ADR 0156](../../docs/adr/0156-the-machine-names-its-sources-and-the-host-runs-them.md)).
+  `run.start(task)` returns nothing: whether the start was taken, marked a call that runs, or
+  was refused is the core's, and a runner that reports each change once relies on a task that
+  runs once more, not on starting again
+  ([ADR 0198](../../docs/adr/0198-a-task-asked-for-while-it-runs-runs-once-more-where-it-says-so.md)).
 - **Intervals.** `uim.host.every` is the library's runner of a source whose request is an
   interval, `uim.Every`: each time the interval has passed, a run posts the one kind its source
   posts, or starts the one task its source starts; with `at_once`, it does so also as it is
@@ -1319,7 +1337,9 @@ It says what the machine does while its call runs, whatever steps the call takes
   uim.Every }`, which the host runs with `uim.host.every`, because time is IO: the run starts
   the task each time the interval has passed, with `post_task(run, name)`. A task no source
   starts is started with `start_task(name)`. A task runs its operation as a concurrent call,
-  only while its `when` holds, and never twice at once.
+  only while its `when` holds, and never twice at once. A start while it runs is refused, or,
+  for a task with `while_running = .once_more`, marks the call that runs, which starts the task
+  again in the message that ends it, unless it ended cancelled.
 - **No navigation without the user.** The outcome of a concurrent call or a task goes to the
   app core's `step`, and the top view is shown again. Errors become a *notice* in the view
   model (for example "Couldn't sync: offline"), not a dialog, so an open dialog and its input

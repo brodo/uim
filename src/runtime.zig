@@ -9,7 +9,8 @@
 //! `takeSources`, which the driver calls after every message. A driver that
 //! counts where the machine goes, as the simulator does, sets `probe`, which
 //! is told each case of a route and each error route taken, each call that
-//! ended without an error, and each run turned on and off. A driver that
+//! ended without an error, each run turned on and off, and each start of a
+//! task taken while it ran and each call of one run once more. A driver that
 //! records a session sets `recorder`, which is told each message the runtime
 //! receives, with its data, and what it led to (`message_log.zig` writes them
 //! and replays them).
@@ -1166,6 +1167,9 @@ pub fn Runtime(comptime M: type) type {
             /// The data of the latest progress report of that effect, in `progress_arena`.
             progress: ?M.Progress = null,
             progress_arena: ArenaAllocator,
+            /// A call of a task that runs once more (`m.WhileRunning`): it was started while
+            /// this call ran, and starts again when the call ends, but cancelled.
+            once_more: bool = false,
         };
 
         const FrameBox = struct {
@@ -1217,6 +1221,11 @@ pub fn Runtime(comptime M: type) type {
             source_off: M.Source,
             /// The source had two runs on at once, or more.
             source_twice: M.Source,
+            /// A start of the task that runs once more was taken while a call of it ran: the
+            /// call is marked.
+            while_running: M.Task,
+            /// A marked call of the task ended, and a call of it began in its place.
+            once_more: M.Task,
         };
 
         /// What the runtime tells of the ways it goes: a simulator counts
@@ -1555,7 +1564,11 @@ pub fn Runtime(comptime M: type) type {
 
         /// Starts a background task that no source starts. A task a source
         /// starts comes with a run of it (`postTask`): `start_task` of one is
-        /// refused as `wrong_source`.
+        /// refused as `wrong_source`. While a call of the task runs, a start
+        /// is refused as `already_running`, but one of a task that runs once
+        /// more (`while_running = .once_more`), which marks the call: once it
+        /// ends, but cancelled, a call of the task begins in the message that
+        /// ended it, where its condition holds then.
         pub fn startTask(rt: *Self, task: M.Task) Event {
             rt.heard(.{ .start_task = task });
             const message: Message = .{ .start_task = task };
@@ -2101,16 +2114,41 @@ pub fn Runtime(comptime M: type) type {
             return rt.resolveTarget(info.def.do, action, payload, context, info.def.then, form);
         }
 
-        /// Starts `task`, for `message`: a `start_task`, or a `post_task` of a run.
+        /// Starts `task`, for `message`: a `start_task`, or a `post_task` of a run. While a call
+        /// of it runs, a task that runs once more marks that call, and any other is refused.
         fn startTaskInner(rt: *Self, task: M.Task, message: Message) Broken!Event {
-            const a = rt.scratch.allocator();
-            const frame = rt.top() orelse return reject(message, .busy, "no view is open yet");
+            if (rt.top() == null) return reject(message, .busy, "no view is open yet");
             for (rt.background.values()) |b| {
-                if (b.request.call.task) |t| if (t == task) return reject(message, .already_running, "");
+                if (b.request.call.task != task) continue;
+                if (taskDef(task).while_running == .refused) return reject(message, .already_running, "");
+                b.once_more = true;
+                rt.probed(.{ .while_running = task });
+                return rt.snapshot();
             }
+            return switch (try rt.beginTask(task)) {
+                .begun => rt.snapshot(),
+                .not_available => reject(message, .not_available, "not available in the current state"),
+            };
+        }
+
+        /// The call of a task that ended, taken out of the table: one that was marked starts its
+        /// task again, unless it ended `cancelled`. Where the task's condition no longer holds,
+        /// the mark goes, and nothing tells of it.
+        fn endedTask(rt: *Self, box: *const Box, cancelled: bool) Broken!void {
+            if (!box.once_more or cancelled) return;
+            const task = box.request.call.task.?;
+            if (rt.top() == null) return;
+            if (try rt.beginTask(task) == .begun) rt.probed(.{ .once_more = task });
+        }
+
+        /// Makes a call of `task`, which no call of runs, with a view open, where its condition
+        /// holds. One that ends at its first step is the app core's, as is an error `prepare`
+        /// fails it with: it is begun all the same.
+        fn beginTask(rt: *Self, task: M.Task) Broken!enum { begun, not_available } {
+            const a = rt.scratch.allocator();
+            const frame = rt.top().?;
             const cx: StateCx = .{ .state = rt.liveState(), .view = frame.view };
-            if (!M.conditions.taskWhen(task, cx))
-                return reject(message, .not_available, "not available in the current state");
+            if (!M.conditions.taskWhen(task, cx)) return .not_available;
             const op = toEnum(M.Operation, taskDef(task).operation);
             const none: M.Context = .{};
             const params = typed.pickCase(M.OpParams, op, none) orelse
@@ -2133,7 +2171,7 @@ pub fn Runtime(comptime M: type) type {
             const call = &box.request.call;
             switch (rt.prepareCall(ba, call)) {
                 // The app core knows of the error it returned, and a task never navigates.
-                .fail => return rt.snapshot(),
+                .fail => return .begun,
                 .request => |request_of| {
                     rt.fillRequest(box, request_of);
                     must(rt.background.put(rt.gpa, call.id, box));
@@ -2141,7 +2179,7 @@ pub fn Runtime(comptime M: type) type {
                     rt.changed();
                     // Ended at its first step, it is the app core's like any other outcome of a task.
                     if (rt.firstStep(box) != .going) rt.drop(box);
-                    return rt.snapshot();
+                    return .begun;
                 },
             }
         }
@@ -2160,12 +2198,15 @@ pub fn Runtime(comptime M: type) type {
                 .failure => |e| .{ .failure = rt.reportedError(effect, e) },
                 .result => |result| if (rt.resultError(effect, result)) |e| .{ .failure = e } else outcome,
             };
-            if (checked == .failure and checked.failure.name == .Cancelled) _ = rt.cancelling.remove(request_id);
+            const cancelled = checked == .failure and checked.failure.name == .Cancelled;
+            if (cancelled) _ = rt.cancelling.remove(request_id);
             const went = rt.advance(box, .{ .effect = effect, .outcome = checked });
             if (went == .going) return rt.snapshot();
-            // The call ended: the calls that waited for it begin, then its outcome goes where its mode says.
+            // The call ended: a marked task starts again and the calls that waited for it begin,
+            // then its outcome goes where its mode says.
             rt.unlist(box);
             defer rt.freeBox(box);
+            try rt.endedTask(box, cancelled);
             const begun = try rt.beginWaiting();
             if (box.request.background()) return begun orelse rt.snapshot();
             return rt.ended(box, went);
@@ -2230,6 +2271,7 @@ pub fn Runtime(comptime M: type) type {
                     if (went == .going) continue :outer;
                     rt.unlist(box);
                     defer rt.freeBox(box);
+                    try rt.endedTask(box, false);
                     if (!box.request.background()) event = try rt.ended(box, went);
                     continue :outer;
                 }

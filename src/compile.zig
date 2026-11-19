@@ -1414,6 +1414,7 @@ pub fn Compiled(comptime d: def.Machine) type {
                 .name = @tagName(t.name),
                 .operation = indexOf(namesOf(d.operations), @tagName(t.op)) orelse
                     @compileError("tasks." ++ @tagName(t.name) ++ ": \"" ++ @tagName(t.op) ++ "\" is not an operation"),
+                .while_running = t.while_running,
             };
             var sources: [d.sources.len]m.Source = undefined;
             for (&sources, d.sources) |*out, s| out.* = .{

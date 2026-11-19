@@ -503,7 +503,9 @@ pub fn Host(comptime M: type) type {
             }
 
             /// Starts `task`, one its source names. A task that can't start
-            /// now doesn't. Nothing is started once the run is off.
+            /// now doesn't, and one that runs once more, started while it
+            /// runs, starts again once its call ends: the run hears nothing
+            /// of which. Nothing is started once the run is off.
             pub fn start(run: *Run, task: M.Task) void {
                 if (run.isOff()) return;
                 run.poster.post(run.poster.ptr, run, .{ .task = task });

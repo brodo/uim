@@ -24,6 +24,7 @@ pub const Name = @TypeOf(.name);
 
 pub const Kind = tables.Kind;
 pub const Mode = tables.Mode;
+pub const WhileRunning = tables.WhileRunning;
 
 pub const Machine = struct {
     /// Where the machine starts.
@@ -346,6 +347,8 @@ pub const Task = struct {
     op: Name,
     /// The name of a condition: the task starts only while it holds.
     when: ?Name = null,
+    /// What a start of the task does while a call of it runs.
+    while_running: WhileRunning = .refused,
 };
 
 /// Where messages come from that arrive without being asked for, such as a

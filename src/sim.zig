@@ -49,10 +49,11 @@
 //! after its call left its step, a call of an
 //! operation ended, an error route taken, a task started, a notification
 //! sent, a change from outside that notified nothing, a form valid, a run of a
-//! source turned on and off, a source with a type of request on twice, and an
+//! source turned on and off, a source with a type of request on twice, a task
+//! that runs once more started while it ran and run once more, and an
 //! action of a view withheld for a reason its condition can give there. The
-//! runtime's `probe` tells it the routes, the error routes and the calls that
-//! ended. The steps up to the message that first
+//! runtime's `probe` tells it the routes, the error routes, the calls that
+//! ended and the tasks run once more. The steps up to the message that first
 //! reached a point are its prefix; so are those up to the message after which
 //! an action never sent in a view was first available, there or in any view,
 //! and those up to the first message that ended with a combination of values
@@ -182,6 +183,7 @@ pub fn Simulation(comptime M: type) type {
         const has_operations = tables.operations.len != 0;
         const has_effects = @typeInfo(M.Effect).@"enum".field_names.len != 0;
         const has_tasks = free_tasks.len != 0;
+        const has_any_tasks = tables.tasks.len != 0;
         const has_forms = @typeInfo(M.Form).@"enum".field_names.len != 0;
         const has_sources = tables.sources.len != 0;
 
@@ -322,6 +324,11 @@ pub fn Simulation(comptime M: type) type {
             /// Two runs of the source were on at once. A source without a
             /// type of request has no such point: it is on at most once.
             source_twice: M.Source,
+            /// The task, which runs once more, was started while a call of it ran. A task whose
+            /// start is refused while it runs has no such point, nor the next.
+            while_running: M.Task,
+            /// A call of the task that was started while it ran ended, and the task ran once more.
+            once_more: M.Task,
             /// An action of the view was withheld for the reason while the
             /// view was the top one. A view has one for each reason the
             /// `when` of an action it accepts can give there
@@ -361,6 +368,8 @@ pub fn Simulation(comptime M: type) type {
                     .source_on => |s| try w.print(".{{ .source_on = .{f} }}", .{id(s)}),
                     .source_off => |s| try w.print(".{{ .source_off = .{f} }}", .{id(s)}),
                     .source_twice => |s| try w.print(".{{ .source_twice = .{f} }}", .{id(s)}),
+                    .while_running => |t| try w.print(".{{ .while_running = .{f} }}", .{id(t)}),
+                    .once_more => |t| try w.print(".{{ .once_more = .{f} }}", .{id(t)}),
                     .reason => |x| switch (x.reason) {
                         inline else => |why, condition| try w.print(
                             ".{{ .reason = .{{ .view = .{f}, .reason = .{{ .{f} = .{f} }} }} }}",
@@ -394,6 +403,8 @@ pub fn Simulation(comptime M: type) type {
             source_on: usize,
             source_off: usize,
             source_twice: usize,
+            while_running: usize,
+            once_more: usize,
             reason: [tables.views.len]usize,
             len: usize,
         };
@@ -414,6 +425,27 @@ pub fn Simulation(comptime M: type) type {
             for (tables.sources) |s| n += @intFromBool(s.requested);
             break :blk n;
         };
+
+        /// The tasks that run once more, a start while they run taken: the place of each among
+        /// them, null for one whose start is refused while it runs.
+        const once_more_places: [tables.tasks.len]?usize = blk: {
+            var out: [tables.tasks.len]?usize = @splat(null);
+            var n: usize = 0;
+            for (tables.tasks, &out) |t, *place| if (t.while_running == .once_more) {
+                place.* = n;
+                n += 1;
+            };
+            break :blk out;
+        };
+        const once_more_count = blk: {
+            var n: usize = 0;
+            for (tables.tasks) |t| n += @intFromBool(t.while_running == .once_more);
+            break :blk n;
+        };
+
+        fn runsOnceMore(task: M.Task) bool {
+            return tables.tasks[@backingInt(task)].while_running == .once_more;
+        }
 
         const form_count = @typeInfo(M.Form).@"enum".field_names.len;
         const effect_count = @typeInfo(M.Effect).@"enum".field_names.len;
@@ -507,6 +539,10 @@ pub fn Simulation(comptime M: type) type {
             at += tables.sources.len;
             l.source_twice = at;
             at += twice_count;
+            l.while_running = at;
+            at += once_more_count;
+            l.once_more = at;
+            at += once_more_count;
             for (view_reasons, 0..) |given, i| {
                 l.reason[i] = at;
                 at += given.len;
@@ -523,7 +559,8 @@ pub fn Simulation(comptime M: type) type {
         /// each error route it can take, each of the machine's error routes,
         /// the tasks, the kinds of notification, a change from outside that
         /// notified nothing, each form valid, each source turned on and off,
-        /// and each with a type of request on twice.
+        /// each with a type of request on twice, and each task that runs once
+        /// more started while it ran and run once more.
         pub const points: [layout.len]Point = blk: {
             @setEvalBranchQuota(1_000_000);
             var out: [layout.len]Point = undefined;
@@ -563,6 +600,10 @@ pub fn Simulation(comptime M: type) type {
                 out[layout.source_off + i] = .{ .source_off = @fromBackingInt(i) };
                 if (twice_places[i]) |k| out[layout.source_twice + k] = .{ .source_twice = @fromBackingInt(i) };
             }
+            for (once_more_places, 0..) |place, i| if (place) |k| {
+                out[layout.while_running + k] = .{ .while_running = @fromBackingInt(i) };
+                out[layout.once_more + k] = .{ .once_more = @fromBackingInt(i) };
+            };
             for (view_reasons, 0..) |given, i| for (given, 0..) |id, k| {
                 out[layout.reason[i] + k] = .{ .reason = .{ .view = @fromBackingInt(i), .reason = M.reasons[id] } };
             };
@@ -795,6 +836,14 @@ pub fn Simulation(comptime M: type) type {
                     if (comptime !has_sources) unreachable;
                     return layout.source_twice + (twice_places[@backingInt(s)] orelse return null);
                 },
+                .while_running => |t| {
+                    if (comptime tables.tasks.len == 0) unreachable;
+                    return layout.while_running + (once_more_places[@backingInt(t)] orelse return null);
+                },
+                .once_more => |t| {
+                    if (comptime tables.tasks.len == 0) unreachable;
+                    return layout.once_more + (once_more_places[@backingInt(t)] orelse return null);
+                },
                 .reason => |x| {
                     if (comptime !M.has_reasons) unreachable;
                     return layout.reason[@backingInt(x.view)] + (reasonPlace(x.view, x.reason) orelse return null);
@@ -813,6 +862,8 @@ pub fn Simulation(comptime M: type) type {
                 .source_on => |s| .{ .source_on = s },
                 .source_off => |s| .{ .source_off = s },
                 .source_twice => |s| .{ .source_twice = s },
+                .while_running => |t| .{ .while_running = t },
+                .once_more => |t| .{ .once_more = t },
             };
         }
 
@@ -1139,6 +1190,12 @@ pub fn Simulation(comptime M: type) type {
             /// In a round, how many edits after the prefix left the form of each
             /// view invalid while the view was the top one.
             invalid_edits: [tables.views.len]u8 = @splat(0),
+            /// For each task that runs once more, the id of the call of it that was running when
+            /// a start of it was taken, until that call ends.
+            marked: [tables.tasks.len]?u64 = @splat(null),
+            /// A task whose marked call ended in the message that runs, where its condition held
+            /// after, and no call of it ran: the generic invariants report it.
+            not_run: ?M.Task = null,
 
             /// A simulator for a runtime that has not been started. `rt` and
             /// what `world` points to must outlive it.
@@ -1719,7 +1776,33 @@ pub fn Simulation(comptime M: type) type {
             fn resolve(sim: *Simulator, h: *const Held, outcome: Outcome) Allocator.Error!Event {
                 const ev = sim.rt.resolve(h.request.call.id, h.request.step, outcome);
                 if (ev != .rejected) try sim.pass(h.request, outcome);
+                const cancelled = outcome == .failure and outcome.failure.name == .Cancelled;
+                sim.endedMarked(h.request.call.id, cancelled, ev);
                 return ev;
+            }
+
+            /// After a resolve of the call `id`: a marked call that ended starts its task again,
+            /// unless it was this one and ended `cancelled`. Where a view is open and the task's
+            /// condition holds after the message, a call of it runs.
+            fn endedMarked(sim: *Simulator, id: u64, cancelled: bool, ev: Event) void {
+                if (comptime !has_any_tasks) return;
+                for (&sim.marked, 0..) |*mark, i| {
+                    const marked = mark.* orelse continue;
+                    if (sim.inFlight(marked)) continue;
+                    mark.* = null;
+                    if (cancelled and marked == id) continue;
+                    if (ev == .finished or ev == .failed or sim.rt.depth() == 0) continue;
+                    const which: M.Task = @fromBackingInt(@intCast(i));
+                    if (sim.callOfTask(which) != null) continue;
+                    const cx = .{ .state = sim.rt.state(), .view = @as(?M.View, sim.rt.top().?.view) };
+                    if (M.conditions.taskWhen(which, cx)) sim.not_run = which;
+                }
+            }
+
+            /// The id of the call of `which` in flight, if one is.
+            fn callOfTask(sim: *const Simulator, which: M.Task) ?u64 {
+                for (sim.rt.background.values()) |b| if (b.request.call.task == which) return b.request.call.id;
+                return null;
             }
 
             fn execute(sim: *Simulator, h: *Held) Allocator.Error!Outcome {
@@ -2179,9 +2262,23 @@ pub fn Simulation(comptime M: type) type {
                 if (sim.rt.depth() == 0) return false;
                 try sim.begin(.{ .task = which });
                 const what = try sim.scratch.allocator().print("task {t}", .{which});
+                const running = sim.callOfTask(which);
                 const ev = try sim.drive(sim.rt.startTask(which));
                 if (ev != .rejected) sim.reach(.{ .task = which });
                 try sim.did(what, ev, true);
+                return sim.startedWhileRunning(which, running, ev);
+            }
+
+            /// A start of `task` led to `ev`, while the call `running` of it ran, if one did: a
+            /// task that runs once more is never refused as `already_running`, and a start of it
+            /// taken marks that call.
+            fn startedWhileRunning(sim: *Simulator, which: M.Task, running: ?u64, ev: Event) Err!bool {
+                if (!runsOnceMore(which)) return true;
+                if (ev == .rejected and ev.rejected.reason == .already_running)
+                    return sim.violate("{t} runs once more, but a start of it was refused as running", .{which});
+                if (running) |id| if (ev != .rejected and sim.inFlight(id)) {
+                    sim.marked[@backingInt(which)] = id;
+                };
                 return true;
             }
 
@@ -2251,6 +2348,7 @@ pub fn Simulation(comptime M: type) type {
                             });
                     },
                     .task => |started| {
+                        const running = sim.callOfTask(started);
                         const ev = try sim.drive(sim.rt.postTask(on.id, started));
                         const refused = ev == .rejected and switch (ev.rejected.reason) {
                             // A task that can't start now doesn't.
@@ -2262,6 +2360,7 @@ pub fn Simulation(comptime M: type) type {
                         try sim.did(try a.print("post {t} #{d} task {t}", .{ source, on.id, started }), ev, true);
                         const refusal = "{t} started {t} for a run that is on, but it was rejected: {s}";
                         if (refused) return sim.violate(refusal, .{ source, started, reason.? });
+                        return sim.startedWhileRunning(started, running, ev);
                     },
                 }
                 return true;
@@ -2421,6 +2520,7 @@ pub fn Simulation(comptime M: type) type {
                 }
                 if (ev == .failed)
                     return sim.violate("the machine failed: {t} — {s}", .{ ev.failed.reason, ev.failed.cause });
+                defer sim.not_run = null;
                 if (check_after and ev != .finished) try sim.check(try sim.shownNow());
             }
 
@@ -2465,12 +2565,19 @@ pub fn Simulation(comptime M: type) type {
                 if (problems.list.items.len != 0) return sim.violate("{s}", .{problems.list.items[0]});
             }
 
-            /// The invariants that hold for every machine.
+            /// The invariants that hold for every machine. Beside them, a start of a task that
+            /// runs once more is never refused as `already_running`, and after a message that
+            /// ended a call of one that a start marked, but cancelled, a call of the task runs
+            /// where a view is open and its condition holds (`endedMarked`).
             fn generic(sim: *Simulator, shown: *const Shown, problems: *Problems) Err!void {
                 const depth = sim.rt.depth();
                 if (depth == 0) return;
                 if (shown.@"error") |e| if (e.name == .Internal)
                     try problems.add("an operation ended in Internal: {s}", .{e.cause});
+                if (sim.not_run) |unrun| try problems.add(
+                    "{t} was started while it ran, and didn't run once more after its call ended, its condition held",
+                    .{unrun},
+                );
 
                 var one_main = viewOf(sim.rt.frameAt(0).view).kind == .main;
                 for (1..depth) |i| one_main = one_main and viewOf(sim.rt.frameAt(i).view).kind != .main;
