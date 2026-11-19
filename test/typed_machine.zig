@@ -264,7 +264,7 @@ pub const machine: uim.Machine = .{
         .{ .name = .@"Op.Plain", .then = .stay, .effects = &.{.@"Fs.Plain"} },
         .{ .name = .@"Op.Run", .then = .stay, .request = Pick, .effects = &.{.@"Fs.Run"} },
         .{ .name = .@"Op.Draw", .then = .stay, .effects = &.{.@"Fs.Draw"} },
-        .{ .name = .@"Op.Copy", .then = .stay, .effects = &.{.@"Fs.Copy"} },
+        .{ .name = .@"Op.Copy", .then = .stay, .cancellable = true, .effects = &.{.@"Fs.Copy"} },
     },
     .effects = &.{
         .{ .name = .@"Fs.Pick", .request = Pick, .result = Found, .progress = Speed },

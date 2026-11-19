@@ -908,7 +908,7 @@ return values:
 ### 6.4 The host
 
 `Host` (`src/host.zig`) is the core thread. It is built from a runtime, an `Io`, the routes of
-the effects and of the sources, and three callbacks, and it has one function per message of
+the effects and of the sources, and four callbacks, and it has one function per message of
 §6.2.
 
 - **The mailbox** is an unbounded queue. A message call copies its data, queues it and returns;
@@ -930,7 +930,20 @@ the effects and of the sources, and three callbacks, and it has one function per
   shell reports its outcome with `resolve`, and its progress with `progress`, under the id of the
   call and that step. A
   shell's progress takes the way an executor's does, so it reaches the app core's `on_progress`
-  and the call's entry in `running` alike.
+  and the call's entry in `running` alike. The host tells the shell to stop an effect of its own
+  where it tells an executor's job to stop, through the stop callback, with the id of the call
+  and the step: at a cancel of its call; in a call marked as cancelling, when the effect is handed
+  and then told at once; once its call is no longer in flight, replaced or ended by a failure;
+  while a quit waits; and at `destroy`. Each effect is told at most once, before the event of the
+  message that led to it. The host keeps the shell's effects that are out, by call and step,
+  beside its jobs; one leaves when its outcome is handled, or once it was told to stop and the
+  runtime no longer waits for it. What stopping means is the shell's, as it is an executor's: it
+  ends the effect now, such as closing a picker, or lets it run to its end; while the core lives
+  it still resolves the effect, with `Cancelled` where it stopped it, and the host and the runtime
+  take that outcome as an executor's. A stop may cross an outcome already sent, and the shell
+  passes over a stop of an effect it resolved. A shell that passes no stop callback hears of no
+  stop
+  ([ADR 0212](../../docs/adr/0212-a-shell-is-told-to-stop-an-effect-of-its-own-where-an-executor-is-told-to-stop.md)).
 - **Sources.** A route names the runner of a source: `Host(M).sourceRoute(source, &impl)`. The
   host runs a source as it runs an effect: for each run the runtime turns on, it makes a `Run`
   with a copy of the run's request and runs the runner on a thread of its own, from on to off.
@@ -973,7 +986,8 @@ the effects and of the sources, and three callbacks, and it has one function per
   waits for a blocking call, the event is a `shown` whose `running` holds that call with its
   mode, blocking.
 - **Quitting.** At a quit that waits, and after every message while it waits, the host tells
-  every job to stop, and the executor ends at once or goes on to its end. It hands the runtime
+  every job to stop, and the executor ends at once or goes on to its end; it tells the shell to
+  stop each effect of its own, before the event. It hands the runtime
   each report, and the shell a `shown` with `quitting` as each call ends while others run, and
   `finished` after the last (§2). The shell destroys the host after `finished`.
 - **Data.** A message carries its data as values of the machine's Zig types. The host copies
@@ -995,14 +1009,18 @@ the effects and of the sources, and three callbacks, and it has one function per
   core. No message and no hook of the app core returns `OutOfMemory`; a hook allocates with
   `uim.must`.
 - **Shutting down.** Destroying the host handles the messages queued so far; then the core
-  thread passes every run the runtime holds as on as turned off, the way a message turns runs
-  off: a runner's is set off and its runner told, and a shell's goes to the run callback, a run
-  a message handled during `destroy` turned on among them. An off at `destroy` comes after the
-  event of the last message, answers no message and leads to no event; the log holds nothing of
-  it, and the runtime is not told, as it is destroyed right after. A message a shell sends then
-  is dropped, as is everything queued after the host's stop. The host then tells every executor
-  to stop and waits for the executors and the runners; no callback runs after `destroy` returns
-  ([ADR 0206](../../docs/adr/0206-destroy-turns-off-every-run-through-the-callback-that-turned-it-on.md)).
+  thread tells the shell to stop each effect of its own not told yet, an effect handed during
+  `destroy` among them, through the stop callback, and then passes every run the runtime holds
+  as on as turned off, the way a message turns runs off: a runner's is set off and its runner
+  told, and a shell's goes to the run callback, a run a message handled during `destroy` turned
+  on among them. A stop and an off at `destroy` come after the event of the last message, answer
+  no message and lead to no event; the log holds nothing of them, and the runtime is not told,
+  as it is destroyed right after. A message a shell sends then is dropped, as is everything
+  queued after the host's stop. The host then tells every executor to stop and waits for the
+  executors and the runners; no callback runs after `destroy` returns, and by then every effect
+  whose outcome the host did not handle has been told to stop
+  ([ADR 0206](../../docs/adr/0206-destroy-turns-off-every-run-through-the-callback-that-turned-it-on.md),
+  [ADR 0212](../../docs/adr/0212-a-shell-is-told-to-stop-an-effect-of-its-own-where-an-executor-is-told-to-stop.md)).
 
 ### 6.5 C ABI
 
@@ -1148,7 +1166,16 @@ typedef struct app_run {
 } app_run;
 
 typedef void (*app_event_fn)(void *ctx, const app_event *event);
+// The core tells the shell through on_effect_stop when the effect is to stop.
 typedef void (*app_effect_fn)(void *ctx, const app_effect *effect);
+// Tells the shell to stop the shell effect at `step` of the call `request_id`: its call was
+// cancelled, or was replaced, or the session failed; a quit waits for it; or app_destroy runs.
+// Once for an effect, unless its outcome reached the core first; a stop of an effect the shell
+// has resolved is passed over. What stopping means is the shell's: it ends the effect now or lets
+// it run to its end. While the core lives the shell still resolves it: with Cancelled where it
+// stopped it, else with its outcome. One in app_destroy comes after the last event, and what the
+// shell sends then is dropped.
+typedef void (*app_effect_stop_fn)(void *ctx, uint64_t request_id, uint32_t step);
 // A run turned on is turned off once, by the time app_destroy returns, unless the shell ended it
 // with app_end_run. One turned off in app_destroy comes after the last event; a message sent for
 // it then is dropped.
@@ -1161,14 +1188,16 @@ typedef void (*app_line_fn)(void *ctx, const char *line, size_t len);
 // in Zig, or `const void *` and NULL for a machine without one; the core copies it. NULL if it
 // fails, or the settings are NULL or can't be read.
 app_core *app_create(const app_settings *settings);
-// Handles the messages queued so far, then turns off every run of the shell's that is on, through
-// on_run on the core thread, stops every thread and frees the core. No callback runs after it
-// returns. Not from inside a callback.
+// Handles the messages queued so far, then tells the shell to stop each effect of its own whose
+// outcome it has not handled, through on_effect_stop, and turns off every run of the shell's that
+// is on, through on_run, both on the core thread; stops every thread and frees the core. No
+// callback runs after it returns, and no function but the release ones may be called with the
+// core then. Not from inside a callback.
 void      app_destroy(app_core *);
-// Begins the session with the callbacks; `on_effect` and `on_run` may be NULL. The number of
-// its message, as for the messages below.
-uint64_t  app_start(app_core *, app_event_fn on_event, app_effect_fn on_effect, app_run_fn on_run,
-                    void *ctx);
+// Begins the session with the callbacks; `on_effect`, `on_effect_stop` and `on_run` may be NULL.
+// The number of its message, as for the messages below.
+uint64_t  app_start(app_core *, app_event_fn on_event, app_effect_fn on_effect,
+                    app_effect_stop_fn on_effect_stop, app_run_fn on_run, void *ctx);
 
 // Messages: queued for the core thread; they return immediately, with the number of the message,
 // which `answers` of the event that answers it holds. Outcomes arrive via on_event.

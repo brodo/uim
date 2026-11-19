@@ -96,6 +96,14 @@ static void on_effect(void *ctx, const t_effect *effect) {
     t_release_effect(effect);
 }
 
+/* A stop of a shell effect, by its call and its step: this shell resolves each effect as it is
+ * handed, so it passes over the stop. */
+static void on_effect_stop(void *ctx, uint64_t request_id, uint32_t step) {
+    (void)ctx;
+    (void)request_id;
+    (void)step;
+}
+
 /* A run of a source of the shell's: its request as its struct, and what it posts under its id. */
 /* A line of the log, for a bug report: the shell appends it and a newline wherever it keeps the log. */
 static void on_line(void *ctx, const char *line, size_t len) {
@@ -125,7 +133,7 @@ int shell_main(void) {
     /* Recording is turned on before the session starts. */
     t_record(core, on_line, nullptr);
     /* The callbacks come after the core, so their context can be the core. */
-    t_start(core, on_event, on_effect, on_run, core);
+    t_start(core, on_event, on_effect, on_effect_stop, on_run, core);
     t_send_open(core, 1, &path);
     t_notify_moved(core, &path);
     /* A shell that passes a union sets the tag and the pointer of its case. */

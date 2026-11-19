@@ -1,7 +1,8 @@
 //! The C ABI of a core built on `Host`: one opaque core, message calls that
-//! only queue, and three callbacks that run on the core thread: of events,
-//! of shell effects and of runs of the shell's sources. An event is a C
-//! struct. A shell posts for a run of a source of its own by the run's id.
+//! only queue, and four callbacks that run on the core thread: of events,
+//! of shell effects, of their stops and of runs of the shell's sources. An
+//! event is a C struct. A shell posts for a run of a source of its own by the
+//! run's id.
 //!
 //! Every value that crosses has a type in the machine: the params and the
 //! view model of a view, the items of its lists, the payload of an action,
@@ -97,8 +98,20 @@ pub const EventFn = *const fn (ctx: ?*anyopaque, event: *const Event) callconv(.
 /// Receives a shell effect to run, on the core thread. The shell reports
 /// progress with `progress` and the outcome with `resolve`, each with the
 /// effect's `request_id` and `step`, and the effect is the shell's until it
-/// calls `release_effect`.
+/// calls `release_effect`. The core tells the shell through `EffectStopFn`
+/// when the effect is to stop.
 pub const EffectFn = *const fn (ctx: ?*anyopaque, effect: *const Effect) callconv(.c) void;
+
+/// Tells the shell to stop the shell effect at `step` of the call
+/// `request_id`, on the core thread: its call was cancelled, or was replaced,
+/// or the session failed; a quit waits for it; or `destroy` runs. Once for an
+/// effect, unless its outcome reached the core first; a stop of an effect the
+/// shell has resolved is passed over. What stopping means is the shell's: it
+/// ends the effect now or lets it run to its end. While the core lives the
+/// shell still resolves it: with `Cancelled` where it stopped it, else with
+/// its outcome. One in `destroy` comes after the last event, and what the
+/// shell sends then is dropped.
+pub const EffectStopFn = *const fn (ctx: ?*anyopaque, request_id: u64, step: u32) callconv(.c) void;
 
 /// Receives a run of a source of the shell's that was turned on or off, on
 /// the core thread. The shell runs it from on to off, posts for it with
@@ -639,6 +652,7 @@ pub fn Abi(comptime Project: type) type {
         const Callbacks = struct {
             on_event: EventFn,
             on_effect: ?EffectFn,
+            on_effect_stop: ?EffectStopFn,
             on_run: ?RunFn,
             ctx: ?*anyopaque,
         };
@@ -684,17 +698,20 @@ pub fn Abi(comptime Project: type) type {
                 .ctx = core,
                 .onEvent = onEvent,
                 .onEffect = onEffect,
+                .onEffectStop = onEffectStop,
                 .onRun = onRun,
             });
             return core;
         }
 
-        /// Handles the messages queued so far, then turns off every run of
-        /// the shell's that is on, through `on_run` on the core thread, stops
-        /// every thread and frees the core. No callback runs after it
-        /// returns. Not from inside a
-        /// callback. The events, effects and windows the shell holds stay
-        /// valid until it releases them.
+        /// Handles the messages queued so far, then tells the shell to stop
+        /// each effect of its own whose outcome it has not handled, through
+        /// `on_effect_stop`, and turns off every run of the shell's that is
+        /// on, through `on_run`, both on the core thread; stops every thread
+        /// and frees the core. No callback runs after it returns, and no
+        /// function but the release ones may be called with the core then.
+        /// Not from inside a callback. The events, effects and windows the
+        /// shell holds stay valid until it releases them.
         pub fn destroy(core: ?*Core) callconv(.c) void {
             const c = core orelse return;
             c.host.destroy();
@@ -709,7 +726,9 @@ pub fn Abi(comptime Project: type) type {
         /// Passes the callbacks and their context, and begins the session:
         /// the number of its message, as a message function returns it.
         /// `on_effect` may be null: a shell effect then fails as `Internal`;
-        /// and `on_run`: a run of a source of the shell's then posts nothing.
+        /// `on_effect_stop`: the shell then hears of no stop, and runs each
+        /// effect to its end; and `on_run`: a run of a source of the shell's
+        /// then posts nothing.
         /// It sets the flag the message functions read before it queues
         /// anything; a message sent before it is dropped. A second `start`
         /// keeps the callbacks of the first. It is not called concurrently
@@ -718,11 +737,18 @@ pub fn Abi(comptime Project: type) type {
             core: *Core,
             on_event: EventFn,
             on_effect: ?EffectFn,
+            on_effect_stop: ?EffectStopFn,
             on_run: ?RunFn,
             ctx: ?*anyopaque,
         ) callconv(.c) u64 {
             if (!core.started.load(.acquire)) {
-                core.callbacks = .{ .on_event = on_event, .on_effect = on_effect, .on_run = on_run, .ctx = ctx };
+                core.callbacks = .{
+                    .on_event = on_event,
+                    .on_effect = on_effect,
+                    .on_effect_stop = on_effect_stop,
+                    .on_run = on_run,
+                    .ctx = ctx,
+                };
                 core.started.store(true, .release);
             }
             return core.host.start();
@@ -1116,6 +1142,16 @@ pub fn Abi(comptime Project: type) type {
                 return;
             };
             run(core.callbacks.ctx, writeEffect(core.gpa, request) catch oom());
+        }
+
+        /// Only for an effect `on_effect` was handed: one the core failed
+        /// itself, without a shell that runs it, is not the shell's to stop.
+        fn onEffectStop(ctx: ?*anyopaque, request_id: u64, step: u32) void {
+            if (comptime !has_effects) unreachable;
+            const core: *Core = @ptrCast(@alignCast(ctx.?));
+            if (!core.started.load(.acquire) or core.callbacks.on_effect == null) return;
+            const on_effect_stop = core.callbacks.on_effect_stop orelse return;
+            on_effect_stop(core.callbacks.ctx, request_id, step);
         }
 
         fn onRun(ctx: ?*anyopaque, switched: Rt.Switched) void {

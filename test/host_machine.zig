@@ -1,7 +1,8 @@
 //! A small machine for host_test.zig: operations in every mode, a task, a
 //! list, notifications, a form no view has, and sources: two intervals, one
 //! that starts the task and one that posts, a folder per request that a
-//! runner of the test watches, and one of the shell's.
+//! runner of the test watches, and one of the shell's; and a route that leads
+//! back to itself while the shell's source is wanted, which fails the session.
 
 const uim = @import("uim");
 
@@ -90,6 +91,7 @@ pub const machine: uim.Machine = .{
                 .{ .name = .push, .do = .to(.@"Op.Push") },
                 .{ .name = .copy, .do = .to(.@"Op.Copy") },
                 .{ .name = .quit, .do = .quit },
+                .{ .name = .spin, .do = .to(.Spin) },
             },
         },
         .{
@@ -109,6 +111,9 @@ pub const machine: uim.Machine = .{
                 .{ .name = .close, .do = .back },
             },
         },
+    },
+    .routes = &.{
+        .{ .name = .Spin, .cases = &.{.{ .when = .shellWanted, .do = .to(.Spin) }}, .otherwise = .to(.Home) },
     },
     .subject = Subject,
     // Each operation asks for one effect of its name without `Op.`, with the call's request.

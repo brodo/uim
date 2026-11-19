@@ -368,12 +368,20 @@ const Recorder = struct {
     events_before_run: std.ArrayList(usize) = .empty,
     /// When set, the shell posts for each run it is told is off, from inside the callback.
     post_at_off: ?*Host = null,
+    /// The shell effects told to stop, in order.
+    stops: std.ArrayList(Stop) = .empty,
+    /// When set, the shell resolves each effect it is told to stop as `Cancelled`, from inside the callback.
+    resolve_at_stop: ?*Host = null,
     /// When set, the next event asks for a slice from inside the callback.
     slice_from_callback: ?*Host = null,
     slice_error: ?Host.SliceError = null,
 
     /// A shell effect: the id of its call, its step, the effect's name and its payload.
     const Effect = struct { id: u64, step: u32, effect: []const u8, payload: []const u8 };
+
+    /// A shell effect told to stop, by the id of its call and its step, with how many events and
+    /// effects came before it.
+    const Stop = struct { id: u64, step: u32, events_before: usize, effects_before: usize };
 
     fn deinit(r: *Recorder) void {
         for (r.events.items) |e| r.gpa.free(e);
@@ -386,7 +394,47 @@ const Recorder = struct {
         r.effects.deinit(r.gpa);
         r.runs.deinit(r.gpa);
         r.events_before_run.deinit(r.gpa);
+        r.stops.deinit(r.gpa);
         r.* = undefined;
+    }
+
+    fn onEffectStop(ctx: ?*anyopaque, request_id: u64, step: u32) void {
+        const r: *Recorder = @ptrCast(@alignCast(ctx.?));
+        r.mutex.lockUncancelable(r.io);
+        r.stops.append(r.gpa, .{
+            .id = request_id,
+            .step = step,
+            .events_before = r.events.items.len,
+            .effects_before = r.effects.items.len,
+        }) catch @panic("out of memory");
+        r.mutex.unlock(r.io);
+        r.changed.broadcast(r.io);
+        if (r.resolve_at_stop) |host| {
+            _ = host.resolve(request_id, step, .{ .failure = .{ .name = .Cancelled } });
+        }
+    }
+
+    /// The stop number `index`, once the shell was told it.
+    fn stop(r: *Recorder, index: usize) !Stop {
+        r.mutex.lockUncancelable(r.io);
+        defer r.mutex.unlock(r.io);
+        while (r.stops.items.len <= index) try r.changed.waitTimeout(r.io, &r.mutex, timeout);
+        return r.stops.items[index];
+    }
+
+    /// How many stops the shell was told so far.
+    fn stopCount(r: *Recorder) usize {
+        r.mutex.lockUncancelable(r.io);
+        defer r.mutex.unlock(r.io);
+        return r.stops.items.len;
+    }
+
+    /// The number of the message the event at `index` answers, once it came.
+    fn numberAt(r: *Recorder, index: usize) !u64 {
+        r.mutex.lockUncancelable(r.io);
+        defer r.mutex.unlock(r.io);
+        while (r.answered.items.len <= index) try r.changed.waitTimeout(r.io, &r.mutex, timeout);
+        return r.answered.items[index].number;
     }
 
     /// A run of the shell's source: it has no request, so the switch holds nothing to copy.
@@ -530,6 +578,8 @@ const Fixture = struct {
         shell: bool = true,
         /// The shell runs Push, which has no route then.
         shell_push: bool = false,
+        /// The shell runs Load, which has no route then.
+        shell_load: bool = false,
     };
 
     fn create(config: Config) !*Fixture {
@@ -544,8 +594,14 @@ const Fixture = struct {
         f.recorder = .{ .gpa = gpa, .io = io };
         f.rt = Rt.create(gpa, .of(&f.core));
         errdefer f.rt.destroy();
-        // One gate runs four effects, Push last; Copy is the shell's.
-        f.routes = Host.routesOf(&.{ .Save, .Load, .Bg, .Push }, &f.gate);
+        // One gate runs four effects, less those the config gives the shell; Copy is the shell's.
+        var routed: usize = 0;
+        for (Host.routesOf(&.{ .Save, .Load, .Bg, .Push }, &f.gate)) |route| {
+            if (config.shell_push and route.effect == .Push) continue;
+            if (config.shell_load and route.effect == .Load) continue;
+            f.routes[routed] = route;
+            routed += 1;
+        }
         f.watcher = .{ .io = io };
         f.source_routes = .{
             Host.sourceRoute(.Ticking, uim.host.every),
@@ -553,11 +609,12 @@ const Fixture = struct {
             Host.sourceRoute(.Folder, &f.watcher),
         };
         f.host = try Host.create(gpa, io, f.rt, .{
-            .routes = f.routes[0 .. f.routes.len - @intFromBool(config.shell_push)],
+            .routes = f.routes[0..routed],
             .sources = &f.source_routes,
             .ctx = &f.recorder,
             .onEvent = Recorder.onEvent,
             .onEffect = if (config.shell) Recorder.onEffect else null,
+            .onEffectStop = if (config.shell) Recorder.onEffectStop else null,
             .onRun = Recorder.onRun,
         });
         return f;
@@ -828,6 +885,138 @@ test "the shell can't report progress of an effect an executor runs; the executo
     _ = try f.recorder.next("\"progress\":5");
     const done = try f.recorder.next("\"last\":[\"Op.Push ok\"]");
     try expectContains(done, "\"progress\":5");
+}
+
+// ---- stopping a shell's effect ----
+
+test "a shell effect is told to stop once at the cancel of its call, before the event; Cancelled ends it" {
+    const f = try Fixture.started(.{ .shell_push = true });
+    defer f.destroy();
+    const r = &f.recorder;
+    _ = f.host.send(.push, {}, null);
+    const effect = try r.effect(0);
+    const id = try runningId(try r.next("\"op\":\"Op.Push\""));
+    _ = f.host.cancel(id);
+    _ = try r.next("\"cancelling\":true");
+    const stop = try r.stop(0);
+    try expectEqual(.{ effect.id, effect.step }, .{ stop.id, stop.step });
+    // The event that says the call is cancelling comes after the stop.
+    try expectEqual(r.cursor - 1, stop.events_before);
+    // A second cancel tells the shell nothing more.
+    _ = f.host.cancel(id);
+    _ = f.host.resolve(effect.id, effect.step, .{ .failure = .{ .name = .Cancelled } });
+    const done = try r.next("\"running\":[]");
+    try expectContains(done, "\"last\":[\"Op.Push Cancelled\"]");
+    try expectEqual(1, r.stopCount());
+}
+
+test "a shell effect asked for in a call marked as cancelling is handed, then told to stop at once" {
+    const f = try Fixture.started(.{ .shell_push = true });
+    defer f.destroy();
+    const r = &f.recorder;
+    _ = f.host.send(.push, {}, null);
+    const first = try r.effect(0);
+    _ = f.host.cancel(first.id);
+    _ = try r.stop(0);
+    // The failure asks for the effect again, as the next step of the call marked as cancelling.
+    _ = f.host.resolve(first.id, first.step, .{ .failure = .{ .name = .@"Git.Failed", .cause = "again" } });
+    const second = try r.effect(1);
+    try expectEqual(.{ first.id, @as(u32, 2) }, .{ second.id, second.step });
+    const stop = try r.stop(1);
+    try expectEqual(.{ second.id, second.step }, .{ stop.id, stop.step });
+    try expectEqual(2, stop.effects_before);
+    _ = f.host.resolve(second.id, second.step, .{ .failure = .{ .name = .Cancelled } });
+    _ = try r.next("\"last\":[\"Op.Push Cancelled\"]");
+    try expectEqual(2, r.stopCount());
+}
+
+test "a shell effect of a replaced call is told to stop before the event, and its outcome is passed on" {
+    const f = try Fixture.started(.{ .shell_load = true });
+    defer f.destroy();
+    const r = &f.recorder;
+    _ = f.host.send(.load, .{}, null);
+    const replaced = try r.effect(0);
+    _ = try r.next("\"op\":\"Op.Load\"");
+    const newer = f.host.send(.load, .{ .n = 2 }, null);
+    const stop = try r.stop(0);
+    try expectEqual(.{ replaced.id, replaced.step }, .{ stop.id, stop.step });
+    try expectEqual(newer, try r.numberAt(stop.events_before));
+    // Its outcome ends its hold on the subject: then the newer call's effect is handed.
+    _ = f.host.resolve(replaced.id, replaced.step, .{ .result = .{ .Load = .{ .n = 1 } } });
+    const effect = try r.effect(1);
+    try expect(effect.id != replaced.id);
+    _ = f.host.resolve(effect.id, effect.step, .{ .result = .{ .Load = .{ .n = 2 } } });
+    const done = try r.next("Op.Load ok 2");
+    try expectContains(done, "\"last\":[\"Op.Load Superseded\",\"Op.Load ok 2\"]");
+    try expectEqual(1, r.stopCount());
+}
+
+test "at a quit that waits, a shell effect is told to stop before the event, and the session ends at its resolve" {
+    const f = try Fixture.started(.{});
+    defer f.destroy();
+    const r = &f.recorder;
+    _ = f.host.send(.copy, {}, null);
+    const effect = try r.effect(0);
+    _ = try r.next("\"blocking\":\"Op.Copy\"");
+    _ = f.host.send(.quit, {}, null);
+    _ = try r.next("\"quitting\":true");
+    const stop = try r.stop(0);
+    try expectEqual(.{ effect.id, effect.step }, .{ stop.id, stop.step });
+    try expectEqual(r.cursor - 1, stop.events_before);
+    // It could not be stopped: the shell resolves it with its result.
+    _ = f.host.resolve(effect.id, effect.step, .{ .result = .{ .Copy = .{} } });
+    _ = try r.next("\"type\":\"finished\"");
+    try expectEqual(1, r.stopCount());
+}
+
+test "at a failure of the session, a shell effect is told to stop before the event" {
+    const f = try Fixture.started(.{ .shell_push = true });
+    const r = &f.recorder;
+    _ = f.host.send(.push, {}, null);
+    const effect = try r.effect(0);
+    _ = try r.next("\"op\":\"Op.Push\"");
+    _ = f.host.notify(.{ .want = .{ .shell = true } });
+    _ = try r.next("\"external\":1");
+    _ = f.host.send(.spin, {}, null);
+    _ = try r.next("\"type\":\"failed\"");
+    const stop = try r.stop(0);
+    try expectEqual(.{ effect.id, effect.step }, .{ stop.id, stop.step });
+    try expectEqual(r.cursor - 1, stop.events_before);
+    // Its outcome is late, and destroy tells it nothing more.
+    _ = f.host.resolve(effect.id, effect.step, .{ .failure = .{ .name = .Cancelled } });
+    f.host.destroy();
+    defer f.free();
+    try expectEqual(1, r.stops.items.len);
+}
+
+test "destroy tells each shell effect not resolved to stop after the last event, once, and drops what it sends" {
+    const f = try Fixture.started(.{ .shell_push = true, .shell_load = true });
+    const r = &f.recorder;
+    // Resolved: never told.
+    _ = f.host.send(.load, .{ .n = 1 }, null);
+    const resolved = try r.effect(0);
+    _ = f.host.resolve(resolved.id, resolved.step, .{ .result = .{ .Load = .{ .n = 1 } } });
+    _ = try r.next("Op.Load ok 1");
+    // Told as a newer call replaced it, and not resolved: the newer one waits for its subject.
+    _ = f.host.send(.load, .{ .n = 2 }, null);
+    const replaced = try r.effect(1);
+    _ = f.host.send(.load, .{ .n = 3 }, null);
+    _ = try r.stop(0);
+    // Handed during destroy: asked for by a message queued before it.
+    const last = f.host.send(.push, {}, null);
+    // What the shell sends from a stop at destroy is dropped.
+    r.resolve_at_stop = f.host;
+    f.host.destroy();
+    defer f.free();
+    try expectEqual(3, r.effects.items.len);
+    const handed = r.effects.items[2];
+    try expectEqualStrings("Push", handed.effect);
+    try expectEqual(2, r.stops.items.len);
+    try expectEqual(.{ replaced.id, replaced.step }, .{ r.stops.items[0].id, r.stops.items[0].step });
+    const at_destroy = r.stops.items[1];
+    try expectEqual(.{ handed.id, handed.step }, .{ at_destroy.id, at_destroy.step });
+    try expectEqual(r.events.items.len, at_destroy.events_before);
+    try expectEqual(last, r.answered.items[r.answered.items.len - 1].number);
 }
 
 // ---- what a correct caller doesn't send ----
@@ -1364,12 +1553,12 @@ test "the C ABI: a session through the exported functions" {
     // Before the start a message is dropped where it is sent: its number is 0, which no message gets.
     try expectEqual(0, C.send(core, 1, act(.save), null));
     try expectEqual(0, C.notify(core, @backingInt(g.NotificationKind.appActivated), null));
-    try expectEqual(1, C.start(core, cEvent, cEffect, null, &recorder));
+    try expectEqual(1, C.start(core, cEvent, cEffect, null, null, &recorder));
     try expectEqualStrings(
         "{\"type\":\"shown\",\"view\":\"Home\",\"kind\":\"main\",\"params\":false,\"stack\":[\"Home\"]," ++
             "\"error\":null," ++
             "\"viewModel\":{\"last\":[],\"settled\":0,\"progress\":0,\"external\":0}," ++
-            "\"actions\":[\"save\",\"load\",\"push\",\"copy\",\"quit\"]," ++
+            "\"actions\":[\"save\",\"load\",\"push\",\"copy\",\"quit\",\"spin\"]," ++
             "\"blocking\":null,\"running\":[],\"revision\":1,\"quitting\":false}",
         try recorder.next("shown"),
     );
@@ -1489,7 +1678,7 @@ test "the C ABI: a shell reports the progress of its effect, which reaches the a
     defer recorder.deinit();
     const core = C.create(null).?;
     defer C.destroy(core);
-    _ = C.start(core, cEvent, cEffect, null, &recorder);
+    _ = C.start(core, cEvent, cEffect, null, null, &recorder);
     _ = try recorder.next("shown");
 
     // Push has no route in this project: the shell runs it.
@@ -1581,7 +1770,7 @@ test "the C ABI: a session it records, read back and replayed on a fresh runtime
     const core = C.create(null).?;
     defer C.destroy(core);
     C.record(core, Lines.onLine, &lines);
-    _ = C.start(core, cEvent, cEffect, null, &r);
+    _ = C.start(core, cEvent, cEffect, null, null, &r);
     _ = try r.next("shown");
     // The first line, which names the machine, and the line of `start`, before its event.
     const first = try lines.copy();
@@ -1650,7 +1839,7 @@ test "the C ABI: recording is turned on before the session starts, or not at all
     var lines: Lines = .{ .gpa = std.testing.allocator, .io = std.testing.io };
     defer lines.deinit();
     const core = C.create(null).?;
-    _ = C.start(core, cEvent, cEffect, null, &seen);
+    _ = C.start(core, cEvent, cEffect, null, null, &seen);
     C.record(core, Lines.onLine, &lines);
     _ = try seen.next("shown");
     C.destroy(core);

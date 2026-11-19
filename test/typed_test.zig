@@ -972,6 +972,14 @@ const Log = struct {
         }) catch @panic("out of memory");
         log.add(&out, effect);
     }
+
+    /// A shell effect to stop: `stop <request id> <step>`.
+    fn onEffectStop(ctx: ?*anyopaque, request_id: u64, step: u32) callconv(.c) void {
+        const log: *Log = @ptrCast(@alignCast(ctx.?));
+        var out: Io.Writer.Allocating = .init(log.gpa);
+        out.writer.print("stop {d} {d}", .{ request_id, step }) catch @panic("out of memory");
+        log.add(&out, null);
+    }
 };
 
 fn describeEvent(w: *Io.Writer, event: *const h.t_event) Io.Writer.Error!void {
@@ -1127,7 +1135,7 @@ test "a session through the C header: structs in, structs out" {
     if (created_with.?.child_sees) |seen| try expectEqualStrings("", seen);
 
     // The start is the first message; a typed function returns the number of its message too.
-    try expectEqual(1, h.t_start(core, Log.onEvent, Log.onEffect, null, &log));
+    try expectEqual(1, h.t_start(core, Log.onEvent, Log.onEffect, null, null, &log));
     try expectEqualStrings("shown Home revision=1 blocking=- params=NULL model=null", try log.next());
 
     // A payload as a struct becomes the params of the view, as a struct. It
@@ -1423,7 +1431,7 @@ test "a shell runs the sources without a route: it hears of each run and posts f
     const setup: h.t_settings = .{ .label = "runs", .has_limit = 0, .limit = 0 };
     const core = h.t_create(&setup).?;
     defer h.t_destroy(core);
-    _ = h.t_start(core, Log.onEvent, Log.onEffect, Log.onRun, &log);
+    _ = h.t_start(core, Log.onEvent, Log.onEffect, null, Log.onRun, &log);
     // The runs are turned on with the first view, each with its request as its struct.
     try expectEqualStrings("run Watch on 1 path=a", try log.next());
     try expectEqualStrings("run Tick on 2 every=60000", try log.next());
@@ -1462,7 +1470,7 @@ test "a shell that destroys the core without a quit hears on_run with on 0 for e
     defer log.deinit();
     const setup: h.t_settings = .{ .label = "runs", .has_limit = 0, .limit = 0 };
     const core = h.t_create(&setup).?;
-    _ = h.t_start(core, Log.onEvent, Log.onEffect, Log.onRun, &log);
+    _ = h.t_start(core, Log.onEvent, Log.onEffect, null, Log.onRun, &log);
     try expectEqualStrings("run Watch on 1 path=a", try log.next());
     try expectEqualStrings("run Tick on 2 every=60000", try log.next());
     try expectEqualStrings("shown Home revision=1 blocking=- params=NULL model=null", try log.next());
@@ -1480,7 +1488,7 @@ test "a shell reports the progress of its effect through the C header, as an exe
     const setup: h.t_settings = .{ .label = "progress", .has_limit = 0, .limit = 0 };
     const core = h.t_create(&setup).?;
     defer h.t_destroy(core);
-    _ = h.t_start(core, Log.onEvent, Log.onEffect, null, &log);
+    _ = h.t_start(core, Log.onEvent, Log.onEffect, null, null, &log);
     try expectEqualStrings("shown Home revision=1 blocking=- params=NULL model=null", try log.next());
 
     _ = h.t_send_copy(core, 1);
@@ -1560,6 +1568,45 @@ test "a shell reports the progress of its effect through the C header, as an exe
     try expectEqualStrings("finished", try log.next());
 }
 
+test "a shell is told through the C header to stop its effect at a cancel and at destroy, once for each" {
+    const gpa = std.testing.allocator;
+    var log: Log = .{ .gpa = gpa, .io = std.testing.io };
+    defer log.deinit();
+    const setup: h.t_settings = .{ .label = "stops", .has_limit = 0, .limit = 0 };
+    const core = h.t_create(&setup).?;
+    _ = h.t_start(core, Log.onEvent, Log.onEffect, Log.onEffectStop, null, &log);
+    try expectEqualStrings("shown Home revision=1 blocking=- params=NULL model=null", try log.next());
+
+    _ = h.t_send_copy(core, 1);
+    try expectEqualStrings("effect Fs.Copy subject=NULL NULL", try log.next());
+    _ = try log.next();
+    const first = .{ log.request, log.step };
+    // The stop names the call and the step, and comes before the event of the cancel.
+    _ = h.t_cancel(core, first[0]);
+    const stop = try gpa.print("stop {d} {d}", .{ first[0], first[1] });
+    defer gpa.free(stop);
+    try expectEqualStrings(stop, try log.next());
+    try expect(std.mem.startsWith(u8, try log.next(), "shown Home revision=1 blocking=Op.Copy"));
+    // A second cancel tells the shell nothing more; the shell stopped the effect, and says so.
+    _ = h.t_cancel(core, first[0]);
+    _ = try log.next();
+    _ = h.t_fail(core, first[0], first[1], h.T_ERROR_Cancelled, null);
+    try expectEqualStrings("shown Err revision=2 blocking=- params=NULL error=Cancelled: model=null", try log.next());
+    _ = h.t_send_close(core, 2);
+    try expectEqualStrings("shown Home revision=3 blocking=- params=NULL model=null", try log.next());
+
+    // An effect out at destroy is told to stop after the last event, and the stopped one is not told again.
+    _ = h.t_send_copy(core, 3);
+    try expectEqualStrings("effect Fs.Copy subject=NULL NULL", try log.next());
+    _ = try log.next();
+    const second = .{ log.request, log.step };
+    h.t_destroy(core);
+    try expectEqual(1, log.pending());
+    const at_destroy = try gpa.print("stop {d} {d}", .{ second[0], second[1] });
+    defer gpa.free(at_destroy);
+    try expectEqualStrings(at_destroy, try log.next());
+}
+
 test "a view model, the items of a list, a notification and the fields of a form as structs" {
     const gpa = std.testing.allocator;
     var log: Log = .{ .gpa = gpa, .io = std.testing.io };
@@ -1567,7 +1614,7 @@ test "a view model, the items of a list, a notification and the fields of a form
     const setup: h.t_settings = .{ .label = "second", .has_limit = 0, .limit = 0 };
     const core = h.t_create(&setup).?;
     defer h.t_destroy(core);
-    _ = h.t_start(core, Log.onEvent, Log.onEffect, null, &log);
+    _ = h.t_start(core, Log.onEvent, Log.onEffect, null, null, &log);
     try expectEqualStrings("shown Home revision=1 blocking=- params=NULL model=null", try log.next());
 
     // A window of items, as structs one after another.
@@ -1658,7 +1705,7 @@ test "a tagged union through the C header: a field, the items of a list and a wh
     const setup: h.t_settings = .{ .label = "unions", .has_limit = 0, .limit = 0 };
     const core = h.t_create(&setup).?;
     defer h.t_destroy(core);
-    _ = h.t_start(core, Log.onEvent, Log.onEffect, null, &log);
+    _ = h.t_start(core, Log.onEvent, Log.onEffect, null, null, &log);
     try expectEqualStrings("shown Home revision=1 blocking=- params=NULL model=null", try log.next());
 
     // A shell sets the tag and the pointer of its case; one that holds itself points to
@@ -1783,7 +1830,7 @@ test "a shell effect fails as Internal when the shell passed no effect callback"
     const setup: h.t_settings = .{ .label = "no effects", .has_limit = 0, .limit = 0 };
     const core = h.t_create(&setup).?;
     defer h.t_destroy(core);
-    _ = h.t_start(core, Log.onEvent, null, null, &log);
+    _ = h.t_start(core, Log.onEvent, null, null, null, &log);
     try expectEqualStrings("shown Home revision=1 blocking=- params=NULL model=null", try log.next());
     var pick: h.t_Pick = std.mem.zeroes(h.t_Pick);
     pick.has_where = 1;
@@ -1827,7 +1874,7 @@ test "a session through the C header is recorded a line at a time, with the sett
     const setup: h.t_settings = .{ .label = "recorded \"here\"", .has_limit = 1, .limit = 9 };
     const core = h.t_create(&setup).?;
     h.t_record(core, Appended.onLine, &appended);
-    _ = h.t_start(core, Log.onEvent, Log.onEffect, null, &log);
+    _ = h.t_start(core, Log.onEvent, Log.onEffect, null, null, &log);
     try expectEqualStrings("shown Home revision=1 blocking=- params=NULL model=null", try log.next());
     // A float without a JSON number is in the log as a string: a NaN of any bits as "NaN".
     var pick: h.t_Pick = std.mem.zeroes(h.t_Pick);
@@ -1893,7 +1940,7 @@ test "a message before start is dropped where it is sent, and nothing arrives fo
     try expect(h.t_slice(core, 1, h.T_LIST_items, 0, 1) == null);
 
     // The start's message is the first that has a number.
-    try expectEqual(1, h.t_start(core, Log.onEvent, Log.onEffect, null, &log));
+    try expectEqual(1, h.t_start(core, Log.onEvent, Log.onEffect, null, null, &log));
     try expectEqualStrings("shown Home revision=1 blocking=- params=NULL model=null", try log.next());
     // Messages are handled in order: had one of those been queued, its event would come first.
     try expectEqual(2, h.t_notify_moved(core, &h.t_Path{ .path = "late.txt" }));
@@ -1910,7 +1957,7 @@ test "an event the shell keeps outlives the core, until the shell releases it" {
     var keeper: Keeper = .{ .io = std.testing.io };
     const setup: h.t_settings = .{ .label = "kept", .has_limit = 0, .limit = 0 };
     const core = h.t_create(&setup).?;
-    _ = h.t_start(core, Keeper.onEvent, null, null, &keeper);
+    _ = h.t_start(core, Keeper.onEvent, null, null, null, &keeper);
     try keeper.got.waitTimeout(keeper.io, .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } });
     h.t_destroy(core);
     // The core is gone; the event holds nothing of it. The checking allocator of the

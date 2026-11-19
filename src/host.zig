@@ -4,11 +4,15 @@
 //! returns. Events are pushed to a callback on the core thread, each with
 //! the message it answers (`Answers`); each effect a call asks for goes
 //! to the executor of that effect on the threads of an `Io`, or to the shell.
-//! Each run of a source the runtime turns on goes to the runner of its
-//! source, on a thread of its own until it is off, or to the shell: `every`
-//! is the library's runner of an interval, and where an app core gets the
-//! time: a run of one whose kind carries a `uim.Instant` reads the clock of
-//! the host's `Io` as it posts. The host reads no other clock. Every run
+//! The host tells a shell's effect to stop where it tells an executor's job
+//! to: at a cancel of its call, in a call marked as cancelling, once its call
+//! is no longer in flight, while a quit waits, and at `destroy`; each at most
+//! once, before the event of the message that led to it. Each run of a
+//! source the runtime turns on goes to the runner of its source, on a
+//! thread of its own until it is off, or to the shell: `every` is the
+//! library's runner of an interval, and where an app core gets the time: a
+//! run of one whose kind carries a `uim.Instant` reads the clock of the
+//! host's `Io` as it posts. The host reads no other clock. Every run
 //! turned on is turned off once, by the runtime or at `destroy`, unless it
 //! ended by itself.
 //!
@@ -152,6 +156,11 @@ pub fn Host(comptime M: type) type {
         /// The effects an executor is running, by the id of their call.
         /// A call has one in flight at a time. Core thread only.
         jobs: std.AutoArrayHashMapUnmanaged(u64, *Work) = .empty,
+        /// The shell's effects that are out, by call and step, in the order
+        /// they were handed, each with whether it was told to stop. One
+        /// leaves when its outcome is handled, or once it was told to stop
+        /// and the runtime no longer waits for it. Core thread only.
+        shell_effects: std.AutoArrayHashMapUnmanaged(StepOf, bool) = .empty,
         /// The runner of each source, by its index; null for the shell's.
         runners: [source_count]?Runner,
         /// The runs a runner runs, by their id, until their runner returned.
@@ -233,6 +242,9 @@ pub fn Host(comptime M: type) type {
                 if (executor) |e| e.vtable.cancel(e.ptr, job);
             }
         };
+
+        /// A step of a call: what a shell's outcome and stop name.
+        const StepOf = struct { id: u64, step: u32 };
 
         /// What the host keeps of a job beside it.
         const Work = struct {
@@ -668,9 +680,24 @@ pub fn Host(comptime M: type) type {
             onEvent: *const fn (ctx: ?*anyopaque, event: Event, answers: Answers) void,
             /// Called on the core thread with a call that asks for an effect
             /// of the shell's: its `effect`, at its `step`. The shell reports
-            /// back with `resolve`, under the id of the call and that step.
-            /// Without it, a shell effect fails as `Internal`.
+            /// back with `resolve`, under the id of the call and that step,
+            /// also after it was told to stop (`onEffectStop`). Without it, a
+            /// shell effect fails as `Internal`.
             onEffect: ?*const fn (ctx: ?*anyopaque, request: *const Request) void = null,
+            /// Called on the core thread with the id of the call and the step
+            /// of a shell effect to stop: its call was cancelled, or was
+            /// replaced, or the session failed; a quit waits for it; or
+            /// `destroy` runs. One asked for in a call marked as cancelling is
+            /// handed to `onEffect` and then told at once. Each effect is told
+            /// at most once, before the event of the message that led to it,
+            /// and by the time `destroy` returns every one whose outcome was
+            /// not handled has been told: one at `destroy` after the last
+            /// event, and what the shell sends then is dropped. What stopping
+            /// means is the shell's: it ends the effect now, or lets it run to
+            /// its end; either way it resolves it, with `Cancelled` where it
+            /// stopped it. A stop may cross an outcome already sent. Without
+            /// it, the shell hears of no stop.
+            onEffectStop: ?*const fn (ctx: ?*anyopaque, request_id: u64, step: u32) void = null,
             /// Called on the core thread with a run of a source of the
             /// shell's that the runtime turned on or off. The shell runs it
             /// from on to off, posts for it with `post` and `postTask`, and
@@ -785,10 +812,12 @@ pub fn Host(comptime M: type) type {
             return host;
         }
 
-        /// Has the core thread handle the messages queued so far, then turn
-        /// off every run the runtime holds as on, as a message turns runs off:
-        /// a runner's is set off and its runner told, and a shell's goes to
-        /// `onRun`. It then stops the core thread, tells every executor to
+        /// Has the core thread handle the messages queued so far, then tell
+        /// the shell to stop each effect of its own not told yet, through
+        /// `onEffectStop`, and turn off every run the runtime holds as on, as
+        /// a message turns runs off: a runner's is set off and its runner
+        /// told, and a shell's goes to `onRun`. What the shell sends then is
+        /// dropped. It then stops the core thread, tells every executor to
         /// stop, and waits for the executors and the runners. No callback
         /// runs after it returns. Not from inside a callback.
         pub fn destroy(host: *Self) void {
@@ -810,6 +839,7 @@ pub fn Host(comptime M: type) type {
             };
             if (has_effects) for (host.jobs.values()) |work| host.freeWork(work);
             host.jobs.deinit(host.gpa);
+            host.shell_effects.deinit(host.gpa);
             for (host.runs.values()) |work| host.freeRunWork(work);
             host.runs.deinit(host.gpa);
             host.scratch.deinit();
@@ -988,7 +1018,10 @@ pub fn Host(comptime M: type) type {
         fn handle(host: *Self, msg: *Message) void {
             const rt = host.runtime;
             switch (msg.body) {
-                .stop => return host.turnOffAll(),
+                .stop => {
+                    host.stopAllShellEffects();
+                    return host.turnOffAll();
+                },
                 .start => host.emit(msg, rt.start()),
                 .refuse => |r| host.emit(msg, rt.refuse(r)),
                 .send => |s| host.emit(msg, rt.sendAny(s.action, s.payload, s.revision)),
@@ -1011,7 +1044,12 @@ pub fn Host(comptime M: type) type {
                     if (comptime !has_operations) unreachable;
                     if (rt.isLate(r.id)) return;
                     if (host.jobs.contains(r.id)) return host.notTheShells(msg);
-                    host.emit(msg, rt.resolve(r.id, r.step, r.outcome));
+                    const event = rt.resolve(r.id, r.step, r.outcome);
+                    // Its outcome is handled where the runtime no longer waits for it.
+                    if (!waitsAt(rt, r.id, r.step)) {
+                        _ = host.shell_effects.orderedRemove(.{ .id = r.id, .step = r.step });
+                    }
+                    host.emit(msg, event);
                 },
                 .cancel => |id| {
                     if (gone(rt, id)) return;
@@ -1083,6 +1121,7 @@ pub fn Host(comptime M: type) type {
         fn emit(host: *Self, msg: *const Message, event: Event) void {
             for (host.runtime.takeStarted()) |request| host.dispatch(request);
             for (host.runtime.takeSources()) |switched| host.switchRun(switched);
+            host.stopShellEffects();
             // With no view open yet, there is nothing to show while the machine waits.
             if (event != .waiting and !dropped(event)) host.options.onEvent(host.options.ctx, event, msg.answers());
         }
@@ -1190,8 +1229,14 @@ pub fn Host(comptime M: type) type {
             if (comptime !has_effects) unreachable;
             const effect = request.waitsFor().?;
             const executor = host.executors[@backingInt(effect)] orelse {
-                if (host.options.onEffect) |onEffect| return onEffect(host.options.ctx, request);
-                return host.failLater(request, "no executor and no shell runs this effect");
+                const onEffect = host.options.onEffect orelse
+                    return host.failLater(request, "no executor and no shell runs this effect");
+                const key: StepOf = .{ .id = request.call.id, .step = request.step };
+                must(host.shell_effects.put(host.gpa, key, false));
+                onEffect(host.options.ctx, request);
+                // Handed, then told at once, as an executor's job starts cancelled.
+                if (host.runtime.isCancelling(key.id)) host.stopShellEffect(host.shell_effects.getIndex(key).?);
+                return;
             };
             const work = host.newWork(request, executor);
             if (host.runtime.isCancelling(request.call.id)) work.job.cancelled.store(true, .release);
@@ -1199,6 +1244,47 @@ pub fn Host(comptime M: type) type {
                 work.outcome = .{ .failure = .{ .name = .Internal, .cause = "no thread to run the executor on" } };
                 _ = host.mailbox.push(host.io, &work.done);
             };
+        }
+
+        /// Tells the shell to stop the effect at `index` of `shell_effects`,
+        /// unless it was told.
+        fn stopShellEffect(host: *Self, index: usize) void {
+            const told = &host.shell_effects.values()[index];
+            if (told.*) return;
+            told.* = true;
+            const key = host.shell_effects.keys()[index];
+            if (host.options.onEffectStop) |onEffectStop| onEffectStop(host.options.ctx, key.id, key.step);
+        }
+
+        /// After a message, before its event: tells the shell to stop each
+        /// effect of its own where an executor's job is told to stop: its
+        /// call is cancelling or no longer in flight, or a quit waits. Then
+        /// forgets each one told that the runtime no longer waits for.
+        fn stopShellEffects(host: *Self) void {
+            if (comptime !has_effects) return;
+            const rt = host.runtime;
+            for (host.shell_effects.keys(), 0..) |key, index| {
+                if (rt.quitting() or !rt.isInFlight(key.id) or rt.isCancelling(key.id)) host.stopShellEffect(index);
+            }
+            var index: usize = 0;
+            while (index < host.shell_effects.count()) {
+                const key = host.shell_effects.keys()[index];
+                if (host.shell_effects.values()[index] and !waitsAt(rt, key.id, key.step)) {
+                    host.shell_effects.orderedRemoveAt(index);
+                } else index += 1;
+            }
+        }
+
+        /// At the host's stop: tells the shell to stop each effect of its
+        /// own not told yet, after the event of the last message. It answers
+        /// no message and leads to no event.
+        fn stopAllShellEffects(host: *Self) void {
+            for (0..host.shell_effects.count()) |index| host.stopShellEffect(index);
+        }
+
+        /// Does the runtime wait for the outcome of `step` of the call `id`?
+        fn waitsAt(rt: *const Rt, id: u64, step: u32) bool {
+            return rt.awaits(id) and rt.stepAt(id) == step;
         }
 
         /// Fails an effect once the current message is handled.
