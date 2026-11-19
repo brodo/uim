@@ -1254,6 +1254,42 @@ pub fn Simulation(comptime M: type) type {
             outcome: Outcome,
         };
 
+        /// A message of a hosted session as far as a task that runs once more needs it, as the
+        /// runtime's recorder hears it, and the tasks the runtime's probe told of while it was
+        /// handled: a start of which it took while a call ran, and which it ran once more.
+        const Told = struct {
+            message: union(enum) {
+                /// A result or failure of the call `id`'s effect.
+                resolve: struct { id: u64, cancelled: bool },
+                /// A start of the task, by `start_task` or a run's `post_task`.
+                start: M.Task,
+                other,
+            } = .other,
+            while_running: [tables.tasks.len]bool = @splat(false),
+            once_more: [tables.tasks.len]bool = @splat(false),
+
+            fn of(input: Rt.Input) Told {
+                return .{ .message = switch (input) {
+                    .resolve => |r| .{ .resolve = .{
+                        .id = r.id,
+                        .cancelled = r.outcome == .failure and r.outcome.failure.name == .Cancelled,
+                    } },
+                    .start_task => |t| if (comptime has_any_tasks) .{ .start = t } else unreachable,
+                    .post_task => |p| if (comptime has_any_tasks) .{ .start = p.task } else unreachable,
+                    else => .other,
+                } };
+            }
+
+            fn note(t: *Told, way: Rt.Way) void {
+                if (comptime !has_any_tasks) return;
+                switch (way) {
+                    .while_running => |task| t.while_running[@backingInt(task)] = true,
+                    .once_more => |task| t.once_more[@backingInt(task)] = true,
+                    else => {},
+                }
+            }
+        };
+
         pub const Simulator = struct {
             gpa: Allocator,
             rt: *Rt,
@@ -1309,6 +1345,9 @@ pub fn Simulation(comptime M: type) type {
             /// is in `internal_arena`.
             internal: ?OpError = null,
             internal_arena: ArenaAllocator,
+            /// In a hosted session, or its replay: the message the runtime handles last, and
+            /// what the probe told of it.
+            told: Told = .{},
             /// The hosted session this simulator chooses the messages of: it sends them through
             /// its host, and holds the effects in flight that no executor has run yet.
             session: ?*Session = null,
@@ -1578,6 +1617,7 @@ pub fn Simulation(comptime M: type) type {
                     .machine_error => |x| sim.endedWith(x.@"error"),
                     else => {},
                 }
+                if (sim.hosted) sim.told.note(way);
                 sim.reach(pointOf(way));
             }
 
@@ -2589,6 +2629,36 @@ pub fn Simulation(comptime M: type) type {
                     sim.marked[@backingInt(which)] = id;
                 };
                 return true;
+            }
+
+            /// In a hosted session, or its replay: the message `told` names led to `ev`. A start of a
+            /// task that runs once more is never refused as `already_running`, as where the simulator
+            /// sends it (`startedWhileRunning`). The host drops such a refusal: the session holds it
+            /// where the runtime tells its recorder what the message led to, and reads no runtime.
+            fn refusedHosted(sim: *Simulator, ev: Event) Err!void {
+                if (comptime !has_any_tasks) return;
+                const which = switch (sim.told.message) {
+                    .start => |t| t,
+                    else => return,
+                };
+                if (runsOnceMore(which) and ev == .rejected and ev.rejected.reason == .already_running)
+                    return sim.violate("{t} runs once more, but a start of it was refused as running", .{which});
+            }
+
+            /// In a hosted session, or its replay: the message `told` names showed `ev`. A start the
+            /// probe told was taken while a call of its task ran marks that call; a result or failure
+            /// is held as where the simulator resolves a call (`endedMarked`), with the tasks the
+            /// probe told were run once more in the message.
+            fn shownHosted(sim: *Simulator, ev: Event) void {
+                if (comptime !has_any_tasks) return;
+                if (ev != .shown) return;
+                switch (sim.told.message) {
+                    .start => |which| if (sim.told.while_running[@backingInt(which)]) {
+                        sim.marked[@backingInt(which)] = sim.callOfTask(which);
+                    },
+                    .resolve => |r| sim.endedMarked(r.id, r.cancelled, ev, &sim.told.once_more),
+                    .other => {},
+                }
             }
 
             /// While a quit waited, a message other than a report of a call was sent: the runtime
@@ -4314,6 +4384,9 @@ pub fn Simulation(comptime M: type) type {
                     if (left != 0) return sim.violate("the session finished, and the runtime holds {d} calls", .{left});
                     return s.finish();
                 }
+                // The event is that of the last message the runtime handled, unless the host
+                // refused one of the shell's, which the runtime never saw and which shows nothing.
+                sim.shownHosted(event);
                 try s.handCalls();
                 try s.holdPending();
                 try s.checkNow();
@@ -4376,6 +4449,7 @@ pub fn Simulation(comptime M: type) type {
             }
 
             fn checkNow(s: *Session) Err!void {
+                defer s.sim.not_run = null;
                 try s.record(.{ .check = .{ .settled = s.sim.settled() } });
                 try s.sim.check(s.last);
             }
@@ -4444,10 +4518,22 @@ pub fn Simulation(comptime M: type) type {
                 if (!holding) s.lock();
                 defer if (!holding) s.unlock();
                 if (s.over) return;
+                s.sim.told = .of(input);
                 s.record(.{ .message = .{ .input = input } }) catch s.stop("the simulator ran out of memory");
             }
 
-            fn led(_: *anyopaque, _: Rt.Led) void {}
+            /// The runtime's recorder: what the message led to, a refusal the host drops among it.
+            fn led(ptr: *anyopaque, what: Rt.Led) void {
+                const s: *Session = @ptrCast(@alignCast(ptr));
+                const holding = s.holding;
+                if (!holding) s.lock();
+                defer if (!holding) s.unlock();
+                if (s.over) return;
+                s.sim.refusedHosted(what.event) catch |e| switch (e) {
+                    error.Violation => s.stop(s.sim.problem),
+                    error.OutOfMemory => s.stop("the simulator ran out of memory"),
+                };
+            }
 
             // ---- on the threads of the executors ----
 
@@ -4549,10 +4635,11 @@ pub fn Simulation(comptime M: type) type {
         /// the executor of a call it cancels gives up. It ends at the
         /// `finished` that follows a quit, its own once the budget is sent, and needs no clock: a
         /// call that never ends hangs it. After each event it checks the generic invariants
-        /// that hold in any order and the world's `check`, and the answer to a message of its
-        /// own where no other event came between. Each hook of the world runs under one lock,
-        /// one at a time. Returns the violation, with the history that `replayHosted` replays
-        /// to it; the same seed may take another course.
+        /// that hold in any order, those of a task that runs once more, which it reads from what
+        /// the runtime tells its recorder and its probe, and the world's `check`, and the answer
+        /// to a message of its own where no other event came between. Each hook of the world runs
+        /// under one lock, one at a time. Returns the violation, with the history that
+        /// `replayHosted` replays to it; the same seed may take another course.
         pub fn simulateHosted(gpa: Allocator, io: std.Io, maker: anytype, seed: u64, budget: usize) !?HostedViolation {
             var locked: Locked = .{ .parent = gpa, .io = io };
             const a = locked.allocator();
@@ -4637,7 +4724,9 @@ pub fn Simulation(comptime M: type) type {
                         world.vtable.begin(world.ptr, s.world) catch |e| return sim.hookFailed("begin", e);
                     },
                     .message => |message| {
+                        sim.told = .of(message.input);
                         const ev = apply(rt, message.input);
+                        try sim.refusedHosted(ev);
                         _ = rt.takeStarted();
                         _ = rt.takeSources();
                         if (ev == .shown) {
@@ -4657,6 +4746,7 @@ pub fn Simulation(comptime M: type) type {
                             if (left != 0)
                                 return sim.violate("the session finished, and the runtime holds {d} calls", .{left});
                         }
+                        sim.shownHosted(ev);
                     },
                     .calls => world.vtable.calls(world.ptr, rt.calls(a)) catch |e| return sim.hookFailed("calls", e),
                     .execute => |x| {
@@ -4700,6 +4790,7 @@ pub fn Simulation(comptime M: type) type {
                             return sim.hookFailed("post", e);
                     },
                     .check => |c| {
+                        defer sim.not_run = null;
                         sim.waits = !c.settled;
                         try sim.check(r.last);
                     },

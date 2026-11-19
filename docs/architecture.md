@@ -438,7 +438,10 @@ while a context menu is open.
   `already_running`, from a run or with `start_task`; after a message that ended a call of it a
   start marked, not cancelled, a call of the task began in that message where a view is open
   and its `when` holds: it runs, or the runtime's probe told of it (`once_more`), as it does of
-  a call that ended at its first step. Either is a violation otherwise.
+  a call that ended at its first step. Either is a violation otherwise. A session through a host
+  holds both, from what the runtime tells its recorder of each message, the refusals the host
+  drops among it, and from what it tells the probe: a start taken while a call of the task ran
+  (`while_running`) marks that call, and the task run once more (`once_more`).
 - **A quit that waits.** An exploration sends the action that quits as any other it never sent
   in its view, with calls in flight or none; a random session sends none, and a session through
   a host sends it once in `quit_weight` sends of an action
@@ -669,7 +672,8 @@ machine as an app does, with the world on the host's threads
   tests the order in which the host's threads start executors and hand in their outcomes, not
   two executors that work at once.
 - **What it holds.** After each event: the generic invariants that hold in any order, which
-  are those of a simulator but that an effect in flight is held, and the world's `check`, with
+  are those of a simulator but that an effect in flight is held, those of a task that runs once
+  more (**Tasks that run once more**), and the world's `check`, with
   `sim.quiet()` true while the runtime holds no call and every message the session sent was
   handled; `sim.settled()` says the latter alone, which a world reads where the core gets what
   its `disturb` or `post` gave after the world gave it. The answer to a message of the session's
