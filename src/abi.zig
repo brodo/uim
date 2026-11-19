@@ -103,7 +103,10 @@ pub const EffectFn = *const fn (ctx: ?*anyopaque, effect: *const Effect) callcon
 /// Receives a run of a source of the shell's that was turned on or off, on
 /// the core thread. The shell runs it from on to off, posts for it with
 /// `post` and `post_task`, and tells of one that ended by itself with
-/// `end_run`. The run is the shell's until it calls `release_run`.
+/// `end_run`. A run turned on is turned off once, by the time `destroy`
+/// returns, unless the shell ended it with `end_run`. One turned off in
+/// `destroy` comes after the last event; a message sent for it then is
+/// dropped. The run is the shell's until it calls `release_run`.
 pub const RunFn = *const fn (ctx: ?*anyopaque, run: *const Run) callconv(.c) void;
 
 /// Receives a line of the log of the session, on the core thread: `len`
@@ -686,8 +689,10 @@ pub fn Abi(comptime Project: type) type {
             return core;
         }
 
-        /// Handles the messages queued so far, stops every thread and frees
-        /// the core. No callback runs after it returns. Not from inside a
+        /// Handles the messages queued so far, then turns off every run of
+        /// the shell's that is on, through `on_run` on the core thread, stops
+        /// every thread and frees the core. No callback runs after it
+        /// returns. Not from inside a
         /// callback. The events, effects and windows the shell holds stay
         /// valid until it releases them.
         pub fn destroy(core: ?*Core) callconv(.c) void {

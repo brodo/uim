@@ -8,7 +8,9 @@
 //! source, on a thread of its own until it is off, or to the shell: `every`
 //! is the library's runner of an interval, and where an app core gets the
 //! time: a run of one whose kind carries a `uim.Instant` reads the clock of
-//! the host's `Io` as it posts. The host reads no other clock.
+//! the host's `Io` as it posts. The host reads no other clock. Every run
+//! turned on is turned off once, by the runtime or at `destroy`, unless it
+//! ended by itself.
 //!
 //! Threads: every function of a host except `create` and `destroy` may be
 //! called from any thread, also from inside a callback; `slice` waits for the
@@ -672,8 +674,10 @@ pub fn Host(comptime M: type) type {
             /// Called on the core thread with a run of a source of the
             /// shell's that the runtime turned on or off. The shell runs it
             /// from on to off, posts for it with `post` and `postTask`, and
-            /// tells of one that ended by itself with `endRun`. Without it,
-            /// such a run posts nothing.
+            /// tells of one that ended by itself with `endRun`. A run on at
+            /// `destroy` is passed as off then, after the last event; what
+            /// the shell sends for it then is dropped. Without it, such a run
+            /// posts nothing.
             onRun: ?*const fn (ctx: ?*anyopaque, switched: Rt.Switched) void = null,
         };
 
@@ -781,9 +785,12 @@ pub fn Host(comptime M: type) type {
             return host;
         }
 
-        /// Stops the core thread once it has handled the messages queued so
-        /// far, then turns every run of a runner off and tells every executor
-        /// to stop, and waits for them. No callback runs after it returns.
+        /// Has the core thread handle the messages queued so far, then turn
+        /// off every run the runtime holds as on, as a message turns runs off:
+        /// a runner's is set off and its runner told, and a shell's goes to
+        /// `onRun`. It then stops the core thread, tells every executor to
+        /// stop, and waits for the executors and the runners. No callback
+        /// runs after it returns. Not from inside a callback.
         pub fn destroy(host: *Self) void {
             host.shutDown();
             host.gpa.destroy(host);
@@ -793,7 +800,9 @@ pub fn Host(comptime M: type) type {
             _ = host.mailbox.push(host.io, &host.stop);
             host.core.await(host.io);
             if (has_effects) for (host.jobs.values()) |work| work.cancel();
-            for (host.runs.values()) |work| work.turnOff();
+            // A run is left until its runner's return is handled, so the runtime turned it off by a message,
+            // or held it as on at the stop: either way it is off.
+            for (host.runs.values()) |work| std.debug.assert(work.turned_off.load(.acquire));
             host.group.cancel(host.io);
             while (host.mailbox.take()) |msg| switch (msg.body) {
                 .slice => |q| q.done.set(host.io),
@@ -979,7 +988,7 @@ pub fn Host(comptime M: type) type {
         fn handle(host: *Self, msg: *Message) void {
             const rt = host.runtime;
             switch (msg.body) {
-                .stop => return,
+                .stop => return host.turnOffAll(),
                 .start => host.emit(msg, rt.start()),
                 .refuse => |r| host.emit(msg, rt.refuse(r)),
                 .send => |s| host.emit(msg, rt.sendAny(s.action, s.payload, s.revision)),
@@ -1115,6 +1124,15 @@ pub fn Host(comptime M: type) type {
                 .on => host.startRun(r, runner),
                 .off => if (host.runs.get(r.id)) |work| work.turnOff(),
             }
+        }
+
+        /// At the host's stop: passes every run the runtime holds as on on as
+        /// turned off, after the event of the last message. It answers no
+        /// message and leads to no event. The runtime is not told: it holds
+        /// the runs as on until it is destroyed.
+        fn turnOffAll(host: *Self) void {
+            if (comptime source_count == 0) return;
+            for (host.runtime.runsOn(host.scratch.allocator())) |r| host.switchRun(.{ .off = r });
         }
 
         /// Runs `r` on a thread of its own, with a copy of its request.

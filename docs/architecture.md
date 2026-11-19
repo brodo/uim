@@ -924,7 +924,11 @@ the effects and of the sources, and three callbacks, and it has one function per
   posts that time.
 - **Shell runs.** A run of a source without a route goes to the run callback, on and off. The
   shell posts for it with `post` and `post_task`, and tells of one that ended by itself with
-  `end_run`, under the run's id; one of a run a runner runs is refused as `not_available`.
+  `end_run`, under the run's id; one of a run a runner runs is refused as `not_available`. The
+  shell stops a run when it is told it is off and at no other time: every run it is told is on,
+  it is told once is off, by a message, at a quit or a failure, or at `destroy`, unless it ended
+  by itself
+  ([ADR 0206](../../docs/adr/0206-destroy-turns-off-every-run-through-the-callback-that-turned-it-on.md)).
 - **Events.** Each message ends in at most one event for the callback: `shown`, `rejected`,
   `finished` or `failed`, handed to `onEvent` with the `Answers` of its message: its number, the
   runtime's `Message` that names its function and its id, and its `Sender`. A job's progress is
@@ -954,8 +958,15 @@ the effects and of the sources, and three callbacks, and it has one function per
 - **Out of memory.** The host and the runtime abort: an app with a UI can't go on without its
   core. No message and no hook of the app core returns `OutOfMemory`; a hook allocates with
   `uim.must`.
-- **Shutting down.** Destroying the host handles the messages queued so far, tells every executor
-  to stop, turns every run of a runner off, and waits for them.
+- **Shutting down.** Destroying the host handles the messages queued so far; then the core
+  thread passes every run the runtime holds as on as turned off, the way a message turns runs
+  off: a runner's is set off and its runner told, and a shell's goes to the run callback, a run
+  a message handled during `destroy` turned on among them. An off at `destroy` comes after the
+  event of the last message, answers no message and leads to no event; the log holds nothing of
+  it, and the runtime is not told, as it is destroyed right after. A message a shell sends then
+  is dropped, as is everything queued after the host's stop. The host then tells every executor
+  to stop and waits for the executors and the runners; no callback runs after `destroy` returns
+  ([ADR 0206](../../docs/adr/0206-destroy-turns-off-every-run-through-the-callback-that-turned-it-on.md)).
 
 ### 6.5 C ABI
 
@@ -1101,6 +1112,9 @@ typedef struct app_run {
 
 typedef void (*app_event_fn)(void *ctx, const app_event *event);
 typedef void (*app_effect_fn)(void *ctx, const app_effect *effect);
+// A run turned on is turned off once, by the time app_destroy returns, unless the shell ended it
+// with app_end_run. One turned off in app_destroy comes after the last event; a message sent for
+// it then is dropped.
 typedef void (*app_run_fn)(void *ctx, const app_run *run);
 // A line of the log (§5.2): `len` bytes of JSON without the newline that ends it in a log, and a
 // zero byte after them. The core's, for the call.
@@ -1110,7 +1124,10 @@ typedef void (*app_line_fn)(void *ctx, const char *line, size_t len);
 // in Zig, or `const void *` and NULL for a machine without one; the core copies it. NULL if it
 // fails, or the settings are NULL or can't be read.
 app_core *app_create(const app_settings *settings);
-void      app_destroy(app_core *);  // stops every thread; not from inside a callback
+// Handles the messages queued so far, then turns off every run of the shell's that is on, through
+// on_run on the core thread, stops every thread and frees the core. No callback runs after it
+// returns. Not from inside a callback.
+void      app_destroy(app_core *);
 // Begins the session with the callbacks; `on_effect` and `on_run` may be NULL. The number of
 // its message, as for the messages below.
 uint64_t  app_start(app_core *, app_event_fn on_event, app_effect_fn on_effect, app_run_fn on_run,

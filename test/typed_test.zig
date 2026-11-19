@@ -1456,6 +1456,23 @@ test "a shell runs the sources without a route: it hears of each run and posts f
     try expectEqualStrings("finished", try log.next());
 }
 
+test "a shell that destroys the core without a quit hears on_run with on 0 for each run on" {
+    const gpa = std.testing.allocator;
+    var log: Log = .{ .gpa = gpa, .io = std.testing.io };
+    defer log.deinit();
+    const setup: h.t_settings = .{ .label = "runs", .has_limit = 0, .limit = 0 };
+    const core = h.t_create(&setup).?;
+    _ = h.t_start(core, Log.onEvent, Log.onEffect, Log.onRun, &log);
+    try expectEqualStrings("run Watch on 1 path=a", try log.next());
+    try expectEqualStrings("run Tick on 2 every=60000", try log.next());
+    try expectEqualStrings("shown Home revision=1 blocking=- params=NULL model=null", try log.next());
+    h.t_destroy(core);
+    // Each run on is turned off, in the order it was turned on, before t_destroy returns.
+    try expectEqual(2, log.pending());
+    try expectEqualStrings("run Watch off 1 path=a", try log.next());
+    try expectEqualStrings("run Tick off 2 every=60000", try log.next());
+}
+
 test "a shell reports the progress of its effect through the C header, as an executor does" {
     const gpa = std.testing.allocator;
     var log: Log = .{ .gpa = gpa, .io = std.testing.io };

@@ -364,6 +364,10 @@ const Recorder = struct {
     effects: std.ArrayList(Effect) = .empty,
     /// The runs of the shell's source turned on and off, in order.
     runs: std.ArrayList(Rt.Switched) = .empty,
+    /// How many events came before each of `runs`.
+    events_before_run: std.ArrayList(usize) = .empty,
+    /// When set, the shell posts for each run it is told is off, from inside the callback.
+    post_at_off: ?*Host = null,
     /// When set, the next event asks for a slice from inside the callback.
     slice_from_callback: ?*Host = null,
     slice_error: ?Host.SliceError = null,
@@ -381,6 +385,7 @@ const Recorder = struct {
         }
         r.effects.deinit(r.gpa);
         r.runs.deinit(r.gpa);
+        r.events_before_run.deinit(r.gpa);
         r.* = undefined;
     }
 
@@ -389,8 +394,12 @@ const Recorder = struct {
         const r: *Recorder = @ptrCast(@alignCast(ctx.?));
         r.mutex.lockUncancelable(r.io);
         r.runs.append(r.gpa, switched) catch @panic("out of memory");
+        r.events_before_run.append(r.gpa, r.events.items.len) catch @panic("out of memory");
         r.mutex.unlock(r.io);
         r.changed.broadcast(r.io);
+        if (r.post_at_off) |host| if (switched == .off) {
+            _ = host.post(switched.off.id, .{ .seen = .{ .n = 7 } });
+        };
     }
 
     /// The run number `index` of the shell's source, once it was turned on or off.
@@ -957,6 +966,55 @@ test "destroy turns every run off and waits for its runner" {
     defer f.free();
     try expectEqual(2, w.returned.load(.monotonic));
     try expectEqual(2, w.told.load(.monotonic));
+}
+
+test "destroy passes each run of the shell's to onRun as off before it returns, after the last event" {
+    const f = try Fixture.started(.{});
+    const r = &f.recorder;
+    _ = f.host.notify(.{ .want = .{ .shell = true } });
+    const on = try r.run(0);
+    try expect(on == .on);
+    const last = f.host.notify(.{ .appActivated = .{} });
+    // What the shell posts for a run turned off at destroy is dropped, with no event.
+    r.post_at_off = f.host;
+    f.host.destroy();
+    defer f.free();
+    try expectEqual(2, r.runs.items.len);
+    try expectEqual(on.on.id, r.runs.items[1].off.id);
+    // The off comes after the event of the last message, and no event after it.
+    try expectEqual(r.events.items.len, r.events_before_run.items[1]);
+    try expectEqual(last, r.answered.items[r.answered.items.len - 1].number);
+}
+
+test "a run turned on by a message queued before destroy is turned on and off" {
+    const f = try Fixture.started(.{});
+    const r = &f.recorder;
+    const w = &f.watcher;
+    const turned_on = f.host.notify(.{ .want = .{ .shell = true, .folders = &.{.{ .repo = "/a" }} } });
+    f.host.destroy();
+    defer f.free();
+    try expectEqual(2, r.runs.items.len);
+    try expect(r.runs.items[0] == .on);
+    try expectEqual(r.runs.items[0].on.id, r.runs.items[1].off.id);
+    try expectEqual(r.events.items.len, r.events_before_run.items[1]);
+    try expectEqual(turned_on, r.answered.items[r.answered.items.len - 1].number);
+    // The runner's run is turned off as the shell's is, whether its runner began or not.
+    try expectEqual(1, w.told.load(.monotonic));
+    try expectEqual(w.began.load(.monotonic), w.returned.load(.monotonic));
+}
+
+test "destroy tells the shell of no run that a message turned off or that ended by itself" {
+    const f = try Fixture.started(.{});
+    const r = &f.recorder;
+    const w = &f.watcher;
+    _ = f.host.notify(.{ .want = .{ .shell = true, .folders = &.{.{ .repo = "/gone" }} } });
+    _ = try r.next("ended Folder /gone Git.Failed");
+    _ = f.host.notify(.{ .want = .{ .shell = false } });
+    _ = try r.run(1);
+    f.host.destroy();
+    defer f.free();
+    try expectEqual(2, r.runs.items.len);
+    try expectEqual(0, w.told.load(.monotonic));
 }
 
 test "the shell hears of a run of its source and posts for it" {

@@ -1341,8 +1341,10 @@ const fixed_types =
     \\ * the effect's `request_id` and `step`. */
     \\typedef void (*$p_effect_fn)(void *ctx, const $p_effect *effect);
     \\
-    \\/* Receives a run of a source of the shell's turned on or off, on the
-    \\ * core thread. */
+    \\/* Receives a run of a source of the shell's turned on or off, on the core thread. A run
+    \\ * turned on is turned off once, by the time $p_destroy returns, unless the shell ended it
+    \\ * with $p_end_run. One turned off in $p_destroy comes after the last event; a message
+    \\ * sent for it then is dropped. */
     \\typedef void (*$p_run_fn)(void *ctx, const $p_run *run);
     \\
     \\/* Receives a line of the log of the session, on the core thread: `len`
@@ -1355,9 +1357,10 @@ const fixed_types =
 ;
 
 const fixed_functions =
-    \\/* Handles the messages queued so far, stops every thread and frees the
-    \\ * core. No callback runs after it returns. Not from inside a callback.
-    \\ * The events, effects and windows the shell holds stay valid. */
+    \\/* Handles the messages queued so far, then turns off every run of the shell's that is on,
+    \\ * through on_run on the core thread, stops every thread and frees the core. No callback runs
+    \\ * after it returns. Not from inside a callback. The events, effects and windows the shell
+    \\ * holds stay valid. */
     \\void $p_destroy($p_core *core);
     \\
     \\/* Passes the callbacks and their context, and begins the session: the
