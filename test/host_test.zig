@@ -1075,11 +1075,11 @@ test "slice answers from the core thread, and refuses to wait for itself" {
     defer f.destroy();
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    const window = (try f.host.slice(arena.allocator(), .rows, 3, 2, 1)).?;
-    try expectEqual(.Home, window.view);
-    try expectEqual(2, window.items.len);
-    try expectEqual(3, window.items[0].rows.n);
-    try expectEqual(4, window.items[1].rows.n);
+    const range = (try f.host.slice(arena.allocator(), .rows, 3, 2, 1)).?;
+    try expectEqual(.Home, range.view);
+    try expectEqual(2, range.items.len);
+    try expectEqual(3, range.items[0].rows.n);
+    try expectEqual(4, range.items[1].rows.n);
     try expect(try f.host.slice(arena.allocator(), .rows, 0, 1, 99) == null); // stale
 
     f.recorder.slice_from_callback = f.host;
@@ -1582,13 +1582,13 @@ test "the C ABI: a session through the exported functions" {
     const items: [*]const Held(types.Row) = @ptrCast(@alignCast(rows.items.?));
     try expectEqual(.{ 1, 2, 3 }, .{ items[0].n, items[1].n, items[2].n });
     try expectEqual(@backingInt(g.List.rows), rows.list);
-    C.release_window(rows);
+    C.release_range(rows);
     try expectEqual(null, C.slice(core, 1, @backingInt(g.List.rows), 1, 3));
     try expectEqual(null, C.slice(core, 3, 99, 1, 3));
     const none = C.slice(core, 3, @backingInt(g.List.rows), 1, 0).?;
     try expectEqual(.{ null, 0 }, .{ none.items, none.items_len });
-    C.release_window(none);
-    C.release_window(null);
+    C.release_range(none);
+    C.release_range(null);
 
     _ = C.send(core, 3, act(.home), null);
     _ = C.notify(core, @backingInt(g.NotificationKind.appActivated), null);
@@ -1930,8 +1930,8 @@ test "the event structs are laid out as C lays them out" {
     try expectEqual(
         .{ 0, word, 2 * word, 3 * word },
         .{
-            @offsetOf(abi.Window, "list"),      @offsetOf(abi.Window, "items"),
-            @offsetOf(abi.Window, "items_len"), @sizeOf(abi.Window),
+            @offsetOf(abi.Range, "list"),      @offsetOf(abi.Range, "items"),
+            @offsetOf(abi.Range, "items_len"), @sizeOf(abi.Range),
         },
     );
 

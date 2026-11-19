@@ -4,7 +4,7 @@
 //! release build costs.
 //!
 //! Each message is a `notify` that changes nothing the list shows. The main view's model holds
-//! every row of the list, or the first window of it and the count (`window`), as the rows of
+//! every row of the list, or the first range of it and the count (`range`), as the rows of
 //! a long list a log of changes lists: a few strings each, one of them worded by the hook.
 //! Apart from the whole message, it times and counts:
 //! - hook: the app core's `viewModel`, for every open view, and the bytes it allocates;
@@ -123,7 +123,7 @@ const Core = struct {
     io: Io,
     entries: []const Entry,
     /// The rows the list's model holds: all of them if null.
-    window: ?usize,
+    range: ?usize,
     n: i64 = 0,
     spent: *Spent,
 
@@ -164,7 +164,7 @@ const Core = struct {
     }
 
     fn rows(core: *const Core, a: Allocator) []const Row {
-        const shown = core.entries[0..@min(core.entries.len, core.window orelse core.entries.len)];
+        const shown = core.entries[0..@min(core.entries.len, core.range orelse core.entries.len)];
         const out = must(a.alloc(Row, shown.len));
         for (out, shown) |*row, entry| row.* = .{
             .id = entry.id,
@@ -193,9 +193,9 @@ const Cost = struct {
     runtime_bytes: usize,
 };
 
-fn measure(io: Io, gpa: Allocator, entries: []const Entry, window: ?usize, under_menu: bool, messages: usize) Cost {
+fn measure(io: Io, gpa: Allocator, entries: []const Entry, range: ?usize, under_menu: bool, messages: usize) Cost {
     var spent: Spent = .{};
-    var core: Core = .{ .io = io, .entries = entries, .window = window, .spent = &spent };
+    var core: Core = .{ .io = io, .entries = entries, .range = range, .spent = &spent };
     var rt_gpa: Counting = .{ .child = gpa };
     const rt = Rt.create(rt_gpa.allocator(), Rt.App.of(&core));
     defer rt.destroy();
@@ -282,8 +282,8 @@ pub fn main(init: std.process.Init) !void {
     try out.print(
         "{s:>7} {s:>6} {s:>5} | {s:>9} {s:>9} {s:>6} {s:>8} {s:>9} | {s:>9} {s:>9} | {s:>9} | {s:>9} {s:>6}\n",
         .{
-            "rows",     "window", "stack",   "message", "hook",  "menu",   "runtime",
-            "hook KiB", "C ABI",  "ABI KiB", "check",   "arena", "rt KiB",
+            "rows",     "range", "stack",   "message", "hook",  "menu",   "runtime",
+            "hook KiB", "C ABI", "ABI KiB", "check",   "arena", "rt KiB",
         },
     );
     for ([_]usize{ 100, 1_000, 10_000, 100_000 }) |count| {
@@ -292,17 +292,17 @@ pub fn main(init: std.process.Init) !void {
         const entries = entriesOf(data.allocator(), count);
         // About two million rows built in each measurement, and at least 20 messages.
         const messages = @max(20, 2_000_000 / count);
-        for ([_]?usize{ null, 50 }) |window| {
-            if (window != null and count <= window.?) continue;
+        for ([_]?usize{ null, 50 }) |range| {
+            if (range != null and count <= range.?) continue;
             for ([_]bool{ false, true }) |under_menu| {
-                const cost = measure(io, gpa, entries, window, under_menu, messages);
-                var window_text: [16]u8 = undefined;
+                const cost = measure(io, gpa, entries, range, under_menu, messages);
+                var range_text: [16]u8 = undefined;
                 try out.print(
                     "{d:>7} {s:>6} {s:>5} | {d:>9.1} {d:>9.1} {d:>6.1} {d:>8.1} {d:>9.1} | {d:>9.1} {d:>9.1} | " ++
                         "{d:>9.1} | {d:>9.1} {d:>6.1}\n",
                     .{
                         count,
-                        if (window) |w| try std.fmt.bufPrint(&window_text, "{d}", .{w}) else "all",
+                        if (range) |r| try std.fmt.bufPrint(&range_text, "{d}", .{r}) else "all",
                         if (under_menu) "menu" else "main",
                         us(cost.message_ns),
                         us(cost.hook_ns),

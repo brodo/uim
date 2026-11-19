@@ -431,7 +431,7 @@ test "the header lays out every struct as Zig does" {
     try expectSameLayout(abi.OpenView, h.t_open_view);
     try expectSameLayout(abi.Form, h.t_form);
     try expectSameLayout(abi.Effect, h.t_effect);
-    try expectSameLayout(abi.Window, h.t_window);
+    try expectSameLayout(abi.Range, h.t_range);
     // An id and an enum are C enums as wide as the uint32_t the core writes.
     const ids = .{
         h.t_view_id,   h.t_op_id,   h.t_effect_id, h.t_error_id, h.t_action_id,
@@ -1617,21 +1617,21 @@ test "a view model, the items of a list, a notification and the fields of a form
     _ = h.t_start(core, Log.onEvent, Log.onEffect, null, null, &log);
     try expectEqualStrings("shown Home revision=1 blocking=- params=NULL model=null", try log.next());
 
-    // A window of items, as structs one after another.
-    const window: *h.t_window = h.t_slice(core, 1, h.T_LIST_items, 3, 2);
-    defer h.t_release_window(window);
-    try expectEqual(2, window.items_len);
-    try expectEqual(@as(c_uint, h.T_LIST_items), window.list);
-    const items: [*]const h.t_Item = h.t_items_items(window);
+    // A range of items, as structs one after another.
+    const range: *h.t_range = h.t_slice(core, 1, h.T_LIST_items, 3, 2);
+    defer h.t_release_range(range);
+    try expectEqual(2, range.items_len);
+    try expectEqual(@as(c_uint, h.T_LIST_items), range.list);
+    const items: [*]const h.t_Item = h.t_items_items(range);
     try expectEqualStrings("item3", std.mem.span(items[0].name));
     try expectEqual(0, items[0].has_size);
     try expectEqualStrings("t", std.mem.span(items[0].tags[0]));
     try expectEqualStrings("item4", std.mem.span(items[1].name));
     try expectEqual(.{ 1, 4 }, .{ items[1].has_size, items[1].size });
-    const empty: *h.t_window = h.t_slice(core, 1, h.T_LIST_items, 0, 0);
+    const empty: *h.t_range = h.t_slice(core, 1, h.T_LIST_items, 0, 0);
     try expectEqual(.{ 0, null }, .{ empty.items_len, empty.items });
-    h.t_release_window(empty);
-    h.t_release_window(null);
+    h.t_release_range(empty);
+    h.t_release_range(null);
     try expect(h.t_slice(core, 1, 99, 0, 1) == null);
     try expect(h.t_slice(core, 9, h.T_LIST_items, 0, 1) == null); // stale
 

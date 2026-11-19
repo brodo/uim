@@ -26,7 +26,7 @@
 //! a message call is handed is copied before the call returns. A job holds a
 //! copy of its effect's request and its call's subject, which its executor
 //! reads on another thread, and a run a copy of its request, which lives
-//! until its runner returns. A window is built in the arena of the caller of
+//! until its runner returns. A range is built in the arena of the caller of
 //! `slice`, who waits for it.
 //!
 //! When memory runs out, the host aborts: an app with a UI can't go on
@@ -785,7 +785,7 @@ pub fn Host(comptime M: type) type {
             limit: usize,
             revision: ?u64,
             arena: Allocator,
-            result: ?Window = null,
+            result: ?Range = null,
             done: Io.Event = .unset,
             message: Message,
         };
@@ -964,15 +964,15 @@ pub fn Host(comptime M: type) type {
 
         pub const SliceError = error{WouldDeadlock};
 
-        /// A window into a long list of the view model of an open view.
-        pub const Window = struct {
+        /// A range of a long list of the view model of an open view.
+        pub const Range = struct {
             /// The view whose list it is.
             view: M.View,
             /// Each the case of the list.
             items: []const M.Item,
         };
 
-        /// A window into a long list of the view model of the open view
+        /// A range of a long list of the view model of the open view
         /// nearest the top that declares it, allocated in `arena`. Null if the
         /// request is stale, no open view has such a list or no session runs. `error.WouldDeadlock` inside a callback.
         pub fn slice(
@@ -982,7 +982,7 @@ pub fn Host(comptime M: type) type {
             offset: usize,
             limit: usize,
             revision: ?u64,
-        ) SliceError!?Window {
+        ) SliceError!?Range {
             if (on_core_thread_of == host) return error.WouldDeadlock;
             var query: Query = .{
                 .list = list,
@@ -1213,7 +1213,7 @@ pub fn Host(comptime M: type) type {
             host.gpa.destroy(work);
         }
 
-        fn answer(host: *Self, q: *const Query) ?Window {
+        fn answer(host: *Self, q: *const Query) ?Range {
             const rt = host.runtime;
             // The caller waits, so its arena is this thread's to use.
             const items = rt.slice(q.arena, q.list, q.offset, q.limit, q.revision) orelse return null;

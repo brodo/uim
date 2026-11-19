@@ -61,11 +61,11 @@
 //! after as its message is done, before the event it led to. Where a line
 //! goes is the shell's.
 //!
-//! Memory: an event, an effect and a run a callback is passed, and the window
+//! Memory: an event, an effect and a run a callback is passed, and the range
 //! `slice` returns, are each an allocation of its own,
 //! with everything they point to. They belong to the shell, which gives each
 //! back with `release_event`, `release_effect`, `release_run` or
-//! `release_window`, from any thread and also after
+//! `release_range`, from any thread and also after
 //! `destroy`: they hold nothing
 //! of the core. `destroy` frees none of them. A line `on_line` is passed is
 //! the core's, and lasts for the call. What a function is passed, and
@@ -354,10 +354,10 @@ pub const Outcome = extern struct {
     result: Shaped = null,
 };
 
-/// A window of a long list, from `slice`. `items` points to `items_len`
+/// A range of a long list, from `slice`. `items` points to `items_len`
 /// values of the item type of the list `list`, one after another. Null if
 /// there are none.
-pub const Window = extern struct {
+pub const Range = extern struct {
     list: u32,
     items: Shaped,
     items_len: usize,
@@ -597,11 +597,11 @@ pub fn releaseRun(run: ?*const Run) callconv(.c) void {
     OwnedRun.release(run orelse return);
 }
 
-const OwnedWindow = Owned(Window);
+const OwnedRange = Owned(Range);
 
-/// Frees a window that `slice` returned. Any thread may call it.
-pub fn releaseWindow(window: ?*const Window) callconv(.c) void {
-    OwnedWindow.release(window orelse return);
+/// Frees a range that `slice` returned. Any thread may call it.
+pub fn releaseRange(range: ?*const Range) callconv(.c) void {
+    OwnedRange.release(range orelse return);
 }
 
 fn text(a: Allocator, s: []const u8) Allocator.Error![*:0]const u8 {
@@ -710,7 +710,7 @@ pub fn Abi(comptime Project: type) type {
         /// on, through `on_run`, both on the core thread; stops every thread
         /// and frees the core. No callback runs after it returns, and no
         /// function but the release ones may be called with the core then.
-        /// Not from inside a callback. The events, effects and windows the
+        /// Not from inside a callback. The events, effects and ranges the
         /// shell holds stay valid until it releases them.
         pub fn destroy(core: ?*Core) callconv(.c) void {
             const c = core orelse return;
@@ -1036,12 +1036,12 @@ pub fn Abi(comptime Project: type) type {
 
         // ---- queries: answered by the core thread; not from inside a callback ----
 
-        /// A window of a long list, the caller's until it calls
-        /// `release_window`. `list` is the id of the list. It says what the
+        /// A range of a long list, the caller's until it calls
+        /// `release_range`. `list` is the id of the list. It says what the
         /// items are; the list is that of the open view nearest the top that
         /// has it. Null if the revision is stale, no open view has such a
         /// list, it is called from inside a callback or before `start`.
-        pub fn slice(core: *Core, revision: u64, list: u32, offset: u32, limit: u32) callconv(.c) ?*Window {
+        pub fn slice(core: *Core, revision: u64, list: u32, offset: u32, limit: u32) callconv(.c) ?*Range {
             if (!core.started.load(.acquire)) return null;
             if (list >= count(M.List)) return null;
             const which: M.List = @fromBackingInt(@intCast(list));
@@ -1057,18 +1057,18 @@ pub fn Abi(comptime Project: type) type {
             list: M.List,
             offset: u32,
             limit: u32,
-        ) (Allocator.Error || H.SliceError)!?*Window {
-            const owned = try OwnedWindow.create(core.gpa);
-            errdefer OwnedWindow.release(&owned.value);
+        ) (Allocator.Error || H.SliceError)!?*Range {
+            const owned = try OwnedRange.create(core.gpa);
+            errdefer OwnedRange.release(&owned.value);
             const a = owned.allocator();
-            const window = try core.host.slice(a, list, offset, limit, revision) orelse {
-                OwnedWindow.release(&owned.value);
+            const range = try core.host.slice(a, list, offset, limit, revision) orelse {
+                OwnedRange.release(&owned.value);
                 return null;
             };
             owned.value = .{
                 .list = @backingInt(list),
-                .items = try cabi.writeItems(M.Item, a, list, window.items),
-                .items_len = window.items.len,
+                .items = try cabi.writeItems(M.Item, a, list, range.items),
+                .items_len = range.items.len,
             };
             return &owned.value;
         }
@@ -1119,7 +1119,7 @@ pub fn Abi(comptime Project: type) type {
         pub const release_event = releaseEvent;
         pub const release_effect = releaseEffect;
         pub const release_run = releaseRun;
-        pub const release_window = releaseWindow;
+        pub const release_range = releaseRange;
 
         // ---- callbacks, on the core thread ----
 
@@ -1202,10 +1202,10 @@ fn oom() noreturn {
 
 /// The functions `exportAll` exports, without the prefix.
 pub const function_names = [_][]const u8{
-    "create",         "destroy", "start",  "send",          "edit",           "progress",
-    "resolve",        "fail",    "cancel", "notify",        "post",           "post_task",
-    "end_run",        "slice",   "record", "release_event", "release_effect", "release_run",
-    "release_window",
+    "create",        "destroy", "start",  "send",          "edit",           "progress",
+    "resolve",       "fail",    "cancel", "notify",        "post",           "post_task",
+    "end_run",       "slice",   "record", "release_event", "release_effect", "release_run",
+    "release_range",
 };
 
 /// Exports the ABI of `Project` as `<prefix>_create`, `<prefix>_destroy`,
@@ -1213,7 +1213,7 @@ pub const function_names = [_][]const u8{
 /// `<prefix>_resolve`, `<prefix>_fail`, `<prefix>_cancel`, `<prefix>_notify`, `<prefix>_post`,
 /// `<prefix>_post_task`, `<prefix>_end_run`, `<prefix>_slice`, `<prefix>_record`,
 /// `<prefix>_release_event`, `<prefix>_release_effect`, `<prefix>_release_run` and
-/// `<prefix>_release_window`.
+/// `<prefix>_release_range`.
 pub fn exportAll(comptime Project: type, comptime prefix: []const u8) void {
     const F = Abi(Project);
     inline for (function_names) |name| {

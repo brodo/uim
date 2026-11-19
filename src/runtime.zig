@@ -788,7 +788,7 @@ pub fn Runtime(comptime M: type) type {
             /// - `onSourceEnded(comptime source, request: M.SourceRequestOf(source), err: ?OpError)
             ///   void`: a run of the source ended by itself, with the error it ended with or none.
             /// - `slice(arena, comptime view, comptime list, params, offset, limit) ?[]const M.ItemOf(list)`:
-            ///   a window of a long list of the view, or null if the app core has none.
+            ///   a range of a long list of the view, or null if the app core has none.
             ///   Default: null.
             /// - `onOpen(comptime view, params) void`, `onClose(comptime view, params) void`:
             ///   set up and discard per-view state.
@@ -1947,7 +1947,7 @@ pub fn Runtime(comptime M: type) type {
             return rt.after(.{ .rejected = rejected });
         }
 
-        /// The items of a window into a long list of the view model of an
+        /// The items of a range of a long list of the view model of an
         /// open view, allocated in `arena`, where the `slice` hook builds
         /// them with that view's params. A shell draws a view under another
         /// from its entry too, so the list is that of the open view nearest

@@ -17,7 +17,7 @@ The examples are taken from a notes app that syncs with a server, as in the form
 ┌────────────────────────────────────────────────────────┐
 │ shells, one per platform: UI only                      │
 │   draw shown events, send actions and form edits,      │
-│   read windows of long lists, run shell effects        │
+│   read ranges of long lists, run shell effects         │
 │   (clipboard, open URL, pickers)                       │
 └────────────────────────────────────────────────────────┘
       │ app_send, app_edit, app_resolve,       ^ callbacks: events,
@@ -1172,9 +1172,9 @@ typedef struct app_outcome {
     const void *result;            // if `error` is NULL
 } app_outcome;
 
-// A window of a long list, from app_slice: `items_len` items of the list `list`, one after
+// A range of a long list, from app_slice: `items_len` items of the list `list`, one after
 // another; app_items_<list> reads them.
-typedef struct app_window { app_list_id list; const void *items; size_t items_len; } app_window;
+typedef struct app_range { app_list_id list; const void *items; size_t items_len; } app_range;
 
 // A run of a source of the shell's, one without a route, turned on (`on` 1) or off (0):
 // app_run_<Source> reads `request` as its struct. Its messages name `run_id`.
@@ -1246,11 +1246,11 @@ uint64_t app_post_task(app_core *, uint64_t run_id, app_task_id task);
 uint64_t app_end_run(app_core *, uint64_t run_id, const app_op_error *error);
 
 // Queries: answered by the core thread from memory (never IO). Call from the UI thread, not from a callback.
-app_window *app_slice(app_core *, uint64_t revision, app_list_id list,  // a window of a long list of
-                      uint32_t offset, uint32_t limit);                 // the open view nearest the top
-                                                                        // that has it at `revision`;
-                                                                        // NULL if the revision is stale
-                                                                        // or no open view has the list
+app_range *app_slice(app_core *, uint64_t revision, app_list_id list,  // a range of a long list of
+                     uint32_t offset, uint32_t limit);                 // the open view nearest the top
+                                                                       // that has it at `revision`;
+                                                                       // NULL if the revision is stale
+                                                                       // or no open view has the list
 
 // Recording, for a bug report (§5.2). Before app_start, from the thread that calls it;
 // after it, and a second time, it is ignored. `on_line` is called on the core thread with
@@ -1263,7 +1263,7 @@ void app_record(app_core *, app_line_fn on_line, void *ctx);
 void app_release_event(const app_event *);
 void app_release_effect(const app_effect *);
 void app_release_run(const app_run *);
-void app_release_window(const app_window *);
+void app_release_range(const app_range *);
 ```
 
 And these come from the machine, here for a view `NoteContextMenu` whose params are a `NoteId`
@@ -1306,7 +1306,7 @@ static inline const app_RenameFields *app_form_RenameNote(const app_event *event
 static inline const app_ClipboardText *app_effect_Clipboard_Copy(const app_effect *effect);
 static inline const app_Percent *app_progress_Notes_Download(const app_running *running);  /* NULL for another effect */
 static inline const app_Percent *app_progress_as_Percent(const app_running *running);  /* NULL for another type */
-static inline const app_NoteInfo *app_items_notes(const app_window *window);
+static inline const app_NoteInfo *app_items_notes(const app_range *range);
 static inline uint64_t app_send_notes_item_select(app_core *, uint64_t revision, const app_NoteId *payload);
 static inline uint64_t app_edit_RenameNote_title(app_core *, uint64_t revision, const char *value);
 static inline const char *app_RenameNote_error(const app_form *form, app_RenameNote_field field);
@@ -1498,10 +1498,10 @@ static inline const char *app_SortOrder_text(app_SortOrder value);  /* NULL for 
   every view, so a busy overlay reads no view model. Why an action is withheld is the `why`
   of its entry in `withheld`, worded by the app core for the action; a shell words no reason
   from its id.
-- **Memory.** An event, an effect and a run a callback is passed, and the window `app_slice`
+- **Memory.** An event, an effect and a run a callback is passed, and the range `app_slice`
   returns, are each one allocation with everything they point to, and belong to the shell
   until it gives them back with `app_release_event`, `app_release_effect`, `app_release_run`
-  or `app_release_window`: from any thread, also after `app_destroy`, since they hold nothing
+  or `app_release_range`: from any thread, also after `app_destroy`, since they hold nothing
   of the core. `app_destroy` frees none of them; one never released is a leak, which a test's
   checking allocator reports. A line `on_line` is handed is the core's, and lasts for the call.
   What a function is passed, and everything that points to, is copied before the function
@@ -1527,7 +1527,7 @@ static inline const char *app_SortOrder_text(app_SortOrder value);  /* NULL for 
   for, and the job of an executor a copy of the effect's request and of the call's subject. A
   run that is on owns its request, and a run of a runner a copy of it, which lives until the
   runner returns. An open view owns its params; the runtime's `Shown` points at them, and a view
-  that closes is freed when the next message begins. An event of the ABI holds a copy. The items of a window
+  that closes is freed when the next message begins. An event of the ABI holds a copy. The items of a range
   are built once, in the memory of the caller of `slice`, and converted once.
 
 Several things stay inside the core and have no ABI functions:
@@ -1764,12 +1764,12 @@ It says what the machine does while its call runs, whatever steps the call takes
   the checks, and the C names the header declares. That work grows with the names, not with
   their square.
 
-### 7.4 Long lists: pages in the core, windows for the shell
+### 7.4 Long lists: pages in the core, ranges for the shell
 
-- **Small view models.** A view model carries only a first window of a long list, plus counts:
+- **Small view models.** A view model carries only a first range of a long list, plus counts:
   `notes: {total, loaded, items}`.
-- **Windows.** A virtualized list in the shell reads more of what the core already holds with
-  `slice(list, offset, limit, revision)`, which returns the items in that window. That's a
+- **Ranges.** A virtualized list in the shell reads more of what the core already holds with
+  `slice(list, offset, limit, revision)`, which returns the items in that range. That's a
   view-model call with no IO, like a form edit. A view declares its lists in `lists`, each with
   the type of its items. `slice` reads the list of the open view nearest the top that declares
   it, so a shell that draws a view under a dialog or a menu from its entry reads the rest of its

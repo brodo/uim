@@ -129,7 +129,7 @@ int shell_main(void) {
     t_Path path = {"a"};
     int64_t count = 3;
     t_Shape drawn = {};
-    t_window *window;
+    t_range *range;
     /* Recording is turned on before the session starts. */
     t_record(core, on_line, nullptr);
     /* The callbacks come after the core, so their context can be the core. */
@@ -140,9 +140,9 @@ int shell_main(void) {
     drawn.tag = T_Shape_count;
     drawn.count = &count;
     t_notify_drawn(core, &drawn);
-    window = t_slice(core, 1, T_LIST_items, 0, 10);
-    if (t_items_items(window)) (void)t_items_items(window)[0].name;
-    t_release_window(window);
+    range = t_slice(core, 1, T_LIST_items, 0, 10);
+    if (t_items_items(range)) (void)t_items_items(range)[0].name;
+    t_release_range(range);
     (void)pick_text;
     t_destroy(core);
     return 0;

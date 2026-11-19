@@ -119,7 +119,7 @@ pub const NotesModel = struct {
 
 pub const NoteList = struct {
     total: u32,
-    /// The first window; `slice` reads the others.
+    /// The first range; `slice` reads the others.
     items: []const NoteInfo,
 };
 
@@ -424,7 +424,7 @@ the model says now
 ([ADR 0169](../../docs/adr/0169-a-shown-event-carries-the-model-of-every-open-view.md)).
 `view_model` is its type, a struct like `params`; `NotesModel` is in the example of section
 1.2. A view model carries only the first part of a long list; the shell reads the rest with
-`slice(list, offset, limit)`, which returns the items in that window. `lists` names those lists
+`slice(list, offset, limit)`, which returns the items in that range. `lists` names those lists
 and gives the type of their items.
 
 - **Checking.** The view model and the items are typed, and the app core builds them in a hook
@@ -1404,7 +1404,7 @@ of a notification an interval posts (section 7.3).
   the host then tells the executor of its effect in flight, whatever step it is at. A call
   whose step waits for the turn of its effect is not marked: its step ends with `Cancelled`,
   which `step` is handed, as from an executor (section 5).
-- `slice(list, offset, limit, revision)` returns the items of a window of a long list in the view
+- `slice(list, offset, limit, revision)` returns the items of a range of a long list in the view
   model of the open view nearest the top that declares it (section 3.4), or nothing if it is
   stale. A list no open view declares, or
   the app core has no items for, returns nothing too: the shell may ask by a name that is out of
@@ -1569,7 +1569,7 @@ The hooks:
 - `on_progress(op, call, data)`
 - `doing(op, call)`: a text
 - `project(projection, argument, running)`: the answer of a projection for an argument
-- `slice(view, list, params, offset, limit)`: the items of the window, as a list, or nothing
+- `slice(view, list, params, offset, limit)`: the items of the range, as a list, or nothing
   if the app core has none
 
 The [Zig library](../README.md) implements this contract in Zig names. Over its C ABI every

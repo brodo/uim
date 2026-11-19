@@ -4,7 +4,7 @@
 //! notification kind, list, task, source and reason of a condition, an enum of the fields of each form, a
 //! struct for every type a value of the ABI has, and typed `static inline`
 //! functions over the exported ones: one that reads each value of an event,
-//! an effect or a window as its struct, one per type of a view model and per
+//! an effect or a range as its struct, one per type of a view model and per
 //! type of progress that reads it whichever view or effect has it, and one
 //! that sends each action, edits
 //! each field of a form, reads the error and the hint of a field, reports
@@ -84,7 +84,7 @@ pub fn write(comptime M: type, prefix: []const u8, w: *Writer) Writer.Error!void
     try h.ids("action", "The actions: `action` of $p_send, and the `actions` of $p_shown.", actions);
     try h.ids("form", "The forms: `form` of $p_edit, and `form_id` of $p_form.", forms);
     try h.ids("notification", "The notification kinds: `kind` of $p_notify.", kinds);
-    try h.ids("list", "The lists: `list` of $p_slice and of $p_window.", lists);
+    try h.ids("list", "The lists: `list` of $p_slice and of $p_range.", lists);
     try h.ids("task", "The tasks: `task` of $p_running and of $p_post_task.", comptime plain(compile.namesOf(d.tasks)));
     try h.ids("source", "The sources: `source_id` of $p_run.", comptime sourceNotes(M));
     try h.ids(
@@ -222,10 +222,10 @@ const intro =
     \\ * effects, of their stops and of runs of the shell's sources.
     \\ *
     \\ * Memory: an event, an effect and a run a callback is passed, and a
-    \\ * window $p_slice returns, are each one allocation
+    \\ * range $p_slice returns, are each one allocation
     \\ * with everything they point to, and belong to the shell until it gives
     \\ * them back with $p_release_event, $p_release_effect, $p_release_run or
-    \\ * $p_release_window: from any thread, also after
+    \\ * $p_release_range: from any thread, also after
     \\ * $p_destroy, which frees none of them. A line of the log a $p_line_fn
     \\ * is passed is the core's, and lasts for the call. What a
     \\ * function is passed, and everything that points to, is copied before
@@ -381,7 +381,7 @@ fn typedFunctions(comptime M: type, h: Header) Writer.Error!void {
         \\
     );
 
-    // What an event, an effect and a window hold, as their structs.
+    // What an event, an effect and a range hold, as their structs.
     try h.fixed(
         \\/* The blocking request the machine waits for: the entry of a shown event's
         \\ * `running` whose mode is blocking, or NULL for none and for another event. */
@@ -507,10 +507,10 @@ fn typedFunctions(comptime M: type, h: Header) Writer.Error!void {
     inline for (comptime compile.tagNames(M.List)) |list| {
         const name = comptime ident(list);
         if (comptime pointer(S, @FieldType(M.Item, list))) |P| try h.fixed(
-            "/* The items of a window of the list " ++ list ++ ", or NULL for a window of another list. */\n" ++
-                "static inline const " ++ P ++ " *$p_items_" ++ name ++ "(const $p_window *window) {\n" ++
-                "    return window && window->list == $P_LIST_" ++ name ++
-                "\n        ? (const " ++ P ++ " *)window->items : NULL;\n}\n\n",
+            "/* The items of a range of the list " ++ list ++ ", or NULL for a range of another list. */\n" ++
+                "static inline const " ++ P ++ " *$p_items_" ++ name ++ "(const $p_range *range) {\n" ++
+                "    return range && range->list == $P_LIST_" ++ name ++
+                "\n        ? (const " ++ P ++ " *)range->items : NULL;\n}\n\n",
         );
     }
 
@@ -1318,14 +1318,14 @@ const fixed_types =
     \\    const void *data; /* not read for an error without data */
     \\} $p_op_error;
     \\
-    \\/* A window of a long list, from $p_slice: `items_len` items of the list
+    \\/* A range of a long list, from $p_slice: `items_len` items of the list
     \\ * `list` ($p_items_<list> reads them), NULL if there are none. The
-    \\ * shell's until $p_release_window. */
-    \\typedef struct $p_window {
+    \\ * shell's until $p_release_range. */
+    \\typedef struct $p_range {
     \\    $p_list_id list;
     \\    const void *items;
     \\    size_t items_len;
-    \\} $p_window;
+    \\} $p_range;
     \\
     \\/* The outcome of a shell effect, for $p_resolve. */
     \\typedef struct $p_outcome {
@@ -1371,7 +1371,7 @@ const fixed_functions =
     \\ * whose outcome it has not handled, through on_effect_stop, and turns off every run of the
     \\ * shell's that is on, through on_run, both on the core thread; stops every thread and frees
     \\ * the core. No callback runs after it returns, and no function but the release ones may be
-    \\ * called with the core then. Not from inside a callback. The events, effects and windows the
+    \\ * called with the core then. Not from inside a callback. The events, effects and ranges the
     \\ * shell holds stay valid. */
     \\void $p_destroy($p_core *core);
     \\
@@ -1427,11 +1427,11 @@ const fixed_functions =
     \\uint64_t $p_end_run($p_core *core, uint64_t run_id, const $p_op_error *error);
     \\
     \\/* Queries: answered by the core thread; not from inside a callback. */
-    \\/* A window of a long list of the views shown at `revision`, that of the open
-    \\ * view nearest the top that has it, the caller's until $p_release_window.
+    \\/* A range of a long list of the views shown at `revision`, that of the open
+    \\ * view nearest the top that has it, the caller's until $p_release_range.
     \\ * NULL if the revision is stale, no open view has such a list, or it is
     \\ * called from inside a callback or before $p_start. */
-    \\$p_window *$p_slice($p_core *core, uint64_t revision, $p_list_id list, uint32_t offset, uint32_t limit);
+    \\$p_range *$p_slice($p_core *core, uint64_t revision, $p_list_id list, uint32_t offset, uint32_t limit);
     \\
     \\/* Recording, for a bug report: the log of the session, lines of JSON
     \\ * that a fresh core replays to the same state. The first names the
@@ -1445,12 +1445,12 @@ const fixed_functions =
     \\
     \\/* Give back what a callback was passed and what $p_slice returned; from
     \\ * any thread, also after $p_destroy. NULL is ignored. What an event, an
-    \\ * effect or a window points to lives as long as it: a view that keeps a
+    \\ * effect or a range points to lives as long as it: a view that keeps a
     \\ * row of an event keeps the event. */
     \\void $p_release_event(const $p_event *event);
     \\void $p_release_effect(const $p_effect *effect);
     \\void $p_release_run(const $p_run *run);
-    \\void $p_release_window(const $p_window *window);
+    \\void $p_release_range(const $p_range *range);
     \\
 ;
 
@@ -1458,7 +1458,7 @@ const fixed_functions =
 const fixed_names = [_][]const u8{
     "core",     "event_type", "kind",           "mode",            "error_info", "running",   "shown",
     "message",  "rejected",   "failed",         "failed_reason",   "event",      "op_error",  "outcome",
-    "event_fn", "effect_fn",  "window",         "rejected_reason", "form",       "effect",    "line_fn",
+    "event_fn", "effect_fn",  "range",          "rejected_reason", "form",       "effect",    "line_fn",
     "run",      "run_fn",     "open_view",      "blocking",        "top",        "find_view", "withheld",
     "sender",   "answers",    "effect_stop_fn",
 } ++ abi.function_names;
