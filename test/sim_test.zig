@@ -16,6 +16,7 @@ const io = std.testing.io;
 const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
 const expectEqualStrings = std.testing.expectEqualStrings;
+const expectEqualSlices = std.testing.expectEqualSlices;
 
 const Bug = enum {
     none,
@@ -1090,6 +1091,122 @@ test "an action whose condition can't hold in a view has no point there, and is 
     defer found.deinit();
     try expect(found.violation == null);
     try expectMissedOnlyChanged(found.coverage.missed);
+}
+
+/// The app core and the world of `machines.ways`, whose flag is off.
+const Ways = struct {
+    const W = machines.ways.M;
+    const S = sim.Simulation(W);
+    const Rt = S.Rt;
+
+    gpa: Allocator,
+    runtime: *Rt,
+    world: S.World,
+
+    pub fn destroy(w: *Ways) void {
+        w.runtime.destroy();
+        w.gpa.destroy(w);
+    }
+
+    pub fn state(_: *const Ways, _: Allocator, _: []const Rt.Running) W.State {
+        return .{};
+    }
+
+    fn create(a: Allocator) !*Ways {
+        const w = try a.create(Ways);
+        w.* = .{ .gpa = a, .runtime = undefined, .world = .of(w) };
+        w.runtime = Rt.create(a, .of(w));
+        return w;
+    }
+
+    /// A maker that names no point.
+    const Make = struct {
+        pub fn make(_: *const Make, a: Allocator) !*Ways {
+            return create(a);
+        }
+    };
+
+    /// A maker that names `named` as the points no round can reach.
+    fn Naming(comptime named: []const S.Point) type {
+        return struct {
+            pub const never = named[0..named.len].*;
+
+            pub fn make(_: *const @This(), a: Allocator) !*Ways {
+                return create(a);
+            }
+        };
+    }
+
+    fn isPoint(p: S.Point) bool {
+        for (S.points) |q| if (std.meta.eql(p, q)) return true;
+        return false;
+    }
+};
+
+test "a way of a route that no place takes has no point, and an action leads to the ways it takes" {
+    const S = Ways.S;
+    const c = Ways.W.conditions;
+    const views = Ways.W.machine.views;
+    // `go` takes the first case of `Go.Route` in Home, its `otherwise` in Other, and `swap`
+    // pops Other, so the view is any and either can be taken; `pick` fixes the speed.
+    const go_home = comptime c.waysFrom(views[0].accepts[0].def.do, c.actionArrival(.Home, 0));
+    try expectEqual(1, go_home.len);
+    try expectEqual(@as(?usize, 0), go_home[0].case);
+    const go_other = comptime c.waysFrom(views[1].accepts[0].def.do, c.actionArrival(.Other, 0));
+    try expectEqual(1, go_other.len);
+    try expectEqual(@as(?usize, null), go_other[0].case);
+    const swap = comptime c.waysFrom(views[1].accepts[1].def.do, c.actionArrival(.Other, 1));
+    try expectEqual(2, swap.len);
+    const pick = comptime c.waysFrom(views[0].accepts[2].def.do, c.actionArrival(.Home, 2));
+    try expectEqual(1, pick.len);
+    try expectEqual(.@"Pick.Route", pick[0].route);
+    try expectEqual(@as(?usize, 0), pick[0].case);
+    // The second case of `Go.Route` holds for no value of the flag, and no place takes the
+    // `otherwise` of `Pick.Route`: neither has a point.
+    try expectEqualSlices(bool, &.{ true, false, true }, c.ways_taken[@backingInt(Ways.W.Route.@"Go.Route")]);
+    try expectEqualSlices(bool, &.{ true, false }, c.ways_taken[@backingInt(Ways.W.Route.@"Pick.Route")]);
+    try expect(Ways.isPoint(.{ .case = .{ .route = .@"Go.Route", .case = 0 } }));
+    try expect(!Ways.isPoint(.{ .case = .{ .route = .@"Go.Route", .case = 1 } }));
+    try expect(Ways.isPoint(.{ .otherwise = .@"Go.Route" }));
+    try expect(Ways.isPoint(.{ .case = .{ .route = .@"Pick.Route", .case = 0 } }));
+    try expect(!Ways.isPoint(.{ .otherwise = .@"Pick.Route" }));
+    // 4 views, 8 actions, 3 ways and a change from outside that notified nothing.
+    try expectEqual(16, S.points.len);
+    // The exploration reaches every point but a change from outside, which the world never makes.
+    const mk: Ways.Make = .{};
+    const found = try S.explore(gpa, io, &mk, &.{1}, .{ .rounds = 60, .messages = 20 });
+    defer found.deinit();
+    try expect(found.violation == null);
+    try expectMissedOnlyChanged(found.coverage.missed);
+    try expectEqual(60, found.coverage.rounds);
+}
+
+test "a point the maker names as one no round can reach is not missed, and the exploration ends without it" {
+    const S = Ways.S;
+    // The world never changes from outside: the maker names that point.
+    const mk: Ways.Naming(&.{.changed}) = .{};
+    const found = try S.explore(gpa, io, &mk, &.{ 1, 2 }, .{ .rounds = 400, .messages = 20 });
+    defer found.deinit();
+    try expect(found.violation == null);
+    try expectEqual(0, found.coverage.missed.len);
+    try expectEqual(S.points.len - 1, found.coverage.reached.len);
+    for (found.coverage.explorations) |e| try expect(e.rounds < 400);
+}
+
+test "a round that reaches a point the maker names is a violation, which shrink shortens" {
+    const S = Ways.S;
+    const mk: Ways.Naming(&.{.{ .view = .Fast }}) = .{};
+    var found = try S.explore(gpa, io, &mk, &.{1}, .{ .rounds = 60, .messages = 20 });
+    defer found.deinit();
+    const v = found.violation orelse return error.TestExpectedViolation;
+    found.violation = null;
+    const problem = ".{ .view = .Fast } was reached, which the maker names as a point no round can reach";
+    try expectEqualStrings(problem, v.problem);
+    const short = try S.shrink(gpa, &mk, v, 400);
+    defer short.deinit();
+    // The start, and `pick`, which opens Fast.
+    try expectEqual(2, short.steps.len);
+    try expectEqualStrings(problem, short.problem);
 }
 
 /// The app core and the world of `machines.values`, whose state has the flag, the mode `c`

@@ -2,6 +2,8 @@
 //! many_actions_machine.zig: the library compiles it and makes its runtime with the compiler's
 //! default limit of branches, which the test leaves as it is, the last action and the last
 //! case each hand on the constant param they set, and its header is written and its log replayed.
+//! The simulator's points of it have none of the 1099 cases that hold for no values, nor the
+//! `otherwise` after the last, which always holds.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -63,6 +65,17 @@ test "the log of a session of the machine of 1100 actions is written, read back 
     }
     try expectEqual(3, count);
     try expectEqual(9, fresh.top().?.params.Item.n);
+}
+
+test "of the 1100 cases of a route and its otherwise, only the last case, which holds, has a point" {
+    const S = uim.sim.Simulation(g);
+    // 2 views, 1101 actions, the last case and a change from outside that notified nothing.
+    try expectEqual(1105, S.points.len);
+    for (S.points) |p| switch (p) {
+        .case => |x| try expectEqual(1099, x.case),
+        .otherwise => return error.TestUnexpectedPoint,
+        else => {},
+    };
 }
 
 test "the last of 1100 cases of a route hands on the constant param it sets" {

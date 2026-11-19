@@ -229,6 +229,15 @@ pub fn build(b: *std.Build) void {
             .@"error" = "error: explore takes its maker as a *const, which each seed's thread makes its cores of, " ++
                 "not a *maker_not_const.Make",
         },
+        .{
+            .name = "never_not_a_point",
+            .@"error" = "error: never_not_a_point.Make.never: .{ .case = .{ .route = .Go, .case = 0 } } " ++
+                "is not a point of the machine",
+        },
+        .{
+            .name = "never_named_twice",
+            .@"error" = "error: never_named_twice.Make.never: .changed is named twice",
+        },
     }) |case| {
         const refused = b.addTest(.{
             .name = case.name,

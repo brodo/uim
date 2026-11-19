@@ -516,7 +516,8 @@ from where earlier sessions reached something new, and says what no session reac
   reads a param the view doesn't hold, or holds there for no values of the few-valued variables
   it reads beside the view, can't,
   [ADR 0077](../../docs/adr/0077-a-condition-names-the-variables-it-reads.md)), a case of a
-  route or its `otherwise` was taken, an effect was asked for or ended with a result or an
+  route or its `otherwise` was taken, where some place takes it (below), an effect was asked
+  for or ended with a result or an
   error, a report for a step that asked for an effect came after its call left that step and
   was refused as stale (`stale`; an effect that ends every call that asks for it, `ends_call`,
   has no such point, as no call leaves its step for a later one,
@@ -540,6 +541,27 @@ from where earlier sessions reached something new, and says what no session reac
   the machine's enums, and `Simulation(M).points` lists them all, built at compile time from
   the tables. The simulator sees the views, actions, effects and forms; the runtime tells the
   rest to its optional `probe`, which a host and the C ABI leave unset.
+- **The ways of a route.** The library tries the ways of each route from each place it is
+  reached from: an action of a view, through the routes and the `replace`s its `do` goes
+  through, an operation's `then`, its error routes, the machine's error routes, an action's
+  `then` and the start. The variables the conditions of its cases read are tried over every
+  combination of their values, as an action's condition is: the view is that of the action
+  where no `replace` popped it, and any otherwise, and the params the constants of the action
+  and of the ways taken set are fixed. A way is taken from there where a combination makes it
+  the first that holds. Where the combinations are more than `uim.compile.tried_values`, or a
+  variable has many values, each case is tried alone: one that holds for no values is not
+  taken, nor is any way after one that holds for every value; every other way is. A way no
+  place takes has no point (`M.conditions.ways_taken`, `M.conditions.waysFrom`)
+  ([ADR 0205](../../docs/adr/0205-the-ways-of-a-route-are-tried-and-a-project-names-the-points-no-round-can-reach.md)).
+- **The points no round can reach.** What the machine says makes no point: an action whose
+  condition can't hold in a view, a way no place takes, a source of one run on twice and a report
+  late for an effect that ends its call. What only the app core keeps out, the project names: its
+  maker declares `pub const never = [_]S.Point{ … }`, which `explore`, `shrink` and `replay`
+  read at compile time; a value that is not a point of the machine, or a point named twice,
+  doesn't compile, and a maker without `never` names none. An exploration takes a point named
+  as settled: wherever it chooses by what was reached, the point counts as reached, so an action
+  that leads to a way named is not first for it. A round that reaches one is a violation, with
+  its steps, which `shrink` shortens.
 - **Prefixes.** The steps up to the message that first reached a point, with their deferral
   decisions, are the point's prefix. A point has one; a shorter one that reaches it later takes
   its place. An action point no round reached also has a prefix up to the message after which
@@ -564,8 +586,8 @@ from where earlier sessions reached something new, and says what no session reac
   action available in each view; an action available at a prefix's end adds more the more
   seldom it was available there, fully if it was never sent in that view and a thirty-second
   for each other view with a point of it where it never was. An action that leads to a route,
-  directly or through other routes, counts as never sent while a case or the `otherwise` of
-  such a route was never taken: sending it again may take the way left
+  directly or through other routes, counts as never sent while a way of such a route that it
+  takes from its view was never taken: sending it again may take the way left
   ([ADR 0095](../../docs/adr/0095-an-action-counts-as-never-sent-while-its-route-has-a-way-not-taken.md)).
   A prefix weighs less each time its round reached nothing new, no point and no combination of
   values, and the points that share a prefix share that record. After it, the actions never
@@ -578,7 +600,8 @@ from where earlier sessions reached something new, and says what no session reac
   there. An edit of a round sets every field of its form now and then, and more often than not
   where it comes first, each from what the world says a user could pick and from its type
   otherwise; an edit of a random session sets one field. `budget.rounds` bounds the rounds; the
-  exploration ends before when every point is reached. The first round starts from nothing,
+  exploration ends before when every point is reached but those the maker names. The first
+  round starts from nothing,
   and so does one in `budget.starts`, with a new seed for the world: a prefix carries the seed
   of the round it comes from, so the corpus holds worlds of several seeds.
 - **Determinism.** Every step of a prefix applies when it is replayed, and its last message
@@ -600,13 +623,13 @@ from where earlier sessions reached something new, and says what no session reac
 - **Coverage.** `explore` returns the violation, if there is one, and a `Coverage` of all the
   seeds together: the points a seed reached, each with the shortest prefix among the seeds that
   reached it (of the first seed in the list where two are as short), the seed of that prefix
-  and how many seeds reached it; and those every seed missed. `explorations` says, per seed,
+  and how many seeds reached it; and those every seed missed, but those the maker names.
+  `explorations` says, per seed,
   how many rounds it ran and points it reached. A violation of any seed is the exploration's:
   that of the first seed in the list that found one, whichever ended first, so two runs say the
   same; `Violation.seed` names it, and `shrink` and `replay` take it as they take one of a single
-  seed. A project's test lists the points it accepts as not reached, as values of `Point`, and
-  fails on any other. Of those it says no round can reach, it fails on one a round of any seed
-  reached; one that only the budget leaves out may be reached. `writeThin(w, n)` writes the
+  seed. A project's test lists the points its budget leaves out, as values of `Point`, and
+  fails on any other missed; a round may reach one. `writeThin(w, n)` writes the
   points fewer than `n` seeds reached, as a list of points with the count of each, so a test
   shows on request a point few seeds reach, without failing on it.
 

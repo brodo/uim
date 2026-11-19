@@ -724,3 +724,62 @@ pub const values = struct {
         }
     };
 };
+
+/// Routes whose ways only some places take. `Go.Route` takes its first case where the main
+/// view is on top, its second for no value of the flag, and its `otherwise` elsewhere: `go`
+/// takes the first case in `Home` and the `otherwise` in `Other`, where `swap` pops the dialog
+/// and takes either. `Pick.Route` reads the speed, which `pick` sets to `fast`: its `otherwise` is
+/// taken from no place.
+pub const ways = struct {
+    pub const Speed = enum { slow, fast };
+    pub const Picked = struct { speed: Speed };
+    pub const Flag = struct { on: bool = false };
+
+    pub const machine: uim.Machine = .{
+        .start = .to(.Home),
+        .state = Flag,
+        .conditions = &.{
+            .{ .name = .atHome, .reads = &.{.view} },
+            .{ .name = .never, .reads = &.{.state(.on)} },
+            .{ .name = .fast, .reads = &.{.param(.speed)} },
+        },
+        .holds = conditions,
+        .views = &.{
+            .{ .name = .Home, .kind = .main, .actions = &.{
+                .{ .name = .go, .do = .to(.@"Go.Route") },
+                .{ .name = .open, .do = .to(.Other) },
+                .{ .name = .pick, .do = .to(.@"Pick.Route"), .params = .of(.{ .speed = Speed.fast }) },
+            } },
+            .{ .name = .Other, .kind = .dialog, .actions = &.{
+                .{ .name = .go, .do = .to(.@"Go.Route") },
+                .{ .name = .swap, .do = .replace(.@"Go.Route") },
+                .{ .name = .close, .do = .back },
+            } },
+            .{ .name = .Done, .kind = .dialog, .actions = &.{.{ .name = .close, .do = .back }} },
+            .{ .name = .Fast, .kind = .dialog, .params = Picked, .actions = &.{.{ .name = .close, .do = .back }} },
+        },
+        .routes = &.{
+            .{ .name = .@"Go.Route", .cases = &.{
+                .{ .when = .atHome, .do = .to(.Done) },
+                .{ .when = .never, .do = .home },
+            }, .otherwise = .stay },
+            .{ .name = .@"Pick.Route", .cases = &.{.{ .when = .fast, .do = .to(.Fast) }}, .otherwise = .stay },
+        },
+    };
+
+    pub const M = uim.Compiled(machine);
+
+    pub const conditions = struct {
+        pub fn atHome(view: ?M.View) bool {
+            return if (view) |v| v == .Home else false;
+        }
+
+        pub fn never(on: bool) bool {
+            return on and !on;
+        }
+
+        pub fn fast(speed: Speed) bool {
+            return speed == .fast;
+        }
+    };
+};

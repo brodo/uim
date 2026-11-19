@@ -1,7 +1,8 @@
 //! A machine of many actions and many ways of a route, for many_actions_test.zig: its main view
 //! has 1100 actions, the last of which sets a constant param, and its route has 1100 cases, the
 //! last of which sets one. The library compiles it with the compiler's default limit of
-//! branches in the test's own code.
+//! branches in the test's own code. No place takes a case of the route but the last, nor its
+//! `otherwise`.
 
 const uim = @import("uim");
 const Action = uim.def.Action;

@@ -42,7 +42,8 @@
 //!   variables it reads, says which condition stands where, what it reads
 //!   and what kind each variable is, whether an action's can hold in a
 //!   view and which reasons it can give there, tried at compile time with
-//!   the values of what it reads; `actionConstants`, the constant params of an action as a
+//!   the values of what it reads, and which ways of a route each place it is
+//!   reached from takes; `actionConstants`, the constant params of an action as a
 //!   `Context`; and `routeConstants`, those of a case or the `otherwise` of a
 //!   route
 //!
@@ -796,7 +797,9 @@ pub fn Compiled(comptime d: def.Machine) type {
         /// `canHold` whether an action's condition can hold in a view at
         /// all, `reasonsIn` which reasons it can give there, `valueOf`
         /// the value of a variable of the state, and `argumentOf` the
-        /// argument of a projection the params of a view hold.
+        /// argument of a projection the params of a view hold. `waysOf`,
+        /// `waysFrom` and `ways_taken` say which ways of a route a place
+        /// takes, tried at compile time as `canHold` tries a condition.
         pub const conditions = struct {
             /// The `when` of the action at `action` in `view`'s actions, or
             /// in the global actions if `view` is null. `cx.params` is the
@@ -1243,6 +1246,303 @@ pub fn Compiled(comptime d: def.Machine) type {
                     .yes => .yes,
                     .no => |why| .{ .no = @unionInit(Reason, @tagName(name), why) },
                 };
+            }
+
+            // ---- the ways of the routes ----
+
+            /// Where a route is reached from, as its ways are tried (`waysOf`): the top view
+            /// where it is known, and the params the constants set on the way fix.
+            pub const Arrival = struct {
+                /// The top view: that of the action sent, where no `replace` on the way popped
+                /// it; null where it is any, or none.
+                view: ?View = null,
+                /// The params the constants of the action and of the ways taken fix, by name.
+                fixed: []const []const u8 = &.{},
+                /// Their values.
+                context: Context = .{},
+            };
+
+            /// A way of a route: a case, by its place among the route's cases, or its
+            /// `otherwise`, null.
+            pub const Way = struct { route: Route, case: ?usize };
+
+            /// Which ways of `route` are taken where it is reached from `from`: a flag for each
+            /// case, in their order, then one for the `otherwise`. The variables the conditions
+            /// of the cases read are tried over every combination of their values, as `canHold`
+            /// tries those of an action's condition, the view and the params `from` fixes at
+            /// their values: a way is taken where a combination makes it the first that holds.
+            /// Where the combinations are more than `tried_values`, or a variable has many
+            /// values, each case is tried alone: one that holds for no values is not taken, nor
+            /// is any way after one that holds for every value; every other way is.
+            pub fn waysOf(comptime route: Route, comptime from: Arrival) []const bool {
+                comptime {
+                    @setEvalBranchQuota(quota);
+                    const r = d.routes[@backingInt(route)];
+                    var vars: []const def.Read = &.{};
+                    for (r.cases) |c| for (declOf(c.when).reads) |read| {
+                        if (indexOfRead(vars, read) == null) vars = vars ++ .{read};
+                    };
+                    var out: [r.cases.len + 1]bool = @splat(false);
+                    if (combinations(vars, from)) |total| {
+                        var left = out.len;
+                        for (0..total) |combination| {
+                            const digits = digitsOf(vars, from, combination);
+                            const way = for (r.cases, 0..) |c, i| {
+                                if (caseHolds(c.when, vars, from, &digits)) break i;
+                            } else r.cases.len;
+                            if (!out[way]) left -= 1;
+                            out[way] = true;
+                            if (left == 0) break;
+                        }
+                    } else {
+                        var after_always = false;
+                        for (r.cases, 0..) |c, i| {
+                            const alone = caseAlone(c.when, from);
+                            out[i] = alone.can_hold and !after_always;
+                            after_always = after_always or alone.always;
+                        }
+                        out[r.cases.len] = !after_always;
+                    }
+                    const done = out;
+                    return &done;
+                }
+            }
+
+            /// The ways the routes `to` goes through take, before a view is shown or an
+            /// operation runs, where it is reached from `from`: each way `waysOf` takes, and on
+            /// through the target of each, with the constants it sets fixed; a `replace` pops a
+            /// top view that is no main view, which leaves the view any. Each way once. A route
+            /// reached again on its own way takes every way of the routes it leads to.
+            pub fn waysFrom(comptime to: m.Target, comptime from: Arrival) []const Way {
+                comptime {
+                    @setEvalBranchQuota(quota);
+                    return walk(to, from, &.{});
+                }
+            }
+
+            /// Where the action at `k` among those `view` accepts reaches its `do` from: `view` on
+            /// top, and the constants of the action fixed, but those its payload may set.
+            pub fn actionArrival(comptime view: View, comptime k: usize) Arrival {
+                comptime {
+                    const info = tables.views[@backingInt(view)].accepts[k];
+                    const a = if (info.source) |s| d.views[s].actions[info.place] else d.global[info.place];
+                    return fix(.{ .view = view }, a.params, a.payload);
+                }
+            }
+
+            /// For each route, the ways some place takes (`waysOf`), as `waysOf` gives them: from
+            /// an action of a view whose condition can hold there, through its `do`
+            /// (`actionArrival`); and with the view any or none and no param fixed, from the
+            /// `then` of an action and of an operation, the error routes of an operation and of
+            /// the machine, and the start.
+            pub const ways_taken: [d.routes.len][]const bool = blk: {
+                @setEvalBranchQuota(quota);
+                var flags: [way_count]bool = @splat(false);
+                var general: []const m.Target = &.{tables.start};
+                for (tables.operations) |o| {
+                    general = general ++ .{o.then};
+                    for (o.errors) |e| general = general ++ .{e.target};
+                }
+                for (tables.errors) |e| general = general ++ .{e.target};
+                for (tables.views, 0..) |v, vi| for (v.accepts, 0..) |info, k| {
+                    if (info.def.then) |then| general = general ++ .{then};
+                    const source: ?View = if (info.source) |s| @fromBackingInt(s) else null;
+                    if (!canHold(@fromBackingInt(vi), source, info.place)) continue;
+                    for (waysFrom(info.def.do, actionArrival(@fromBackingInt(vi), k))) |w| flags[wayIndex(w)] = true;
+                };
+                for (general) |to| for (waysFrom(to, .{})) |w| {
+                    flags[wayIndex(w)] = true;
+                };
+                var out: [d.routes.len][]const bool = undefined;
+                for (&out, d.routes, 0..) |*o, r, ri| {
+                    const done = flags[way_starts[ri]..][0 .. r.cases.len + 1].*;
+                    o.* = &done;
+                }
+                break :blk out;
+            };
+
+            /// How many ways the routes have, a case or an `otherwise` each.
+            const way_count = blk: {
+                var n: usize = 0;
+                for (d.routes) |r| n += r.cases.len + 1;
+                break :blk n;
+            };
+
+            /// Where the ways of each route begin among all of them.
+            const way_starts: [d.routes.len]usize = blk: {
+                var out: [d.routes.len]usize = undefined;
+                var at: usize = 0;
+                for (&out, d.routes) |*o, r| {
+                    o.* = at;
+                    at += r.cases.len + 1;
+                }
+                break :blk out;
+            };
+
+            fn wayIndex(comptime w: Way) usize {
+                const ri = @backingInt(w.route);
+                return way_starts[ri] + (w.case orelse d.routes[ri].cases.len);
+            }
+
+            /// The ways `waysFrom` gives, where `path` holds the routes on the way to `to`.
+            fn walk(comptime to: m.Target, comptime from: Arrival, comptime path: []const usize) []const Way {
+                switch (to) {
+                    .replace => |inner| return walk(inner.*, popped(from), path),
+                    .route => |ri| {
+                        if (std.mem.indexOfScalar(usize, path, ri) != null) return everyWay(to, &.{});
+                        const route: Route = @fromBackingInt(ri);
+                        const r = d.routes[ri];
+                        var out: []const Way = &.{};
+                        for (waysOf(route, from), 0..) |taken, k| if (taken) {
+                            const case: ?usize = if (k < r.cases.len) k else null;
+                            out = withWay(out, .{ .route = route, .case = case });
+                            const next = if (case) |c| tables.routes[ri].cases[c] else tables.routes[ri].otherwise;
+                            const constants = if (case) |c| r.cases[c].params else r.otherwise_params;
+                            for (walk(next, fix(from, constants, null), path ++ .{ri})) |w| out = withWay(out, w);
+                        };
+                        return out;
+                    },
+                    else => return &.{},
+                }
+            }
+
+            /// Every way of the routes `to` goes through, each route once.
+            fn everyWay(comptime to: m.Target, comptime seen: []const usize) []const Way {
+                switch (to) {
+                    .replace => |inner| return everyWay(inner.*, seen),
+                    .route => |ri| {
+                        if (std.mem.indexOfScalar(usize, seen, ri) != null) return &.{};
+                        const route: Route = @fromBackingInt(ri);
+                        const r = tables.routes[ri];
+                        var out: []const Way = &.{};
+                        for (0..r.cases.len + 1) |k| {
+                            const case: ?usize = if (k < r.cases.len) k else null;
+                            out = withWay(out, .{ .route = route, .case = case });
+                            const next = if (case) |c| r.cases[c] else r.otherwise;
+                            for (everyWay(next, seen ++ .{ri})) |w| out = withWay(out, w);
+                        }
+                        return out;
+                    },
+                    else => return &.{},
+                }
+            }
+
+            fn withWay(comptime ways: []const Way, comptime way: Way) []const Way {
+                for (ways) |w| if (w.route == way.route and w.case == way.case) return ways;
+                return ways ++ .{way};
+            }
+
+            /// `from` after a `replace`: a known top view stays where it is a main view.
+            fn popped(comptime from: Arrival) Arrival {
+                var out = from;
+                if (from.view) |v| if (d.views[@backingInt(v)].kind != .main) {
+                    out.view = null;
+                };
+                return out;
+            }
+
+            /// `from` with the params `constants` sets fixed at their values, but those
+            /// `Carried`, the struct of the payload merged after them, holds.
+            fn fix(comptime from: Arrival, comptime constants: ?def.Constants, comptime Carried: ?type) Arrival {
+                const c = constants orelse return from;
+                var out = from;
+                const values = constantsOf(c);
+                for (c.names()) |name| {
+                    if (Carried) |P| if (@hasField(P, name)) continue;
+                    @field(out.context, name) = @field(values, name);
+                    if (indexOf(out.fixed, name) == null) out.fixed = out.fixed ++ .{name};
+                }
+                return out;
+            }
+
+            /// The type of the values a route's condition is handed for `r`.
+            fn RouteValue(comptime r: def.Read) type {
+                return switch (r.of) {
+                    .live => State,
+                    .params => ViewParams,
+                    else => Value(r, .route, null),
+                };
+            }
+
+            /// How many values of `r` are tried where a route is reached from `from`: one where
+            /// `from` fixes it, null where it has many.
+            fn routeCount(comptime r: def.Read, comptime from: Arrival) ?usize {
+                if (r.of == .view and from.view != null) return 1;
+                if (r.of == .param and indexOf(from.fixed, @tagName(r.name.?)) != null) return 1;
+                return valueCount(RouteValue(r));
+            }
+
+            /// The value at `k` of `r` where a route is reached from `from`.
+            fn routeValue(comptime r: def.Read, comptime from: Arrival, comptime k: usize) RouteValue(r) {
+                if (r.of == .view) if (from.view) |v| return v;
+                if (r.of == .param and indexOf(from.fixed, @tagName(r.name.?)) != null)
+                    return @field(from.context, @tagName(r.name.?));
+                return valueAt(RouteValue(r), k);
+            }
+
+            /// How many combinations of values of `vars` are tried, null where they are more
+            /// than `tried_values` or one has many values.
+            fn combinations(comptime vars: []const def.Read, comptime from: Arrival) ?usize {
+                var total: usize = 1;
+                for (vars) |r| {
+                    total *= routeCount(r, from) orelse return null;
+                    if (total > tried_values) return null;
+                }
+                return total;
+            }
+
+            /// The place of the value of each of `vars` in the combination at `combination`.
+            fn digitsOf(
+                comptime vars: []const def.Read,
+                comptime from: Arrival,
+                comptime combination: usize,
+            ) [vars.len]usize {
+                var out: [vars.len]usize = undefined;
+                var rest = combination;
+                for (vars, &out) |r, *digit| {
+                    const n = routeCount(r, from).?;
+                    digit.* = rest % n;
+                    rest /= n;
+                }
+                return out;
+            }
+
+            /// Does the condition `name` of a case hold for the values at `digits` of `vars`?
+            /// Not where a param or the argument of a projection is null and its function takes
+            /// a `T`, which `routeCase` doesn't call it for.
+            fn caseHolds(
+                comptime name: def.Name,
+                comptime vars: []const def.Read,
+                comptime from: Arrival,
+                comptime digits: []const usize,
+            ) bool {
+                const c = declOf(name);
+                const types = @typeInfo(@TypeOf(function(name))).@"fn".param_types;
+                var args: Args(name, .route, null) = undefined;
+                for (c.reads, types, 0..) |r, P, i| {
+                    const value = routeValue(r, from, digits[indexOfRead(vars, r).?]);
+                    if (paramOfRead(r) != null and !takesNull(r, P)) {
+                        args[i] = value orelse return false;
+                    } else args[i] = value;
+                }
+                const said = @call(.auto, function(name), args);
+                return if (c.why == null) said else said == .yes;
+            }
+
+            /// What trying the condition `name` of a case alone says: whether it holds for some
+            /// values and for every value of what it reads. One not tried can hold, and doesn't
+            /// always.
+            fn caseAlone(comptime name: def.Name, comptime from: Arrival) struct { can_hold: bool, always: bool } {
+                const vars = declOf(name).reads;
+                const total = combinations(vars, from) orelse return .{ .can_hold = true, .always = false };
+                var can_hold = false;
+                var always = true;
+                for (0..total) |combination| {
+                    const holds_here = caseHolds(name, vars, from, &digitsOf(vars, from, combination));
+                    can_hold = can_hold or holds_here;
+                    always = always and holds_here;
+                }
+                return .{ .can_hold = can_hold, .always = always };
             }
         };
 

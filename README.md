@@ -86,10 +86,12 @@ The API of each part is described at the top of its file and on its declarations
   event withholds to their conditions, and counts each reason a view can give as a point. It
   reads the answer of a projection for the top view's param as an input of the conditions. It runs
   random sessions (`simulate`) and explorations (`explore`), which replay the prefix of a
-  point of the machine and go on from there. An exploration runs several seeds at once, each
-  on a thread of its own with cores its maker makes there, and returns the points every seed
-  missed, how many seeds reached each other point, and the violation of the first seed in its
-  list that found one
+  point of the machine and go on from there. A way of a route has a point where some place takes
+  it, tried at compile time, and a maker names the points no round can reach, which an
+  exploration takes as settled and holds against every round. An exploration runs several seeds
+  at once, each on a thread of its own with cores its maker makes there, and returns the points
+  every seed missed, how many seeds reached each other point, and the violation of the first
+  seed in its list that found one
 - `src/message_log.zig`: `MessageLog(M)`, the messages of a session recorded through the
   runtime's `recorder`, written to an `Io.Writer` as lines of JSON as each is done, after a
   first line that names the machine and holds the settings, each with a check of what it led

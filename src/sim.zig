@@ -45,7 +45,8 @@
 //! (`explore`) counts the machine's points (`Point`, `points`): a view
 //! shown, an action a view accepts sent there, where its condition can hold
 //! (`M.conditions.canHold`), a case of a route or its
-//! `otherwise` taken, an effect asked for, ended either way and, but one that
+//! `otherwise` taken, where some place takes it (`M.conditions.ways_taken`),
+//! an effect asked for, ended either way and, but one that
 //! ends its call, reported for after its call left its step, a call of an
 //! operation ended, an error route taken, a task started, a notification
 //! sent, a change from outside that notified nothing, a form valid, a run of a
@@ -61,8 +62,11 @@
 //! few values.
 //! Each round replays a prefix on a fresh core, chosen by weight: more with
 //! each such action at its end, the more the more seldom a message ended with
-//! it available, and with each action that leads to a case of a route that no
-//! round took, as if it was never sent. Now and then a round starts from
+//! it available, and with each action that leads to a way of a route that no
+//! round took, of those it takes from its view, as if it was never sent. A
+//! point the maker names in its `never` counts as reached, is not missed, and
+//! a round that reaches it is a violation; the exploration ends once every
+//! other point is reached. Now and then a round starts from
 //! nothing with a new seed for the world. It goes on with random messages that
 //! prefer what was never done: an action never sent in its view, or one that
 //! leads to such a case, an edit where an action never sent waits for a
@@ -297,8 +301,9 @@ pub fn Simulation(comptime M: type) type {
             /// doesn't hold, or holds there for no values of what it reads.
             action: struct { view: M.View, action: M.Action },
             /// A case of a route was taken, by its place among the route's cases.
+            /// There is none for a case no place takes (`M.conditions.ways_taken`).
             case: struct { route: M.Route, case: m.Index },
-            /// The `otherwise` of a route was taken.
+            /// The `otherwise` of a route was taken. There is none for one no place takes.
             otherwise: M.Route,
             /// The effect was asked for.
             asked: M.Effect,
@@ -538,12 +543,12 @@ pub fn Simulation(comptime M: type) type {
                 l.action[i] = at;
                 at += places.len;
             }
-            for (tables.routes, 0..) |r, i| {
+            for (case_places, 0..) |places, i| {
                 l.case[i] = at;
-                at += r.cases.len;
+                for (places) |place| at += @intFromBool(place != null);
             }
             l.otherwise = at;
-            at += tables.routes.len;
+            for (otherwise_places) |place| at += @intFromBool(place != null);
             l.asked = at;
             at += effect_count;
             l.result = at;
@@ -590,7 +595,8 @@ pub fn Simulation(comptime M: type) type {
 
         /// Every point of the machine, built at compile time from its tables:
         /// the views, the actions each accepts whose condition can hold there
-        /// (`offered`), the cases and the `otherwise` of each route, each
+        /// (`offered`), the cases and the `otherwise` of each route some place
+        /// takes (`case_places`, `otherwise_places`), each
         /// effect asked for and ended either way, each that doesn't end its
         /// call reported for after its call left its step, each operation ended and
         /// each error route it can take, each of the machine's error routes,
@@ -609,10 +615,12 @@ pub fn Simulation(comptime M: type) type {
                     out[layout.action[i] + n] = .{ .action = .{ .view = view, .action = action } };
                 }
             }
-            for (tables.routes, 0..) |r, i| {
+            for (case_places, otherwise_places, 0..) |places, otherwise, i| {
                 const route: M.Route = @fromBackingInt(i);
-                for (0..r.cases.len) |k| out[layout.case[i] + k] = .{ .case = .{ .route = route, .case = k } };
-                out[layout.otherwise + i] = .{ .otherwise = route };
+                for (places, 0..) |place, k| if (place) |n| {
+                    out[layout.case[i] + n] = .{ .case = .{ .route = route, .case = k } };
+                };
+                if (otherwise) |n| out[layout.otherwise + n] = .{ .otherwise = route };
             }
             for (0..effect_count) |i| {
                 const effect: M.Effect = @fromBackingInt(i);
@@ -698,43 +706,63 @@ pub fn Simulation(comptime M: type) type {
             break :blk out;
         };
 
-        /// For each point, the places in `points` of the cases and the
-        /// `otherwise` of the routes its action leads to before a view is
-        /// shown or an operation is run: none for a point that is no action,
-        /// or whose action goes to no route.
-        const leads_to: [layout.len][]const u32 = blk: {
+        /// For each route, the place of each case among the cases of the route that have a
+        /// point: those some place takes (`M.conditions.ways_taken`); null for one no place takes.
+        const case_places: [tables.routes.len][]const ?usize = blk: {
             @setEvalBranchQuota(10_000_000);
-            var out: [layout.len][]const u32 = @splat(&.{});
-            for (tables.views, offered, 0..) |v, places, i| for (places, 0..) |k, n| {
-                out[layout.action[i] + n] = routePoints(v.accepts[k].def.do);
+            var out: [tables.routes.len][]const ?usize = undefined;
+            for (&out, M.conditions.ways_taken) |*list, taken| {
+                var places: [taken.len - 1]?usize = @splat(null);
+                var n: usize = 0;
+                for (&places, taken[0 .. taken.len - 1]) |*place, t| if (t) {
+                    place.* = n;
+                    n += 1;
+                };
+                const done = places;
+                list.* = &done;
+            }
+            break :blk out;
+        };
+
+        /// For each route, the place of its `otherwise` among those that have a point: those
+        /// some place takes; null for one no place takes.
+        const otherwise_places: [tables.routes.len]?usize = blk: {
+            var out: [tables.routes.len]?usize = @splat(null);
+            var n: usize = 0;
+            for (&out, M.conditions.ways_taken) |*place, taken| if (taken[taken.len - 1]) {
+                place.* = n;
+                n += 1;
             };
             break :blk out;
         };
 
-        /// The places in `points` of the cases and the `otherwise` of the
-        /// routes `target` goes through, each route once.
-        fn routePoints(comptime target: m.Target) []const u32 {
+        /// For each point, the places in `points` of the cases and the
+        /// `otherwise` of the routes its action leads to before a view is
+        /// shown or an operation is run, those it takes from its view
+        /// (`routePoints`): none for a point that is no action, or whose
+        /// action goes to no route.
+        const leads_to: [layout.len][]const u32 = blk: {
+            @setEvalBranchQuota(10_000_000);
+            var out: [layout.len][]const u32 = @splat(&.{});
+            for (offered, 0..) |places, i| for (places, 0..) |k, n| {
+                out[layout.action[i] + n] = routePoints(@fromBackingInt(i), k);
+            };
+            break :blk out;
+        };
+
+        /// The places in `points` of the ways of the routes that the action
+        /// at `k` among those `view` accepts goes through, each once: those
+        /// it takes from `view` (`M.conditions.waysFrom`).
+        fn routePoints(comptime view: M.View, comptime k: usize) []const u32 {
             comptime {
+                const do = tables.views[@backingInt(view)].accepts[k].def.do;
                 var out: []const u32 = &.{};
-                var todo: []const m.Target = &.{target};
-                var seen: [tables.routes.len]bool = @splat(false);
-                while (todo.len != 0) {
-                    const next = todo[0];
-                    todo = todo[1..];
-                    switch (next) {
-                        .replace => |inner| todo = todo ++ .{inner.*},
-                        .route => |r| if (!seen[r]) {
-                            seen[r] = true;
-                            const route = tables.routes[r];
-                            for (route.cases, 0..) |case, c| {
-                                out = out ++ .{@as(u32, layout.case[r] + c)};
-                                todo = todo ++ .{case};
-                            }
-                            out = out ++ .{@as(u32, layout.otherwise + r)};
-                            todo = todo ++ .{route.otherwise};
-                        },
-                        else => {},
-                    }
+                for (M.conditions.waysFrom(do, M.conditions.actionArrival(view, k))) |w| {
+                    const p: Point = if (w.case) |c|
+                        .{ .case = .{ .route = w.route, .case = c } }
+                    else
+                        .{ .otherwise = w.route };
+                    out = out ++ .{@as(u32, pointIndex(p).?)};
                 }
                 return out;
             }
@@ -846,9 +874,12 @@ pub fn Simulation(comptime M: type) type {
                     if (comptime tables.routes.len == 0) unreachable;
                     const r = @backingInt(x.route);
                     if (x.case >= tables.routes[r].cases.len) return null;
-                    return layout.case[r] + x.case;
+                    return layout.case[r] + (case_places[r][x.case] orelse return null);
                 },
-                .otherwise => |r| return layout.otherwise + @backingInt(r),
+                .otherwise => |r| {
+                    if (comptime tables.routes.len == 0) unreachable;
+                    return layout.otherwise + (otherwise_places[@backingInt(r)] orelse return null);
+                },
                 .asked => |e| return layout.asked + @backingInt(e),
                 .result => |e| return layout.result + @backingInt(e),
                 .failed => |e| return layout.failed + @backingInt(e),
@@ -1259,6 +1290,11 @@ pub fn Simulation(comptime M: type) type {
             /// The exploration this simulator runs a round of, which it tells
             /// the points it reaches and asks what is left to reach.
             explorer: ?*Explorer = null,
+            /// For each point, whether the maker names it as one no round can reach; empty where
+            /// it names none. Reaching one is a violation.
+            never: []const bool = &.{},
+            /// The first point `never` names that the session reached, until it is reported.
+            reached_named: ?Point = null,
             /// In a round, how many edits after the prefix left the form of each
             /// view invalid while the view was the top one.
             invalid_edits: [tables.views.len]u8 = @splat(0),
@@ -1508,19 +1544,34 @@ pub fn Simulation(comptime M: type) type {
                 return sim.formToFill(shown) != null;
             }
 
-            /// Counts `p` as reached by the message that runs, in an exploration.
+            /// Counts `p` as reached by the message that runs, in an exploration, and notes it
+            /// where the maker names it as one no round can reach.
             fn reach(sim: *Simulator, p: Point) void {
+                if (sim.never.len != 0 and sim.reached_named == null) if (pointIndex(p)) |i| if (sim.never[i]) {
+                    sim.reached_named = p;
+                };
                 if (sim.explorer) |ex| ex.reach(p);
+            }
+
+            /// The runtime's probe: the way it took is a point.
+            fn took(ptr: *anyopaque, way: Rt.Way) void {
+                const sim: *Simulator = @ptrCast(@alignCast(ptr));
+                sim.reach(pointOf(way));
+            }
+
+            /// A point the maker names as one no round can reach was reached: a violation.
+            fn reachedNamed(sim: *Simulator) Err!void {
+                const p = sim.reached_named orelse return;
+                return sim.violate("{f} was reached, which the maker names as a point no round can reach", .{p});
             }
 
             /// An effect ended with `outcome`.
             fn effectEnded(sim: *Simulator, effect: M.Effect, outcome: Outcome) void {
-                const ex = sim.explorer orelse return;
                 switch (outcome) {
-                    .result => ex.reach(.{ .result = effect }),
+                    .result => sim.reach(.{ .result = effect }),
                     .failure => |e| {
-                        ex.reach(.{ .failed = effect });
-                        ex.tried[Explorer.tryIndex(effect, e.name)] = true;
+                        sim.reach(.{ .failed = effect });
+                        if (sim.explorer) |ex| ex.tried[Explorer.tryIndex(effect, e.name)] = true;
                     },
                 }
             }
@@ -2803,6 +2854,7 @@ pub fn Simulation(comptime M: type) type {
                     return sim.violate("the machine failed: {t} — {s}", .{ ev.failed.reason, ev.failed.cause });
                 defer sim.not_run = null;
                 if (check_after and ev != .finished) try sim.check(try sim.shownNow());
+                try sim.reachedNamed();
             }
 
             /// What is shown now, copied; null before the first view (the
@@ -2847,11 +2899,12 @@ pub fn Simulation(comptime M: type) type {
             }
 
             fn check(sim: *Simulator, shown: ?*const Shown) Err!void {
-                const s = shown orelse return;
+                const s = shown orelse return sim.reachedNamed();
                 var problems: Problems = .{ .arena = sim.scratch.allocator() };
                 try sim.generic(s, &problems);
                 sim.world.vtable.check(sim.world.ptr, sim, s, &problems) catch |e| return sim.hookFailed("check", e);
                 if (problems.list.items.len != 0) return sim.violate("{s}", .{problems.list.items[0]});
+                try sim.reachedNamed();
             }
 
             /// The invariants that hold for every machine. Beside them, a start of a task that
@@ -3127,7 +3180,8 @@ pub fn Simulation(comptime M: type) type {
 
         /// How long an exploration runs.
         pub const Budget = struct {
-            /// The most rounds it runs; it ends before when every point is reached.
+            /// The most rounds it runs; it ends before when every point is reached but those
+            /// the maker names in its `never`.
             rounds: usize,
             /// How many random messages a round sends after its prefix.
             messages: usize,
@@ -3143,7 +3197,8 @@ pub fn Simulation(comptime M: type) type {
             arena: ArenaAllocator,
             /// The points a seed reached, in the order of `points`.
             reached: []const Reached,
-            /// The points no round of any seed reached, in the order of `points`.
+            /// The points no round of any seed reached, in the order of `points`, but those
+            /// the maker names in its `never`.
             missed: []const Point,
             /// How many rounds ran, of all the seeds.
             rounds: usize,
@@ -3247,6 +3302,11 @@ pub fn Simulation(comptime M: type) type {
             tried: []bool,
             /// The number of the message that runs, counted from 1; 0 between messages.
             now: u32 = 0,
+            /// For each point, whether the maker names it as one no round can reach (`namedBy`):
+            /// it counts as reached wherever the explorer chooses by what was reached.
+            never: *const [layout.len]bool,
+            /// How many points the maker names.
+            named: usize,
 
             /// Why a prefix is kept: its last message reached a point, or,
             /// for an action point no round reached, left the action
@@ -3284,7 +3344,7 @@ pub fn Simulation(comptime M: type) type {
             /// than in each other view that accepts it.
             const elsewhere_share = 32;
 
-            fn init(gpa: Allocator) Allocator.Error!Explorer {
+            fn init(gpa: Allocator, never: *const [layout.len]bool) Allocator.Error!Explorer {
                 var own: ArenaAllocator = .init(gpa);
                 errdefer own.deinit();
                 const a = own.allocator();
@@ -3301,7 +3361,7 @@ pub fn Simulation(comptime M: type) type {
                 @memset(anywhere, 0);
                 const unsent = try a.alloc(u32, action_count);
                 @memset(unsent, 0);
-                for (points, 0..) |p, i| if (p == .action) {
+                for (points, never, 0..) |p, named, i| if (p == .action and !named) {
                     unsent[action_of[i]] += 1;
                 };
                 const seen = try a.alloc(u32, points.len);
@@ -3318,6 +3378,8 @@ pub fn Simulation(comptime M: type) type {
                     .unsent = unsent,
                     .seen = seen,
                     .tried = tried,
+                    .never = never,
+                    .named = std.mem.count(bool, never, &.{true}),
                 };
             }
 
@@ -3390,9 +3452,15 @@ pub fn Simulation(comptime M: type) type {
                 return ex.reachedAt(pointIndex(p) orelse return true);
             }
 
-            /// Did this round or an earlier one reach the point at `i` of `points`?
+            /// Did this round or an earlier one reach the point at `i` of `points`? A point the
+            /// maker names as one no round can reach counts as reached.
             fn reachedAt(ex: *const Explorer, i: usize) bool {
-                return ex.first[@backingInt(Why.reached)][i] != 0 or ex.prefixes()[i] != null;
+                return ex.never[i] or ex.first[@backingInt(Why.reached)][i] != 0 or ex.prefixes()[i] != null;
+            }
+
+            /// Is the point at `i` settled: a round reached it, or the maker names it?
+            fn settled(ex: *const Explorer, i: usize) bool {
+                return ex.never[i] or ex.prefixes()[i] != null;
             }
 
             /// Is `action` in `view` one to send: no round sent it there, or
@@ -3400,11 +3468,6 @@ pub fn Simulation(comptime M: type) type {
             fn wants(ex: *const Explorer, view: M.View, action: M.Action) bool {
                 const i = pointIndex(.{ .action = .{ .view = view, .action = action } }) orelse return false;
                 return !ex.reachedAt(i) or ex.leadsOn(i);
-            }
-
-            fn took(ptr: *anyopaque, way: Rt.Way) void {
-                const ex: *Explorer = @ptrCast(@alignCast(ptr));
-                ex.reach(pointOf(way));
             }
 
             fn count(ex: *const Explorer) usize {
@@ -3441,14 +3504,15 @@ pub fn Simulation(comptime M: type) type {
             /// with the action available in that view: fully if the action was
             /// never sent there, or leads to a case of a route that no round
             /// took (`leadsOn`), and a share of that for each other view that
-            /// accepts the action and where it was never sent.
+            /// accepts the action and where it was never sent. An action the
+            /// maker names in a view counts as sent there.
             fn worths(ex: *const Explorer, worth: []u64) void {
-                const sent = ex.prefixes();
                 for (points, worth, 0..) |p, *w, i| {
                     w.* = 0;
                     if (p != .action) continue;
-                    const here: u64 = @intFromBool(sent[i] == null or ex.leadsOn(i));
-                    const elsewhere: u64 = ex.unsent[action_of[i]] - @intFromBool(sent[i] == null);
+                    const unsent = !ex.settled(i);
+                    const here: u64 = @intFromBool(unsent or ex.leadsOn(i));
+                    const elsewhere: u64 = ex.unsent[action_of[i]] - @intFromBool(unsent);
                     const rare: u64 = (1 << 24) / (1 + @as(u64, ex.seen[i]));
                     w.* = rare * (elsewhere_share * here + elsewhere) / elsewhere_share;
                 }
@@ -3499,7 +3563,7 @@ pub fn Simulation(comptime M: type) type {
                     const kept = ex.kept[@backingInt(why)];
                     for (ex.first[@backingInt(why)], 0..) |k, i| {
                         if (k == 0) continue;
-                        if (why != .reached and why != .value and ex.prefixes()[i] != null) continue;
+                        if (why != .reached and why != .value and ex.settled(i)) continue;
                         if (kept[i]) |old| if (ex.entries.items[old].steps.len <= k) continue;
                         if (kept[i] == null and (why == .reached or why == .value)) new = true;
                         if (why == .reached and kept[i] == null and points[i] == .action)
@@ -3555,13 +3619,13 @@ pub fn Simulation(comptime M: type) type {
                 const a = ex.corpus.allocator();
                 var reached_: std.ArrayList(Coverage.Reached) = .empty;
                 var missed: std.ArrayList(Point) = .empty;
-                for (points, ex.prefixes()) |p, prefix| {
+                for (points, ex.prefixes(), ex.never) |p, prefix, named| {
                     if (prefix) |e| try reached_.append(a, .{
                         .point = p,
                         .prefix = ex.entries.items[e].steps,
                         .seed = seed,
                         .seeds = 1,
-                    }) else try missed.append(a, p);
+                    }) else if (!named) try missed.append(a, p);
                 }
                 const explorations = try a.alloc(Coverage.Exploration, 1);
                 explorations[0] = .{ .seed = seed, .rounds = rounds, .reached = reached_.items.len };
@@ -3611,6 +3675,12 @@ pub fn Simulation(comptime M: type) type {
         /// The coverage is that of all seeds together (`Coverage`), and the
         /// violation that of the first seed in the list that found one, which
         /// it names (`Violation.seed`), whichever ended first.
+        ///
+        /// The maker's `never`, a list of the points no round can reach by what
+        /// the app core does, is read at compile time (`namedBy`): each counts as
+        /// reached wherever the explorer chooses by what was reached, none is
+        /// missed, a seed's exploration ends once it reached every other point,
+        /// and a round that reaches one is a violation.
         pub fn explore(gpa: Allocator, io: std.Io, maker: anytype, seeds: []const u64, budget: Budget) !Explored {
             comptime {
                 const info = @typeInfo(@TypeOf(maker));
@@ -3650,13 +3720,37 @@ pub fn Simulation(comptime M: type) type {
                 found = try v.copy(gpa);
                 break;
             };
-            return .{ .violation = found, .coverage = try merge(gpa, explored) };
+            return .{ .violation = found, .coverage = try merge(gpa, explored, comptime namedBy(@TypeOf(maker.*))) };
+        }
+
+        /// For each point, whether the maker of the type `Maker` names it in its `never`, a list
+        /// of points no round can reach by what the app core does: `pub const never =
+        /// [_]Point{ … }`. A maker without `never` names none. A value that is not a point of the
+        /// machine, or a point named twice, doesn't compile.
+        fn namedBy(comptime Maker: type) *const [layout.len]bool {
+            comptime {
+                var out: [layout.len]bool = @splat(false);
+                if (@hasDecl(Maker, "never")) for (Maker.never) |p| {
+                    const point: Point = p;
+                    const i = pointIndex(point) orelse @compileError(std.fmt.comptimePrint(
+                        "{s}.never: {f} is not a point of the machine",
+                        .{ @typeName(Maker), point },
+                    ));
+                    if (out[i]) @compileError(std.fmt.comptimePrint(
+                        "{s}.never: {f} is named twice",
+                        .{ @typeName(Maker), point },
+                    ));
+                    out[i] = true;
+                };
+                const done = out;
+                return &done;
+            }
         }
 
         /// The coverage of the explorations of several seeds, in the order of
         /// the seeds: a point is reached where a seed reached it, with the
-        /// shortest prefix among them.
-        fn merge(gpa: Allocator, explored: []const Explored) Allocator.Error!Coverage {
+        /// shortest prefix among them. A point `never` names is not missed.
+        fn merge(gpa: Allocator, explored: []const Explored, never: *const [layout.len]bool) Allocator.Error!Coverage {
             var arena: ArenaAllocator = .init(gpa);
             errdefer arena.deinit();
             const a = arena.allocator();
@@ -3687,7 +3781,7 @@ pub fn Simulation(comptime M: type) type {
                     .prefix = typed.clone(a, r.prefix),
                     .seed = r.seed,
                     .seeds = seeds,
-                }) else try missed.append(a, p);
+                }) else if (!never[i]) try missed.append(a, p);
             }
             return .{
                 .arena = arena,
@@ -3700,14 +3794,15 @@ pub fn Simulation(comptime M: type) type {
 
         /// The exploration of one seed, on the thread that calls it.
         fn exploreSeed(gpa: Allocator, maker: anytype, seed: u64, budget: Budget) !Explored {
-            var ex: Explorer = try .init(gpa);
+            const never = comptime namedBy(@TypeOf(maker.*));
+            var ex: Explorer = try .init(gpa, never);
             defer ex.deinit();
             var prng: std.Random.DefaultPrng = .init(seed);
             const r = prng.random();
             var rounds: usize = 0;
             var violation: ?Violation = null;
             errdefer if (violation) |v| v.deinit();
-            while (rounds < budget.rounds and ex.count() < points.len) {
+            while (rounds < budget.rounds and ex.count() + ex.named < points.len) {
                 rounds += 1;
                 const from_nothing = budget.starts != 0 and (rounds - 1) % budget.starts == 0;
                 const chosen = if (rounds == 1 or from_nothing) null else try ex.choose(r);
@@ -3716,7 +3811,8 @@ pub fn Simulation(comptime M: type) type {
                 var sim: Simulator = .init(gpa, core.runtime, core.world, r.int(u64), .{});
                 defer sim.deinit();
                 sim.explorer = &ex;
-                core.runtime.probe = .{ .ptr = &ex, .took = Explorer.took };
+                sim.never = never;
+                core.runtime.probe = .{ .ptr = &sim, .took = Simulator.took };
                 for (&ex.first) |f| @memset(f, 0);
                 @memset(ex.anywhere, 0);
                 ex.ends.clearRetainingCapacity();
@@ -3733,12 +3829,16 @@ pub fn Simulation(comptime M: type) type {
             return .{ .violation = violation, .coverage = try ex.coverage(seed, rounds) };
         }
 
-        /// Runs recorded steps against a fresh core of `maker` (see `simulate`).
+        /// Runs recorded steps against a fresh core of `maker` (see `simulate`). A point the
+        /// maker names as one no round can reach (`never`) is a violation where it is reached.
         pub fn replay(gpa: Allocator, maker: anytype, steps: []const Recorded, seed: u64) !?Violation {
             const core = try maker.make(gpa);
             defer core.destroy();
             var sim: Simulator = .init(gpa, core.runtime, core.world, seed, .{});
             defer sim.deinit();
+            sim.never = comptime namedBy(@TypeOf(maker.*));
+            const names = comptime @hasDecl(@TypeOf(maker.*), "never");
+            if (names) core.runtime.probe = .{ .ptr = &sim, .took = Simulator.took };
             return sim.replay(steps);
         }
 
