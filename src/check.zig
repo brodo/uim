@@ -17,7 +17,8 @@
 //!    the answer of a projection of one, the fields of a form may each be
 //!    left out, `then` follows an operation, a view can be left, a
 //!    `requires` leads to a view, what a call keeps is a struct whose every
-//!    field has a default, an operation lists only effects the machine has,
+//!    field has a default, a turn is named once and an effect takes one the
+//!    machine names, an operation lists only effects the machine has,
 //!    some operation lists every effect, and a source posts kinds the machine
 //!    declares and starts tasks it has, none of them another source's too,
 //!    and has many runs only with a type of request.

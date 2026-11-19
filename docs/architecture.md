@@ -44,7 +44,8 @@ The examples are taken from a notes app that syncs with a server, as in the form
 │ runtime (Runtime(M), generic, pure): the machine, the  │
 │   view stack, availability, routes, error routing,     │
 │   the calls in flight, the order of the calls of one   │
-│   subject, the runs of the sources that are on; it     │
+│   subject and of the effects of one turn, the runs of  │
+│   the sources that are on; it                          │
 │   calls the app core's hooks:                          │
 │  ┌──────────────────────────────────────────────────┐  │
 │  │ app core (App.of(&impl), per project, pure): the │  │
@@ -141,8 +142,9 @@ request `take_started` hands out carries it beside the id of the call, and a res
 and a progress report name both: the runtime takes one of the step the call waits at. One of a
 step the call has left, such as a second result of an effect resolved twice or the late progress
 of an effect the call asked for again, is refused as `stale` and changes nothing; one of a step
-the call has not reached, as a call that waits for one of its subject has none, as
-`unknown_request`. A cancel names the call alone, whatever step it is at.
+the call has not reached, as a call that waits for one of its subject has none, or whose effect
+waits for its turn (§7.1) and was not handed out, as `unknown_request`. A cancel names the call
+alone, whatever step it is at.
 
 **An operation is steps the app core orders**
 ([ADR 0060](../../docs/adr/0060-an-operation-is-steps-the-app-core-orders-and-an-executor-runs-one-effect.md)).
@@ -327,14 +329,16 @@ An app with several windows creates a core for each.
   - Zig: `test/refused/`
 - Runtime
   - What: Format semantics: the stack, availability, payloads, calls, their steps and resolve,
-    errors, the order of the calls of one subject, and the readers beside them; the runs of the
+    errors, the order of the calls of one subject, and the readers beside them, and that of the
+    effects of one turn, explored at random with quits, cancels and replaced calls; the runs of the
     sources, turned on and off by request and condition, and the messages of a run; the
     actions withheld for a reason of their condition, with their words; the conditions that
     read a projection of the model that takes a param, and the answers kept while the live
     state stands; a quit taken on every view, which waits for the calls that run
   - Uses: A toy `App`; the test acts as the host
   - Zig: `test/runtime_test.zig`, `test/steps_test.zig`, `test/sources_test.zig`,
-    `test/reasons_test.zig`, `test/projections_test.zig`, `test/quit_test.zig`
+    `test/reasons_test.zig`, `test/projections_test.zig`, `test/quit_test.zig`,
+    `test/turns_test.zig`, `test/turns_spike_test.zig`
 - App core
   - What: **Journeys**: send an action, check each effect its call asks for, resolve it with a
     prepared result, check the view, view model and state
@@ -534,6 +538,7 @@ from where earlier sessions reached something new, and says what no session reac
   most once, and has no such point. The kinds a source posts and the tasks it
   starts are points as every kind and task are. A quit was reached while calls ran, and waited
   for them (`quitting`, one for a machine where an action quits and effects are asked for). A
+  step that asked for an effect of a turn waited for it (`turn_waited`, one per turn). A
   task that runs once more was started while a
   call of it ran (`while_running`), and ran once more (`once_more`); a task refused while it
   runs has neither point. An action of a view was withheld for a reason
@@ -710,7 +715,9 @@ The invariants live in two places:
     ([ADR 0211](../../docs/adr/0211-the-simulator-holds-an-internal-error-by-the-call-that-ended-with-it.md)).
     A session through a host holds it the same way. Every view other than a main view can be left. An effect in flight is held by
     an executor. No two writers of one subject hold its turn at once, a writer waits only behind
-    a writer of its subject, and a call that only reads its subject never waits. Once every
+    a writer of its subject, and a call that only reads its subject never waits. No two effects
+    of one turn are in flight at once, a step waits for its turn only behind steps of the turn
+    that asked before it, and every one is handed out once the turn is its. Once every
     executor has answered, nothing is running, and a session a quit waited for is finished.
     While a quit waits, no action is offered or withheld, no call can be cancelled and the views
     don't change. The stack of a shown event is the open views, each with its params and a view
@@ -766,8 +773,8 @@ on, so a replay refuses a log of another machine and says where it takes another
   of sources, 16 hex digits each. The event's hash takes in every entry of a shown event's
   stack, so a message that changed only what a view under the top one shows differs in it,
   and the actions withheld with their reasons and words, and whether a quit waits. The digest
-  takes in the reasons of the conditions, and the actions each view accepts, the quit among
-  them.
+  takes in the reasons of the conditions, the actions each view accepts, the quit among them,
+  and the turns, with the one each effect takes.
 
   ```json
   {"machine":"5e0c7d2a91f3b4e8","settings":{"dir":"/tmp/app"}}
@@ -862,8 +869,8 @@ and take none. Each function that queues a message returns its number, `run.post
 **Concurrency lives only in the executors.** File and network work runs on the threads of the
 host's `Io`, or whatever IO mechanism the executors use, and posts its outcome back to the
 mailbox. Work that must not overlap is ordered by the runtime: the calls that write one subject
-run one at a time (§7.1), so the executors hold no lock. A call that only reads its subject runs
-beside them, so its executor takes no lock a writer needs. Which runs of the sources are on is
+run one at a time, and so do the effects of one turn (§7.1), so the executors hold no lock. A
+call that only reads its subject runs beside them, so its executor takes no lock a writer needs. Which runs of the sources are on is
 the runtime's, and running them the host's: a test reads the runs from the runtime and posts
 for them itself.
 
@@ -1614,6 +1621,18 @@ It says what the machine does while its call runs, whatever steps the call takes
   its outcome reaches `step` whenever it arrives: the app core names what its readers read so
   that the answer doesn't change, or drops or sets right what a half-done state brought
   ([ADR 0081](../../docs/adr/0081-a-call-that-only-reads-its-subject-takes-no-turn.md)).
+- **The effects of one turn run one at a time.** What calls of different subjects touch for one
+  step, such as a file of the app's, is a turn the machine names, which an effect takes
+  ([format](ui-machine-format.md), section 5,
+  [ADR 0216](../../docs/adr/0216-a-machine-has-windows-each-with-its-own-views-and-calls.md)). A
+  step that asks for such an effect waits until no effect of the turn asked for before it is in
+  flight, across every call, in the order the steps asked, and holds the turn while its effect
+  runs. Meanwhile the call is at its step with no effect handed out: its entry of `running` has
+  none, `takeStarted` hands it out when the turn is its, and `calls()` says which turn each step
+  waits for or holds, and when it asked, which the simulator checks. A turn never waits for a
+  subject: a step holds one only while its effect is in flight, when it waits for nothing. A
+  quit ends a call that waits for a turn, as does a newer call that replaces it, and a cancel
+  ends its step with `Cancelled`, its effect never asked of an executor.
 - **Late outcomes.** The runtime hands every outcome of an effect in flight to `step`. Whether an
   outcome still matters (its subject is no longer current, or newer facts arrived first) is the
   app core's decision, in `step`.

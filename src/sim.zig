@@ -51,8 +51,9 @@
 //! operation ended, an error route taken, a task started, a notification
 //! sent, a change from outside that notified nothing, a form valid, a run of a
 //! source turned on and off, a source of many runs on twice, a task
-//! that runs once more started while it ran and run once more, and an
-//! action of a view withheld for a reason its condition can give there. The
+//! that runs once more started while it ran and run once more, an
+//! action of a view withheld for a reason its condition can give there, and a
+//! step that waited for the turn of its effect, per turn. The
 //! runtime's `probe` tells it the routes, the error routes with the error each
 //! call ended with, the calls that ended and the tasks run once more. The steps up to the message that first
 //! reached a point are its prefix; so are those up to the message after which
@@ -1123,7 +1124,7 @@ pub fn Simulation(comptime M: type) type {
             ///   is the step's own. Not called for a failure `execute` reports, which leaves what
             ///   `execute` did. Default: the world is left as it was.
             /// - `calls(held: []const Rt.InTurn) !void`: the calls the runtime holds, each with
-            ///   where it is in the turn of its subject, which `execute`, `disturb`, `post` and
+            ///   where it is in the turn of its subject and in that of its effect, which `execute`, `disturb`, `post` and
             ///   `left` may go by: the world copies what it keeps of them, which are the runtime's
             ///   and valid only during the hook. The simulator hands them before each of those
             ///   hooks, and a hosted session as each message ends, with what the core thread saw
@@ -3222,6 +3223,41 @@ pub fn Simulation(comptime M: type) type {
                     if (c.turn == .waiting and !behind) try problems.add(
                         "{t} #{d} waits, but no call of its subject is before it",
                         .{ c.request.call.op, c.request.call.id },
+                    );
+                }
+                try effectTurns(calls, problems);
+            }
+
+            /// The effects of one turn run one at a time: no two steps hold one turn, and a step
+            /// that waits for it waits behind a step that holds it and asked before it, so every
+            /// one is handed out once the turn is its.
+            fn effectTurns(calls: []const Rt.InTurn, problems: *Problems) Err!void {
+                for (calls, 0..) |c, i| {
+                    const t = c.effect_turn orelse continue;
+                    const call = &c.request.call;
+                    var holder: ?Rt.InTurn = null;
+                    for (calls, 0..) |other, j| {
+                        if (i == j) continue;
+                        const o = other.effect_turn orelse continue;
+                        if (o.turn != t.turn or !o.holds) continue;
+                        holder = other;
+                        if (t.holds and i < j) try problems.add(
+                            "{t} #{d} and {t} #{d} hold the turn {t} at once",
+                            .{ call.op, call.id, other.request.call.op, other.request.call.id, t.turn },
+                        );
+                    }
+                    if (t.holds) continue;
+                    const h = holder orelse {
+                        try problems.add("{t} #{d} waits for the turn {t}, which no step holds", .{
+                            call.op,
+                            call.id,
+                            t.turn,
+                        });
+                        continue;
+                    };
+                    if (h.effect_turn.?.asked > t.asked) try problems.add(
+                        "{t} #{d} waits for the turn {t} behind {t} #{d}, which asked after it",
+                        .{ call.op, call.id, t.turn, h.request.call.op, h.request.call.id },
                     );
                 }
             }

@@ -812,6 +812,20 @@ test "an operation lists effects the machine has, and some operation lists every
     try expectFine(machine);
 }
 
+test "an effect takes a turn the machine names, and a turn is named once" {
+    const run = comptime home(&.{.{ .name = .run, .do = .to(.@"Op.Run") }});
+    comptime var machine = machineOf(&.{run}, &.{.{ .name = .@"Op.Run", .then = .stay, .effects = &.{.Save} }});
+    machine.effects = comptime &.{.{ .name = .Save, .turn = .Library }};
+    try expectProblem(machine, "effects.Save.turn: the machine names no turn Library in `turns`");
+    machine.turns = comptime &.{ .Library, .Library };
+    try expectProblem(machine, "turns.Library: the turn is already named");
+    machine.turns = comptime &.{ .Library, .Settings };
+    try expectFine(machine);
+    const M = uim.Compiled(machine);
+    try std.testing.expectEqual(M.Turn.Library, M.turnOf(.Save).?);
+    try std.testing.expectEqual(2, @typeInfo(M.Turn).@"enum".field_names.len);
+}
+
 test "what a call keeps is a struct whose every field has a default" {
     const run = comptime home(&.{.{ .name = .run, .do = .to(.@"Op.Run") }});
     const Counted = struct { steps: u32 = 0, found: ?[]const u8 = null };

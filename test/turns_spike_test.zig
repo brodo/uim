@@ -205,6 +205,16 @@ const Explorer = struct {
             }
         }
         if (flying != @intFromBool(holder != null)) return e.fail("the effects of the turn in flight are not its holder's");
+        // A call that waits for its subject waits behind one of its subject that holds it or
+        // was made before it.
+        for (calls, 0..) |c, i| {
+            if (c.turn != .waiting) continue;
+            const behind = for (calls, 0..) |other, j| {
+                if (i == j or !std.meta.eql(c.request.subject, other.request.subject)) continue;
+                if (other.turn != .waiting or j < i) break true;
+            } else false;
+            if (!behind) return e.fail("a call waits for its subject, and no call of it is before it");
+        }
         for (calls) |c| {
             const t = c.effect_turn orelse continue;
             if (t.holds) continue;

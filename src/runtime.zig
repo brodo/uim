@@ -37,7 +37,11 @@
 //! calls of one subject that write it run one at a time: such a call whose
 //! subject equals that of another writer that has begun waits for it to end
 //! before its first step is asked for. A call of an operation that `reads`
-//! its subject takes no turn: it begins at once, beside the others.
+//! its subject takes no turn: it begins at once, beside the others. Of the
+//! effects that take one turn of the machine's (`def.Effect.turn`), one is in
+//! flight at a time: a step that asks for one waits, with no effect handed
+//! out, until no effect of the turn asked for before it is in flight, and
+//! holds the turn while its effect runs. It never waits for a subject.
 //!
 //! Memory: an `Event` and everything it points to stay valid until the next
 //! call that changes the runtime (every call except `takeStarted` and the
@@ -2710,7 +2714,10 @@ pub fn Runtime(comptime M: type) type {
                 .request => |request_of| {
                     rt.fillRequest(box, request_of);
                     if (mode == .concurrent) {
-                        rt.replaceCalls(op, call.id);
+                        // The calls that waited for the subject of one replaced begin first, as
+                        // they were made before this one; where one of them ends, what it leads
+                        // to is done, and this call goes on.
+                        if (rt.replaceCalls(op, call.id)) _ = try rt.beginWaiting();
                         must(rt.background.put(rt.gpa, call.id, box));
                     } else {
                         box.then_override = then_override;
@@ -2740,9 +2747,11 @@ pub fn Runtime(comptime M: type) type {
         /// `op` but a task's ends with `Superseded` and takes no further
         /// step. One with an effect in flight is kept until that effect ends:
         /// a writer holds the turn of its subject until then, and the effect
-        /// the turn it takes. One whose step waits for that turn ends at once.
-        fn replaceCalls(rt: *Self, op: M.Operation, newer: u64) void {
+        /// the turn it takes. One whose step waits for that turn ends at once,
+        /// and with it its hold on its subject: true if one did.
+        fn replaceCalls(rt: *Self, op: M.Operation, newer: u64) bool {
             const a = rt.scratch.allocator();
+            var freed_subject = false;
             var i: usize = 0;
             while (i < rt.background.count()) {
                 const old = rt.background.values()[i];
@@ -2759,8 +2768,12 @@ pub fn Runtime(comptime M: type) type {
                 if (old.turn == .begun and old.in_effect_turn != .waits) {
                     old.turn = .draining;
                     must(rt.draining.put(rt.gpa, old.request.call.id, old));
-                } else rt.freeBox(old);
+                } else {
+                    freed_subject = freed_subject or old.turn == .begun;
+                    rt.freeBox(old);
+                }
             }
+            return freed_subject;
         }
 
         // ---- views ----

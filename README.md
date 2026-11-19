@@ -42,8 +42,10 @@ The API of each part is described at the top of its file and on its declarations
   number in the call, which a result, a failure and a progress report name, refusing one of a
   step the call has left as `stale`, and failing with `Internal` a call that asks for an effect
   after one that ends its call (`ends_call`), the calls of one
-  subject one after the other, the runs of the sources, turned on and off after each message by
-  their condition and the requests the app core gives (`takeSources`), whose messages name
+  subject one after the other, the effects of one turn one at a time, in the order their steps
+  asked for them (`turns`, `Effect.turn`), the runs of the sources, turned on and off after
+  each message by their condition and the requests the app core gives (`takeSources`), whose
+  messages name
   their run, and
   `App.of(&impl)` for the hooks of an app core, each called with the types of the operation,
   view, list or form it is for, the hooks that only read on a `*const` app core, and what

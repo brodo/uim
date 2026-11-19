@@ -38,6 +38,7 @@ pub const machine: uim.Machine = .{
     .routes = &.{ … },
     .operations = &.{ … },
     .effects = &.{ … },
+    .turns = &.{ … }, // what effects of calls of different subjects touch one at a time
     .tasks = &.{ … },
     .sources = &.{ … },
 };
@@ -60,6 +61,9 @@ pub const M = uim.Compiled(machine);
 - `operations` (optional): Work done by the core, in steps (section 5)
 - `effects` (optional): The pieces of IO the steps of the operations ask for, each with its
   types (section 5)
+- `turns` (optional): The turns of effects, each a name for what many calls of different
+  subjects touch for one step; of the effects that take one turn, one is in flight at a time
+  (section 5)
 - `routes` (optional): Decision points without side effects (section 4)
 - `tasks` (optional): Background tasks, which a source starts, or a driver with `start_task`
   (section 5.1)
@@ -89,10 +93,10 @@ have, a value of the wrong type and a missing required field are compile errors.
 
 - **Lists** are slices of structs with a `name`: `.views = &.{ .{ .name = .NotesView, … } }`.
   The order of a list is the order of its ids on the C ABI.
-- **Names** of views, routes, operations, effects, actions, tasks, sources, errors, forms, lists,
-  conditions and projections are enum literals, where they are defined and where they are used: `.NotesView`. A name
-  that isn't a Zig identifier is quoted: `.@"Op.Sync"`. A name that isn't defined is a compile
-  error where it is used.
+- **Names** of views, routes, operations, effects, turns, actions, tasks, sources, errors, forms,
+  lists, conditions and projections are enum literals, where they are defined and where they
+  are used: `.NotesView`. A name that isn't a Zig identifier is quoted: `.@"Op.Sync"`. A name
+  that isn't defined is a compile error where it is used.
 - **Types** are named as Zig types: `.payload = NoteId` (section 1.2).
 - **Conditions** are declared in `conditions` with what they read, each a function of `holds`,
   and named where they are used: `.when = .isOpen` (section 6).
@@ -212,6 +216,8 @@ pub const SortOrder = enum {
 - **Effect names** are `PascalCase` segments joined by dots too, in a namespace of their own,
   such as `Note.Write`; by convention the first names what the effect acts on. No effect is
   called `done` or `fail`, which `step` answers with.
+- **Turn names** are `PascalCase` too, in a namespace of their own, such as `Library`: the
+  thing the effects that take the turn touch.
 - **Action names** are lowerCamel segments joined by dots, such as `note.save` or `dismiss`.
 
 A **target** says where to go next. It can be any of these:
@@ -587,6 +593,8 @@ last step.
   `.{ .name = .@"Notebook.Save", .request = Notebook, .ends_call = true }`. A report for a step
   of such an effect is never late for a call at a later step, so an exploration has no point of
   it (`stale`)
+- `turn`: The name of one of the machine's `turns`, which the effect takes (below). Without it
+  the effect takes none
 
 The app core builds a request and reads the outcome of each effect in hooks that are called
 for one operation with its types (section 10): `step` is handed a union of the effects the
@@ -628,6 +636,36 @@ begins at once, beside the effect of the one it replaced, which holds nothing. A
 in `running` as any call; it leaves the view as it is, blocked while a blocking writer runs, and
 a blocking reader blocks it as any blocking call does
 ([ADR 0081](../../docs/adr/0081-a-call-that-only-reads-its-subject-takes-no-turn.md)).
+
+**The effects of one turn run one at a time.** What many calls of different subjects touch for
+one step, such as a file of the app's that the calls of several documents write, is a **turn**
+the machine names, and an effect that touches it takes the turn
+([ADR 0216](../../docs/adr/0216-a-machine-has-windows-each-with-its-own-views-and-calls.md)):
+
+```zig
+.turns = &.{.Library},
+.effects = &.{.{ .name = .@"Library.Save", .request = Library, .turn = .Library }},
+```
+
+- **A step waits for its turn.** A step that asks for an effect of a turn waits until no effect
+  of that turn asked for before it is in flight, in the order the steps asked, across every
+  call: of the effects of one turn, one is in flight at a time. It holds the turn while its
+  effect runs, and no longer; the step of a call a newer one replaced holds it until its effect
+  ends, as a writer holds its subject.
+- **What a call that waits so looks like.** It is at its step, with no effect handed out, as one
+  that waits for one of its subject is before its first: `take_started` hands the effect out
+  when the turn is its, its entry in `running` has no effect, and `doing` is handed the step it
+  waits to take. A result or progress for that step is `Rejected` as `unknown_request`, as for a
+  step the call has not reached.
+- **A turn never waits for a subject.** The turn of a call's subject is unchanged, and the two
+  never wait for each other: a step holds a turn only while its effect is in flight, when it
+  waits for nothing, so no two calls wait on each other through them. A call holds its subject
+  while its step waits for a turn.
+- **A call that waits for a turn ends** at a quit, at once, as one that waits for its subject
+  does, and when a newer call replaces it: with no effect in flight it holds its subject no
+  longer, and the calls that waited for that subject begin, before the newer call. A cancel of
+  it ends its step with `Cancelled`, which `step` is handed, its effect never asked of an
+  executor.
 
 ### 5.1 Tasks
 
@@ -1195,6 +1233,8 @@ such as `views.Home.actions.open: reaches Item without its required params: id`:
 - An operation's `keeps` is not a struct, or has a field without a default.
 - An effect is defined twice or called `done` or `fail`; an operation lists an effect the
   machine doesn't have, or one twice; no operation lists an effect.
+- A turn is named twice in `turns`, or an effect takes a turn `turns` doesn't name, such as
+  `effects.Save.turn: the machine names no turn Library in \`turns\``.
 - `then` is used on an action whose `do` isn't an operation.
 - A view other than a main view has no actions.
 - `error_data` declares an error the runtime raises itself (section 5.3).
@@ -1276,8 +1316,9 @@ These are the events the runtime produces, in the reference runtime's names:
   find a view's entry wherever it is in the stack. `revision` changes whenever the view
   stack changes. `running` lists every call in flight with its `mode`, `cancellable`,
   `cancelling`, its subject, the effect it waits for (none while it waits for a call of its
-  subject), the data of that effect's latest progress report and `doing`, what it is doing in
-  the app's words (empty for an app core without the `doing` hook). The entry whose mode is
+  subject, or for the turn of the effect of its step), the data of that effect's latest
+  progress report and `doing`, what it is doing in the app's words (empty for an app core
+  without the `doing` hook). The entry whose mode is
   `blocking`, if there is one, is the call the machine waits for; then `actions` holds at
   most actions that quit. `quitting` says that a quit waits for the calls of `running` to end
   (below): `actions` and `withheld` are empty, no entry is `cancellable`, and the views stay
@@ -1304,7 +1345,8 @@ These are the events the runtime produces, in the reference runtime's names:
     not that of the effect in flight
   - `no_form`: no open view has the form of the edit
   - `unknown_request`: a call id or a run id the runtime never handed out, or a step its call
-    has not reached, as a call that waits for one of its subject has none
+    has not reached, as a call that waits for one of its subject has none, or whose effect waits
+    for its turn and was not handed out
   - `not_cancellable`: `cancel` for an operation that isn't `cancellable`
   - `already_running`: the task runs already, and a start while it runs is refused
     (`while_running = .refused`, section 5.1); a start of one that runs once more is taken
@@ -1332,15 +1374,17 @@ of a notification an interval posts (section 7.3).
 - `step_at(request_id)` is the step a call waits at while the runtime holds it, 0 while it
   waits for one of its subject, and nothing after.
 - `take_started()` returns the calls that asked for an effect since the last call and still wait
-  for it, in any mode: the first effect of a call, and each one after a `resolve`. One that a
-  newer call already replaced isn't included. Every effect leaves the runtime this way. The
+  for it, in any mode: the first effect of a call, and each one after a `resolve`, and an effect
+  whose step waited for its turn once the turn is its. One that a newer call already replaced
+  isn't included, nor one that waits for its turn. Every effect leaves the runtime this way. The
   driver calls it after every message, runs the `effect` of each (id, step, op, the effect and
   its request, subject, mode, cancellable) and reports back with `resolve`. Over the C ABI an effect
   without an executor in the core is passed to the effect callback, and the shell reports its
   progress and its outcome.
 - `calls()` lists the calls the runtime holds, each with where it is in the turn of its subject:
   waiting, begun, or replaced with an effect in flight. A call that only reads its subject is
-  never waiting, and holds no turn.
+  never waiting, and holds no turn. A call whose step asked for an effect of a turn says which
+  turn, whether it waits for it or holds it, and when the step asked, among every step.
 - `notify(kind, data)` reports a change from outside of a kind no source posts. A kind the
   machine doesn't declare is refused (section 7.2).
 - `take_sources()` returns the runs of the sources turned on and off since the last call, in
@@ -1357,7 +1401,9 @@ of a notification an interval posts (section 7.3).
 - `progress(request_id, step, data)` reports progress for the effect at `step` of a call, the
   step it waits at. Data of another effect is refused (section 5).
 - `cancel(request_id)` marks a cancellable call as cancelling and shows the top view again;
-  the host then tells the executor of its effect in flight, whatever step it is at.
+  the host then tells the executor of its effect in flight, whatever step it is at. A call
+  whose step waits for the turn of its effect is not marked: its step ends with `Cancelled`,
+  which `step` is handed, as from an executor (section 5).
 - `slice(list, offset, limit, revision)` returns the items of a window of a long list in the view
   model of the open view nearest the top that declares it (section 3.4), or nothing if it is
   stale. A list no open view declares, or
@@ -1377,7 +1423,8 @@ Every message returns an event; none returns an error.
 ([ADR 0200](../../docs/adr/0200-a-quit-waits-for-the-calls-that-run-and-says-what-it-waits-for.md)).
 With no call that waits for an effect, `quit` finishes the session at once. With some, the
 runtime is quitting, and the event is a `Shown` with `quitting`. A call that waits for one of
-its subject ends at once, as does one a newer one replaced, and no marked task starts again.
+its subject ends at once, as does one whose step waits for the turn of its effect and one a
+newer one replaced, and no marked task starts again.
 Each that waits for an effect ends with the report of that effect, a result or a failure,
 whatever it reports, and asks for no further step: `step` is not handed it, and neither its
 `then` nor an error route is followed. Each that ends while others run shows the views again,
