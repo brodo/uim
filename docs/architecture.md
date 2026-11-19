@@ -341,10 +341,11 @@ An app with several windows creates a core for each.
   - Uses: `Host` + fake executors
 - Simulation
   - What: Random sessions with invariants checked after every message, and explorations of
-    several seeds at once (§5.1)
+    several seeds at once (§5.1); random sessions through a host, which find a fault of a world
+    that shows only in some orders of the host's threads, and whose history replays to it
   - Uses: The simulator + fakes, driven by a seed; `zig build test -Dsanitize-thread` runs
     the seeds of an exploration, and the host's threads, under the thread sanitizer
-  - Zig: `src/sim.zig` (the simulator), `test/sim_test.zig`
+  - Zig: `src/sim.zig` (the simulator), `test/sim_test.zig`, `test/hosted_test.zig`
 - Message log
   - What: A session's messages, recorded, written, read back and replayed on a fresh core,
     reach the state and the view of the recorded session (§5.2)
@@ -432,8 +433,9 @@ while a context menu is open.
   `already_running`, from a run or with `start_task`; after a message that ended a call of it a
   start marked, not cancelled, a call of the task runs where a view is open and its `when`
   holds. Either is a violation otherwise.
-- **A quit that waits.** The simulator sends the action that quits as any other, with calls in
-  flight or none. While a quit waits, it goes on answering the effects held, failing them,
+- **A quit that waits.** An exploration sends the action that quits as any other it never sent
+  in its view, with calls in flight or none; a random session sends none, and a session through
+  a host sends it as any other action. While a quit waits, it goes on answering the effects held, failing them,
   reporting their progress and late reports, and the executor of a call that can be cancelled
   gives up with `Cancelled`, as one told to stop does; it also sends what a shell may send
   meanwhile, an edit, a task, a notification, which the runtime must refuse as `busy` and which
@@ -469,8 +471,14 @@ while a context menu is open.
   it. An error without data needs nothing: the simulator fails with its name. The others are
   optional: `disturb` (**Changes from outside**, default `.unchanged`), `post` (**Sources**,
   default nothing), `left` (**What a failure left**), `begin` (**A world that behaves at
-  random**), `candidates` (**Payloads**, default a value made from the type) and `check`, the
-  project's invariants.
+  random**), `candidates` (**Payloads**, default a value made from the type), `calls` and
+  `check`, the project's invariants. `execute` reads the effect's request, the call's subject
+  and the world, and nothing else, as a host's executor does: not the rest of the call, not the
+  runtime and not the app core. What it needs to know of the calls, the world keeps from
+  `calls(held)`, which is handed the calls the runtime holds, each with where it is in the turn
+  of its subject, before each `execute`, `disturb`, `post` and `left`, and in a session through a
+  host at each event; the world copies what it keeps of them
+  ([ADR 0201](../../docs/adr/0201-a-random-session-runs-through-the-host-with-the-world-on-its-threads.md)).
 - **What a failure left.** An executor that fails or is cancelled may have done some of its
   work. Where the simulator fails an effect, or cancels its call, it first asks the world's
   optional `left(arena, effect, job, failure, random)` what the effect left, with a generator
@@ -591,6 +599,57 @@ from where earlier sessions reached something new, and says what no session reac
   reached; one that only the budget leaves out may be reached. `writeThin(w, n)` writes the
   points fewer than `n` seeds reached, as a list of points with the count of each, so a test
   shows on request a point few seeds reach, without failing on it.
+
+A **session through a host** (`simulateHosted(gpa, io, &maker, seed, budget)`) runs the
+machine as an app does, with the world on the host's threads
+([ADR 0201](../../docs/adr/0201-a-random-session-runs-through-the-host-with-the-world-on-its-threads.md)):
+
+- **The host.** It makes a core of `maker`, and a `Host` on `io` whose executor of every effect
+  is the world's `execute`, on the host's threads; the runs of the sources are the shell's
+  (`onRun`), and the session posts for those that are on what the world's `post` says, or what
+  an interval posts. `gpa` needn't serve threads: the session hands it to the host and the core
+  behind a lock of its own.
+- **Choosing.** The session chooses on the core thread, in the event callback, where it may read
+  the runtime and the app core, with the simulator's own choosing: among the actions of the last
+  shown event, `quit` among them, with the same payloads and edits, misuses, cancels, tasks,
+  changes from outside and posts. It queues each message with the host, and knows the event that
+  answers it by the number the event names
+  ([ADR 0199](../../docs/adr/0199-an-event-names-the-message-it-answers.md)). It waits for the
+  answer to an action, an edit and a notification, which lead to an event for sure, and chooses
+  on at once after one that may lead to none: a cancel, a start of a task, what a run posts. An
+  effect no executor ran yet it fails now and then in place of running it, with `fail` and
+  `left` on the core thread, and the executor returns that failure; a cancel of a call whose
+  effect no executor ran makes it give up with `Cancelled`, after `left`. It sends no outcome
+  and no progress of an effect, which the executors report, and no late report.
+- **The end.** The session ends at the `finished` that follows a quit, of its choosing or its own
+  once `budget` messages are chosen; the quit waits for the calls that run
+  ([ADR 0200](../../docs/adr/0200-a-quit-waits-for-the-calls-that-run-and-says-what-it-waits-for.md)),
+  so a call that never ends hangs the test, and the session needs no clock. With nothing to
+  send and no call held, it quits; a machine where no action quits ends there.
+- **One lock.** The session holds one lock around every hook of the world: `execute` on an
+  executor's thread, and `candidates`, `disturb`, `post`, `fail`, `left`, `calls` and `check` on
+  the core thread. A world needs no lock of its own, and one `execute` runs at a time: a session
+  tests the order in which the host's threads start executors and hand in their outcomes, not
+  two executors that work at once.
+- **What it holds.** After each event: the generic invariants that hold in any order, which
+  are those of a simulator but that an effect in flight is held, and the world's `check`, with
+  `sim.quiet()` true while the runtime holds no call and every message the session sent was
+  handled; `sim.settled()` says the latter alone, which a world reads where the core gets what
+  its `disturb` or `post` gave after the world gave it. The answer to a message of the session's
+  is held as `simulate` holds it where no other event came between the one it was chosen on and
+  its own, as nothing else was handled between. No `failed` event; the quit that ends it
+  finishes, with no call held; nothing leaks; and under `-Dsanitize-thread`, no data race. It
+  does not promise the same course twice, nor two executors at work at once, and it reaches no
+  `Point`, keeps no prefix and shrinks nothing.
+- **The history.** Every change of the world happens under the lock, and every message of the
+  runtime on the core thread, whose recorder the session is, so the session records one
+  sequence (`HistoryEntry`): each message the runtime received, as a log has it, the session's
+  own marked with what its answer must be, and each hook that took the lock: an `execute` with
+  the effect's request, the call's subject and its outcome, a failure the session decided, a
+  change from outside, what the world was asked a run posts, the calls handed, and each check.
+  `replayHosted(gpa, &maker, history)` runs it on a fresh core and world on the caller's thread,
+  and checks where the session checked: a violation prints its history (`HostedViolation`),
+  which replays to the same violation, every time.
 
 The simulator is part of the library (`src/sim.zig`): `sim.Simulation(M)` for the compiled
 machine `M`. What it needs to know about a project comes from the project's `World`.

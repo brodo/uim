@@ -86,6 +86,7 @@ const typed = @import("typed.zig");
 const rt_mod = @import("runtime.zig");
 const compile = @import("compile.zig");
 const checks = @import("check.zig");
+const host_mod = @import("host.zig");
 const Instant = @import("def.zig").Instant;
 const RejectedReason = rt_mod.RejectedReason;
 
@@ -975,6 +976,8 @@ pub fn Simulation(comptime M: type) type {
             vtable: *const VTable,
             /// It has the hook `left`.
             leaves: bool = false,
+            /// It has the hook `calls`.
+            takes_calls: bool = false,
 
             pub const VTable = struct {
                 execute: *const fn (Allocator, *anyopaque, *const Request) anyerror!Outcome,
@@ -985,6 +988,7 @@ pub fn Simulation(comptime M: type) type {
                 check: *const fn (*anyopaque, *const Simulator, *const Shown, *Problems) anyerror!void,
                 post: *const fn (Allocator, *anyopaque, Rt.Run, std.Random) anyerror!?Posted,
                 left: *const fn (Allocator, *anyopaque, *const Request, OpError, std.Random) anyerror!void,
+                calls: *const fn (*anyopaque, []const Rt.InTurn) anyerror!void,
             };
 
             /// Wraps a pointer to an implementation. Each hook about an
@@ -995,7 +999,13 @@ pub fn Simulation(comptime M: type) type {
             ///   of one effect, which `job.request.effect` holds with its request. It runs when
             ///   the effect finishes, which may be many messages after it was asked for, and
             ///   fails it with `job.fail`. Required if an effect has a result type; without it,
-            ///   an effect without one ends with no result.
+            ///   an effect without one ends with no result. It reads the effect's request
+            ///   (`job.request.effect`), the call's subject (`job.request.subject`) and the world,
+            ///   and nothing else, as a host's executor does: not the rest of the call, not the
+            ///   runtime and not the app core. In a hosted session (`simulateHosted`) it runs on
+            ///   a thread of the host's, while the core thread runs the runtime and the app core,
+            ///   and the rest of the call is blank but for its id and its `step`; what it needs to
+            ///   know of the calls, the world keeps from `calls`.
             /// - `fail(arena, comptime err: M.DataError, request) !?M.DataOf(err)`: the data of
             ///   the error `err` an executor would report for the effect `request` waits for, or
             ///   null if it couldn't fail with it now (the effect is then not failed). Asked only
@@ -1026,7 +1036,10 @@ pub fn Simulation(comptime M: type) type {
             /// - `check(sim, shown, problems) !void`: the project's invariants. `shown.stack` has
             ///   an entry with the view model of each open view, so an invariant holds a view
             ///   under another to the world as it holds the top one. `sim.quiet()` is true when
-            ///   no request is in flight.
+            ///   no request is in flight and every message sent was handled; `sim.settled()` when
+            ///   every message sent was handled, which in a hosted session holds once the core got
+            ///   what the world's `disturb` and `post` gave. It runs on the core thread, and holds
+            ///   in any order of the host's threads.
             /// - `post(arena, comptime source, request: M.SourceRequestOf(source), random)
             ///   !?Posted`: what a run of the source that is on posts now, a notification of a
             ///   kind its source names or one of its tasks, or null for nothing. `random` is the
@@ -1040,6 +1053,12 @@ pub fn Simulation(comptime M: type) type {
             ///   failure: an executor that fails or is stopped may have done some of it. `random`
             ///   is the step's own. Not called for a failure `execute` reports, which leaves what
             ///   `execute` did. Default: the world is left as it was.
+            /// - `calls(held: []const Rt.InTurn) !void`: the calls the runtime holds, each with
+            ///   where it is in the turn of its subject, which `execute`, `disturb`, `post` and
+            ///   `left` may go by: the world copies what it keeps of them, which are the runtime's
+            ///   and valid only during the hook. The simulator hands them before each of those
+            ///   hooks, and a hosted session as each message ends, with what the core thread saw
+            ///   last. Default: nothing.
             pub fn of(impl: anytype) World {
                 const T = @typeInfo(@TypeOf(impl)).pointer.child;
                 comptime {
@@ -1133,6 +1152,9 @@ pub fn Simulation(comptime M: type) type {
                             },
                         }
                     }
+                    fn calls(p: *anyopaque, held: []const Rt.InTurn) anyerror!void {
+                        if (@hasDecl(T, "calls")) return self(p).calls(held);
+                    }
                     const vtable: VTable = .{
                         .execute = execute,
                         .candidates = candidates,
@@ -1142,9 +1164,15 @@ pub fn Simulation(comptime M: type) type {
                         .check = check,
                         .post = post,
                         .left = left,
+                        .calls = calls,
                     };
                 };
-                return .{ .ptr = impl, .vtable = &Wrap.vtable, .leaves = @hasDecl(T, "left") };
+                return .{
+                    .ptr = impl,
+                    .vtable = &Wrap.vtable,
+                    .leaves = @hasDecl(T, "left"),
+                    .takes_calls = @hasDecl(T, "calls"),
+                };
             }
         };
 
@@ -1214,6 +1242,15 @@ pub fn Simulation(comptime M: type) type {
             /// A task whose marked call ended in the message that runs, where its condition held
             /// after, and no call of it ran: the generic invariants report it.
             not_run: ?M.Task = null,
+            /// The hosted session this simulator chooses the messages of: it sends them through
+            /// its host, and holds the effects in flight that no executor has run yet.
+            session: ?*Session = null,
+            /// It chooses for a hosted session, or replays one: a host's executors run the
+            /// effects, and the world is handed the calls as each message ends.
+            hosted: bool = false,
+            /// In the replay of a hosted session, a message of the session's waited to be
+            /// handled where the invariants are checked now (`settled`).
+            waits: bool = false,
 
             /// A simulator for a runtime that has not been started. `rt` and
             /// what `world` points to must outlive it.
@@ -1265,11 +1302,21 @@ pub fn Simulation(comptime M: type) type {
                 return null;
             }
 
-            /// True when no call is in flight and no effect is held.
+            /// True when no call is in flight, no effect is held and every message sent was
+            /// handled (`settled`).
             pub fn quiet(sim: *const Simulator) bool {
                 const rt = sim.rt;
                 return sim.held.items.len == 0 and rt.pending == null and rt.background.count() == 0 and
-                    rt.draining.count() == 0;
+                    rt.draining.count() == 0 and sim.settled();
+            }
+
+            /// True when every message sent was handled: always in a simulator, which hands each
+            /// to the runtime as it sends it. In a hosted session, none of the session's waits in
+            /// the host's mailbox, such as a notification of a change from outside or the time a
+            /// run posts, which the world gave before the core gets it.
+            pub fn settled(sim: *const Simulator) bool {
+                if (sim.session) |s| return s.own.items.len == 0;
+                return !sim.waits;
             }
 
             fn runInner(sim: *Simulator, steps: usize) Err!void {
@@ -1458,19 +1505,25 @@ pub fn Simulation(comptime M: type) type {
                     sim.between();
                     if (sim.finished) break;
                     _ = sim.scratch.reset(.retain_capacity);
-                    var left = try sim.weights();
-                    while (true) {
-                        var total: u32 = 0;
-                        for (left) |w| total += w;
-                        if (total == 0) break;
-                        var point = sim.random().uintLessThan(u32, total);
-                        const index = for (left, 0..) |w, i| {
-                            if (point < w) break i;
-                            point -= w;
-                        } else unreachable;
-                        if (try sim.pick(@fromBackingInt(@intCast(index)))) break;
-                        left[index] = 0; // nothing to do of that kind right now
-                    }
+                    _ = try sim.pickOne();
+                }
+            }
+
+            /// Chooses a kind of message by weight, and a message of that kind, and sends it, or
+            /// tries another kind where there is none to send now. False if no kind has one.
+            fn pickOne(sim: *Simulator) Err!bool {
+                var left = try sim.weights();
+                while (true) {
+                    var total: u32 = 0;
+                    for (left) |w| total += w;
+                    if (total == 0) return false;
+                    var point = sim.random().uintLessThan(u32, total);
+                    const index = for (left, 0..) |w, i| {
+                        if (point < w) break i;
+                        point -= w;
+                    } else unreachable;
+                    if (try sim.pick(@fromBackingInt(@intCast(index)))) return true;
+                    left[index] = 0; // nothing to do of that kind right now
                 }
             }
 
@@ -1524,19 +1577,22 @@ pub fn Simulation(comptime M: type) type {
                 sim.prunePassed();
                 const passed: u32 = @intFromBool(sim.passed.items.len != 0);
                 const unreported: u32 = @intFromBool(sim.passedUnreported() != null);
+                // In a hosted session the executors finish the effects, and a host takes no
+                // progress of an executor's effect from the shell, nor its outcome.
+                const serial: u32 = @intFromBool(!sim.hosted);
                 var out: [@typeInfo(Choice).@"enum".field_names.len]u32 = undefined;
                 for (&out, 0..) |*w, i| w.* = switch (@as(Choice, @fromBackingInt(@intCast(i)))) {
                     .send => 10 + 30 * unsent,
                     .edit => 4 + 120 * to_fill,
                     .misuse => 1,
-                    .finish => 6 * held,
+                    .finish => 6 * held * serial,
                     .fail => 2 * held + 20 * to_fail,
-                    .progress => in_flight,
+                    .progress => in_flight * serial,
                     .cancel => in_flight,
                     .task => @intFromBool(has_tasks),
                     .change => 2,
                     .post => runs_on,
-                    .late => passed + late_weight * unreported,
+                    .late => (passed + late_weight * unreported) * serial,
                 };
                 return out;
             }
@@ -1824,12 +1880,23 @@ pub fn Simulation(comptime M: type) type {
                 return null;
             }
 
-            fn execute(sim: *Simulator, h: *Held) Allocator.Error!Outcome {
+            fn execute(sim: *Simulator, h: *Held) Err!Outcome {
+                try sim.handCalls();
                 const a = h.arena.allocator();
                 return sim.world.vtable.execute(a, sim.world.ptr, h.request) catch |e| {
                     if (e == error.OutOfMemory) return error.OutOfMemory;
                     return .{ .failure = .{ .name = .Internal, .cause = try a.print("{t}", .{e}) } };
                 };
+            }
+
+            /// Hands the world the calls the runtime holds now, before a hook that may change
+            /// it: `execute`, `disturb`, `post` and `left`. A hosted session hands them as each
+            /// message ends instead.
+            fn handCalls(sim: *Simulator) Err!void {
+                if (sim.hosted or !sim.world.takes_calls) return;
+                const world = sim.world;
+                world.vtable.calls(world.ptr, sim.rt.calls(sim.scratch.allocator())) catch |e|
+                    return sim.hookFailed("calls", e);
             }
 
             /// Copies `r`, which the runtime frees when the request ends.
@@ -1857,7 +1924,8 @@ pub fn Simulation(comptime M: type) type {
                 const shown = try sim.shownNow() orelse return false;
                 const view = sim.rt.top().?.view;
                 // In an exploration, the actions never sent in this view come first, `quit` among them,
-                // and those that lead to a case of a route no round took.
+                // and those that lead to a case of a route no round took. A random session sends
+                // no `quit`, but one through a host, which ends there.
                 var fresh: std.ArrayList(M.Action) = .empty;
                 var actions: std.ArrayList(M.Action) = .empty;
                 for (shown.actions) |action| {
@@ -1865,7 +1933,7 @@ pub fn Simulation(comptime M: type) type {
                         try fresh.append(a, action);
                         continue;
                     };
-                    if (findAction(view, action).?.do != .quit) try actions.append(a, action);
+                    if (findAction(view, action).?.do != .quit or sim.hosted) try actions.append(a, action);
                 }
                 sim.shuffle(fresh.items);
                 for (fresh.items) |action| if (try sim.trySend(view, action, shown)) |sent| return sent;
@@ -2045,6 +2113,18 @@ pub fn Simulation(comptime M: type) type {
                 const shown = try sim.shownNow() orelse return false;
                 if (!contains(shown.actions, action)) return false;
                 try sim.begin(.{ .send = .{ .action = action, .payload = payload } });
+                if (sim.session) |s| {
+                    const text = switch (payload) {
+                        inline else => |case| try show(a, case),
+                    };
+                    const view = shown.top().view;
+                    const revision = shown.revision;
+                    return s.queue(.{ .send = .{ .action = action, .payload = payload, .revision = revision } }, .{
+                        .expect = .taken,
+                        .says = try a.print("{t} was available in {t} but rejected", .{ action, view }),
+                        .what = try a.print("send {t} {s}", .{ action, text }),
+                    });
+                }
                 const ev = try sim.drive(sim.rt.sendAny(action, payload, shown.revision));
                 const reason = try whyRejected(a, ev);
                 const text = switch (payload) {
@@ -2069,6 +2149,16 @@ pub fn Simulation(comptime M: type) type {
                 if (!open) return false;
                 const quitting = sim.rt.quitting();
                 try sim.begin(.{ .edit = fields });
+                if (sim.session) |s| {
+                    const text = switch (fields) {
+                        inline else => |x| try show(a, x),
+                    };
+                    return s.queue(.{ .edit = .{ .fields = fields, .revision = shown.revision } }, .{
+                        .expect = if (quitting) .busy else .taken,
+                        .says = try a.print("an edit of the open form {t} was rejected", .{form}),
+                        .what = try a.print("edit {t} {s}", .{ form, text }),
+                    });
+                }
                 const ev = sim.rt.edit(fields, shown.revision);
                 const reason = try whyRejected(a, ev);
                 const text = switch (fields) {
@@ -2091,6 +2181,19 @@ pub fn Simulation(comptime M: type) type {
                 if (contains(shown.actions, action) == (kind == .unavailable)) return false;
                 try sim.begin(.{ .misuse = .{ .kind = kind, .action = action, .payload = payload } });
                 const revision = shown.revision - @intFromBool(kind == .stale);
+                if (sim.session) |s| return s.queue(.{ .send = .{
+                    .action = action,
+                    .payload = payload,
+                    .revision = revision,
+                } }, .{
+                    .expect = switch (kind) {
+                        .unavailable => .unavailable,
+                        .stale => .stale,
+                        .payload => .payload,
+                    },
+                    .what = try a.print("misuse ({t})", .{kind}),
+                    .submits = findAction(shown.top().view, action).?.valid_form,
+                });
                 const ev = try sim.drive(sim.rt.sendAny(action, payload, revision));
                 if (kind == .unavailable and ev == .shown) {
                     // A submit whose form is not valid, which nothing else keeps out, is the form's to
@@ -2162,6 +2265,18 @@ pub fn Simulation(comptime M: type) type {
                 const effect = h.request.waitsFor().?;
                 sim.effectEnded(effect, .{ .failure = err });
                 const what = try a.print("fail {t} {t} #{d} with {t}", .{ call.op, effect, call.id, err.name });
+                // In a hosted session its executor returns the failure in place of running it.
+                if (sim.session) |s| {
+                    const decided: HistoryEntry = .{ .fail = .{
+                        .id = call.id,
+                        .step = h.request.step,
+                        .@"error" = error_name,
+                        .seed = seed,
+                    } };
+                    try s.decide(h.request, err, decided);
+                    try s.logLine(what);
+                    return true;
+                }
                 try sim.did(what, try sim.drive(try sim.resolve(h, .{ .failure = err })), true);
                 return true;
             }
@@ -2247,6 +2362,28 @@ pub fn Simulation(comptime M: type) type {
                 // While a quit waits, every executor was told to stop, and the runtime takes no
                 // cancel: the executor of a call that can be cancelled gives up at once.
                 const quitting = sim.rt.quitting();
+                // In a hosted session the executor gives up in place of running the effect, and
+                // the cancel goes to the host.
+                if (sim.session) |s| {
+                    const h = sim.held.orderedRemove(index);
+                    defer sim.freeHeld(h);
+                    const cause = try a.print("{t} was cancelled", .{h.request.call.op});
+                    const failure: OpError = .{ .name = .Cancelled, .cause = cause };
+                    try sim.askLeft(h, failure, seed);
+                    sim.effectEnded(h.request.waitsFor().?, .{ .failure = failure });
+                    const step = h.request.step;
+                    try s.decide(h.request, failure, .{ .cancel = .{ .id = id, .step = step, .seed = seed } });
+                    const what = try a.print("cancel #{d}", .{id});
+                    if (quitting) {
+                        try s.logLine(what);
+                        return true;
+                    }
+                    return s.queue(.{ .cancel = id }, .{
+                        .expect = .taken,
+                        .says = "cancelling a cancellable request in flight was rejected",
+                        .what = what,
+                    });
+                }
                 const marked = if (quitting) sim.rt.refresh() else sim.rt.cancel(id);
                 const reason = try whyRejected(a, marked);
                 const ev = if (marked != .shown) marked else blk: {
@@ -2275,6 +2412,7 @@ pub fn Simulation(comptime M: type) type {
             }
 
             fn askLeft(sim: *Simulator, h: *Held, failure: OpError, seed: u64) Err!void {
+                try sim.handCalls();
                 var prng: std.Random.DefaultPrng = .init(seed);
                 const world = sim.world;
                 world.vtable.left(h.arena.allocator(), world.ptr, h.request, failure, prng.random()) catch |e|
@@ -2284,6 +2422,11 @@ pub fn Simulation(comptime M: type) type {
             fn task(sim: *Simulator, which: M.Task) Err!bool {
                 if (comptime !has_tasks) unreachable;
                 if (sim.rt.depth() == 0) return false;
+                if (sim.session) |s| {
+                    try sim.begin(.{ .task = which });
+                    const what = try sim.scratch.allocator().print("task {t}", .{which});
+                    return s.queue(.{ .start_task = which }, .{ .expect = .any, .what = what });
+                }
                 const before = if (sim.rt.quitting()) try sim.shownNow() else null;
                 try sim.begin(.{ .task = which });
                 const what = try sim.scratch.allocator().print("task {t}", .{which});
@@ -2326,9 +2469,11 @@ pub fn Simulation(comptime M: type) type {
             fn change(sim: *Simulator, seed: u64) Err!bool {
                 const a = sim.scratch.allocator();
                 if (sim.rt.depth() == 0) return false;
+                try sim.handCalls();
                 var prng: std.Random.DefaultPrng = .init(seed);
                 const disturbed = sim.world.vtable.disturb(a, sim.world.ptr, prng.random()) catch |e|
                     return sim.hookFailed("disturb", e);
+                if (disturbed != .unchanged) if (sim.session) |s| try s.record(.{ .change = seed });
                 switch (disturbed) {
                     .unchanged => return false,
                     .changed => {
@@ -2336,10 +2481,23 @@ pub fn Simulation(comptime M: type) type {
                         // against the world that changed behind it.
                         try sim.begin(.{ .change = seed });
                         sim.reach(.changed);
+                        if (sim.session) |s| {
+                            try s.logLine("change");
+                            try s.checkNow();
+                            return true;
+                        }
                         try sim.did("change", sim.rt.refresh(), true);
                     },
                     .notified => |notification| {
                         const kind = std.meta.activeTag(notification);
+                        if (sim.session) |s| {
+                            try sim.begin(.{ .change = seed });
+                            return s.queue(.{ .notify = notification }, .{
+                                .expect = if (sim.rt.quitting()) .busy else .taken,
+                                .says = try a.print("the notification {t} was rejected", .{kind}),
+                                .what = try a.print("change, notify {t}", .{kind}),
+                            });
+                        }
                         const before = if (sim.rt.quitting()) try sim.shownNow() else null;
                         try sim.begin(.{ .change = seed });
                         const ev = try sim.drive(sim.rt.notify(notification));
@@ -2369,12 +2527,35 @@ pub fn Simulation(comptime M: type) type {
                 const posted: Posted = switch (source) {
                     inline else => |s| intervalOf(s),
                 } orelse blk: {
+                    try sim.handCalls();
                     var prng: std.Random.DefaultPrng = .init(seed);
                     const said = sim.world.vtable.post(a, sim.world.ptr, on, prng.random()) catch |e|
                         return sim.hookFailed("post", e);
+                    if (sim.session) |s| try s.record(.{ .post = .{ .run = on.id, .seed = seed } });
                     break :blk said orelse return false;
                 };
                 try sim.begin(.{ .post = .{ .source = source, .k = k, .seed = seed } });
+                if (sim.session) |s| switch (posted) {
+                    .notification => |notification| {
+                        const kind = std.meta.activeTag(notification);
+                        return s.queue(.{ .post = .{ .run = on.id, .notification = notification } }, .{
+                            .expect = .taken,
+                            .says = try a.print("{t} posted {t} for a run that is on, but it was rejected", .{
+                                source,
+                                kind,
+                            }),
+                            .what = try a.print("post {t} #{d} {t}", .{ source, on.id, kind }),
+                        });
+                    },
+                    .task => |started| return s.queue(.{ .post_task = .{ .run = on.id, .task = started } }, .{
+                        .expect = .started,
+                        .says = try a.print("{t} started {t} for a run that is on, but it was rejected", .{
+                            source,
+                            started,
+                        }),
+                        .what = try a.print("post {t} #{d} task {t}", .{ source, on.id, started }),
+                    }),
+                };
                 switch (posted) {
                     .notification => |notification| {
                         const kind = std.meta.activeTag(notification);
@@ -2570,6 +2751,14 @@ pub fn Simulation(comptime M: type) type {
             /// start operation is still in flight) and after the session finished.
             fn shownNow(sim: *Simulator) Err!?*const Shown {
                 if (sim.rt.depth() == 0) return null;
+                // A hosted session reads what the last shown event showed, which is what the
+                // runtime shows while the core thread hands it an event.
+                if (sim.session) |s| {
+                    const last = s.last orelse return null;
+                    const copy = try sim.scratch.allocator().create(Shown);
+                    copy.* = typed.clone(sim.scratch.allocator(), last.*);
+                    return copy;
+                }
                 switch (sim.rt.refresh()) {
                     .shown => |s| {
                         try sim.remember(s);
@@ -2679,10 +2868,11 @@ pub fn Simulation(comptime M: type) type {
                     };
                 }
 
-                for (shown.running) |running| {
+                // Through a host, every effect goes to an executor of the host's.
+                if (!sim.hosted) for (shown.running) |running| {
                     if (running.effect != null and !sim.isHeld(running.id))
                         try problems.add("an effect is in flight that no executor holds: {t}", .{running.op});
-                }
+                };
                 if (has_operations) try sim.turns(problems);
             }
 
@@ -3545,6 +3735,809 @@ pub fn Simulation(comptime M: type) type {
             }
             return best;
         }
+
+        // ---- a session through a host ----
+
+        const Host = host_mod.Host(M);
+
+        /// What the answer to a message of a hosted session must be, where no other event came
+        /// between the one the session chose it on and its own: then nothing else was handled
+        /// between, and it is held as `simulate` holds each message.
+        pub const Expect = enum {
+            /// It is taken: an action available in the view, an edit of an open form, a
+            /// notification, what a run that is on posts, a cancel of a call in flight.
+            taken,
+            /// A task a run that is on starts: taken, or not started as a task that can't
+            /// start now isn't.
+            started,
+            /// It is refused as `busy`: an edit or a notification while a quit waits.
+            busy,
+            /// It is refused as `stale`.
+            stale,
+            /// It is refused as `wrong_payload`.
+            payload,
+            /// It is refused, or the form refuses the submit that is not valid.
+            unavailable,
+            /// Whatever it leads to: a start of a task.
+            any,
+        };
+
+        /// A message of a hosted session, as it chose it.
+        pub const Sent = struct {
+            expect: Expect,
+            /// What a violation says where the answer is not what `expect` says, before why.
+            says: []const u8 = "",
+            /// The message, as the session's log says it.
+            what: []const u8,
+            /// The action submits a form, which refuses it while the form is not valid.
+            submits: bool = false,
+        };
+
+        /// A message of the session's own in its history, and whether another event came
+        /// between the one it was chosen on and its own answer: then nothing is held of it.
+        pub const Own = struct {
+            sent: Sent,
+            between: bool,
+        };
+
+        /// A step of a call: its id and the step of its effect.
+        const Key = struct { id: u64, step: u32 };
+
+        /// One thing that happened in a hosted session, in the order it took the session's lock:
+        /// a message the runtime received, on the core thread, and a hook of the world. A message
+        /// changes the runtime and the app core, and a hook the world, so the history is the
+        /// session in an order one thread can run again (`replayHosted`).
+        pub const HistoryEntry = union(enum) {
+            /// The session starts with its seed, and the world's `begin` gets the world's.
+            start: struct { seed: u64, world: u64 },
+            /// The runtime received a message, as a log has it: an outcome holds what its
+            /// executor returned. `own` is set for a message the session sent and that led to
+            /// an event.
+            message: struct { input: Rt.Input, own: ?Own = null },
+            /// The world is handed the calls the runtime holds (`World.calls`).
+            calls,
+            /// An executor ran the effect at `step` of the call `id`, with the effect's request
+            /// and the call's subject, and it ended with `outcome`.
+            execute: Maybe(struct {
+                id: u64,
+                step: u32,
+                effect: M.Request,
+                subject: ?M.Subject,
+                outcome: Outcome,
+            }, has_effects),
+            /// The session failed the effect at `step` of the call `id` with the error, which
+            /// the world's `fail` made, and asked the world's `left` with the seed; its
+            /// executor returns the failure in place of running it.
+            fail: struct { id: u64, step: u32, @"error": M.Error, seed: u64 },
+            /// The session cancelled the call `id`, and its executor gives the effect at
+            /// `step` up: the world's `left` is asked with the seed.
+            cancel: struct { id: u64, step: u32, seed: u64 },
+            /// The world's `disturb`, with the seed, changed the world.
+            change: u64,
+            /// The world's `post` was asked what the run `run` posts, with the seed.
+            post: struct { run: u64, seed: u64 },
+            /// The invariants were checked, on what the last shown event showed, with every
+            /// message of the session's handled or not (`Simulator.settled`).
+            check: struct { settled: bool },
+
+            pub fn format(e: HistoryEntry, w: *std.Io.Writer) std.Io.Writer.Error!void {
+                switch (e) {
+                    .start => |s| try w.print("start, seed {d}, the world's {d}", .{ s.seed, s.world }),
+                    .message => |message| {
+                        try writeInput(w, message.input);
+                        if (message.own) |own| {
+                            try w.print(" <- {s}", .{own.sent.what});
+                            if (own.between) try w.writeAll(", after another event");
+                        }
+                    },
+                    .calls => try w.writeAll("  the world is handed the calls"),
+                    .execute => |x| if (comptime has_effects) {
+                        const effect = std.meta.activeTag(x.effect);
+                        switch (x.outcome) {
+                            .result => try w.print("  execute {t} #{d} at step {d}", .{ effect, x.id, x.step }),
+                            .failure => |f| try w.print("  execute {t} #{d} at step {d}: {t}", .{
+                                effect,
+                                x.id,
+                                x.step,
+                                f.name,
+                            }),
+                        }
+                    } else unreachable,
+                    .fail => |x| try w.print("  fail #{d} at step {d} with {t}", .{ x.id, x.step, x.@"error" }),
+                    .cancel => |x| try w.print("  give up #{d} at step {d}", .{ x.id, x.step }),
+                    .change => |seed| try w.print("  change from outside, seed {d}", .{seed}),
+                    .post => |p| try w.print("  ask what run #{d} posts, seed {d}", .{ p.run, p.seed }),
+                    .check => |c| try w.writeAll(if (c.settled) "  check" else "  check, while a message waits"),
+                }
+            }
+        };
+
+        /// A message as a line of a history says it.
+        fn writeInput(w: *std.Io.Writer, input: Rt.Input) std.Io.Writer.Error!void {
+            switch (input) {
+                .start => try w.writeAll("start"),
+                .send => |x| try w.print("send {t}, revision {?d}", .{ x.action, x.revision }),
+                .edit => |x| if (comptime has_forms)
+                    try w.print("edit {t}", .{std.meta.activeTag(x.fields)})
+                else
+                    unreachable,
+                .resolve => |x| switch (x.outcome) {
+                    .result => try w.print("result of #{d} at step {d}", .{ x.id, x.step }),
+                    .failure => |f| try w.print("failure of #{d} at step {d}: {t}", .{ x.id, x.step, f.name }),
+                },
+                .progress => |x| try w.print("progress of #{d} at step {d}", .{ x.id, x.step }),
+                .cancel => |id| try w.print("cancel #{d}", .{id}),
+                .notify => |n| if (comptime notification_count != 0)
+                    try w.print("notify {t}", .{std.meta.activeTag(n)})
+                else
+                    unreachable,
+                .start_task => |t| if (comptime has_any_tasks) try w.print("start {t}", .{t}) else unreachable,
+                .post => |p| if (comptime notification_count != 0)
+                    try w.print("post for run #{d}: {t}", .{ p.run, std.meta.activeTag(p.notification) })
+                else
+                    unreachable,
+                .post_task => |p| if (comptime has_any_tasks)
+                    try w.print("post for run #{d}: start {t}", .{ p.run, p.task })
+                else
+                    unreachable,
+                .end_run => |x| try w.print("end run #{d}", .{x.run}),
+                .refresh => try w.writeAll("refresh"),
+                .refuse => |r| try w.print("refused: {t}", .{r.reason}),
+            }
+        }
+
+        /// An invariant did not hold in a hosted session, or in its replay. `history` is the
+        /// session's up to the violation, which `replayHosted` takes.
+        pub const HostedViolation = struct {
+            arena: ArenaAllocator,
+            /// The seed of the session.
+            seed: u64,
+            problem: []const u8,
+            history: []const HistoryEntry,
+
+            pub fn deinit(v: HostedViolation) void {
+                v.arena.deinit();
+            }
+
+            fn of(
+                gpa: Allocator,
+                seed: u64,
+                problem: []const u8,
+                history: []const HistoryEntry,
+            ) Allocator.Error!HostedViolation {
+                var arena: ArenaAllocator = .init(gpa);
+                errdefer arena.deinit();
+                const a = arena.allocator();
+                const copy_problem = try a.dupe(u8, problem);
+                const copy_history = typed.clone(a, history);
+                return .{ .arena = arena, .seed = seed, .problem = copy_problem, .history = copy_history };
+            }
+
+            /// The problem and the whole history, a line each.
+            pub fn format(v: HostedViolation, w: *std.Io.Writer) std.Io.Writer.Error!void {
+                try w.print("seed {d}, through a host: {s}\n  the history, {d} entries:", .{
+                    v.seed,
+                    v.problem,
+                    v.history.len,
+                });
+                for (v.history) |entry| try w.print("\n  {f}", .{entry});
+            }
+        };
+
+        /// A random session through a host (`simulateHosted`): the host runs the runtime on its
+        /// core thread, and the world's `execute` as the executor of every effect, on its
+        /// threads. The session chooses its messages on the core thread, in the event callback,
+        /// with the simulator, and queues them; it keeps the history, and holds its lock around
+        /// every hook of the world.
+        pub const Session = struct {
+            sim: *Simulator,
+            io: std.Io,
+            host: *Host = undefined,
+            /// How many messages it chooses before it sends a quit of its own.
+            budget: usize,
+            /// Held around every hook of the world, and what the history and the executors share.
+            mutex: std.Io.Mutex = .init,
+            /// The core thread holds `mutex`, in the event callback. Only the core thread reads it.
+            holding: bool = false,
+            /// Holds the history and what the session keeps of its messages and decisions.
+            arena: ArenaAllocator,
+            history: std.ArrayList(HistoryEntry) = .empty,
+            /// Holds `last`.
+            last_arena: ArenaAllocator,
+            /// What the last shown event showed: what the session chooses among.
+            last: ?*const Shown = null,
+            /// The session's messages whose answer did not come, oldest first.
+            own: std.ArrayList(Pending) = .empty,
+            /// One of `own` leads to an event for sure; the session chooses again at it.
+            awaiting: bool = false,
+            /// How many events the session was handed.
+            seen: u64 = 0,
+            /// How many messages it chose.
+            sent: usize = 0,
+            /// It sent a quit of its own.
+            quit_sent: bool = false,
+            /// The failures it decided for effects no executor ran yet.
+            decided: std.AutoHashMapUnmanaged(Key, OpError) = .empty,
+            /// The effects whose executor returned.
+            ran: std.AutoHashMapUnmanaged(Key, void) = .empty,
+            /// The session ended: at `finished`, at a violation, or where nothing comes.
+            over: bool = false,
+            problem: ?[]const u8 = null,
+            /// Set as it ends.
+            ended: std.Io.Event = .unset,
+
+            const Pending = struct {
+                number: u64,
+                /// `seen` as it was chosen.
+                chosen_at: u64,
+                /// It leads to an event for sure: an action, an edit or a notification.
+                awaited: bool,
+                sent: Sent,
+            };
+
+            fn init(sim: *Simulator, io: std.Io, budget: usize) Session {
+                return .{
+                    .sim = sim,
+                    .io = io,
+                    .budget = budget,
+                    .arena = .init(sim.gpa),
+                    .last_arena = .init(sim.gpa),
+                };
+            }
+
+            fn deinit(s: *Session) void {
+                const gpa = s.sim.gpa;
+                s.own.deinit(gpa);
+                s.decided.deinit(gpa);
+                s.ran.deinit(gpa);
+                s.last_arena.deinit();
+                s.arena.deinit();
+            }
+
+            fn lock(s: *Session) void {
+                s.mutex.lockUncancelable(s.io);
+            }
+
+            fn unlock(s: *Session) void {
+                s.mutex.unlock(s.io);
+            }
+
+            fn record(s: *Session, entry: HistoryEntry) Allocator.Error!void {
+                const a = s.arena.allocator();
+                try s.history.append(a, typed.clone(a, entry));
+            }
+
+            /// Adds `what` to the log of what the session did.
+            fn logLine(s: *Session, what: []const u8) Allocator.Error!void {
+                const a = s.sim.record.allocator();
+                try s.sim.log.append(a, try a.dupe(u8, what));
+            }
+
+            /// The session ends; with `problem`, at a violation.
+            fn finish(s: *Session) void {
+                s.over = true;
+                s.ended.set(s.io);
+            }
+
+            fn stop(s: *Session, problem: []const u8) void {
+                s.problem = s.arena.allocator().dupe(u8, problem) catch "the simulator ran out of memory";
+                s.finish();
+            }
+
+            fn violation(s: *const Session, gpa: Allocator) Allocator.Error!?HostedViolation {
+                const problem = s.problem orelse return null;
+                return try HostedViolation.of(gpa, s.sim.seed, problem, s.history.items);
+            }
+
+            /// Queues `input` with the host, as a shell sends it, and keeps what its answer must
+            /// be. True: the session chose a message.
+            fn queue(s: *Session, input: Rt.Input, sent: Sent) Err!bool {
+                const host = s.host;
+                const number = switch (input) {
+                    .send => |x| host.sendAny(x.action, x.payload, x.revision),
+                    .edit => |x| host.edit(x.fields, x.revision),
+                    .cancel => |id| host.cancel(id),
+                    .notify => |n| host.notify(n),
+                    .start_task => |t| host.startTask(t),
+                    .post => |p| host.post(p.run, p.notification),
+                    .post_task => |p| host.postTask(p.run, p.task),
+                    else => unreachable,
+                };
+                try s.logLine(sent.what);
+                // A message the host dropped as it was sent has no number: the session chooses again.
+                if (number == 0) return true;
+                const awaited = switch (input) {
+                    .send, .edit, .notify => true,
+                    else => false,
+                };
+                const a = s.arena.allocator();
+                try s.own.append(s.sim.gpa, .{
+                    .number = number,
+                    .chosen_at = s.seen,
+                    .awaited = awaited,
+                    .sent = .{
+                        .expect = sent.expect,
+                        .says = try a.dupe(u8, sent.says),
+                        .what = try a.dupe(u8, sent.what),
+                        .submits = sent.submits,
+                    },
+                });
+                if (awaited) s.awaiting = true;
+                return true;
+            }
+
+            /// The executor of the effect `request` waits for returns `failure` in place of
+            /// running it, and `entry` says so in the history.
+            fn decide(
+                s: *Session,
+                request: *const Request,
+                failure: OpError,
+                entry: HistoryEntry,
+            ) Allocator.Error!void {
+                const key: Key = .{ .id = request.call.id, .step = request.step };
+                try s.decided.put(s.sim.gpa, key, typed.clone(s.arena.allocator(), failure));
+                try s.record(entry);
+            }
+
+            // ---- on the core thread ----
+
+            fn onEvent(ctx: ?*anyopaque, event: Event, answers: Host.Answers) void {
+                const s: *Session = @ptrCast(@alignCast(ctx.?));
+                s.lock();
+                s.holding = true;
+                defer {
+                    s.holding = false;
+                    s.unlock();
+                }
+                if (s.over) return;
+                s.react(event, answers.number) catch |e| switch (e) {
+                    error.Violation => s.stop(s.sim.problem),
+                    error.OutOfMemory => s.stop("the simulator ran out of memory"),
+                };
+            }
+
+            /// The runs of the sources are the shell's: the session reads them from the runtime.
+            fn onRun(_: ?*anyopaque, _: Rt.Switched) void {}
+
+            /// An event, which answers the message `number`: the session holds the answer of its
+            /// own, hands the world the calls, checks the invariants and chooses what to send.
+            fn react(s: *Session, event: Event, number: u64) Err!void {
+                const sim = s.sim;
+                s.seen += 1;
+                _ = sim.scratch.reset(.retain_capacity);
+                if (event == .shown) {
+                    _ = s.last_arena.reset(.retain_capacity);
+                    const a = s.last_arena.allocator();
+                    const copy = try a.create(Shown);
+                    copy.* = typed.clone(a, event.shown.*);
+                    s.last = copy;
+                    try sim.remember(copy);
+                }
+                try s.answer(event, number);
+                if (event == .failed)
+                    return sim.violate("the machine failed: {t} — {s}", .{ event.failed.reason, event.failed.cause });
+                if (event == .finished) {
+                    const left = sim.rt.calls(sim.scratch.allocator()).len;
+                    if (left != 0) return sim.violate("the session finished, and the runtime holds {d} calls", .{left});
+                    return s.finish();
+                }
+                try s.handCalls();
+                try s.holdPending();
+                try s.checkNow();
+                try s.choose();
+            }
+
+            /// Holds the answer to the session's own message `number`: those before it were
+            /// handled with no event.
+            fn answer(s: *Session, event: Event, number: u64) Err!void {
+                while (s.own.items.len != 0 and s.own.items[0].number < number) {
+                    if (s.own.orderedRemove(0).awaited) s.awaiting = false;
+                }
+                if (s.own.items.len == 0 or s.own.items[0].number != number) return;
+                const mine = s.own.orderedRemove(0);
+                if (mine.awaited) s.awaiting = false;
+                const own: Own = .{ .sent = mine.sent, .between = s.seen != mine.chosen_at + 1 };
+                // The message is the last one the runtime received.
+                var i = s.history.items.len;
+                while (i > 0) {
+                    i -= 1;
+                    if (s.history.items[i] == .message) {
+                        s.history.items[i].message.own = own;
+                        break;
+                    }
+                }
+                if (!own.between) try judge(s.sim, own.sent, event);
+            }
+
+            fn handCalls(s: *Session) Err!void {
+                const sim = s.sim;
+                if (!sim.world.takes_calls) return;
+                try s.record(.calls);
+                sim.world.vtable.calls(sim.world.ptr, sim.rt.calls(sim.scratch.allocator())) catch |e|
+                    return sim.hookFailed("calls", e);
+            }
+
+            /// Holds a copy of each effect in flight that no executor ran and the session
+            /// decided nothing for: those it may fail, or give up for a cancel.
+            fn holdPending(s: *Session) Err!void {
+                if (comptime !has_operations) return;
+                const sim = s.sim;
+                for (sim.held.items) |h| sim.freeHeld(h);
+                sim.held.clearRetainingCapacity();
+                for (sim.rt.calls(sim.scratch.allocator())) |c| {
+                    const r = c.request;
+                    if (r.effect == null or !sim.rt.awaits(r.call.id)) continue;
+                    const key: Key = .{ .id = r.call.id, .step = r.step };
+                    if (s.ran.contains(key) or s.decided.contains(key)) continue;
+                    const h = try sim.hold(r);
+                    sim.held.append(sim.gpa, h) catch |e| {
+                        sim.freeHeld(h);
+                        return e;
+                    };
+                }
+            }
+
+            fn checkNow(s: *Session) Err!void {
+                try s.record(.{ .check = .{ .settled = s.sim.settled() } });
+                try s.sim.check(s.last);
+            }
+
+            /// Chooses messages, as `simulate` does, until one leads to an event for sure, the
+            /// budget is sent or there is nothing to send now.
+            fn choose(s: *Session) Err!void {
+                const sim = s.sim;
+                while (!s.awaiting and !s.over) {
+                    if (s.sent >= s.budget) return s.budgetSent();
+                    if (!try sim.pickOne()) return s.idle();
+                    s.sent += 1;
+                }
+            }
+
+            /// The budget is sent: the session sends a quit of its own, and ends at `finished`.
+            /// Where no action quits, it ends once the runtime holds no call.
+            fn budgetSent(s: *Session) Err!void {
+                const sim = s.sim;
+                if (s.quit_sent or sim.rt.quitting()) return;
+                if (s.quitAction()) |action| return s.sendQuit(action);
+                if (sim.rt.calls(sim.scratch.allocator()).len == 0) s.finish();
+            }
+
+            /// There is nothing to send now. While a call runs, its end leads to the next event;
+            /// with none, nothing comes, and the session quits, or ends where no action quits.
+            fn idle(s: *Session) Err!void {
+                const sim = s.sim;
+                if (sim.rt.quitting() or sim.rt.calls(sim.scratch.allocator()).len != 0) return;
+                if (!s.quit_sent) if (s.quitAction()) |action| return s.sendQuit(action);
+                s.finish();
+            }
+
+            /// The action of the last shown view that quits, if it offers one.
+            fn quitAction(s: *const Session) ?M.Action {
+                const last = s.last orelse return null;
+                const view = last.top().view;
+                for (last.actions) |action| if (findAction(view, action).?.do == .quit) return action;
+                return null;
+            }
+
+            fn sendQuit(s: *Session, action: M.Action) Err!void {
+                const sim = s.sim;
+                const a = sim.scratch.allocator();
+                const last = s.last.?;
+                const view = last.top().view;
+                const payload = sim.payloadOf(action, findAction(view, action).?, last) catch |e| switch (e) {
+                    error.NoValue => return s.finish(),
+                    else => |other| return other,
+                };
+                s.quit_sent = true;
+                _ = try s.queue(.{ .send = .{ .action = action, .payload = payload, .revision = last.revision } }, .{
+                    .expect = .taken,
+                    .says = try a.print("{t} was available in {t} but rejected", .{ action, view }),
+                    .what = try a.print("send {t}, the session's last", .{action}),
+                });
+            }
+
+            /// The runtime's recorder: each message it receives goes into the history, under the
+            /// lock, which the core thread holds already in the event callback.
+            fn heard(ptr: *anyopaque, input: Rt.Input) void {
+                const s: *Session = @ptrCast(@alignCast(ptr));
+                const holding = s.holding;
+                if (!holding) s.lock();
+                defer if (!holding) s.unlock();
+                if (s.over) return;
+                s.record(.{ .message = .{ .input = input } }) catch s.stop("the simulator ran out of memory");
+            }
+
+            fn led(_: *anyopaque, _: Rt.Led) void {}
+
+            // ---- on the threads of the executors ----
+
+            /// The executor of every effect: the world's `execute`, under the lock, or the
+            /// failure the session decided for the effect.
+            fn runJob(p: *anyopaque, job: *Host.Job) Outcome {
+                const s: *Session = @ptrCast(@alignCast(p));
+                s.lock();
+                defer s.unlock();
+                return s.runLocked(job) catch {
+                    s.stop("the simulator ran out of memory");
+                    return .{ .failure = .{ .name = .Internal, .cause = "the simulator ran out of memory" } };
+                };
+            }
+
+            fn runLocked(s: *Session, job: *Host.Job) Allocator.Error!Outcome {
+                if (comptime !has_effects) unreachable;
+                if (s.over) return .{ .failure = .{ .name = .Internal, .cause = "the session ended" } };
+                const gpa = s.sim.gpa;
+                const key: Key = .{ .id = job.id, .step = job.step };
+                try s.ran.put(gpa, key, {});
+                if (s.decided.fetchRemove(key)) |decided| return .{ .failure = typed.clone(job.arena, decided.value) };
+                const outcome = executeHosted(s.sim.world, job.arena, job.id, job.step, job.payload, job.subject);
+                try s.record(.{ .execute = .{
+                    .id = job.id,
+                    .step = job.step,
+                    .effect = job.payload,
+                    .subject = job.subject,
+                    .outcome = outcome,
+                } });
+                return outcome;
+            }
+
+            /// An executor of the host's is told to stop: it goes on to the end.
+            fn cancelJob(_: *anyopaque, _: *Host.Job) void {}
+
+            const executor_vtable: Host.Executor.VTable = .{ .run = runJob, .cancel = cancelJob };
+        };
+
+        /// The world's `execute` of the effect `effect` at `step` of the call `id`, as an
+        /// executor runs it: with the effect's request and the call's subject, and the rest of
+        /// the call blank. An error is the error `Internal`.
+        fn executeHosted(
+            world: World,
+            arena: Allocator,
+            id: u64,
+            step: u32,
+            effect: M.Request,
+            subject: ?M.Subject,
+        ) Outcome {
+            if (comptime !has_effects) unreachable;
+            var call = typed.blank(Rt.OpCall);
+            call.id = id;
+            const request: Request = .{
+                .call = call,
+                .request = typed.blank(M.OpRequest),
+                .cancellable = false,
+                .subject = subject,
+                .effect = effect,
+                .step = step,
+            };
+            return world.vtable.execute(arena, world.ptr, &request) catch |e|
+                .{ .failure = .{ .name = .Internal, .cause = @errorName(e) } };
+        }
+
+        /// What a hosted session holds of the answer to a message of its own, `ev`, where no
+        /// other event came between: the answer `sent.expect` says.
+        fn judge(sim: *Simulator, sent: Sent, ev: Event) Err!void {
+            const reason = try whyRejected(sim.scratch.allocator(), ev);
+            const refused = ev == .rejected;
+            switch (sent.expect) {
+                .taken => if (reason) |why| return sim.violate("{s}: {s}", .{ sent.says, why }),
+                .started => if (refused) switch (ev.rejected.reason) {
+                    // A task that can't start now doesn't.
+                    .busy, .not_available, .already_running => {},
+                    else => return sim.violate("{s}: {s}", .{ sent.says, reason.? }),
+                },
+                .busy => if (!refused or ev.rejected.reason != .busy)
+                    return sim.violate("{s} was taken while a quit waited", .{sent.what}),
+                .stale, .payload, .unavailable => {
+                    const as_one = switch (sent.expect) {
+                        .stale => refused and ev.rejected.reason == .stale,
+                        .payload => refused and ev.rejected.reason == .wrong_payload,
+                        else => refused or (ev == .shown and sent.submits),
+                    };
+                    if (!as_one) return sim.violate("a {t} message was not rejected as one", .{sent.expect});
+                },
+                .any => {},
+            }
+        }
+
+        /// A random session through a host: a fresh core of `maker` (see `simulate`), and a
+        /// `Host` on `io` whose executor of every effect is the world's `execute`, on the host's
+        /// threads; the runs of the sources are the shell's. It chooses `budget` messages as
+        /// `simulate` does, among the actions of the last shown event, `quit` among them, on the
+        /// core thread in the event callback, where it reads the runtime and the app core, and
+        /// queues each with the host. Now and then it fails an effect no executor ran yet in
+        /// place of running it, and the executor of a call it cancels gives up. It ends at the
+        /// `finished` that follows a quit, its own once the budget is sent, and needs no clock: a
+        /// call that never ends hangs it. After each event it checks the generic invariants
+        /// that hold in any order and the world's `check`, and the answer to a message of its
+        /// own where no other event came between. Each hook of the world runs under one lock,
+        /// one at a time. Returns the violation, with the history that `replayHosted` replays
+        /// to it; the same seed may take another course.
+        pub fn simulateHosted(gpa: Allocator, io: std.Io, maker: anytype, seed: u64, budget: usize) !?HostedViolation {
+            var locked: Locked = .{ .parent = gpa, .io = io };
+            const a = locked.allocator();
+            const core = try maker.make(a);
+            defer core.destroy();
+            var sim: Simulator = .init(a, core.runtime, core.world, seed, .{});
+            defer sim.deinit();
+            var session: Session = .init(&sim, io, budget);
+            defer session.deinit();
+            sim.session = &session;
+            sim.hosted = true;
+            core.runtime.recorder = .{ .ptr = &session, .heard = Session.heard, .led = Session.led };
+
+            const world_seed = sim.random().int(u64);
+            try session.record(.{ .start = .{ .seed = seed, .world = world_seed } });
+            sim.world.vtable.begin(sim.world.ptr, world_seed) catch |e| {
+                switch (sim.hookFailed("begin", e)) {
+                    error.Violation => session.stop(sim.problem),
+                    error.OutOfMemory => return error.OutOfMemory,
+                }
+                return session.violation(gpa);
+            };
+
+            var routes: [effect_count]Host.Route = undefined;
+            for (&routes, 0..) |*route, i| route.* = .{
+                .effect = @fromBackingInt(@intCast(i)),
+                .executor = .{ .ptr = &session, .vtable = &Session.executor_vtable },
+            };
+            const host = try Host.create(a, io, core.runtime, .{
+                .routes = &routes,
+                .ctx = &session,
+                .onEvent = Session.onEvent,
+                .onRun = Session.onRun,
+            });
+            session.host = host;
+            _ = host.start();
+            session.ended.waitUncancelable(io);
+            host.destroy();
+            return session.violation(gpa);
+        }
+
+        /// Replays the history of a hosted session on a fresh core of `maker` (see `simulate`),
+        /// on the caller's thread: each message to the runtime and each hook of the world where
+        /// the session ran it, an `execute` with its effect's request and subject, and the
+        /// invariants checked where it checked them. The violation, if one holds, with the
+        /// history up to it: a violation's history replays to the same violation.
+        pub fn replayHosted(gpa: Allocator, maker: anytype, history: []const HistoryEntry) !?HostedViolation {
+            const core = try maker.make(gpa);
+            defer core.destroy();
+            var sim: Simulator = .init(gpa, core.runtime, core.world, 0, .{});
+            defer sim.deinit();
+            sim.hosted = true;
+            var again: Replay = .{ .sim = &sim, .last_arena = .init(gpa) };
+            defer again.last_arena.deinit();
+            for (history, 1..) |entry, n| again.run(entry) catch |e| switch (e) {
+                error.Violation => return try HostedViolation.of(gpa, again.seed, sim.problem, history[0..n]),
+                else => |other| return other,
+            };
+            return null;
+        }
+
+        /// The replay of the history of a hosted session.
+        const Replay = struct {
+            sim: *Simulator,
+            last_arena: ArenaAllocator,
+            /// What the last shown event showed.
+            last: ?*const Shown = null,
+            /// The seed of the session.
+            seed: u64 = 0,
+
+            fn run(r: *Replay, entry: HistoryEntry) Err!void {
+                const sim = r.sim;
+                const rt = sim.rt;
+                const world = sim.world;
+                _ = sim.scratch.reset(.retain_capacity);
+                const a = sim.scratch.allocator();
+                switch (entry) {
+                    .start => |s| {
+                        r.seed = s.seed;
+                        world.vtable.begin(world.ptr, s.world) catch |e| return sim.hookFailed("begin", e);
+                    },
+                    .message => |message| {
+                        const ev = apply(rt, message.input);
+                        _ = rt.takeStarted();
+                        _ = rt.takeSources();
+                        if (ev == .shown) {
+                            _ = r.last_arena.reset(.retain_capacity);
+                            const copy = try r.last_arena.allocator().create(Shown);
+                            copy.* = typed.clone(r.last_arena.allocator(), ev.shown.*);
+                            r.last = copy;
+                            try sim.remember(copy);
+                        }
+                        if (message.own) |own| if (!own.between) try judge(sim, own.sent, ev);
+                        if (ev == .failed) {
+                            const failed = ev.failed;
+                            return sim.violate("the machine failed: {t} — {s}", .{ failed.reason, failed.cause });
+                        }
+                        if (ev == .finished) {
+                            const left = rt.calls(a).len;
+                            if (left != 0)
+                                return sim.violate("the session finished, and the runtime holds {d} calls", .{left});
+                        }
+                    },
+                    .calls => world.vtable.calls(world.ptr, rt.calls(a)) catch |e| return sim.hookFailed("calls", e),
+                    .execute => |x| {
+                        if (comptime !has_effects) unreachable;
+                        var arena: ArenaAllocator = .init(sim.gpa);
+                        defer arena.deinit();
+                        const outcome = executeHosted(world, arena.allocator(), x.id, x.step, x.effect, x.subject);
+                        const otherwise = "replayed, the effect at step {d} of #{d} ended otherwise";
+                        if (!typed.eql(outcome, x.outcome)) return sim.violate(otherwise, .{ x.step, x.id });
+                    },
+                    .fail => |x| {
+                        const none = "replayed, no effect waits at step {d} of #{d} to fail";
+                        const request = waiting(sim, x.id, x.step) orelse return sim.violate(none, .{ x.step, x.id });
+                        const failed = world.vtable.fail(a, world.ptr, request, x.@"error") catch |e|
+                            return sim.hookFailed("fail", e);
+                        const failure = failed orelse
+                            return sim.violate("replayed, the world can't fail the effect at step {d} of #{d}", .{
+                                x.step,
+                                x.id,
+                            });
+                        try leftOf(sim, request, failure, x.seed);
+                    },
+                    .cancel => |x| {
+                        const request = waiting(sim, x.id, x.step) orelse
+                            return sim.violate("replayed, no effect waits at step {d} of #{d} to give up", .{
+                                x.step,
+                                x.id,
+                            });
+                        const cause = try a.print("{t} was cancelled", .{request.call.op});
+                        try leftOf(sim, request, .{ .name = .Cancelled, .cause = cause }, x.seed);
+                    },
+                    .change => |seed| {
+                        var prng: std.Random.DefaultPrng = .init(seed);
+                        _ = world.vtable.disturb(a, world.ptr, prng.random()) catch |e|
+                            return sim.hookFailed("disturb", e);
+                    },
+                    .post => |p| {
+                        const on = rt.runOf(p.run) orelse return sim.violate("replayed, the run #{d} is off", .{p.run});
+                        var prng: std.Random.DefaultPrng = .init(p.seed);
+                        _ = world.vtable.post(a, world.ptr, on, prng.random()) catch |e|
+                            return sim.hookFailed("post", e);
+                    },
+                    .check => |c| {
+                        sim.waits = !c.settled;
+                        try sim.check(r.last);
+                    },
+                }
+            }
+
+            /// Hands `input` to the runtime, through the function that received it.
+            fn apply(rt: *Rt, input: Rt.Input) Event {
+                return switch (input) {
+                    .start => rt.start(),
+                    .send => |s| rt.sendAny(s.action, s.payload, s.revision),
+                    .edit => |e| rt.edit(e.fields, e.revision),
+                    .resolve => |o| rt.resolve(o.id, o.step, o.outcome),
+                    .progress => |p| rt.progress(p.id, p.step, p.data),
+                    .cancel => |id| rt.cancel(id),
+                    .notify => |n| rt.notify(n),
+                    .start_task => |t| rt.startTask(t),
+                    .post => |p| rt.post(p.run, p.notification),
+                    .post_task => |p| rt.postTask(p.run, p.task),
+                    .end_run => |e| rt.endRun(e.run, e.@"error"),
+                    .refresh => rt.refresh(),
+                    .refuse => |o| rt.refuse(o),
+                };
+            }
+
+            /// The request of the call `id` while it waits for its effect at `step`.
+            fn waiting(sim: *Simulator, id: u64, step: u32) ?*const Request {
+                for (sim.rt.calls(sim.scratch.allocator())) |c| {
+                    const r = c.request;
+                    if (r.call.id == id and r.step == step and r.effect != null) return r;
+                }
+                return null;
+            }
+
+            fn leftOf(sim: *Simulator, request: *const Request, failure: OpError, seed: u64) Err!void {
+                var prng: std.Random.DefaultPrng = .init(seed);
+                const world = sim.world;
+                world.vtable.left(sim.scratch.allocator(), world.ptr, request, failure, prng.random()) catch |e|
+                    return sim.hookFailed("left", e);
+            }
+        };
 
         /// Why `ev` is a rejection, copied into `a`: the reason and the
         /// detail. Null if it is none.
