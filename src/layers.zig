@@ -40,6 +40,27 @@
 //! `std` by their path too (ADR 0129). A project names all the namespaces of
 //! a layer in one call, and the check raises the compiler's limit of branches
 //! its own work needs (ADR 0195).
+//!
+//! Zig shows a namespace's public declarations alone, so a module checks the
+//! files its root imports privately from a test inside it (ADR 0197): a file of
+//! the module, which the root imports from a `test` declaration, imports the
+//! module's files by path and gets the instances the module compiles. Its layer
+//! is one the module's layer names in `test_imports`, which a `test`
+//! declaration may import and no other code:
+//!
+//!     // app.zig, the root of the module
+//!     test {
+//!         _ = @import("app_types_test.zig");
+//!     }
+//!
+//!     // app_types_test.zig, in a layer of its own
+//!     const layers = @import("project_layers");
+//!     test "the types of the app core hold no IO" {
+//!         try layers.check.expectTypesKnowing(layers.rules.app, &layers.library, &.{
+//!             @import("app.zig"),
+//!             @import("app/steps.zig"),
+//!         });
+//!     }
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -106,6 +127,10 @@ pub fn Layering(comptime Layer: type) type {
             /// The layers whose files a file of this one may import, by path.
             /// A layer that isn't listed, its own too, may not be imported.
             imports: []const Layer,
+            /// The layers whose files a `test` declaration of this one may import besides,
+            /// anywhere in its body, such as the file of a module that checks the module's own
+            /// files by type (ADR 0197). An import anywhere else may not.
+            test_imports: []const Layer = &.{},
             /// The modules it may import by name, besides `std` and `builtin`.
             modules: []const []const u8 = &.{},
             io: Io,
@@ -519,7 +544,9 @@ pub fn Layering(comptime Layer: type) type {
                 .line = use.line,
                 .what = try std.fmt.allocPrint(arena, "{s} imports {s}, which has no layer", .{ file.path, target }),
             });
-            if (std.mem.indexOfScalar(Layer, rule.imports, imported.layer) == null) try out.append(arena, .{
+            const allowed = std.mem.indexOfScalar(Layer, rule.imports, imported.layer) != null or
+                (use.in_test and std.mem.indexOfScalar(Layer, rule.test_imports, imported.layer) != null);
+            if (!allowed) try out.append(arena, .{
                 .path = file.path,
                 .line = use.line,
                 .what = try std.fmt.allocPrint(arena, "{s} of the layer {t} imports {s} of the layer {t}", .{
@@ -693,10 +720,15 @@ fn resolve(arena: Allocator, from: []const u8, import: []const u8) Allocator.Err
     return std.mem.join(arena, "/", parts.items);
 }
 
-const Use = struct { text: []const u8, line: usize };
+const Use = struct {
+    text: []const u8,
+    line: usize,
+    /// Whether it is inside the body of a `test` declaration.
+    in_test: bool = false,
+};
 
 const Uses = struct {
-    /// What each `@import` names.
+    /// What each `@import` names, and whether a test imports it.
     imports: []const Use,
     /// The paths that begin at a module or a file.
     paths: []const Use,
@@ -729,11 +761,17 @@ fn scan(arena: Allocator, from: []const u8, source: [:0]const u8) Allocator.Erro
     var foreign: std.ArrayList(usize) = .empty;
     var aliases: std.ArrayList(Alias) = .empty;
     var paths: std.ArrayList(Use) = .empty;
+    // The index of the `}` that closes the body of the last `test` declaration the scan met: a
+    // token after its keyword and before this one is inside a test.
+    var test_end: usize = 0;
 
     var i: usize = 0;
     while (i < ts.len) : (i += 1) {
         const t = ts[i];
         switch (t.tag) {
+            .keyword_test => if (i >= test_end) {
+                test_end = testBodyEnd(ts, i) orelse test_end;
+            },
             .builtin => {
                 const name = text(source, t);
                 if (std.mem.eql(u8, name, "@cImport")) {
@@ -743,7 +781,11 @@ fn scan(arena: Allocator, from: []const u8, source: [:0]const u8) Allocator.Erro
                 {
                     const literal = text(source, ts[i + 2]);
                     const imported = literal[1 .. literal.len - 1];
-                    try imports.append(arena, .{ .text = imported, .line = line_of.at(t.loc.start) });
+                    try imports.append(arena, .{
+                        .text = imported,
+                        .line = line_of.at(t.loc.start),
+                        .in_test = i < test_end,
+                    });
                     const base = if (std.mem.endsWith(u8, imported, ".zig"))
                         try fileRoot(arena, try resolve(arena, from, imported))
                     else
@@ -796,6 +838,25 @@ fn scan(arena: Allocator, from: []const u8, source: [:0]const u8) Allocator.Erro
         .foreign = foreign.items,
         .aliases = aliases.items,
     };
+}
+
+/// The index of the `}` that closes the body of the `test` declaration whose keyword is at `i`,
+/// or null if no body follows the keyword and its name. A brace in a string or a comment is no
+/// token, so the count holds the braces of code alone.
+fn testBodyEnd(ts: []const Token, i: usize) ?usize {
+    var j = i + 1;
+    if (j < ts.len and (ts[j].tag == .string_literal or ts[j].tag == .identifier)) j += 1;
+    if (j >= ts.len or ts[j].tag != .l_brace) return null;
+    var depth: usize = 0;
+    while (j < ts.len) : (j += 1) switch (ts[j].tag) {
+        .l_brace => depth += 1,
+        .r_brace => {
+            depth -= 1;
+            if (depth == 0) return j;
+        },
+        else => {},
+    };
+    return null;
 }
 
 /// The path of the constant `name`, or null.
@@ -1014,6 +1075,42 @@ test "an import of a layer, a module or a file it may not breaks its layer" {
         "a.zig:1: a.zig imports the module other, which its layer pure may not",
         "a.zig:1: a.zig imports n.zig, which has no layer",
     });
+}
+
+test "a test may import a layer of test_imports at any depth of its body, and no other code may" {
+    const Tested = enum { app, checks };
+    const Tests = Layering(Tested);
+    const rules: std.enums.EnumFieldStruct(Tested, Tests.Rules, null) = .{
+        .app = .{ .imports = &.{.app}, .test_imports = &.{.checks}, .io = .none },
+        .checks = .{ .imports = &.{.app}, .io = .none },
+    };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const found = try Tests.violations(arena.allocator(), &.{
+        .of("app.zig", .app,
+            \\test {
+            \\    _ = @import("checks.zig");
+            \\}
+            \\test "named" { if (true) { const s = struct { const c = @import("checks.zig"); }; _ = s; } }
+            \\test named { _ = "}"; // }
+            \\    _ = @import("checks.zig");
+            \\}
+            \\const outside = @import("checks.zig");
+            \\comptime { _ = @import("checks.zig"); }
+            \\fn @"test"() void { _ = @import("checks.zig"); }
+            \\const named = struct {};
+        ),
+        .of("checks.zig", .checks, "const app = @import(\"app.zig\");"),
+    }, rules);
+    const expected = [_][]const u8{
+        "app.zig:8: app.zig of the layer app imports checks.zig of the layer checks",
+        "app.zig:9: app.zig of the layer app imports checks.zig of the layer checks",
+        "app.zig:10: app.zig of the layer app imports checks.zig of the layer checks",
+    };
+    try std.testing.expectEqual(expected.len, found.len);
+    for (expected, found) |e, f| {
+        try std.testing.expectEqualStrings(e, try std.fmt.allocPrint(arena.allocator(), "{f}", .{f}));
+    }
 }
 
 test "threads do no file IO, only a layer that may reads the process, and a refused path is refused" {

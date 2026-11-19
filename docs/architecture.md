@@ -264,9 +264,13 @@ An app with several windows creates a core for each.
     ([ADR 0128](../../docs/adr/0128-a-folder-of-one-layer-is-read-when-the-check-runs.md));
     the build copies `src/` beside the test and gives it the copy's path. `expectTypes` on all
     the namespaces of each layer in one call, with the same rules, or `expectTypesKnowing` with
-    the modules whose types it knows by path; a namespace a root imports privately through the
-    copy of its file
+    the modules whose types it knows by path
     ([ADR 0129](../../docs/adr/0129-the-check-by-type-knows-the-modules-a-project-names.md)).
+    A module checks the files its root imports privately from a test inside it: a file of the
+    module, which the root imports from a `test` declaration, imports them by path and gets the
+    instances the module compiles. The file is of a layer of its own, which the module's layer
+    names in `Rules.test_imports`: a `test` declaration may import it, and no other code
+    ([ADR 0197](../../docs/adr/0197-a-module-checks-its-private-files-by-type-from-a-test-inside-it.md)).
     The check by type keeps the types it has seen in a table and what is left to look at on a
     stack of its own, so its work grows with the types and places it reaches, and a chain of
     types as long as a project makes is no deeper for the compiler; it raises the compiler's
