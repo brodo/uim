@@ -26,7 +26,8 @@ The API of each part is described at the top of its file and on its declarations
   (`M.conditions.reasonsIn`), the projections of the model that take a param, with the type of
   each one's argument and answer (`M.Projection`, `M.ArgumentOf(p)`, `M.AnswerOf(p)`), and the
   argument the params of a view hold (`M.conditions.argumentOf`), the request of a source
-  (`M.SourceRequestOf(source)`) and the source of a kind or a task
+  (`M.SourceRequestOf(source)`), what the app core gives for a source of one run or of many
+  (`M.SourceRequestsOf(source)`) and the source of a kind or a task
   (`M.sourceOfKind(kind)`, `M.sourceOfTask(task)`), the machine's texts (`M.texts`) and its
   digest (`M.digest`)
 - `src/digest.zig`: The digest of a compiled machine, a hash of its names, types and tables made
@@ -39,7 +40,8 @@ The API of each part is described at the top of its file and on its declarations
 - `src/runtime.zig`: `Runtime(M)`, which runs each operation as a call of steps the app core
   orders, one effect at a time, each with what it keeps between its steps, each effect with its
   number in the call, which a result, a failure and a progress report name, refusing one of a
-  step the call has left as `stale`, the calls of one
+  step the call has left as `stale`, and failing with `Internal` a call that asks for an effect
+  after one that ends its call (`ends_call`), the calls of one
   subject one after the other, the runs of the sources, turned on and off after each message by
   their condition and the requests the app core gives (`takeSources`), whose messages name
   their run, and

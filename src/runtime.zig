@@ -747,10 +747,11 @@ pub fn Runtime(comptime M: type) type {
             ///   app core holds them, with an error and a hint per field and the fields that are
             ///   quiet, not valid with nothing to show yet. It may be left out if the machine has
             ///   no forms.
-            /// - `sources(arena, comptime source) []const M.SourceRequestOf(source)`: the requests
-            ///   of a source whose condition holds, asked after each message for a source with a
-            ///   type of request: each is a run of it. A request given twice is one run. It may be
-            ///   left out if no source has a type of request.
+            /// - `sources(arena, comptime source) M.SourceRequestsOf(source)`: the requests of a
+            ///   source whose condition holds, asked after each message for a source with a type
+            ///   of request: each is a run of it. A source of one run answers `?R`, a request or
+            ///   none, and one of many `[]const R`, where a request given twice is one run. It may
+            ///   be left out if no source has a type of request.
             /// - `whyNot(arena, comptime condition, reason: M.ReasonOf(condition), action: M.Action)
             ///   []const u8`: the reason an action of the top view is withheld for, in the app's
             ///   words for that action, asked once for each entry of `withheld` when a `shown`
@@ -979,7 +980,13 @@ pub fn Runtime(comptime M: type) type {
                                 const name = @tagName(s);
                                 if (comptime M.SourceRequestOf(s) == void or !@hasDecl(T, "sources"))
                                     return &.{@unionInit(M.SourceRequest, name, {})};
-                                const given: []const M.SourceRequestOf(s) = reader(p).sources(a, s);
+                                // A source of one run answers a request or none, one of many a list.
+                                const R = M.SourceRequestOf(s);
+                                const answered: M.SourceRequestsOf(s) = reader(p).sources(a, s);
+                                const given: []const R = switch (comptime runsOf(s)) {
+                                    .one => if (answered) |one| must(a.dupe(R, &.{one})) else &.{},
+                                    .many => answered,
+                                };
                                 const out = must(a.alloc(M.SourceRequest, given.len));
                                 for (out, given) |*item, from| item.* = @unionInit(M.SourceRequest, name, from);
                                 return out;
@@ -2290,13 +2297,23 @@ pub fn Runtime(comptime M: type) type {
 
         /// Hands `box`'s `step` the effect that ended, null for its first
         /// step. An effect it asks for is copied into the call, which then
-        /// waits for it: the driver takes it with `takeStarted`.
+        /// waits for it: the driver takes it with `takeStarted`. After an
+        /// effect that ends its call, one it asks for is not: the call fails
+        /// with `Internal`.
         fn advance(rt: *Self, box: *Box, last: ?Ending) Went {
             const a = rt.scratch.allocator();
             const asked = rt.app.vtable.step(a, rt.app.ptr, box, last);
             rt.changed();
             switch (asked) {
                 .effect => |request_of| {
+                    if (last) |before| if (endsCall(before.effect)) {
+                        const cause = print(a, "{t} asked for {t} after {t}, which ends its call", .{
+                            box.request.call.op,
+                            std.meta.activeTag(request_of),
+                            before.effect,
+                        });
+                        return .{ .fail = .{ .name = .Internal, .cause = cause } };
+                    };
                     // The request may point into the effect that ended, which the step arena holds.
                     const copy = typed.clone(a, request_of);
                     _ = box.step_arena.reset(.retain_capacity);
@@ -3091,6 +3108,15 @@ pub fn Runtime(comptime M: type) type {
         fn taskDef(task: M.Task) *const m.Task {
             if (comptime tables.tasks.len == 0) unreachable;
             return &tables.tasks[indexOf(task)];
+        }
+
+        fn endsCall(effect: M.Effect) bool {
+            if (comptime tables.effects.len == 0) unreachable;
+            return tables.effects[indexOf(effect)].ends_call;
+        }
+
+        fn runsOf(comptime source: M.Source) m.Runs {
+            return tables.sources[indexOf(source)].runs;
         }
     };
 }

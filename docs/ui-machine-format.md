@@ -571,6 +571,15 @@ last step.
 - `result`: The type of a successful result
 - `progress`: The type of the data a progress report of it carries. Without it a report
   carries none
+- `ends_call`: `true` means it ends every call that asks for it: after it ended, with a result
+  or an error, `Cancelled` among them, `step` answers `done` or an error. Where `step` asks for
+  an effect after it, the runtime asks for none and fails the call with `Internal`, as if `step`
+  had answered so. `false` by default
+  ([ADR 0204](../../docs/adr/0204-a-source-says-how-many-runs-it-has-and-an-effect-whether-it-ends-its-call.md)),
+  such as an effect that saves what a call made, after which nothing is left to do:
+  `.{ .name = .@"Notebook.Save", .request = Notebook, .ends_call = true }`. A report for a step
+  of such an effect is never late for a call at a later step, so an exploration has no point of
+  it (`stale`)
 
 The app core builds a request and reads the outcome of each effect in hooks that are called
 for one operation with its types (section 10): `step` is handed a union of the effects the
@@ -949,6 +958,7 @@ name is a lowerCamel dotted name, like an action's.
 ```zig
 .sources = &.{
     .{ .name = .@"Notebook.Watch", .posts = &.{.changed}, .when = .notebookOpen, .request = Notebook },
+    .{ .name = .@"Mail.Watch", .posts = &.{.arrived}, .when = .signedIn, .request = Mailbox, .runs = .many },
     .{ .name = .@"Sync.Due", .starts = &.{.AutoSync}, .when = .signedIn, .request = uim.Every },
     .{ .name = .@"App.Active", .posts = &.{.appActivated} },
 },
@@ -956,18 +966,24 @@ name is a lowerCamel dotted name, like an action's.
 
 Some messages come from outside without being asked for: a file changed, a minute passed, a
 task is due. The machine names where each comes from: a **source**, with the kinds of
-notification it posts, the tasks it starts, an optional condition `when` and an optional type
-of request
-([ADR 0156](../../docs/adr/0156-the-machine-names-its-sources-and-the-host-runs-them.md)).
+notification it posts, the tasks it starts, an optional condition `when`, an optional type
+of request, and how many runs it has, `runs`
+([ADR 0156](../../docs/adr/0156-the-machine-names-its-sources-and-the-host-runs-them.md),
+[ADR 0204](../../docs/adr/0204-a-source-says-how-many-runs-it-has-and-an-effect-whether-it-ends-its-call.md)).
 
 - **A source is on once per request.** After each message the runtime reads each source's
   condition, which reads the live state and the top view as a task's does, and, while it holds,
-  the source's requests from the app core's hook `sources(source)`, a list. Each request is a
-  **run** of the source, with an id of its own: a request that is new is turned on, one that is
-  gone is turned off, one given again runs on, and every run of the source is turned off when
-  the condition stops holding. Requests are compared by their values, and one given twice is
-  one run. A source without a type of request is on once while its condition holds, and needs
-  no hook. Every run is off while no view is open, and after the session ended.
+  the source's requests from the app core's hook `sources(source)`, which answers
+  `M.SourceRequestsOf(source)`. Each request is a **run** of the source, with an id of its own:
+  a request that is new is turned on, one that is gone is turned off, one given again runs on,
+  and every run of the source is turned off when the condition stops holding. Requests are
+  compared by their values, and one given twice is one run. Every run is off while no view is
+  open, and after the session ended.
+- **A source has one run or many.** `runs` is `.one` by default: the hook answers `?R`, where
+  `R` is the source's type of request, a request or none, so the source is on at most once by
+  the type of its hook. A source of `.many` runs, such as one that watches each mailbox of a
+  list, answers `[]const R`, and is on once per request. A source without a type of request is
+  on once while its condition holds, and needs no hook; `.many` on one is refused (section 9).
 - **The driver hears of each run** turned on and off (`take_sources()`), as it takes the effects
   a message asked for, and runs it from on to off (architecture.md, section 6.4).
 - **A message of a source names its run.** What a run posts, `post(run, kind, data)`, reaches
@@ -1000,8 +1016,8 @@ of request
   .notifications = &.{.{ .name = .tick, .type = uim.Instant }},
   .sources = &.{.{ .name = .Clock, .posts = &.{.tick}, .when = .signedIn, .request = uim.Every }},
 
-  pub fn sources(app: *const App, _: Allocator, comptime source: M.Source) []const uim.Every {
-      return &.{uim.Every.minutes(1).atOnce()};
+  pub fn sources(app: *const App, _: Allocator, comptime source: M.Source) ?uim.Every {
+      return uim.Every.minutes(1).atOnce();
   }
   pub fn onExternal(app: *App, comptime kind: M.NotificationKind, data: M.NotificationOf(kind)) void {
       switch (kind) {
@@ -1152,7 +1168,8 @@ such as `views.Home.actions.open: reaches Item without its required params: id`:
 - A source is defined twice; it posts a kind `notifications` doesn't declare or starts a task
   the machine doesn't have, or one twice; two sources post one kind, or start one task
   (section 7.3), such as `sources.Other.posts.tick: the source Clock posts it too; a kind comes
-  from one source`. Its condition reads a param or the params.
+  from one source`. Its condition reads a param or the params. It has `.many` runs and no type
+  of request.
 - A view, a route or an operation is defined twice, or a task has the name of one of them; an
   action is defined twice in one view.
 - An action of one name takes different payload types in two places, or a payload in one and
@@ -1491,8 +1508,9 @@ The hooks:
 - `on_open(view, params)`
 - `on_close(view, params)`
 - `on_external(kind, data)`: a notification, with `notify` or from a run
-- `sources(source)`: the requests of a source whose condition holds, as a list, each a run
-  (section 7.3); asked after each message for a source with a type of request
+- `sources(source)`: the requests of a source whose condition holds, each a run (section 7.3):
+  one or none for a source of one run, a list for one of many; asked after each message for a
+  source with a type of request
 - `on_source_ended(source, request, error)`: a run ended by itself
 - `on_progress(op, call, data)`
 - `doing(op, call)`: a text

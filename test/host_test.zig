@@ -33,12 +33,12 @@ const Core = struct {
     }
 
     /// An interval while one is wanted, and a run per folder.
-    pub fn sources(c: *const Core, a: Allocator, comptime source: g.Source) []const g.SourceRequestOf(source) {
+    pub fn sources(c: *const Core, _: Allocator, comptime source: g.Source) g.SourceRequestsOf(source) {
         return switch (source) {
             .Ticking, .Pulse => {
                 const ms = if (source == .Ticking) c.wanted.tick else c.wanted.pulse;
-                if (ms == 0) return &.{};
-                return must(a.dupe(uim.Every, &.{.{ .milliseconds = ms }}));
+                if (ms == 0) return null;
+                return .{ .milliseconds = ms };
             },
             .Folder => c.wanted.folders,
             .Shell => unreachable, // without a type of request

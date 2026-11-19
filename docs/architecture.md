@@ -157,9 +157,12 @@ from a **source** the machine names, with the kinds it posts and the tasks it st
 [ADR 0156](../../docs/adr/0156-the-machine-names-its-sources-and-the-host-runs-them.md)).
 After each message, and as part of it, the runtime reads each source's condition and the
 requests the app core gives for it (`App.sources`): a source is on once per request, each a
-**run** with an id. It tells its driver of each run it turned on and off (`take_sources`), as
-it hands out the effects a message asked for, and the driver runs it from on to off. A run
-posts with its id, `post(run, kind, data)` and `post_task(run, task)`: the runtime refuses a
+**run** with an id. A source with a type of request has one run, `runs = .one`, the default,
+and the hook answers a request or none for it, or many, `.many`, and the hook answers a list
+([ADR 0204](../../docs/adr/0204-a-source-says-how-many-runs-it-has-and-an-effect-whether-it-ends-its-call.md)).
+It tells its driver of each run it turned on and off (`take_sources`), as it hands out the
+effects a message asked for, and the driver runs it from on to off. A run posts with its id,
+`post(run, kind, data)` and `post_task(run, task)`: the runtime refuses a
 message of a run that is off, and one of a kind or a task its source doesn't name. A kind no
 source posts comes with `notify(kind, data)`. The machine declares each kind and the type of
 its data; over the C ABI any other kind, and data that can't be read, is refused. The app core
@@ -515,13 +518,16 @@ from where earlier sessions reached something new, and says what no session reac
   [ADR 0077](../../docs/adr/0077-a-condition-names-the-variables-it-reads.md)), a case of a
   route or its `otherwise` was taken, an effect was asked for or ended with a result or an
   error, a report for a step that asked for an effect came after its call left that step and
-  was refused as stale (`stale`), a call of an operation
+  was refused as stale (`stale`; an effect that ends every call that asks for it, `ends_call`,
+  has no such point, as no call leaves its step for a later one,
+  [ADR 0204](../../docs/adr/0204-a-source-says-how-many-runs-it-has-and-an-effect-whether-it-ends-its-call.md)),
+  a call of an operation
   ended, an operation took one of its error routes or one of the machine's, a task was started,
   a notification of a kind was sent, the world changed from outside and notified nothing
   (`changed`, one for the machine), a form was valid while its view was the top one: that is
   where an action that needs a valid form is available. A run of a source was turned on, one
-  was turned off, and a source with a type of request had two runs on at once; a source without
-  one is on at most once, and has no such point. The kinds a source posts and the tasks it
+  was turned off, and a source of many runs had two runs on at once; any other source is on at
+  most once, and has no such point. The kinds a source posts and the tasks it
   starts are points as every kind and task are. A quit was reached while calls ran, and waited
   for them (`quitting`, one for a machine where an action quits and effects are asked for). A
   task that runs once more was started while a
@@ -1636,6 +1642,10 @@ It says what the machine does while its call runs, whatever steps the call takes
   `M.requestOf(op, step)` is a `M.StepOf(op)` as the `M.Request` of one of all effects, and
   copies nothing the step points to. Words common to every operation read them without a switch
   over the effects of one.
+- **An effect that ends its call.** An effect with `ends_call` is the last step of every call
+  that asks for it: after it, `step` answers `done` or `fail`, and an effect it asks for is not
+  asked for, the call failing with `Internal`, which the simulator reports as any `Internal`
+  ([ADR 0204](../../docs/adr/0204-a-source-says-how-many-runs-it-has-and-an-effect-whether-it-ends-its-call.md)).
 - **From outside the core** a value arrives as a case of a union: a shell's `resolve`, a
   driver's `progress`. A result of another effect than the one in flight becomes the error
   `Internal`, which `step` is handed; progress data of another effect is `rejected`.

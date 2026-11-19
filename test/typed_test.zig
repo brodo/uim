@@ -763,10 +763,10 @@ const Core = struct {
     }
 
     /// One folder, and an interval of a minute: the shell runs both.
-    pub fn sources(_: *const Core, _: Allocator, comptime source: g.Source) []const g.SourceRequestOf(source) {
+    pub fn sources(_: *const Core, _: Allocator, comptime source: g.Source) g.SourceRequestsOf(source) {
         return switch (source) {
-            .Watch => &.{.{ .path = "a" }},
-            .Tick => &.{.{ .milliseconds = 60_000 }},
+            .Watch => .{ .path = "a" },
+            .Tick => .{ .milliseconds = 60_000 },
         };
     }
 

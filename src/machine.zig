@@ -3,7 +3,8 @@
 //! from a machine as its author writes it (def.zig), with the enums that name
 //! its views, routes, operations, actions, forms, tasks and sources.
 //!
-//! The tables hold kinds, targets, modes and error routes, and are complete
+//! The tables hold kinds, targets, modes and error routes, which effects end
+//! their call and how many runs each source has, and are complete
 //! at compile time: nothing is built from them when a runtime is created. The
 //! types of the values, the conditions and the names of the actions, forms,
 //! payloads, lists, errors and notification kinds are in the compiled
@@ -22,6 +23,8 @@ pub const Tables = struct {
     views: []const View,
     routes: []const Route,
     operations: []const Operation,
+    /// The effects, in the order of the `Effect` enum.
+    effects: []const Effect,
     tasks: []const Task,
     sources: []const Source,
     /// Actions offered by every view with `global = true`.
@@ -105,6 +108,12 @@ pub const Operation = struct {
     reads: bool = false,
 };
 
+pub const Effect = struct {
+    name: []const u8,
+    /// It ends every call that asks for it: `step` asks for no effect after it.
+    ends_call: bool = false,
+};
+
 pub const Task = struct {
     name: []const u8,
     operation: Index,
@@ -128,6 +137,16 @@ pub const Source = struct {
     starts: []const Index = &.{},
     /// It has a type of request: it is on once per request the app core gives.
     requested: bool = false,
+    /// How many runs of it are on at once: at most one, or one per request.
+    runs: Runs = .one,
+};
+
+/// How many runs a source with a type of request has at once.
+pub const Runs = enum {
+    /// At most one: the app core's `sources` hook gives one request or none.
+    one,
+    /// One per request: the hook gives a list.
+    many,
 };
 
 pub const ErrorRoute = struct {

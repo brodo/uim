@@ -5,7 +5,8 @@
 //! - `State`, and the enums `View`, `Route`, `Operation`, `Effect`, `Task`,
 //!   `Source`, `Action`, `Form`, `NotificationKind` and `List`, whose values
 //!   are the indices of the tables
-//! - `SourceRequest`, the request of a run of each source, and
+//! - `SourceRequest`, the request of a run of each source,
+//!   `SourceRequestsOf(source)`, what the app core's `sources` gives for one, and
 //!   `sourceOfKind` and `sourceOfTask`, the source whose runs post a kind or
 //!   start a task
 //! - `Context`, with a `?T` field for every param and payload field name
@@ -328,6 +329,15 @@ pub fn Compiled(comptime d: def.Machine) type {
         }
         pub fn SourceRequestOf(comptime source: Source) type {
             return @FieldType(SourceRequest, @tagName(source));
+        }
+        /// What the app core's `sources` hook answers for `source`, whose type of request is
+        /// `R`: `?R` for a source of one run, `[]const R` for one of many.
+        pub fn SourceRequestsOf(comptime source: Source) type {
+            const R = SourceRequestOf(source);
+            return switch (d.sources[@backingInt(source)].runs) {
+                .one => ?R,
+                .many => []const R,
+            };
         }
 
         /// The source whose runs post the kind `kind`, null for a kind that
@@ -1418,15 +1428,19 @@ pub fn Compiled(comptime d: def.Machine) type {
                     @compileError("tasks." ++ @tagName(t.name) ++ ": \"" ++ @tagName(t.op) ++ "\" is not an operation"),
                 .while_running = t.while_running,
             };
+            var effects: [d.effects.len]m.Effect = undefined;
+            for (&effects, d.effects) |*out, e| out.* = .{ .name = @tagName(e.name), .ends_call = e.ends_call };
             var sources: [d.sources.len]m.Source = undefined;
             for (&sources, d.sources) |*out, s| out.* = .{
                 .name = @tagName(s.name),
                 .posts = indicesOf(namesOf(d.notifications), s.posts),
                 .starts = indicesOf(namesOf(d.tasks), s.starts),
                 .requested = s.request != null,
+                .runs = s.runs,
             };
             const done_routes = routes;
             const done_operations = operations;
+            const done_effects = effects;
             const done_tasks = tasks;
             const done_sources = sources;
             // What a view accepts is found on the tables without it.
@@ -1437,6 +1451,7 @@ pub fn Compiled(comptime d: def.Machine) type {
                 .views = &base_views,
                 .routes = &done_routes,
                 .operations = &done_operations,
+                .effects = &done_effects,
                 .tasks = &done_tasks,
                 .sources = &done_sources,
                 .global = actionsOf(d.global, "global"),

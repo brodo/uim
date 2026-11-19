@@ -69,7 +69,7 @@ pub const busy = struct {
         .error_data = &.{.{ .name = .@"E.Slow", .type = Why }},
         .notifications = &.{ .{ .name = .watcher, .type = Watched }, .{ .name = .seen, .type = At } },
         .sources = &.{
-            .{ .name = .Lines, .posts = &.{.seen}, .request = At },
+            .{ .name = .Lines, .posts = &.{.seen}, .request = At, .runs = .many },
             .{ .name = .Beat, .starts = &.{.Pulse}, .when = .isOk, .request = uim.Every },
         },
         .forms = &.{.{ .name = .F, .type = FFields }},

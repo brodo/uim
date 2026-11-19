@@ -19,7 +19,8 @@
 //!    `requires` leads to a view, what a call keeps is a struct whose every
 //!    field has a default, an operation lists only effects the machine has,
 //!    some operation lists every effect, and a source posts kinds the machine
-//!    declares and starts tasks it has, none of them another source's too.
+//!    declares and starts tasks it has, none of them another source's too,
+//!    and has many runs only with a type of request.
 //! 2. Every view, route and operation can be reached from `start` or a task.
 //! 3. A detached operation doesn't continue with a blocking or detached one,
 //!    and its error routes don't close a view.
@@ -484,8 +485,9 @@ fn Checker(comptime compiled: Types) type {
         }
 
         /// A source is defined once, its condition reads only what a source
-        /// has, it posts kinds the machine declares and starts tasks it has,
-        /// each once, and no kind or task is another source's too.
+        /// has, it has many runs only with a type of request, it posts kinds
+        /// the machine declares and starts tasks it has, each once, and no
+        /// kind or task is another source's too.
         fn sources(comptime c: Self) ?[]const u8 {
             const d = c.d;
             var names: []const []const u8 = &.{};
@@ -500,6 +502,11 @@ fn Checker(comptime compiled: Types) type {
                 if (contains(names, name)) return say(at, "the name is already defined", .{});
                 names = names ++ .{name};
                 if (c.condition(at, s.when, .source, null)) |p| return p;
+                if (s.runs == .many and s.request == null) return say(
+                    at,
+                    "it has many runs, but no type of request: set \"request\", or leave out \"runs\"",
+                    .{},
+                );
                 for (s.posts) |kind| {
                     const here = at ++ ".posts." ++ @tagName(kind);
                     if (!contains(namesOf(d.notifications), @tagName(kind)))

@@ -25,6 +25,7 @@ pub const Name = @TypeOf(.name);
 pub const Kind = tables.Kind;
 pub const Mode = tables.Mode;
 pub const WhileRunning = tables.WhileRunning;
+pub const Runs = tables.Runs;
 
 pub const Machine = struct {
     /// Where the machine starts.
@@ -333,6 +334,9 @@ pub const Effect = struct {
     result: ?type = null,
     /// The type of the data a progress report carries.
     progress: ?type = null,
+    /// It ends every call that asks for it: after it, `step` answers `done` or an error, and
+    /// the runtime fails a call whose `step` asks for an effect with `Internal`.
+    ends_call: bool = false,
 };
 
 pub const ErrorRoute = struct {
@@ -353,8 +357,9 @@ pub const Task = struct {
 
 /// Where messages come from that arrive without being asked for, such as a
 /// watched folder or an interval. A source is on once per request while its
-/// condition holds: each request is a run of it, which posts the kinds and
-/// starts the tasks the source names, and nothing else.
+/// condition holds, at most once where it has one run: each request is a run
+/// of it, which posts the kinds and starts the tasks the source names, and
+/// nothing else.
 pub const Source = struct {
     name: Name,
     /// The kinds of notification its runs post: names of `notifications`.
@@ -366,9 +371,12 @@ pub const Source = struct {
     /// reads the live state and the top view.
     when: ?Name = null,
     /// The type of what a run of it is asked to do: the app core's `sources`
-    /// hook gives a list of them, and each is a run. Without it, the source
-    /// is on once while its condition holds.
+    /// hook gives them, and each is a run. Without it, the source is on once
+    /// while its condition holds.
     request: ?type = null,
+    /// How many runs it has at once, for a source with a type of request: the
+    /// `sources` hook answers `?R` for `.one`, `[]const R` for `.many`.
+    runs: Runs = .one,
 };
 
 /// An interval, the request of a source that `uim.host.every` runs: each

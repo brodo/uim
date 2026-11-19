@@ -74,7 +74,7 @@ pub const machine: uim.Machine = .{
     .sources = &.{
         .{ .name = .Ticking, .starts = &.{.Tick}, .request = uim.Every },
         .{ .name = .Pulse, .posts = &.{.pulse}, .request = uim.Every },
-        .{ .name = .Folder, .posts = &.{.changed}, .request = Subject },
+        .{ .name = .Folder, .posts = &.{.changed}, .request = Subject, .runs = .many },
         .{ .name = .Shell, .posts = &.{.seen}, .when = .shellWanted },
     },
     .forms = &.{.{ .name = .Rename, .type = Nothing }},

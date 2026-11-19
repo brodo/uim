@@ -45,11 +45,11 @@
 //! (`explore`) counts the machine's points (`Point`, `points`): a view
 //! shown, an action a view accepts sent there, where its condition can hold
 //! (`M.conditions.canHold`), a case of a route or its
-//! `otherwise` taken, an effect asked for, ended either way and reported for
-//! after its call left its step, a call of an
+//! `otherwise` taken, an effect asked for, ended either way and, but one that
+//! ends its call, reported for after its call left its step, a call of an
 //! operation ended, an error route taken, a task started, a notification
 //! sent, a change from outside that notified nothing, a form valid, a run of a
-//! source turned on and off, a source with a type of request on twice, a task
+//! source turned on and off, a source of many runs on twice, a task
 //! that runs once more started while it ran and run once more, and an
 //! action of a view withheld for a reason its condition can give there. The
 //! runtime's `probe` tells it the routes, the error routes, the calls that
@@ -308,7 +308,8 @@ pub fn Simulation(comptime M: type) type {
             failed: M.Effect,
             /// A result, a failure or progress was reported for a step that
             /// asked for the effect, after its call had left it for a later
-            /// step, and the runtime refused it as stale.
+            /// step, and the runtime refused it as stale. An effect that ends its call has no
+            /// such point: no call leaves its step for a later one.
             stale: M.Effect,
             /// A call of the operation ended without an error.
             ended: M.Operation,
@@ -328,8 +329,8 @@ pub fn Simulation(comptime M: type) type {
             source_on: M.Source,
             /// A run of the source was turned off.
             source_off: M.Source,
-            /// Two runs of the source were on at once. A source without a
-            /// type of request has no such point: it is on at most once.
+            /// Two runs of the source were on at once. Only a source of many
+            /// runs has such a point: any other is on at most once.
             source_twice: M.Source,
             /// The task, which runs once more, was started while a call of it ran. A task whose
             /// start is refused while it runs has no such point, nor the next.
@@ -421,12 +422,13 @@ pub fn Simulation(comptime M: type) type {
             len: usize,
         };
 
-        /// The sources that can be on twice at once, those with a type of
-        /// request: the place of each among them, null for one without.
+        /// The sources that can be on twice at once, those of many runs: the
+        /// place of each among them, null for one of one run or without a
+        /// type of request.
         const twice_places: [tables.sources.len]?usize = blk: {
             var out: [tables.sources.len]?usize = @splat(null);
             var n: usize = 0;
-            for (tables.sources, &out) |s, *place| if (s.requested) {
+            for (tables.sources, &out) |s, *place| if (canBeTwice(s)) {
                 place.* = n;
                 n += 1;
             };
@@ -434,7 +436,28 @@ pub fn Simulation(comptime M: type) type {
         };
         const twice_count = blk: {
             var n: usize = 0;
-            for (tables.sources) |s| n += @intFromBool(s.requested);
+            for (tables.sources) |s| n += @intFromBool(canBeTwice(s));
+            break :blk n;
+        };
+
+        fn canBeTwice(comptime s: m.Source) bool {
+            return s.requested and s.runs == .many;
+        }
+
+        /// The effects a report can be late for while their call is at a later step, those
+        /// that don't end their call: the place of each among them, null for one that does.
+        const stale_places: [tables.effects.len]?usize = blk: {
+            var out: [tables.effects.len]?usize = @splat(null);
+            var n: usize = 0;
+            for (tables.effects, &out) |e, *place| if (!e.ends_call) {
+                place.* = n;
+                n += 1;
+            };
+            break :blk out;
+        };
+        const stale_count = blk: {
+            var n: usize = 0;
+            for (tables.effects) |e| n += @intFromBool(!e.ends_call);
             break :blk n;
         };
 
@@ -528,7 +551,7 @@ pub fn Simulation(comptime M: type) type {
             l.failed = at;
             at += effect_count;
             l.stale = at;
-            at += effect_count;
+            at += stale_count;
             l.ended = at;
             at += tables.operations.len;
             for (op_routed, 0..) |routed, i| {
@@ -568,12 +591,12 @@ pub fn Simulation(comptime M: type) type {
         /// Every point of the machine, built at compile time from its tables:
         /// the views, the actions each accepts whose condition can hold there
         /// (`offered`), the cases and the `otherwise` of each route, each
-        /// effect asked for, ended either way and reported for after its call
-        /// left its step, each operation ended and
+        /// effect asked for and ended either way, each that doesn't end its
+        /// call reported for after its call left its step, each operation ended and
         /// each error route it can take, each of the machine's error routes,
         /// the tasks, the kinds of notification, a change from outside that
         /// notified nothing, each form valid, each source turned on and off,
-        /// each with a type of request on twice, and each task that runs once
+        /// each of many runs on twice, and each task that runs once
         /// more started while it ran and run once more.
         pub const points: [layout.len]Point = blk: {
             @setEvalBranchQuota(1_000_000);
@@ -596,7 +619,7 @@ pub fn Simulation(comptime M: type) type {
                 out[layout.asked + i] = .{ .asked = effect };
                 out[layout.result + i] = .{ .result = effect };
                 out[layout.failed + i] = .{ .failed = effect };
-                out[layout.stale + i] = .{ .stale = effect };
+                if (stale_places[i]) |k| out[layout.stale + k] = .{ .stale = effect };
             }
             for (op_routed, 0..) |routed, i| {
                 const op: M.Operation = @fromBackingInt(i);
@@ -829,7 +852,10 @@ pub fn Simulation(comptime M: type) type {
                 .asked => |e| return layout.asked + @backingInt(e),
                 .result => |e| return layout.result + @backingInt(e),
                 .failed => |e| return layout.failed + @backingInt(e),
-                .stale => |e| return layout.stale + @backingInt(e),
+                .stale => |e| {
+                    if (comptime !has_effects) unreachable;
+                    return layout.stale + (stale_places[@backingInt(e)] orelse return null);
+                },
                 .ended => |o| return layout.ended + @backingInt(o),
                 .op_error => |x| {
                     if (comptime !has_operations) unreachable;

@@ -43,7 +43,7 @@ pub const machine: uim.Machine = .{
     },
     .sources = &.{
         // A folder per request, while open.
-        .{ .name = .Watch, .posts = &.{.changed}, .when = .isOpen, .request = Folder },
+        .{ .name = .Watch, .posts = &.{.changed}, .when = .isOpen, .request = Folder, .runs = .many },
         // An interval, while open.
         .{ .name = .Due, .starts = &.{.AutoFetch}, .when = .isOpen, .request = uim.Every },
         // Without a type of request or a condition: on while a view is open.
@@ -59,6 +59,8 @@ const App = struct {
     arena: std.heap.ArenaAllocator = .init(gpa),
     open: bool = false,
     folders: []const Folder = &.{},
+    /// The interval of `Due`, a source of one run, or none.
+    due: ?uim.Every = .{ .milliseconds = 300_000 },
     heard: std.ArrayList(u8) = .empty,
 
     fn note(app: *App, comptime format: []const u8, args: anytype) void {
@@ -69,10 +71,10 @@ const App = struct {
         return .{ .open = app.open };
     }
 
-    pub fn sources(app: *const App, _: Allocator, comptime source: M.Source) []const M.SourceRequestOf(source) {
+    pub fn sources(app: *const App, _: Allocator, comptime source: M.Source) M.SourceRequestsOf(source) {
         return switch (source) {
             .Watch => app.folders,
-            .Due => &.{.{ .milliseconds = 300_000 }},
+            .Due => app.due,
             .Bell => unreachable, // without a type of request
         };
     }
@@ -177,7 +179,7 @@ test "the compiled machine names its sources, what each posts and starts, and th
     try expectEqualStrings("sources.Due.request", every_at);
 }
 
-test "a simulation has a point for each source turned on and off, and on twice for one with requests" {
+test "a simulation has a point for each source turned on and off, and on twice for one of many runs" {
     const S = uim.sim.Simulation(M);
     var on: usize = 0;
     var off: usize = 0;
@@ -186,12 +188,47 @@ test "a simulation has a point for each source turned on and off, and on twice f
         .source_on => on += 1,
         .source_off => off += 1,
         .source_twice => |source| {
-            try expect(source != .Bell);
+            try expectEqual(.Watch, source);
             twice += 1;
         },
         else => {},
     };
-    try expectEqual(.{ 3, 3, 2 }, .{ on, off, twice });
+    try expectEqual(.{ 3, 3, 1 }, .{ on, off, twice });
+    try expectEqual(.many, M.machine.sources[@backingInt(M.Source.Watch)].runs);
+    try expectEqual(.one, M.machine.sources[@backingInt(M.Source.Due)].runs);
+    try expectEqual(?uim.Every, M.SourceRequestsOf(.Due));
+    try expectEqual([]const Folder, M.SourceRequestsOf(.Watch));
+}
+
+test "a source of one run whose request changes is never on twice, and none is no run" {
+    const Twice = struct {
+        on: usize = 0,
+        twice: usize = 0,
+        fn took(ptr: *anyopaque, way: Rt.Way) void {
+            const w: *@This() = @ptrCast(@alignCast(ptr));
+            switch (way) {
+                .source_on => |source| w.on += @intFromBool(source == .Due),
+                .source_twice => w.twice += 1,
+                else => {},
+            }
+        }
+    };
+    const s = Session.create();
+    defer s.destroy();
+    var ways: Twice = .{};
+    s.rt.probe = .{ .ptr = &ways, .took = Twice.took };
+    _ = s.rt.start();
+    s.app.open = true;
+    _ = s.rt.refresh();
+    try expectEqualStrings("+Bell 1 +Due 2 300000", try s.switched());
+    // The interval changes: the run of the old one is turned off before that of the new one is on.
+    s.app.due = .{ .milliseconds = 60_000 };
+    _ = s.rt.refresh();
+    try expectEqualStrings("-Due 2 300000 +Due 3 60000", try s.switched());
+    s.app.due = null;
+    _ = s.rt.refresh();
+    try expectEqualStrings("-Due 3 60000", try s.switched());
+    try expectEqual(.{ 2, 0 }, .{ ways.on, ways.twice });
 }
 
 fn rejected(ev: Rt.Event) !uim.runtime.RejectedReason {

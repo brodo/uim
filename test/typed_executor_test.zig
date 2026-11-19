@@ -100,8 +100,8 @@ const Core = struct {
     }
 
     /// No source is on: these tests are of executors.
-    pub fn sources(_: *const Core, _: Allocator, comptime source: g.Source) []const g.SourceRequestOf(source) {
-        return &.{};
+    pub fn sources(_: *const Core, _: Allocator, comptime source: g.Source) g.SourceRequestsOf(source) {
+        return null;
     }
 
     pub fn prepare(_: *const Core, _: Allocator, comptime op: g.Operation, call: Rt.Call(op)) Rt.Prepared(op) {

@@ -129,8 +129,8 @@ const Core = struct {
         return .{ .path = "/work" };
     }
 
-    pub fn sources(_: *const Core, _: Allocator, comptime source: M.Source) []const M.SourceRequestOf(source) {
-        return &.{.{ .milliseconds = 1000 }};
+    pub fn sources(_: *const Core, _: Allocator, comptime source: M.Source) M.SourceRequestsOf(source) {
+        return .{ .milliseconds = 1000 };
     }
 
     pub fn step(c: *Core, _: Allocator, comptime op: M.Operation, _: Rt.StepCall(op), last: ?M.Last(op)) M.Next(op) {

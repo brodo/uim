@@ -1135,6 +1135,11 @@ test "a source posts kinds the machine declares and starts tasks it has, none of
         "sources.Clock: the name is already defined",
     );
     try expectProblem(
+        withSources(&.{.{ .name = .Clock, .posts = &.{.tick}, .runs = .many }}),
+        "sources.Clock: it has many runs, but no type of request: set \"request\", or leave out \"runs\"",
+    );
+    try expectFine(withSources(&.{.{ .name = .Clock, .posts = &.{.tock}, .request = Id, .runs = .many }}));
+    try expectProblem(
         withSources(&.{.{ .name = .Clock, .when = .never }}),
         "sources.Clock: the conditions have no \"never\"",
     );

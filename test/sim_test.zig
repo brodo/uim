@@ -71,8 +71,8 @@ fn Core(comptime M: type) type {
         }
 
         /// The lines of `busy`, and an interval of a second.
-        pub fn sources(c: *const Self, _: Allocator, comptime source: M.Source) []const M.SourceRequestOf(source) {
-            if (comptime M.SourceRequestOf(source) == uim.Every) return &.{.{ .milliseconds = 1000 }};
+        pub fn sources(c: *const Self, _: Allocator, comptime source: M.Source) M.SourceRequestsOf(source) {
+            if (comptime M.SourceRequestOf(source) == uim.Every) return .{ .milliseconds = 1000 };
             return machines.busy.lines(c.ok);
         }
 
@@ -351,8 +351,9 @@ test "an exploration posts for the runs that are on, and reaches each source tur
         if (!found.coverage.has(p)) std.debug.print("not reached: {f}\n", .{p});
         try expect(found.coverage.has(p));
     }
-    // The app core gives one interval: the interval is never on twice.
+    // The interval is a source of one run: it has no point of two runs on at once.
     try expect(!found.coverage.has(.{ .source_twice = .Beat }));
+    for (Busy.points) |p| if (p == .source_twice) try expectEqual(.Lines, p.source_twice);
 }
 
 test "a union in a payload is a case the simulator chooses, with a value it makes" {

@@ -95,11 +95,11 @@ const Timed = struct {
         return .{};
     }
 
-    pub fn sources(t: *const Timed, _: Allocator, comptime source: M.Source) []const uim.Every {
+    pub fn sources(t: *const Timed, _: Allocator, comptime source: M.Source) ?uim.Every {
         return switch (source) {
-            .Clock => (&t.clock)[0..1],
-            .Beat => (&t.beat)[0..1],
-            .Pulse => (&t.pulse)[0..1],
+            .Clock => t.clock,
+            .Beat => t.beat,
+            .Pulse => t.pulse,
         };
     }
 

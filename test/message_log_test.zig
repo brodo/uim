@@ -53,10 +53,10 @@ const Busy = struct {
     }
 
     /// The lines of the machine, and an interval of a second.
-    pub fn sources(c: *const Busy, _: Allocator, comptime source: M.Source) []const M.SourceRequestOf(source) {
+    pub fn sources(c: *const Busy, _: Allocator, comptime source: M.Source) M.SourceRequestsOf(source) {
         return switch (source) {
             .Lines => machines.busy.lines(c.ok),
-            .Beat => &.{.{ .milliseconds = 1000 }},
+            .Beat => .{ .milliseconds = 1000 },
         };
     }
 
