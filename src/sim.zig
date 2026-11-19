@@ -350,6 +350,9 @@ pub fn Simulation(comptime M: type) type {
             /// A quit was reached while calls ran, and waited for them. A machine where no
             /// action quits, or that asks for no effect, has no such point.
             quitting,
+            /// A step asked for an effect of the turn while an effect of it asked for before was
+            /// in flight, and waited for its turn.
+            turn_waited: M.Turn,
 
             /// The point as a Zig literal, the way a test lists it.
             pub fn format(p: Point, w: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -393,6 +396,7 @@ pub fn Simulation(comptime M: type) type {
                         ),
                     },
                     .quitting => try w.writeAll(".quitting"),
+                    .turn_waited => |t| try w.print(".{{ .turn_waited = .{f} }}", .{id(t)}),
                 }
             }
 
@@ -424,8 +428,11 @@ pub fn Simulation(comptime M: type) type {
             once_more: usize,
             reason: [tables.views.len]usize,
             quitting: usize,
+            turn_waited: usize,
             len: usize,
         };
+
+        const turn_count = @typeInfo(M.Turn).@"enum".field_names.len;
 
         /// The sources that can be on twice at once, those of many runs: the
         /// place of each among them, null for one of one run or without a
@@ -589,6 +596,8 @@ pub fn Simulation(comptime M: type) type {
             }
             l.quitting = at;
             at += @intFromBool(can_wait_to_quit);
+            l.turn_waited = at;
+            at += turn_count;
             l.len = at;
             break :blk l;
         };
@@ -653,6 +662,7 @@ pub fn Simulation(comptime M: type) type {
                 out[layout.reason[i] + k] = .{ .reason = .{ .view = @fromBackingInt(i), .reason = M.reasons[id] } };
             };
             if (can_wait_to_quit) out[layout.quitting] = .quitting;
+            for (0..turn_count) |i| out[layout.turn_waited + i] = .{ .turn_waited = @fromBackingInt(i) };
             break :blk out;
         };
 
@@ -921,6 +931,7 @@ pub fn Simulation(comptime M: type) type {
                     return layout.reason[@backingInt(x.view)] + (reasonPlace(x.view, x.reason) orelse return null);
                 },
                 .quitting => return if (can_wait_to_quit) layout.quitting else null,
+                .turn_waited => |t| return layout.turn_waited + @backingInt(t),
             }
         }
 
@@ -938,6 +949,7 @@ pub fn Simulation(comptime M: type) type {
                 .while_running => |t| .{ .while_running = t },
                 .once_more => |t| .{ .once_more = t },
                 .quitting => .quitting,
+                .turn_waited => |t| .{ .turn_waited = t },
             };
         }
 

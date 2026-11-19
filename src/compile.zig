@@ -2,9 +2,10 @@
 //! simulator run a machine on, built at compile time from the machine as its
 //! author writes it (def.zig):
 //!
-//! - `State`, and the enums `View`, `Route`, `Operation`, `Effect`, `Task`,
-//!   `Source`, `Action`, `Form`, `NotificationKind` and `List`, whose values
-//!   are the indices of the tables
+//! - `State`, and the enums `View`, `Route`, `Operation`, `Effect`, `Turn`,
+//!   `Task`, `Source`, `Action`, `Form`, `NotificationKind` and `List`, whose
+//!   values are the indices of the tables; `turnOf(effect)`, the turn an
+//!   effect takes
 //! - `SourceRequest`, the request of a run of each source,
 //!   `SourceRequestsOf(source)`, what the app core's `sources` gives for one, and
 //!   `sourceOfKind` and `sourceOfTask`, the source whose runs post a kind or
@@ -83,6 +84,16 @@ pub fn Compiled(comptime d: def.Machine) type {
         pub const Operation = EnumOf(namesOf(d.operations));
         /// The pieces of IO the operations ask for.
         pub const Effect = EnumOf(effect_names);
+        /// The turns of effects (`def.Machine.turns`): of the effects that
+        /// take one, one is in flight at a time.
+        pub const Turn = EnumOf(turn_names);
+
+        /// The turn `effect` takes, if it names one.
+        pub fn turnOf(effect: Effect) ?Turn {
+            if (comptime turn_names.len == 0) return null;
+            const index = machine.effects[@backingInt(effect)].turn orelse return null;
+            return @fromBackingInt(index);
+        }
         /// Background tasks: a source starts one, or a driver with `start_task`.
         pub const Task = EnumOf(namesOf(d.tasks));
         /// Where the messages come from that arrive without being asked for.
@@ -1616,6 +1627,13 @@ pub fn Compiled(comptime d: def.Machine) type {
 
         const effect_names = namesOf(d.effects);
 
+        const turn_names: []const []const u8 = blk: {
+            var out: [d.turns.len][]const u8 = undefined;
+            for (&out, d.turns) |*name, t| name.* = @tagName(t);
+            const done = out;
+            break :blk &done;
+        };
+
         /// The payload types, each once, in the order the actions name them.
         const payload_types: []const type = blk: {
             @setEvalBranchQuota(quota);
@@ -1743,7 +1761,12 @@ pub fn Compiled(comptime d: def.Machine) type {
                 .while_running = t.while_running,
             };
             var effects: [d.effects.len]m.Effect = undefined;
-            for (&effects, d.effects) |*out, e| out.* = .{ .name = @tagName(e.name), .ends_call = e.ends_call };
+            for (&effects, d.effects) |*out, e| out.* = .{
+                .name = @tagName(e.name),
+                .ends_call = e.ends_call,
+                // check.zig refuses a turn the machine doesn't name.
+                .turn = if (e.turn) |t| indexOf(turn_names, @tagName(t)) else null,
+            };
             var sources: [d.sources.len]m.Source = undefined;
             for (&sources, d.sources) |*out, s| out.* = .{
                 .name = @tagName(s.name),

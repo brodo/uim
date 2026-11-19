@@ -4,7 +4,7 @@
 //! its views, routes, operations, actions, forms, tasks and sources.
 //!
 //! The tables hold kinds, targets, modes and error routes, which effects end
-//! their call and how many runs each source has, and are complete
+//! their call and the turn each takes, and how many runs each source has, and are complete
 //! at compile time: nothing is built from them when a runtime is created. The
 //! types of the values, the conditions and the names of the actions, forms,
 //! payloads, lists, errors and notification kinds are in the compiled
@@ -112,6 +112,8 @@ pub const Effect = struct {
     name: []const u8,
     /// It ends every call that asks for it: `step` asks for no effect after it.
     ends_call: bool = false,
+    /// The turn it takes: a value of the `Turn` enum.
+    turn: ?Index = null,
 };
 
 pub const Task = struct {

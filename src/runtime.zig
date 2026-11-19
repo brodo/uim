@@ -1144,6 +1144,18 @@ pub fn Runtime(comptime M: type) type {
             draining,
         };
 
+        /// Where the step a call is at is in the turn its effect takes, for
+        /// an effect that names one (`def.Effect.turn`).
+        const InEffectTurn = enum {
+            /// Its effect takes no turn, or the call is at no step.
+            none,
+            /// It asked for its effect, which waits until no effect of the
+            /// turn asked for before it is in flight: none was handed out.
+            waits,
+            /// Its effect was handed out, and holds the turn while in flight.
+            holds,
+        };
+
         /// A call in flight, with what the machine needs when it ends.
         /// `arena` holds everything it points to but its effect, which
         /// `step_arena` holds, and its progress. It holds what the call
@@ -1156,6 +1168,10 @@ pub fn Runtime(comptime M: type) type {
             /// `arena`: null before the call is made, and for an operation without `keeps`.
             kept: ?*anyopaque = null,
             turn: Turn = .waiting,
+            /// Where its step is in the turn of its effect, and when the step
+            /// asked for it, counted across every call (`next_asked`).
+            in_effect_turn: InEffectTurn = .none,
+            asked: u64 = 0,
             then_override: ?m.Target = null,
             /// The context of the action behind it. The params of the call
             /// point into it; its `then` and its error routes read it.
@@ -1228,6 +1244,9 @@ pub fn Runtime(comptime M: type) type {
             once_more: M.Task,
             /// A quit was reached while calls ran: the runtime waits for them.
             quitting,
+            /// A step asked for an effect of the turn while one asked for before it was in
+            /// flight: it waits for its turn.
+            turn_waited: M.Turn,
         };
 
         /// What the runtime tells of the ways it goes: a simulator counts
@@ -1307,6 +1326,9 @@ pub fn Runtime(comptime M: type) type {
         revision: u64 = 0,
         started: std.ArrayList(u64) = .empty,
         next_id: u64 = 1,
+        /// Counts the steps that asked for an effect, in the order they did:
+        /// the order of the steps of one turn of effects.
+        next_asked: u64 = 1,
         /// Holds the `Shown` of the current message; reset when the next one is made.
         shown_arena: ArenaAllocator,
         /// Holds what the current message needs; reset when the next one starts.
@@ -1513,14 +1535,15 @@ pub fn Runtime(comptime M: type) type {
         }
 
         /// Does the runtime wait for an outcome under this id? It does for a
-        /// call in flight that has begun, and for one a newer call replaced
-        /// while an effect of it was in flight: its outcome ends that
-        /// effect, and a writer's hold on the subject.
+        /// call in flight that has begun, but one whose step waits for the
+        /// turn of its effect, and for one a newer call replaced while an
+        /// effect of it was in flight: its outcome ends that effect, and a
+        /// writer's hold on the subject.
         pub fn awaits(rt: *const Self, request_id: u64) bool {
             if (!rt.inSession()) return false;
             if (rt.draining.contains(request_id)) return true;
             const box = rt.findBox(request_id) orelse return false;
-            return box.turn == .begun;
+            return box.turn == .begun and box.in_effect_turn != .waits;
         }
 
         /// Is the id that of a call the runtime made and no longer waits
@@ -1531,8 +1554,10 @@ pub fn Runtime(comptime M: type) type {
         }
 
         /// The step the call waits at while the runtime holds it, the
-        /// replaced ones among them: that of the effect it waits for, 0 while
-        /// it waits for a call of its subject. Null for one it no longer holds.
+        /// replaced ones among them: that of the effect it waits for, or
+        /// waits to be handed while it waits for the turn of that effect; 0
+        /// while it waits for a call of its subject. Null for one it no
+        /// longer holds.
         pub fn stepAt(rt: *const Self, request_id: u64) ?u32 {
             if (!rt.inSession()) return null;
             const box = rt.draining.get(request_id) orelse rt.findBox(request_id) orelse return null;
@@ -1554,14 +1579,15 @@ pub fn Runtime(comptime M: type) type {
         }
 
         /// The calls the runtime holds, the replaced ones among them, each
-        /// with where it is in the turn of its subject, in the order they
-        /// were made, allocated in `a`: the order of the calls of one
-        /// subject, as a simulation reads it.
+        /// with where it is in the turn of its subject and in that of the
+        /// effect of its step, in the order they were made, allocated in
+        /// `a`: the order of the calls of one subject, and of the steps of
+        /// one turn, as a simulation reads it.
         pub fn calls(rt: *const Self, a: Allocator) []const InTurn {
             var out: std.ArrayList(InTurn) = .empty;
-            if (rt.pending) |p| must(out.append(a, .{ .request = &p.request, .turn = p.turn }));
-            for (rt.background.values()) |b| must(out.append(a, .{ .request = &b.request, .turn = b.turn }));
-            for (rt.draining.values()) |b| must(out.append(a, .{ .request = &b.request, .turn = b.turn }));
+            if (rt.pending) |p| must(out.append(a, inTurn(p)));
+            for (rt.background.values()) |b| must(out.append(a, inTurn(b)));
+            for (rt.draining.values()) |b| must(out.append(a, inTurn(b)));
             std.mem.sort(InTurn, out.items, {}, struct {
                 fn less(_: void, x: InTurn, y: InTurn) bool {
                     return x.request.call.id < y.request.call.id;
@@ -1570,8 +1596,34 @@ pub fn Runtime(comptime M: type) type {
             return out.items;
         }
 
-        /// A call the runtime holds, and where it is in its subject's turn.
-        pub const InTurn = struct { request: *const Request, turn: Turn };
+        /// A call the runtime holds, where it is in its subject's turn, and,
+        /// where the effect of its step takes a turn, where it is in that one.
+        pub const InTurn = struct {
+            request: *const Request,
+            turn: Turn,
+            effect_turn: ?EffectTurn = null,
+        };
+
+        /// Where the step of a call is in the turn its effect takes: it
+        /// waits for it, or holds it while its effect is in flight. `asked`
+        /// orders the steps of every call by when each asked for its effect:
+        /// a step is handed its effect only after every one that asked before it.
+        pub const EffectTurn = struct {
+            turn: M.Turn,
+            holds: bool,
+            asked: u64,
+        };
+
+        fn inTurn(box: *const Box) InTurn {
+            return .{ .request = &box.request, .turn = box.turn, .effect_turn = switch (box.in_effect_turn) {
+                .none => null,
+                .waits, .holds => .{
+                    .turn = M.turnOf(box.request.waitsFor().?).?,
+                    .holds = box.in_effect_turn == .holds,
+                    .asked = box.asked,
+                },
+            } };
+        }
 
         /// Delivers a user action with the payload of its type, `{}` for an
         /// action without one (`M.PayloadOf(action)`). `revision` is that of
@@ -1757,9 +1809,17 @@ pub fn Runtime(comptime M: type) type {
             if (rt.gate(message, true)) |ev| return ev;
             if (!rt.handedOut(request_id)) return unknown(message);
             rt.begin();
-            if (rt.find(request_id)) |r| {
-                if (!r.cancellable)
+            if (rt.findBox(request_id)) |box| {
+                if (!box.request.cancellable)
                     return reject(message, .not_cancellable, "the operation can't be cancelled");
+                // A step that waits for the turn of its effect ends now, its effect never handed.
+                if (box.in_effect_turn == .waits) {
+                    box.in_effect_turn = .none;
+                    const cause = print(rt.scratch.allocator(), "{t} was cancelled while it waited for its turn", .{
+                        box.request.waitsFor().?,
+                    });
+                    return rt.guard(rt.stepEnded(box, .{ .failure = .{ .name = .Cancelled, .cause = cause } }));
+                }
                 must(rt.cancelling.put(rt.gpa, request_id, {}));
                 rt.changed();
             }
@@ -1884,8 +1944,9 @@ pub fn Runtime(comptime M: type) type {
         fn startedSince(rt: *Self, from: usize) []const *const Request {
             var out: std.ArrayList(*const Request) = .empty;
             for (rt.started.items[from..]) |id| {
-                const r = rt.find(id) orelse continue;
-                if (r.effect == null) continue;
+                const box = rt.findBox(id) orelse continue;
+                const r = &box.request;
+                if (r.effect == null or box.in_effect_turn == .waits) continue;
                 for (out.items) |seen| {
                     if (seen == r) break;
                 } else must(out.append(rt.scratch.allocator(), r));
@@ -2224,15 +2285,16 @@ pub fn Runtime(comptime M: type) type {
 
         /// A quit was reached. With no call that waits for an effect, the
         /// session is finished. With some, the runtime is quitting: a call
-        /// that waits for its turn ends now, as does one a newer one
-        /// replaced, and each that waits for an effect ends with its report,
-        /// asking for no further step; no marked task starts again. The
-        /// session is finished when the last has ended.
+        /// that waits for its turn ends now, the turn of its subject or that
+        /// of the effect of its step, as does one a newer one replaced, and
+        /// each that waits for an effect ends with its report, asking for no
+        /// further step; no marked task starts again. The session is
+        /// finished when the last has ended.
         fn quit(rt: *Self) Broken!Event {
             for (rt.calls(rt.scratch.allocator())) |held| {
                 const box: *Box = @alignCast(@fieldParentPtr("request", @constCast(held.request)));
                 box.once_more = false;
-                if (held.turn != .waiting) continue;
+                if (held.turn != .waiting and box.in_effect_turn != .waits) continue;
                 rt.unlist(box);
                 rt.freeBox(box);
             }
@@ -2266,13 +2328,23 @@ pub fn Runtime(comptime M: type) type {
 
         fn resolveInner(rt: *Self, request_id: u64, outcome: Outcome) Broken!Event {
             if (rt.draining.fetchOrderedRemove(request_id)) |entry| {
-                // The replaced call's effect ended, and with it its hold on the subject.
+                // The replaced call's effect ended, and with it its hold on the subject and on
+                // the turn of the effect.
+                rt.release(entry.value);
                 rt.freeBox(entry.value);
                 rt.changed();
                 return try rt.beginWaiting() orelse rt.snapshot();
             }
             const box = rt.findBox(request_id) orelse return rt.snapshot(); // late: the call ended
             if (rt.status == .quitting) return rt.endQuitting(box);
+            rt.release(box);
+            return rt.stepEnded(box, outcome);
+        }
+
+        /// The effect of `box`'s step ended with `outcome`, which its `step` is handed. A step
+        /// that asks for an effect goes on, and a call that ends goes where its mode says.
+        fn stepEnded(rt: *Self, box: *Box, outcome: Outcome) Broken!Event {
+            const request_id = box.request.call.id;
             // At a step it reached, the call waits for an effect.
             const effect = box.request.waitsFor().?;
             const checked: Outcome = switch (outcome) {
@@ -2328,6 +2400,18 @@ pub fn Runtime(comptime M: type) type {
                     box.turn = .begun;
                     box.progress = null;
                     _ = box.progress_arena.reset(.retain_capacity);
+                    box.asked = rt.next_asked;
+                    rt.next_asked += 1;
+                    box.in_effect_turn = .none;
+                    if (M.turnOf(std.meta.activeTag(copy))) |taken| {
+                        // Behind an effect of its turn in flight, or a step that asked before it.
+                        if (rt.effectTurnTaken(taken, box)) {
+                            box.in_effect_turn = .waits;
+                            rt.probed(.{ .turn_waited = taken });
+                            return .going;
+                        }
+                        box.in_effect_turn = .holds;
+                    }
                     must(rt.started.append(rt.gpa, box.request.call.id));
                     return .going;
                 },
@@ -2408,6 +2492,39 @@ pub fn Runtime(comptime M: type) type {
 
         fn sameSubject(a: M.Subject, b: ?M.Subject) bool {
             return typed.eql(a, b orelse return false);
+        }
+
+        /// Does another call's step hold `turn`, its effect in flight, or wait for it? Every
+        /// step that waits asked before `box`'s, which asks now.
+        fn effectTurnTaken(rt: *Self, taken: M.Turn, box: *const Box) bool {
+            for (rt.calls(rt.scratch.allocator())) |h| {
+                if (h.request == &box.request) continue;
+                const t = h.effect_turn orelse continue;
+                if (t.turn == taken) return true;
+            }
+            return false;
+        }
+
+        /// The effect of `box`'s step ended, or will never be handed: a turn it held is free,
+        /// and the step that asked first among those that wait for it is handed its effect.
+        fn release(rt: *Self, box: *Box) void {
+            const held = box.in_effect_turn;
+            box.in_effect_turn = .none;
+            if (held != .holds) return;
+            const freed = M.turnOf(box.request.waitsFor().?).?;
+            var next: ?*Box = null;
+            for (rt.calls(rt.scratch.allocator())) |h| {
+                const t = h.effect_turn orelse continue;
+                if (t.turn != freed) continue;
+                // One effect of a turn is in flight at a time: the one that ended was it.
+                std.debug.assert(!t.holds);
+                const waiter: *Box = @alignCast(@fieldParentPtr("request", @constCast(h.request)));
+                if (next == null or waiter.asked < next.?.asked) next = waiter;
+            }
+            const handed = next orelse return;
+            handed.in_effect_turn = .holds;
+            must(rt.started.append(rt.gpa, handed.request.call.id));
+            rt.changed();
         }
 
         /// Takes `box` out of the table and frees it: a background call that
@@ -2622,7 +2739,8 @@ pub fn Runtime(comptime M: type) type {
         /// The latest call of a concurrent operation wins: each older one of
         /// `op` but a task's ends with `Superseded` and takes no further
         /// step. One with an effect in flight is kept until that effect ends:
-        /// a writer holds the turn of its subject until then.
+        /// a writer holds the turn of its subject until then, and the effect
+        /// the turn it takes. One whose step waits for that turn ends at once.
         fn replaceCalls(rt: *Self, op: M.Operation, newer: u64) void {
             const a = rt.scratch.allocator();
             var i: usize = 0;
@@ -2637,7 +2755,8 @@ pub fn Runtime(comptime M: type) type {
                 const cause = print(a, "call {d} replaced it", .{newer});
                 const superseded: OpError = .{ .name = .Superseded, .cause = cause };
                 rt.app.vtable.applyError(rt.app.ptr, &old.request.call, old, superseded);
-                if (old.turn == .begun) {
+                // A step that waits for the turn of its effect has none in flight: it ends here.
+                if (old.turn == .begun and old.in_effect_turn != .waits) {
                     old.turn = .draining;
                     must(rt.draining.put(rt.gpa, old.request.call.id, old));
                 } else rt.freeBox(old);
@@ -2925,6 +3044,11 @@ pub fn Runtime(comptime M: type) type {
                 "the call has not reached step {d}: it is at step {d}",
                 .{ step, at },
             ));
+            if (box.in_effect_turn == .waits) return reject(message, .unknown_request, print(
+                rt.scratch.allocator(),
+                "the effect of step {d} waits for its turn: it was not handed out",
+                .{step},
+            ));
             return null;
         }
 
@@ -3041,7 +3165,8 @@ pub fn Runtime(comptime M: type) type {
                 .cancellable = r.cancellable and rt.status != .quitting,
                 .cancelling = rt.cancelling.contains(r.call.id),
                 .subject = r.subject,
-                .effect = r.waitsFor(),
+                // A step that waits for the turn of its effect has none handed out.
+                .effect = if (box.in_effect_turn == .waits) null else r.waitsFor(),
                 .progress = box.progress,
                 .made = box,
             };

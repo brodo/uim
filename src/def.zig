@@ -52,6 +52,11 @@ pub const Machine = struct {
     /// The pieces of IO the operations ask for, each with its types. An
     /// operation lists those it may ask for in its `effects`.
     effects: []const Effect = &.{},
+    /// The turns of effects: each names what many calls of different
+    /// subjects touch for one step, such as a file of the app's. An effect
+    /// takes the one it names (`Effect.turn`): of the effects that take one
+    /// turn, one is in flight at a time, in the order the steps asked for them.
+    turns: []const Name = &.{},
     tasks: []const Task = &.{},
     /// Where the messages come from that arrive without being asked for:
     /// each source with the kinds of notification it posts and the tasks it
@@ -337,6 +342,10 @@ pub const Effect = struct {
     /// It ends every call that asks for it: after it, `step` answers `done` or an error, and
     /// the runtime fails a call whose `step` asks for an effect with `Internal`.
     ends_call: bool = false,
+    /// The turn it takes, one of the machine's `turns`: a step that asks for
+    /// it waits until no effect of the turn asked for before it is in flight,
+    /// and holds the turn while it runs. It never waits for a call's subject.
+    turn: ?Name = null,
 };
 
 pub const ErrorRoute = struct {

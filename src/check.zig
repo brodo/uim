@@ -533,16 +533,24 @@ fn Checker(comptime compiled: Types) type {
             return null;
         }
 
-        /// An effect is defined once, under a name `step` doesn't answer
-        /// with, an operation lists effects the machine has, each once, and
-        /// some operation lists every effect.
+        /// A turn is named once; an effect is defined once, under a name
+        /// `step` doesn't answer with, and takes a turn the machine names; an
+        /// operation lists effects the machine has, each once, and some
+        /// operation lists every effect.
         fn effects(comptime d: def.Machine) ?[]const u8 {
+            var turns: []const []const u8 = &.{};
+            for (d.turns) |t| {
+                if (contains(turns, @tagName(t))) return say("turns." ++ @tagName(t), "the turn is already named", .{});
+                turns = turns ++ .{@tagName(t)};
+            }
             var names: []const []const u8 = &.{};
             for (d.effects) |e| {
                 const at = "effects." ++ @tagName(e.name);
                 if (contains(names, @tagName(e.name))) return say(at, "the name is already defined", .{});
                 if (contains(&step_answers, @tagName(e.name)))
                     return say(at, "an effect can't be called \"{s}\": `step` answers with it", .{@tagName(e.name)});
+                if (e.turn) |t| if (!contains(turns, @tagName(t)))
+                    return say(at ++ ".turn", "the machine names no turn {s} in `turns`", .{@tagName(t)});
                 names = names ++ .{@tagName(e.name)};
             }
             var listed: []const []const u8 = &.{};
