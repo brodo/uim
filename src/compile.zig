@@ -555,6 +555,7 @@ pub fn Compiled(comptime d: def.Machine) type {
         /// The constant `params` of the action at `action` in `view`'s
         /// actions, or in the global actions if `view` is null.
         pub fn actionConstants(view: ?View, action: usize) Context {
+            @setEvalBranchQuota(quota);
             if (view) |v| {
                 inline for (d.views, 0..) |dv, vi| if (@backingInt(v) == vi) {
                     inline for (dv.actions, 0..) |a, ai| if (a.params) |c| {
@@ -572,6 +573,7 @@ pub fn Compiled(comptime d: def.Machine) type {
         /// The constant `params` of the case at `case` of `route`, or of its `otherwise` if
         /// `case` is null: what the context gains when the runtime takes that way.
         pub fn routeConstants(route: Route, case: ?usize) Context {
+            @setEvalBranchQuota(quota);
             if (d.routes.len == 0) {
                 return .{};
             } else {
@@ -1550,6 +1552,7 @@ pub fn Compiled(comptime d: def.Machine) type {
 /// index.
 pub fn EnumOf(comptime names: []const []const u8) type {
     if (names.len == 0) return enum(noreturn) {};
+    @setEvalBranchQuota(1000 + 10 * names.len);
     var values: [names.len]m.Index = undefined;
     for (&values, 0..) |*v, i| v.* = i;
     return @Enum(m.Index, .exhaustive, names, &values);

@@ -356,6 +356,12 @@ An app with several windows creates a core for each.
     its simulation's points, with the compiler's default limit of branches in the test's code
   - Uses: `test/large_machine.zig`
   - Zig: `test/large_test.zig`
+- Many actions
+  - What: A machine of 1100 actions in one view and 1100 cases in one route compiles with the
+    compiler's default limit of branches in the test's code, and the last action and the last
+    case each hand on the constant param they set
+  - Uses: `test/many_actions_machine.zig`
+  - Zig: `test/many_actions_test.zig`
 - Concurrency and scale
   - What: Operation modes, tasks, progress, cancelling, typed checks, paging
   - Uses: `Host` + fakes that keep an effect in flight
@@ -1558,7 +1564,8 @@ It says what the machine does while its call runs, whatever steps the call takes
 - **The compiler's limit of branches.** Where the library's own work at compile time grows with
   the machine, the library raises the limit it needs, so a project raises none for it:
   `routesOf` goes once through its list, and a machine of 200 effects compiles and routes
-  with the default limit in the project's code
+  with the default limit in the project's code, as does one of 1100 actions in a view and 1100
+  cases in a route
   ([ADR 0134](../../docs/adr/0134-the-library-checks-routes-in-one-pass-and-raises-the-branch-limit-its-own-work-needs.md)).
 
 ### 7.4 Long lists: pages in the core, windows for the shell
