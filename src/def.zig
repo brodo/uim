@@ -343,6 +343,10 @@ pub const ErrorRoute = struct {
     /// An error name, or `.any` for every other error.
     name: Name,
     do: Target,
+    /// The error is not shown: the event the route leads to carries none, nor do those after
+    /// it, and the error shown before it is cleared. `step` and the hook of the call are handed
+    /// it all the same, and a route it leads to reads it.
+    quiet: bool = false,
 };
 
 pub const Task = struct {

@@ -1836,6 +1836,7 @@ pub fn Compiled(comptime d: def.Machine) type {
             for (&out, list) |*route, e| route.* = .{
                 .@"error" = if (e.name == .any) null else indexOf(error_names, @tagName(e.name)).?,
                 .target = target(e.do, at ++ ".errors." ++ @tagName(e.name)),
+                .quiet = e.quiet,
             };
             const done = out;
             return &done;

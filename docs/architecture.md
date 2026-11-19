@@ -1078,6 +1078,7 @@ typedef struct app_shown {
     size_t stack_len;              // app_top gives the top one; app_shown_<View> reads a view model
                                    // and app_params_<View> params wherever the view is in the stack
     const app_error_info *error;   // {error_id, cause} of the error that led to the top view, or NULL
+                                   // where none did or its route was quiet
     const app_form *form;          // the form of the top view, or NULL
     const app_action_id *actions;  // the available actions
     size_t actions_len;
@@ -1604,7 +1605,11 @@ It says what the machine does while its call runs, whatever steps the call takes
      it holds starts cancelled. While a quit waits, a cancel is refused: every executor has
      been told to stop, and the call ends with its report (§2).
   5. The operation's error, `Cancelled` or another, is routed like any other error. Routed to
-     `stay`, a cancelled operation leaves its dialog open with its input.
+     `stay`, a cancelled operation leaves its dialog open with its input. A route marked `quiet`
+     shows no error: the event carries none, and the one shown before is cleared, while `step`
+     is handed `Cancelled` all the same
+     ([format](ui-machine-format.md), section 5;
+     [ADR 0208](../../docs/adr/0208-an-error-route-says-that-its-error-is-not-shown-and-a-cancel-shows-none.md)).
 - **Late messages.** `progress`, `cancel` and `resolve` for a call that is no longer in flight
   are ignored. They are ordinary races: the user presses Cancel as the result arrives, or a newer
   call replaced the one that just finished. `progress` and `resolve` of a step the call has left

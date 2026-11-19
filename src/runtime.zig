@@ -1287,7 +1287,10 @@ pub fn Runtime(comptime M: type) type {
         /// takes their reports, and finishes when the last has ended.
         status: enum { new, running, quitting, finished, failed } = .new,
         failed: Self.Failed = .{ .reason = .internal, .cause = "" },
+        /// The error of the last failed call, until an accepted action clears it. A route reads
+        /// it, and an event carries it unless `err_quiet`: the call followed a quiet route.
         err: ?ErrorInfo = null,
+        err_quiet: bool = false,
         err_arena: ArenaAllocator,
         /// The blocking or detached call, which holds the slot.
         pending: ?*Box = null,
@@ -2132,6 +2135,7 @@ pub fn Runtime(comptime M: type) type {
             if (refused != null and refused.? == .form) return rt.refuseSubmit(frame.view);
 
             rt.err = null;
+            rt.err_quiet = false;
             // The top view's params, then the action's constants, then the
             // payload. It points into the view's params, which outlive this
             // message even if the view closes.
@@ -2446,16 +2450,17 @@ pub fn Runtime(comptime M: type) type {
             const id = indexOf(err.name);
             const next = if (errorRoute(opDef(op).errors, id)) |found| blk: {
                 rt.probed(.{ .op_error = .{ .op = op, .route = found.place } });
-                break :blk found.target;
+                break :blk found;
             } else if (errorRoute(tables.errors, id)) |found| blk: {
                 rt.probed(.{ .machine_error = .{ .op = op, .route = found.place } });
-                break :blk found.target;
+                break :blk found;
             } else return rt.fail(.no_error_route, print(
                 rt.scratch.allocator(),
                 "{t}: {t} has no error route ({s})",
                 .{ op, err.name, err.cause },
             ));
-            return rt.resolveTarget(next, action, payload, context, null, null);
+            rt.err_quiet = next.quiet;
+            return rt.resolveTarget(next.target, action, payload, context, null, null);
         }
 
         /// Goes to `first` and on from there, until a view is shown or the
@@ -2732,7 +2737,7 @@ pub fn Runtime(comptime M: type) type {
             const shown = must(a.create(Shown));
             shown.* = .{
                 .stack = stack,
-                .@"error" = rt.err,
+                .@"error" = if (rt.err_quiet) null else rt.err,
                 .form = if (rt.topForm()) |f| typed.clone(a, f.*) else null,
                 .actions = offered.actions,
                 .withheld = offered.withheld,
@@ -3141,12 +3146,20 @@ fn noCase(comptime U: type) bool {
 }
 
 /// An error route, with its place among the routes it was found in.
-const FoundRoute = struct { place: m.Index, target: m.Target };
+const FoundRoute = struct {
+    place: m.Index,
+    target: m.Target,
+    quiet: bool,
+
+    fn of(r: m.ErrorRoute, i: usize) FoundRoute {
+        return .{ .place = @intCast(i), .target = r.target, .quiet = r.quiet };
+    }
+};
 
 /// The route of the error `id` among `routes`: the first that names it,
 /// else the first for any error.
 fn errorRoute(routes: []const m.ErrorRoute, id: m.Index) ?FoundRoute {
-    for (routes, 0..) |r, i| if (r.@"error") |e| if (e == id) return .{ .place = @intCast(i), .target = r.target };
-    for (routes, 0..) |r, i| if (r.@"error" == null) return .{ .place = @intCast(i), .target = r.target };
+    for (routes, 0..) |r, i| if (r.@"error") |e| if (e == id) return .of(r, i);
+    for (routes, 0..) |r, i| if (r.@"error" == null) return .of(r, i);
     return null;
 }

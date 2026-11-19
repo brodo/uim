@@ -154,6 +154,8 @@ pub const ErrorRoute = struct {
     /// error (`.any`).
     @"error": ?Index,
     target: Target,
+    /// No event shows the error: `def.ErrorRoute.quiet`.
+    quiet: bool,
 };
 
 pub const Target = union(enum) {

@@ -544,6 +544,13 @@ last step.
 - **The error itself**, `{name, cause}`, is attached to every `Shown` event until the user's
   next accepted action clears it. A dialog that a failure leads to, such as `ErrorDialog`,
   therefore receives the error, and a handled error never leaks into later views.
+- **A quiet route** (`quiet = true`, `false` by default) leads where it says, and its error is
+  not shown: the event it leads to carries no error, nor do those after it, and the error
+  attached before it is cleared, as an accepted action clears one. `step` and the hooks of the
+  call are handed the error as from any route, and a route it leads to reads it (`.@"error"`,
+  section 6). Such as a cancel, after which the view the call was made from is shown as it
+  was: `.{ .name = .Cancelled, .do = .stay, .quiet = true }`
+  ([ADR 0208](../../docs/adr/0208-an-error-route-says-that-its-error-is-not-shown-and-a-cancel-shows-none.md)).
 
 **The fields of an operation:**
 
