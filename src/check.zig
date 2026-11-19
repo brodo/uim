@@ -1526,8 +1526,9 @@ pub const WindowRead = struct {
 /// `when` of an action of a view and its `requires`, in the kinds the view is
 /// shown in; in a case of a route, in the kinds it is reached in, and in no
 /// window; in a task or a source of a kind, in that kind. What stands in no
-/// window reads no `.window` and no projection, and what is the app's, an app
-/// action, task or source, no `.view`, param or params either.
+/// window reads no `.window`, and what is the app's, an app action, task or
+/// source, no `.view`, param or params either. A projection is read wherever
+/// its param is in the context.
 pub fn windowReadsOf(
     comptime d: def.Machine,
     comptime t: *const m.Tables,
@@ -1573,7 +1574,7 @@ pub fn windowReadsOf(
         for (cond.reads) |r| {
             const of_window = switch (r.of) {
                 .view, .param, .params => s.app,
-                .projection, .window => s.none,
+                .window => s.none,
                 else => false,
             };
             if (of_window) {

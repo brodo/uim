@@ -510,13 +510,21 @@ document and many at once
   restores. `.reopen(.Kind)` gives the window the machine is in the params of the context, keeping
   its id: its views close and it begins at the kind's `start`, unless another window has those
   params, which comes to the front. It is reached from an action or an operation and nowhere else,
-  is not offered while the window's slot is taken, and reached from an operation while it is,
-  fails the operation with `Busy`. `.close` closes the window it is reached in.
+  is not offered while the window's slot is taken, and reached from an operation's `then` while it
+  is, fails the operation with `Busy`; reached through an error route while it is, the routing
+  ends there, and the window stays as it is with the error that was being routed
+  ([ADR 0224](../../docs/adr/0224-what-a-place-with-no-window-reads-and-what-a-reopen-leaves.md)).
+  The window's concurrent calls and tasks go on over a `.reopen`, with the window they were made
+  in, and its counts of edits and refusals are kept. `.close` closes the window it is reached in.
 - **The start and the app.** The machine's `start` runs in no window. So do the app's actions,
   offered whatever window is in front and with none, with an empty context and a condition that
   reads the live state of the app alone, and the app's tasks and sources. A call made in no window
   holds the app's slot, which keeps out the app's actions but the quit and no action of a window;
-  an error of one routed to a target that opens a window is shown in that window. Every view
+  an error of one routed to a target that opens a window or brings one forward is shown in that
+  window, with `.openEach` in the last; routed to `.stay` or `.quit`, it is the app's error,
+  which the event holds beside the app's actions until an accepted action of the app clears it.
+  A source of a kind may start a task of the app; a source of the app starts no task of a kind.
+  Every view
   accepts the app's actions beside its own; sent to a window, an app action whose name no action
   of the window has is the app's, and is checked against no revision. The action that quits is an
   app action or a global one; a global one is offered in a window only.
@@ -525,15 +533,17 @@ document and many at once
   of its window running, the window closes at the message. With some, it is `closing`: it takes no
   action, each call of it, one a newer call replaced among them, ends with the report of the
   effect it is at, taking no further step, and the window closes when the last has ended. Its runs
-  of sources are off at the close. An app that asks before a window closes gives its shell another
-  action for the close, with a route to its question, which a blocking call keeps out.
+  of sources are off at the close, and a cancel of one of its calls is refused. An app that asks
+  before a window closes gives its shell another action for the close, with a route to its
+  question, which a blocking call keeps out.
 - **Live state.** The machine's `state` is the app's, read with `.state(…)`; a kind's `state` is
   its windows', read with `.window(.@"a.b")` where a window is: a view's actions and `requires`, a
   route reached in a window, a task or a source of a kind. It has one type in every kind it is read
   in. The app core gives it with `windowState(kind, window, running)`, asked once per message for
   each window a condition reads it in.
 - **Hooks.** Each hook is handed the window it is about, or none: `viewModel`, `validate`, `edit`,
-  `onRefused`, `onOpen`, `onClose`, `whyNot`, `project` and `slice` get the window of the view; a
+  `onRefused`, `onOpen`, `onClose`, `whyNot` and `slice` get the window of the view, and
+  `project` the window a condition reads it in, none in a route reached in no window; a
   call has `call.window`, the window it was made in, null for none; `onExternal`, `sources` and
   `onSourceEnded` get the window of the run, null for a source of the app or a `notify`;
   `onOpenWindow(window)` and `onCloseWindow(window)` hear of a window that opens and closes, a
@@ -545,8 +555,8 @@ document and many at once
   its id, kind, params, stack, error, form, actions, withheld, revision, whether it is `closing`
   and `front`, the count of the windows opened or brought to the front at its last time: a shell
   brings forward, in the order of their numbers, the windows whose number grew since it drew them.
-  It also holds the app's actions offered with no window, every call in flight with its window,
-  and `quitting` (section 10).
+  It also holds the app's actions offered with no window, the app's error that no window shows,
+  every call in flight with its window, and `quitting` (section 10).
 
 ## 4. Routes
 
@@ -1382,8 +1392,10 @@ such as `views.Home.actions.open: reaches Item without its required params: id`:
   `app.actions.home: it goes on to the view Home where it runs in no window: from the start, an
   app action or an app task`; a condition of an app action, task or source reads the view, a
   param, the params, a projection or the window's state, or one of a route reached in no window
-  a projection or the window's state; a variable `.window` is read in a kind whose state lacks it,
-  or has two types in the kinds it is read in.
+  the window's state; a variable `.window` is read in a kind whose state lacks it, or has two
+  types in the kinds it is read in. A projection is read wherever its param is in the context, in
+  a route reached in no window too, and one of a param only a window's params give is refused
+  there as any read of that param is.
 - A detached operation's `then` leads to a blocking or detached operation, or one of its error
   routes closes a view (section 5.2).
 - An action, a case of a route or its `otherwise` has a constant that is null.
@@ -1451,7 +1463,7 @@ compile error that names the hook and what it must take, such as
 
 These are the events the runtime produces, in the reference runtime's names:
 
-- `Shown(windows, app_actions, running, quitting)`:
+- `Shown(windows, app_actions, error, running, quitting)`:
   A window opened, closed or came to the front, a view opened or closed, was shown again, or the
   data of an open view changed. `windows` has an entry for each open window, in the order they
   opened, none at all a normal state (section 3.5): its id, its kind, its params, its stack,
@@ -1464,16 +1476,18 @@ These are the events the runtime produces, in the reference runtime's names:
   view not available for a reason of their condition, each with its reason and `why`, its words
   (section 3.1); none of them is in `actions`. `top()` is the last entry, `find(view)` and
   `modelOf(view)` find a view's entry wherever it is in the stack. `revision` changes whenever
-  the window's view stack changes. `app_actions` are the app's actions offered with no window.
-  `running` lists every call in flight with its window, none for one made in no window, its
-  `mode`, `cancellable`, `cancelling`, its subject, the effect it waits for (none while it waits
+  the window's view stack changes. `app_actions` are the app's actions offered with no window,
+  and `error` the app's error that no window shows: that of a call made in no window whose error
+  route went on in no window, until an accepted action of the app clears it; a shell shows it
+  where it shows what belongs to no window. `running` lists every call in flight with its
+  window, none for one made in no window, its `mode`, `cancellable`, `cancelling`, its subject, the effect it waits for (none while it waits
   for a call of its subject, or for the turn of the effect of its step), the data of that
   effect's latest progress report and `doing`, what it is doing in the app's words (empty for an
   app core without the `doing` hook). The entry of a window whose mode is `blocking`, if there is
   one, is the call the window waits for (`blocking(window)`); then its `actions` hold at most the
   action that quits, the one that closes and the app's. A `closing` window offers no action,
-  and none of its calls is `cancellable`. `quitting` says that a quit waits for the calls of
-  `running` to end (below): no window offers an action or withholds one, no entry is
+  and none of its calls is `cancellable`: a cancel of one is refused as `not_cancellable`.
+  `quitting` says that a quit waits for the calls of `running` to end (below): no window offers an action or withholds one, no entry is
   `cancellable`, and the views stay as the quit left them. A shell draws it as it draws a
   blocking call, with nothing to cancel. For a machine that names no windows, the host, the C ABI
   and the simulator hand on the event of its one window, `Runtime(M).One`: its stack, error, form,
@@ -1503,7 +1517,8 @@ These are the events the runtime produces, in the reference runtime's names:
   - `unknown_request`: a call id, a run id or a window id the runtime never handed out, or a step
     its call has not reached, as a call that waits for one of its subject has none, or whose effect waits
     for its turn and was not handed out
-  - `not_cancellable`: `cancel` for an operation that isn't `cancellable`
+  - `not_cancellable`: `cancel` for an operation that isn't `cancellable`, or for a call a close
+    of its window waits for
   - `already_running`: the task runs already, and a start while it runs is refused
     (`while_running = .refused`, section 5.1); a start of one that runs once more is taken
   - `unreadable`: a value the C ABI can't read, or an id the machine doesn't have
@@ -1688,10 +1703,11 @@ Calls and steps:
   entry of `withheld` when it builds a `Shown` event. A machine with a condition that names its
   reasons needs it; the library holds no words.
 - `project(projection, argument, running)` answers a projection of the model for an argument,
-  the value of its param (section 6.1): the hook switches over the projections, so one without
-  an answer doesn't compile. The runtime asks it when a condition first reads a projection of
-  an argument, and keeps the answer as long as the live state. A machine that declares
-  projections needs it.
+  the value of its param (section 6.1), in a window, or in none for a route reached in no
+  window: the hook switches over the projections, so one without an answer doesn't compile.
+  The runtime asks it when a condition first reads a projection of an argument there, and keeps
+  the answer, per window and once for the app, as long as the live state. A machine that
+  declares projections needs it.
 - The live state is built once per message, and again after a hook that can change the model
   (`step`, `apply_error`, `on_progress`, `edit`, `on_refused`, `on_open`, `on_close`,
   `on_external`, `on_source_ended`) or when

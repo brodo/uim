@@ -9,7 +9,11 @@
 //! `no_view`; a close is taken while its window blocks, and in a window with no view; an
 //! `.openAt` to a window that blocks brings it to the front and follows no target; a close
 //! with a replaced call in flight and a writer waiting in another window; a message to a
-//! closed window is `stale`, to an id never handed out `unknown_request`.
+//! closed window is `stale`, to an id never handed out `unknown_request`. Of ADR 0224: a
+//! projection read in a route reached in no window, `project` handed no window and the answer
+//! kept for the app; a `Busy` of a `.reopen` met while an error is routed ends the routing; the
+//! app's error that no window shows is in the event; a cancel of a call of a closing window is
+//! refused.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -494,4 +498,177 @@ test "a window whose start is concurrent, or fails to .stay, fails the machine w
 fn shownOf2(ev: RtB.Event) !*const RtB.Shown {
     if (ev != .shown) return error.NotShown;
     return ev.shown;
+}
+
+// ---- what a place with no window reads, and what a reopen leaves (ADR 0224) ----
+
+pub const Cases = struct {
+    pub const holds_c = struct {
+        pub fn known(is_known: bool) bool {
+            return is_known;
+        }
+    };
+
+    /// A document window, opened by `open` where the app knows the document: a projection read in
+    /// a route reached in no window. In it, `hold` takes the slot and can be cancelled; `keep`
+    /// takes it detached, and `try` runs beside it, failing at its first step, its error going
+    /// back to the window's start with `.reopen`. `fetch` is the app's, made in no window, its
+    /// error shown by no window.
+    pub const machine_c: uim.Machine = .{
+        .start = .stay,
+        .state = State,
+        .projections = &.{.{ .name = .known, .of = .param(.doc), .type = bool }},
+        .conditions = &.{.{ .name = .known, .reads = &.{.projection(.known)} }},
+        .holds = holds_c,
+        .windows = &.{.{ .name = .Doc, .params = DocRef, .start = .to(.DocView) }},
+        .app = &.{
+            .{ .name = .open, .do = .to(.OpenKnown), .payload = DocRef },
+            .{ .name = .fetch, .do = .to(.@"Op.Fetch") },
+            .{ .name = .about, .do = .stay },
+        },
+        .global = &.{.{ .name = .close, .do = .close }},
+        .views = &.{.{ .name = .DocView, .kind = .main, .global = true, .actions = &.{
+            .{ .name = .hold, .do = .to(.@"Op.Hold") },
+            .{ .name = .keep, .do = .to(.@"Op.Keep") },
+            .{ .name = .@"try", .do = .to(.@"Op.Try") },
+        } }},
+        .routes = &.{.{ .name = .OpenKnown, .cases = &.{.{ .when = .known, .do = .open(.Doc) }}, .otherwise = .stay }},
+        .operations = &.{
+            .{ .name = .@"Op.Hold", .then = .stay, .cancellable = true, .effects = &.{.Read} },
+            .{ .name = .@"Op.Keep", .then = .stay, .mode = .detached, .effects = &.{.Read} },
+            .{
+                .name = .@"Op.Try",
+                .then = .stay,
+                .mode = .concurrent,
+                .params = DocRef,
+                .effects = &.{.Read},
+                .errors = &.{.{ .name = .any, .do = .reopen(.Doc) }},
+            },
+            .{ .name = .@"Op.Fetch", .then = .stay, .effects = &.{.Read} },
+        },
+        .effects = &.{.{ .name = .Read }},
+        .errors = &.{.{ .name = .any, .do = .stay }},
+        .other_errors = &.{.Broken},
+    };
+};
+
+const C = uim.Compiled(Cases.machine_c);
+const RtC = uim.runtime.Runtime(C);
+
+const CoreC = struct {
+    /// The documents the app knows.
+    known: []const Doc = &.{.a},
+    /// The windows `project` was handed, null for none.
+    asked: *Asked,
+
+    const Asked = struct {
+        in: [8]?u64 = undefined,
+        count: usize = 0,
+
+        fn last(x: *const Asked) ?u64 {
+            return x.in[x.count - 1];
+        }
+    };
+
+    pub fn state(_: *const CoreC, _: Allocator, _: []const RtC.Running) State {
+        return .{};
+    }
+    pub fn project(
+        c: *const CoreC,
+        _: Allocator,
+        comptime p: C.Projection,
+        window: ?C.WindowRef,
+        doc: C.ArgumentOf(p),
+        _: []const RtC.Running,
+    ) C.AnswerOf(p) {
+        c.asked.in[c.asked.count] = if (window) |w| w.id else null;
+        c.asked.count += 1;
+        return std.mem.indexOfScalar(Doc, c.known, doc) != null;
+    }
+    pub fn step(_: *CoreC, _: Allocator, comptime op: C.Operation, _: RtC.StepCall(op), last: ?C.Last(op)) C.Next(op) {
+        if (last) |l| switch (l) {
+            inline else => |how| return if (how == .failure) .{ .fail = how.failure } else .done,
+        };
+        if (op == .@"Op.Try") return .{ .fail = .{ .name = .Broken, .cause = "tried" } };
+        return .{ .Read = {} };
+    }
+};
+
+fn shownOf3(ev: RtC.Event) !*const RtC.Shown {
+    if (ev != .shown) {
+        std.debug.print("expected a shown event, got {any}\n", .{ev});
+        return error.NotShown;
+    }
+    return ev.shown;
+}
+
+test "a projection is read in no window, its answer kept for the app, and project is handed no window" {
+    var asked: CoreC.Asked = .{};
+    var core: CoreC = .{ .asked = &asked };
+    const rt = RtC.create(gpa, .of(&core));
+    defer rt.destroy();
+    _ = try shownOf3(rt.start());
+    // An unknown document opens no window: the route read the projection in no window.
+    const none = try shownOf3(rt.send(null, .open, .{ .doc = .b }, null));
+    try expectEqual(0, none.windows.len);
+    try expectEqual(1, asked.count);
+    try expectEqual(null, asked.in[0]);
+    // The answer is kept for the app while the live state stands, and a window's is its own.
+    try expect(rt.answer(null, .known, .b) == false);
+    try expectEqual(1, asked.count);
+    const opened = try shownOf3(rt.send(null, .open, .{ .doc = .a }, null));
+    try expectEqual(1, opened.windows.len);
+    const id = opened.windows[0].id;
+    try expect(rt.answer(id, .known, .a));
+    try expectEqual(@as(?u64, id), asked.last());
+}
+
+test "a Busy of a .reopen met while an error is routed ends the routing, the window keeping the error" {
+    var asked: CoreC.Asked = .{};
+    var core: CoreC = .{ .asked = &asked };
+    const rt = RtC.create(gpa, .of(&core));
+    defer rt.destroy();
+    _ = rt.start();
+    const id = (try shownOf3(rt.send(null, .open, .{ .doc = .a }, null))).windows[0].id;
+    _ = try shownOf3(rt.send(id, .keep, {}, null));
+    try expectEqual(1, rt.takeStarted().len);
+    // The try fails at its first step while the keep takes the slot: its error route reaches the
+    // .reopen, which can't begin the window again; the routing ends there.
+    const failed = try shownOf3(rt.send(id, .@"try", {}, null));
+    const w = failed.window(id).?;
+    try expectEqual(.DocView, w.top().?.view);
+    try expectEqual(C.Error.Broken, w.@"error".?.name);
+    try expectEqual(1, failed.running.len);
+}
+
+test "an error of the app's that no window shows is in the event, until an action of the app" {
+    var asked: CoreC.Asked = .{};
+    var core: CoreC = .{ .asked = &asked };
+    const rt = RtC.create(gpa, .of(&core));
+    defer rt.destroy();
+    _ = rt.start();
+    _ = try shownOf3(rt.send(null, .fetch, {}, null));
+    const fetch = rt.takeStarted()[0].*;
+    const failed = try shownOf3(rt.resolve(fetch.call.id, fetch.step, .{ .failure = .{ .name = .Broken } }));
+    try expectEqual(0, failed.windows.len);
+    try expectEqual(C.Error.Broken, failed.@"error".?.name);
+    const cleared = try shownOf3(rt.send(null, .about, {}, null));
+    try expectEqual(null, cleared.@"error");
+}
+
+test "a cancel of a call of a closing window is refused" {
+    var asked: CoreC.Asked = .{};
+    var core: CoreC = .{ .asked = &asked };
+    const rt = RtC.create(gpa, .of(&core));
+    defer rt.destroy();
+    _ = rt.start();
+    const id = (try shownOf3(rt.send(null, .open, .{ .doc = .a }, null))).windows[0].id;
+    const holding = try shownOf3(rt.send(id, .hold, {}, null));
+    try expect(holding.blocking(id).?.cancellable);
+    const hold = rt.takeStarted()[0].*;
+    const closing = try shownOf3(rt.send(id, .close, {}, null));
+    try expect(!closing.blocking(id).?.cancellable);
+    try expectEqual(.not_cancellable, rt.cancel(hold.call.id).rejected.reason);
+    const closed = try shownOf3(rt.resolve(hold.call.id, hold.step, .{ .result = .{ .Read = {} } }));
+    try expectEqual(null, closed.window(id));
 }

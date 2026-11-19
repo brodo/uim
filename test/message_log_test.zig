@@ -672,7 +672,7 @@ test "the check of a message hashes every open view: one that differs only under
             .closing = false,
             .front = 1,
         };
-        s.* = .{ .windows = w[0..1], .app_actions = &.{}, .running = &.{}, .quitting = false };
+        s.* = .{ .windows = w[0..1], .app_actions = &.{}, .@"error" = null, .running = &.{}, .quitting = false };
         check.* = .of(.{ .event = .{ .shown = s }, .started = &.{}, .switched = &.{} });
     }
     try expectEqual(uim.message_log.Part.event, Log.Check.differs(checks[0], checks[1]).?);

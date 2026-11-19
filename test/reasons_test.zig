@@ -408,7 +408,7 @@ test "the check of a log's line hashes what is withheld and its words" {
             .closing = false,
             .front = 1,
         };
-        e.* = .{ .windows = w[0..1], .app_actions = &.{}, .running = &.{}, .quitting = false };
+        e.* = .{ .windows = w[0..1], .app_actions = &.{}, .@"error" = null, .running = &.{}, .quitting = false };
         check.* = .of(.{ .event = .{ .shown = e }, .started = &.{}, .switched = &.{} });
     }
     try expectEqual(uim.message_log.Part.event, Log.Check.differs(checks[0], checks[1]).?);

@@ -243,8 +243,9 @@ document and many at once, each of a kind the machine names
 `Window`: its id and its params, its stack of views and its revision, the error it shows, the
 form of its top view with the edits and refusals of each form, its slot of blocking and detached
 calls, its live state and the answers of the projections read in it, and whether a close waits
-for its calls. The rest is the app's: its live state, its own slot of the calls made in no
-window, the calls of the background, the turns of subjects and of effects, the runs of the
+for its calls. The rest is the app's: its live state and the answers of the projections read in
+no window, its own slot of the calls made in no window with the error no window shows, the calls
+of the background, the turns of subjects and of effects, the runs of the
 sources and whether the session runs, quits or has ended. Messages to a window name it by its
 id, and one `Shown` event holds every open window. A machine that names no windows has one,
 which the host, the C ABI and the simulator drive as the one window of the app
@@ -255,10 +256,12 @@ which the host, the C ABI and the simulator drive as the one window of the app
   - The app core owns a **model**. Machine conditions read `App.state()`, a projection of that
     model of the `state` type of the machine, and the **projections that take a param**, each a
     fact of the model about a value a view holds, such as whether the item a menu is on can be
-    moved, which the app core answers with its `project` hook for the param of the top view.
-    An answer has few values, and the runtime keeps it beside the live state, as long as the
-    live state stands
-    ([ADR 0196](../../docs/adr/0196-a-condition-reads-a-projection-of-the-model-that-takes-a-param.md)).
+    moved, which the app core answers with its `project` hook for the param of the top view,
+    handed the window it is read in, or none in a route reached in no window.
+    An answer has few values, and the runtime keeps it beside the live state, per window and
+    once for the app, as long as the live state stands
+    ([ADR 0196](../../docs/adr/0196-a-condition-reads-a-projection-of-the-model-that-takes-a-param.md),
+    [ADR 0224](../../docs/adr/0224-what-a-place-with-no-window-reads-and-what-a-reopen-leaves.md)).
     Each view gets its own **view model**
     (`App.view_model`), so shells render data without computing anything. The machine names a
     type for each view model, so the compiler checks what the app core builds. A `Shown` event
@@ -354,8 +357,9 @@ which the host, the C ABI and the simulator drive as the one window of the app
     each payload fills; the windows: a
     machine of three kinds and some sixty views, windows opened, brought to the front, reopened
     and closed, a blocking call in each of two windows, a writer of one subject in one window
-    waiting for one in another, a close that waits, the app's actions, a source per window and a
-    message to a closed window
+    waiting for one in another, a close that waits, the app's actions, a source per window, a
+    message to a closed window, a projection read in no window, a `.reopen` met while an error
+    is routed, the app's error in the event and a cancel of a call of a closing window
   - Uses: A toy `App`; the test acts as the host. A machine that names no windows is driven as
     the host drives its one window (`test/one_window.zig`)
   - Zig: `test/runtime_test.zig`, `test/steps_test.zig`, `test/sources_test.zig`,

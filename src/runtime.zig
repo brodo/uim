@@ -142,7 +142,8 @@ pub const RejectedReason = enum(u32) {
     /// A request id the runtime never handed out, or a step its call has
     /// not reached.
     unknown_request = 8,
-    /// The operation of the request can't be cancelled.
+    /// The operation of the request can't be cancelled, or a close of its
+    /// window waits for it.
     not_cancellable = 9,
     /// The task is running already.
     already_running = 10,
@@ -662,8 +663,10 @@ pub fn Runtime(comptime M: type) type {
         /// brought to the front, a view opened or closed, was shown again, or
         /// the data of an open view changed. `windows` is every open window,
         /// in the order they opened, none at all a normal state.
-        /// `app_actions` are the app's actions offered with no window.
-        /// `running` lists the calls in flight, each with its window, its
+        /// `app_actions` are the app's actions offered with no window, and
+        /// `error` the app's error that no window shows: that of a call made
+        /// in no window whose error route went on to no window, until an
+        /// accepted action of the app clears it. `running` lists the calls in flight, each with its window, its
         /// progress and what it is doing; `blocking` finds the one a window
         /// waits for. `quitting` says that a quit waits for the calls of
         /// `running` to end: no action is offered, and none of them can be
@@ -672,6 +675,7 @@ pub fn Runtime(comptime M: type) type {
         pub const Shown = struct {
             windows: []const OpenWindow,
             app_actions: []const M.Action,
+            @"error": ?ErrorInfo,
             running: []const Entry,
             quitting: bool,
 
@@ -873,7 +877,7 @@ pub fn Runtime(comptime M: type) type {
                 onExternal: *const fn (*anyopaque, ?M.WindowRef, M.Notification) void,
                 sources: *const fn (Allocator, *const anyopaque, ?M.WindowRef, M.Source) []const M.SourceRequest,
                 onSourceEnded: *const fn (*anyopaque, ?M.WindowRef, M.SourceRequest, ?OpError) void,
-                project: *const fn (Allocator, *const anyopaque, M.WindowRef, M.Argument, []const Running) M.Answer,
+                project: *const fn (Allocator, *const anyopaque, ?M.WindowRef, M.Argument, []const Running) M.Answer,
             };
 
             /// Wraps a pointer to an implementation. Each hook that is about
@@ -942,8 +946,9 @@ pub fn Runtime(comptime M: type) type {
             ///   condition names its reasons.
             /// - `project(arena, comptime projection, window, argument: M.ArgumentOf(projection),
             ///   running) M.AnswerOf(projection)`: the answer of a projection of the model for an
-            ///   argument, in a window, asked when a condition there first reads it while the
-            ///   live state stands, and kept, per window, as long as the live state is. It
+            ///   argument, in a window, or in none (`window` null) for a route reached in no
+            ///   window, asked when a condition there first reads it while the live state stands,
+            ///   and kept, per window and once for the app, as long as the live state is. It
             ///   switches over the projections, so one without an answer doesn't compile. It may
             ///   be left out if the machine declares none.
             /// And any of:
@@ -1238,7 +1243,7 @@ pub fn Runtime(comptime M: type) type {
                     fn project(
                         a: Allocator,
                         p: *const anyopaque,
-                        window: M.WindowRef,
+                        window: ?M.WindowRef,
                         argument: M.Argument,
                         in_flight: []const Running,
                     ) M.Answer {
@@ -1464,14 +1469,14 @@ pub fn Runtime(comptime M: type) type {
             window: ?WindowCx,
         };
 
-        /// The answers of the projections in a window, which a condition reads.
+        /// The answers of the projections in a window, or in none, which a condition reads.
         const Answers = struct {
             rt: *Self,
-            /// Null where no window is: the checks refuse a projection there.
+            /// Null where no window is: the answers are the app's.
             w: ?*Window,
 
             pub fn answer(x: Answers, comptime p: M.Projection, argument: M.ArgumentOf(p)) M.AnswerOf(p) {
-                return x.rt.answerIn(x.w.?, p, argument);
+                return x.rt.answerIn(x.w, p, argument);
             }
         };
 
@@ -1622,9 +1627,16 @@ pub fn Runtime(comptime M: type) type {
         /// flight changed: it is built again when something reads it.
         live: ?State = null,
         live_arena: ArenaAllocator,
+        /// The answers of the projections read in no window while the live
+        /// state stands, each with a copy of its argument, in
+        /// `app_answered_arena`. Forgotten with the live state.
+        app_answered: std.ArrayList(Answered) = .empty,
+        app_answered_arena: ArenaAllocator,
         broken_cause: []const u8 = "",
         /// Steps the current message has taken in `resolveTarget`.
         steps: usize = 0,
+        /// How many error routes the current message is following, one inside another.
+        routing: u32 = 0,
         /// Told each case of a route and each error route the machine
         /// takes, each call that ends without an error, and each run of a
         /// source turned on and off. A host and the C ABI set none.
@@ -1788,6 +1800,7 @@ pub fn Runtime(comptime M: type) type {
                 .scratch = .init(gpa),
                 .query = .init(gpa),
                 .live_arena = .init(gpa),
+                .app_answered_arena = .init(gpa),
                 .switched_arena = .init(gpa),
             };
             return rt;
@@ -1815,6 +1828,7 @@ pub fn Runtime(comptime M: type) type {
             rt.scratch.deinit();
             rt.query.deinit();
             rt.live_arena.deinit();
+            rt.app_answered_arena.deinit();
             for (rt.runs.items) |box| rt.freeRun(box);
             rt.runs.deinit(rt.gpa);
             for (rt.ended_runs.items) |box| rt.freeRun(box);
@@ -1902,24 +1916,27 @@ pub fn Runtime(comptime M: type) type {
         }
 
         /// The app core's answer to the projection `p` for `argument` in the
-        /// open window `window`: the one kept there while the live state
-        /// stands, or asked of its `project` hook and kept, with a copy of the
-        /// argument, until the live state is forgotten. What the conditions
-        /// read, and a driver's query.
-        pub fn answer(rt: *Self, window: u64, comptime p: M.Projection, argument: M.ArgumentOf(p)) M.AnswerOf(p) {
-            return rt.answerIn(rt.openWindow(window).?, p, argument);
+        /// open window `window`, or in none for null: the one kept there while
+        /// the live state stands, or asked of its `project` hook and kept, with
+        /// a copy of the argument, until the live state is forgotten. What the
+        /// conditions read, and a driver's query.
+        pub fn answer(rt: *Self, window: ?u64, comptime p: M.Projection, argument: M.ArgumentOf(p)) M.AnswerOf(p) {
+            const w = if (window) |id| rt.openWindow(id).? else null;
+            return rt.answerIn(w, p, argument);
         }
 
-        fn answerIn(rt: *Self, w: *Window, comptime p: M.Projection, argument: M.ArgumentOf(p)) M.AnswerOf(p) {
+        fn answerIn(rt: *Self, in: ?*Window, comptime p: M.Projection, argument: M.ArgumentOf(p)) M.AnswerOf(p) {
             const name = @tagName(p);
-            for (w.answered.items) |kept| switch (kept.argument) {
-                p => |of| if (typed.eql(of, argument)) return @field(kept.answer, name),
-                else => {},
+            const kept_answers = if (in) |w| &w.answered else &rt.app_answered;
+            const arena = if (in) |w| &w.answered_arena else &rt.app_answered_arena;
+            for (kept_answers.items) |kept| if (std.meta.activeTag(kept.argument) == p) {
+                if (typed.eql(@field(kept.argument, name), argument)) return @field(kept.answer, name);
             };
-            const a = w.answered_arena.allocator();
+            const a = arena.allocator();
             const asked = @unionInit(M.Argument, name, typed.clone(a, argument));
-            const given = rt.app.vtable.project(a, rt.app.ptr, w.ref(), asked, rt.running(a));
-            must(w.answered.append(a, .{ .argument = asked, .answer = given }));
+            const window: ?M.WindowRef = if (in) |w| w.ref() else null;
+            const given = rt.app.vtable.project(a, rt.app.ptr, window, asked, rt.running(a));
+            must(kept_answers.append(a, .{ .argument = asked, .answer = given }));
             return @field(given, name);
         }
 
@@ -2277,7 +2294,8 @@ pub fn Runtime(comptime M: type) type {
         /// (or a result, if it was too late), and `step` is handed that.
         /// The mark holds until a step ends with `Cancelled`: an effect asked
         /// for while it holds is cancelled at once. A call that is no longer
-        /// in flight is left alone.
+        /// in flight is left alone. A call of a closing window is not
+        /// cancelled: the close waits for it to end.
         pub fn cancel(rt: *Self, request_id: u64) Event {
             return rt.after(rt.cancelMessage(request_id));
         }
@@ -2291,6 +2309,8 @@ pub fn Runtime(comptime M: type) type {
             if (rt.findBox(request_id)) |box| {
                 if (!box.request.cancellable)
                     return reject(message, .not_cancellable, "the operation can't be cancelled");
+                // A close waits for the call to end, as its entry in `running` says.
+                if (rt.closingCall(box)) return reject(message, .not_cancellable, "its window is closing");
                 // A step that waits for the turn of its effect ends now, its effect never handed.
                 if (box.in_effect_turn == .waits) {
                     box.in_effect_turn = .none;
@@ -3293,6 +3313,8 @@ pub fn Runtime(comptime M: type) type {
                 .{ op, err.name, err.cause },
             ));
             slot.err_quiet = next.quiet;
+            rt.routing += 1;
+            defer rt.routing -= 1;
             return rt.resolveTarget(in, next.target, action, payload, context, null, null, op);
         }
 
@@ -3492,7 +3514,9 @@ pub fn Runtime(comptime M: type) type {
         /// sources are turned off, and it begins at the kind's `start`. Where
         /// another window has those params, that one comes to the front and
         /// `w` stays as it is. Where a call holds the slot of `w`, the
-        /// operation `via` it was reached from fails with `Busy`.
+        /// operation `via` it was reached from fails with `Busy`; met while an
+        /// error is routed, the routing ends there instead, and `w` stays as it
+        /// is with the error that was being routed.
         fn reopen(
             rt: *Self,
             w: *Window,
@@ -3510,6 +3534,7 @@ pub fn Runtime(comptime M: type) type {
                 return rt.snapshot();
             };
             if (w.slot.pending) |p| {
+                if (rt.routing != 0) return rt.snapshot();
                 const op = via orelse return rt.broken("a `.reopen` while the slot is taken, from no operation");
                 const cause = print(a, "waiting for {t}", .{p.request.call.op});
                 const busy_now: OpError = .{ .name = .Busy, .cause = cause };
@@ -3761,6 +3786,7 @@ pub fn Runtime(comptime M: type) type {
             shown.* = .{
                 .windows = windows_shown,
                 .app_actions = rt.offerApp(a),
+                .@"error" = if (rt.app_slot.err_quiet) null else rt.app_slot.err,
                 .running = rt.entriesOf(a, in_flight),
                 .quitting = rt.status == .quitting,
             };
@@ -4026,6 +4052,8 @@ pub fn Runtime(comptime M: type) type {
         /// those of the windows, the forms or the answers of the projections.
         fn changed(rt: *Self) void {
             rt.live = null;
+            rt.app_answered = .empty;
+            _ = rt.app_answered_arena.reset(.retain_capacity);
             for (rt.opened.items) |w| {
                 w.form = null;
                 w.state = null;

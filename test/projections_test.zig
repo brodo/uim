@@ -150,7 +150,7 @@ pub const Core = struct {
         c: *const Core,
         _: Allocator,
         comptime p: M.Projection,
-        _: M.WindowRef,
+        _: ?M.WindowRef,
         id: M.ArgumentOf(p),
         _: []const Rt.Running,
     ) M.AnswerOf(p) {
