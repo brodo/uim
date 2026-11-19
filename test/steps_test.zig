@@ -544,27 +544,31 @@ test "a reading hook reads what a call in flight was made with, also while it wa
     const ev = try shown(s.rt.send(.save, .{ .path = "a" }, null));
     try expectEqual(.waiting, s.rt.turnOf(2).?);
     try expectStrings(&.{ "2 Op.Save save a fix a.txt,b.txt", "1 Op.Pull pull a" }, s.made_with.items);
-    // The event is data a driver copies: its entries hold no record of the call.
-    try expectEqual(null, ev.running[0].data().call(.@"Op.Save"));
+    // A driver has the calls as the hooks get them from the runtime, the waiting save among them.
+    const in_flight = s.rt.running(s.arena.allocator());
+    try expectEqual(2, in_flight.len);
+    try expectEqual(ev.running[0].id, in_flight[0].id);
+    const waiting = in_flight[0].call(.@"Op.Save").?;
+    try expectEqualStrings("fix", waiting.request.?.note);
+    try expectEqual(null, waiting.step);
+    try expectEqual(null, in_flight[0].call(.@"Op.Pull"));
+    // The event is data a driver copies: its entries hold no record of the call, and can't be read
+    // as one.
+    try expect(!@hasField(R.Entry, "made"));
+    try expect(!@hasDecl(R.Entry, "call"));
+    // A `Running` has the record of its call: only the runtime makes one.
+    const fields = @typeInfo(R.Running).@"struct";
+    const made = comptime for (fields.field_names, 0..) |name, i| {
+        if (std.mem.eql(u8, name, "made")) break i;
+    } else unreachable;
+    try expect(@typeInfo(fields.field_types[made]) == .pointer);
+    try expectEqual(null, fields.field_attrs[made].default_value_ptr);
     // Its turn comes: the first step reads the request it was made with.
     _ = s.ok(1, .{ .@"Net.Fetch" = {} });
     _ = s.asked();
     _ = s.ok(1, .{ .@"Disk.Scan" = .{ .files = 1 } });
     try expectStrings(&.{"2 Disk.Clear"}, s.asked());
     try expectStrings(&.{"2 Op.Save save a fix a.txt,b.txt"}, s.made_with.items);
-    // A call a driver builds itself has none.
-    const built: R.Running = .{
-        .id = 9,
-        .op = .@"Op.Save",
-        .mode = .blocking,
-        .task = null,
-        .cancellable = false,
-        .cancelling = false,
-        .subject = null,
-        .effect = null,
-        .progress = null,
-    };
-    try expectEqual(null, built.call(.@"Op.Save"));
 }
 
 test "a call a newer one replaced takes no further step, and holds its subject until its effect ends" {

@@ -309,7 +309,7 @@ test "the typed functions read the view model of an event by its type, whichever
 
 /// An entry of `running` that waits for `effect` and has reported `progress`.
 fn entry(id: u64, op: g.Operation, effect: ?g.Effect, progress: ?g.Progress) Rt.Entry {
-    return .of(.{
+    return .{
         .id = id,
         .op = op,
         .mode = .concurrent,
@@ -319,7 +319,7 @@ fn entry(id: u64, op: g.Operation, effect: ?g.Effect, progress: ?g.Progress) Rt.
         .subject = null,
         .effect = effect,
         .progress = progress,
-    }, "");
+    };
 }
 
 test "an entry of running carries a copy of its progress, which the typed functions read per effect" {

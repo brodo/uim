@@ -1432,16 +1432,20 @@ Calls and steps:
   whatever is current when the effect reaches it.
 - `running` is the list of the calls in flight, each with its id, operation, task, mode,
   subject, the effect it waits for and that effect's latest progress data. The runtime keeps the
-  calls, each with what it kept, which is no field of `running`; `state` and `view_model` are
-  handed `running`, so the app core keeps no table of its own. It is data: it holds no words.
+  calls, each with what it kept, which is no field of `running`; `state`, `view_model` and
+  `project` are handed `running`, so the app core keeps no table of its own. It is data: it holds no words.
   An entry reads what its call was made with, for the operation the app core names: `call(op)`
   is the call as the other hooks of a call get it, with its action and payload, its params, its
   request, the step it waits for and what it kept, to read during the hook; null for a call of
   another operation. A call that waits for one of its subject has all of it but a step, so a
   view model can say what such a call is about to change
   ([ADR 0131](../../docs/adr/0131-a-reading-hook-reads-what-a-call-in-flight-was-made-with.md)).
-  The entries of a `Shown` event are data a driver copies, without the call: their `call` is
-  null.
+  Only the runtime makes an entry of `running`, with its record of the call. The entries of a
+  `Shown` event are data a driver copies, without the call, and are not handed to a hook: a
+  driver that wants what a hook says of the calls in flight asks the runtime for the live
+  state, a projection's answer or the event's view models, and one that calls a hook itself
+  has the list from the runtime, `running(a)`, valid until the next message
+  ([ADR 0203](../../docs/adr/0203-a-driver-has-the-calls-in-flight-from-the-runtime-and-an-event-hands-none-to-a-hook.md)).
 - `doing(op, call)` says what a call in flight is doing, in the app's words, such as
   "Uploading…": `call.step` is its step, `call.effect` its effect. The runtime asks it once for
   each call when it builds a `Shown` event, and the call's entry in the event carries the text

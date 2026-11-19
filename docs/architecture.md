@@ -1468,8 +1468,8 @@ It says what the machine does while its call runs, whatever steps the call takes
   its error routes, the one slot and latest-wins are the operation's and read no step.
 - **One table.** The runtime keeps the calls in flight, each under its id with its operation,
   task, subject, request, the effect it waits for and that effect's latest progress data, and
-  what the call kept between its steps, and hands the list (`running`) to the `state` and
-  `viewModel` hooks, as data without words. The app core keeps no table of its own: what
+  what the call kept between its steps, and hands the list (`running`) to the `state`,
+  `viewModel` and `project` hooks, as data without words. The app core keeps no table of its own: what
   `step` finds on the way, it keeps on the call (§7.3), and the runtime frees it when the call
   ends. A reading hook reads what a call of the list was made with where it names the
   operation: `running[i].call(op)` is a `?Call(op)`, the call as `doing` gets it, with its
@@ -1479,8 +1479,15 @@ It says what the machine does while its call runs, whatever steps the call takes
   ([ADR 0131](../../docs/adr/0131-a-reading-hook-reads-what-a-call-in-flight-was-made-with.md)).
   The `shown` event carries the list too, and each of its entries also says what the call is
   doing, in the words of the app core's `doing` hook, which the runtime asks once per call when
-  it builds the event (ADR 0064). An entry of an event holds no call: an event is data a driver
-  copies whole, and it outlives the calls it lists.
+  it builds the event (ADR 0064). An entry of an event holds no call, and is not handed to a
+  hook: an event is data a driver copies whole, and it outlives the calls it lists. Only the
+  runtime makes a `Running`, with its record of the call. A driver that wants what a hook says
+  of the calls in flight asks the runtime, which runs the hook with its records:
+  `Runtime.state()` for the live state, `Runtime.answer(p, argument)` for a projection, and
+  the event's view models. `Runtime.running(a)` hands a driver that calls a hook itself the
+  list the hooks get, valid until the next message; a driver that calls one with no calls
+  passes `&.{}`
+  ([ADR 0203](../../docs/adr/0203-a-driver-has-the-calls-in-flight-from-the-runtime-and-an-event-hands-none-to-a-hook.md)).
 - **Tasks.** The machine declares tasks under `tasks`, for example
   `.{ .name = .AutoSync, .op = .@"Op.Sync", .when = .signedIn }`. A source starts one, such as
   an interval, `.{ .name = .@"Sync.Due", .starts = &.{.AutoSync}, .when = .signedIn, .request =

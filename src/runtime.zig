@@ -354,9 +354,11 @@ pub fn Runtime(comptime M: type) type {
             fail: OpError,
         };
 
-        /// A call in flight, as the reading hooks `state` and `viewModel`
-        /// get it: data, without words. `call(op)` reads what the call was
-        /// made with, for a call of `op`.
+        /// A call in flight, as the reading hooks `state`, `viewModel` and
+        /// `project` get it: data, without words. `call(op)` reads what the
+        /// call was made with, for a call of `op`. Only the runtime makes
+        /// one, with its record of the call: a driver has the list from
+        /// `Runtime.running`.
         pub const Running = struct {
             id: u64,
             op: M.Operation,
@@ -373,20 +375,18 @@ pub fn Runtime(comptime M: type) type {
             /// The data of the latest progress report of that effect: its case.
             /// Null for a call whose effect reported nothing.
             progress: ?M.Progress,
-            /// The runtime's record of the call, which `call` reads; null in
-            /// one a driver builds itself.
-            made: ?*const Box = null,
+            /// The runtime's record of the call, which `call` reads.
+            made: *const Box,
 
             /// The call as the other hooks of a call of `op` get it, if it
             /// is one, while the hook it was handed to runs: its action with
             /// the payload, its params, the request `prepare` made, its
             /// subject, the step it waits for and what it kept, all of
             /// them the call's, read-only. Null for a call of another
-            /// operation, and for one a driver builds itself.
-            pub fn call(running: *const Running, comptime op: M.Operation) ?Call(op) {
-                if (running.op != op) return null;
-                const box = running.made orelse return null;
-                return callFrom(op, &box.request.call, box);
+            /// operation.
+            pub fn call(in_flight: *const Running, comptime op: M.Operation) ?Call(op) {
+                if (in_flight.op != op) return null;
+                return callFrom(op, &in_flight.made.request.call, in_flight.made);
             }
         };
 
@@ -409,7 +409,10 @@ pub fn Runtime(comptime M: type) type {
         /// A call in flight, as the `shown` event lists it: the fields of
         /// its `Running` but the runtime's record of the call, which the
         /// event outlives, and what it is doing, in the app's words. An
-        /// event is data: a driver copies it whole.
+        /// event is data: a driver copies it whole. An entry is what a shell
+        /// and a driver read of a call, and is not handed to a hook: a
+        /// driver that wants what a hook says of the calls in flight asks
+        /// the runtime.
         pub const Entry = struct {
             id: u64,
             op: M.Operation,
@@ -437,20 +440,11 @@ pub fn Runtime(comptime M: type) type {
                 break :blk done;
             };
 
-            /// The entry of the call `running` is, with the words `doing`.
-            pub fn of(running: Running, doing: []const u8) Entry {
+            /// The entry of the call `in_flight` is, with the words `doing`.
+            pub fn of(in_flight: Running, doing: []const u8) Entry {
                 var out: Entry = undefined;
-                inline for (shared) |name| @field(out, name) = @field(running, name);
+                inline for (shared) |name| @field(out, name) = @field(in_flight, name);
                 out.doing = doing;
-                return out;
-            }
-
-            /// The call as the reading hooks get it, without the runtime's
-            /// record of it: its `call` is null.
-            pub fn data(entry: *const Entry) Running {
-                var out: Running = undefined;
-                inline for (shared) |name| @field(out, name) = @field(entry, name);
-                out.made = null;
                 return out;
             }
 
@@ -635,13 +629,6 @@ pub fn Runtime(comptime M: type) type {
             pub fn blocking(shown: *const Shown) ?*const Entry {
                 for (shown.running) |*r| if (r.mode == .blocking) return r;
                 return null;
-            }
-
-            /// The calls of `running` as the reading hooks get them, in `a`.
-            pub fn calls(shown: *const Shown, a: Allocator) []const Running {
-                var out: std.ArrayList(Running) = .empty;
-                for (shown.running) |*entry| must(out.append(a, entry.data()));
-                return out.items;
             }
         };
 
@@ -1483,9 +1470,20 @@ pub fn Runtime(comptime M: type) type {
             };
             const a = rt.answered_arena.allocator();
             const asked = @unionInit(M.Argument, name, typed.clone(a, argument));
-            const given = rt.app.vtable.project(a, rt.app.ptr, asked, rt.runningList(a));
+            const given = rt.app.vtable.project(a, rt.app.ptr, asked, rt.running(a));
             must(rt.answered.append(a, .{ .argument = asked, .answer = given }));
             return @field(given, name);
+        }
+
+        /// The calls in flight as the reading hooks get them, each with the
+        /// runtime's record of it, allocated in `a`: the pending one first,
+        /// then those in the background, in their order. For a driver that
+        /// calls a hook itself; valid until the next message.
+        pub fn running(rt: *const Self, a: Allocator) []const Running {
+            var out: std.ArrayList(Running) = .empty;
+            if (rt.pending) |p| must(out.append(a, rt.runningOf(p)));
+            for (rt.background.values()) |b| must(out.append(a, rt.runningOf(b)));
+            return out.items;
         }
 
         /// Is the call still in flight? False once it ended or a newer one
@@ -2703,16 +2701,16 @@ pub fn Runtime(comptime M: type) type {
             if (rt.status != .quitting) try rt.leaveViewsThatLostTheirGround();
             _ = rt.shown_arena.reset(.retain_capacity);
             const a = rt.shown_arena.allocator();
-            const running = rt.runningList(a);
+            const in_flight = rt.running(a);
             // Every open view shows what the model says now: its view model is built with each event.
             const stack = must(a.alloc(OpenView, rt.stack.items.len));
             for (stack, rt.stack.items) |*open, fb| open.* = .{
                 .view = fb.frame.view,
                 .kind = viewDef(fb.frame.view).kind,
                 .params = fb.frame.params,
-                .view_model = rt.app.vtable.viewModel(a, rt.app.ptr, fb.frame, running),
+                .view_model = rt.app.vtable.viewModel(a, rt.app.ptr, fb.frame, in_flight),
             };
-            const entries = rt.entriesOf(a, running);
+            const entries = rt.entriesOf(a, in_flight);
             const offered = rt.offer(a, true);
             const shown = must(a.create(Shown));
             shown.* = .{
@@ -2924,7 +2922,7 @@ pub fn Runtime(comptime M: type) type {
             if (rt.live == null) {
                 _ = rt.live_arena.reset(.retain_capacity);
                 const a = rt.live_arena.allocator();
-                rt.live = rt.app.vtable.state(a, rt.app.ptr, rt.runningList(a));
+                rt.live = rt.app.vtable.state(a, rt.app.ptr, rt.running(a));
             }
             return &rt.live.?;
         }
@@ -2995,24 +2993,15 @@ pub fn Runtime(comptime M: type) type {
             return request_id > 0 and request_id < rt.next_id;
         }
 
-        /// The calls in flight as data, for the reading hooks: the pending
-        /// one first, then those in the background, in their order.
-        fn runningList(rt: *Self, a: Allocator) []const Running {
-            var out: std.ArrayList(Running) = .empty;
-            if (rt.pending) |p| must(out.append(a, rt.runningOf(p)));
-            for (rt.background.values()) |b| must(out.append(a, rt.runningOf(b)));
-            return out.items;
-        }
-
-        /// The entries of the event for `running`, which `runningList`
-        /// made: the `doing` hook is asked once for each call.
-        fn entriesOf(rt: *Self, a: Allocator, running: []const Running) []const Entry {
+        /// The entries of the event for `in_flight`, which `running` made:
+        /// the `doing` hook is asked once for each call.
+        fn entriesOf(rt: *Self, a: Allocator, in_flight: []const Running) []const Entry {
             var out: std.ArrayList(Entry) = .empty;
             const doing = rt.app.vtable.doing;
-            if (rt.pending) |p| must(out.append(a, .of(running[out.items.len], doing(a, rt.app.ptr, p))));
+            if (rt.pending) |p| must(out.append(a, .of(in_flight[out.items.len], doing(a, rt.app.ptr, p))));
             for (rt.background.values()) |b|
-                must(out.append(a, .of(running[out.items.len], doing(a, rt.app.ptr, b))));
-            std.debug.assert(out.items.len == running.len);
+                must(out.append(a, .of(in_flight[out.items.len], doing(a, rt.app.ptr, b))));
+            std.debug.assert(out.items.len == in_flight.len);
             return out.items;
         }
 

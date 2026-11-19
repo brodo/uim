@@ -1726,7 +1726,7 @@ fn inFlight(
 ) Rt.Entry {
     // A call of a task waits for a call of its subject here; the others for their effect.
     const effect: ?g.Effect = if (task != null) null else std.meta.stringToEnum(g.Effect, @tagName(op)[3..]).?;
-    return .of(.{
+    return .{
         .id = id,
         .op = op,
         .mode = mode,
@@ -1736,7 +1736,8 @@ fn inFlight(
         .subject = null,
         .effect = effect,
         .progress = progress,
-    }, doing);
+        .doing = doing,
+    };
 }
 
 /// The view model of the top view.

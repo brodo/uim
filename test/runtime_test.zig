@@ -1182,10 +1182,10 @@ test "the reading hooks get the calls in flight as data, without words" {
     const ev = try Requests.shown(s.send(.run, {}));
     try expectStrings(&.{"1 Op.A -"}, s.seen.view_model_running);
     try expectStrings(&.{"1 Op.A -"}, s.seen.state_running);
-    // The entries of the event hold the same data.
+    // The entries of the event hold the same data as the calls the runtime hands a driver.
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    const calls = ev.calls(arena.allocator());
+    const calls = s.rt.running(arena.allocator());
     try expectEqual(ev.running[0].id, calls[0].id);
     try expectEqual(ev.running[0].op, calls[0].op);
 }
