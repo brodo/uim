@@ -1733,6 +1733,12 @@ It says what the machine does while its call runs, whatever steps the call takes
   with the default limit in the project's code, as does one of 1100 actions in a view and 1100
   cases in a route
   ([ADR 0134](../../docs/adr/0134-the-library-checks-routes-in-one-pass-and-raises-the-branch-limit-its-own-work-needs.md)).
+- **Names found by a hash.** Where the library looks a name up among many at compile time, it
+  keeps the names in a table hashed on their bytes (`check.NameTable`), whose `get` gives the
+  first put of a name, as a search in their order does: the action names of `compile.zig`, the
+  view, route or operation a target names, the actions of a view and their payload types in
+  the checks, and the C names the header declares. That work grows with the names, not with
+  their square.
 
 ### 7.4 Long lists: pages in the core, windows for the shell
 

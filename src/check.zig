@@ -570,11 +570,11 @@ fn Checker(comptime compiled: Types) type {
             comptime Params: ?type,
         ) ?[]const u8 {
             const global = Params == null;
-            var names: []const []const u8 = &.{};
+            var names: NameTable(void) = .{};
             for (list) |a| {
                 const here = at ++ ".actions." ++ @tagName(a.name);
-                if (contains(names, @tagName(a.name))) return say(here, "the action is already defined", .{});
-                names = names ++ .{@tagName(a.name)};
+                if (names.get(@tagName(a.name)) != null) return say(here, "the action is already defined", .{});
+                names.put(@tagName(a.name), {});
                 if (c.condition(here, a.when, if (global) .global else .own, Params)) |p| return p;
                 if (a.payload) |P| if (@typeInfo(P) != .@"struct") return say(here, "a payload is a struct", .{});
                 if (a.params) |constants| if (nullConstant(here, constants)) |p| return p;
@@ -598,9 +598,9 @@ fn Checker(comptime compiled: Types) type {
         /// An action of one name takes one payload type, or none, wherever
         /// it is declared.
         fn payloads(comptime d: def.Machine) ?[]const u8 {
-            var names: []const []const u8 = &.{};
-            var types: []const ?type = &.{};
-            var places: []const []const u8 = &.{};
+            // The payload type of each action name found so far, and where it was first found.
+            const First = struct { T: ?type, at: []const u8 };
+            var first: NameTable(First) = .{};
             var lists: []const []const def.Action = &.{d.global};
             var ats: []const []const u8 = &.{"global"};
             for (d.views) |v| {
@@ -609,19 +609,13 @@ fn Checker(comptime compiled: Types) type {
             }
             for (lists, ats) |list, at| for (list) |a| {
                 const here = at ++ ".actions." ++ @tagName(a.name);
-                for (names, types, places) |name, T, there| {
-                    if (!std.mem.eql(u8, name, @tagName(a.name))) continue;
-                    if (T != a.payload) return say(
+                if (first.get(@tagName(a.name))) |there| {
+                    if (there.T != a.payload) return say(
                         here,
                         "the action takes {s}, but {s} in {s}; an action has one payload type in the whole machine",
-                        .{ payloadName(a.payload), payloadName(T), there },
+                        .{ payloadName(a.payload), payloadName(there.T), there.at },
                     );
-                    break;
-                } else {
-                    names = names ++ .{@tagName(a.name)};
-                    types = types ++ .{a.payload};
-                    places = places ++ .{here};
-                }
+                } else first.put(@tagName(a.name), .{ .T = a.payload, .at = here });
             };
             return null;
         }
@@ -1243,6 +1237,45 @@ pub fn fieldAt(comptime S: type, comptime path: []const u8) ?type {
 /// `F` without its `?`.
 fn Bare(comptime F: type) type {
     return if (@typeInfo(F) == .optional) @typeInfo(F).optional.child else F;
+}
+
+/// Names with a value each, found at compile time by a hash of their bytes: a name looked up
+/// is compared with the names of its bucket alone, not with every name put before it. A
+/// bucket holds its names in the order they were put, so `get` gives the value of the first
+/// put of a name, as a search of the names in their order finds it.
+pub fn NameTable(comptime V: type) type {
+    return struct {
+        const Self = @This();
+        const bucket_count = 1024;
+        const Entry = struct { name: []const u8, value: V };
+
+        buckets: [bucket_count][]const Entry = @splat(&.{}),
+
+        /// The table of `names`, each with its place among them.
+        pub fn of(comptime names: []const []const u8) Self {
+            var t: Self = .{};
+            for (names, 0..) |name, i| t.put(name, i);
+            return t;
+        }
+
+        /// Puts `name` with `value`, after any put before.
+        pub fn put(comptime t: *Self, comptime name: []const u8, comptime value: V) void {
+            const b = bucketOf(name);
+            t.buckets[b] = t.buckets[b] ++ .{Entry{ .name = name, .value = value }};
+        }
+
+        /// The value of the first put of `name`, or null.
+        pub fn get(comptime t: *const Self, comptime name: []const u8) ?V {
+            for (t.buckets[bucketOf(name)]) |e| if (std.mem.eql(u8, e.name, name)) return e.value;
+            return null;
+        }
+
+        fn bucketOf(comptime name: []const u8) usize {
+            var h: u32 = 0x811c9dc5;
+            for (name) |b| h = (h ^ b) *% 0x01000193;
+            return h % bucket_count;
+        }
+    };
 }
 
 fn contains(comptime names: []const []const u8, comptime name: []const u8) bool {

@@ -32,6 +32,7 @@ const std = @import("std");
 const Writer = std.Io.Writer;
 const abi = @import("abi.zig");
 const cabi = @import("cabi.zig");
+const check = @import("check.zig");
 const compile = @import("compile.zig");
 const rt_mod = @import("runtime.zig");
 
@@ -1049,15 +1050,14 @@ fn checkNames(comptime M: type, comptime types: Types) void {
     }
 }
 
+/// The C names declared so far, each with what made it.
 const Declared = struct {
-    names: []const []const u8 = &.{},
-    origins: []const []const u8 = &.{},
+    origins: check.NameTable([]const u8) = .{},
 
     fn add(comptime into: *Declared, comptime name: []const u8, comptime origin: []const u8) void {
-        for (into.names, into.origins) |have, from| if (std.mem.eql(u8, have, name))
+        if (into.origins.get(name)) |from|
             @compileError(from ++ " and " ++ origin ++ " both make the C name <prefix>_" ++ name);
-        into.names = into.names ++ .{name};
-        into.origins = into.origins ++ .{origin};
+        into.origins.put(name, origin);
     }
 };
 

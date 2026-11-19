@@ -443,7 +443,7 @@ pub fn Compiled(comptime d: def.Machine) type {
             var lists: []const []const def.Action = &.{d.global};
             for (d.views) |v| lists = lists ++ .{v.actions};
             for (lists) |list| for (list) |a| {
-                const i = indexOf(action_names, @tagName(a.name)).?;
+                const i = action_index.get(@tagName(a.name)).?;
                 out[i] = if (a.payload) |P| std.mem.indexOfScalar(type, payload_cases, P).? else 0;
             };
             const done = out;
@@ -1569,13 +1569,27 @@ pub fn Compiled(comptime d: def.Machine) type {
 
         const action_names: []const []const u8 = blk: {
             @setEvalBranchQuota(quota);
-            var out: []const []const u8 = &.{};
             var lists: []const []const def.Action = &.{d.global};
             for (d.views) |v| lists = lists ++ .{v.actions};
+            var total = 0;
+            for (lists) |list| total += list.len;
+            var out: [total][]const u8 = undefined;
+            var len = 0;
+            var seen: check.NameTable(void) = .{};
             for (lists) |list| for (list) |a| {
-                if (indexOf(out, @tagName(a.name)) == null) out = out ++ .{@tagName(a.name)};
+                if (seen.get(@tagName(a.name)) != null) continue;
+                seen.put(@tagName(a.name), {});
+                out[len] = @tagName(a.name);
+                len += 1;
             };
-            break :blk out;
+            const done = out[0..len].*;
+            break :blk &done;
+        };
+
+        /// The place of each action name in `action_names`.
+        const action_index: check.NameTable(usize) = blk: {
+            @setEvalBranchQuota(quota);
+            break :blk .of(action_names);
         };
 
         const form_names = namesOf(d.forms);
@@ -1803,7 +1817,7 @@ pub fn Compiled(comptime d: def.Machine) type {
                 const here = at ++ ".actions." ++ @tagName(a.name);
                 if (a.params) |c| knownParams(c, here);
                 action.* = .{
-                    .action = indexOf(action_names, @tagName(a.name)).?,
+                    .action = action_index.get(@tagName(a.name)).?,
                     .do = target(a.do, here),
                     .then = if (a.then) |t| target(t, here) else null,
                     .valid_form = a.valid_form,
@@ -1848,17 +1862,22 @@ pub fn Compiled(comptime d: def.Machine) type {
                 .home => return .home,
                 .stay => return .stay,
                 .quit => return .quit,
-                .name => if (indexOf(namesOf(d.views), @tagName(t.name.?))) |i|
-                    .{ .view = i }
-                else if (indexOf(namesOf(d.routes), @tagName(t.name.?))) |i|
-                    .{ .route = i }
-                else if (indexOf(namesOf(d.operations), @tagName(t.name.?))) |i|
-                    .{ .operation = i }
-                else
+                .name => node_index.get(@tagName(t.name.?)) orelse
                     @compileError(at ++ ": \"" ++ @tagName(t.name.?) ++ "\" is not a view, a route or an operation"),
             };
             return if (t.replaces) .{ .replace = &named } else named;
         }
+
+        /// The node of each name of a view, a route and an operation, put in that order: what a
+        /// target that names it leads to, a view before a route or an operation of its name.
+        const node_index: check.NameTable(m.Target) = blk: {
+            @setEvalBranchQuota(quota);
+            var nodes: check.NameTable(m.Target) = .{};
+            for (d.views, 0..) |v, i| nodes.put(@tagName(v.name), .{ .view = i });
+            for (d.routes, 0..) |r, i| nodes.put(@tagName(r.name), .{ .route = i });
+            for (d.operations, 0..) |o, i| nodes.put(@tagName(o.name), .{ .operation = i });
+            break :blk nodes;
+        };
     };
 }
 
