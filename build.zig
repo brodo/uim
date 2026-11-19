@@ -25,6 +25,7 @@ pub fn build(b: *std.Build) void {
         "test/steps_test.zig",          "test/host_test.zig",        "test/sim_test.zig",
         "test/typed_executor_test.zig", "test/message_log_test.zig", "test/large_test.zig",
         "test/time_test.zig",           "test/sources_test.zig",     "test/reasons_test.zig",
+        "test/projections_test.zig",
     }) |path| {
         const tests = b.addTest(.{
             .root_module = b.createModule(.{
@@ -192,6 +193,30 @@ pub fn build(b: *std.Build) void {
         .{
             .name = "reason_one_c_name",
             .@"error" = "error: the reason a_b.c and the reason a.b_c both make the C name <prefix>_REASON_a_b_c",
+        },
+        .{
+            .name = "projection_not_declared",
+            .@"error" = "error: conditions.movable: it reads the projection \"movable\", " ++
+                "which the machine doesn't declare",
+        },
+        .{
+            .name = "projection_of_many_values",
+            .@"error" = "error: projections.infoOf: its answer, a ?projection_of_many_values.ItemInfo, " ++
+                "has too many values to try; a projection answers a bool, an exhaustive enum or an optional of one",
+        },
+        .{
+            .name = "projection_of_no_param",
+            .@"error" = "error: projections.movable: it takes the state open, but a projection takes a param, " ++
+                "`.param(.name)`; one that takes nothing is the live state",
+        },
+        .{
+            .name = "projection_in_task",
+            .@"error" = "error: tasks.Sync: the condition \"movable\" reads the projection movable, " ++
+                "which a task doesn't have",
+        },
+        .{
+            .name = "app_core_without_project",
+            .@"error" = "error: app_core_without_project.Core has no `project` hook for the machine's projections",
         },
         .{
             .name = "world_without_fail",

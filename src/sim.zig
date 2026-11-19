@@ -663,12 +663,13 @@ pub fn Simulation(comptime M: type) type {
 
         // ---- the values the conditions read ----
 
-        /// Does the explorer read `v` at the end of a message? The view, and a
-        /// value of the state with few values (`compile.valueCount`).
+        /// Does the explorer read `v` at the end of a message? The view, a
+        /// value of the state with few values (`compile.valueCount`), and a
+        /// projection, whose answer has few.
         fn readable(comptime v: M.Variable) bool {
             return switch (M.conditions.kindOf(v)) {
                 .view => true,
-                .state => compile.valueCount(M.ValueOf(v)) != null,
+                .state, .projection => compile.valueCount(M.ValueOf(v)) != null,
                 else => false,
             };
         }
@@ -727,16 +728,26 @@ pub fn Simulation(comptime M: type) type {
             unreachable;
         }
 
-        /// The combination of values of each input in `state` with `view`
-        /// on top, as its place in the explorer's tables.
-        fn valuesOf(state: *const M.State, view: M.View, out: *[inputs.len]u32) void {
+        /// The combination of values of each input in the live state of
+        /// `rt`, with `top` the top view, as its place in the explorer's
+        /// tables. A projection's value is the answer for the argument the
+        /// top view holds, null where it holds none.
+        fn valuesOf(rt: *Rt, top: Rt.Frame, out: *[inputs.len]u32) void {
             @setEvalBranchQuota(1_000_000);
+            const state = rt.state();
             inline for (inputs, 0..) |in, k| {
                 var combination: usize = 0;
                 inline for (in.vars) |v| {
                     const T = M.ValueOf(v);
-                    const of_view = comptime M.conditions.kindOf(v) == .view;
-                    const value = if (of_view) view else M.conditions.valueOf(v, state);
+                    const value: T = switch (comptime M.conditions.kindOf(v)) {
+                        .view => top.view,
+                        .projection => answer: {
+                            const p = comptime M.conditions.projectionRead(v);
+                            const argument = M.conditions.argumentOf(p, top.params) orelse break :answer null;
+                            break :answer rt.answer(p, argument);
+                        },
+                        else => M.conditions.valueOf(v, state),
+                    };
                     const count = comptime compile.valueCount(T).?;
                     combination = combination * count + compile.valueIndex(T, value);
                 }
@@ -2402,7 +2413,7 @@ pub fn Simulation(comptime M: type) type {
                     if (top_view) |view| {
                         ex.saw(view, available);
                         var values: [inputs.len]u32 = undefined;
-                        valuesOf(sim.rt.state(), view, &values);
+                        valuesOf(sim.rt, sim.rt.top().?, &values);
                         ex.sawValues(&values);
                     }
                     while (ex.ends.items.len < sim.steps.items.len) try ex.ends.append(ex.gpa, .{});
@@ -2523,7 +2534,12 @@ pub fn Simulation(comptime M: type) type {
             /// view (`M.conditions.reasonsIn`).
             fn withheldHolds(sim: *Simulator, shown: *const Shown, problems: *Problems) Err!void {
                 const frame = sim.rt.top().?;
-                const cx = .{ .state = sim.rt.state(), .view = @as(?M.View, frame.view), .params = frame.params };
+                const cx = .{
+                    .state = sim.rt.state(),
+                    .view = @as(?M.View, frame.view),
+                    .params = frame.params,
+                    .answers = sim.rt,
+                };
                 var matched: usize = 0;
                 for (viewOf(frame.view).accepts) |*info| {
                     const action: M.Action = @fromBackingInt(@intCast(info.def.action));

@@ -16,8 +16,8 @@ fn state(status: t.Status, repo: ?t.Repo) t.State {
     return .{ .sync = .{ .status = status, .labels = &.{.{ .key = "auto", .value = "on" }} }, .repo = repo };
 }
 
-/// What a `when` and a `requires` read.
-const ViewCx = struct { state: *const t.State, view: ?g.View, params: g.ViewParams };
+/// What a `when` and a `requires` read. The machine has no projections: nothing answers them.
+const ViewCx = struct { state: *const t.State, view: ?g.View, params: g.ViewParams, answers: void = {} };
 
 fn at(s: *const t.State, params: g.ViewParams) ViewCx {
     return .{ .state = s, .view = std.meta.activeTag(params), .params = params };
@@ -220,7 +220,7 @@ test "a condition that reads a param the top view doesn't hold doesn't hold, nor
     const R = @import("sim_machines.zig").reads.M;
     const r = R.conditions;
     const s: R.State = .{ .ok = true };
-    const At = struct { state: *const R.State, view: ?R.View, params: R.ViewParams };
+    const At = struct { state: *const R.State, view: ?R.View, params: R.ViewParams, answers: void = {} };
     const home: At = .{ .state = &s, .view = .Home, .params = .{ .Home = {} } };
     const empty: At = .{ .state = &s, .view = .Maybe, .params = .{ .Maybe = .{} } };
     const filled: At = .{ .state = &s, .view = .Maybe, .params = .{ .Maybe = .{ .path = "a" } } };

@@ -710,6 +710,7 @@ pub fn Runtime(comptime M: type) type {
                 onExternal: *const fn (*anyopaque, M.Notification) void,
                 sources: *const fn (Allocator, *const anyopaque, M.Source) []const M.SourceRequest,
                 onSourceEnded: *const fn (*anyopaque, M.SourceRequest, ?OpError) void,
+                project: *const fn (Allocator, *const anyopaque, M.Argument, []const Running) M.Answer,
             };
 
             /// Wraps a pointer to an implementation. Each hook that is about
@@ -724,7 +725,7 @@ pub fn Runtime(comptime M: type) type {
             /// each `void` for one without a type. `running` are the calls
             /// in flight, as data with the latest progress of each; what each is doing is the
             /// event's. The reading hooks, `state`, `prepare`, `viewModel`, `validate`, `doing`,
-            /// `whyNot`, `slice`, `subject` and `sources`, are called on a `*const` implementation
+            /// `whyNot`, `slice`, `subject`, `sources` and `project`, are called on a `*const` implementation
             /// and take `*const T`
             /// or `T`: `of` refuses one that takes a pointer it can write through. What one
             /// allocates comes from its arena. The other hooks take `*T` and change the model.
@@ -763,6 +764,11 @@ pub fn Runtime(comptime M: type) type {
             ///   words for that action, asked once for each entry of `withheld` when a `shown`
             ///   event is built. It switches over the reasons of the condition, so a reason with
             ///   no words doesn't compile. It may be left out if no condition names its reasons.
+            /// - `project(arena, comptime projection, argument: M.ArgumentOf(projection), running)
+            ///   M.AnswerOf(projection)`: the answer of a projection of the model for an argument,
+            ///   asked when a condition first reads it while the live state stands, and kept as
+            ///   long as the live state is. It switches over the projections, so one without an
+            ///   answer doesn't compile. It may be left out if the machine declares none.
             /// And any of:
             /// - `applyError(comptime op, call: Call(op), err) void`: an error of a call that no
             ///   `step` saw: `Busy`, when the slot is taken and the call is not prepared, the
@@ -994,6 +1000,21 @@ pub fn Runtime(comptime M: type) type {
                             inline else => |of_source, source| self(p).onSourceEnded(source, of_source, err),
                         }
                     }
+                    fn project(
+                        a: Allocator,
+                        p: *const anyopaque,
+                        argument: M.Argument,
+                        in_flight: []const Running,
+                    ) M.Answer {
+                        if (comptime noCase(M.Argument)) unreachable;
+                        switch (argument) {
+                            inline else => |of_projection, projection| {
+                                const given: M.AnswerOf(projection) =
+                                    reader(p).project(a, projection, of_projection, in_flight);
+                                return @unionInit(M.Answer, @tagName(projection), given);
+                            },
+                        }
+                    }
                     const vtable: VTable = .{
                         .state = stateHook,
                         .prepare = prepare,
@@ -1013,6 +1034,7 @@ pub fn Runtime(comptime M: type) type {
                         .onExternal = onExternal,
                         .sources = sourcesHook,
                         .onSourceEnded = onSourceEnded,
+                        .project = project,
                     };
                 };
                 return .{ .ptr = impl, .vtable = &Wrap.vtable };
@@ -1151,11 +1173,13 @@ pub fn Runtime(comptime M: type) type {
             frame: Frame,
         };
 
-        /// What a `when` and a `requires` read.
+        /// What a `when` and a `requires` read. The projections are answered
+        /// by the runtime, `answers.answer(p, argument)`.
         const ViewCx = struct {
             state: *const State,
             view: ?M.View,
             params: M.ViewParams,
+            answers: *Self,
         };
 
         /// What a route's case reads.
@@ -1165,6 +1189,7 @@ pub fn Runtime(comptime M: type) type {
             context: M.Context,
             payload: M.Payload,
             @"error": ?ErrorInfo,
+            answers: *Self,
         };
 
         /// What a task's `when` reads.
@@ -1277,6 +1302,11 @@ pub fn Runtime(comptime M: type) type {
         /// flight changed: it is built again when something reads it.
         live: ?State = null,
         live_arena: ArenaAllocator,
+        /// The answers of the projections the conditions read while the live
+        /// state stands, each with a copy of its argument, in
+        /// `answered_arena`. Forgotten with the live state.
+        answered: std.ArrayList(Answered) = .empty,
+        answered_arena: ArenaAllocator,
         /// The form of the top view as `validate` said it last, in
         /// `form_arena`. Null when it is to be asked again, as `live` is.
         form: ?Form = null,
@@ -1312,6 +1342,12 @@ pub fn Runtime(comptime M: type) type {
         switched_arena: ArenaAllocator,
         next_run: u64 = 1,
 
+        /// The app core's answer to a projection, for the argument it was asked with.
+        const Answered = struct {
+            argument: M.Argument,
+            answer: M.Answer,
+        };
+
         /// A run, with the memory of its request.
         const RunBox = struct {
             arena: ArenaAllocator,
@@ -1329,6 +1365,7 @@ pub fn Runtime(comptime M: type) type {
                 .scratch = .init(gpa),
                 .query = .init(gpa),
                 .live_arena = .init(gpa),
+                .answered_arena = .init(gpa),
                 .form_arena = .init(gpa),
                 .switched_arena = .init(gpa),
             };
@@ -1353,6 +1390,7 @@ pub fn Runtime(comptime M: type) type {
             rt.scratch.deinit();
             rt.query.deinit();
             rt.live_arena.deinit();
+            rt.answered_arena.deinit();
             rt.form_arena.deinit();
             for (rt.runs.items) |box| rt.freeRun(box);
             rt.runs.deinit(rt.gpa);
@@ -1402,6 +1440,23 @@ pub fn Runtime(comptime M: type) type {
         pub fn state(rt: *Self) *const State {
             rt.changed();
             return rt.liveState();
+        }
+
+        /// The app core's answer to the projection `p` for `argument`: the
+        /// one kept while the live state stands, or asked of its `project`
+        /// hook and kept, with a copy of the argument, until the live state
+        /// is forgotten. What the conditions read, and a driver's query.
+        pub fn answer(rt: *Self, comptime p: M.Projection, argument: M.ArgumentOf(p)) M.AnswerOf(p) {
+            const name = @tagName(p);
+            for (rt.answered.items) |kept| switch (kept.argument) {
+                p => |of| if (typed.eql(of, argument)) return @field(kept.answer, name),
+                else => {},
+            };
+            const a = rt.answered_arena.allocator();
+            const asked = @unionInit(M.Argument, name, typed.clone(a, argument));
+            const given = rt.app.vtable.project(a, rt.app.ptr, asked, rt.runningList(a));
+            must(rt.answered.append(a, .{ .argument = asked, .answer = given }));
+            return @field(given, name);
         }
 
         /// Is the call still in flight? False once it ended or a newer one
@@ -2327,6 +2382,7 @@ pub fn Runtime(comptime M: type) type {
                             .context = context,
                             .payload = payload,
                             .@"error" = rt.err,
+                            .answers = rt,
                         };
                         const which = toEnum(M.Route, r);
                         const taken: ?usize = for (0..route.cases.len) |i| {
@@ -2511,7 +2567,12 @@ pub fn Runtime(comptime M: type) type {
                 const frame = rt.top() orelse return;
                 const otherwise = viewDef(frame.view).requires orelse return;
                 if (rt.waiting() != null) return;
-                const cx: ViewCx = .{ .state = rt.liveState(), .view = frame.view, .params = frame.params };
+                const cx: ViewCx = .{
+                    .state = rt.liveState(),
+                    .view = frame.view,
+                    .params = frame.params,
+                    .answers = rt,
+                };
                 if (M.conditions.requires(frame.view, cx)) return;
                 if (otherwise != .view and rt.stack.items.len == 1) return rt.broken(print(
                     a,
@@ -2634,7 +2695,7 @@ pub fn Runtime(comptime M: type) type {
         fn refusal(rt: *Self, info: *const m.Accepted, live: *const State) ?Refusal(M.Reason) {
             if (rt.busy(info)) return .busy;
             const frame = rt.top().?;
-            const cx: ViewCx = .{ .state = live, .view = frame.view, .params = frame.params };
+            const cx: ViewCx = .{ .state = live, .view = frame.view, .params = frame.params, .answers = rt };
             switch (M.conditions.verdict(sourceOf(info), info.place, cx)) {
                 .yes => {},
                 .no => |why| return .{ .not_available = why },
@@ -2758,10 +2819,13 @@ pub fn Runtime(comptime M: type) type {
         }
 
         /// A hook that can change the model was called, or the requests in
-        /// flight changed: the live state is no longer the one held.
+        /// flight changed: the live state is no longer the one held, nor are
+        /// the answers of the projections.
         fn changed(rt: *Self) void {
             rt.live = null;
             rt.form = null;
+            rt.answered = .empty;
+            _ = rt.answered_arena.reset(.retain_capacity);
         }
 
         /// The request `prepare` makes of `call`. The model stays as it was.

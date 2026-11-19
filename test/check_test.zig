@@ -449,6 +449,176 @@ test "a condition that names its reasons takes as a ?T a param its view holds as
     );
 }
 
+/// `machine` with the projections `projections`.
+fn withProjections(comptime machine: Machine, comptime projections: []const uim.def.Projection) Machine {
+    comptime var out = machine;
+    out.projections = projections;
+    return out;
+}
+
+const Kind = enum { file, folder };
+
+/// Functions of conditions that read a projection.
+const projected = struct {
+    pub fn ok(value: bool) bool {
+        return value;
+    }
+    pub fn small(value: u8) bool {
+        return value != 0;
+    }
+    pub fn maybe(value: ?bool) bool {
+        return value orelse false;
+    }
+    pub fn why(value: bool) uim.Holds(Why) {
+        return if (value) .yes else .{ .no = .off };
+    }
+    pub fn whyMaybe(value: ?bool) uim.Holds(Why) {
+        return if (value == null) .{ .no = .gone } else if (value.?) .yes else .{ .no = .off };
+    }
+};
+
+test "a projection is declared once, takes a param and answers with few values, and is read where a param is" {
+    const reveal: Action = comptime .{ .name = .reveal, .do = .back, .when = .ok };
+    const file: View = comptime .{ .name = .Item, .kind = .dialog, .params = Id, .actions = &.{ close, reveal } };
+    const open: Action = comptime .{ .name = .open, .do = .to(.Item), .payload = Id };
+    const base = comptime machineOf(&.{ home(&.{open}), file }, &.{});
+    const movable: uim.def.Projection = .{ .name = .movable, .of = .param(.id), .type = bool };
+    const reads: uim.def.Condition = .{ .name = .ok, .reads = &.{.projection(.movable)} };
+    try expectFine(withProjections(withCondition(base, reads, projected), &.{movable}));
+    // An answer of a bool, an exhaustive enum or an optional of one.
+    try expectFine(withProjections(withCondition(base, .{ .name = .ok, .reads = &.{.projection(.kind)} }, struct {
+        pub fn ok(kind: ?Kind) bool {
+            return kind == .folder;
+        }
+    }), &.{.{ .name = .kind, .of = .param(.id), .type = ?Kind }}));
+    try expectProblem(
+        withCondition(base, reads, projected),
+        "conditions.ok: it reads the projection \"movable\", which the machine doesn't declare",
+    );
+    try expectProblem(
+        withProjections(withCondition(base, reads, projected), &.{ movable, movable }),
+        "projections.movable: the name is already defined",
+    );
+    const reading = comptime withCondition(base, reads, projected);
+    try expectProblem(
+        withProjections(reading, &.{.{ .name = .movable, .of = .param(.id), .type = Id }}),
+        "projections.movable: its answer, a check_test.Id, has too many values to try; " ++
+            "a projection answers a bool, an exhaustive enum or an optional of one",
+    );
+    try expectProblem(
+        withProjections(reading, &.{.{ .name = .movable, .of = .param(.id), .type = u8 }}),
+        "projections.movable: its answer, a u8, has too many values to try; " ++
+            "a projection answers a bool, an exhaustive enum or an optional of one",
+    );
+    // Its argument is a param the machine declares.
+    try expectProblem(
+        withProjections(reading, &.{.{ .name = .movable, .of = .live, .type = bool }}),
+        "projections.movable: it takes the live state, but a projection takes a param, `.param(.name)`; " ++
+            "one that takes nothing is the live state",
+    );
+    try expectProblem(
+        withProjections(withCondition(base, reads, projected), &.{
+            .{ .name = .movable, .of = .state(.ok), .type = bool },
+        }),
+        "projections.movable: it takes the state ok, but a projection takes a param, `.param(.name)`; " ++
+            "one that takes nothing is the live state",
+    );
+    try expectProblem(
+        withProjections(withCondition(base, reads, projected), &.{
+            .{ .name = .movable, .of = .param(.nope), .type = bool },
+        }),
+        "projections.movable: it takes the param \"nope\", which no view, operation or payload declares",
+    );
+    // The function takes the answer, or `?` of it.
+    const small: Action = comptime .{ .name = .reveal, .do = .back, .when = .small };
+    const small_file: View = comptime .{ .name = .Item, .kind = .dialog, .params = Id, .actions = &.{ close, small } };
+    try expectProblem(
+        withProjections(withCondition(machineOf(&.{ home(&.{open}), small_file }, &.{}), .{
+            .name = .small,
+            .reads = &.{.projection(.movable)},
+        }, projected), &.{movable}),
+        "conditions.small: it reads the projection movable, a bool, but its function takes a u8 there",
+    );
+    const maybe: Action = comptime .{ .name = .reveal, .do = .back, .when = .maybe };
+    const maybe_file: View = comptime .{ .name = .Item, .kind = .dialog, .params = Id, .actions = &.{ close, maybe } };
+    try expectFine(withProjections(withCondition(machineOf(&.{ home(&.{open}), maybe_file }, &.{}), .{
+        .name = .maybe,
+        .reads = &.{.projection(.movable)},
+    }, projected), &.{movable}));
+    // Not in a task or a source, which hold no param.
+    comptime var ticking = withProjections(withCondition(base, reads, projected), &.{movable});
+    ticking.operations = comptime &.{.{ .name = .@"Op.X", .then = .stay }};
+    ticking.tasks = comptime &.{.{ .name = .Tick, .op = .@"Op.X", .when = .ok }};
+    try expectProblem(
+        ticking,
+        "tasks.Tick: the condition \"ok\" reads the projection movable, which a task doesn't have",
+    );
+    // A condition with reasons takes the answer as a `?A` where the view holds the param as a `?T`.
+    const asks: Action = comptime .{ .name = .reveal, .do = .back, .when = .why };
+    const maybe_id: View = comptime .{
+        .name = .Item,
+        .kind = .dialog,
+        .params = MaybeId,
+        .actions = &.{ close, asks },
+    };
+    try expectProblem(
+        withProjections(withCondition(machineOf(&.{ home(&.{open}), maybe_id }, &.{}), .{
+            .name = .why,
+            .reads = &.{.projection(.movable)},
+            .why = Why,
+        }, projected), &.{movable}),
+        "views.Item.actions.reveal: the condition \"why\" names its reasons, but its function takes the projection " ++
+            "movable as a bool, which is not called while the param id is null here: it takes a ?bool",
+    );
+    const asks_maybe: Action = comptime .{ .name = .reveal, .do = .back, .when = .whyMaybe };
+    const maybe_asks: View = comptime .{
+        .name = .Item,
+        .kind = .dialog,
+        .params = MaybeId,
+        .actions = &.{ close, asks_maybe },
+    };
+    try expectFine(withProjections(withCondition(machineOf(&.{ home(&.{open}), maybe_asks }, &.{}), .{
+        .name = .whyMaybe,
+        .reads = &.{.projection(.movable)},
+        .why = Why,
+    }, projected), &.{movable}));
+}
+
+test "an app core answers the projections of its machine, in a hook that only reads" {
+    const reveal: Action = comptime .{ .name = .reveal, .do = .back, .when = .ok };
+    const file: View = comptime .{ .name = .Item, .kind = .dialog, .params = Id, .actions = &.{ close, reveal } };
+    const open: Action = comptime .{ .name = .open, .do = .to(.Item), .payload = Id };
+    const M = uim.Compiled(withProjections(
+        withCondition(machineOf(&.{ home(&.{open}), file }, &.{}), .{
+            .name = .ok,
+            .reads = &.{.projection(.movable)},
+        }, projected),
+        &.{.{ .name = .movable, .of = .param(.id), .type = bool }},
+    ));
+    const Mute = struct {
+        pub fn state() void {}
+    };
+    const Answers = struct {
+        pub fn state() void {}
+        pub fn project(_: *const @This()) void {}
+    };
+    const Writes = struct {
+        pub fn state() void {}
+        pub fn project(_: *@This()) void {}
+    };
+    try std.testing.expectEqualStrings(
+        @typeName(Mute) ++ " has no `project` hook for the machine's projections",
+        comptime uim.check.appCore(Mute, M).?,
+    );
+    try std.testing.expectEqual(null, comptime uim.check.appCore(Answers, M));
+    try std.testing.expectEqualStrings(
+        @typeName(Writes) ++ ".project must take *const " ++ @typeName(Writes) ++ ": it only reads",
+        comptime uim.check.appCore(Writes, M).?,
+    );
+    // A machine without projections needs none.
+    try std.testing.expectEqual(null, comptime uim.check.appCore(Mute, uim.Compiled(machineOf(&.{home(&.{})}, &.{}))));
+}
+
 test "every required param is supplied on every way to a view or operation" {
     const open: Action = comptime .{ .name = .open, .do = .to(.Item) };
     try expectProblem(

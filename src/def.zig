@@ -32,6 +32,11 @@ pub const Machine = struct {
     state: type,
     /// The conditions the machine names, each with the variables it reads.
     conditions: []const Condition = &.{},
+    /// The projections of the model that take a param, each with the param
+    /// it takes and the type of its answer, which has few values. A
+    /// condition reads one as a variable, `Read.projection`, and the app
+    /// core answers it with its `project` hook.
+    projections: []const Projection = &.{},
     /// The namespace of the functions of the conditions: the public function
     /// of a condition's name, which takes the variables the condition reads,
     /// in their order, and returns `bool`, or `Holds(why)` for a condition
@@ -173,15 +178,16 @@ pub fn Holds(comptime Why: type) type {
 }
 
 /// A variable a condition reads: `.state(.@"sync.status")`, `.view`,
-/// `.param(.path)`, …. What a condition reads, its place must have: a task
-/// has no params, and only a route has the context, the payload and the
-/// error.
+/// `.param(.path)`, `.projection(.movable)`, …. What a condition reads, its
+/// place must have: a task has no params and no projections, and only a
+/// route has the context, the payload and the error.
 pub const Read = struct {
     of: Of,
-    /// The path through the state's structs, or the name of the param.
+    /// The path through the state's structs, or the name of the param or
+    /// of the projection.
     name: ?Name = null,
 
-    pub const Of = enum { live, state, view, param, params, context, payload, @"error" };
+    pub const Of = enum { live, state, view, param, params, context, payload, @"error", projection };
 
     /// The live state, whole: `State` or `*const State`.
     pub const live: Read = .{ .of = .live };
@@ -208,6 +214,26 @@ pub const Read = struct {
     pub fn param(name: Name) Read {
         return .{ .of = .param, .name = name };
     }
+
+    /// A projection the machine declares, by its name: the app core's
+    /// answer for the argument the top view holds, of the projection's
+    /// param; in a route, for the field of that name of the context.
+    pub fn projection(name: Name) Read {
+        return .{ .of = .projection, .name = name };
+    }
+};
+
+/// A projection of the model that takes a param: a fact of the model about
+/// a value a view holds, such as whether the item a menu is on can be moved.
+///
+///     .{ .name = .movable, .of = .param(.id), .type = bool }
+pub const Projection = struct {
+    name: Name,
+    /// The param it takes as its argument: `.param(.id)`.
+    of: Read,
+    /// The type of its answer: a `bool`, an exhaustive enum or an optional
+    /// of one.
+    type: type,
 };
 
 /// The view is shown only while the condition `holds`.

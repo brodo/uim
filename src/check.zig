@@ -4,15 +4,17 @@
 //! the first one, with where it is and what is wrong; `Compiled` makes it a
 //! compile error:
 //!
-//! 0. The conditions are declared once, each with a function in `holds` that
-//!    returns `bool`, or `def.Holds(why)` for one that names its reasons in an
-//!    exhaustive enum with a value, and takes a parameter per variable it
-//!    reads, of the variable's type or `?` of it, and each variable is one
-//!    the machine has.
+//! 0. The projections are declared once, each of a param the machine
+//!    declares, with an answer of few values. The conditions are declared
+//!    once, each with a function in `holds` that returns `bool`, or
+//!    `def.Holds(why)` for one that names its reasons in an exhaustive enum
+//!    with a value, and takes a parameter per variable it reads, of the
+//!    variable's type or `?` of it, and each variable is one the machine has.
 //! 1. The parts fit: names are defined once, an action has one payload type,
 //!    the conditions the machine names exist and read only what their place
 //!    has, as their functions take it there, one that names its reasons takes
-//!    as a `?T` a param the view of its action holds as one, the fields of a form may each be
+//!    as a `?T` a param the view of its action holds as one, and as a `?A`
+//!    the answer of a projection of one, the fields of a form may each be
 //!    left out, `then` follows an operation, a view can be left, a
 //!    `requires` leads to a view, what a call keeps is a struct whose every
 //!    field has a default, an operation lists only effects the machine has,
@@ -53,7 +55,8 @@ const step_answers = [_][]const u8{ "done", "fail" };
 /// operation has a request type; `step` if the machine has effects;
 /// `viewModel` if a view has a view model type; `validate` if it has forms;
 /// `subject` if an operation has a subject; `sources` if a source has a
-/// type of request; and `whyNot` if a condition names its reasons. A reading hook
+/// type of request; `whyNot` if a condition names its reasons; and `project`
+/// if the machine declares projections. A reading hook
 /// (`reading_hooks`) whose first parameter is a pointer it can write through
 /// is refused too.
 pub fn appCore(comptime T: type, comptime M: type) ?[]const u8 {
@@ -76,6 +79,8 @@ pub fn appCore(comptime T: type, comptime M: type) ?[]const u8 {
     if (!@hasDecl(T, "whyNot")) for (M.definition.conditions) |c| {
         if (c.why != null) return name ++ " has no `whyNot` hook for the reasons of " ++ @tagName(c.name);
     };
+    if (!@hasDecl(T, "project") and M.definition.projections.len != 0)
+        return name ++ " has no `project` hook for the machine's projections";
     for (reading_hooks) |hook| {
         if (!@hasDecl(T, hook)) continue;
         const info = @typeInfo(@TypeOf(@field(T, hook)));
@@ -93,7 +98,7 @@ pub fn appCore(comptime T: type, comptime M: type) ?[]const u8 {
 /// The hooks that only read the model. The runtime calls them on a
 /// `*const` app core, so they take `*const T` or `T` by value.
 const reading_hooks = [_][]const u8{
-    "state", "prepare", "viewModel", "validate", "doing", "slice", "subject", "sources", "whyNot",
+    "state", "prepare", "viewModel", "validate", "doing", "slice", "subject", "sources", "whyNot", "project",
 };
 
 /// What keeps `uim.host.every` from running the source `name` of the
@@ -134,6 +139,17 @@ pub fn everySource(comptime d: def.Machine, comptime name: []const u8) ?[]const 
 fn isHolds(comptime R: type) bool {
     if (@typeInfo(R) != .@"union" or !@hasDecl(R, "Reason")) return false;
     return @TypeOf(R.Reason) == type and R == def.Holds(R.Reason);
+}
+
+/// How many values `T` has, if it has few enough to try each: a `bool`, an
+/// exhaustive enum, or an optional of one of them. Null for any other type.
+pub fn valueCount(comptime T: type) ?usize {
+    return switch (@typeInfo(T)) {
+        .bool => 2,
+        .@"enum" => |e| if (e.mode == .exhaustive) e.field_names.len else null,
+        .optional => |o| if (valueCount(o.child)) |n| n + 1 else null,
+        else => null,
+    };
 }
 
 /// Whether every case of the tagged union `U` is `void`.
@@ -186,6 +202,7 @@ fn Checker(comptime compiled: Types) type {
         /// (`condition`).
         fn declarations(comptime c: Self) ?[]const u8 {
             const d = c.d;
+            if (c.projections()) |p| return p;
             var names: []const []const u8 = &.{};
             for (d.conditions) |cond| {
                 const name = @tagName(cond.name);
@@ -222,6 +239,43 @@ fn Checker(comptime compiled: Types) type {
             return null;
         }
 
+        /// Each projection is declared once, takes a param the machine
+        /// declares, and answers with a type of few values: a `bool`, an
+        /// exhaustive enum or an optional of one.
+        fn projections(comptime c: Self) ?[]const u8 {
+            var names: []const []const u8 = &.{};
+            for (c.d.projections) |p| {
+                const name = @tagName(p.name);
+                const at = "projections." ++ name;
+                if (contains(names, name)) return say(at, "the name is already defined", .{});
+                names = names ++ .{name};
+                if (p.of.of != .param) return say(
+                    at,
+                    "it takes {s}, but a projection takes a param, `.param(.name)`; " ++
+                        "one that takes nothing is the live state",
+                    .{describe(p.of)},
+                );
+                if (!@hasField(Context, @tagName(p.of.name.?))) return say(
+                    at,
+                    "it takes the param \"{s}\", which no view, operation or payload declares",
+                    .{@tagName(p.of.name.?)},
+                );
+                if (valueCount(p.type) == null) return say(
+                    at,
+                    "its answer, a {s}, has too many values to try; " ++
+                        "a projection answers a bool, an exhaustive enum or an optional of one",
+                    .{@typeName(p.type)},
+                );
+            }
+            return null;
+        }
+
+        /// The projection `name` declares, or null.
+        fn projectionNamed(comptime c: Self, comptime name: def.Name) ?def.Projection {
+            for (c.d.projections) |p| if (std.mem.eql(u8, @tagName(p.name), @tagName(name))) return p;
+            return null;
+        }
+
         /// The problem of the variable `r` a condition reads into a
         /// parameter of the type `P`, null for `anytype`, wherever it stands.
         fn variable(comptime c: Self, comptime at: []const u8, comptime r: def.Read, comptime P: ?type) ?[]const u8 {
@@ -246,6 +300,11 @@ fn Checker(comptime compiled: Types) type {
                 .context => Context,
                 .payload => compiled.Payload,
                 .@"error" => ?compiled.ErrorInfo,
+                .projection => (c.projectionNamed(r.name.?) orelse return say(
+                    at,
+                    "it reads the projection \"{s}\", which the machine doesn't declare",
+                    .{@tagName(r.name.?)},
+                )).type,
             };
             const T = P orelse return null;
             if (T == V or (@typeInfo(V) != .optional and T == ?V)) return null;
@@ -280,6 +339,7 @@ fn Checker(comptime compiled: Types) type {
                 .live => "the live state",
                 .state => "the state " ++ @tagName(r.name.?),
                 .param => "the param " ++ @tagName(r.name.?),
+                .projection => "the projection " ++ @tagName(r.name.?),
                 else => "the " ++ @tagName(r.of),
             };
         }
@@ -587,7 +647,7 @@ fn Checker(comptime compiled: Types) type {
                 switch (r.of) {
                     .context, .payload, .@"error" => if (place != .route)
                         return say(at, "the condition \"{s}\" reads {s}, which only a route has", .{ n, what }),
-                    .param, .params => if (place == .task or place == .source) return say(
+                    .param, .params, .projection => if (place == .task or place == .source) return say(
                         at,
                         "the condition \"{s}\" reads {s}, which a {t} doesn't have",
                         .{ n, what, place },
@@ -633,16 +693,33 @@ fn Checker(comptime compiled: Types) type {
             if (cond.why == null or Params == void) return null;
             const types_of = @typeInfo(@TypeOf(@field(c.d.holds, @tagName(cond.name)))).@"fn".param_types;
             for (cond.reads, types_of) |r, P| {
-                if (r.of != .param or !@hasField(Params, @tagName(r.name.?))) continue;
-                const V = @FieldType(Params, @tagName(r.name.?));
                 const T = P orelse continue;
-                if (@typeInfo(V) != .optional or @typeInfo(T) == .optional) continue;
-                return say(
-                    at,
-                    "the condition \"{s}\" names its reasons, but its function takes the param {s} as a {s}, " ++
-                        "which is not called while the param is null here: it takes a {s}",
-                    .{ @tagName(cond.name), @tagName(r.name.?), nameOf(T), nameOf(V) },
-                );
+                switch (r.of) {
+                    .param => {
+                        if (!@hasField(Params, @tagName(r.name.?))) continue;
+                        const V = @FieldType(Params, @tagName(r.name.?));
+                        if (@typeInfo(V) != .optional or @typeInfo(T) == .optional) continue;
+                        return say(
+                            at,
+                            "the condition \"{s}\" names its reasons, but its function takes the param {s} " ++
+                                "as a {s}, which is not called while the param is null here: it takes a {s}",
+                            .{ @tagName(cond.name), @tagName(r.name.?), nameOf(T), nameOf(V) },
+                        );
+                    },
+                    .projection => {
+                        const p = c.projectionNamed(r.name.?).?;
+                        const param = @tagName(p.of.name.?);
+                        if (!@hasField(Params, param)) continue;
+                        if (@typeInfo(@FieldType(Params, param)) != .optional or T == ?p.type) continue;
+                        return say(
+                            at,
+                            "the condition \"{s}\" names its reasons, but its function takes the projection {s} " ++
+                                "as a {s}, which is not called while the param {s} is null here: it takes a {s}",
+                            .{ @tagName(cond.name), @tagName(r.name.?), nameOf(T), param, nameOf(?p.type) },
+                        );
+                    },
+                    else => {},
+                }
             }
             return null;
         }

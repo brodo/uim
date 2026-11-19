@@ -1131,7 +1131,12 @@ test "an action whose condition holds in a view for no values of what it reads h
     try expect(16 * 16 * 16 > uim.compile.tried_values);
     try expect(c.canHold(.Home, null, 2) and c.canHold(.Dialog, null, 2));
     // The runtime agrees: `peek` doesn't hold in Home, whatever the flag.
-    const At = struct { state: *const Values.V.State, view: ?Values.V.View, params: Values.V.ViewParams };
+    const At = struct {
+        state: *const Values.V.State,
+        view: ?Values.V.View,
+        params: Values.V.ViewParams,
+        answers: void = {},
+    };
     const on: Values.V.State = .{ .ok = true };
     try expect(!c.when(null, 0, At{ .state = &on, .view = .Home, .params = .{ .Home = {} } }));
     try expect(c.when(null, 0, At{ .state = &on, .view = .Dialog, .params = .{ .Dialog = {} } }));

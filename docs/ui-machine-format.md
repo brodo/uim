@@ -25,6 +25,7 @@ const uim = @import("uim");
 pub const machine: uim.Machine = .{
     .start = .to(.@"Op.LoadAppState"),
     .state = State, // the type of the live state
+    .projections = &.{ … }, // facts of the model about a param, each with its answer's type
     .conditions = &.{ … }, // each with the variables it reads
     .holds = conditions, // the namespace of the conditions' functions
     .errors = &.{.{ .name = .any, .do = .to(.ErrorDialog) }},
@@ -53,6 +54,9 @@ pub const M = uim.Compiled(machine);
   and the reasons it fails for where it names them (section 6)
 - `holds` (optional): The namespace of the conditions' functions, one per condition, under its
   name (section 6)
+- `projections` (optional): The projections of the model that take a param, each with the param
+  it takes and the type of its answer, which a condition reads and the app core answers
+  (section 6.1)
 - `operations` (optional): Work done by the core, in steps (section 5)
 - `effects` (optional): The pieces of IO the steps of the operations ask for, each with its
   types (section 5)
@@ -85,8 +89,8 @@ have, a value of the wrong type and a missing required field are compile errors.
 
 - **Lists** are slices of structs with a `name`: `.views = &.{ .{ .name = .NotesView, … } }`.
   The order of a list is the order of its ids on the C ABI.
-- **Names** of views, routes, operations, effects, actions, tasks, sources, errors, forms, lists
-  and conditions are enum literals, where they are defined and where they are used: `.NotesView`. A name
+- **Names** of views, routes, operations, effects, actions, tasks, sources, errors, forms, lists,
+  conditions and projections are enum literals, where they are defined and where they are used: `.NotesView`. A name
   that isn't a Zig identifier is quoted: `.@"Op.Sync"`. A name that isn't defined is a compile
   error where it is used.
 - **Types** are named as Zig types: `.payload = NoteId` (section 1.2).
@@ -754,6 +758,7 @@ The variables:
 | `.live` | the live state, whole: `State` or `*const State` | everywhere |
 | `.view` | the top view: `View`; `?View` in a route, where no view may be open yet | everywhere |
 | `.param(.name)` | a param of the top view, of its type `T` or `?T`; in a route, the field of the context, `?T` | not in a task or a source |
+| `.projection(.name)` | the app core's answer to a projection for its param, as `.param` reads it: `A`, or `?A` where the param may be null (section 6.1) | not in a task or a source |
 | `.params` | the params of the top view, whole: the view's params type in its own action and its `requires`, `void` for a view without one; `ViewParams` in a global action | not in a route, a task or a source |
 | `.context` | the action's context: `Context` | a route |
 | `.payload` | the action's payload: `Payload` | a route |
@@ -769,14 +774,18 @@ function of `M`'s types would be a value made of itself.
   is.
 - **A param the top view doesn't hold:** the condition doesn't hold there, and its function is
   not called. A param that is null doesn't hold for a function that takes a `T`; one that takes
-  a `?T` gets the null.
+  a `?T` gets the null. So for a projection of the param: neither the function nor the app core
+  is asked where the view doesn't hold it, and where it is null an answer's type `A` doesn't
+  hold and `?A` gets null.
 - **A condition that reads nothing but the top view** is worked out at compile time wherever
   the view is known then: for the actions of a view, global ones among them, and its `requires`.
 - **A condition that holds for no values of what it reads beside the view** can't hold there.
   Where the view is known at compile time, the condition is called with every combination of
   the values of its other variables, if each is a `bool`, an exhaustive enum or an optional of
-  one, and there are at most `uim.compile.tried_values` (1024) combinations. A condition with
-  another variable, or more combinations, is taken as able to hold.
+  one, and there are at most `uim.compile.tried_values` (1024) combinations: a projection with
+  each value of its answer, of `?A` where the view holds the param as a `?T` and the function
+  takes a `?A`. A condition with another variable, or more combinations, is taken as able to
+  hold.
 - **An action whose condition can't hold in a view,** by the rules above, is never
   available there, and the simulator has no point for it there.
 - A global action's condition reads the params of whichever view is on top as `.params`, the
@@ -786,8 +795,9 @@ function of `M`'s types would be a value made of itself.
   actions of different payload types; it switches on the type.
 - A condition is declared once. One that `holds` has no function for, a function that returns
   something else than `bool` or takes another number of parameters or a parameter of another
-  type, a path the state doesn't have, a param no view, operation or payload declares, and a
-  condition that reads what its place doesn't have are compile errors (section 9).
+  type, a path the state doesn't have, a param no view, operation or payload declares, a
+  projection the machine doesn't declare, and a condition that reads what its place doesn't
+  have are compile errors (section 9).
 
 **A condition may name its reasons**: `why`, an exhaustive enum of the ways it fails. Its
 function then returns `uim.Holds(Why)`, `.yes` or `.no` with a reason, in place of a `bool`
@@ -817,16 +827,18 @@ pub fn canSync(signed: bool, status: SyncStatus) uim.Holds(SyncWithheld) {
   (`M.conditions.reasonsIn`). One that is not tried, as one that reads a string or the live
   state, can give each reason in the view. A reason it gives in no view where an action's
   `when` names it, and a condition with reasons that no action's `when` names, are compile
-  errors; so is a param a view holds as a `?T` that its function takes as a `T`, since the
-  function is not called for a null one and no reason would say why.
+  errors; so is a param a view holds as a `?T` that its function takes as a `T`, or a
+  projection of it whose answer it takes as an `A`, since the function is not called for a null
+  one and no reason would say why.
 - **The compiled machine types them:** `M.Reason` is a union with a case for each condition
   that names its reasons, holding its enum, `M.ReasonOf(condition)`, and `M.reasonOf(condition,
   why)` makes one. Each reason also has a flat id, its place among every reason of every
   condition (`M.reason_names`, `M.reasons`, `M.reasonId(reason)`), which the C ABI carries.
 
 **What the compiled machine says of them.** `M.Condition` is the enum of the conditions and
-`M.Variable` that of every variable a condition reads, named `state.a.b`, `param.name`, `view`
-and so on; `M.ValueOf(variable)` is the type of its value. `M.conditions.reads(condition)` lists
+`M.Variable` that of every variable a condition reads, named `state.a.b`, `param.name`,
+`projection.name`, `view` and so on; `M.ValueOf(variable)` is the type of its value.
+`M.conditions.reads(condition)` lists
 the variables of a condition in their order; `whenOf(view, action)`, `requiresOf(view)`,
 `caseOf(route, case)`, `taskWhenOf(task)` and `sourceWhenOf(source)` name the condition that
 stands where; `canHold(view,
@@ -834,6 +846,57 @@ source, place)` says whether the `when` of an action can hold in a view, and `re
 source, place)` which reasons it can give there; `verdict(view, action, cx)` says what the
 `when` of an action gives, `.yes` or `.no` with its reason, null for none; and
 `valueOf(variable, state)` reads a variable of the state from a live state.
+
+### 6.1 Projections
+
+The live state is a projection of the model that takes no argument. A fact that depends on a
+param, such as "the item this menu is on can be moved", is a **projection that takes a param**:
+the machine declares it with its name, the param it takes and the type of its answer, and a
+condition reads it as a variable
+([ADR 0196](../../docs/adr/0196-a-condition-reads-a-projection-of-the-model-that-takes-a-param.md)):
+
+```zig
+.projections = &.{
+    .{ .name = .movable, .of = .param(.id), .type = bool },
+},
+.conditions = &.{
+    .{ .name = .canMove, .reads = &.{ .projection(.movable), .state(.@"sync.status") } },
+},
+
+pub fn canMove(movable: bool, status: SyncStatus) bool {
+    return movable and status != .busy;
+}
+```
+
+- **The argument is a param,** `.of = .param(.id)`: of the top view in a view's own action, a
+  global one and a `requires`, and the field of that name of the context in a route, as
+  `.param(.id)` reads it. A projection that takes anything else doesn't compile: one that takes
+  nothing is the live state. A condition that reads one stands where its param could, not in a
+  task or a source.
+- **The answer has few values:** a `bool`, an exhaustive enum or an optional of one, which the
+  trial tries (section 6) and the simulator reads. A fact of a list, not the list.
+- **The function takes the answer,** `A`, or `?A`. Where the view holds the param as a `?T` and
+  it is null, `A` doesn't hold and `?A` gets null; where the view doesn't hold it, the
+  condition doesn't hold. The app core is not asked either way.
+- **The app core answers** by its reading hook `project` (section 10), on a read-only app core:
+  the answer is a function of the model and the calls in flight, as the live state is.
+- **An answer stands as long as the live state does.** The runtime asks for a projection and an
+  argument when a condition first reads it, keeps the answer beside the live state, with a copy
+  of the argument, and forgets both when it forgets the live state: after a hook that can change
+  the model, and when the calls in flight change. Two reads of one projection and argument while
+  the state stands see one answer.
+- **The compiled machine says what a projection is.** `M.Projection` is the enum of the
+  projections, `M.ArgumentOf(p)` the type of the param it takes, without `?`, `M.AnswerOf(p)` the
+  type of its answer, and `M.Argument` and `M.Answer` the unions of them that the hook is called
+  on. The variable of a projection is `projection.name`, its `M.conditions.kindOf` is
+  `.projection` and its `M.ValueOf` is `?M.AnswerOf(p)`: null where the top view holds no
+  argument. `M.conditions.argumentOf(p, params)` reads the argument the params of a view hold,
+  null for none, and `M.conditions.projectionRead(variable)` names the projection a variable
+  reads. `Runtime(M).answer(p, argument)` is a query of the answer, kept or asked for, beside
+  `state()`.
+- **A shell and a log see nothing of it.** The C ABI has no query of a projection, and the
+  header has nothing of it. A log records the messages and replays them on a core that answers
+  as the session's did; the digest of a machine takes in its projections.
 
 ## 7. Live state
 
@@ -1049,15 +1112,22 @@ such as `views.Home.actions.open: reaches Item without its required params: id`:
 - A condition is declared twice; `holds` has no function of its name, or one that returns
   something else than `bool`; its function takes another number of parameters than the
   variables it reads, or a parameter of another type than its variable or `?` of it; it reads a
-  path the state doesn't have, or a param no view, operation or payload declares (section 6),
-  such as `conditions.idle: it reads the state sync.status, a Status, but its function takes a
-  bool there`.
+  path the state doesn't have, a param no view, operation or payload declares, or a projection
+  the machine doesn't declare (section 6), such as `conditions.idle: it reads the state
+  sync.status, a Status, but its function takes a bool there`.
+- A projection is declared twice; it takes something else than a param, or a param no view,
+  operation or payload declares; its answer has more values than a `bool`, an exhaustive enum
+  or an optional of one (section 6.1), such as `projections.infoOf: its answer, a ?ItemInfo,
+  has too many values to try; a projection answers a bool, an exhaustive enum or an optional of
+  one`.
 - A condition's `why` is not an exhaustive enum with a value; its function returns something
   else than `uim.Holds(Why)` of it, or `uim.Holds` without `why`; in the `when` of an action, it
-  takes as a `T` a param the view holds as a `?T` (section 6).
+  takes as a `T` a param the view holds as a `?T`, or as an `A` the answer of a projection of
+  one (section 6).
 - A condition reads what its place doesn't have: the context, the payload or the error outside
-  a route, a param or the params in a task, the params in a route; or, in a route, takes the
-  view as a `View`; or, in the `when` of a view's own action or its `requires`, the params as
+  a route, a param, the params or a projection in a task or a source, the params in a route;
+  or, in a route, takes the view as a `View`; or, in the `when` of a view's own action or its
+  `requires`, the params as
   another type than the view's, such as `tasks.Sync: the condition "hasPath" reads the param
   path, which a task doesn't have`.
 - A target, a task's `op`, a view's `form` or a condition is not defined.
@@ -1140,8 +1210,9 @@ carries nothing or a uim.Instant, but tick carries a Count`.
 
 `App.of` checks the app core against the machine (`uim.check.appCore`): it has the hooks the
 machine needs, such as `step` for a machine with effects, `prepare` for one whose operations
-have a request type, `sources` for one with a source with a type of request and `whyNot` for
-one with a condition that names its reasons. One without is
+have a request type, `sources` for one with a source with a type of request, `whyNot` for
+one with a condition that names its reasons and `project` for one that declares projections.
+One without is
 a compile error that names the hook, such as
 ``App has no `step` hook for the machine's effects``. A reading hook (section 10) takes
 `*const T` or `T` by value; one whose first parameter is a pointer it can write through is a
@@ -1344,12 +1415,19 @@ Calls and steps:
   switches over, so a reason without words doesn't compile. The runtime asks it once for each
   entry of `withheld` when it builds a `Shown` event. A machine with a condition that names its
   reasons needs it; the library holds no words.
+- `project(projection, argument, running)` answers a projection of the model for an argument,
+  the value of its param (section 6.1): the hook switches over the projections, so one without
+  an answer doesn't compile. The runtime asks it when a condition first reads a projection of
+  an argument, and keeps the answer as long as the live state. A machine that declares
+  projections needs it.
 - The live state is built once per message, and again after a hook that can change the model
   (`step`, `apply_error`, `on_progress`, `edit`, `on_refused`, `on_open`, `on_close`,
   `on_external`, `on_source_ended`) or when
-  the calls in flight change; so is the form of the top view.
+  the calls in flight change; so is the form of the top view, and so are the answers of the
+  projections.
   The reading hooks, `state`, `prepare`, `view_model`, `validate`, `doing`, `why_not`, `slice`,
-  `subject` and `sources`, change nothing: the runtime calls them on a read-only app core, and what one
+  `subject`, `sources` and `project`, change nothing: the runtime calls them on a read-only app
+  core, and what one
   allocates comes from the arena it is handed. What is worth keeping is kept by a hook that
   changes the model ([ADR 0062](../../docs/adr/0062-a-hook-that-only-reads-gets-a-const-app-core.md)).
   `prepare` makes the request of a call from the model and the call alone; what a call changes
@@ -1378,6 +1456,7 @@ The hooks:
 - `on_source_ended(source, request, error)`: a run ended by itself
 - `on_progress(op, call, data)`
 - `doing(op, call)`: a text
+- `project(projection, argument, running)`: the answer of a projection for an argument
 - `slice(view, list, params, offset, limit)`: the items of the window, as a list, or nothing
   if the app core has none
 

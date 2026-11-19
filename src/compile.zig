@@ -597,6 +597,48 @@ pub fn Compiled(comptime d: def.Machine) type {
         /// Does a condition of the machine name its reasons?
         pub const has_reasons = reasoned_names.len != 0;
 
+        /// The machine's projections of the model that take a param, in
+        /// the order of `projections`.
+        pub const Projection = EnumOf(namesOf(d.projections));
+
+        /// The type of the argument of the projection `p`: that of the
+        /// param it takes, without `?`.
+        pub fn ArgumentOf(comptime p: Projection) type {
+            return Bare(@FieldType(Context, argumentName(p)));
+        }
+
+        /// The type of the answer of the projection `p`.
+        pub fn AnswerOf(comptime p: Projection) type {
+            return d.projections[@backingInt(p)].type;
+        }
+
+        /// A projection with its argument: what the runtime asks the app
+        /// core's `project` hook.
+        pub const Argument = UnionOf(Projection, namesOf(d.projections), blk: {
+            var out: [d.projections.len]type = undefined;
+            for (&out, 0..) |*T, i| T.* = ArgumentOf(@fromBackingInt(i));
+            const done = out;
+            break :blk &done;
+        });
+
+        /// A projection with its answer: what the `project` hook answers.
+        pub const Answer = UnionOf(Projection, namesOf(d.projections), blk: {
+            var out: [d.projections.len]type = undefined;
+            for (&out, d.projections) |*T, p| T.* = p.type;
+            const done = out;
+            break :blk &done;
+        });
+
+        /// The name of the param the projection `p` takes.
+        fn argumentName(comptime p: Projection) []const u8 {
+            return @tagName(d.projections[@backingInt(p)].of.name.?);
+        }
+
+        /// The projection called `name`.
+        fn projectionOf(comptime name: def.Name) Projection {
+            return @field(Projection, @tagName(name));
+        }
+
         /// The reasons of the condition `c`: the enum its `why` names.
         pub fn ReasonOf(comptime c: Condition) type {
             return d.conditions[@backingInt(c)].why orelse
@@ -690,15 +732,18 @@ pub fn Compiled(comptime d: def.Machine) type {
         /// Every variable a condition reads, each once, in the order the
         /// conditions read them: `live`, `view`, `params`, `context`,
         /// `payload` and `error` by those names, a value of the state as
-        /// `state.` and its path, such as `state.sync.status`, and a param as
-        /// `param.` and its name.
+        /// `state.` and its path, such as `state.sync.status`, a param as
+        /// `param.` and its name, and a projection as `projection.` and its
+        /// name.
         pub const Variable = EnumOf(variable_names);
 
         /// The type of the value of the variable `v`: the type of the field
         /// of the state at its path; `State` for `live`; `View` for `view`,
         /// which a route holds as a `?View`; the type of the param's field of
         /// `Context`, a `?T`, for a param, which a view may hold as a `T`;
-        /// `ViewParams`, `Context`, `Payload` and `?ErrorInfo` for the others.
+        /// `?AnswerOf(p)` for the projection `p`, null where the top view
+        /// holds no argument; `ViewParams`, `Context`, `Payload` and
+        /// `?ErrorInfo` for the others.
         pub fn ValueOf(comptime v: Variable) type {
             const r = variables[@backingInt(v)];
             return switch (r.of) {
@@ -710,6 +755,7 @@ pub fn Compiled(comptime d: def.Machine) type {
                 .context => Context,
                 .payload => Payload,
                 .@"error" => ?ErrorInfo,
+                .projection => ?AnswerOf(projectionOf(r.name.?)),
             };
         }
 
@@ -719,21 +765,26 @@ pub fn Compiled(comptime d: def.Machine) type {
         /// condition of a place holds, and `verdict` what the `when` of an
         /// action gives, with its reason, from `cx`, which has the fields the
         /// place may read: `state` (a `*const State`) and `view` (a `?View`)
-        /// always; `params` (`ViewParams`) in a `when` and a `requires`; and
-        /// `context`, `payload` and `error` in a route. A place without a
-        /// condition holds. A condition that reads a param the top view
-        /// doesn't hold doesn't hold, and its function is not called; nor is
-        /// it for a param that is null where the function takes a `T`, not
-        /// a `?T`. One that reads nothing but the top view is worked out at
-        /// compile time wherever the view is known then, and so is one that
-        /// holds there for no values of the few-valued variables it reads. A
-        /// condition that names its reasons holds where it gives `.yes`.
+        /// always; `params` (`ViewParams`) in a `when` and a `requires`;
+        /// `context`, `payload` and `error` in a route; and `answers` in a
+        /// `when`, a `requires` and a route, whose `answer(p, argument)`
+        /// gives the app core's answer to the projection `p`. A place
+        /// without a condition holds. A condition that reads a param the top
+        /// view doesn't hold, or a projection of one, doesn't hold, and
+        /// neither its function nor the app core is asked; nor are they for
+        /// a param that is null where the function takes a `T`, not a `?T`,
+        /// or the answer `A` of a projection of it, not a `?A`. One that
+        /// reads nothing but the top view is worked out at compile time
+        /// wherever the view is known then, and so is one that holds there
+        /// for no values of the few-valued variables it reads. A condition
+        /// that names its reasons holds where it gives `.yes`.
         ///
         /// `reads`, `whenOf`, `requiresOf`, `caseOf`, `taskWhenOf` and `sourceWhenOf` say
         /// which condition stands where and which variables it reads,
         /// `canHold` whether an action's condition can hold in a view at
-        /// all, `reasonsIn` which reasons it can give there, and `valueOf`
-        /// the value of a variable of the state.
+        /// all, `reasonsIn` which reasons it can give there, `valueOf`
+        /// the value of a variable of the state, and `argumentOf` the
+        /// argument of a projection the params of a view hold.
         pub const conditions = struct {
             /// The `when` of the action at `action` in `view`'s actions, or
             /// in the global actions if `view` is null. `cx.params` is the
@@ -755,6 +806,7 @@ pub fn Compiled(comptime d: def.Machine) type {
                             if (ai == action) return holds(name, .own, @as(View, @fromBackingInt(vi)), .{
                                 .state = cx.state,
                                 .params = paramsOf(@tagName(dv.name), cx.params),
+                                .answers = cx.answers,
                             });
                         };
                     };
@@ -765,6 +817,7 @@ pub fn Compiled(comptime d: def.Machine) type {
                                 .state = cx.state,
                                 .params = paramsOf(@tagName(top), cx.params),
                                 .all = cx.params,
+                                .answers = cx.answers,
                             }),
                         };
                     };
@@ -780,6 +833,7 @@ pub fn Compiled(comptime d: def.Machine) type {
                     if (@backingInt(view) == vi) return holds(r.holds, .requires, @as(View, @fromBackingInt(vi)), .{
                         .state = cx.state,
                         .params = paramsOf(@tagName(dv.name), cx.params),
+                        .answers = cx.answers,
                     }) == .yes;
                 };
                 return true;
@@ -919,6 +973,27 @@ pub fn Compiled(comptime d: def.Machine) type {
                 };
             }
 
+            /// The projection the variable `v` reads, one of `kindOf` `.projection`.
+            pub fn projectionRead(comptime v: Variable) Projection {
+                const r = variables[@backingInt(v)];
+                if (r.of != .projection) @compileError("the variable " ++ @tagName(v) ++ " is not a projection");
+                return projectionOf(r.name.?);
+            }
+
+            /// The argument of the projection `p` that `params`, the params of
+            /// the top view, hold: the value of its param, null where the view
+            /// holds no such param or holds it null.
+            pub fn argumentOf(comptime p: Projection, params: ViewParams) ?ArgumentOf(p) {
+                const param = comptime argumentName(p);
+                switch (params) {
+                    inline else => |held| {
+                        const H = @TypeOf(held);
+                        if (comptime H == void or !@hasField(H, param)) return null;
+                        return @field(held, param);
+                    },
+                }
+            }
+
             /// The params of the view `name`, which is on top.
             fn paramsOf(comptime name: []const u8, params: ViewParams) @FieldType(ViewParams, name) {
                 return @field(params, name);
@@ -955,6 +1030,39 @@ pub fn Compiled(comptime d: def.Machine) type {
                     .context => Context,
                     .payload => Payload,
                     .@"error" => ?ErrorInfo,
+                    // The answer where the view holds the param as a `T`; `?` of it
+                    // where it may be null, as in a route.
+                    .projection => blk: {
+                        const p = projectionOf(r.name.?);
+                        const A = AnswerOf(p);
+                        const held = if (view) |v| ViewParamsOf(v) else void;
+                        const param = argumentName(p);
+                        if (held != void and @hasField(held, param) and
+                            @typeInfo(@FieldType(held, param)) != .optional) break :blk A;
+                        break :blk ?A;
+                    },
+                };
+            }
+
+            /// The param whose value the variable `r` takes from the top
+            /// view: a param's own, a projection's argument; null for the
+            /// others.
+            fn paramOfRead(comptime r: def.Read) ?[]const u8 {
+                return switch (r.of) {
+                    .param => @tagName(r.name.?),
+                    .projection => argumentName(projectionOf(r.name.?)),
+                    else => null,
+                };
+            }
+
+            /// Does a function that takes `r` as `P`, null for `anytype`,
+            /// take the null of a param that is null: a `?T` of a param, a
+            /// `?A` of a projection whose answer is `A`?
+            fn takesNull(comptime r: def.Read, comptime P: ?type) bool {
+                const T = P orelse return true;
+                return switch (r.of) {
+                    .projection => T == ?AnswerOf(projectionOf(r.name.?)),
+                    else => @typeInfo(T) == .optional,
                 };
             }
 
@@ -1000,9 +1108,9 @@ pub fn Compiled(comptime d: def.Machine) type {
                 const none: [count]bool = @splat(false);
                 const untried: Trial = .{ .can_hold = true, .given = &all };
                 const top = view orelse return untried;
-                for (c.reads) |r| if (r.of == .param) {
+                for (c.reads) |r| if (paramOfRead(r)) |param| {
                     const P = ViewParamsOf(top);
-                    if (P == void or !@hasField(P, @tagName(r.name.?))) return .{ .can_hold = false, .given = &none };
+                    if (P == void or !@hasField(P, param)) return .{ .can_hold = false, .given = &none };
                 };
                 const types = @typeInfo(@TypeOf(function(name))).@"fn".param_types;
                 var counts: [c.reads.len]usize = undefined;
@@ -1031,18 +1139,37 @@ pub fn Compiled(comptime d: def.Machine) type {
                 return .{ .can_hold = can_hold, .given = &done };
             }
 
+            /// The value of the param `param` where a condition stands at
+            /// `place`: the top view's in `cx.params`, the context's in a route.
+            fn paramValue(comptime param: []const u8, comptime place: Place, cx: anytype) ParamValue(
+                param,
+                place,
+                @TypeOf(cx),
+            ) {
+                return if (place == .route) @field(cx.context, param) else @field(cx.params, param);
+            }
+
+            fn ParamValue(comptime param: []const u8, comptime place: Place, comptime Cx: type) type {
+                return @FieldType(@FieldType(Cx, if (place == .route) "context" else "params"), param);
+            }
+
             /// What trying a condition in a view says (`trial`).
             const Trial = struct { can_hold: bool, given: []const bool };
 
             /// The type whose values `possible` tries for `r` at `place` in
             /// `view`, where the function takes it as `P`: that of its
             /// value, or of the value it holds where the value is optional
-            /// and the function takes a `T`, which doesn't hold for null.
+            /// and the function takes a `T`, which doesn't hold for null: the
+            /// answer `A` of a projection where it may be null and the
+            /// function takes an `A`.
             fn Tried(comptime r: def.Read, comptime P: ?type, comptime place: Place, comptime view: View) type {
                 const V = Value(r, place, view);
-                const takes_optional = P == null or @typeInfo(P.?) == .optional;
+                if (r.of == .projection) {
+                    const A = AnswerOf(projectionOf(r.name.?));
+                    return if (V == ?A and !takesNull(r, P)) A else V;
+                }
                 return switch (@typeInfo(V)) {
-                    .optional => |o| if (takes_optional) V else o.child,
+                    .optional => |o| if (takesNull(r, P)) V else o.child,
                     else => V,
                 };
             }
@@ -1050,14 +1177,23 @@ pub fn Compiled(comptime d: def.Machine) type {
             /// Calls the function of the condition `name` at `place` with the
             /// variables it reads, from `cx`, unless it can't hold there: what
             /// it says, with its reason if it names its reasons. Where it
-            /// can't hold, or a param it takes as a `T` is null, it doesn't,
-            /// for no reason.
+            /// can't hold, or a param it takes as a `T` is null, or the param
+            /// of a projection whose answer it takes as an `A`, it doesn't,
+            /// for no reason, and the app core is asked for no answer.
             fn holds(comptime name: def.Name, comptime place: Place, comptime view: ?View, cx: anytype) Verdict {
                 if (problem) |p| @compileError(p);
                 if (comptime !possible(name, place, view)) return .{ .no = null };
                 const c = comptime declOf(name);
                 if (comptime view != null and onlyView(c)) return .yes;
                 const types = @typeInfo(@TypeOf(function(name))).@"fn".param_types;
+                // A param that is null where the function can't take its null: no
+                // projection is asked for.
+                inline for (c.reads, types) |r, P| if (comptime paramOfRead(r) != null and !takesNull(r, P)) {
+                    const value = paramValue(comptime paramOfRead(r).?, place, cx);
+                    if (comptime @typeInfo(@TypeOf(value)) == .optional) {
+                        if (value == null) return .{ .no = null };
+                    }
+                };
                 var args: Args(name, place, view) = undefined;
                 inline for (c.reads, types, 0..) |r, P, i| switch (r.of) {
                     .live => args[i] = if ((P orelse void) == State) cx.state.* else cx.state,
@@ -1067,14 +1203,22 @@ pub fn Compiled(comptime d: def.Machine) type {
                     else
                         cx.view,
                     .param => {
-                        const value = if (place == .route)
-                            @field(cx.context, @tagName(r.name.?))
-                        else
-                            @field(cx.params, @tagName(r.name.?));
-                        const takes_optional = P == null or @typeInfo(P.?) == .optional;
-                        if (@typeInfo(@TypeOf(value)) == .optional and !takes_optional) {
-                            args[i] = value orelse return .{ .no = null };
+                        const value = paramValue(@tagName(r.name.?), place, cx);
+                        if (comptime @typeInfo(@TypeOf(value)) == .optional and !takesNull(r, P)) {
+                            args[i] = value.?;
                         } else args[i] = value;
+                    },
+                    // The app core's answer for the argument; none asked for a null one.
+                    .projection => {
+                        const p = comptime projectionOf(r.name.?);
+                        const value = paramValue(argumentName(p), place, cx);
+                        if (comptime @typeInfo(@TypeOf(value)) != .optional) {
+                            args[i] = cx.answers.answer(p, value);
+                        } else if (value) |argument| {
+                            args[i] = cx.answers.answer(p, argument);
+                        } else if (comptime takesNull(r, P)) {
+                            args[i] = null;
+                        } else unreachable;
                     },
                     .params => args[i] = if (place == .global) cx.all else cx.params,
                     .context => args[i] = cx.context,
@@ -1137,7 +1281,7 @@ pub fn Compiled(comptime d: def.Machine) type {
         const variable_names: []const []const u8 = blk: {
             var out: [variables.len][]const u8 = undefined;
             for (&out, variables) |*name, r| name.* = switch (r.of) {
-                .state, .param => @tagName(r.of) ++ "." ++ @tagName(r.name.?),
+                .state, .param, .projection => @tagName(r.of) ++ "." ++ @tagName(r.name.?),
                 else => @tagName(r.of),
             };
             const done = out;
@@ -1474,14 +1618,7 @@ pub const tried_values = 1024;
 
 /// How many values `T` has, if it has few enough to try each: a `bool`, an
 /// exhaustive enum, or an optional of one of them. Null for any other type.
-pub fn valueCount(comptime T: type) ?usize {
-    return switch (@typeInfo(T)) {
-        .bool => 2,
-        .@"enum" => |e| if (e.mode == .exhaustive) e.field_names.len else null,
-        .optional => |o| if (valueCount(o.child)) |n| n + 1 else null,
-        else => null,
-    };
-}
+pub const valueCount = check.valueCount;
 
 /// The value of `T` at `k` among its values (`valueCount`): `false` before
 /// `true`, an enum's in its order, and `null` before the others.

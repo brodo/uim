@@ -216,7 +216,13 @@ An app with several windows creates a core for each.
 - Facts about the app's data
   - Owner: core
   - The app core owns a **model**. Machine conditions read `App.state()`, a projection of that
-    model of the `state` type of the machine. Each view gets its own **view model**
+    model of the `state` type of the machine, and the **projections that take a param**, each a
+    fact of the model about a value a view holds, such as whether the item a menu is on can be
+    moved, which the app core answers with its `project` hook for the param of the top view.
+    An answer has few values, and the runtime keeps it beside the live state, as long as the
+    live state stands
+    ([ADR 0196](../../docs/adr/0196-a-condition-reads-a-projection-of-the-model-that-takes-a-param.md)).
+    Each view gets its own **view model**
     (`App.view_model`), so shells render data without computing anything. The machine names a
     type for each view model, so the compiler checks what the app core builds. A `Shown` event
     has an entry for each open view, the bottom one first and the top one last: the view, its
@@ -289,7 +295,10 @@ An app with several windows creates a core for each.
     unlike the field of its name in the form, a condition whose function takes another type
     than its variable, one that reads what its place doesn't have, one that gives a reason it
     names in no view, an app core without `whyNot` for a machine whose conditions name reasons,
-    and one whose `whyNot` has no words for a reason, two reasons of one C name, a simulator's
+    and one whose `whyNot` has no words for a reason, two reasons of one C name, a projection a
+    condition reads that the machine doesn't declare, one whose answer has many values, one
+    that takes no param, one read in a task, an app core without `project` for a machine with
+    projections, a simulator's
     world without `fail` where an executor fails with an error that carries data, an
     exploration handed a maker that is not a `*const`
   - Uses: A file each with one mistake, whose build must fail with the error `build.zig` names
@@ -299,10 +308,12 @@ An app with several windows creates a core for each.
   - What: Format semantics: the stack, availability, payloads, calls, their steps and resolve,
     errors, the order of the calls of one subject, and the readers beside them; the runs of the
     sources, turned on and off by request and condition, and the messages of a run; the
-    actions withheld for a reason of their condition, with their words
+    actions withheld for a reason of their condition, with their words; the conditions that
+    read a projection of the model that takes a param, and the answers kept while the live
+    state stands
   - Uses: A toy `App`; the test acts as the host
   - Zig: `test/runtime_test.zig`, `test/steps_test.zig`, `test/sources_test.zig`,
-    `test/reasons_test.zig`
+    `test/reasons_test.zig`, `test/projections_test.zig`
 - App core
   - What: **Journeys**: send an action, check each effect its call asks for, resolve it with a
     prepared result, check the view, view model and state
@@ -477,11 +488,17 @@ from where earlier sessions reached something new, and says what no session reac
   first available in any view, until the point is reached: a state where a rare action is at
   hand is kept though nothing new happened in it. And each input of a condition has a prefix
   per combination of its values: the steps up to the first message that ended with it, or a
-  shorter one since. An input is what a condition reads of the view and of the values of the
-  state with few values (a `bool`, an exhaustive enum, an optional of one), with at most
-  `uim.compile.tried_values` combinations; conditions that read the same have one. So a state
-  that no message ended in before is kept though it made no point reachable yet
-  ([ADR 0078](../../docs/adr/0078-the-simulator-keeps-the-prefixes-that-ended-with-new-values.md)).
+  shorter one since. An input is what a condition reads of the view, of the values of the
+  state with few values (a `bool`, an exhaustive enum, an optional of one) and of the
+  projections that take a param, whose answer it reads for the argument the top view holds,
+  null where it holds none, with at most `uim.compile.tried_values` combinations; conditions
+  that read the same have one. So a state that no message ended in before is kept though it
+  made no point reachable yet
+  ([ADR 0078](../../docs/adr/0078-the-simulator-keeps-the-prefixes-that-ended-with-new-values.md)),
+  and so is one where a menu first ended on an item of a new answer
+  ([ADR 0196](../../docs/adr/0196-a-condition-reads-a-projection-of-the-model-that-takes-a-param.md)).
+  The runtime asks the app core for an answer as it handles the messages, so a step is
+  replayed and shrunk as it is, and a world implements nothing for it.
 - **Rounds.** Each round makes a fresh core, replays a prefix and sends `budget.messages` random
   messages after it, then lets every request finish, with the invariants checked after every
   message. A prefix is chosen by weight. The simulator counts how many messages ended with each
@@ -1385,8 +1402,9 @@ It says what the machine does while its call runs, whatever steps the call takes
   ([ADR 0047](../../docs/adr/0047-a-reducer-gets-its-request-and-an-action-has-the-types-of-its-case.md)).
   An action has one payload type in the whole machine, and its case of `call.action` holds it
   ([ADR 0050](../../docs/adr/0050-an-action-has-one-payload-type-and-a-call-carries-it-with-its-action.md)).
-  The reading hooks, `state`, `prepare`, `viewModel`, `validate`, `doing`, `slice` and
-  `subject`, are called on a `*const T` and take `*const T` or `T`; `App.of` refuses one that
+  The reading hooks, `state`, `prepare`, `viewModel`, `validate`, `doing`, `whyNot`, `slice`,
+  `subject`, `sources` and `project`, are called on a `*const T` and take `*const T` or `T`;
+  `App.of` refuses one that
   takes a pointer it can write through, such as `App.viewModel must take *const App: it only
   reads`. The other hooks take `*T`. `const` is shallow: it rules out a write to the app core's
   own fields, not one through a pointer the app core holds
