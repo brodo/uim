@@ -395,7 +395,7 @@ const World = struct {
         _: Allocator,
         place: S.Place,
         field: []const u8,
-        _: *const One.Shown,
+        _: ?*const Rt.OpenWindow,
     ) !?sim.Candidates {
         if (place == .payload and std.mem.eql(u8, field, "id")) return .{ .bytes = &.{ "a", "b" } };
         return null;

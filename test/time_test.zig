@@ -156,10 +156,11 @@ const Timed = struct {
     }
 
     /// The app core has the world's time once the world gave one.
-    pub fn check(t: *Timed, _: *const S.Simulator, shown: *const Rt.One.Shown, problems: *uim.sim.Problems) !void {
+    pub fn check(t: *Timed, _: *const S.Simulator, shown: *const Rt.Shown, problems: *uim.sim.Problems) !void {
+        const top = (shown.window(uim.runtime.main_window) orelse return).top() orelse return;
         if (t.asked != 0 and t.now != t.world_now)
             try problems.add("the time {d} is not the world's, {d}", .{ t.now, t.world_now });
-        if (shown.top().view_model.Home.now != t.now) try problems.add("Home shows another time", .{});
+        if (top.view_model.Home.now != t.now) try problems.add("Home shows another time", .{});
     }
 
     const Make = struct {

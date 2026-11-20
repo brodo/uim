@@ -327,8 +327,10 @@ const World = struct {
         };
     }
 
-    pub fn check(w: *World, _: *const S.Simulator, shown: *const One.Shown, _: *sim.Problems) !void {
-        if (shown.withheld.len != 0) w.withheld.* += 1;
+    pub fn check(w: *World, _: *const S.Simulator, shown: *const Rt.Shown, _: *sim.Problems) !void {
+        for (shown.windows) |*open| if (open.withheld.len != 0) {
+            w.withheld.* += 1;
+        };
     }
 
     pub fn destroy(w: *World) void {

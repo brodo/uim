@@ -248,8 +248,8 @@ no window, its own slot of the calls made in no window with the error no window 
 of the background, the turns of subjects and of effects, the runs of the
 sources and whether the session runs, quits or has ended. Messages to a window name it by its
 id, and one `Shown` event holds every open window. A machine that names no windows has one,
-which the host, the C ABI and the simulator drive as the one window of the app
-(`Runtime(M).One`).
+which the host and the C ABI drive as the one window of the app (`Runtime(M).One`); the
+simulator drives every window (§5.1).
 
 - Facts about the app's data
   - Owner: core
@@ -380,7 +380,10 @@ which the host, the C ABI and the simulator drive as the one window of the app
     which run long and quit now and then
   - Uses: The simulator + fakes, driven by a seed; `zig build test -Dsanitize-thread` runs
     the seeds of an exploration, and the host's threads, under the thread sanitizer
-  - Zig: `src/sim.zig` (the simulator), `test/sim_test.zig`, `test/hosted_test.zig`
+  - Zig: `src/sim.zig` (the simulator), `test/sim_test.zig`, `test/hosted_test.zig`, and on a
+    machine of two kinds `test/windows_sim_test.zig`: two windows of one kind and of two kinds,
+    `.openEach`, `.openAt` and `.reopen`, the app's actions, a close while calls run, the points
+    of each kind, and an invariant that names its window
 - Message log
   - What: A session's messages, recorded, written, read back and replayed on a fresh core,
     reach the state and the view of the recorded session (§5.2)
@@ -447,6 +450,17 @@ while a context menu is open.
   has left, while the call is at a later one: the outcome the effect ended with again, a
   failure, or progress of it (a `late` step). The runtime must refuse it as `stale`, and nothing
   shown may change.
+- **Windows.** The simulator sends to any window
+  ([ADR 0216](../../docs/adr/0216-a-machine-has-windows-each-with-its-own-views-and-calls.md)).
+  It chooses a window among those of the last event, or the app, and an action offered there,
+  the action that closes a window as any other, and sends an app action to no window; an edit
+  goes to the window of its form, a stale revision is a window's, and a task of a kind starts in
+  a window of that kind with a view open. A step names a window by its kind and its place among
+  the open windows of that kind, which a replay of fewer steps still finds. While a close waits
+  for the calls of its window, the executor of one that can be cancelled gives up with
+  `Cancelled`, as one told to stop does, and the runtime takes no cancel of it. While no window shows
+  a view and a blocking call runs, as while the start waits, it sends no change from outside and
+  starts no task of the app.
 - **Changes from outside.** The world's `disturb(arena, random)` changes the world outside the
   app, with a generator of the step's own, and hands back what it did, a `Disturbed`:
   `.unchanged`, `.changed` for a change the core is told nothing of, or `.notified` with a
@@ -494,8 +508,10 @@ while a context menu is open.
   the type of its form. For names that mean something in the project, such as a note's id, the
   project says what a user could pick right now. It is told where the value goes: the payload
   of which action, the field of which form, or the progress data of which effect, so a `path`
-  of a payload can be a file and one of a form a folder. A tagged union is a case the simulator
-  chooses, and the project is asked for its value by the name of the case, as for a field.
+  of a payload can be a file and one of a form a folder, and the window of the place as the last
+  event shows it: the one the action is sent to, of the form or of the call, none for an action
+  sent to the app or a call made in no window. A tagged union is a case the simulator chooses,
+  and the project is asked for its value by the name of the case, as for a field.
 - **Outcomes.** The project's `World` executes each effect: it returns the result of the
   effect's type or fails it, as an executor does, and builds the data of an error that carries
   data. Nothing is made up from a type. The simulator fails an effect with any error of the
@@ -513,7 +529,8 @@ while a context menu is open.
   optional: `disturb` (**Changes from outside**, default `.unchanged`), `post` (**Sources**,
   default nothing), `left` (**What a failure left**), `begin` (**A world that behaves at
   random**), `candidates` (**Payloads**, default a value made from the type), `calls` and
-  `check`, the project's invariants. `execute` reads the effect's request, the call's subject
+  `check`, the project's invariants, handed the last event with every window. `execute` reads
+  the effect's request, the call's subject
   and the world, and nothing else, as a host's executor does: not the rest of the call, not the
   runtime and not the app core. What it needs to know of the calls, the world keeps from
   `calls(held)`, which is handed the calls the runtime holds, each with where it is in the turn
@@ -565,7 +582,13 @@ from where earlier sessions reached something new, and says what no session reac
   most once, and has no such point. The kinds a source posts and the tasks it
   starts are points as every kind and task are. A quit was reached while calls ran, and waited
   for them (`quitting`, one for a machine where an action quits and effects are asked for). A
-  step that asked for an effect of a turn waited for it (`turn_waited`, one per turn). A
+  step that asked for an effect of a turn waited for it (`turn_waited`, one per turn). Per kind
+  of window, one opened (`window_opened`), closed (`window_closed`) and took new params
+  (`window_reopened`), and a close was reached while calls of the window ran, and waited for them
+  (`closing`): a kind has the first where a target opens a window of it, the second and the last
+  where a target closes a window and, for `closing`, effects are asked for, and the third where a
+  `.reopen` names it; a machine that names no windows has none of them. A view, an action and a reason are points of the view, whichever window
+  shows it; an app action sent to no window is no point. A
   task that runs once more was started while a
   call of it ran (`while_running`), and ran once more (`once_more`); a task refused while it
   runs has neither point. An action of a view was withheld for a reason
@@ -624,8 +647,10 @@ from where earlier sessions reached something new, and says what no session reac
   directly or through other routes, counts as never sent while a way of such a route that it
   takes from its view was never taken: sending it again may take the way left
   ([ADR 0095](../../docs/adr/0095-an-action-counts-as-never-sent-while-its-route-has-a-way-not-taken.md)).
-  A prefix weighs less each time its round reached nothing new, no point and no combination of
-  values, and the points that share a prefix share that record. After it, the actions never
+  The actions at a prefix's end are those of the top view of every window. A prefix weighs less
+  each time its round reached nothing new, no point and no combination of values, and the points
+  that share a prefix share that record; one after which no window shows a view and the app
+  offers no action weighs nothing. After it, the actions never
   sent in their view, and those that lead to a way of a route never taken, come first, and an
   effect that never ended with an error, or never with one an error route names, is held and
   failed with such an error. An effect a call asks for after a step whose effect no late report
@@ -672,7 +697,9 @@ A **session through a host** (`simulateHosted(gpa, io, &maker, seed, budget)`) r
 machine as an app does, with the world on the host's threads
 ([ADR 0201](../../docs/adr/0201-a-random-session-runs-through-the-host-with-the-world-on-its-threads.md)):
 
-- **The host.** It makes a core of `maker`, and a `Host` on `io` whose executor of every effect
+- **The host.** It runs a machine of one kind, whose one window the host drives (§6.4), and
+  reads the event of every window as the runtime's recorder is told of it. It makes a core of
+  `maker`, and a `Host` on `io` whose executor of every effect
   is the world's `execute`, on the host's threads; the runs of the sources are the shell's
   (`onRun`), and the session posts for those that are on what the world's `post` says, or what
   an interval posts. `gpa` needn't serve threads: the session hands it to the host and the core
@@ -746,13 +773,21 @@ The invariants live in two places:
     of one turn are in flight at once, a step waits for its turn only behind steps of the turn
     that asked before it, and every one is handed out once the turn is its. Once every
     executor has answered, nothing is running, and a session a quit waited for is finished.
-    While a quit waits, no action is offered or withheld, no call can be cancelled and the views
-    don't change. The stack of a shown event is the open views, each with its params and a view
-    model of its view
+    While a quit waits, no window and no app offers or withholds an action, no call can be
+    cancelled and the views don't change. The windows of a shown event are the open windows, in
+    the order they opened, and the stack of each is its open views, each with its params and a
+    view model of its view. Per window, and named by its kind and its id where a problem is one
+    of a window: its actions are its top view's, its global ones and the app's, or with no view
+    the action that closes and the app's; an action no call of its window keeps out, nor the
+    app's slot for one of the app's, whose condition holds and whose form is valid, is offered,
+    whatever another window runs; a blocking call keeps out every action of its window but the
+    one that quits, the one that closes and the app's; and a closing window takes none, and has
+    a call of its own to wait for. No two windows of a kind have equal params, and no call
+    outlives its window
 - The project's own
   - Where: The project's simulation code (the `check` hook of its `World`), which is handed the
-    shown event with an entry for every open view, so it holds a view under a dialog to the
-    world as it holds the top one
+    shown event with every window and an entry for every open view, so it holds a view under a
+    dialog to the world as it holds the top one
   - Examples: Conflicted notes exist only while signed in. With nothing in flight, the core's
     notes equal the server's
 
@@ -957,7 +992,7 @@ the effects and of the sources, and four callbacks, and it has one function per 
 §6.2. It runs a machine of one kind, which names no windows: its messages go to the one window,
 and its events are those of that window (`Runtime(M).One`), `Waiting` among them while the
 window shows no view and a blocking call runs; a machine that names its windows doesn't compile
-with it, nor with the C ABI and the simulator.
+with it, nor with the C ABI and a session of the simulator through a host.
 
 - **The mailbox** is an unbounded queue. A message call copies its data, queues it and returns;
   it never waits for the core thread.

@@ -1915,6 +1915,13 @@ pub fn Runtime(comptime M: type) type {
             return rt.liveState();
         }
 
+        /// The live state of the open window `window` as the app core
+        /// publishes it now, for a driver's own checks. Valid until the next
+        /// call that changes the runtime, or `state`.
+        pub fn stateOfWindow(rt: *Self, window: u64) *const M.WindowState {
+            return rt.windowStateOf(rt.openWindow(window).?);
+        }
+
         /// The app core's answer to the projection `p` for `argument` in the
         /// open window `window`, or in none for null: the one kept there while
         /// the live state stands, or asked of its `project` hook and kept, with
@@ -3796,7 +3803,7 @@ pub fn Runtime(comptime M: type) type {
         /// The event of the windows as they are, unless the machine failed
         /// or the session finished. A window with no view open and no blocking
         /// call of its own fails the machine with `no_view`, but while a quit
-        /// waits.
+        /// waits or a close of it waits for its calls.
         fn snapshot(rt: *Self) Broken!Event {
             switch (rt.status) {
                 .failed => return .{ .failed = rt.failed },
@@ -3804,7 +3811,8 @@ pub fn Runtime(comptime M: type) type {
                 .new, .running, .quitting => {},
             }
             if (rt.status != .quitting) for (rt.opened.items) |w| {
-                if (w.stack.items.len != 0 or w.slot.waiting() != null) continue;
+                // A closing window waits for its calls, and closes when the last ends.
+                if (w.stack.items.len != 0 or w.slot.waiting() != null or w.closing) continue;
                 return rt.fail(.no_view, print(
                     rt.scratch.allocator(),
                     "no view is open in the window {d} of {t}",

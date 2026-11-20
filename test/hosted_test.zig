@@ -192,7 +192,7 @@ const Core = struct {
         c.handed = held.len;
     }
 
-    pub fn check(c: *Core, sim: *const S.Simulator, _: *const Rt.One.Shown, problems: *uim.sim.Problems) !void {
+    pub fn check(c: *Core, sim: *const S.Simulator, _: *const Rt.Shown, problems: *uim.sim.Problems) !void {
         if (c.sent) |sent| sent.* = sim.log.items.len;
         if ((c.planted or sim.quiet()) and c.seen != c.made)
             try problems.add("the core has seen {d} puts, and the world made {d}", .{ c.seen, c.made });

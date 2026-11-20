@@ -550,7 +550,8 @@ document and many at once
   `.reopen` being a close and an open of the same id.
 - **No window.** A session with no window open is a normal state: the event lists no window, and
   the app's actions. A window with no view open while its own blocking call runs is listed with an
-  empty stack; one with no view and no blocking call of its own fails the machine with `no_view`.
+  empty stack, and so is a closing one, which waits for its calls; one with no view, no blocking
+  call of its own and no close waiting fails the machine with `no_view`.
 - **The event.** One `Shown` event holds every open window, in the order they opened, each with
   its id, kind, params, stack, error, form, actions, withheld, revision, whether it is `closing`
   and `front`, the count of the windows opened or brought to the front at its last time: a shell
@@ -1489,8 +1490,8 @@ These are the events the runtime produces, in the reference runtime's names:
   and none of its calls is `cancellable`: a cancel of one is refused as `not_cancellable`.
   `quitting` says that a quit waits for the calls of `running` to end (below): no window offers an action or withholds one, no entry is
   `cancellable`, and the views stay as the quit left them. A shell draws it as it draws a
-  blocking call, with nothing to cancel. For a machine that names no windows, the host, the C ABI
-  and the simulator hand on the event of its one window, `Runtime(M).One`: its stack, error, form,
+  blocking call, with nothing to cancel. For a machine that names no windows, the host and the C
+  ABI hand on the event of its one window, `Runtime(M).One`: its stack, error, form,
   actions, withheld and revision with `running` and `quitting`, and `Waiting` where it has no view
   while a blocking call runs, as at `start`
 - `Rejected(message, reason, detail)`: The message was refused and nothing ran. It is the one
@@ -1530,8 +1531,8 @@ These are the events the runtime produces, in the reference runtime's names:
 - `Failed(error, cause)`: The machine is broken: an error with no route, a view opened with a param
   of the wrong type, more than 1000 steps through routes and operations in one message (also when
   an error route leads back to the operation that failed), a view whose `requires` doesn't hold
-  with no view below it to go back to, or a window with no view open and no blocking call of its
-  own (`no_view`). Every later message returns the same event
+  with no view below it to go back to, or a window with no view open, no blocking call of its own
+  and no close waiting (`no_view`). Every later message returns the same event
 
 The runtime has this API. A message carries no time: the time reaches the app core as the data
 of a notification an interval posts (section 7.3).

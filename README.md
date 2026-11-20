@@ -51,7 +51,7 @@ The API of each part is described at the top of its file and on its declarations
   their run, the windows of a machine, each of a kind it names, with its own stack, error, form
   and slot of calls, opened, brought to the front, reopened and closed by the targets of the
   windows, the app's actions and calls in no window, and the event of the one window of a
-  machine that names none, which the host, the C ABI and the simulator hand on (`One`), and
+  machine that names none, which the host and the C ABI hand on (`One`), and
   `App.of(&impl)` for the hooks of an app core, each handed the window it is about, each called with the types of the operation,
   view, list or form it is for, the hooks that only read on a `*const` app core, and what
   `validate` says of a form (`Checked(form)`), whose fields are each valid, quiet or in error
@@ -85,9 +85,12 @@ The API of each part is described at the top of its file and on its declarations
   for each reason of each condition
 - `src/sim.zig`: `Simulation(M)`, the simulator, and `World.of(&impl)` for what a project
   tells it: its executor, which answers effects, typed per effect, the data of the errors an
-  executor fails with, the values a user could pick where they go, changes from outside, with
-  a notification for the core or none, what a run of a source posts
-  and its invariants, which see the view model of every open view. A world
+  executor fails with, the values a user could pick where they go, in the window of the place,
+  changes from outside, with a notification for the core or none, what a run of a source posts
+  and its invariants, which see every window and the view model of every open view. It sends to
+  any window and to the app, closes windows as the user does, holds its invariants per window,
+  naming the window of a problem, and counts per kind of window one opened, closed and reopened
+  and a close that waited for calls as points. A world
   that behaves at random is told its seed when a session starts. The time is the world's: it
   says what a run of an interval posts whose kind carries a `uim.Instant`. It reports now and
   then for a step a call has left, which must be refused as stale. It holds the actions a shown

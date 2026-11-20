@@ -174,7 +174,7 @@ fn Core(comptime M: type) type {
             _: Allocator,
             place: S.Place,
             field: []const u8,
-            _: *const Rt.One.Shown,
+            _: ?*const Rt.OpenWindow,
         ) !?sim.Candidates {
             const asks = std.mem.eql(u8, field, "path") or std.mem.eql(u8, field, "title");
             if (asks) try c.asked.append(c.gpa, place);
@@ -214,14 +214,17 @@ fn Core(comptime M: type) type {
             return .{ .notification = @unionInit(M.Notification, "seen", request) };
         }
 
-        pub fn check(c: *Self, _: *const S.Simulator, shown: *const Rt.One.Shown, problems: *sim.Problems) !void {
-            if (c.never_in_dialog and shown.top().view == .Dlg) try problems.add("a dialog is open", .{});
+        pub fn check(c: *Self, _: *const S.Simulator, shown: *const Rt.Shown, problems: *sim.Problems) !void {
+            // The machine's one window, once it shows a view.
+            const w = shown.window(uim.runtime.main_window) orelse return;
+            const top = w.top() orelse return;
+            if (c.never_in_dialog and top.view == .Dlg) try problems.add("a dialog is open", .{});
             if (c.always_ok and !c.ok) try problems.add("ok is off", .{});
             // What a view under the top one shows, from its entry.
             const shows = comptime @hasField(M.ViewModel, "Home") and @FieldType(M.ViewModel, "Home") == machines.Shows;
-            if (comptime shows) if (c.ok_under_a_dialog) for (shown.stack[0 .. shown.stack.len - 1]) |*open| {
+            if (comptime shows) if (c.ok_under_a_dialog) for (w.stack[0 .. w.stack.len - 1]) |*open| {
                 if (open.modelOf(.Home)) |home| if (!home.ok)
-                    try problems.add("Home shows ok off under {t}", .{shown.top().view});
+                    try problems.add("Home shows ok off under {t}", .{top.view});
             };
         }
     };
@@ -602,7 +605,7 @@ const Quiet = struct {
         return if (drawn == 1) .changed else .{ .notified = .{ .watcher = .{} } };
     }
 
-    pub fn check(q: *Quiet, _: *const Busy.Simulator, _: *const Rt.One.Shown, problems: *sim.Problems) !void {
+    pub fn check(q: *Quiet, _: *const Busy.Simulator, _: *const Rt.Shown, problems: *sim.Problems) !void {
         if (q.forbidden) |n| if (q.changes.items.len >= n) try problems.add("{d} changes from outside", .{n});
     }
 };
@@ -917,7 +920,7 @@ const Folders = struct {
 
     /// Counts the calls seen waiting for one of their folder, and the readers seen with an effect
     /// in flight beside a writer of their folder with one.
-    pub fn check(f: *Folders, _: *const S.Simulator, shown: *const Rt.One.Shown, _: *sim.Problems) !void {
+    pub fn check(f: *Folders, _: *const S.Simulator, shown: *const Rt.Shown, _: *sim.Problems) !void {
         for (shown.running) |r| {
             f.waits += @intFromBool(r.effect == null);
             const reads = r.op == .@"Op.Look" or r.op == .@"Op.Survey";
@@ -936,7 +939,7 @@ const Folders = struct {
         _: Allocator,
         place: S.Place,
         field: []const u8,
-        _: *const Rt.One.Shown,
+        _: ?*const Rt.OpenWindow,
     ) !?sim.Candidates {
         if (place == .payload and std.mem.eql(u8, field, "path")) return .{ .bytes = &.{ "a", "b" } };
         return null;
@@ -1021,8 +1024,9 @@ const Locks = struct {
         };
     }
 
-    pub fn check(l: *Locks, _: *const S.Simulator, shown: *const Rt.One.Shown, _: *sim.Problems) !void {
-        l.seen.insert(shown.top().view);
+    pub fn check(l: *Locks, _: *const S.Simulator, shown: *const Rt.Shown, _: *sim.Problems) !void {
+        const top = (shown.window(uim.runtime.main_window) orelse return).top() orelse return;
+        l.seen.insert(top.view);
     }
 
     const Make = struct {
@@ -1379,8 +1383,9 @@ const Dial = struct {
         }
     }
 
-    pub fn check(d: *Dial, _: *const S.Simulator, shown: *const Rt.One.Shown, _: *sim.Problems) !void {
-        if (shown.top().view == .Vault) d.opened.* = true;
+    pub fn check(d: *Dial, _: *const S.Simulator, shown: *const Rt.Shown, _: *sim.Problems) !void {
+        const top = (shown.window(uim.runtime.main_window) orelse return).top() orelse return;
+        if (top.view == .Vault) d.opened.* = true;
     }
 
     const Make = struct {
@@ -1485,8 +1490,9 @@ const Prompted = struct {
         return .done;
     }
 
-    pub fn check(p: *Prompted, _: *const S.Simulator, shown: *const Rt.One.Shown, _: *sim.Problems) !void {
-        p.seen.insert(shown.top().view);
+    pub fn check(p: *Prompted, _: *const S.Simulator, shown: *const Rt.Shown, _: *sim.Problems) !void {
+        const top = (shown.window(uim.runtime.main_window) orelse return).top() orelse return;
+        p.seen.insert(top.view);
     }
 
     const Make = struct {
@@ -1630,7 +1636,7 @@ const Seeded = struct {
         l.notes.opened = l.opened;
     }
 
-    pub fn check(l: *Seeded, _: *const S.Simulator, _: *const Rt.One.Shown, problems: *sim.Problems) !void {
+    pub fn check(l: *Seeded, _: *const S.Simulator, _: *const Rt.Shown, problems: *sim.Problems) !void {
         if (l.limit) |limit| if (l.opened > limit) try problems.add("the vault opened more than {d} times", .{limit});
     }
 
@@ -1766,8 +1772,9 @@ const Lottery = struct {
         l.ok = seed % odds == 0;
     }
 
-    pub fn check(l: *Lottery, _: *const S.Simulator, shown: *const Rt.One.Shown, _: *sim.Problems) !void {
-        if (l.seen) |seen| seen.insert(shown.top().view);
+    pub fn check(l: *Lottery, _: *const S.Simulator, shown: *const Rt.Shown, _: *sim.Problems) !void {
+        const top = (shown.window(uim.runtime.main_window) orelse return).top() orelse return;
+        if (l.seen) |seen| seen.insert(top.view);
     }
 
     const Make = struct {
@@ -1911,15 +1918,16 @@ const Signup = struct {
         _: Allocator,
         place: S.Place,
         field: []const u8,
-        _: *const Rt.One.Shown,
+        _: ?*const Rt.OpenWindow,
     ) !?sim.Candidates {
         if (place == .form and std.mem.eql(u8, field, "mail"))
             return .{ .bytes = if (c.without_mail) &.{} else &.{ "a@b.c", "d@e.f" } };
         return null;
     }
 
-    pub fn check(c: *Signup, _: *const S.Simulator, shown: *const Rt.One.Shown, _: *sim.Problems) !void {
-        c.seen.insert(shown.top().view);
+    pub fn check(c: *Signup, _: *const S.Simulator, shown: *const Rt.Shown, _: *sim.Problems) !void {
+        const top = (shown.window(uim.runtime.main_window) orelse return).top() orelse return;
+        c.seen.insert(top.view);
     }
 
     const Make = struct {
@@ -1993,10 +2001,10 @@ test "an exploration fills in a form that random sessions of as many messages do
             const last = r.prefix[r.prefix.len - 1].step;
             // A note is valid when its dialog opens; a member's form after an edit, an
             // ordinary step, which replays.
-            try expect(if (form == .Note) last == .send else last == .edit and last.edit == .Member);
+            try expect(if (form == .Note) last == .send else last == .edit and last.edit.fields == .Member);
             // The edit filled the whole form, the mail with an address the world offers.
             if (form == .Member) {
-                const member = last.edit.Member;
+                const member = last.edit.fields.Member;
                 try expect(member.name != null and member.street != null and member.city != null);
                 try expect(std.mem.indexOfScalar(u8, member.mail.?, '@') != null);
             }
