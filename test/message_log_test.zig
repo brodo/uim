@@ -542,11 +542,12 @@ test "a log records what a host hands its runtime, a line as each message is don
         fn onEvent(_: ?*anyopaque, _: Host.Event, _: Host.Answers) void {}
     }.onEvent });
     _ = host.start();
-    _ = host.send(.open, {}, null);
+    const main = uim.runtime.main_window;
+    _ = host.send(main, .open, {}, null);
     // A shell effect without a shell: the host fails it as `Internal`.
-    _ = host.send(.run, {}, null);
-    _ = host.send(.close, {}, null);
-    _ = host.send(.flip, {}, null);
+    _ = host.send(main, .run, {}, null);
+    _ = host.send(main, .close, {}, null);
+    _ = host.send(main, .flip, {}, null);
     _ = host.notify(.{ .watcher = .{} });
     // Handles what is queued, then stops the core thread.
     host.destroy();

@@ -14,6 +14,8 @@ const t = types;
 const Rt = uim.Runtime(g);
 const Host = uim.Host(g);
 const Job = Host.Job;
+/// The one window of the machine, which names none.
+const main = uim.runtime.main_window;
 const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
 const expectEqualStrings = std.testing.expectEqualStrings;
@@ -202,11 +204,13 @@ const Recorder = struct {
             else => return,
         };
         // The core is busy: the view comes again when the operation is done.
-        if (shown.blocking() != null) return;
-        const text = if (shown.@"error") |e|
-            r.gpa.print("{t}: {t}, {s}", .{ shown.top().view, e.name, e.cause })
+        if (shown.blocking(main) != null) return;
+        const one = shown.window(main).?;
+        const top = one.top() orelse return;
+        const text = if (one.@"error") |e|
+            r.gpa.print("{t}: {t}, {s}", .{ top.view, e.name, e.cause })
         else
-            r.gpa.print("{t}", .{shown.top().view});
+            r.gpa.print("{t}", .{top.view});
         r.mutex.lockUncancelable(r.io);
         r.shown.append(r.gpa, text catch @panic("out of memory")) catch @panic("out of memory");
         r.mutex.unlock(r.io);
@@ -278,7 +282,7 @@ const Fixture = struct {
 
     /// Sends `action` with `payload` and returns the view shown once the operation is done.
     fn run(f: *Fixture, comptime action: g.Action, payload: g.PayloadOf(action)) ![]const u8 {
-        _ = f.host.send(action, payload, null);
+        _ = f.host.send(main, action, payload, null);
         return f.recorder.next();
     }
 };

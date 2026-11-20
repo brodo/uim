@@ -706,12 +706,12 @@ pub fn Runtime(comptime M: type) type {
         }
 
         /// The event of a machine of one kind, which names no windows, as a
-        /// driver of its one window reads it: its window's stack, error,
-        /// form, actions and revision as the shown event, and `waiting`
-        /// where the window has no view while a blocking call runs, as at a
-        /// start that waits. The host, the C ABI and the simulator hand it
-        /// on. `window` is the id of the one window: the start opens it,
-        /// and it never closes.
+        /// driver of its one window reads it, such as a test that sends one
+        /// message after another: its window's stack, error, form, actions
+        /// and revision as the shown event, and `waiting` where the window
+        /// has no view while a blocking call runs, as at a start that waits.
+        /// `window` is the id of the one window: the start opens it, and it
+        /// never closes.
         pub const One = struct {
             pub const window: u64 = main_window;
 

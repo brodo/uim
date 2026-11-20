@@ -247,9 +247,10 @@ for its calls. The rest is the app's: its live state and the answers of the proj
 no window, its own slot of the calls made in no window with the error no window shows, the calls
 of the background, the turns of subjects and of effects, the runs of the
 sources and whether the session runs, quits or has ended. Messages to a window name it by its
-id, and one `Shown` event holds every open window. A machine that names no windows has one,
-which the host and the C ABI drive as the one window of the app (`Runtime(M).One`); the
-simulator drives every window (§5.1).
+id, and one `Shown` event holds every open window. A machine that names no windows has one, of
+the kind `main`, which the start opens and nothing closes. The host, the C ABI and the simulator
+drive every window alike (§5.1, §6.4, §6.5); a test that drives a machine that names no windows
+one message after another may read the event of its one window (`Runtime(M).One`).
 
 - Facts about the app's data
   - Owner: core
@@ -360,8 +361,8 @@ simulator drives every window (§5.1).
     waiting for one in another, a close that waits, the app's actions, a source per window, a
     message to a closed window, a projection read in no window, a `.reopen` met while an error
     is routed, the app's error in the event and a cancel of a call of a closing window
-  - Uses: A toy `App`; the test acts as the host. A machine that names no windows is driven as
-    the host drives its one window (`test/one_window.zig`)
+  - Uses: A toy `App`; the test acts as the host. A machine that names no windows is driven
+    through its one window, whose event the test reads (`test/one_window.zig`)
   - Zig: `test/runtime_test.zig`, `test/steps_test.zig`, `test/sources_test.zig`,
     `test/reasons_test.zig`, `test/projections_test.zig`, `test/quit_test.zig`,
     `test/turns_test.zig`, `test/turns_spike_test.zig`, `test/two_payloads_spike_test.zig`,
@@ -383,7 +384,8 @@ simulator drives every window (§5.1).
   - Zig: `src/sim.zig` (the simulator), `test/sim_test.zig`, `test/hosted_test.zig`, and on a
     machine of two kinds `test/windows_sim_test.zig`: two windows of one kind and of two kinds,
     `.openEach`, `.openAt` and `.reopen`, the app's actions, a close while calls run, the points
-    of each kind, and an invariant that names its window
+    of each kind, an invariant that names its window, and sessions through a host that send to
+    every window and to the app
 - Message log
   - What: A session's messages, recorded, written, read back and replayed on a fresh core,
     reach the state and the view of the recorded session (§5.2)
@@ -417,8 +419,12 @@ simulator drives every window (§5.1).
     an event that outlives the core
   - Uses: `uim-gen` on a small machine; the header as a C compiler reads it (`translate-c`), and a
     shell in C and one in C++ compiled on it with every warning an error (`test/header/`); the
-    header of a machine that imports a module of the build's options
-  - Zig: `test/typed_test.zig`, `test/options_test.zig`
+    header of a machine that imports a module of the build's options; on a machine of two kinds
+    of windows, a session through its header: a start in no window, windows that wait before
+    their first view, an app's action sent with no window, a blocking call in one window while
+    another takes actions, a close that waits, the params of a window, which came to the front
+    last, and messages to a window that closed, with a shell in C and one in C++ on that header
+  - Zig: `test/typed_test.zig`, `test/options_test.zig`, `test/windows_abi_test.zig`
 - Typed executors
   - What: The Zig types of a machine's executors; typed executors through a host, one effect
     after the other
@@ -697,9 +703,9 @@ A **session through a host** (`simulateHosted(gpa, io, &maker, seed, budget)`) r
 machine as an app does, with the world on the host's threads
 ([ADR 0201](../../docs/adr/0201-a-random-session-runs-through-the-host-with-the-world-on-its-threads.md)):
 
-- **The host.** It runs a machine of one kind, whose one window the host drives (§6.4), and
-  reads the event of every window as the runtime's recorder is told of it. It makes a core of
-  `maker`, and a `Host` on `io` whose executor of every effect
+- **The host.** It runs any machine, one that names its windows too: it sends to every window
+  and to the app, as `simulate` does, and the host's events hold every window (§6.4). It makes a
+  core of `maker`, and a `Host` on `io` whose executor of every effect
   is the world's `execute`, on the host's threads; the runs of the sources are the shell's
   (`onRun`), and the session posts for those that are on what the world's `post` says, or what
   an interval posts. `gpa` needn't serve threads: the session hands it to the host and the core
@@ -909,14 +915,16 @@ and results in any order, all through plain synchronous calls.
 The runtime and the app core aren't thread-safe. A single **core thread** owns them and handles
 one message at a time from its **mailbox**:
 
-- `send(action, payload)`, `edit(form, fields)`: Shells, on their UI threads
+- `send(window, action, payload)`, `edit(window, form, fields)`: Shells, on their UI threads, to
+  the window the user acted in by its id, or to the app with none for an action of the app
 - `resolve(id, step, outcome)`, `progress(id, step, data)` for shell effects: Shells, once a
   platform effect is done, and while it runs
 - The outcome and the progress of a job: Core executors, on worker threads
 - `post(run, kind, data)`, `post_task(run, task)`, `end_run(run, error)`: The run of a source,
   on a thread of its own: a file watcher, or an interval, every few minutes for `AutoSync`; or
   the shell, for a run of a source of its own, such as the app becoming active again
-- `notify(kind, data)`, `start_task(name)`: A kind no source posts, and a task no source starts
+- `notify(kind, data)`, `start_task(window, name)`: A kind no source posts, and a task no source
+  starts, in a window for a task of a kind and in none for one of the app
 - `cancel(id)`: Shells (the user pressed Cancel); the core then tells the executor of the effect
   in flight
 
@@ -949,28 +957,32 @@ return values:
   releases it (§6.5), so the shell hands the event itself to its UI thread:
   `DispatchQueue.main.async` on macOS, `DispatcherQueue.TryEnqueue` in WinUI 3, `GLib.Idle.add`
   in GTK. The UI thread reads its C structs and releases it when it draws a newer one.
-- **Dropping events.** `Shown` events are complete snapshots, of every open view, so a shell
-  that falls behind may drop, and release, all but the newest. It must not drop shell-effect
-  requests.
+- **Dropping events.** `Shown` events are complete snapshots, of every open window and view, so
+  a shell that falls behind may drop, and release, all but the newest: a window's `front` says
+  which came to the front since it drew it, whichever events it dropped. It must not drop
+  shell-effect requests.
+- **Drawing the windows.** A shell makes each window an event lists that it doesn't have, draws
+  each from its entry, and closes each it has that the event doesn't list. The user's close of a
+  window is the action that closes sent to it: the shell keeps the window until it leaves an
+  event. An item of the menu bar goes to the window in front, or with none open to the app.
 - **Drawing an event.** A shell draws each open view from its entry, every time: a main view
   under a dialog, a popover or a menu shows what its entry says, and keeps no model of an
   earlier event.
 - **Stale messages.** A shell acts on the last `Shown` it rendered, and the core may be ahead of
-  it. Every `Shown` carries a `revision` that changes whenever the view stack changes. The shell
-  passes it back with `app_send`, `app_edit` and `app_slice`. A message sent for an older view
-  stack is refused, so a second click on a dialog's button can't confirm the dialog that opened in
+  it. Every window of a `Shown` carries a `revision` that changes whenever its view stack
+  changes. The shell passes it back with the window's id with `app_send`, `app_edit` and
+  `app_slice`. A message sent for an older view stack of its window, or to a window that closed,
+  is refused, so a second click on a dialog's button can't confirm the dialog that opened in
   between. The shell drops the refusal without telling the user. New data in the same views
-  doesn't change the revision, so progress reports never invalidate a click. `app_send` also
-  names the view the action was sent for, and an action for a view that isn't on top is refused
-  (§6.5).
+  doesn't change the revision, so progress reports never invalidate a click. An action of the
+  app is checked against no revision (§6.5).
 - **What an event answers.** Every event says which message it answers: its number, as the
   function that sent it returned it, which function sent it, who sent it (the shell, an
   executor or a runner) and what it was about, as a refusal names it: the action, the form, the
   kind, the task, the call or the run. A message leads to one event or none: none for a race the
-  host drops, a start of a task that can't start now, or a message handled while the machine
-  waits with no view open; an action, an edit and a notification lead to one while a view is
-  open. An event that answers a later number tells a shell that a message before it was handled
-  without one. What follows from a message is followed by its ids: the event of an action that
+  host drops, or a start of a task that can't start now; an action, an edit and a notification
+  lead to one. An event that answers a later number tells a shell that a message before it was
+  handled without one. What follows from a message is followed by its ids: the event of an action that
   begins a call holds the call in `running`, and the event that answers the `resolve` of that
   call, from an executor or the shell, says when it ended. A shell that draws may ignore it all:
   it draws each `shown` whole, and `revision` guards what the user acted on. A shell that waits
@@ -989,10 +1001,11 @@ return values:
 
 `Host` (`src/host.zig`) is the core thread. It is built from a runtime, an `Io`, the routes of
 the effects and of the sources, and four callbacks, and it has one function per message of
-§6.2. It runs a machine of one kind, which names no windows: its messages go to the one window,
-and its events are those of that window (`Runtime(M).One`), `Waiting` among them while the
-window shows no view and a blocking call runs; a machine that names its windows doesn't compile
-with it, nor with the C ABI and a session of the simulator through a host.
+§6.2. A message of the user's names the window it was sent in, or none for the app:
+`send(window, action, payload, revision)`, `edit(window, fields, revision)`,
+`startTask(window, task)`, and the query `slice(arena, window, list, offset, limit, revision)`.
+Its events are the runtime's, with every open window, the app's actions and the app's error,
+whichever machine it runs: one that names no windows has its one window in each.
 
 - **The mailbox** is an unbounded queue. A message call copies its data, queues it and returns;
   it never waits for the core thread.
@@ -1065,9 +1078,10 @@ with it, nor with the C ABI and a session of the simulator through a host.
   `finished` or `failed`, handed to `onEvent` with the `Answers` of its message: its number, the
   runtime's `Message` that names its function and its id, and its `Sender`. A job's progress is
   a `progress` of its executor and its outcome a `resolve`, what a runner's run posts a `post` or
-  a `post_task` of the runner, and a runner that returned an `end_run` of it. While the machine
-  waits for a blocking call, the event is a `shown` whose `running` holds that call with its
-  mode, blocking.
+  a `post_task` of the runner, and a runner that returned an `end_run` of it. While a window, or
+  the app, waits for a blocking call, the event is a `shown` whose `running` holds that call with
+  its window, none for the app's, and its mode, blocking; a window that waits before its first
+  view is listed with no view, and a start that waits in no window lists none.
 - **Quitting.** At a quit that waits, and after every message while it waits, the host tells
   every job to stop, and the executor ends at once or goes on to its end; it tells the shell to
   stop each effect of its own, before the event. It hands the runtime
@@ -1173,22 +1187,41 @@ typedef struct app_withheld {
     const char *why;
 } app_withheld;
 
-typedef struct app_shown {
-    uint64_t revision;
-    const app_open_view *stack;    // an entry for each open view, the top one last; never empty.
-    size_t stack_len;              // app_top gives the top one; app_shown_<View> reads a view model
+// A window by the id the core gave it as it opened, never given again; 0 is no window: the app.
+typedef uint64_t app_window_id;
+
+// An open window: app_window_params_<Kind> reads `params`.
+typedef struct app_window {
+    app_window_id id;              // what a message to the window names
+    app_window_kind_id kind;       // APP_WINDOW_<Kind>
+    const void *params;
+    const app_open_view *stack;    // an entry for each open view, the top one last; empty while a
+    size_t stack_len;              // blocking call of the window's own runs before its first view.
+                                   // app_top gives the top one; app_shown_<View> reads a view model
                                    // and app_params_<View> params wherever the view is in the stack
     const app_error_info *error;   // {error_id, cause} of the error that led to the top view, or NULL
                                    // where none did or its route was quiet
     const app_form *form;          // the form of the top view, or NULL
-    const app_action_id *actions;  // the available actions
-    size_t actions_len;
+    const app_action_id *actions;  // the available actions: of the top view, the global ones and
+    size_t actions_len;            // the app's; with no view, the one that closes and the app's
     const app_withheld *withheld;  // the actions withheld for a reason, none of them available
     size_t withheld_len;
-    const app_running *running;    // {id, op, has_task, task, has_effect, effect, mode, cancellable,
-                                   // cancelling, doing, has_progress, progress} each, a call in
-                                   // flight, the effect it waits for and its latest progress;
-                                   // app_blocking finds the one the machine waits for
+    uint64_t revision;             // passed back with each message to the window
+    uint64_t front;                // the windows opened or brought to the front up to its last time
+    uint8_t closing;               // 1 while a close waits for its calls: it offers no action
+} app_window;
+
+typedef struct app_shown {
+    const app_window *windows;     // every open window, in the order they opened; none is a normal
+    size_t windows_len;            // state. app_find_window finds one by its id
+    const app_action_id *app_actions;  // the app's actions offered with no window
+    size_t app_actions_len;
+    const app_error_info *error;   // the app's error that no window shows, or NULL
+    const app_running *running;    // {id, window, op, has_task, task, has_effect, effect, mode,
+                                   // cancellable, cancelling, doing, has_progress, progress} each, a
+                                   // call in flight, the window it was made in (0 for none), the
+                                   // effect it waits for and its latest progress; app_blocking finds
+                                   // the one a window, or the app, waits for
     size_t running_len;
     uint8_t quitting;              // 1 while a quit waits for the calls of `running` to end: draw
                                    // it as a blocking call, with nothing to cancel (§2)
@@ -1218,6 +1251,7 @@ typedef struct app_failed { app_failed_reason reason; const char *cause; } app_f
 // as its struct. The next step of the call, if any, comes as an effect of its own.
 typedef struct app_effect {
     uint64_t request_id;
+    app_window_id window;          // the window its call was made in, 0 for none
     uint32_t step;
     app_effect_id effect_id;
     const void *payload;
@@ -1243,6 +1277,7 @@ typedef struct app_range { app_list_id list; const void *items; size_t items_len
 // app_run_<Source> reads `request` as its struct. Its messages name `run_id`.
 typedef struct app_run {
     uint64_t run_id;
+    app_window_id window;          // the window it is on in, 0 for a source of the app
     app_source_id source_id;
     uint8_t on;
     const void *request;
@@ -1285,10 +1320,14 @@ uint64_t  app_start(app_core *, app_event_fn on_event, app_effect_fn on_effect,
 // Messages: queued for the core thread; they return immediately, with the number of the message,
 // which `answers` of the event that answers it holds. Outcomes arrive via on_event.
 // Before app_start each returns 0 at once and queues nothing: the message is dropped.
-// `revision` is that of the shown event the user acted on; a stale message is refused (§6.3).
+// `window` is the window the user acted in, 0 for an action of the app sent with no window;
+// `revision` is that window's in the shown event the user acted on, which an action of the app is
+// not checked against; a stale message, and one to a window that closed, is refused (§6.3).
 // `action` says what `payload` points to: an action has one payload type.
-uint64_t app_send  (app_core *, uint64_t revision, app_action_id action, const void *payload);
-uint64_t app_edit  (app_core *, uint64_t revision, app_form_id form, const void *fields);
+uint64_t app_send  (app_core *, app_window_id window, uint64_t revision, app_action_id action,
+                    const void *payload);
+uint64_t app_edit  (app_core *, app_window_id window, uint64_t revision, app_form_id form,
+                    const void *fields);
 // A shell effect names its call and its step, as app_effect holds them; one of a step the call
 // has left is dropped, as one of a call that ended is.
 // Progress of a shell effect; `effect_id` is the one of the effect and says what `data` points to:
@@ -1309,11 +1348,11 @@ uint64_t app_post_task(app_core *, uint64_t run_id, app_task_id task);
 uint64_t app_end_run(app_core *, uint64_t run_id, const app_op_error *error);
 
 // Queries: answered by the core thread from memory (never IO). Call from the UI thread, not from a callback.
-app_range *app_slice(app_core *, uint64_t revision, app_list_id list,  // a range of a long list of
-                     uint32_t offset, uint32_t limit);                 // the open view nearest the top
-                                                                       // that has it at `revision`;
-                                                                       // NULL if the revision is stale
-                                                                       // or no open view has the list
+app_range *app_slice(app_core *, app_window_id window,      // a range of a long list of the open
+                     uint64_t revision, app_list_id list,   // view of the window nearest its top
+                     uint32_t offset, uint32_t limit);      // that has it at `revision`; NULL if the
+                                                            // window is not open, the revision is
+                                                            // stale or no open view has the list
 
 // Recording, for a bug report (§5.2). Before app_start, from the thread that calls it;
 // after it, and a second time, it is ignored. `on_line` is called on the core thread with
@@ -1329,7 +1368,8 @@ void app_release_run(const app_run *);
 void app_release_range(const app_range *);
 ```
 
-And these come from the machine, here for a view `NoteContextMenu` whose params are a `NoteId`
+And these come from the machine, here for a kind of window `Notebook` whose params are a
+`NotebookRef`, a view `NoteContextMenu` whose params are a `NoteId`
 and whose view model is a `Menu`, an action `notes.item.select` with the same payload, an
 effect `Clipboard.Copy` whose `request` is a `ClipboardText`, without a `result`, an error
 `Sync.Conflict` whose data is a `NoteId`, a list `notes` of `NotesView` of `NoteInfo`s, the
@@ -1339,6 +1379,10 @@ notification kind `watcher` with a `NotebookStatus`, which no source posts, the 
 `RenameFields`:
 
 ```c
+typedef enum app_window_kind_id {
+    APP_WINDOW_Notebook = 0,         /* params: app_NotebookRef */
+    APP_WINDOW_Settings = 1,         /* params: NULL */
+} app_window_kind_id;                /* a machine that names no windows has APP_WINDOW_main */
 typedef enum app_view_id {
     APP_VIEW_NotesView = 0,          /* params: NULL; view model: app_NotesModel */
     APP_VIEW_NoteContextMenu = 1,    /* params: app_NoteId; view model: app_Menu */
@@ -1357,21 +1401,25 @@ typedef struct app_NoteId app_NoteId;
 struct app_NoteId { const char *id; };
 …
 
-/* Of a shown event, wherever the view is in the stack: NULL if it is not open */
-static inline const app_Menu *app_shown_NoteContextMenu(const app_event *event);
-static inline const app_Menu *app_shown_as_Menu(const app_event *event);  /* the one nearest the top */
-static inline const app_NoteId *app_params_NoteContextMenu(const app_event *event);
+/* Of a window: its params, NULL for a window of another kind */
+static inline const app_NotebookRef *app_window_params_Notebook(const app_window *window);
+/* Of a window, wherever the view is in its stack: NULL if it is not open */
+static inline const app_Menu *app_shown_NoteContextMenu(const app_window *window);
+static inline const app_Menu *app_shown_as_Menu(const app_window *window);  /* the one nearest the top */
+static inline const app_NoteId *app_params_NoteContextMenu(const app_window *window);
 /* Of one open view: NULL for another view */
 static inline const app_Menu *app_model_NoteContextMenu(const app_open_view *open);
 static inline const app_Menu *app_model_as_Menu(const app_open_view *open);  /* NULL for another model */
 static inline const app_NoteId *app_view_params_NoteContextMenu(const app_open_view *open);
-static inline const app_RenameFields *app_form_RenameNote(const app_event *event);
+static inline const app_RenameFields *app_form_RenameNote(const app_window *window);
 static inline const app_ClipboardText *app_effect_Clipboard_Copy(const app_effect *effect);
 static inline const app_Percent *app_progress_Notes_Download(const app_running *running);  /* NULL for another effect */
 static inline const app_Percent *app_progress_as_Percent(const app_running *running);  /* NULL for another type */
 static inline const app_NoteInfo *app_items_notes(const app_range *range);
-static inline uint64_t app_send_notes_item_select(app_core *, uint64_t revision, const app_NoteId *payload);
-static inline uint64_t app_edit_RenameNote_title(app_core *, uint64_t revision, const char *value);
+static inline uint64_t app_send_notes_item_select(app_core *, app_window_id window, uint64_t revision,
+                                                  const app_NoteId *payload);
+static inline uint64_t app_edit_RenameNote_title(app_core *, app_window_id window, uint64_t revision,
+                                                 const char *value);
 static inline const char *app_RenameNote_error(const app_form *form, app_RenameNote_field field);
 static inline const char *app_RenameNote_hint(const app_form *form, app_RenameNote_field field);
 static inline const char *app_RenameNote_label(app_RenameNote_field field);  /* NULL for a value that is no field */
@@ -1383,9 +1431,11 @@ static inline const app_Notebook *app_run_Notebook_Watch(const app_run *run);  /
 static inline uint64_t app_post_changed(app_core *, uint64_t run_id, const app_Notebook *data);
 static inline uint64_t app_post_task_AutoSync(app_core *, uint64_t run_id);
 static inline const char *app_view_name(app_view_id id);   /* and one per kind of id, for logging */
-static inline const app_running *app_blocking(const app_event *event);  /* NULL if nothing blocks */
-static inline const app_open_view *app_top(const app_event *event);  /* the last entry of the stack */
-static inline const app_open_view *app_find_view(const app_event *event, app_view_id view);  /* or NULL */
+static inline const app_window *app_find_window(const app_event *event, app_window_id id);  /* or NULL */
+/* The call the window, or the app for 0, waits for: NULL if nothing blocks */
+static inline const app_running *app_blocking(const app_event *event, app_window_id window);
+static inline const app_open_view *app_top(const app_window *window);  /* the last entry of its stack */
+static inline const app_open_view *app_find_view(const app_window *window, app_view_id view);  /* or NULL */
 #define APP_TEXT_trash "Trash"                                   /* one per text of the machine */
 static inline const char *app_SortOrder_text(app_SortOrder value);  /* NULL for a value that is no case */
 ```
@@ -1410,6 +1460,7 @@ static inline const char *app_SortOrder_text(app_SortOrder value);  /* NULL for 
   text for logs. A submit whose form is not valid is answered with a shown event, whose form
   counts it in `refused` (ADR 0125).
 - **Values with a type.** Every value that crosses has a type in the machine (ADR 0017): the
+  params of a kind of window, the
   params and the view model of a view, the fields of its form, the items of its lists, the
   payload of an action, the payload of an effect (the effect's `request`), the subject of its
   call, its result and the data of its latest progress report, the data of an error whose name
@@ -1422,31 +1473,48 @@ static inline const char *app_SortOrder_text(app_SortOrder value);  /* NULL for 
   - `NULL` without a type, or for a struct without fields, since there is nothing to pass
 
   A shell doesn't cast one by an id. The header's typed functions read each as its struct, or
-  `NULL` for a value of another view, form, effect, list or source: `app_shown_<View>`,
+  `NULL` for a value of another kind of window, view, form, effect, list or source:
+  `app_window_params_<Kind>`, `app_shown_<View>`,
   `app_shown_as_<Type>`, `app_params_<View>`, `app_model_<View>`, `app_model_as_<Type>`,
   `app_view_params_<View>`, `app_form_<Form>`, `app_effect_<Effect>`,
   `app_effect_subject`, `app_progress_<Effect>`, `app_progress_as_<Type>`,
   `app_items_<list>` and `app_run_<Source>`, the request of a run.
-- **The open views.** The `stack` of a shown event has an entry for each open view, the bottom
+- **The windows.** The `windows` of a shown event are every open window, in the order they
+  opened, each an `app_window` with its id, its kind, its params, its stack of views, the error
+  and the form of its top view, its actions and those withheld, its `revision`, its `front` and
+  whether it is `closing`
+  ([ADR 0216](../../docs/adr/0216-a-machine-has-windows-each-with-its-own-views-and-calls.md)).
+  `app_find_window(event, id)` finds one by its id, `app_window_params_<Kind>(window)` reads the
+  params of a window of a kind that has them, and `app_blocking(event, window)` the call the
+  window waits for, or the app for 0. The event holds `app_actions`, the app's actions offered
+  with no window, and `error`, the app's error that no window shows
+  ([ADR 0224](../../docs/adr/0224-what-a-place-with-no-window-reads-and-what-a-reopen-leaves.md)).
+  A message of the user's names its window by its id, an `app_window_id`, 0 for the app: the
+  core gives a window its id as it opens and never gives it again. A call in flight, a shell
+  effect and a run say the window they are of, 0 for none. A machine that names no windows has
+  its one window of the kind `main` in every event, from the start: a shell reads its id from
+  the event, and names it in every message.
+- **The open views.** The `stack` of a window has an entry for each open view, the bottom
   one first and the top one last, each an `app_open_view` with its view's id, its kind, its
   params and its view model
   ([ADR 0169](../../docs/adr/0169-a-shown-event-carries-the-model-of-every-open-view.md)).
-  `app_top(event)` gives the top one, which takes the input; `app_find_view(event, view)` the
+  `app_top(window)` gives the top one, which takes the input; `app_find_view(window, view)` the
   entry of a view wherever it is, the one nearest the top if the view is open twice.
-  `app_shown_<View>(event)` and `app_params_<View>(event)` read the view model and the params
-  of the view's entry wherever it is in the stack, `NULL` while it is not open, so a shell
-  that draws the main view under a popover reads its model from the same event as the
+  `app_shown_<View>(window)`, `app_params_<View>(window)` and `app_form_<Form>(window)` read the
+  view model and the params of the view's entry wherever it is in the stack, and the fields of
+  the form of the top view, `NULL` while it is not open, so a shell
+  that draws the main view under a popover reads its model from the same window as the
   popover's. `app_model_<View>(open)` and `app_view_params_<View>(open)` read one entry,
   `NULL` for an entry of another view.
   `app_model_as_<Type>(open)`, one per type that a view names as its view model and that
   passes something, reads the view model of an entry of any view whose model is of the type,
-  and `NULL` for one of a view with another model or none; `app_shown_as_<Type>(event)` reads
+  and `NULL` for one of a view with another model or none; `app_shown_as_<Type>(window)` reads
   that of the entry nearest the top whose model is of the type. The header lists the views, so
   a shell that draws every view of one type with one piece of code names none of them, and a
   view the machine adds with the type is read without a change to the shell
   ([ADR 0130](../../docs/adr/0130-the-header-reads-a-view-model-by-its-type-too.md)).
-  `app_blocking` finds
-  the entry of a shown event's `running` that the machine waits for, or `NULL`. An entry's `doing` is what the app
+  `app_blocking(event, window)` finds
+  the entry of a shown event's `running` that the window waits for, or `NULL`. An entry's `doing` is what the app
   core's `doing` hook says of the call and its step, a text that is empty without the hook and
   never `NULL`, and its `effect` is the effect it waits for, if `has_effect`. Its `progress` is
   the data of the latest progress report of that effect, written into the event, if
@@ -1478,9 +1546,10 @@ static inline const char *app_SortOrder_text(app_SortOrder value);  /* NULL for 
   data. `app_<Form>_error` and `app_<Form>_hint` read the text of a field, named by the enum
   `app_<Form>_field` (ADR 0053). They are `static inline` over the exported functions, which stay public:
   every machine exports the same symbols.
-- **Ids.** A function names a view, an operation, an effect, an action, a form, a notification
-  kind, a list, a task and a source by its id: its index in the machine (ADR 0034). Each kind
-  has a C enum of its own, `app_view_id`, `app_op_id`, `app_effect_id`, `app_error_id`,
+- **Ids.** A function names a kind of window, a view, an operation, an effect, an action, a
+  form, a notification kind, a list, a task and a source by its id: its index in the machine
+  (ADR 0034). Each kind has a C enum of its own, `app_window_kind_id` (with a constant
+  `APP_WINDOW_<Kind>`), `app_view_id`, `app_op_id`, `app_effect_id`, `app_error_id`,
   `app_action_id`, `app_form_id`, `app_notification_id`, `app_list_id`, `app_task_id`,
   `app_source_id` and `app_reason_id`, and so do the enums of the machine's types. A reason's id
   is flat: its place among every reason of every condition, in their order (`M.reasonId`), with
@@ -1491,8 +1560,9 @@ static inline const char *app_SortOrder_text(app_SortOrder value);  /* NULL for 
   shown event, the action and the reason of each of its `withheld`, its form, and the operation,
   the effect and the task of a call in flight; and a run its source. `app_<kind>_name(id)`
   names an id, for logging. A run's id is the runtime's,
-  as a call's is, which `app_post`, `app_post_task` and `app_end_run` take.
-  `app_send` names no view: the revision already refuses a message sent for another view stack,
+  as a call's is, which `app_post`, `app_post_task` and `app_end_run` take, and so is a window's,
+  which `app_send`, `app_edit` and `app_slice` take.
+  `app_send` names its window and no view: the revision already refuses a message sent for another view stack,
   the action names the one type of its payload, and the runtime refuses a payload of another
   type than the action's (ADR 0057). An effect resolved with an unknown `effect_id`, with the id
   of another effect than the one in flight, without an outcome, with an `error_id` that isn't
@@ -1659,7 +1729,7 @@ It says what the machine does while its call runs, whatever steps the call takes
   an interval, `.{ .name = .@"Sync.Due", .starts = &.{.AutoSync}, .when = .signedIn, .request =
   uim.Every }`, which the host runs with `uim.host.every`, because time is IO: the run starts
   the task each time the interval has passed, with `post_task(run, name)`. A task no source
-  starts is started with `start_task(name)`. A task runs its operation as a concurrent call,
+  starts is started with `start_task(window, name)`. A task runs its operation as a concurrent call,
   only while its `when` holds, and never twice at once. A start while it runs is refused, or,
   for a task with `while_running = .once_more`, marks the call that runs, which starts the task
   again in the message that ends it, unless it ended cancelled.
@@ -1832,11 +1902,11 @@ It says what the machine does while its call runs, whatever steps the call takes
 - **Small view models.** A view model carries only a first range of a long list, plus counts:
   `notes: {total, loaded, items}`.
 - **Ranges.** A virtualized list in the shell reads more of what the core already holds with
-  `slice(list, offset, limit, revision)`, which returns the items in that range. That's a
+  `slice(window, list, offset, limit, revision)`, which returns the items in that range. That's a
   view-model call with no IO, like a form edit. A view declares its lists in `lists`, each with
-  the type of its items. `slice` reads the list of the open view nearest the top that declares
-  it, so a shell that draws a view under a dialog or a menu from its entry reads the rest of its
-  lists too, and it refuses a list no open view declares.
+  the type of its items. `slice` reads the list of the open view of the window nearest its top
+  that declares it, so a shell that draws a view under a dialog or a menu from its entry reads
+  the rest of its lists too, and it refuses a list no open view of the window declares.
 - **Loading more.** When the shell scrolls near the end of what's loaded, it sends an action that
   is available while there is more to load. That runs an operation which loads the next page from
   the executor, with `offset` and `limit` in its request.

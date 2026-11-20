@@ -4535,9 +4535,8 @@ pub fn Simulation(comptime M: type) type {
 
         // ---- a session through a host ----
 
-        /// The host of a session through a host, which runs a machine of one kind: none for a
-        /// machine that names its windows.
-        const Host = if (M.names_windows) opaque {} else host_mod.Host(M);
+        /// The host of a session through a host.
+        const Host = host_mod.Host(M);
 
         /// What the answer to a message of a hosted session must be, where no other event came
         /// between the one the session chose it on and its own: then nothing else was handled
@@ -4745,11 +4744,6 @@ pub fn Simulation(comptime M: type) type {
             last_arena: ArenaAllocator,
             /// What the last shown event showed: what the session chooses among.
             last: ?*const Shown = null,
-            /// Holds `latest`.
-            latest_arena: ArenaAllocator,
-            /// The runtime's last shown event, with every window, as its recorder is told of it: the
-            /// host hands on the event of the one window of a machine of one kind (`Rt.One`).
-            latest: ?*const Shown = null,
             /// The session's messages whose answer did not come, oldest first.
             own: std.ArrayList(Pending) = .empty,
             /// One of `own` leads to an event for sure; the session chooses again at it.
@@ -4788,7 +4782,6 @@ pub fn Simulation(comptime M: type) type {
                     .budget = budget,
                     .arena = .init(sim.gpa),
                     .last_arena = .init(sim.gpa),
-                    .latest_arena = .init(sim.gpa),
                 };
             }
 
@@ -4798,7 +4791,6 @@ pub fn Simulation(comptime M: type) type {
                 s.decided.deinit(gpa);
                 s.ran.deinit(gpa);
                 s.last_arena.deinit();
-                s.latest_arena.deinit();
                 s.arena.deinit();
             }
 
@@ -4840,16 +4832,13 @@ pub fn Simulation(comptime M: type) type {
             /// Queues `input` with the host, as a shell sends it, and keeps what its answer must
             /// be. True: the session chose a message.
             fn queue(s: *Session, input: Rt.Input, sent: Sent) Err!bool {
-                // No session through a host runs a machine that names its windows.
-                if (comptime M.names_windows) unreachable;
                 const host = s.host;
-                // The host runs a machine of one kind, and sends to its one window.
                 const number = switch (input) {
-                    .send => |x| host.sendAny(x.action, x.payload, x.revision),
-                    .edit => |x| host.edit(x.fields, x.revision),
+                    .send => |x| host.sendAny(x.window, x.action, x.payload, x.revision),
+                    .edit => |x| host.edit(x.window, x.fields, x.revision),
                     .cancel => |id| host.cancel(id),
                     .notify => |n| host.notify(n),
-                    .start_task => |t| host.startTask(t.task),
+                    .start_task => |t| host.startTask(t.window, t.task),
                     .post => |p| host.post(p.run, p.notification),
                     .post_task => |p| host.postTask(p.run, p.task),
                     else => unreachable,
@@ -4901,21 +4890,9 @@ pub fn Simulation(comptime M: type) type {
                     s.unlock();
                 }
                 if (s.over) return;
-                s.react(s.full(event), answers.number) catch |e| switch (e) {
+                s.react(event, answers.number) catch |e| switch (e) {
                     error.Violation => s.stop(s.sim.problem),
                     error.OutOfMemory => s.stop("the simulator ran out of memory"),
-                };
-            }
-
-            /// The runtime's event that the host's event `one` hands on: a refusal of the host's
-            /// own as it is, and one that shows the one window, or that it waits, as the runtime
-            /// showed every window (`latest`).
-            fn full(s: *const Session, one: Host.Event) Event {
-                return switch (one) {
-                    .shown, .waiting => .{ .shown = s.latest.? },
-                    .rejected => |r| .{ .rejected = r },
-                    .finished => .finished,
-                    .failed => |f| .{ .failed = f },
                 };
             }
 
@@ -5099,21 +5076,10 @@ pub fn Simulation(comptime M: type) type {
                 if (!holding) s.lock();
                 defer if (!holding) s.unlock();
                 if (s.over) return;
-                s.keep(what.event) catch s.stop("the simulator ran out of memory");
                 s.sim.refusedHosted(what.event) catch |e| switch (e) {
                     error.Violation => s.stop(s.sim.problem),
                     error.OutOfMemory => s.stop("the simulator ran out of memory"),
                 };
-            }
-
-            /// Keeps a copy of the runtime's event `ev` where it shows the windows (`latest`).
-            fn keep(s: *Session, ev: Event) Allocator.Error!void {
-                if (ev != .shown) return;
-                s.latest = null;
-                _ = s.latest_arena.reset(.retain_capacity);
-                const copy = try s.latest_arena.allocator().create(Shown);
-                copy.* = typed.clone(s.latest_arena.allocator(), ev.shown.*);
-                s.latest = copy;
             }
 
             // ---- on the threads of the executors ----
@@ -5222,8 +5188,6 @@ pub fn Simulation(comptime M: type) type {
         /// under one lock, one at a time. Returns the violation, with the history that
         /// `replayHosted` replays to it; the same seed may take another course.
         pub fn simulateHosted(gpa: Allocator, io: std.Io, maker: anytype, seed: u64, budget: usize) !?HostedViolation {
-            if (comptime M.names_windows)
-                @compileError("a session through a host runs a machine of one kind, whose one window the host drives");
             var locked: Locked = .{ .parent = gpa, .io = io };
             const a = locked.allocator();
             const core = try maker.make(a);

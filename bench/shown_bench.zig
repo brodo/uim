@@ -201,7 +201,7 @@ fn measure(io: Io, gpa: Allocator, entries: []const Entry, range: ?usize, under_
     const rt = Rt.create(rt_gpa.allocator(), Rt.App.of(&core));
     defer rt.destroy();
     _ = rt.start();
-    if (under_menu) _ = rt.send(Rt.One.window, .menu, {}, null);
+    if (under_menu) _ = rt.send(uim.runtime.main_window, .menu, {}, null);
     const stack: usize = if (under_menu) 2 else 1;
     // Warm up: the arenas grow to what a message takes.
     for (0..3) |i| _ = rt.notify(.{ .changed = .{ .n = @intCast(i) } });
@@ -214,12 +214,10 @@ fn measure(io: Io, gpa: Allocator, entries: []const Entry, range: ?usize, under_
     var abi_gpa: Counting = .{ .child = gpa };
     for (0..messages) |i| {
         const began = Io.Timestamp.now(io, .awake);
-        const of_windows = rt.notify(.{ .changed = .{ .n = @intCast(i) } });
+        const event = rt.notify(.{ .changed = .{ .n = @intCast(i) } });
         const shown = Io.Timestamp.now(io, .awake);
         message_ns += began.durationTo(shown).nanoseconds;
-        // The host hands on the event of the one window.
-        const event = rt.oneEvent(of_windows);
-        std.debug.assert(event.shown.stack.len == stack);
+        std.debug.assert(event.shown.window(uim.runtime.main_window).?.stack.len == stack);
 
         const c_began = Io.Timestamp.now(io, .awake);
         // The host would number the notification after the start, one per message.
@@ -229,7 +227,7 @@ fn measure(io: Io, gpa: Allocator, entries: []const Entry, range: ?usize, under_
         abi_ns += c_began.durationTo(Io.Timestamp.now(io, .awake)).nanoseconds;
 
         const h_began = Io.Timestamp.now(io, .awake);
-        const check = Log.Check.of(.{ .event = of_windows, .started = &.{}, .switched = &.{} });
+        const check = Log.Check.of(.{ .event = event, .started = &.{}, .switched = &.{} });
         std.mem.doNotOptimizeAway(check);
         check_ns += h_began.durationTo(Io.Timestamp.now(io, .awake)).nanoseconds;
     }

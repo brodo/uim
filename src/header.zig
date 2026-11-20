@@ -1,9 +1,9 @@
 //! Writes the C header of the ABI that `abi.exportAll` exports for a
 //! compiled machine: the functions, the event structs, an id type with a
-//! constant for every view, operation, effect, error, action, form,
+//! constant for every kind of window, view, operation, effect, error, action, form,
 //! notification kind, list, task, source and reason of a condition, an enum of the fields of each form, a
 //! struct for every type a value of the ABI has, and typed `static inline`
-//! functions over the exported ones: one that reads each value of an event,
+//! functions over the exported ones: one that reads each value of a window,
 //! an effect or a range as its struct, one per type of a view model and per
 //! type of progress that reads it whichever view or effect has it, and one
 //! that sends each action, edits
@@ -77,6 +77,12 @@ pub fn write(comptime M: type, prefix: []const u8, w: *Writer) Writer.Error!void
     const forms = comptime noted(S, compile.tagNames(M.Form), caseTypes(M.Fields), "fields");
     const kinds = comptime noted(S, compile.tagNames(M.NotificationKind), caseTypes(M.Notification), "data");
     const lists = comptime noted(S, compile.tagNames(M.List), caseTypes(M.Item), "items");
+    const kinds_of_windows = comptime noted(S, compile.tagNames(M.WindowKind), caseTypes(M.Window), "params");
+    try h.ids(
+        "window_kind",
+        "The kinds of windows: `kind` of $p_window, $P_WINDOW_<Kind>. A machine that names none has main.",
+        kinds_of_windows,
+    );
     try h.ids("view", "The views: `view_id` of $p_open_view.", comptime viewNotes(d));
     try h.ids("op", "The operations: `op` of $p_running.", comptime opNotes(M));
     try h.ids("effect", "The effects: `effect_id` of $p_effect, and `effect` of $p_running.", comptime effectNotes(M));
@@ -236,26 +242,34 @@ const intro =
     \\ * An enum and an id are C enums, as wide as a uint32_t; a flag is a
     \\ * uint8_t that is 0 or 1.
     \\ *
+    \\ * A shown event holds every open window, each a $p_window with its id,
+    \\ * which the core gives it as it opens and never gives again, its kind and
+    \\ * its params, and its views. A message of the user's names the window it
+    \\ * was sent in by its id, 0 for the app; so do a call in flight, a shell
+    \\ * effect and a run, 0 for none. $p_find_window finds a window of an event
+    \\ * by its id, and $p_blocking the call a window waits for.
+    \\ *
     \\ * The values with a type in the machine are `const void *` in the structs
-    \\ * of the ABI: the params and the view model of a view, the fields of its
-    \\ * form, the items of its lists, the payload of an action, the payload,
-    \\ * the subject and the result of an effect, the data of an error and of a
-    \\ * notification, the progress of a call in flight and the request of a run
-    \\ * of a source. The `static inline`
-    \\ * functions at the end read and pass each as its struct: $p_shown_<View>,
+    \\ * of the ABI: the params of a window, the params and the view model of a
+    \\ * view, the fields of its form, the items of its lists, the payload of an
+    \\ * action, the payload, the subject and the result of an effect, the data
+    \\ * of an error and of a notification, the progress of a call in flight and
+    \\ * the request of a run of a source. The `static inline`
+    \\ * functions at the end read and pass each as its struct:
+    \\ * $p_window_params_<Kind>, $p_shown_<View>,
     \\ * $p_shown_as_<Type>, $p_params_<View>, $p_model_<View>, $p_model_as_<Type>,
     \\ * $p_view_params_<View>, $p_form_<Form>, $p_effect_<Effect>,
     \\ * $p_progress_<Effect>, $p_progress_as_<Type>, $p_items_<list>, $p_run_<Source>,
     \\ * $p_send_<action>, $p_edit_<Form>_<field>, $p_report_<Effect>,
     \\ * $p_resolve_<Effect>, $p_notify_<kind>, $p_post_<kind> and $p_post_task_<Task>.
-    \\ * Each reads NULL for a value of another view, effect,
+    \\ * Each reads NULL for a value of another kind of window, view, effect,
     \\ * form, list or source; $p_shown_as_<Type> and $p_model_as_<Type> read the
     \\ * view model of every view whose model is of the type, and
     \\ * $p_progress_as_<Type> the progress of every effect that reports the type,
-    \\ * each NULL for another. $p_shown_<View>, $p_params_<View> and
-    \\ * $p_shown_as_<Type> read a shown event, and find the entry of the view
-    \\ * wherever it is in the stack; $p_model_<View>, $p_view_params_<View> and
-    \\ * $p_model_as_<Type> read one entry, an open view.
+    \\ * each NULL for another. $p_shown_<View>, $p_params_<View>,
+    \\ * $p_shown_as_<Type> and $p_form_<Form> read a window, and find the entry
+    \\ * of the view wherever it is in its stack; $p_model_<View>,
+    \\ * $p_view_params_<View> and $p_model_as_<Type> read one entry, an open view.
     \\ *
     \\ * Each function that sends a message, a typed one among them, returns
     \\ * the number of the message, and `answers` of each event names the
@@ -284,8 +298,9 @@ const intro =
     \\ * and the others are NULL. A case without a value has no field. A shell
     \\ * that passes a union sets the tag and the pointer of its case.
     \\ *
-    \\ * A function names a view, an operation, an effect, an action, a form, a
-    \\ * notification kind, a list, a task and a source by its id, and so does
+    \\ * A function names a kind of window, a view, an operation, an effect, an
+    \\ * action, a form, a notification kind, a list, a task and a source by its
+    \\ * id, and so does
     \\ * an event, which names each reason an action is withheld for by an id
     \\ * too. $p_<kind>_name(id) names an id, for logging.
     \\ *
@@ -328,8 +343,9 @@ const Header = struct {
     }
 
     /// The id type `<prefix>_<kind>_id`: a C enum with a constant
-    /// `<PREFIX>_<KIND>_<name>` per id, its index. A `uint32_t` for a kind
-    /// without ids, since C has no enum without constants.
+    /// `<PREFIX>_<KIND>_<name>` per id, its index (`constantOf`). A
+    /// `uint32_t` for a kind without ids, since C has no enum without
+    /// constants.
     fn ids(
         h: Header,
         comptime kind: []const u8,
@@ -341,7 +357,7 @@ const Header = struct {
         try h.fixed("typedef enum $p_" ++ kind ++ "_id {\n");
         inline for (of, 0..) |id, i| {
             const note = if (id.note.len == 0) "" else " /* " ++ id.note ++ " */";
-            const constant = comptime upperOf(kind) ++ "_" ++ ident(id.name);
+            const constant = comptime constantOf(kind, id.name);
             const line = comptime std.fmt.comptimePrint("    $P_{s} = {d},{s}\n", .{ constant, i, note });
             try h.fixed(line);
         }
@@ -355,7 +371,7 @@ const Header = struct {
         if (names.len == 0) return h.fixed("    (void)id;\n    return NULL;\n}\n\n");
         try h.w.writeAll("    switch (id) {\n");
         inline for (names) |name| {
-            try h.fixed("    case $P_" ++ upperOf(kind) ++ "_" ++ ident(name) ++ ": return \"");
+            try h.fixed("    case $P_" ++ comptime constantOf(kind, name) ++ ": return \"");
             try std.zig.stringEscape(name, h.w);
             try h.w.writeAll("\";\n");
         }
@@ -383,36 +399,57 @@ fn typedFunctions(comptime M: type, h: Header) Writer.Error!void {
 
     // What an event, an effect and a range hold, as their structs.
     try h.fixed(
-        \\/* The blocking request the machine waits for: the entry of a shown event's
-        \\ * `running` whose mode is blocking, or NULL for none and for another event. */
-        \\static inline const $p_running *$p_blocking(const $p_event *event) {
+        \\/* The open window `id` of a shown event, or NULL if it is not open and for
+        \\ * another event. */
+        \\static inline const $p_window *$p_find_window(const $p_event *event, $p_window_id id) {
         \\    if (!event || !event->shown) return NULL;
-        \\    for (size_t i = 0; i < event->shown->running_len; i++) {
-        \\        if (event->shown->running[i].mode == $P_MODE_BLOCKING) return &event->shown->running[i];
+        \\    for (size_t i = 0; i < event->shown->windows_len; i++) {
+        \\        if (event->shown->windows[i].id == id) return &event->shown->windows[i];
         \\    }
         \\    return NULL;
         \\}
         \\
-        \\/* The top view of a shown event: the last entry of its stack, which takes
-        \\ * the input, or NULL for another event. */
-        \\static inline const $p_open_view *$p_top(const $p_event *event) {
-        \\    if (!event || !event->shown || event->shown->stack_len == 0) return NULL;
-        \\    return &event->shown->stack[event->shown->stack_len - 1];
+        \\/* The blocking request the window `window` waits for, or the app for 0: the
+        \\ * entry of a shown event's `running` of that window whose mode is blocking,
+        \\ * or NULL for none and for another event. */
+        \\static inline const $p_running *$p_blocking(const $p_event *event, $p_window_id window) {
+        \\    if (!event || !event->shown) return NULL;
+        \\    for (size_t i = 0; i < event->shown->running_len; i++) {
+        \\        const $p_running *running = &event->shown->running[i];
+        \\        if (running->mode == $P_MODE_BLOCKING && running->window == window) return running;
+        \\    }
+        \\    return NULL;
         \\}
         \\
-        \\/* The entry of the view `view` in a shown event, wherever it is in the
-        \\ * stack: the one nearest the top if it is open more than once, or NULL if
-        \\ * it is not open and for another event. */
-        \\static inline const $p_open_view *$p_find_view(const $p_event *event, $p_view_id view) {
-        \\    if (!event || !event->shown) return NULL;
-        \\    for (size_t i = event->shown->stack_len; i > 0; i--) {
-        \\        if (event->shown->stack[i - 1].view_id == view) return &event->shown->stack[i - 1];
+        \\/* The top view of a window: the last entry of its stack, which takes the
+        \\ * input, or NULL while none is open and for NULL. */
+        \\static inline const $p_open_view *$p_top(const $p_window *window) {
+        \\    if (!window || window->stack_len == 0) return NULL;
+        \\    return &window->stack[window->stack_len - 1];
+        \\}
+        \\
+        \\/* The entry of the view `view` in a window, wherever it is in the stack:
+        \\ * the one nearest the top if it is open more than once, or NULL if it is
+        \\ * not open and for NULL. */
+        \\static inline const $p_open_view *$p_find_view(const $p_window *window, $p_view_id view) {
+        \\    if (!window) return NULL;
+        \\    for (size_t i = window->stack_len; i > 0; i--) {
+        \\        if (window->stack[i - 1].view_id == view) return &window->stack[i - 1];
         \\    }
         \\    return NULL;
         \\}
         \\
         \\
     );
+    inline for (comptime compile.tagNames(M.WindowKind)) |kind| {
+        const name = comptime ident(kind);
+        if (comptime pointer(S, @FieldType(M.Window, kind))) |P| try h.fixed(
+            "/* The params of a window, if it is of the kind " ++ kind ++ ", or NULL. */\n" ++
+                "static inline const " ++ P ++ " *$p_window_params_" ++ name ++ "(const $p_window *window) {\n" ++
+                "    return window && window->kind == $P_WINDOW_" ++ name ++ " ? (const " ++ P ++
+                " *)window->params : NULL;\n}\n\n",
+        );
+    }
     inline for (comptime textEnums(typesOf(M).enums ++ typesOf(M).structs)) |E| {
         const name = comptime cName(S, E);
         // A union's text is that of its case, and the function takes the tag.
@@ -435,30 +472,30 @@ fn typedFunctions(comptime M: type, h: Header) Writer.Error!void {
                 "static inline const " ++ P ++ " *$p_model_" ++ name ++ "(const $p_open_view *open) {\n" ++
                 "    return open && open->view_id == $P_VIEW_" ++ name ++ " ? (const " ++ P ++
                 " *)open->view_model : NULL;\n}\n\n" ++
-                "/* The view model of " ++ @tagName(v.name) ++ " in a shown event, wherever it is in the stack,\n" ++
-                " * or NULL if it is not open and for another event. */\n" ++
-                "static inline const " ++ P ++ " *$p_shown_" ++ name ++ "(const $p_event *event) {\n" ++
-                "    return $p_model_" ++ name ++ "($p_find_view(event, $P_VIEW_" ++ name ++ "));\n}\n\n",
+                "/* The view model of " ++ @tagName(v.name) ++ " in a window, wherever it is in the stack,\n" ++
+                " * or NULL if it is not open and for NULL. */\n" ++
+                "static inline const " ++ P ++ " *$p_shown_" ++ name ++ "(const $p_window *window) {\n" ++
+                "    return $p_model_" ++ name ++ "($p_find_view(window, $P_VIEW_" ++ name ++ "));\n}\n\n",
         );
         if (comptime pointer(S, v.params)) |P| try h.fixed(
             "/* The params of an open view, if it is " ++ @tagName(v.name) ++ ", or NULL. */\n" ++
                 "static inline const " ++ P ++ " *$p_view_params_" ++ name ++ "(const $p_open_view *open) {\n" ++
                 "    return open && open->view_id == $P_VIEW_" ++ name ++ " ? (const " ++ P ++
                 " *)open->params : NULL;\n}\n\n" ++
-                "/* The params of " ++ @tagName(v.name) ++ " in a shown event, wherever it is in the stack,\n" ++
-                " * or NULL if it is not open and for another event. */\n" ++
-                "static inline const " ++ P ++ " *$p_params_" ++ name ++ "(const $p_event *event) {\n" ++
-                "    return $p_view_params_" ++ name ++ "($p_find_view(event, $P_VIEW_" ++ name ++ "));\n}\n\n",
+                "/* The params of " ++ @tagName(v.name) ++ " in a window, wherever it is in the stack,\n" ++
+                " * or NULL if it is not open and for NULL. */\n" ++
+                "static inline const " ++ P ++ " *$p_params_" ++ name ++ "(const $p_window *window) {\n" ++
+                "    return $p_view_params_" ++ name ++ "($p_find_view(window, $P_VIEW_" ++ name ++ "));\n}\n\n",
         );
     }
     inline for (comptime viewModelTypes(S, d)) |T| try h.fixed(comptime shownAs(S, d, T));
     inline for (d.forms) |f| {
         const name = comptime ident(@tagName(f.name));
         if (comptime pointer(S, f.type)) |P| try h.fixed(
-            "/* The fields of the form of a shown event, if it is " ++ @tagName(f.name) ++ ", or NULL. */\n" ++
-                "static inline const " ++ P ++ " *$p_form_" ++ name ++ "(const $p_event *event) {\n" ++
-                "    return event && event->shown && event->shown->form && event->shown->form->form_id == $P_FORM_" ++
-                name ++ "\n        ? (const " ++ P ++ " *)event->shown->form->fields : NULL;\n}\n\n",
+            "/* The fields of the form of a window, if it is " ++ @tagName(f.name) ++ ", or NULL. */\n" ++
+                "static inline const " ++ P ++ " *$p_form_" ++ name ++ "(const $p_window *window) {\n" ++
+                "    return window && window->form && window->form->form_id == $P_FORM_" ++
+                name ++ "\n        ? (const " ++ P ++ " *)window->form->fields : NULL;\n}\n\n",
         );
         if (@typeInfo(f.type).@"struct".field_names.len != 0) inline for (.{ "error", "hint" }) |note| {
             try h.fixed("/* The " ++ note ++ " of a field of the form, if it is " ++ @tagName(f.name) ++
@@ -518,8 +555,8 @@ fn typedFunctions(comptime M: type, h: Header) Writer.Error!void {
     inline for (comptime compile.tagNames(M.Action)) |action| {
         const name = comptime ident(action);
         const begin = "static inline uint64_t $p_send_" ++ name;
-        const call = "    return $p_send(core, revision, $P_ACTION_" ++ name;
-        const args = "($p_core *core, uint64_t revision";
+        const call = "    return $p_send(core, window, revision, $P_ACTION_" ++ name;
+        const args = "($p_core *core, $p_window_id window, uint64_t revision";
         if (comptime pointer(S, M.PayloadOf(@field(M.Action, action)))) |payload| {
             try h.fixed("/* Sends " ++ action ++ " with its payload. */\n" ++
                 begin ++ args ++ ", const " ++ payload ++ " *payload) {\n" ++
@@ -555,9 +592,9 @@ fn typedFunctions(comptime M: type, h: Header) Writer.Error!void {
             const has = if (shape == .box) "" else "    fields.has_" ++ field ++ " = 1;\n";
             try h.fixed("/* An edit of the field " ++ field ++ " of " ++ @tagName(f.name) ++ ". */\n" ++
                 "static inline uint64_t $p_edit_" ++ form ++ "_" ++ ident(field) ++
-                "($p_core *core, uint64_t revision, " ++ value[0] ++ ") {\n" ++
+                "($p_core *core, $p_window_id window, uint64_t revision, " ++ value[0] ++ ") {\n" ++
                 "    " ++ fields_type ++ " fields = $P_ZERO;\n" ++ has ++ value[1] ++
-                "    return $p_edit(core, revision, $P_FORM_" ++ form ++ ", &fields);\n}\n\n");
+                "    return $p_edit(core, window, revision, $P_FORM_" ++ form ++ ", &fields);\n}\n\n");
         }
     }
     inline for (d.effects) |e| {
@@ -670,11 +707,20 @@ fn stringLiteral(text: []const u8, w: *Writer) Writer.Error!void {
 
 /// The kinds of ids, as they are called in the header.
 const id_kinds = [_][]const u8{
-    "view", "op", "effect", "error", "action", "form", "notification", "list", "task", "source", "reason",
+    "window_kind", "view", "op", "effect", "error", "action", "form", "notification", "list", "task", "source",
+    "reason",
 };
+
+/// The constant of the id `name` of `kind`, without the prefix:
+/// `<KIND>_<name>`, and `WINDOW_<Kind>` for a kind of window.
+fn constantOf(comptime kind: []const u8, comptime name: []const u8) []const u8 {
+    const upper = if (std.mem.eql(u8, kind, "window_kind")) "WINDOW" else upperOf(kind);
+    return upper ++ "_" ++ ident(name);
+}
 
 fn namesOfKind(comptime M: type, comptime kind: []const u8) []const []const u8 {
     const d = M.definition;
+    if (std.mem.eql(u8, kind, "window_kind")) return compile.tagNames(M.WindowKind);
     if (std.mem.eql(u8, kind, "view")) return compile.namesOf(d.views);
     if (std.mem.eql(u8, kind, "op")) return compile.namesOf(d.operations);
     if (std.mem.eql(u8, kind, "effect")) return compile.namesOf(d.effects);
@@ -765,12 +811,12 @@ fn shownAs(comptime S: type, comptime d: anytype, comptime T: type) []const u8 {
         "    return open\n" ++
         "        && (" ++ tests ++ ")\n" ++
         "        ? (const " ++ P ++ " *)open->view_model : NULL;\n}\n\n" ++
-        "/* The view model of the open view nearest the top of a shown event whose model is a " ++ of ++
-        ",\n * wherever it is in the stack, or NULL if none is open and for another event. */\n" ++
-        "static inline const " ++ P ++ " *$p_shown_as_" ++ of ++ "(const $p_event *event) {\n" ++
-        "    if (!event || !event->shown) return NULL;\n" ++
-        "    for (size_t i = event->shown->stack_len; i > 0; i--) {\n" ++
-        "        const " ++ P ++ " *model = $p_model_as_" ++ of ++ "(&event->shown->stack[i - 1]);\n" ++
+        "/* The view model of the open view nearest the top of a window whose model is a " ++ of ++
+        ",\n * wherever it is in the stack, or NULL if none is open and for NULL. */\n" ++
+        "static inline const " ++ P ++ " *$p_shown_as_" ++ of ++ "(const $p_window *window) {\n" ++
+        "    if (!window) return NULL;\n" ++
+        "    for (size_t i = window->stack_len; i > 0; i--) {\n" ++
+        "        const " ++ P ++ " *model = $p_model_as_" ++ of ++ "(&window->stack[i - 1]);\n" ++
         "        if (model) return model;\n" ++
         "    }\n" ++
         "    return NULL;\n}\n\n";
@@ -971,7 +1017,11 @@ fn checkNames(comptime M: type, comptime types: Types) void {
     for (id_kinds) |kind| {
         lower.add(kind ++ "_id", "the ABI");
         lower.add(kind ++ "_name", "the ABI");
-        for (namesOfKind(M, kind)) |name| upper.add(upperOf(kind) ++ "_" ++ ident(name), "the " ++ kind ++ " " ++ name);
+        for (namesOfKind(M, kind)) |name| upper.add(constantOf(kind, name), "the " ++ kind ++ " " ++ name);
+    }
+    for (compile.tagNames(M.WindowKind)) |kind| {
+        if (pointer(S, @FieldType(M.Window, kind)) != null)
+            lower.add("window_params_" ++ ident(kind), "the kind of window " ++ kind);
     }
     for (@typeInfo(d.texts).@"struct".decl_names) |name| upper.add("TEXT_" ++ ident(name), "the text " ++ name);
     for (types.enums) |T| {
@@ -1100,9 +1150,14 @@ const fixed_types =
     \\    const char *cause;
     \\} $p_error_info;
     \\
+    \\/* A window, by the id the core gave it as it opened, which is never given
+    \\ * again: what a message to the window names. 0 is no window: the app. */
+    \\typedef uint64_t $p_window_id;
+    \\
     \\/* A call in flight. `id` is what $p_cancel takes. */
     \\typedef struct $p_running {
     \\    uint64_t id;
+    \\    $p_window_id window; /* the window it was made in, 0 for none */
     \\    $p_op_id op;
     \\    uint8_t has_task; /* whether it belongs to a background task */
     \\    $p_task_id task; /* if `has_task` */
@@ -1160,20 +1215,27 @@ const fixed_types =
     \\    const char *why;
     \\} $p_withheld;
     \\
-    \\/* A view opened or closed, was shown again, or the data of an open view
-    \\ * changed. `stack` holds an entry for each open view, the bottom one
-    \\ * first and the top one last, and is never empty: draw each from its
-    \\ * entry ($p_top gives the top one, $p_shown_<View> and $p_shown_as_<Type>
-    \\ * read a view model wherever it is in the stack), enable exactly
-    \\ * `actions`, those of the top view and the global ones, say why each of
-    \\ * `withheld` is not, and pass `revision` back with each message. An
-    \\ * action in neither is not offered, and nothing says why: a call in
-    \\ * flight keeps it out, its form is not valid, or its condition names no
-    \\ * reasons or can't hold in the view. `quitting` is 1 while a quit waits
-    \\ * for the calls of `running` to end: draw it as a blocking call, with
-    \\ * nothing to cancel; $P_EVENT_FINISHED follows the last. */
-    \\typedef struct $p_shown {
-    \\    uint64_t revision;
+    \\/* An open window: its id, its kind and its params ($p_window_params_<Kind>
+    \\ * reads them), and what it shows. `stack` holds an entry for each open
+    \\ * view, the bottom one first and the top one last, and is empty while a
+    \\ * blocking call of the window's own runs before its first view: draw each
+    \\ * from its entry ($p_top gives the top one, $p_shown_<View> and
+    \\ * $p_shown_as_<Type> read a view model wherever it is in the stack),
+    \\ * enable exactly `actions`, those of the top view, the global ones and the
+    \\ * app's, or with no view open the one that closes and the app's, say why
+    \\ * each of `withheld` is not, and pass `id` and `revision` back with each
+    \\ * message to the window. An action in neither is not offered, and nothing
+    \\ * says why: a call in flight keeps it out, its form is not valid, or its
+    \\ * condition names no reasons or can't hold in the view. `front` counts the
+    \\ * windows the app opened or brought to the front up to this one's last
+    \\ * time: bring forward, in the order of their numbers, the windows whose
+    \\ * number grew since they were drawn. `closing` is 1 while a close waits
+    \\ * for the window's calls to end: it offers no action, and leaves the event
+    \\ * once the last ends. */
+    \\typedef struct $p_window {
+    \\    $p_window_id id;
+    \\    $p_window_kind_id kind;
+    \\    const void *params;
     \\    const $p_open_view *stack; /* the open views, the top one last */
     \\    size_t stack_len;
     \\    const $p_error_info *error; /* the error that led to the top view, or NULL */
@@ -1182,7 +1244,27 @@ const fixed_types =
     \\    size_t actions_len;
     \\    const $p_withheld *withheld; /* the actions withheld for a reason, each with its words */
     \\    size_t withheld_len;
-    \\    const $p_running *running; /* the calls in flight; $p_blocking finds the one the machine waits for */
+    \\    uint64_t revision;
+    \\    uint64_t front;
+    \\    uint8_t closing;
+    \\} $p_window;
+    \\
+    \\/* A window opened, closed or came to the front, a view opened or closed,
+    \\ * was shown again, or the data of an open view changed: every open
+    \\ * window, in the order they opened, none at all a normal state. Make the
+    \\ * windows it lists that are not drawn, draw each, and close those drawn
+    \\ * that it doesn't list. `app_actions` are the app's actions offered with
+    \\ * no window, which an item of the menu bar sends with no window open, and
+    \\ * `error` the app's error that no window shows. `quitting` is 1 while a
+    \\ * quit waits for the calls of `running` to end: draw it as a blocking
+    \\ * call, with nothing to cancel; $P_EVENT_FINISHED follows the last. */
+    \\typedef struct $p_shown {
+    \\    const $p_window *windows; /* $p_find_window finds one by its id */
+    \\    size_t windows_len;
+    \\    const $p_action_id *app_actions;
+    \\    size_t app_actions_len;
+    \\    const $p_error_info *error; /* the app's error that no window shows, or NULL */
+    \\    const $p_running *running; /* the calls in flight; $p_blocking finds the one a window waits for */
     \\    size_t running_len;
     \\    uint8_t quitting; /* 1 while a quit waits for the calls of `running` to end */
     \\} $p_shown;
@@ -1293,6 +1375,7 @@ const fixed_types =
     \\ * the call acts on. The shell's until $p_release_effect. */
     \\typedef struct $p_effect {
     \\    uint64_t request_id;
+    \\    $p_window_id window; /* the window the call was made in, 0 for none */
     \\    uint32_t step;
     \\    $p_effect_id effect_id;
     \\    const void *payload;
@@ -1306,6 +1389,7 @@ const fixed_types =
     \\ * $p_release_run. */
     \\typedef struct $p_run {
     \\    uint64_t run_id;
+    \\    $p_window_id window; /* the window it is on in, 0 for a source of the app */
     \\    $p_source_id source_id;
     \\    uint8_t on;
     \\    const void *request;
@@ -1391,11 +1475,16 @@ const fixed_functions =
     \\ * handles them. A shell that draws may ignore it. Before $p_start each
     \\ * returns 0, a number no message gets, and queues nothing: the message
     \\ * is dropped, and no event ever answers it. $p_slice then returns NULL. */
-    \\/* `revision` is that of the $p_shown the user acted on. `action` says
-    \\ * what `payload` points to: the action has one payload type. */
-    \\uint64_t $p_send($p_core *core, uint64_t revision, $p_action_id action, const void *payload);
-    \\/* `form` says what `fields` points to. */
-    \\uint64_t $p_edit($p_core *core, uint64_t revision, $p_form_id form, const void *fields);
+    \\/* `window` is the id of the $p_window the user acted in, 0 for an action
+    \\ * of the app sent with no window, such as an item of the menu bar with no
+    \\ * window open, and `revision` that window's in the $p_shown the user acted
+    \\ * on; an action of the app is checked against none. `action` says what
+    \\ * `payload` points to: the action has one payload type. A message to a
+    \\ * window that closed is refused as stale. */
+    \\uint64_t $p_send($p_core *core, $p_window_id window, uint64_t revision, $p_action_id action,
+    \\    const void *payload);
+    \\/* An edit of the form of the window `window`. `form` says what `fields` points to. */
+    \\uint64_t $p_edit($p_core *core, $p_window_id window, uint64_t revision, $p_form_id form, const void *fields);
     \\/* Reports progress of the shell effect at `step` of the call
     \\ * `request_id`, as an executor does. `effect_id` is the one of the
     \\ * effect, and says what `data` points to: its progress type.
@@ -1427,11 +1516,13 @@ const fixed_functions =
     \\uint64_t $p_end_run($p_core *core, uint64_t run_id, const $p_op_error *error);
     \\
     \\/* Queries: answered by the core thread; not from inside a callback. */
-    \\/* A range of a long list of the views shown at `revision`, that of the open
-    \\ * view nearest the top that has it, the caller's until $p_release_range.
-    \\ * NULL if the revision is stale, no open view has such a list, or it is
-    \\ * called from inside a callback or before $p_start. */
-    \\$p_range *$p_slice($p_core *core, uint64_t revision, $p_list_id list, uint32_t offset, uint32_t limit);
+    \\/* A range of a long list of the views the window `window` shows at
+    \\ * `revision`, that of its open view nearest the top that has it, the
+    \\ * caller's until $p_release_range. NULL if the window is not open, the
+    \\ * revision is stale, no open view of the window has such a list, or it
+    \\ * is called from inside a callback or before $p_start. */
+    \\$p_range *$p_slice($p_core *core, $p_window_id window, uint64_t revision, $p_list_id list, uint32_t offset,
+    \\    uint32_t limit);
     \\
     \\/* Recording, for a bug report: the log of the session, lines of JSON
     \\ * that a fresh core replays to the same state. The first names the
@@ -1456,11 +1547,11 @@ const fixed_functions =
 
 /// The names `fixed_types` and `fixed_functions` declare, without the prefix.
 const fixed_names = [_][]const u8{
-    "core",     "event_type", "kind",           "mode",            "error_info", "running",   "shown",
-    "message",  "rejected",   "failed",         "failed_reason",   "event",      "op_error",  "outcome",
-    "event_fn", "effect_fn",  "range",          "rejected_reason", "form",       "effect",    "line_fn",
-    "run",      "run_fn",     "open_view",      "blocking",        "top",        "find_view", "withheld",
-    "sender",   "answers",    "effect_stop_fn",
+    "core",     "event_type", "kind",           "mode",            "error_info", "running",     "shown",
+    "message",  "rejected",   "failed",         "failed_reason",   "event",      "op_error",    "outcome",
+    "event_fn", "effect_fn",  "range",          "rejected_reason", "form",       "effect",      "line_fn",
+    "run",      "run_fn",     "open_view",      "blocking",        "top",        "find_view",   "withheld",
+    "sender",   "answers",    "effect_stop_fn", "window",          "window_id",  "find_window",
 } ++ abi.function_names;
 
 const fixed_constants = [_][]const u8{

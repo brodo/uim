@@ -416,7 +416,7 @@ test "through a host, the effects of an executor and of the shell take the turn 
         handed: std.ArrayList(Held) = .empty,
         finished: bool = false,
 
-        fn onEvent(ctx: ?*anyopaque, event: One.Event, _: Host.Answers) void {
+        fn onEvent(ctx: ?*anyopaque, event: Host.Event, _: Host.Answers) void {
             const s: *@This() = @ptrCast(@alignCast(ctx.?));
             s.mutex.lockUncancelable(io);
             defer s.mutex.unlock(io);
@@ -464,8 +464,9 @@ test "through a host, the effects of an executor and of the shell take the turn 
     defer host.destroy();
     _ = host.start();
     // The note's store holds the library on an executor; the ask's confirm waits for it.
-    _ = host.send(.note, .{ .doc = .b }, null);
-    _ = host.send(.ask, .{ .doc = .a }, null);
+    const main = uim.runtime.main_window;
+    _ = host.send(main, .note, .{ .doc = .b }, null);
+    _ = host.send(main, .ask, .{ .doc = .a }, null);
     try io.sleep(.fromMilliseconds(20), .awake);
     try expectEqual(0, shell.count());
     // Once the store ends, the shell is handed the confirm, and the note's next store waits for it.
@@ -474,7 +475,7 @@ test "through a host, the effects of an executor and of the shell take the turn 
     const confirm = shell.handed.items[0];
     try expectEqual(.Confirm, confirm.effect);
     _ = host.resolve(confirm.id, confirm.step, ok(.Confirm));
-    _ = host.send(.quit, {}, null);
+    _ = host.send(main, .quit, {}, null);
     try shell.wait(.finished);
     // The note's store ended before the shell was handed the confirm.
     try expect(std.mem.startsWith(u8, c.steps.items, "#1 Store done;"));

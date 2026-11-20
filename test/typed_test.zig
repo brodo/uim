@@ -154,8 +154,12 @@ test "a struct built in C is read as its value, or refused" {
     try expectEqualStrings("Pick.note is NULL", why);
 }
 
-/// Home, whose model says "home", under Detail, whose params hold `path`. `stack` holds the two.
-fn shownWith(stack: *[2]Rt.OpenView, path: []const u8) Rt.One.Shown {
+/// The one window of the machine, which names none.
+const main = uim.runtime.main_window;
+
+/// The one window, showing Home, whose model says "home", under Detail, whose params hold
+/// `path`. `stack` holds the two.
+fn windowWith(stack: *[2]Rt.OpenView, path: []const u8) Rt.OpenWindow {
     stack.* = .{
         .{ .view = .Home, .kind = .main, .params = .{ .Home = {} }, .view_model = .{ .Home = .{ .last = "home" } } },
         .{
@@ -166,13 +170,16 @@ fn shownWith(stack: *[2]Rt.OpenView, path: []const u8) Rt.One.Shown {
         },
     };
     return .{
+        .id = main,
+        .kind = .main,
+        .params = .{ .main = {} },
         .stack = stack,
         .@"error" = null,
         .actions = &.{.close},
         .withheld = &.{},
-        .running = &.{},
         .revision = 2,
-        .quitting = false,
+        .closing = false,
+        .front = 1,
         .form = .{ .valid = false, .edits = 3, .refused = 1, .checked = .{ .Rename = .{
             .fields = .{ .name = "a.txt", .keep = true },
             .errors = .{ .name = "Taken" },
@@ -182,24 +189,39 @@ fn shownWith(stack: *[2]Rt.OpenView, path: []const u8) Rt.One.Shown {
     };
 }
 
+/// A shown event of `windows`, with nothing running.
+fn shownOf(windows: []const Rt.OpenWindow) Rt.Shown {
+    return .{ .windows = windows, .app_actions = &.{}, .@"error" = null, .running = &.{}, .quitting = false };
+}
+
 test "an event holds copies of its params and its form, and the typed functions read them" {
     var path = "some/long/path/to/a/file".*;
     var stack: [2]Rt.OpenView = undefined;
-    const shown = shownWith(&stack, &path);
+    const windows = [_]Rt.OpenWindow{windowWith(&stack, &path)};
+    const shown = shownOf(&windows);
     const event = try abi.writeEvent(g, std.testing.allocator, .{ .shown = &shown }, sent_first);
     defer abi.releaseEvent(event);
     @memset(&path, 'x');
-    const c: *const h.t_event = @ptrCast(event);
+    const e: *const h.t_event = @ptrCast(event);
+    // The one window, by its id; none by another.
+    const c: *const h.t_window = h.t_find_window(e, main);
+    try expectEqual(&e.shown.*.windows[0], c);
+    try expect(h.t_find_window(e, main + 1) == null and h.t_find_window(null, main) == null);
+    try expectEqual(.{ main, @as(c_uint, h.T_WINDOW_main), null }, .{ c.id, c.kind, c.params });
+    try expectEqual(.{ 2, 1, 0 }, .{ c.revision, c.front, c.closing });
+    try expectEqualStrings("main", std.mem.span(h.t_window_kind_name(h.T_WINDOW_main)));
+    // A kind without params has no reader of them.
+    try expect(!@hasDecl(h, "t_window_params_main"));
     try expectEqualStrings("some/long/path/to/a/file", std.mem.span(h.t_params_Detail(c).*.path));
     try expect(h.t_params_Detail(null) == null);
     // The entries, bottom first: each with its ids, its params and its model.
-    try expectEqual(2, c.shown.*.stack_len);
+    try expectEqual(2, c.stack_len);
     const top: *const h.t_open_view = h.t_top(c);
-    try expectEqual(&c.shown.*.stack[1], top);
+    try expectEqual(&c.stack[1], top);
     try expectEqual(.{ @as(c_uint, h.T_VIEW_Detail), @as(c_uint, h.T_KIND_DIALOG) }, .{ top.view_id, top.kind });
     try expectEqual(h.t_view_params_Detail(top), h.t_params_Detail(c));
     try expectEqual(h.t_model_Detail(top), h.t_shown_Detail(c));
-    try expect(h.t_model_Home(top) == null and h.t_view_params_Detail(&c.shown.*.stack[0]) == null);
+    try expect(h.t_model_Home(top) == null and h.t_view_params_Detail(&c.stack[0]) == null);
     // Home is under Detail, and its model is read by its name wherever it is in the stack.
     const home: *const h.t_Model = h.t_shown_Home(c);
     try expectEqual(home, h.t_model_Home(h.t_find_view(c, h.T_VIEW_Home)));
@@ -210,7 +232,7 @@ test "an event holds copies of its params and its form, and the typed functions 
     try expectEqual(h.t_shown_Detail(c), h.t_shown_as_Model(c));
     try expectEqual(h.t_model_as_Model(top), h.t_shown_as_Model(c));
     try expect(h.t_shown_as_Tally(c) == null and h.t_model_as_Tally(top) == null);
-    const form: *const h.t_form = c.shown.*.form;
+    const form: *const h.t_form = c.form;
     try expectEqual(@as(c_uint, h.T_FORM_Rename), form.form_id);
     try expectEqual(.{ 0, 3, 1, 2 }, .{ form.valid, form.edits, form.refused, form.fields_len });
     try expectEqualStrings("Taken", std.mem.span(h.t_Rename_error(form, h.T_Rename_name)));
@@ -224,77 +246,65 @@ test "an event holds copies of its params and its form, and the typed functions 
     try expectEqual(.{ 1, 1 }, .{ fields.*.has_keep, fields.*.keep });
 }
 
-test "the typed functions read the view model of an event by its type, whichever view it is" {
+test "the typed functions read the view model of a window by its type, whichever view it is" {
     var stack: [2]Rt.OpenView = undefined;
-    var shown = shownWith(&stack, "a");
-    shown.form = null;
+    var first = windowWith(&stack, "a");
+    first.form = null;
     const home: Rt.OpenView = stack[0];
-    const views = [_]Rt.One.Shown{
-        shown,
-        .{
-            .stack = &.{
-                home,
-                .{ .view = .Err, .kind = .dialog, .params = .{ .Err = {} }, .view_model = .{
-                    .Err = .{ .last = "failed" },
-                } },
-            },
-            .@"error" = null,
-            .form = null,
-            .actions = &.{.close},
-            .withheld = &.{},
-            .running = &.{},
-            .revision = 3,
-            .quitting = false,
-        },
-        .{
-            .stack = &.{
-                home,
-                .{ .view = .Count, .kind = .popover, .params = .{ .Count = {} }, .view_model = .{
-                    .Count = .{ .last = "counted", .count = 7 },
-                } },
-            },
-            .@"error" = null,
-            .form = null,
-            .actions = &.{.close},
-            .withheld = &.{},
-            .running = &.{},
-            .revision = 4,
-            .quitting = true,
-        },
+    var failed = first;
+    failed.stack = &.{
+        home,
+        .{ .view = .Err, .kind = .dialog, .params = .{ .Err = {} }, .view_model = .{ .Err = .{ .last = "failed" } } },
     };
+    failed.revision = 3;
+    var counted = first;
+    counted.stack = &.{
+        home,
+        .{ .view = .Count, .kind = .popover, .params = .{ .Count = {} }, .view_model = .{
+            .Count = .{ .last = "counted", .count = 7 },
+        } },
+    };
+    counted.revision = 4;
+    const windows = [_][1]Rt.OpenWindow{ .{first}, .{failed}, .{counted} };
+    var views: [windows.len]Rt.Shown = undefined;
+    for (&views, &windows) |*view, *of| view.* = shownOf(of);
+    views[2].quitting = true;
     var events: [views.len]*const h.t_event = undefined;
-    for (&events, &views) |*event, *of| {
+    var shown: [views.len]*const h.t_window = undefined;
+    for (&events, &shown, &views) |*event, *window, *of| {
         event.* = @ptrCast(try abi.writeEvent(g, std.testing.allocator, .{ .shown = of }, sent_first));
+        window.* = h.t_find_window(event.*, main);
     }
     defer for (events) |event| abi.releaseEvent(@ptrCast(event));
 
     // A type three views have: the one function reads the model of each, as the function of the view does.
-    try expectEqual(h.t_shown_Detail(events[0]), h.t_shown_as_Model(events[0]));
-    const err: *const h.t_Model = h.t_shown_as_Model(events[1]);
-    try expectEqual(h.t_shown_Err(events[1]), err);
+    try expectEqual(h.t_shown_Detail(shown[0]), h.t_shown_as_Model(shown[0]));
+    const err: *const h.t_Model = h.t_shown_as_Model(shown[1]);
+    try expectEqual(h.t_shown_Err(shown[1]), err);
     try expectEqualStrings("failed", std.mem.span(err.last));
     // Count's model is a Tally: the Model nearest the top is that of Home, under it.
-    const under: *const h.t_Model = h.t_shown_as_Model(events[2]);
-    try expectEqual(h.t_shown_Home(events[2]), under);
-    try expectEqual(h.t_model_as_Model(&events[2].shown.*.stack[0]), under);
+    const under: *const h.t_Model = h.t_shown_as_Model(shown[2]);
+    try expectEqual(h.t_shown_Home(shown[2]), under);
+    try expectEqual(h.t_model_as_Model(&shown[2].stack[0]), under);
     try expectEqualStrings("home", std.mem.span(under.last));
-    try expect(h.t_model_as_Model(h.t_top(events[2])) == null);
+    try expect(h.t_model_as_Model(h.t_top(shown[2])) == null);
     // A type one view has.
-    const tally: *const h.t_Tally = h.t_shown_as_Tally(events[2]);
-    try expectEqual(h.t_model_as_Tally(h.t_top(events[2])), tally);
+    const tally: *const h.t_Tally = h.t_shown_as_Tally(shown[2]);
+    try expectEqual(h.t_model_as_Tally(h.t_top(shown[2])), tally);
     try expectEqual(7, tally.count);
     try expectEqualStrings("counted", std.mem.span(tally.last));
-    try expect(h.t_shown_as_Tally(events[0]) == null and h.t_shown_as_Tally(events[1]) == null);
+    try expect(h.t_shown_as_Tally(shown[0]) == null and h.t_shown_as_Tally(shown[1]) == null);
     // An event that says a quit waits.
     try expectEqual(0, events[1].shown.*.quitting);
     try expectEqual(1, events[2].shown.*.quitting);
-    // Another event, and none.
+    // Another event, which has no window, and none.
     const rejected = try abi.writeEvent(g, std.testing.allocator, .{ .rejected = .{
         .message = .{ .send = .pick },
         .reason = .busy,
     } }, .{ .number = 7, .message = .{ .send = .pick }, .sender = .shell });
     defer abi.releaseEvent(rejected);
-    try expect(h.t_shown_as_Model(@ptrCast(rejected)) == null and h.t_shown_as_Tally(@ptrCast(rejected)) == null);
+    try expect(h.t_find_window(@ptrCast(rejected), main) == null);
+    try expect(h.t_blocking(@ptrCast(rejected), main) == null);
     // What it answers, through the header: the message, its function, its sender and its action.
     const answers = @as(*const h.t_event, @ptrCast(rejected)).answers;
     try expectEqual(7, answers.number);
@@ -326,7 +336,8 @@ fn entry(id: u64, op: g.Operation, effect: ?g.Effect, progress: ?g.Progress) Rt.
 test "an entry of running carries a copy of its progress, which the typed functions read per effect" {
     var phase = "copying".*;
     var stack: [2]Rt.OpenView = undefined;
-    var shown = shownWith(&stack, "a");
+    const windows = [_]Rt.OpenWindow{windowWith(&stack, "a")};
+    var shown = shownOf(&windows);
     shown.running = &.{
         entry(1, .@"Op.Run", .@"Fs.Run", .{ .@"Fs.Run" = .{ .done = 3, .phase = &phase } }),
         entry(2, .@"Op.Pick", .@"Fs.Pick", .{ .@"Fs.Pick" = .very_slow }),
@@ -340,6 +351,8 @@ test "an entry of running carries a copy of its progress, which the typed functi
     const c: *const h.t_event = @ptrCast(event);
     const running: [*]const h.t_running = c.shown.*.running;
     try expectEqual(5, c.shown.*.running_len);
+    // Each is a call of the window it was made in.
+    try expectEqual(main, running[0].window);
 
     // A struct, copied into the event.
     try expectEqual(1, running[0].has_progress);
@@ -361,7 +374,8 @@ test "an entry of running carries a copy of its progress, which the typed functi
 
 test "the typed functions read the progress of an entry by its type, whichever effect reports it" {
     var stack: [2]Rt.OpenView = undefined;
-    var shown = shownWith(&stack, "a");
+    const windows = [_]Rt.OpenWindow{windowWith(&stack, "a")};
+    var shown = shownOf(&windows);
     shown.running = &.{
         entry(1, .@"Op.Run", .@"Fs.Run", .{ .@"Fs.Run" = .{ .done = 3 } }),
         entry(2, .@"Op.Copy", .@"Fs.Copy", .{ .@"Fs.Copy" = .{ .done = 5, .phase = "copying" } }),
@@ -428,6 +442,9 @@ test "the header lays out every struct as Zig does" {
     try expectEqual(16, declared);
     try expectSameLayout(abi.Event, h.t_event);
     try expectSameLayout(abi.Shown, h.t_shown);
+    try expectSameLayout(abi.Window, h.t_window);
+    try expectSameLayout(abi.Run, h.t_run);
+    try expectEqual(u64, h.t_window_id);
     try expectSameLayout(abi.Withheld, h.t_withheld);
     try expectSameLayout(abi.OpenView, h.t_open_view);
     try expectSameLayout(abi.Form, h.t_form);
@@ -435,9 +452,9 @@ test "the header lays out every struct as Zig does" {
     try expectSameLayout(abi.Range, h.t_range);
     // An id and an enum are C enums as wide as the uint32_t the core writes.
     const ids = .{
-        h.t_view_id,   h.t_op_id,   h.t_effect_id, h.t_error_id, h.t_action_id,
-        h.t_form_id,   h.t_list_id, h.t_Speed,     h.t_kind,     h.t_Shape_tag,
-        h.t_reason_id, h.t_sender,
+        h.t_view_id,   h.t_op_id,   h.t_effect_id,      h.t_error_id, h.t_action_id,
+        h.t_form_id,   h.t_list_id, h.t_Speed,          h.t_kind,     h.t_Shape_tag,
+        h.t_reason_id, h.t_sender,  h.t_window_kind_id,
     };
     inline for (ids) |id| try expectEqual(4, @sizeOf(id));
     try expectSameLayout(abi.ErrorInfo, h.t_error_info);
@@ -484,10 +501,10 @@ test "a shown event carries the actions withheld for a reason, each with its ids
     defer core.forms.deinit();
     const rt = Rt.create(std.testing.allocator, .of(&core));
     defer rt.destroy();
-    var ev = rt.oneEvent(rt.start());
+    var ev = rt.start();
     var event: *const h.t_event = @ptrCast(try abi.writeEvent(g, std.testing.allocator, ev, sent_first));
     // In the order of the actions of Home: copy, then count, each for the lock.
-    var shown: *const h.t_shown = event.shown;
+    var shown: *const h.t_window = h.t_find_window(event, main);
     try expectEqual(2, shown.withheld_len);
     try expectEqual(@as(c_uint, h.T_ACTION_copy), shown.withheld[0].action_id);
     try expectEqual(@as(c_uint, h.T_REASON_canCopy_locked), shown.withheld[0].reason_id);
@@ -500,10 +517,10 @@ test "a shown event carries the actions withheld for a reason, each with its ids
     abi.releaseEvent(@ptrCast(event));
 
     core.lock = .empty;
-    ev = rt.oneEvent(rt.refresh());
+    ev = rt.refresh();
     event = @ptrCast(try abi.writeEvent(g, std.testing.allocator, ev, sent_first));
     defer abi.releaseEvent(@ptrCast(event));
-    shown = event.shown;
+    shown = h.t_find_window(event, main);
     try expectEqual(1, shown.withheld_len);
     try expectEqual(@as(c_uint, h.T_REASON_canCount_empty), shown.withheld[0].reason_id);
     try expectEqualStrings("Empty: nothing to count", std.mem.span(shown.withheld[0].why));
@@ -1000,11 +1017,12 @@ const Log = struct {
 fn describeEvent(w: *Io.Writer, event: *const h.t_event) Io.Writer.Error!void {
     switch (event.type) {
         h.T_EVENT_SHOWN => {
-            const shown: *const h.t_shown = event.shown;
-            const top: *const h.t_open_view = h.t_top(event);
+            // The machine names no windows: the event holds the one window, which the start opened.
+            const shown: *const h.t_window = h.t_find_window(event, main);
+            const top: *const h.t_open_view = h.t_top(shown);
             try w.print("shown {s} revision={d} blocking=", .{ h.t_view_name(top.view_id), shown.revision });
-            // The blocking request, and what the app core says it is doing.
-            if (@as(?*const h.t_running, h.t_blocking(event))) |r| {
+            // The blocking request of the window, and what the app core says it is doing.
+            if (@as(?*const h.t_running, h.t_blocking(event, shown.id))) |r| {
                 try w.print("{s}({s})", .{ h.t_op_name(r.op), r.doing });
                 // Its progress, read as the struct of its type, whichever effect reports it.
                 if (@as(?*const h.t_Gauge, h.t_progress_as_Gauge(r))) |gauge| {
@@ -1014,15 +1032,15 @@ fn describeEvent(w: *Io.Writer, event: *const h.t_event) Io.Writer.Error!void {
                 if (@as(?*const h.t_Speed, h.t_progress_as_Speed(r))) |speed| try w.print("[speed {d}]", .{speed.*});
             } else try w.writeAll("-");
             try w.writeAll(" params=");
-            if (@as(?*const h.t_Path, h.t_params_Detail(event))) |params| {
+            if (@as(?*const h.t_Path, h.t_params_Detail(shown))) |params| {
                 try w.print("(path={s})", .{params.path});
             } else try w.writeAll(if (top.params == null) "NULL" else "?");
             if (shown.@"error") |e| try w.print(" error={s}:{s}", .{ h.t_error_name(e.*.error_id), e.*.cause });
             // The view model by its type, which names no view: every view the session opens has a Model.
-            const model: *const h.t_Model = h.t_shown_as_Model(event) orelse @panic("a view without a Model");
+            const model: *const h.t_Model = h.t_shown_as_Model(shown) orelse @panic("a view without a Model");
             try w.print(" model={s}", .{if (model.has_last != 0) std.mem.span(model.last) else "null"});
             if (@as(?*const h.t_form, shown.form)) |form| {
-                const fields: *const h.t_RenameFields = h.t_form_Rename(event) orelse @panic("not the form Rename");
+                const fields: *const h.t_RenameFields = h.t_form_Rename(shown) orelse @panic("not the form Rename");
                 try w.print(" form={s} valid={d} edits={d} name={s} keep={d}", .{
                     h.t_form_name(form.form_id),
                     form.valid,
@@ -1157,7 +1175,7 @@ test "a session through the C header: structs in, structs out" {
     // is copied before the call returns.
     const path = try gpa.dupeSentinel(u8, "docs/a b.md", 0);
     var open: h.t_Path = .{ .path = path.ptr };
-    try expectEqual(2, h.t_send_open(core, 1, &open));
+    try expectEqual(2, h.t_send_open(core, main, 1, &open));
     @memset(path, 'x');
     gpa.free(path);
     open.path = null;
@@ -1168,7 +1186,7 @@ test "a session through the C header: structs in, structs out" {
     );
 
     // An action of this view with a payload of its own.
-    _ = h.t_send_confirm(core, 2, &h.t_Sure{ .sure = 1 });
+    _ = h.t_send_confirm(core, main, 2, &h.t_Sure{ .sure = 1 });
     try expectEqualStrings("shown Home revision=3 blocking=- params=NULL model=null", try log.next());
 
     // Every kind of field, on its way to the shell as the payload of an effect.
@@ -1200,7 +1218,7 @@ test "a session through the C header: structs in, structs out" {
     pick.has_modes = 1;
     pick.modes = &modes;
     pick.modes_len = modes.len;
-    _ = h.t_send_pick(core, 3, &pick);
+    _ = h.t_send_pick(core, main, 3, &pick);
     try expectEqualStrings(
         "effect Fs.Pick subject=(path=here) count=3 ratio=0.5 flag=1 mode=2 note=hi items=[a #x #y size=7][b] " ++
             "where=4,here sizes=1,-2, modes=1,0,",
@@ -1231,26 +1249,26 @@ test "a session through the C header: structs in, structs out" {
     const nameless = [_]h.t_Item{.{ .name = null, .tags = null, .tags_len = 0, .has_size = 0, .size = 0 }};
     pick.items = &nameless;
     pick.items_len = nameless.len;
-    _ = h.t_send(core, 3, h.T_ACTION_pick, &pick);
+    _ = h.t_send(core, main, 3, h.T_ACTION_pick, &pick);
     try expectEqualStrings("rejected pick: unreadable: Item.name is NULL", try log.next());
     pick.items = &items;
     pick.items_len = items.len;
     pick.count = 1;
     pick.mode = 3;
-    _ = h.t_send(core, 3, h.T_ACTION_pick, &pick);
+    _ = h.t_send(core, main, 3, h.T_ACTION_pick, &pick);
     try expectEqualStrings("rejected pick: unreadable: Pick.mode is not a case of Speed", try log.next());
-    _ = h.t_send(core, 3, h.T_ACTION_open, null);
+    _ = h.t_send(core, main, 3, h.T_ACTION_open, null);
     try expectEqualStrings("rejected open: unreadable: the payload is NULL", try log.next());
     // The action alone says what the payload points to; the runtime refuses it where the view has no such action.
-    _ = h.t_send(core, 3, h.T_ACTION_confirm, &h.t_Sure{ .sure = 1 });
+    _ = h.t_send(core, main, 3, h.T_ACTION_confirm, &h.t_Sure{ .sure = 1 });
     try expectEqualStrings("rejected confirm: no_such_action: Home has no action confirm", try log.next());
-    _ = h.t_send(core, 3, 99, &pick);
+    _ = h.t_send(core, main, 3, 99, &pick);
     try expectEqualStrings("rejected send: unreadable: the machine has no such action", try log.next());
 
     // A result that can't be read fails the effect; an error is routed.
     pick = std.mem.zeroes(h.t_Pick);
     pick.count = 1;
-    _ = h.t_send(core, 3, h.T_ACTION_pick, &pick);
+    _ = h.t_send(core, main, 3, h.T_ACTION_pick, &pick);
     try expectEqualStrings("effect Fs.Pick subject=(path=here) count=1", try log.next());
     _ = try log.next();
     _ = h.t_resolve(core, log.request, log.step, h.T_EFFECT_Fs_Pick, &h.t_outcome{ .@"error" = null, .result = null });
@@ -1258,9 +1276,9 @@ test "a session through the C header: structs in, structs out" {
         "shown Err revision=4 blocking=- params=NULL error=Internal:the Found is NULL model=null",
         try log.next(),
     );
-    _ = h.t_send(core, 4, h.T_ACTION_close, null);
+    _ = h.t_send(core, main, 4, h.T_ACTION_close, null);
     _ = try log.next();
-    _ = h.t_send(core, 5, h.T_ACTION_pick, &pick);
+    _ = h.t_send(core, main, 5, h.T_ACTION_pick, &pick);
     _ = try log.next();
     _ = try log.next();
     const failure: h.t_op_error = .{ .error_id = h.T_ERROR_Pick_Failed, .cause = "no luck", .data = null };
@@ -1270,14 +1288,14 @@ test "a session through the C header: structs in, structs out" {
         "shown Err revision=6 blocking=- params=NULL error=Pick.Failed:no luck model=null",
         try log.next(),
     );
-    _ = h.t_send(core, 6, h.T_ACTION_close, null);
+    _ = h.t_send(core, main, 6, h.T_ACTION_close, null);
     _ = try log.next();
 
     // A call of two steps: each is an effect of its own under the id of the call. Then a map, and a
     // result that holds itself.
     const labels = [_]h.t_Label{ .{ .key = "a", .value = "1" }, .{ .key = "b", .value = "2" } };
     const loose: h.t_Loose = .{ .value = "thing", .has_labels = 1, .labels = &labels, .labels_len = labels.len };
-    _ = h.t_send_loose(core, 7, &loose);
+    _ = h.t_send_loose(core, main, 7, &loose);
     try expectEqualStrings("effect Fs.Plain subject=NULL NULL", try log.next());
     try expectEqualStrings(
         "shown Home revision=7 blocking=Op.Loose(doing Op.Loose, Fs.Plain) params=NULL model=null",
@@ -1309,7 +1327,7 @@ test "a session through the C header: structs in, structs out" {
     try expectEqualStrings("shown Home revision=7 blocking=- params=NULL model={\"children\":[{}]}", try log.next());
 
     // No type: nothing to send, and nothing to resolve with.
-    _ = h.t_send_plain(core, 7);
+    _ = h.t_send_plain(core, main, 7);
     try expectEqualStrings("effect Fs.Plain subject=NULL NULL", try log.next());
     _ = try log.next();
     _ = h.t_resolve_Fs_Plain(core, log.request, log.step);
@@ -1331,7 +1349,7 @@ test "a session through the C header: structs in, structs out" {
     pick.has_modes = 1;
     pick.modes = &modes;
     pick.modes_len = modes.len;
-    _ = h.t_send_run(core, 7, &pick);
+    _ = h.t_send_run(core, main, 7, &pick);
     try expectEqualStrings(
         "shown Home revision=7 blocking=Op.Run(doing Op.Run, Fs.Run) params=NULL model=null",
         try log.next(),
@@ -1351,7 +1369,7 @@ test "a session through the C header: structs in, structs out" {
     pick.has_items = 1;
     pick.items = &nameless;
     pick.items_len = nameless.len;
-    _ = h.t_send(core, 7, h.T_ACTION_run, &pick);
+    _ = h.t_send(core, main, 7, h.T_ACTION_run, &pick);
     try expectEqualStrings("rejected run: unreadable: Item.name is NULL", try log.next());
 
     // The data of an error whose name the machine declares crosses as its
@@ -1392,7 +1410,7 @@ test "a session through the C header: structs in, structs out" {
         },
     };
     for (cases) |case| {
-        _ = h.t_send(core, revision, h.T_ACTION_pick, &pick);
+        _ = h.t_send(core, main, revision, h.T_ACTION_pick, &pick);
         try expectEqualStrings("effect Fs.Pick subject=(path=here) count=1", try log.next());
         _ = try log.next();
         const outcome: h.t_outcome = .{ .@"error" = &case.failure, .result = null };
@@ -1403,7 +1421,7 @@ test "a session through the C header: structs in, structs out" {
         try expect(std.mem.startsWith(u8, err_shown, prefix));
         const rest = err_shown[prefix.len..];
         try expectEqualStrings(case.shown, rest[0..@min(case.shown.len, rest.len)]);
-        _ = h.t_send(core, revision + 1, h.T_ACTION_close, null);
+        _ = h.t_send(core, main, revision + 1, h.T_ACTION_close, null);
         _ = try log.next();
         revision += 2;
     }
@@ -1421,7 +1439,7 @@ test "a session through the C header: structs in, structs out" {
         .{ .id = 99, .cause = "x", .shown = "error=Internal:failed with an unknown error id" },
     };
     for (fails) |case| {
-        _ = h.t_send(core, revision, h.T_ACTION_pick, &pick);
+        _ = h.t_send(core, main, revision, h.T_ACTION_pick, &pick);
         _ = try log.next();
         _ = try log.next();
         _ = h.t_fail(core, log.request, log.step, case.id, case.cause);
@@ -1430,12 +1448,12 @@ test "a session through the C header: structs in, structs out" {
             std.debug.print("\"{s}\" does not contain \"{s}\"\n", .{ failed, case.shown });
             return error.TestExpectedContains;
         }
-        _ = h.t_send(core, revision + 1, h.T_ACTION_close, null);
+        _ = h.t_send(core, main, revision + 1, h.T_ACTION_close, null);
         _ = try log.next();
         revision += 2;
     }
 
-    _ = h.t_send_quit(core, revision);
+    _ = h.t_send_quit(core, main, revision);
     try expectEqualStrings("finished", try log.next());
 }
 
@@ -1474,7 +1492,7 @@ test "a shell runs the sources without a route: it hears of each run and posts f
     _ = h.t_notify_moved(core, &b);
     try expectEqualStrings("shown Home revision=1 blocking=- params=NULL model={\"path\":\"b\"}", try log.next());
     // Quitting turns every run off; the shell is told of those that were on.
-    _ = h.t_send_quit(core, 1);
+    _ = h.t_send_quit(core, main, 1);
     try expectEqualStrings("run Tick off 2 every=60000", try log.next());
     try expectEqualStrings("finished", try log.next());
 }
@@ -1506,7 +1524,7 @@ test "a shell reports the progress of its effect through the C header, as an exe
     _ = h.t_start(core, Log.onEvent, Log.onEffect, null, null, &log);
     try expectEqualStrings("shown Home revision=1 blocking=- params=NULL model=null", try log.next());
 
-    _ = h.t_send_copy(core, 1);
+    _ = h.t_send_copy(core, main, 1);
     try expectEqualStrings("effect Fs.Copy subject=NULL NULL", try log.next());
     try expectEqualStrings(
         "shown Home revision=1 blocking=Op.Copy(doing Op.Copy, Fs.Copy) params=NULL model=null",
@@ -1567,7 +1585,7 @@ test "a shell reports the progress of its effect through the C header, as an exe
     // A progress type that is an enum is passed as its uint32_t.
     var pick: h.t_Pick = std.mem.zeroes(h.t_Pick);
     pick.count = 1;
-    _ = h.t_send_pick(core, 1, &pick);
+    _ = h.t_send_pick(core, main, 1, &pick);
     try expect(std.mem.startsWith(u8, try log.next(), "effect Fs.Pick "));
     _ = try log.next();
     _ = h.t_report_Fs_Pick(core, log.request, log.step, &@as(h.t_Speed, h.T_Speed_very_slow));
@@ -1577,9 +1595,9 @@ test "a shell reports the progress of its effect through the C header, as an exe
     try expect(std.mem.indexOf(u8, reported, speed) != null);
     _ = h.t_fail(core, log.request, log.step, h.T_ERROR_Pick_Gone, null);
     try expect(std.mem.startsWith(u8, try log.next(), "shown Err revision=2 "));
-    _ = h.t_send_close(core, 2);
+    _ = h.t_send_close(core, main, 2);
     _ = try log.next();
-    _ = h.t_send_quit(core, 3);
+    _ = h.t_send_quit(core, main, 3);
     try expectEqualStrings("finished", try log.next());
 }
 
@@ -1592,7 +1610,7 @@ test "a shell is told through the C header to stop its effect at a cancel and at
     _ = h.t_start(core, Log.onEvent, Log.onEffect, Log.onEffectStop, null, &log);
     try expectEqualStrings("shown Home revision=1 blocking=- params=NULL model=null", try log.next());
 
-    _ = h.t_send_copy(core, 1);
+    _ = h.t_send_copy(core, main, 1);
     try expectEqualStrings("effect Fs.Copy subject=NULL NULL", try log.next());
     _ = try log.next();
     const first = .{ log.request, log.step };
@@ -1607,11 +1625,11 @@ test "a shell is told through the C header to stop its effect at a cancel and at
     _ = try log.next();
     _ = h.t_fail(core, first[0], first[1], h.T_ERROR_Cancelled, null);
     try expectEqualStrings("shown Err revision=2 blocking=- params=NULL error=Cancelled: model=null", try log.next());
-    _ = h.t_send_close(core, 2);
+    _ = h.t_send_close(core, main, 2);
     try expectEqualStrings("shown Home revision=3 blocking=- params=NULL model=null", try log.next());
 
     // An effect out at destroy is told to stop after the last event, and the stopped one is not told again.
-    _ = h.t_send_copy(core, 3);
+    _ = h.t_send_copy(core, main, 3);
     try expectEqualStrings("effect Fs.Copy subject=NULL NULL", try log.next());
     _ = try log.next();
     const second = .{ log.request, log.step };
@@ -1633,7 +1651,7 @@ test "a view model, the items of a list, a notification and the fields of a form
     try expectEqualStrings("shown Home revision=1 blocking=- params=NULL model=null", try log.next());
 
     // A range of items, as structs one after another.
-    const range: *h.t_range = h.t_slice(core, 1, h.T_LIST_items, 3, 2);
+    const range: *h.t_range = h.t_slice(core, main, 1, h.T_LIST_items, 3, 2);
     defer h.t_release_range(range);
     try expectEqual(2, range.items_len);
     try expectEqual(@as(c_uint, h.T_LIST_items), range.list);
@@ -1643,12 +1661,12 @@ test "a view model, the items of a list, a notification and the fields of a form
     try expectEqualStrings("t", std.mem.span(items[0].tags[0]));
     try expectEqualStrings("item4", std.mem.span(items[1].name));
     try expectEqual(.{ 1, 4 }, .{ items[1].has_size, items[1].size });
-    const empty: *h.t_range = h.t_slice(core, 1, h.T_LIST_items, 0, 0);
+    const empty: *h.t_range = h.t_slice(core, main, 1, h.T_LIST_items, 0, 0);
     try expectEqual(.{ 0, null }, .{ empty.items_len, empty.items });
     h.t_release_range(empty);
     h.t_release_range(null);
-    try expect(h.t_slice(core, 1, 99, 0, 1) == null);
-    try expect(h.t_slice(core, 9, h.T_LIST_items, 0, 1) == null); // stale
+    try expect(h.t_slice(core, main, 1, 99, 0, 1) == null);
+    try expect(h.t_slice(core, main, 9, h.T_LIST_items, 0, 1) == null); // stale
 
     // The data of a notification, as the struct of its kind.
     _ = h.t_notify_moved(core, &h.t_Path{ .path = "b.txt" });
@@ -1670,20 +1688,20 @@ test "a view model, the items of a list, a notification and the fields of a form
 
     // The form of the view comes with the event: what the app core holds, whether it is
     // valid, how many edits it had, and an error and a hint per field.
-    _ = h.t_send_open(core, 1, &h.t_Path{ .path = "a" });
+    _ = h.t_send_open(core, main, 1, &h.t_Path{ .path = "a" });
     try expectEqualStrings(
         "shown Detail revision=2 blocking=- params=(path=a) model={\"name\":\"a\",\"next\":{\"name\":\"b\"}} " ++
             "form=Rename valid=0 edits=0 name=- keep=0 error[0]=Required",
         try log.next(),
     );
     // An edit of one field, as the struct of the form with that field present.
-    _ = h.t_edit_Rename_name(core, 2, "c.txt");
+    _ = h.t_edit_Rename_name(core, main, 2, "c.txt");
     try expectEqualStrings(
         "shown Detail revision=2 blocking=- params=(path=a) model={\"name\":\"c.txt\"} " ++
             "form=Rename valid=1 edits=1 name=c.txt keep=0",
         try log.next(),
     );
-    _ = h.t_edit_Rename_keep(core, 2, 1);
+    _ = h.t_edit_Rename_keep(core, main, 2, 1);
     try expectEqualStrings(
         "shown Detail revision=2 blocking=- params=(path=a) model={\"keep\":true} " ++
             "form=Rename valid=1 edits=2 name=c.txt keep=1 hint[1]=It stays",
@@ -1691,13 +1709,13 @@ test "a view model, the items of a list, a notification and the fields of a form
     );
     // A refused edit is counted too, as one whose fields can't be read: a shell compares
     // what it sent for the form with `edits`. An edit of no form of the machine is of none.
-    _ = h.t_edit_Rename_keep(core, 1, 0);
+    _ = h.t_edit_Rename_keep(core, main, 1, 0);
     try expectEqualStrings("rejected edit:Rename: stale: sent for revision 1, now at 2", try log.next());
-    _ = h.t_edit(core, 2, h.T_FORM_Rename, null);
+    _ = h.t_edit(core, main, 2, h.T_FORM_Rename, null);
     try expectEqualStrings("rejected edit:Rename: unreadable: the RenameFields is NULL", try log.next());
-    _ = h.t_edit(core, 2, 99, null);
+    _ = h.t_edit(core, main, 2, 99, null);
     try expectEqualStrings("rejected edit: unreadable: the machine has no such form", try log.next());
-    _ = h.t_edit_Rename_name(core, 2, "");
+    _ = h.t_edit_Rename_name(core, main, 2, "");
     try expectEqualStrings(
         "shown Detail revision=2 blocking=- params=(path=a) model={\"name\":\"\"} " ++
             "form=Rename valid=0 edits=5 name= keep=1 error[0]=Required hint[1]=It stays",
@@ -1748,7 +1766,7 @@ test "a tagged union through the C header: a field, the items of a list and a wh
     pick.shapes_len = shapes.len;
 
     // Into the core, and out again as the payload of an effect, in its arena.
-    _ = h.t_send_pick(core, 1, &pick);
+    _ = h.t_send_pick(core, main, 1, &pick);
     try expectEqualStrings(
         "effect Fs.Pick subject=(path=here) count=1 shape=A place:4 " ++
             "shapes=The inverse(A label:x),A group[A number:7,Nothing,A speed:Slow],",
@@ -1758,7 +1776,7 @@ test "a tagged union through the C header: a field, the items of a list and a wh
     _ = h.t_resolve_Fs_Pick(core, log.request, log.step, &std.mem.zeroes(h.t_Found));
     _ = try log.next();
     // An executor gets it as its Zig value.
-    _ = h.t_send_run(core, 1, &pick);
+    _ = h.t_send_run(core, main, 1, &pick);
     _ = try log.next();
     _ = try log.next(); // its progress
     try expectEqualStrings(
@@ -1769,7 +1787,7 @@ test "a tagged union through the C header: a field, the items of a list and a wh
     );
 
     // A union as the whole result of an effect.
-    _ = h.t_send_draw(core, 1);
+    _ = h.t_send_draw(core, main, 1);
     try expectEqualStrings("effect Fs.Draw subject=NULL NULL", try log.next());
     _ = try log.next();
     _ = h.t_resolve_Fs_Draw(core, log.request, log.step, &shaped(h.T_Shape_group, .{ .group = &group }));
@@ -1785,7 +1803,7 @@ test "a tagged union through the C header: a field, the items of a list and a wh
     };
     var revision: u64 = 1;
     for (unreadable) |case| {
-        _ = h.t_send_draw(core, revision);
+        _ = h.t_send_draw(core, main, revision);
         _ = try log.next();
         _ = try log.next();
         _ = h.t_resolve_Fs_Draw(core, log.request, log.step, &case[0]);
@@ -1795,7 +1813,7 @@ test "a tagged union through the C header: a field, the items of a list and a wh
         );
         defer gpa.free(failed);
         try expectEqualStrings(failed, try log.next());
-        _ = h.t_send_close(core, revision + 1);
+        _ = h.t_send_close(core, main, revision + 1);
         _ = try log.next();
         revision += 2;
     }
@@ -1850,7 +1868,7 @@ test "a shell effect fails as Internal when the shell passed no effect callback"
     var pick: h.t_Pick = std.mem.zeroes(h.t_Pick);
     pick.has_where = 1;
     pick.where = .{ .x = 1, .has_label = 1, .label = "here" };
-    _ = h.t_send_pick(core, 1, &pick);
+    _ = h.t_send_pick(core, main, 1, &pick);
     try expectEqualStrings(
         "shown Home revision=1 blocking=Op.Pick(doing Op.Pick for here, Fs.Pick) params=NULL model=null",
         try log.next(),
@@ -1898,7 +1916,7 @@ test "a session through the C header is recorded a line at a time, with the sett
     pick.ratio = -std.math.nan(f64);
     pick.has_where = 1;
     pick.where = .{ .x = 1, .has_label = 1, .label = "there" };
-    _ = h.t_send_pick(core, 1, &pick);
+    _ = h.t_send_pick(core, main, 1, &pick);
     _ = try log.next();
     _ = try log.next();
     h.t_destroy(core);
@@ -1943,16 +1961,16 @@ test "a message before start is dropped where it is sent, and nothing arrives fo
     const core = h.t_create(&setup).?;
     // Every message function but destroy returns 0 at once before start, and queues nothing.
     const early = [_]u64{
-        h.t_send_open(core, 1, &h.t_Path{ .path = "early" }),
-        h.t_send(core, 1, 99, null),
-        h.t_edit_Rename_name(core, 1, "early"),
+        h.t_send_open(core, main, 1, &h.t_Path{ .path = "early" }),
+        h.t_send(core, main, 1, 99, null),
+        h.t_edit_Rename_name(core, main, 1, "early"),
         h.t_notify_moved(core, &h.t_Path{ .path = "early.txt" }),
         h.t_progress(core, 1, 1, 99, null),
         h.t_resolve(core, 1, 1, h.T_EFFECT_Fs_Pick, null),
         h.t_cancel(core, 1),
     };
     for (early) |number| try expectEqual(0, number);
-    try expect(h.t_slice(core, 1, h.T_LIST_items, 0, 1) == null);
+    try expect(h.t_slice(core, main, 1, h.T_LIST_items, 0, 1) == null);
 
     // The start's message is the first that has a number.
     try expectEqual(1, h.t_start(core, Log.onEvent, Log.onEffect, null, null, &log));
@@ -1978,7 +1996,8 @@ test "an event the shell keeps outlives the core, until the shell releases it" {
     // The core is gone; the event holds nothing of it. The checking allocator of the
     // tests reports an event that is never released.
     const event = keeper.kept.?;
-    try expect(h.t_shown_Home(event) != null);
-    try expectEqual(@as(u64, 1), event.shown.*.revision);
+    const kept: *const h.t_window = h.t_find_window(event, main);
+    try expect(h.t_shown_Home(kept) != null);
+    try expectEqual(@as(u64, 1), kept.revision);
     h.t_release_event(event);
 }

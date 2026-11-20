@@ -1,91 +1,21 @@
-//! The simulator with windows (ADR 0216, its step 6): on a machine of two kinds, a library and a
-//! document per window, the start restores two documents with `.openEach`, the app's actions open
-//! a document and the library, and bring the library forward at its find dialog with `.openAt`; a
-//! document's `rename` takes new params with `.reopen`, and every window closes, a close while a
-//! save or a scan runs waiting for it. An exploration reaches the points of each kind, a session
-//! has two windows of one kind and of two kinds at once and sends the app's actions to no window,
-//! and an invariant that fails names its window.
+//! The simulator with windows (ADR 0216, its steps 5 and 6), on the machine of two kinds of
+//! windows_machine.zig. An exploration reaches the points of each kind, a session has two windows
+//! of one kind and of two kinds at once and sends the app's actions to no window, an invariant
+//! that fails names its window, and a session through a host sends to every window and to the app.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const uim = @import("uim");
 const sim = uim.sim;
+const windows = @import("windows_machine.zig");
 const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
 const gpa = std.testing.allocator;
 
-pub const State = struct { leavable: bool };
-pub const Doc = enum { a, b, c };
-/// Which document a window of the kind `Doc` shows.
-pub const DocRef = struct { doc: Doc };
-/// What a save writes: one shelf, which every document is on.
-pub const Shelf = struct { shelf: u8 };
-pub const DocState = struct { dirty: bool };
-
-const holds = struct {
-    pub fn clean(dirty: bool) bool {
-        return !dirty;
-    }
-    pub fn leavable(can: bool) bool {
-        return can;
-    }
-};
-
-pub const machine: uim.Machine = .{
-    .start = .to(.@"Op.Restore"),
-    .state = State,
-    .subject = Shelf,
-    .conditions = &.{
-        .{ .name = .clean, .reads = &.{.window(.dirty)} },
-        .{ .name = .leavable, .reads = &.{.state(.leavable)} },
-    },
-    .holds = holds,
-    .windows = &.{
-        .{ .name = .Library, .start = .to(.LibraryView) },
-        .{ .name = .Doc, .params = DocRef, .state = DocState, .start = .to(.@"Op.Load") },
-    },
-    .app = &.{
-        .{ .name = .new, .do = .open(.Doc), .payload = DocRef },
-        .{ .name = .library, .do = .open(.Library) },
-        .{ .name = .find, .do = .openAt(.Library, .to(.FindDialog)) },
-        .{ .name = .quit, .do = .quit },
-    },
-    .global = &.{.{ .name = .close, .do = .close }},
-    .views = &.{
-        .{ .name = .LibraryView, .kind = .main, .global = true, .actions = &.{
-            .{ .name = .scan, .do = .to(.@"Op.Scan") },
-            .{ .name = .open, .do = .open(.Doc), .payload = DocRef },
-        } },
-        .{ .name = .DocView, .kind = .main, .global = true, .actions = &.{
-            .{ .name = .save, .do = .to(.@"Op.Save") },
-            .{ .name = .keep, .do = .to(.@"Op.Keep") },
-            .{ .name = .rename, .do = .reopen(.Doc), .payload = DocRef },
-            .{ .name = .share, .do = .to(.Shared), .when = .clean },
-            .{ .name = .trap, .do = .to(.Stuck) },
-        } },
-        .{ .name = .FindDialog, .kind = .dialog, .actions = &.{.{ .name = .done, .do = .back }} },
-        .{ .name = .Shared, .kind = .dialog, .actions = &.{.{ .name = .done, .do = .back }} },
-        .{ .name = .Stuck, .kind = .dialog, .actions = &.{.{ .name = .done, .do = .back, .when = .leavable }} },
-    },
-    .operations = &.{
-        .{ .name = .@"Op.Restore", .then = .openEach(.Doc), .effects = &.{.Read} },
-        .{ .name = .@"Op.Load", .then = .to(.DocView), .params = DocRef, .effects = &.{.Read} },
-        .{ .name = .@"Op.Scan", .then = .stay, .cancellable = true, .effects = &.{.Read} },
-        .{ .name = .@"Op.Save", .then = .stay, .params = DocRef, .subject = true, .effects = &.{.Write} },
-        .{
-            .name = .@"Op.Keep",
-            .then = .stay,
-            .mode = .concurrent,
-            .params = DocRef,
-            .subject = true,
-            .effects = &.{.Write},
-        },
-    },
-    .effects = &.{ .{ .name = .Read }, .{ .name = .Write } },
-    .errors = &.{.{ .name = .any, .do = .stay }},
-};
-
-pub const M = uim.Compiled(machine);
+const State = windows.State;
+const Doc = windows.Doc;
+const DocRef = windows.DocRef;
+const M = windows.M;
 const S = sim.Simulation(M);
 const Rt = S.Rt;
 
@@ -267,6 +197,18 @@ test "a session sends to each window and to the app, and runs the same course tw
         else => {},
     };
     try expect(named);
+}
+
+test "a session through a host sends to each window and to the app, every invariant holding" {
+    var seen: Core.Seen = .{};
+    const mk: Core.Make = .{ .seen = &seen };
+    for (0..12) |seed| if (try S.simulateHosted(gpa, std.testing.io, &mk, seed, 150)) |v| {
+        defer v.deinit();
+        std.debug.print("{f}\n", .{v});
+        return error.TestUnexpectedViolation;
+    };
+    // The world's check saw what the events of the host held: windows of one kind and of two at once.
+    try expect(seen.two_docs and seen.two_kinds);
 }
 
 test "an invariant that fails names its window, and a shorter session still fails it" {

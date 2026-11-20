@@ -51,7 +51,7 @@ The API of each part is described at the top of its file and on its declarations
   their run, the windows of a machine, each of a kind it names, with its own stack, error, form
   and slot of calls, opened, brought to the front, reopened and closed by the targets of the
   windows, the app's actions and calls in no window, and the event of the one window of a
-  machine that names none, which the host and the C ABI hand on (`One`), and
+  machine that names none, which a test that drives it reads (`One`), and
   `App.of(&impl)` for the hooks of an app core, each handed the window it is about, each called with the types of the operation,
   view, list or form it is for, the hooks that only read on a `*const` app core, and what
   `validate` says of a form (`Checked(form)`), whose fields are each valid, quiet or in error
@@ -64,22 +64,27 @@ The API of each part is described at the top of its file and on its declarations
 - `src/typed.zig`: Copying, comparing, hashing and picking values of a machine's types
 - `src/form_store.zig`: `FormStore(M)`, the values of a machine's forms as an app core holds
   them, each form opened with the params of its view
-- `src/host.zig`: `Host(M)`, the core thread, which numbers each message as it queues it and
-  hands each event with the message it answers (`Answers`), with `Executor`s, each written on the types of one
+- `src/host.zig`: `Host(M)`, the core thread, which numbers each message as it queues it,
+  a message of the user's naming the window it was sent in, and
+  hands each event, with every window, with the message it answers (`Answers`), with
+  `Executor`s, each written on the types of one
   effect and routed by effect, jobs, each with the step of its call, a job for tests, runners of
   the runs of sources, each on a
   thread of its own from on to off and routed by source, and `every`, the library's runner of an
   interval (`uim.Every`), at once if its request says so, which is where an app core gets the
   time: a kind it posts that carries a `uim.Instant` carries the time of the clock of the
   host's `Io` as it posts
-- `src/abi.zig`: `Abi(Project)` and `exportAll`, the C ABI of a core, which records the
+- `src/abi.zig`: `Abi(Project)` and `exportAll`, the C ABI of a core, whose shown event holds
+  every window (`Window`) with the app's actions and error, whose messages name the window they
+  are for by its id, 0 for the app, which records the
   session's message log when the shell asks and hands it each line as its message is done,
   and hands the shell the runs of the sources without a route, for which it posts by the
   run's id
 - `src/cabi.zig`: The C struct of a type, a tagged union's among them, and the copies between
   the two
 - `src/header.zig`, `src/gen_main.zig`: `uim-gen`, which writes the C header of a machine's ABI,
-  with its typed inline functions, which read a view model of a shown event by its view or its
+  with its typed inline functions, which find a window of a shown event by its id and the call
+  it waits for, read the params of a window, and a view model of a window by its view or its
   type wherever the view is in the stack, or of one open view, its texts as string constants, the text of each case of
   an enum or a union that has one, the label of each field of a form that has them, and an id
   for each reason of each condition
@@ -114,7 +119,8 @@ The API of each part is described at the top of its file and on its declarations
   names followed across files; and from the types, what the public declarations of a layer
   hold, take and return
 - `test/`: The tests of each part, on machines written in Zig beside them; `test/header/` has a
-  shell in C and one in C++ that the tests compile on a header with every warning an error
+  shell in C and one in C++ on the header of a machine that names no windows, and one of each on
+  that of a machine of two kinds of windows, which the tests compile with every warning an error
 - `bench/`: `shown_bench.zig`, what a `Shown` event costs per message when the main view's model
   holds a long list, alone and under a menu: the hooks, the runtime around them, the C ABI's
   conversion and a log's check

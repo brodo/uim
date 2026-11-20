@@ -1728,14 +1728,15 @@ test "the host, the C ABI and the simulator run a machine with nothing but views
     var seen: Seen = .{ .io = std.testing.io };
     const core = C.create(null).?;
     try std.testing.expectEqual(1, C.start(core, Seen.onEvent, null, null, null, &seen));
-    _ = C.send(core, 1, @backingInt(rt_bare.Action.open), null);
-    _ = C.send(core, 2, @backingInt(rt_bare.Action.close), null);
-    _ = C.edit(core, 3, 0, null); // it has no form, no notification and no list: each id is out of range
+    const main = uim.runtime.main_window;
+    _ = C.send(core, main, 1, @backingInt(rt_bare.Action.open), null);
+    _ = C.send(core, main, 2, @backingInt(rt_bare.Action.close), null);
+    _ = C.edit(core, main, 3, 0, null); // it has no form, no notification and no list: each id is out of range
     _ = C.notify(core, 0, null);
     // Nor an effect: a resolve is dropped where it is sent, and has no number.
     try std.testing.expectEqual(0, C.resolve(core, 1, 1, 0, null));
-    try std.testing.expectEqual(null, C.slice(core, 3, 0, 0, 1));
-    try std.testing.expectEqual(6, C.send(core, 3, @backingInt(rt_bare.Action.quit), null));
+    try std.testing.expectEqual(null, C.slice(core, main, 3, 0, 0, 1));
+    try std.testing.expectEqual(6, C.send(core, main, 3, @backingInt(rt_bare.Action.quit), null));
     try seen.finished.waitTimeout(seen.io, .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } });
     C.destroy(core);
     try std.testing.expectEqual(3, seen.shown.load(.monotonic));

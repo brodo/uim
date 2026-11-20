@@ -2,23 +2,39 @@
  * error, so the header stays usable from C. */
 #include "typed.h"
 
+/* The window of the shell, as the event lists it: the machine names no windows, so its one
+ * window is the first. */
+static const t_window *window_of(const t_event *event) {
+    return event->shown && event->shown->windows_len != 0 ? &event->shown->windows[0] : NULL;
+}
+
 static void on_event(void *ctx, const t_event *event) {
     t_core *core = (t_core *)ctx;
-    const t_Model *home = t_shown_Home(event);
-    const t_RenameFields *rename = t_form_Rename(event);
-    if (home && event->shown->form == NULL) t_send_plain(core, event->shown->revision);
-    if (rename && rename->has_name) t_edit_Rename_name(core, event->shown->revision, rename->name);
-    if (event->shown && t_Rename_error(event->shown->form, T_Rename_name))
-        t_edit_Rename_keep(core, event->shown->revision, 1);
-    (void)t_Rename_hint(event->shown ? event->shown->form : NULL, T_Rename_keep);
+    const t_window *window = window_of(event);
+    const t_Model *home = t_shown_Home(window);
+    const t_RenameFields *rename = t_form_Rename(window);
+    if (home && window->form == NULL) t_send_plain(core, window->id, window->revision);
+    if (rename && rename->has_name) t_edit_Rename_name(core, window->id, window->revision, rename->name);
+    if (window && t_Rename_error(window->form, T_Rename_name))
+        t_edit_Rename_keep(core, window->id, window->revision, 1);
+    (void)t_Rename_hint(window ? window->form : NULL, T_Rename_keep);
     /* The label of a field: a constant of the form, NULL for a value that is no field. */
     if (rename) (void)t_Rename_label(T_Rename_name)[0];
-    (void)t_view_name(t_top(event) ? t_top(event)->view_id : T_VIEW_Home);
-    /* Each open view from its entry, the bottom one first: by its view, and by the type of its model. */
+    (void)t_view_name(t_top(window) ? t_top(window)->view_id : T_VIEW_Home);
+    /* The window by its id, and its kind, named for a log. */
+    if (window && t_find_window(event, window->id) == window) (void)t_window_kind_name(window->kind);
+    if (window && window->kind == T_WINDOW_main && window->closing == 0) (void)window->front;
+    /* The app's actions, offered with no window, and the app's error that no window shows. */
     if (event->shown) {
         size_t i;
-        for (i = 0; i < event->shown->stack_len; i++) {
-            const t_open_view *open = &event->shown->stack[i];
+        for (i = 0; i < event->shown->app_actions_len; i++) (void)t_action_name(event->shown->app_actions[i]);
+        if (event->shown->error) (void)t_error_name(event->shown->error->error_id);
+    }
+    /* Each open view from its entry, the bottom one first: by its view, and by the type of its model. */
+    if (window) {
+        size_t i;
+        for (i = 0; i < window->stack_len; i++) {
+            const t_open_view *open = &window->stack[i];
             const t_Model *model = t_model_as_Model(open);
             const t_Path *path = t_view_params_Detail(open);
             if (t_model_Home(open) && model && model->has_last) (void)model->last[0];
@@ -28,21 +44,24 @@ static void on_event(void *ctx, const t_event *event) {
     }
     /* An action withheld for a reason: its words are the help of its disabled control; the id of the
      * reason is compared with nothing, and named for a log. */
-    if (event->shown) {
+    if (window) {
         size_t i;
-        for (i = 0; i < event->shown->withheld_len; i++) {
-            const t_withheld *withheld = &event->shown->withheld[i];
+        for (i = 0; i < window->withheld_len; i++) {
+            const t_withheld *withheld = &window->withheld[i];
             if (withheld->action_id == T_ACTION_count) (void)withheld->why[0];
             (void)t_reason_name(withheld->reason_id);
         }
     }
     (void)t_reason_name(T_REASON_canCopy_locked);
-    if (t_find_view(event, T_VIEW_Detail)) (void)t_params_Detail(event);
-    if (t_blocking(event)) (void)t_op_name(t_blocking(event)->op);
+    if (t_find_view(window, T_VIEW_Detail)) (void)t_params_Detail(window);
+    /* The blocking request of the window, by its id; 0 is the app's. */
+    if (window && t_blocking(event, window->id)) (void)t_op_name(t_blocking(event, window->id)->op);
+    if (t_blocking(event, 0)) (void)t_blocking(event, 0)->window;
     /* The effect the call waits for, if it has begun. */
-    if (t_blocking(event) && t_blocking(event)->has_effect) (void)t_effect_name(t_blocking(event)->effect);
+    if (window && t_blocking(event, window->id) && t_blocking(event, window->id)->has_effect)
+        (void)t_effect_name(t_blocking(event, window->id)->effect);
     /* What the blocking request is doing, in the app's words: a text, never NULL. */
-    if (t_blocking(event)) (void)t_blocking(event)->doing[0];
+    if (window && t_blocking(event, window->id)) (void)t_blocking(event, window->id)->doing[0];
     /* The progress of a call, as the struct of its effect's progress type: NULL for another effect. */
     if (event->shown) {
         size_t i;
@@ -56,15 +75,15 @@ static void on_event(void *ctx, const t_event *event) {
     }
     /* The progress of the blocking request by its type, whichever effect reports it: NULL for another type. */
     {
-        const t_Gauge *gauge = t_progress_as_Gauge(t_blocking(event));
-        const t_Speed *speed = t_progress_as_Speed(t_blocking(event));
+        const t_Gauge *gauge = t_progress_as_Gauge(t_blocking(event, window ? window->id : 0));
+        const t_Speed *speed = t_progress_as_Speed(t_blocking(event, window ? window->id : 0));
         if (gauge) (void)gauge->done;
         if (speed) (void)t_Speed_text(*speed);
     }
     /* The view model by its type, whichever view it is: NULL for a view with another type. */
     {
-        const t_Model *model = t_shown_as_Model(event);
-        const t_Tally *tally = t_shown_as_Tally(event);
+        const t_Model *model = t_shown_as_Model(window);
+        const t_Tally *tally = t_shown_as_Tally(window);
         if (model && model->has_last) (void)model->last[0];
         if (tally) (void)tally->count;
     }
@@ -82,6 +101,8 @@ static void on_effect(void *ctx, const t_effect *effect) {
     t_core *core = (t_core *)ctx;
     const t_Pick *pick = t_effect_Fs_Pick(effect);
     const t_Path *subject = t_effect_subject(effect);
+    /* The window the call was made in, 0 for none. */
+    (void)effect->window;
     /* A union: the field of the case its tag names, which is not NULL, and the text of the case. */
     if (pick && pick->has_shape) {
         switch (pick->shape.tag) {
@@ -130,6 +151,8 @@ static void on_run(void *ctx, const t_run *run) {
     if (run->on && folder) t_post_changed(core, run->run_id, folder);
     if (run->on && every && every->milliseconds != 0) t_post_task_Refresh(core, run->run_id);
     if (!run->on) (void)t_source_name(run->source_id);
+    /* The window it is on in, 0 for a source of the app. */
+    (void)run->window;
     if (folder && folder->path[0] == '\0') t_end_run(core, run->run_id, NULL);
     t_release_run(run);
 }
@@ -142,17 +165,19 @@ int shell_main(void) {
     int64_t count = 3;
     t_Shape drawn = {0};
     t_range *range;
+    /* The id of the window an event listed, which a message to it names. */
+    t_window_id window = 1;
     /* Recording is turned on before the session starts. */
     t_record(core, on_line, NULL);
     /* The callbacks come after the core, so their context can be the core. */
     t_start(core, on_event, on_effect, on_effect_stop, on_run, core);
-    t_send_open(core, 1, &path);
+    t_send_open(core, window, 1, &path);
     t_notify_moved(core, &path);
     /* A shell that passes a union sets the tag and the pointer of its case. */
     drawn.tag = T_Shape_count;
     drawn.count = &count;
     t_notify_drawn(core, &drawn);
-    range = t_slice(core, 1, T_LIST_items, 0, 10);
+    range = t_slice(core, window, 1, T_LIST_items, 0, 10);
     if (t_items_items(range)) (void)t_items_items(range)[0].name;
     t_release_range(range);
     (void)pick_text;

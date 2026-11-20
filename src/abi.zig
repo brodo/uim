@@ -4,8 +4,13 @@
 //! event is a C struct. A shell posts for a run of a source of its own by the
 //! run's id.
 //!
-//! Every value that crosses has a type in the machine: the params and the
-//! view model of a view, the items of its lists, the payload of an action,
+//! A shown event holds every open window, each with its id, its kind, its
+//! params and its views; a message of the user's names the window it was
+//! sent in by its id, 0 for the app, and so do a call in flight, a shell
+//! effect and a run, 0 for none.
+//!
+//! Every value that crosses has a type in the machine: the params of a kind
+//! of window, the params and the view model of a view, the items of its lists, the payload of an action,
 //! the payload of an effect (the effect's `request`), the subject of its call,
 //! its result and the data of its latest progress report, the data of an
 //! error whose name `error_data` declares, the data of a notification, the
@@ -13,14 +18,14 @@
 //! `create`.
 //! Each crosses as a `Shaped`: a pointer to the C struct of its type (a
 //! tagged union's among them), to the `uint32_t` of an enum, or null where
-//! the machine names no type. Which one is fixed per view, list, action, effect, error name,
-//! notification kind, form and source, and for the subject and the settings per
+//! the machine names no type. Which one is fixed per kind of window, view, list, action, effect,
+//! error name, notification kind, form and source, and for the subject and the settings per
 //! machine, which an operation has or has not; the
 //! header `uim-gen` writes says it, and its typed functions read and pass
 //! each as its struct. A function names each of those by its id, a constant
-//! of that header whose C enum is the kind's: the index of a view, an
-//! operation, an effect, an action, a form, a notification kind, a list, a
-//! task or a source in the machine. An id out of range refuses the message. Events carry ids too; the
+//! of that header whose C enum is the kind's: the index of a kind of window,
+//! a view, an operation, an effect, an action, a form, a notification kind,
+//! a list, a task or a source in the machine. An id out of range refuses the message. Events carry ids too; the
 //! header has a function that names each id, for logging. cabi.zig copies
 //! a value between its Zig type and its C struct, once in each direction, and
 //! checks what comes in.
@@ -179,29 +184,77 @@ pub const OpenView = extern struct {
     view_model: Shaped,
 };
 
-/// A view opened or closed, was shown again, or the data of an open view
-/// changed. The shell renders each open view of `stack` from its entry and
-/// enables exactly `actions`, and passes `revision` back with `send`, `edit`
-/// and `slice`.
-pub const Shown = extern struct {
-    revision: u64,
-    /// The open views, the bottom one first and the top one last; never
-    /// empty.
+/// An open window of a shown event: its id, which the messages to it name,
+/// its kind and its params, and what it shows. The shell renders each open
+/// view of `stack` from its entry, enables exactly `actions`, and passes
+/// `revision` back with `send`, `edit` and `slice` to the window.
+pub const Window = extern struct {
+    /// Given by the core as the window opens, and never given again; never 0.
+    id: u64,
+    /// The index of the window's kind in the machine. It says what
+    /// `params` points to.
+    kind: u32,
+    params: Shaped,
+    /// The open views, the bottom one first and the top one last; empty
+    /// while a blocking call of the window's own runs before its first view.
     stack: [*]const OpenView,
     stack_len: usize,
     /// The error that led to the top view, or null.
     @"error": ?*const ErrorInfo,
     /// The form of the top view, or null if it has none.
     form: ?*const Form,
-    /// The ids of the actions that are available.
+    /// The ids of the actions that are available in the window: those of
+    /// its top view, its global ones and the app's; with no view open, the
+    /// action that closes and the app's.
     actions: [*]const u32,
     actions_len: usize,
     /// The actions of the top view withheld for a reason of their
     /// condition, each with the reason in the app's words.
     withheld: [*]const Withheld,
     withheld_len: usize,
-    /// The calls in flight. The one whose mode is blocking, if any, is
-    /// the one the machine waits for.
+    revision: u64,
+    /// How many windows the app opened or brought to the front up to this
+    /// one's last time: a shell brings forward, in the order of their
+    /// numbers, the windows whose number grew since it drew them.
+    front: u64,
+    /// 1 while a close waits for the calls of the window to end: it offers
+    /// no action, and leaves the event once the last ends.
+    closing: u8,
+
+    /// The top view: the last entry of `stack`, null while none is open.
+    pub fn top(window: *const Window) ?*const OpenView {
+        if (window.stack_len == 0) return null;
+        return &window.stack[window.stack_len - 1];
+    }
+
+    /// The entry of the view `view_id`, wherever it is in the stack: the
+    /// one nearest the top if it is open more than once.
+    pub fn find(window: *const Window, view_id: u32) ?*const OpenView {
+        var i = window.stack_len;
+        while (i > 0) {
+            i -= 1;
+            if (window.stack[i].view_id == view_id) return &window.stack[i];
+        }
+        return null;
+    }
+};
+
+/// A window opened, closed or came to the front, a view opened or closed,
+/// was shown again, or the data of an open view changed: every open window,
+/// in the order they opened, none at all a normal state. A shell draws every
+/// window from it, makes those it doesn't have and closes those it has that
+/// it doesn't list.
+pub const Shown = extern struct {
+    windows: [*]const Window,
+    windows_len: usize,
+    /// The ids of the app's actions that are available with no window.
+    app_actions: [*]const u32,
+    app_actions_len: usize,
+    /// The app's error that no window shows, or null: that of a call made
+    /// in no window whose error route went on to no window.
+    @"error": ?*const ErrorInfo,
+    /// The calls in flight, each with its window. The one of a window whose
+    /// mode is blocking, if any, is the one the window waits for.
     running: [*]const Running,
     running_len: usize,
     /// 1 while a quit waits for the calls of `running` to end: no action is
@@ -209,25 +262,15 @@ pub const Shown = extern struct {
     /// last. A shell draws it as a blocking call, with nothing to cancel.
     quitting: u8,
 
-    /// The top view: the last entry of `stack`.
-    pub fn top(shown: *const Shown) *const OpenView {
-        return &shown.stack[shown.stack_len - 1];
-    }
-
-    /// The entry of the view `view_id`, wherever it is in the stack: the
-    /// one nearest the top if it is open more than once.
-    pub fn find(shown: *const Shown, view_id: u32) ?*const OpenView {
-        var i = shown.stack_len;
-        while (i > 0) {
-            i -= 1;
-            if (shown.stack[i].view_id == view_id) return &shown.stack[i];
-        }
+    /// The open window `id`, if it is open.
+    pub fn window(shown: *const Shown, id: u64) ?*const Window {
+        for (shown.windows[0..shown.windows_len]) |*w| if (w.id == id) return w;
         return null;
     }
 
-    /// The blocking call the machine waits for, if any.
-    pub fn blocking(shown: *const Shown) ?*const Running {
-        for (shown.running[0..shown.running_len]) |*r| if (r.mode == .blocking) return r;
+    /// The blocking call the window `id` waits for, or the app for 0, if any.
+    pub fn blocking(shown: *const Shown, id: u64) ?*const Running {
+        for (shown.running[0..shown.running_len]) |*r| if (r.mode == .blocking and r.window == id) return r;
         return null;
     }
 };
@@ -263,9 +306,11 @@ pub const Form = extern struct {
 /// A shell effect to run, the step `step` of the call `request_id`, 1 for
 /// the first effect the call asks for: its outcome and its progress name
 /// both. `effect_id` is the id of the effect, which says what `payload`
-/// points to; `subject` is what the call acts on.
+/// points to; `subject` is what the call acts on, and `window` the window
+/// the call was made in, 0 for none.
 pub const Effect = extern struct {
     request_id: u64,
+    window: u64,
     step: u32,
     effect_id: u32,
     payload: Shaped,
@@ -274,9 +319,11 @@ pub const Effect = extern struct {
 
 /// A run of a source of the shell's, turned on or off. `source_id` is the id
 /// of the source, which says what `request` points to: the source's type of
-/// request. A message of the run names `run_id`.
+/// request. A message of the run names `run_id`. `window` is the window it
+/// is on in, 0 for a source of the app.
 pub const Run = extern struct {
     run_id: u64,
+    window: u64,
     source_id: u32,
     /// 1 if the run was turned on, 0 if it was turned off.
     on: u8,
@@ -292,6 +339,8 @@ pub const ErrorInfo = extern struct {
 /// A call in flight. `id` is what `cancel` takes.
 pub const Running = extern struct {
     id: u64,
+    /// The window it was made in, 0 for a call made in no window.
+    window: u64,
     /// The id of its operation.
     op: u32,
     /// Whether it belongs to a background task: `task` is the task's id.
@@ -412,20 +461,19 @@ const EventParts = struct {
     shown: Shown,
     rejected: Rejected,
     failed: Failed,
+    /// The app's error, which no window shows.
     error_info: ErrorInfo,
-    form: Form,
 };
 
 const OwnedEvent = Owned(EventParts);
 
-/// The `Event` of an event of the one window of a machine of one kind
-/// (`Runtime(M).One`) that answers the message `answers`, in an allocation
-/// of its own in `gpa`, which `releaseEvent` frees. `event` is not
-/// `waiting`, which the host doesn't pass on.
+/// The `Event` of the runtime's event `event` that answers the message
+/// `answers`, in an allocation of its own in `gpa`, which `releaseEvent`
+/// frees.
 pub fn writeEvent(
     comptime M: type,
     gpa: Allocator,
-    event: rt_mod.Runtime(M).One.Event,
+    event: rt_mod.Runtime(M).Event,
     answers: host_mod.Host(M).Answers,
 ) Allocator.Error!*const Event {
     const owned = try OwnedEvent.create(gpa);
@@ -444,32 +492,14 @@ pub fn writeEvent(
     };
     switch (event) {
         .shown => |shown| {
-            const stack = try a.alloc(OpenView, shown.stack.len);
-            for (stack, shown.stack) |*out, open| out.* = .{
-                .view_id = @backingInt(open.view),
-                .kind = switch (open.kind) {
-                    .main => .main,
-                    .dialog => .dialog,
-                    .foldout => .foldout,
-                    .popover => .popover,
-                    .menu => .menu,
-                },
-                .params = try cabi.writeCase(a, open.params),
-                .view_model = try cabi.writeCase(a, open.view_model),
-            };
-            const actions = try a.alloc(u32, shown.actions.len);
-            for (actions, shown.actions) |*id, action| id.* = @backingInt(action);
-            const withheld = try a.alloc(Withheld, shown.withheld.len);
-            for (withheld, shown.withheld) |*out, w| out.* = .{
-                .action_id = @backingInt(w.action),
-                .reason_id = M.reasonId(w.reason),
-                .why = try text(a, w.why),
-            };
+            const windows = try a.alloc(Window, shown.windows.len);
+            for (windows, shown.windows) |*out, *w| out.* = try writeWindow(M, a, w);
             const running = try a.alloc(Running, shown.running.len);
             for (running, shown.running) |*out, r| {
                 const progress = try writeProgress(M, a, r.progress);
                 out.* = .{
                     .id = r.id,
+                    .window = r.window orelse 0,
                     .op = @backingInt(r.op),
                     .has_task = @intFromBool(r.task != null),
                     .task = if (r.task) |task| @backingInt(task) else 0,
@@ -489,17 +519,13 @@ pub fn writeEvent(
             }
             if (shown.@"error") |e|
                 b.error_info = .{ .error_id = @backingInt(e.name), .cause = try text(a, e.cause) };
-            if (shown.form) |*f| b.form = try writeForm(M, a, f);
+            const app_actions = try writeActions(a, shown.app_actions);
             b.shown = .{
-                .revision = shown.revision,
-                .stack = stack.ptr,
-                .stack_len = stack.len,
+                .windows = windows.ptr,
+                .windows_len = windows.len,
+                .app_actions = app_actions.ptr,
+                .app_actions_len = app_actions.len,
                 .@"error" = if (shown.@"error" != null) &b.error_info else null,
-                .form = if (shown.form != null) &b.form else null,
-                .actions = actions.ptr,
-                .actions_len = shown.actions.len,
-                .withheld = withheld.ptr,
-                .withheld_len = withheld.len,
                 .running = running.ptr,
                 .running_len = running.len,
                 .quitting = @intFromBool(shown.quitting),
@@ -515,9 +541,65 @@ pub fn writeEvent(
             b.failed = .{ .reason = failed.reason, .cause = try text(a, failed.cause) };
             b.event = .{ .type = .failed, .answers = answered, .failed = &b.failed };
         },
-        .waiting => unreachable,
     }
     return &b.event;
+}
+
+/// The C struct of the open window `w` of a `shown` event, in `a`.
+fn writeWindow(comptime M: type, a: Allocator, w: *const rt_mod.Runtime(M).OpenWindow) Allocator.Error!Window {
+    const stack = try a.alloc(OpenView, w.stack.len);
+    for (stack, w.stack) |*out, open| out.* = .{
+        .view_id = @backingInt(open.view),
+        .kind = switch (open.kind) {
+            .main => .main,
+            .dialog => .dialog,
+            .foldout => .foldout,
+            .popover => .popover,
+            .menu => .menu,
+        },
+        .params = try cabi.writeCase(a, open.params),
+        .view_model = try cabi.writeCase(a, open.view_model),
+    };
+    const actions = try writeActions(a, w.actions);
+    const withheld = try a.alloc(Withheld, w.withheld.len);
+    for (withheld, w.withheld) |*out, held| out.* = .{
+        .action_id = @backingInt(held.action),
+        .reason_id = M.reasonId(held.reason),
+        .why = try text(a, held.why),
+    };
+    const error_info: ?*const ErrorInfo = if (w.@"error") |e| blk: {
+        const info = try a.create(ErrorInfo);
+        info.* = .{ .error_id = @backingInt(e.name), .cause = try text(a, e.cause) };
+        break :blk info;
+    } else null;
+    const form: ?*const Form = if (w.form) |*f| blk: {
+        const out = try a.create(Form);
+        out.* = try writeForm(M, a, f);
+        break :blk out;
+    } else null;
+    return .{
+        .id = w.id,
+        .kind = @backingInt(w.kind),
+        .params = try cabi.writeCase(a, w.params),
+        .stack = stack.ptr,
+        .stack_len = stack.len,
+        .@"error" = error_info,
+        .form = form,
+        .actions = actions.ptr,
+        .actions_len = actions.len,
+        .withheld = withheld.ptr,
+        .withheld_len = withheld.len,
+        .revision = w.revision,
+        .front = w.front,
+        .closing = @intFromBool(w.closing),
+    };
+}
+
+/// The ids of `actions`, in `a`.
+fn writeActions(a: Allocator, actions: anytype) Allocator.Error![]const u32 {
+    const out = try a.alloc(u32, actions.len);
+    for (out, actions) |*id, action| id.* = @backingInt(action);
+    return out;
 }
 
 /// What `message` was about, as `Answers.id` holds it: null for a `start`,
@@ -784,18 +866,22 @@ pub fn Abi(comptime Project: type) type {
             return error.Invalid;
         }
 
-        /// `revision` is that of the `shown` event the user acted on, and
-        /// `action` is the id of the action, which says what `payload` points
-        /// to: the one payload type of the action.
-        pub fn send(core: *Core, revision: u64, action: u32, payload: Shaped) callconv(.c) u64 {
+        /// `window` is the id of the window the action was sent in, 0 for an
+        /// action of the app sent with no window; `revision` is that of the
+        /// window in the `shown` event the user acted on, which an action of
+        /// the app is not checked against; and `action` is the id of the
+        /// action, which says what `payload` points to: the one payload type
+        /// of the action.
+        pub fn send(core: *Core, window: u64, revision: u64, action: u32, payload: Shaped) callconv(.c) u64 {
             if (!core.started.load(.acquire)) return 0;
             const known: ?M.Action = if (action < count(M.Action)) @fromBackingInt(@intCast(action)) else null;
-            return queue(core, .{ .send = known }, sendBody, .{ revision, action, payload });
+            return queue(core, .{ .send = known }, sendBody, .{ window, revision, action, payload });
         }
 
         fn sendBody(
             a: Allocator,
             why: *[]const u8,
+            window: u64,
             revision: u64,
             action_id: u32,
             payload: Shaped,
@@ -803,6 +889,7 @@ pub fn Abi(comptime Project: type) type {
             if (action_id >= count(M.Action)) return invalid(why, "the machine has no such action");
             const action: M.Action = @fromBackingInt(@intCast(action_id));
             return .{ .send = .{
+                .window = if (window == 0) null else window,
                 .action = action,
                 .payload = try readPayload(a, why, action, payload),
                 .revision = revision,
@@ -823,23 +910,29 @@ pub fn Abi(comptime Project: type) type {
             }
         }
 
-        /// `form` is the id of the form. It says what `fields` points to.
-        pub fn edit(core: *Core, revision: u64, form: u32, fields: Shaped) callconv(.c) u64 {
+        /// An edit of the form of the window `window`. `form` is the id of
+        /// the form. It says what `fields` points to.
+        pub fn edit(core: *Core, window: u64, revision: u64, form: u32, fields: Shaped) callconv(.c) u64 {
             if (!core.started.load(.acquire)) return 0;
             const known: ?M.Form = if (form < count(M.Form)) @fromBackingInt(@intCast(form)) else null;
-            return queue(core, .{ .edit = known }, editBody, .{ revision, form, fields });
+            return queue(core, .{ .edit = known }, editBody, .{ window, revision, form, fields });
         }
 
         fn editBody(
             a: Allocator,
             why: *[]const u8,
+            window: u64,
             revision: u64,
             form_id: u32,
             fields: Shaped,
         ) cabi.ReadError!H.Message.Body {
             if (form_id >= count(M.Form)) return invalid(why, "the machine has no such form");
             const form: M.Form = @fromBackingInt(@intCast(form_id));
-            return .{ .edit = .{ .fields = try cabi.readCase(M.Fields, a, form, fields, why), .revision = revision } };
+            return .{ .edit = .{
+                .window = window,
+                .fields = try cabi.readCase(M.Fields, a, form, fields, why),
+                .revision = revision,
+            } };
         }
 
         /// The outcome of the shell effect at `step` of the call
@@ -1037,16 +1130,17 @@ pub fn Abi(comptime Project: type) type {
 
         // ---- queries: answered by the core thread; not from inside a callback ----
 
-        /// A range of a long list, the caller's until it calls
-        /// `release_range`. `list` is the id of the list. It says what the
-        /// items are; the list is that of the open view nearest the top that
-        /// has it. Null if the revision is stale, no open view has such a
-        /// list, it is called from inside a callback or before `start`.
-        pub fn slice(core: *Core, revision: u64, list: u32, offset: u32, limit: u32) callconv(.c) ?*Range {
+        /// A range of a long list of the window `window`, the caller's until
+        /// it calls `release_range`. `list` is the id of the list. It says
+        /// what the items are; the list is that of the open view of the
+        /// window nearest its top that has it. Null if the window is not
+        /// open, the revision is stale, no open view of the window has such
+        /// a list, it is called from inside a callback or before `start`.
+        pub fn slice(core: *Core, window: u64, revision: u64, list: u32, offset: u32, limit: u32) callconv(.c) ?*Range {
             if (!core.started.load(.acquire)) return null;
             if (list >= count(M.List)) return null;
             const which: M.List = @fromBackingInt(@intCast(list));
-            return trySlice(core, revision, which, offset, limit) catch |e| switch (e) {
+            return trySlice(core, window, revision, which, offset, limit) catch |e| switch (e) {
                 error.OutOfMemory => oom(),
                 error.WouldDeadlock => return null,
             };
@@ -1054,6 +1148,7 @@ pub fn Abi(comptime Project: type) type {
 
         fn trySlice(
             core: *Core,
+            window: u64,
             revision: u64,
             list: M.List,
             offset: u32,
@@ -1062,7 +1157,7 @@ pub fn Abi(comptime Project: type) type {
             const owned = try OwnedRange.create(core.gpa);
             errdefer OwnedRange.release(&owned.value);
             const a = owned.allocator();
-            const range = try core.host.slice(a, list, offset, limit, revision) orelse {
+            const range = try core.host.slice(a, window, list, offset, limit, revision) orelse {
                 OwnedRange.release(&owned.value);
                 return null;
             };
@@ -1124,7 +1219,7 @@ pub fn Abi(comptime Project: type) type {
 
         // ---- callbacks, on the core thread ----
 
-        fn onEvent(ctx: ?*anyopaque, event: Rt.One.Event, answers: H.Answers) void {
+        fn onEvent(ctx: ?*anyopaque, event: Rt.Event, answers: H.Answers) void {
             const core: *Core = @ptrCast(@alignCast(ctx.?));
             if (!core.started.load(.acquire)) return;
             const cb = core.callbacks;
@@ -1172,6 +1267,7 @@ pub fn Abi(comptime Project: type) type {
             };
             owned.value = .{
                 .run_id = r.id,
+                .window = r.window orelse 0,
                 .source_id = @backingInt(r.source),
                 .on = @intFromBool(switched == .on),
                 .request = try cabi.writeCase(owned.allocator(), r.request),
@@ -1187,6 +1283,7 @@ pub fn Abi(comptime Project: type) type {
             const effect = request.effect.?;
             owned.value = .{
                 .request_id = request.call.id,
+                .window = if (request.call.window) |w| w.id else 0,
                 .step = request.step,
                 .effect_id = @backingInt(std.meta.activeTag(effect)),
                 .payload = try cabi.writeCase(a, effect),

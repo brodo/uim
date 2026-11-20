@@ -1,8 +1,10 @@
 //! The host: drives a `Runtime(M)` from one core thread. Messages from any
 //! thread are queued in a mailbox and handled in arrival order, each with
 //! the number the mailbox gave it, which the function that queued it
-//! returns. Events are pushed to a callback on the core thread, each with
-//! the message it answers (`Answers`); each effect a call asks for goes
+//! returns. A message of the user's names the window it was sent in by its
+//! id, or none for the app. Events are pushed to a callback on the core
+//! thread, each with every open window and the message it answers
+//! (`Answers`); each effect a call asks for goes
 //! to the executor of that effect on the threads of an `Io`, or to the shell.
 //! The host tells a shell's effect to stop where it tells an executor's job
 //! to: at a cancel of its call, in a call marked as cancelling, once its call
@@ -121,16 +123,9 @@ pub fn Host(comptime M: type) type {
         const Self = @This();
 
         pub const Rt = rt_mod.Runtime(M);
-        /// The event of the one window of a machine of one kind (`Rt.One`):
-        /// the host runs a machine that names no windows, and its messages
-        /// go to that window.
-        pub const Event = Rt.One.Event;
-        /// The id of the one window, which the host's messages name.
-        const window = Rt.One.window;
-
-        comptime {
-            if (M.names_windows) @compileError("the host runs a machine of one kind: one that names no windows");
-        }
+        /// The runtime's event, with every open window, the app's actions
+        /// and the app's error.
+        pub const Event = Rt.Event;
         pub const Request = Rt.Request;
         pub const Outcome = Rt.Outcome;
         pub const OpError = Rt.OpError;
@@ -680,12 +675,12 @@ pub fn Host(comptime M: type) type {
             sources: []const SourceRoute = &.{},
             /// Passed to the callbacks.
             ctx: ?*anyopaque = null,
-            /// Called on the core thread with `shown`, `rejected`, `finished`
-            /// and `failed` events, never with `waiting`, each with the
-            /// message it answers. A `rejected` event is the runtime's,
-            /// passed on as it is. A message leads to one event or none: an
-            /// event that answers a later number tells that a message before
-            /// it was handled with none.
+            /// Called on the core thread with each event the runtime
+            /// returns, with the message it answers, but the refusals of
+            /// the races the host drops. A `rejected` event is the runtime's, passed on as it
+            /// is. A message leads to one event or none: an event that
+            /// answers a later number tells that a message before it was
+            /// handled with none.
             onEvent: *const fn (ctx: ?*anyopaque, event: Event, answers: Answers) void,
             /// Called on the core thread with a call that asks for an effect
             /// of the shell's: its `effect`, at its `step`. The shell reports
@@ -748,7 +743,7 @@ pub fn Host(comptime M: type) type {
                         unreachable,
                     .cancel => |id| .{ .{ .cancel = id }, .shell },
                     .notify => |n| .{ .{ .notify = std.meta.activeTag(n) }, .shell },
-                    .start_task => |task| .{ .{ .start_task = task }, .shell },
+                    .start_task => |s| .{ .{ .start_task = s.task }, .shell },
                     .post => |p| .{ .{ .post = p.run }, if (p.by_shell) .shell else .runner },
                     .post_task => |p| .{ .{ .post_task = p.run }, if (p.by_shell) .shell else .runner },
                     .end_run => |e| .{ .{ .end_run = e.run }, .shell },
@@ -763,8 +758,9 @@ pub fn Host(comptime M: type) type {
             /// What a message says. What it points to is in the message's arena.
             pub const Body = union(enum) {
                 start,
-                send: struct { action: M.Action, payload: M.Payload, revision: ?u64 },
-                edit: struct { fields: M.Fields, revision: ?u64 },
+                /// `window` is null for an action sent to the app.
+                send: struct { window: ?u64, action: M.Action, payload: M.Payload, revision: ?u64 },
+                edit: struct { window: u64, fields: M.Fields, revision: ?u64 },
                 resolve: if (has_operations) struct { id: u64, step: u32, outcome: Outcome } else void,
                 /// The shell's progress of its effect.
                 progress: if (has_operations) struct { id: u64, step: u32, data: M.Progress } else void,
@@ -772,7 +768,8 @@ pub fn Host(comptime M: type) type {
                 job_progress: if (has_operations) struct { id: u64, step: u32, data: M.Progress } else void,
                 cancel: u64,
                 notify: M.Notification,
-                start_task: M.Task,
+                /// `window` is null for a task of the app.
+                start_task: struct { window: ?u64, task: M.Task },
                 /// What a run posted: a runner's, or the shell's.
                 post: struct { run: u64, notification: M.Notification, by_shell: bool },
                 post_task: struct { run: u64, task: M.Task, by_shell: bool },
@@ -789,6 +786,7 @@ pub fn Host(comptime M: type) type {
         };
 
         const Query = struct {
+            window: u64,
             list: M.List,
             offset: usize,
             limit: usize,
@@ -890,27 +888,40 @@ pub fn Host(comptime M: type) type {
         }
 
         /// Delivers a user action with the payload of its type, `{}` for an
-        /// action without one (`M.PayloadOf(action)`). `revision` is that of
-        /// the `shown` event the user acted on.
-        pub fn send(host: *Self, comptime action: M.Action, payload: M.PayloadOf(action), revision: ?u64) u64 {
-            return host.sendAny(action, M.payloadOf(action, payload), revision);
+        /// action without one (`M.PayloadOf(action)`), to the window `window`
+        /// it was sent in, or to the app for null. `revision` is that of the
+        /// window in the `shown` event the user acted on; an action of the
+        /// app is checked against none.
+        pub fn send(
+            host: *Self,
+            window: ?u64,
+            comptime action: M.Action,
+            payload: M.PayloadOf(action),
+            revision: ?u64,
+        ) u64 {
+            return host.sendAny(window, action, M.payloadOf(action, payload), revision);
         }
 
         /// Delivers a user action that arrives at run time: `payload` is any
         /// case of `M.Payload`, and the runtime rejects one of the wrong type.
-        pub fn sendAny(host: *Self, action: M.Action, payload: M.Payload, revision: ?u64) u64 {
+        pub fn sendAny(host: *Self, window: ?u64, action: M.Action, payload: M.Payload, revision: ?u64) u64 {
             const d = host.draft();
             return d.post(.{ .send = .{
+                .window = window,
                 .action = action,
                 .payload = typed.clone(d.arena, payload),
                 .revision = revision,
             } });
         }
 
-        /// Reports edited form fields.
-        pub fn edit(host: *Self, fields: M.Fields, revision: ?u64) u64 {
+        /// Reports edited form fields of the window `window`.
+        pub fn edit(host: *Self, window: u64, fields: M.Fields, revision: ?u64) u64 {
             const d = host.draft();
-            return d.post(.{ .edit = .{ .fields = typed.clone(d.arena, fields), .revision = revision } });
+            return d.post(.{ .edit = .{
+                .window = window,
+                .fields = typed.clone(d.arena, fields),
+                .revision = revision,
+            } });
         }
 
         /// Reports the outcome of the shell effect at `step` of the call
@@ -942,10 +953,11 @@ pub fn Host(comptime M: type) type {
             return d.post(.{ .notify = typed.clone(d.arena, notification) });
         }
 
-        /// Starts a background task that no source starts. Nothing is
-        /// reported if it can't start now.
-        pub fn startTask(host: *Self, task: M.Task) u64 {
-            return host.draft().post(.{ .start_task = task });
+        /// Starts a background task that no source starts: one of a kind of
+        /// window in the window `window`, one of the app with null. Nothing
+        /// is reported if it can't start now.
+        pub fn startTask(host: *Self, window: ?u64, task: M.Task) u64 {
+            return host.draft().post(.{ .start_task = .{ .window = window, .task = task } });
         }
 
         /// Posts a notification for the shell's run `run_id` of a source: a
@@ -981,12 +993,15 @@ pub fn Host(comptime M: type) type {
             items: []const M.Item,
         };
 
-        /// A range of a long list of the view model of the open view
-        /// nearest the top that declares it, allocated in `arena`. Null if the
-        /// request is stale, no open view has such a list or no session runs. `error.WouldDeadlock` inside a callback.
+        /// A range of a long list of the view model of the open view of the
+        /// window `window` nearest its top that declares it, allocated in
+        /// `arena`. Null if the window is not open, the request is stale, no
+        /// open view of the window has such a list or no session runs.
+        /// `error.WouldDeadlock` inside a callback.
         pub fn slice(
             host: *Self,
             arena: Allocator,
+            window: u64,
             list: M.List,
             offset: usize,
             limit: usize,
@@ -994,6 +1009,7 @@ pub fn Host(comptime M: type) type {
         ) SliceError!?Range {
             if (on_core_thread_of == host) return error.WouldDeadlock;
             var query: Query = .{
+                .window = window,
                 .list = list,
                 .offset = offset,
                 .limit = limit,
@@ -1033,8 +1049,8 @@ pub fn Host(comptime M: type) type {
                 },
                 .start => host.emit(msg, rt.start()),
                 .refuse => |r| host.emit(msg, rt.refuse(r)),
-                .send => |s| host.emit(msg, rt.sendAny(window, s.action, s.payload, s.revision)),
-                .edit => |e| host.emit(msg, rt.edit(window, e.fields, e.revision)),
+                .send => |s| host.emit(msg, rt.sendAny(s.window, s.action, s.payload, s.revision)),
+                .edit => |e| host.emit(msg, rt.edit(e.window, e.fields, e.revision)),
                 .notify => |n| host.emit(msg, rt.notify(n)),
                 // A message about a call that ended or was replaced, or about a step the call has left
                 // (`dropped`), is an ordinary race, and dropped.
@@ -1066,7 +1082,7 @@ pub fn Host(comptime M: type) type {
                     if (event == .shown) if (host.jobs.get(id)) |work| work.cancel();
                     host.emit(msg, event);
                 },
-                .start_task => |task| host.emit(msg, rt.startTask(window, task)),
+                .start_task => |s| host.emit(msg, rt.startTask(s.window, s.task)),
                 .post => |p| {
                     if (p.by_shell and host.runs.contains(p.run)) return host.notTheShells(msg);
                     host.emit(msg, rt.post(p.run, p.notification));
@@ -1127,13 +1143,11 @@ pub fn Host(comptime M: type) type {
         /// Runs the effects the message asked for, turns the runs of the
         /// sources on and off as it left them, and pushes its event, which
         /// answers `msg`.
-        fn emit(host: *Self, msg: *const Message, of_windows: Rt.Event) void {
-            const event = host.runtime.oneEvent(of_windows);
+        fn emit(host: *Self, msg: *const Message, event: Event) void {
             for (host.runtime.takeStarted()) |request| host.dispatch(request);
             for (host.runtime.takeSources()) |switched| host.switchRun(switched);
             host.stopShellEffects();
-            // With no view open yet, there is nothing to show while the machine waits.
-            if (event != .waiting and !dropped(event)) host.options.onEvent(host.options.ctx, event, msg.answers());
+            if (!dropped(event)) host.options.onEvent(host.options.ctx, event, msg.answers());
         }
 
         /// Is `event` one the shell doesn't hear of? A message of a run that
@@ -1226,8 +1240,8 @@ pub fn Host(comptime M: type) type {
         fn answer(host: *Self, q: *const Query) ?Range {
             const rt = host.runtime;
             // The caller waits, so its arena is this thread's to use.
-            const items = rt.slice(q.arena, window, q.list, q.offset, q.limit, q.revision) orelse return null;
-            return .{ .items = items, .view = rt.openWithList(window, q.list).?.view };
+            const items = rt.slice(q.arena, q.window, q.list, q.offset, q.limit, q.revision) orelse return null;
+            return .{ .items = items, .view = rt.openWithList(q.window, q.list).?.view };
         }
 
         // ---- effects ----

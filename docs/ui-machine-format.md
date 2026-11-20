@@ -448,7 +448,8 @@ the model says now
 ([ADR 0169](../../docs/adr/0169-a-shown-event-carries-the-model-of-every-open-view.md)).
 `view_model` is its type, a struct like `params`; `NotesModel` is in the example of section
 1.2. A view model carries only the first part of a long list; the shell reads the rest with
-`slice(list, offset, limit)`, which returns the items in that range. `lists` names those lists
+`slice(window, list, offset, limit)`, which returns the items in that range of the window's
+views. `lists` names those lists
 and gives the type of their items.
 
 - **Checking.** The view model and the items are typed, and the app core builds them in a hook
@@ -1490,10 +1491,11 @@ These are the events the runtime produces, in the reference runtime's names:
   and none of its calls is `cancellable`: a cancel of one is refused as `not_cancellable`.
   `quitting` says that a quit waits for the calls of `running` to end (below): no window offers an action or withholds one, no entry is
   `cancellable`, and the views stay as the quit left them. A shell draws it as it draws a
-  blocking call, with nothing to cancel. For a machine that names no windows, the host and the C
-  ABI hand on the event of its one window, `Runtime(M).One`: its stack, error, form,
-  actions, withheld and revision with `running` and `quitting`, and `Waiting` where it has no view
-  while a blocking call runs, as at `start`
+  blocking call, with nothing to cancel. The host and the C ABI hand on this event whole, for a
+  machine that names no windows too: its one window is the one the event lists. A test that
+  drives such a machine one message after another may read the event of that window,
+  `Runtime(M).One`: its stack, error, form, actions, withheld and revision with `running` and
+  `quitting`, and `Waiting` where it has no view while a blocking call runs, as at `start`
 - `Rejected(message, reason, detail)`: The message was refused and nothing ran. It is the one
   way a message is refused. `message` says which message it was and what it was about.
   `reason` is one of the library's reasons, which a shell and a test compare; `detail` is text
@@ -1750,8 +1752,10 @@ The hooks:
 - `slice(view, list, params, offset, limit)`: the items of the range, as a list, or nothing
   if the app core has none
 
-The [Zig library](../README.md) implements this contract in Zig names. Over its C ABI every
-value with a type is the C struct of its type: the params and the view model of a view, the
+The [Zig library](../README.md) implements this contract in Zig names. Over its C ABI a message
+names its window by its id, 0 for none, and every
+value with a type is the C struct of its type: the params of a kind of window, the params and
+the view model of a view, the
 items of its lists, the payload of an action, the `request`, `result` and `progress` of an
 effect and the `subject` of its call, the data of an error that `error_data` declares, the data of a
 notification, the fields of a form and the request of a run of a source, and the C header has a
