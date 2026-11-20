@@ -332,7 +332,8 @@ test "a log holds the messages refused, and the data of each, as JSON" {
         message("{\"cancel\":1}"),
         message("{\"resolve\":{\"id\":1,\"step\":1,\"outcome\":{\"failure\":{\"name\":\"E.Slow\"," ++
             "\"cause\":\"timed out\",\"data\":{\"E.Slow\":{\"why\":\"slow\",\"again\":{\"why\":\"still\",\"again\":null}}}}}}}"),
-        message("{\"refuse\":{\"message\":{\"edit\":\"F\"},\"reason\":\"unreadable\",\"detail\":\"F.title is NULL\"}}"),
+        message("{\"refuse\":{\"window\":1,\"message\":{\"edit\":\"F\"},\"reason\":\"unreadable\"," ++
+            "\"detail\":\"F.title is NULL\"}}"),
         message("{\"edit\":{\"window\":1,\"fields\":{\"F\":{\"title\":\"x\",\"amend\":null}},\"revision\":2}}"),
         message("{\"send\":{\"window\":1,\"action\":\"submit\",\"payload\":{\"none\":{}},\"revision\":1}}"),
         message("{\"resolve\":{\"id\":2,\"step\":1,\"outcome\":{\"result\":{\"Run\":{}}}}}"),
@@ -704,4 +705,134 @@ test "text that is no log of the machine is not read" {
     const core = Busy.create();
     defer core.destroy();
     try expectEqual(null, try empty.replay(core.runtime));
+}
+
+/// An app core of the machine of two kinds of windows, whose document's view has a form: the
+/// start restores the documents a and b, each in a window of its own, and a note is always valid.
+const Windowed = struct {
+    const windows = @import("windows_machine.zig");
+    const M = windows.M;
+    const Rt = uim.Runtime(M);
+    const Log = uim.MessageLog(M);
+
+    pub fn state(_: *const Windowed, _: Allocator, _: []const Rt.Running) windows.State {
+        return .{ .leavable = true };
+    }
+
+    pub fn windowState(
+        _: *const Windowed,
+        _: Allocator,
+        comptime kind: M.WindowKind,
+        _: M.WindowRef,
+        _: []const Rt.Running,
+    ) M.WindowStateOf(kind) {
+        return switch (kind) {
+            .Doc => .{ .dirty = false },
+            .Library => {},
+        };
+    }
+
+    pub fn opens(_: *const Windowed, a: Allocator, comptime kind: M.WindowKind) []const M.WindowParamsOf(kind) {
+        if (kind != .Doc) return &.{};
+        return must(a.dupe(windows.DocRef, &.{ .{ .doc = .a }, .{ .doc = .b } }));
+    }
+
+    pub fn subject(_: *const Windowed, _: Allocator, comptime op: M.Operation, _: Rt.Call(op)) M.Subject {
+        return .{ .shelf = 0 };
+    }
+
+    /// A call asks for one effect, a write or a read, and is done when it ends.
+    pub fn step(
+        _: *Windowed,
+        _: Allocator,
+        comptime op: M.Operation,
+        _: Rt.StepCall(op),
+        last: ?M.Last(op),
+    ) M.Next(op) {
+        if (last != null) return .done;
+        if (comptime @hasField(M.Next(op), "Write")) return .{ .Write = {} };
+        if (comptime @hasField(M.Next(op), "Read")) return .{ .Read = {} };
+        unreachable;
+    }
+
+    pub fn validate(_: *const Windowed, _: Allocator, comptime form: M.Form, _: M.WindowRef) Rt.Checked(form) {
+        return .{ .fields = .{} };
+    }
+
+    /// The edits of the note of the window `id` in `event`, a `shown` one.
+    fn edits(event: Rt.Event, id: u64) u64 {
+        return event.shown.window(id).?.form.?.edits;
+    }
+
+    /// The windows of a and b, each at its view, b in front: their ids, 1 and 2.
+    fn open(rt: *Rt) void {
+        _ = rt.start();
+        _ = rt.resolve(rt.takeStarted()[0].call.id, 1, .{ .result = .Read });
+        // The loads, taken before either is resolved: a message frees what `takeStarted` handed out.
+        const loads = rt.takeStarted();
+        const ids = [2]u64{ loads[0].call.id, loads[1].call.id };
+        for (ids) |id| _ = rt.resolve(id, 1, .{ .result = .Read });
+    }
+};
+
+test "an edit no driver could read counts in the window it was sent to, and a replay counts it there" {
+    const Rt = Windowed.Rt;
+    var core: Windowed = .{};
+    const rt = Rt.create(gpa, .of(&core));
+    defer rt.destroy();
+    const recorded = Recorded(Windowed.M).create(rt);
+    defer recorded.destroy();
+    Windowed.open(rt);
+    const unreadable: Rt.Rejected = .{ .message = .{ .edit = .Note }, .reason = .unreadable };
+    // To a, which is not in front; and to a window that is not open, which counts nowhere.
+    _ = rt.refuse(1, unreadable);
+    _ = rt.refuse(9, unreadable);
+    const last = rt.edit(1, .{ .Note = .{ .text = "x" } }, null);
+    rt.recorder = null;
+    try expectEqual(.{ 2, 0 }, .{ Windowed.edits(last, 1), Windowed.edits(last, 2) });
+    const text = recorded.text();
+    try expectHolds(text, message("{\"refuse\":{\"window\":1,\"message\":{\"edit\":\"Note\"}," ++
+        "\"reason\":\"unreadable\",\"detail\":\"\"}}"));
+
+    // Read back, it replays to the same events.
+    var read = try Windowed.Log.Reader.init(gpa, text);
+    defer read.deinit();
+    var fresh: Windowed = .{};
+    const again = Rt.create(gpa, .of(&fresh));
+    defer again.destroy();
+    const replayed_last = (try read.replay(again)).?;
+    try expectEqual(null, replayed_last.differs);
+    try expect(uim.typed.eql(last.shown.*, replayed_last.event.shown.*));
+}
+
+test "a line of a refused message without its window reads, and counts in the window in front" {
+    const Rt = Windowed.Rt;
+    var core: Windowed = .{};
+    const rt = Rt.create(gpa, .of(&core));
+    defer rt.destroy();
+    const recorded = Recorded(Windowed.M).create(rt);
+    defer recorded.destroy();
+    Windowed.open(rt);
+    _ = rt.refuse(1, .{ .message = .{ .edit = .Note }, .reason = .unreadable });
+    _ = rt.edit(1, .{ .Note = .{ .text = "x" } }, null);
+    rt.recorder = null;
+
+    // The line as a log without the window holds it: it reads as null.
+    const windowless = try std.mem.replaceOwned(u8, gpa, recorded.text(), "\"refuse\":{\"window\":1,", "\"refuse\":{");
+    defer gpa.free(windowless);
+    try expect(!std.mem.eql(u8, windowless, recorded.text()));
+    var read = try Windowed.Log.Reader.init(gpa, windowless);
+    defer read.deinit();
+    var fresh: Windowed = .{};
+    const again = Rt.create(gpa, .of(&fresh));
+    defer again.destroy();
+    var replay = try read.replaying(again);
+    var last: ?Windowed.Log.Replayed = null;
+    while (try replay.next()) |r| {
+        if (r.input == .refuse) try expectEqual(null, r.input.refuse.window);
+        last = r;
+    }
+    // It counted in b, in front, and the edit after it, in a, shows a count the session did not.
+    try expectEqual(.event, last.?.differs);
+    try expectEqual(.{ 1, 1 }, .{ Windowed.edits(last.?.event, 1), Windowed.edits(last.?.event, 2) });
 }

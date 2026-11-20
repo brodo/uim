@@ -45,6 +45,11 @@ const Core = struct {
         return uim.must(a.dupe(windows.DocRef, &.{ .{ .doc = .a }, .{ .doc = .b } }));
     }
 
+    /// A note is always valid, and the core keeps none.
+    pub fn validate(_: *const Core, _: Allocator, comptime form: M.Form, _: M.WindowRef) Rt.Checked(form) {
+        return .{ .fields = .{} };
+    }
+
     pub fn subject(_: *const Core, _: Allocator, comptime op: M.Operation, _: Rt.Call(op)) M.Subject {
         return .{ .shelf = 0 };
     }
@@ -310,4 +315,45 @@ test "the C header reads every window of an event, and a message names its windo
     // The quit, sent with no window.
     _ = h.w_send_quit(core, 0, 0);
     try expectEqualStrings("finished", try log.next("finished"));
+}
+
+/// The edits of the form of the window `id` in the event `next` returned last.
+fn edits(log: *Log, id: h.w_window_id) !u64 {
+    const window, _ = try log.window(id);
+    return window.form.*.edits;
+}
+
+test "an edit the C ABI can't read counts in the form of its window, and not in the one in front" {
+    const gpa = std.testing.allocator;
+    var log: Log = .{ .gpa = gpa, .io = std.testing.io };
+    defer log.deinit();
+    const core = h.w_create(null).?;
+    defer h.w_destroy(core);
+    _ = h.w_start(core, Log.onEvent, Log.onEffect, null, null, &log);
+    _ = try log.next("shown app+");
+    const restore = try log.effect(0);
+    _ = h.w_resolve_Read(core, restore.request, restore.step);
+    _ = try log.next("Doc#2(b):-+");
+    for (1..3) |i| {
+        const load = try log.effect(i);
+        _ = h.w_resolve_Read(core, load.request, load.step);
+    }
+    // Both windows show the note; b came to the front last.
+    _ = try log.next("Doc#1(a):DocView front=1 Doc#2(b):DocView front=2");
+    const a_revision = (try log.window(1))[0].revision;
+    const b_revision = (try log.window(2))[0].revision;
+
+    // An edit of a's note the core can't read is refused, and counts in a.
+    _ = h.w_edit(core, 1, a_revision, h.W_FORM_Note, null);
+    try expectEqualStrings("rejected unreadable", try log.next("rejected"));
+    _ = h.w_edit_Note_text(core, 1, a_revision, "x");
+    _ = try log.next("shown");
+    try expectEqual(.{ 2, 0 }, .{ try edits(&log, 1), try edits(&log, 2) });
+
+    // One to a window that is not open counts nowhere, as a readable one does.
+    _ = h.w_edit(core, 9, a_revision, h.W_FORM_Note, null);
+    try expectEqualStrings("rejected unreadable", try log.next("rejected"));
+    _ = h.w_edit_Note_text(core, 2, b_revision, "y");
+    _ = try log.next("shown");
+    try expectEqual(.{ 2, 1 }, .{ try edits(&log, 1), try edits(&log, 2) });
 }

@@ -1570,7 +1570,30 @@ pub fn Runtime(comptime M: type) type {
             post_task: struct { run: u64, task: M.Task },
             end_run: struct { run: u64, @"error": ?OpError },
             refresh,
-            refuse: Rejected,
+            refuse: Unread,
+        };
+
+        /// A message a driver could not read, as `refuse` received it: the
+        /// window it was sent to, null for none, beside what its `Rejected`
+        /// says. A line of a log without the window reads as null.
+        pub const Unread = struct {
+            window: ?u64 = null,
+            message: Message,
+            reason: RejectedReason,
+            detail: []const u8 = "",
+
+            pub fn of(window: ?u64, why: Rejected) Unread {
+                return .{ .window = window, .message = why.message, .reason = why.reason, .detail = why.detail };
+            }
+
+            pub fn rejected(r: Unread) Rejected {
+                return .{ .message = r.message, .reason = r.reason, .detail = r.detail };
+            }
+
+            /// Hands the refusal to `rt`, as the driver did.
+            pub fn to(r: Unread, rt: *Self) Event {
+                return rt.refuse(r.window, r.rejected());
+            }
         };
 
         /// What the runtime tells of each message it receives, refused ones
@@ -2416,15 +2439,19 @@ pub fn Runtime(comptime M: type) type {
             return rt.guard(rt.snapshot());
         }
 
-        /// A message a driver could not read, as from the C ABI: it is
-        /// rejected as `rejected` says. An edit of a form the machine has is
-        /// counted in the `edits` of the form of the window in front, as one
-        /// the runtime refuses is, while the session runs.
-        pub fn refuse(rt: *Self, rejected: Rejected) Event {
-            rt.heard(.{ .refuse = rejected });
+        /// A message a driver could not read, as from the C ABI, sent to the
+        /// window `window`, null for none: it is rejected as `rejected` says.
+        /// An edit of a form the machine has is counted in the `edits` of the
+        /// form of the window it was sent to, as one the runtime refuses is,
+        /// while the session runs; one to a window that is not open counts
+        /// nowhere, as a readable one does. An edit with no window, as a log
+        /// written without the window holds, counts in the window in front.
+        pub fn refuse(rt: *Self, window: ?u64, rejected: Rejected) Event {
+            rt.heard(.{ .refuse = .of(window, rejected) });
             if (rt.status == .running) switch (rejected.message) {
-                .edit => |of| if (of) |form| if (rt.inFront()) |w| {
-                    w.edits[indexOf(form)] += 1;
+                .edit => |of| if (of) |form| {
+                    const w = if (window) |id| rt.openWindow(id) else rt.inFront();
+                    if (w) |open| open.edits[indexOf(form)] += 1;
                 },
                 else => {},
             };

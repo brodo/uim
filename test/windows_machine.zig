@@ -3,7 +3,8 @@
 //! documents with `.openEach`, the app's actions open a document and the
 //! library, and bring the library forward at its find dialog with `.openAt`; a
 //! document's `rename` takes new params with `.reopen`, and every window
-//! closes, a close while a save or a scan runs waiting for it.
+//! closes, a close while a save or a scan runs waiting for it. A document's
+//! view has a form, its note, so two windows show a form at once.
 
 const uim = @import("uim");
 
@@ -14,6 +15,8 @@ pub const DocRef = struct { doc: Doc };
 /// What a save writes: one shelf, which every document is on.
 pub const Shelf = struct { shelf: u8 };
 pub const DocState = struct { dirty: bool };
+/// The form of a document's view: a note on it.
+pub const Note = struct { text: ?[]const u8 = null };
 
 const holds = struct {
     pub fn clean(dirty: bool) bool {
@@ -44,12 +47,13 @@ pub const machine: uim.Machine = .{
         .{ .name = .quit, .do = .quit },
     },
     .global = &.{.{ .name = .close, .do = .close }},
+    .forms = &.{.{ .name = .Note, .type = Note }},
     .views = &.{
         .{ .name = .LibraryView, .kind = .main, .global = true, .actions = &.{
             .{ .name = .scan, .do = .to(.@"Op.Scan") },
             .{ .name = .open, .do = .open(.Doc), .payload = DocRef },
         } },
-        .{ .name = .DocView, .kind = .main, .global = true, .actions = &.{
+        .{ .name = .DocView, .kind = .main, .global = true, .form = .Note, .actions = &.{
             .{ .name = .save, .do = .to(.@"Op.Save") },
             .{ .name = .keep, .do = .to(.@"Op.Keep") },
             .{ .name = .rename, .do = .reopen(.Doc), .payload = DocRef },

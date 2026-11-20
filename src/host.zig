@@ -781,8 +781,9 @@ pub fn Host(comptime M: type) type {
                 end_run: struct { run: u64, @"error": ?OpError },
                 /// A runner returned.
                 run_done: *RunWork,
-                /// A message that could not be read: it is rejected as it says.
-                refuse: Rt.Rejected,
+                /// A message that could not be read, with the window it was
+                /// sent to: it is rejected as it says, and an edit counts there.
+                refuse: Rt.Unread,
                 done: *Work,
                 slice: *Query,
                 stop,
@@ -1052,7 +1053,7 @@ pub fn Host(comptime M: type) type {
                     return host.turnOffAll();
                 },
                 .start => host.emit(msg, rt.start()),
-                .refuse => |r| host.emit(msg, rt.refuse(r)),
+                .refuse => |r| host.emit(msg, r.to(rt)),
                 .send => |s| host.emit(msg, rt.sendAny(s.window, s.action, s.payload, s.revision)),
                 .edit => |e| host.emit(msg, rt.edit(e.window, e.fields, e.revision)),
                 .notify => |n| host.emit(msg, rt.notify(n)),

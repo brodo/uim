@@ -1176,7 +1176,8 @@ const fixed_types =
     \\/* The form of the top view: whether it is valid, its fields ($p_form_<Form>
     \\ * reads them), an error and a hint per field, NULL for none, which
     \\ * $p_<Form>_error and $p_<Form>_hint read, and `edits`: how many edits of
-    \\ * the form the core received while the session runs, those it refused too.
+    \\ * the form the core received in this window while the session runs, those
+    \\ * it refused too, one it could not read among them.
     \\ * A shell counts the edits it sends for the form. A text field that has
     \\ * sent more than `edits` counts shows what it holds: the event is the echo
     \\ * of an older keystroke. One with as many shows the fields: what the core
@@ -1485,7 +1486,9 @@ const fixed_functions =
     \\ * window that closed is refused as stale. */
     \\uint64_t $p_send($p_core *core, $p_window_id window, uint64_t revision, $p_action_id action,
     \\    const void *payload);
-    \\/* An edit of the form of the window `window`. `form` says what `fields` points to. */
+    \\/* An edit of the form of the window `window`. `form` says what `fields` points to.
+    \\ * One whose fields can't be read is refused as unreadable, and counts in the
+    \\ * `edits` of the form of `window`, where that window is open. */
     \\uint64_t $p_edit($p_core *core, $p_window_id window, uint64_t revision, $p_form_id form, const void *fields);
     \\/* Reports progress of the shell effect at `step` of the call
     \\ * `request_id`, as an executor does. `effect_id` is the one of the

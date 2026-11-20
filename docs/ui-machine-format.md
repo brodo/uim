@@ -1296,9 +1296,12 @@ has received, and how many submits of it were refused.
    edited is quiet, and its form can't be submitted while its error says nothing yet.
    `Checked(form).quieten(field)` makes a field with an error quiet; `state(field)` reads it.
 5. **Showing:** every `Shown` of a view with a form carries the form: what `validate` said,
-   `valid`, `edits`, the number of edits of that form the runtime has received while the
-   session runs, whatever it made of them: applied, stale, for a form no open view has, or
-   unreadable over the C ABI, and `refused`, the submits of it the form refused. A shell shows
+   `valid`, `edits`, the number of edits of that form the runtime has received in the window
+   while the session runs, whatever it made of them: applied, stale, for a form no open view
+   has, or unreadable over the C ABI, which counts in the window the edit was sent to
+   ([ADR 0238](../../docs/adr/0238-an-edit-the-core-cant-read-counts-in-its-own-window.md)); an
+   edit to a window that is not open counts nowhere. `refused` is the submits of it the form
+   refused. A shell shows
    the error of a field that has one; a quiet field has none. A shell counts the edits it sends
    for a form; a text field that has sent more edits than an event counts is ahead of it, and
    keeps its text.
@@ -1623,12 +1626,12 @@ of a notification an interval posts (section 7.3).
   or nothing if it is stale. A list no open view declares, or
   the app core has no items for, returns nothing too: the shell may ask by a name that is out of
   date. It is a view-model call, so it does no IO and the machine doesn't change state.
-- `recorder`, if a driver sets one, is told each message with its data and its time before the
-  runtime handles it, refused ones too: `start`, `send`, `edit`, `resolve`, `progress`, `cancel`,
+- `recorder`, if a driver sets one, is told each message with its data before the runtime
+  handles it, refused ones too: `start`, `send`, `edit`, `resolve`, `progress`, `cancel`,
   `notify`, `refresh`, `start_task`, `post`, `post_task`, `end_run`, and a message a driver could
-  not read. No query is a message, and turning a run on or off follows from the messages. Handed
-  to a fresh runtime in the same
-  order, on an app core made the same way, the messages reach the same state: a log records
+  not read, `refuse(window, rejected)`, with the window it was sent to, null for none. No query
+  is a message, and turning a run on or off follows from the messages. Handed to a fresh runtime
+  in the same order, on an app core made the same way, the messages reach the same state: a log records
   and replays a session ([architecture.md](architecture.md), section 5.2).
 
 Every message returns an event; none returns an error.

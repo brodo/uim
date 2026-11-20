@@ -75,7 +75,7 @@ pub fn OneWindow(comptime M: type) type {
             return s.one(s.inner.refresh());
         }
         pub fn refuse(s: Self, rejected: R.Rejected) Event {
-            return s.one(s.inner.refuse(rejected));
+            return s.one(s.inner.refuse(window, rejected));
         }
 
         pub fn depth(s: Self) usize {

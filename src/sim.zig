@@ -5432,7 +5432,7 @@ pub fn Simulation(comptime M: type) type {
                     .post_task => |p| rt.postTask(p.run, p.task),
                     .end_run => |e| rt.endRun(e.run, e.@"error"),
                     .refresh => rt.refresh(),
-                    .refuse => |o| rt.refuse(o),
+                    .refuse => |o| o.to(rt),
                 };
             }
 

@@ -86,6 +86,11 @@ const Core = struct {
         };
     }
 
+    /// A note is always valid, and the core keeps none.
+    pub fn validate(_: *const Core, _: Allocator, comptime form: M.Form, _: M.WindowRef) Rt.Checked(form) {
+        return .{ .fields = .{} };
+    }
+
     pub fn check(c: *Core, _: *const S.Simulator, shown: *const Rt.Shown, _: *sim.Problems) !void {
         var docs: usize = 0;
         var libraries: usize = 0;

@@ -1824,7 +1824,10 @@ test "the C ABI: a session it records, read back and replayed on a fresh runtime
     try expect(std.mem.startsWith(u8, text, first));
     try expectEqual(lines.count, lines.zero_ended);
     try expectEqual(lines.count, std.mem.count(u8, text, "\n"));
-    try expectContains(text, "{\"message\":{\"refuse\":{\"message\":{\"send\":null},\"reason\":\"unreadable\"");
+    try expectContains(
+        text,
+        "{\"message\":{\"refuse\":{\"window\":1,\"message\":{\"send\":null},\"reason\":\"unreadable\"",
+    );
     try expectContains(
         text,
         "{\"message\":{\"send\":{\"window\":1,\"action\":\"quit\",\"payload\":{\"none\":{}},\"revision\":5}}",

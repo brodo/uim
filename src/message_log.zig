@@ -533,7 +533,7 @@ pub fn MessageLog(comptime M: type) type {
                     .post_task => |p| rt.postTask(p.run, p.task),
                     .end_run => |e| rt.endRun(e.run, e.@"error"),
                     .refresh => rt.refresh(),
-                    .refuse => |o| rt.refuse(o),
+                    .refuse => |o| o.to(rt),
                 };
                 const to: Rt.Led = .{ .event = event, .started = rt.takeStarted(), .switched = rt.takeSources() };
                 const differs = Check.differs(line.check, .of(to));

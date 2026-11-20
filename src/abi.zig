@@ -849,13 +849,15 @@ pub fn Abi(comptime Project: type) type {
 
         /// Queues the message `build` makes in the draft's arena, and
         /// returns its number. One it can't read is queued as refused, as
-        /// the message `label`, with a number of its own.
-        fn queue(core: *Core, label: Rt.Message, build: anytype, args: anytype) u64 {
+        /// the message `label` sent to the window `window`, null for none,
+        /// with a number of its own: an edit counts in that window's form.
+        fn queue(core: *Core, label: Rt.Message, window: ?u64, build: anytype, args: anytype) u64 {
             const d = core.host.draft();
             var why: []const u8 = "";
             const body = @call(.auto, build, .{ d.arena, &why } ++ args) catch |e| switch (e) {
                 error.OutOfMemory => oom(),
                 error.Invalid => return d.post(.{ .refuse = .{
+                    .window = window,
                     .message = label,
                     .reason = .unreadable,
                     .detail = why,
@@ -878,7 +880,8 @@ pub fn Abi(comptime Project: type) type {
         pub fn send(core: *Core, window: u64, revision: u64, action: u32, payload: Shaped) callconv(.c) u64 {
             if (!core.started.load(.acquire)) return 0;
             const known: ?M.Action = if (action < count(M.Action)) @fromBackingInt(@intCast(action)) else null;
-            return queue(core, .{ .send = known }, sendBody, .{ window, revision, action, payload });
+            const in: ?u64 = if (window == 0) null else window;
+            return queue(core, .{ .send = known }, in, sendBody, .{ window, revision, action, payload });
         }
 
         fn sendBody(
@@ -918,7 +921,7 @@ pub fn Abi(comptime Project: type) type {
         pub fn edit(core: *Core, window: u64, revision: u64, form: u32, fields: Shaped) callconv(.c) u64 {
             if (!core.started.load(.acquire)) return 0;
             const known: ?M.Form = if (form < count(M.Form)) @fromBackingInt(@intCast(form)) else null;
-            return queue(core, .{ .edit = known }, editBody, .{ window, revision, form, fields });
+            return queue(core, .{ .edit = known }, window, editBody, .{ window, revision, form, fields });
         }
 
         fn editBody(
@@ -975,7 +978,7 @@ pub fn Abi(comptime Project: type) type {
         pub fn progress(core: *Core, request_id: u64, step: u32, effect_id: u32, data: Shaped) callconv(.c) u64 {
             if (comptime !has_effects) return 0;
             if (!core.started.load(.acquire)) return 0;
-            return queue(core, .{ .progress = request_id }, progressBody, .{ request_id, step, effect_id, data });
+            return queue(core, .{ .progress = request_id }, null, progressBody, .{ request_id, step, effect_id, data });
         }
 
         fn progressBody(
@@ -1069,7 +1072,7 @@ pub fn Abi(comptime Project: type) type {
             if (!core.started.load(.acquire)) return 0;
             const known: ?M.NotificationKind =
                 if (kind < count(M.NotificationKind)) @fromBackingInt(@intCast(kind)) else null;
-            return queue(core, .{ .notify = known }, notifyBody, .{ kind, data });
+            return queue(core, .{ .notify = known }, null, notifyBody, .{ kind, data });
         }
 
         fn notifyBody(a: Allocator, why: *[]const u8, kind_id: u32, data: Shaped) cabi.ReadError!H.Message.Body {
@@ -1085,7 +1088,7 @@ pub fn Abi(comptime Project: type) type {
         /// dropped.
         pub fn post(core: *Core, run_id: u64, kind: u32, data: Shaped) callconv(.c) u64 {
             if (!core.started.load(.acquire)) return 0;
-            return queue(core, .{ .post = run_id }, postBody, .{ run_id, kind, data });
+            return queue(core, .{ .post = run_id }, null, postBody, .{ run_id, kind, data });
         }
 
         fn postBody(
@@ -1109,7 +1112,7 @@ pub fn Abi(comptime Project: type) type {
         /// `run_id` of a source. Nothing is heard of a task that can't start now.
         pub fn post_task(core: *Core, run_id: u64, task: u32) callconv(.c) u64 {
             if (!core.started.load(.acquire)) return 0;
-            return queue(core, .{ .post_task = run_id }, postTaskBody, .{ run_id, task });
+            return queue(core, .{ .post_task = run_id }, null, postTaskBody, .{ run_id, task });
         }
 
         fn postTaskBody(_: Allocator, why: *[]const u8, run_id: u64, task_id: u32) cabi.ReadError!H.Message.Body {

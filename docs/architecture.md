@@ -829,7 +829,10 @@ on, so a replay refuses a log of another machine and says where it takes another
   `post_task`, `end_run`, `refresh`, `refuse`); a `send`, an `edit` and a `start_task` with the
   window they name, none for the app; a result, a failure and a progress report with the step of
   their call they report for, beside its id. A window opens and closes by the messages, so a
-  replay hands out the same window ids. Refused messages are recorded too. A
+  replay hands out the same window ids. Refused messages are recorded too, and a message a
+  driver could not read, `refuse`, with the window it was sent to, null for none: a refused
+  edit counts in that window's form, so a replay counts it there
+  ([ADR 0238](../../docs/adr/0238-an-edit-the-core-cant-read-counts-in-its-own-window.md)). A
   start of a task that marks the call that runs is a message as any start, and the message that
   ends that call holds the call it began in its check of the effects: a replay marks and begins
   the same calls under the same ids. Once the message is handled it is told what the message
@@ -880,7 +883,9 @@ on, so a replay refuses a log of another machine and says where it takes another
   of another machine, whose settings this one may not read. `reader.next()` reads a message at
   a time, with its check. A text cut off in a line reads up to the last whole one, and
   `reader.cutOff()` is what follows it. A line with a member it doesn't know is refused, and so
-  is one without a member it needs: a result or a progress report without its step.
+  is one without a member it needs: a result or a progress report without its step. A line of a
+  refused message without its window reads as one with null, whose edit counts in the window
+  in front.
 - **Replay.** `reader.replaying(rt)` refuses a log of another machine with
   `error.OtherMachine`, before any message. Its `next()` hands the next message to the
   function that received it, takes the effects and the runs of sources it asked for, as a
@@ -899,7 +904,9 @@ on, so a replay refuses a log of another machine and says where it takes another
   kind of message, reads each log back and replays it on a fresh core, every check holding,
   which records the same log again and reaches the same state and view, and whose hooks were
   handed the same values; it reads a log cut off in a line, refuses one of another machine
-  before any message, and stops a replay at the message whose check differs, in each part.
+  before any message, and stops a replay at the message whose check differs, in each part. It
+  replays a session of two windows whose edit no driver could read went to the one not in
+  front, and reads the line of such an edit without its window.
   `test/host_test.zig` records a session a shell drives through the C functions, a line at a
   time, and `test/typed_test.zig` one through the C header, with its settings and a float
   without a JSON number. `test/time_test.zig` replays a log whose session worded a time a
@@ -1351,6 +1358,8 @@ uint64_t app_send  (app_core *, app_window_id window, uint64_t revision, app_act
                     const void *payload);
 uint64_t app_edit  (app_core *, app_window_id window, uint64_t revision, app_form_id form,
                     const void *fields);
+// An edit whose fields the core can't read is refused as `unreadable`, and counts in the `edits`
+// of the form of `window`, where it is open, so the shell's count of that window agrees.
 // A shell effect names its call and its step, as app_effect holds them; one of a step the call
 // has left is dropped, as one of a call that ended is.
 // Progress of a shell effect; `effect_id` is the one of the effect and says what `data` points to:
@@ -1673,7 +1682,9 @@ static inline const char *app_SortOrder_text(app_SortOrder value);  /* NULL for 
   read. A message that fails the check, or names
   an action, a form or a notification kind the machine doesn't have, ends in `rejected` with the
   reason `unreadable` and a detail such as `Item.name is NULL`; an edit refused so of a form of
-  the machine still counts in the form's `edits`. A result or error data that fails it fails
+  the machine still counts in the `edits` of the form of the window `edit` names, where that
+  window is open, and nowhere where it is not, as a readable one
+  ([ADR 0238](../../docs/adr/0238-an-edit-the-core-cant-read-counts-in-its-own-window.md)). A result or error data that fails it fails
   the effect as `Internal`, with that detail as the cause.
 - **One copy each way.** A value is copied once on its way in and once on its way out. Inside
   the core nothing is a C struct: the runtime, the `App` hooks and the executors work on the Zig
