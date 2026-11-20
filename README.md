@@ -158,5 +158,5 @@ b.getInstallStep().dependOn(&b.addInstallHeaderFile(header, "app.h").step);
 A machine that imports a module of the build's options names it there, and the project's own
 module of the machine imports the same one: a module of options is of no target, and the
 generator compiles it for the host
-([ADR 0183](../docs/adr/0183-a-machines-header-is-generated-with-the-modules-its-build-names.md)).
+([ADR 0183](../docs/adr/index.md#0183)).
 The header is written again whenever the machine or one of those modules changes.

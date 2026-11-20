@@ -82,11 +82,11 @@ The examples are taken from a notes app that syncs with a server, as in the form
   - Does IO?: UI only
 
 A test checks these layers from the source and from the types (§5,
-[ADR 0059](../../docs/adr/0059-a-test-checks-the-layers-from-the-source.md),
-[ADR 0073](../../docs/adr/0073-the-layers-check-follows-names-across-files-and-checks-types.md)).
+[ADR 0059](../../docs/adr/index.md#0059),
+[ADR 0073](../../docs/adr/index.md#0073)).
 "No IO" refuses all of `std.Io` but its `Writer` and `Reader`, its clock with it, and allows
 `std.time`, whose units and calendar read no clock
-([ADR 0127](../../docs/adr/0127-the-layers-check-names-what-does-io-and-std-time-does-none.md)).
+([ADR 0127](../../docs/adr/index.md#0127)).
 The simulator runs the seeds of an exploration on threads of the `Io` it is handed, and does no
 other IO (§5.1).
 
@@ -140,7 +140,7 @@ the state of a recorded session (§5.2).
 
 **Each effect a call asks for has its number in the call**, its *step*: 1 for the first, one
 more for each after it
-([ADR 0161](../../docs/adr/0161-an-effect-asked-for-has-its-number-in-its-call.md)). The
+([ADR 0161](../../docs/adr/index.md#0161)). The
 request `take_started` hands out carries it beside the id of the call, and a result, a failure
 and a progress report name both: the runtime takes one of the step the call waits at. One of a
 step the call has left, such as a second result of an effect resolved twice or the late progress
@@ -150,7 +150,7 @@ waits for its turn (§7.1) and was not handed out, as `unknown_request`. A cance
 alone, whatever step it is at.
 
 **An operation is steps the app core orders**
-([ADR 0060](../../docs/adr/0060-an-operation-is-steps-the-app-core-orders-and-an-executor-runs-one-effect.md)).
+([ADR 0060](../../docs/adr/index.md#0060)).
 Which step follows which, what a failed step leaves to do and what the model takes from each is
 logic, so it is in the pure core, where a journey states it and the simulation runs it. An
 executor does one piece of IO and decides nothing. Writing a note, uploading it and reading the
@@ -159,12 +159,12 @@ notebook again is three effects of one call.
 **Changes from outside the app**, such as a file watcher or the app becoming active again, come
 from a **source** the machine names, with the kinds it posts and the tasks it starts
 ([format](ui-machine-format.md), section 7.3,
-[ADR 0156](../../docs/adr/0156-the-machine-names-its-sources-and-the-host-runs-them.md)).
+[ADR 0156](../../docs/adr/index.md#0156)).
 After each message, and as part of it, the runtime reads each source's condition and the
 requests the app core gives for it (`App.sources`): a source is on once per request, each a
 **run** with an id. A source with a type of request has one run, `runs = .one`, the default,
 and the hook answers a request or none for it, or many, `.many`, and the hook answers a list
-([ADR 0204](../../docs/adr/0204-a-source-says-how-many-runs-it-has-and-an-effect-whether-it-ends-its-call.md)).
+([ADR 0204](../../docs/adr/index.md#0204)).
 It tells its driver of each run it turned on and off (`take_sources`), as it hands out the
 effects a message asked for, and the driver runs it from on to off. A run posts with its id,
 `post(run, kind, data)` and `post_task(run, task)`: the runtime refuses a
@@ -176,12 +176,12 @@ that needs IO**, such as a periodic sync, is a *task* (§7.1), which a source wi
 starts. A run that reports a change, such as a watcher, starts its task once per change: a
 task that runs once more (`while_running = .once_more`) started while its call runs begins
 again when that call ends, so the read after a change is never lost to the read before it
-([ADR 0198](../../docs/adr/0198-a-task-asked-for-while-it-runs-runs-once-more-where-it-says-so.md)).
+([ADR 0198](../../docs/adr/index.md#0198)).
 The run hears nothing of what became of a start: what the core does with a fact from outside
 is the machine's.
 
 **The time is posted by a source**
-([ADR 0158](../../docs/adr/0158-a-source-posts-the-time-and-a-message-carries-none.md)). A
+([ADR 0158](../../docs/adr/index.md#0158)). A
 message carries no time, the runtime has none, and no hook is handed one. The time is a fact
 from outside, which an app core keeps in its model as what it knows of anything outside: a
 source run by `uim.host.every` whose one kind carries a `uim.Instant`, milliseconds since the
@@ -195,7 +195,7 @@ negative difference of two times as none. A test posts the time for the run, a r
 what the log holds (§5.2), and in an exploration the world gives it (§5.1).
 
 **A quit waits for the calls that run**
-([ADR 0200](../../docs/adr/0200-a-quit-waits-for-the-calls-that-run-and-says-what-it-waits-for.md)).
+([ADR 0200](../../docs/adr/index.md#0200)).
 The action that quits is named once, among the machine's global actions, and every view takes
 it, one that takes no other global action too, whatever is on top and whatever call blocks.
 With no call in flight the session is finished at the quit. With some, the runtime is
@@ -213,7 +213,7 @@ actions: they change the model, the runtime asks the app core's `validate` for t
 and counts the edit, and the shell renders the form the next `Shown` carries. A submit sent
 while its form is not valid is refused by the form, not rejected: nothing runs, the app core
 hears of it (`App.onRefused`), and the top view is shown again
-([ADR 0125](../../docs/adr/0125-a-form-refuses-a-submit-and-the-app-core-hears-of-it.md)).
+([ADR 0125](../../docs/adr/index.md#0125)).
 
 ## 3. Executors and routing
 
@@ -238,7 +238,7 @@ The rule: **state goes in the core if a condition, a route, an operation, a vali
 reads it, or if it must survive a restart**. Everything else is visual and stays in the shell.
 A core serves every window of the app: one machine and one session, which opens a window per
 document and many at once, each of a kind the machine names
-([ADR 0216](../../docs/adr/0216-a-machine-has-windows-each-with-its-own-views-and-calls.md);
+([ADR 0216](../../docs/adr/index.md#0216);
 [format](ui-machine-format.md), section 3.5). The runtime keeps what each window has in a
 `Window`: its id and its params, its stack of views and its revision, the error it shows, the
 form of its top view with the edits and refusals of each form, its slot of blocking and detached
@@ -261,8 +261,8 @@ one message after another may read the event of its one window (`Runtime(M).One`
     handed the window it is read in, or none in a route reached in no window.
     An answer has few values, and the runtime keeps it beside the live state, per window and
     once for the app, as long as the live state stands
-    ([ADR 0196](../../docs/adr/0196-a-condition-reads-a-projection-of-the-model-that-takes-a-param.md),
-    [ADR 0224](../../docs/adr/0224-what-a-place-with-no-window-reads-and-what-a-reopen-leaves.md)).
+    ([ADR 0196](../../docs/adr/index.md#0196),
+    [ADR 0224](../../docs/adr/index.md#0224)).
     Each view gets its own **view model**
     (`App.view_model`), so shells render data without computing anything. The machine names a
     type for each view model, so the compiler checks what the app core builds. A `Shown` event
@@ -270,7 +270,7 @@ one message after another may read the event of its one window (`Runtime(M).One`
     kind, its params and its view model, which the runtime asks the app core for with every
     event, for each open view with its own params. A view under a dialog, a popover or a menu
     stays on screen, and a shell draws it from its entry, so it shows what the model says now
-    ([ADR 0169](../../docs/adr/0169-a-shown-event-carries-the-model-of-every-open-view.md)). A
+    ([ADR 0169](../../docs/adr/index.md#0169)). A
     message costs a view model for each open view; a stack is a main view and the few views
     over it. Each `Shown` event also carries `actions`, the available actions of the top view
     and the global ones, so shells enable controls without evaluating any rules: a view under
@@ -279,17 +279,17 @@ one message after another may read the event of its one window (`Runtime(M).One`
     its words, which the app core's `whyNot` hook says for the action: a shell shows them as the
     help of the disabled control, and the rule that withholds an action and the words that say
     why live in one place
-    ([ADR 0178](../../docs/adr/0178-an-action-that-is-not-offered-says-why-by-a-reason-of-its-condition.md)).
+    ([ADR 0178](../../docs/adr/index.md#0178)).
     An action kept out by a call in flight, a submit whose form is not valid and one whose
     condition names no reasons are in neither list.
 - The values of a form
   - Owner: core. The app core keeps them in a `uim.FormStore(M)`, which the library builds from
     the machine's forms. A form opens with the params of its view: `openFor(view, params)` sets
     each field that has the name of a param
-    ([ADR 0066](../../docs/adr/0066-a-form-opens-with-the-params-of-its-view.md)). The app core
+    ([ADR 0066](../../docs/adr/index.md#0066)). The app core
     presets the rest from its model and may set them; its `validate` hook returns them with an
     error and a hint per field, and the fields that are quiet: not valid, with nothing to show
-    yet ([ADR 0124](../../docs/adr/0124-a-field-is-valid-quiet-or-shows-its-error.md)). The
+    yet ([ADR 0124](../../docs/adr/index.md#0124)). The
     runtime keeps what `validate` said of the form of the top view, decides from it whether the
     form is valid, counts the edits it receives and the submits the form refused, and sends it
     with each `Shown` ([format](ui-machine-format.md), section 8). When to say nothing yet, such
@@ -308,21 +308,21 @@ one message after another may read the event of its one window (`Runtime(M).One`
   - Uses: `uim.layers.Layering(Layer)` on every file of the library or the project, with its
     source from `@embedFile`, or from `readFolder` for a folder whose files are all of one
     layer, read when the test runs
-    ([ADR 0128](../../docs/adr/0128-a-folder-of-one-layer-is-read-when-the-check-runs.md));
+    ([ADR 0128](../../docs/adr/index.md#0128));
     the build copies `src/` beside the test and gives it the copy's path. `expectTypes` on all
     the namespaces of each layer in one call, with the same rules, or `expectTypesKnowing` with
     the modules whose types it knows by path
-    ([ADR 0129](../../docs/adr/0129-the-check-by-type-knows-the-modules-a-project-names.md)).
+    ([ADR 0129](../../docs/adr/index.md#0129)).
     A module checks the files its root imports privately from a test inside it: a file of the
     module, which the root imports from a `test` declaration, imports them by path and gets the
     instances the module compiles. The file is of a layer of its own, which the module's layer
     names in `Rules.test_imports`: a `test` declaration may import it, and no other code
-    ([ADR 0197](../../docs/adr/0197-a-module-checks-its-private-files-by-type-from-a-test-inside-it.md)).
+    ([ADR 0197](../../docs/adr/index.md#0197)).
     The check by type keeps the types it has seen in a table and what is left to look at on a
     stack of its own, so its work grows with the types and places it reaches, and a chain of
     types as long as a project makes is no deeper for the compiler; it raises the compiler's
     limit of branches by that work itself
-    ([ADR 0195](../../docs/adr/0195-the-check-by-type-keeps-the-types-seen-in-a-table-and-raises-its-own-limit.md))
+    ([ADR 0195](../../docs/adr/index.md#0195))
   - Zig: `src/layers.zig`, `test/layers_test.zig`
 - Machine
   - What: What a machine compiles into, and the mistakes that keep one from compiling
@@ -457,7 +457,7 @@ while a context menu is open.
   failure, or progress of it (a `late` step). The runtime must refuse it as `stale`, and nothing
   shown may change.
 - **Windows.** The simulator sends to any window
-  ([ADR 0216](../../docs/adr/0216-a-machine-has-windows-each-with-its-own-views-and-calls.md)).
+  ([ADR 0216](../../docs/adr/index.md#0216)).
   It chooses a window among those of the last event, or the app, and an action offered there,
   the action that closes a window as any other, and sends an app action to no window; an edit
   goes to the window of its form, a stale revision is a window's, and a task of a kind starts in
@@ -471,7 +471,7 @@ while a context menu is open.
   app, with a generator of the step's own, and hands back what it did, a `Disturbed`:
   `.unchanged`, `.changed` for a change the core is told nothing of, or `.notified` with a
   notification of a kind no source posts
-  ([ADR 0170](../../docs/adr/0170-an-exploration-records-every-change-from-outside-and-asks-a-world-only-for-what-it-uses.md)).
+  ([ADR 0170](../../docs/adr/index.md#0170)).
   A change, with a notification or none, is a step that holds its seed, and a replay makes it
   again; `.unchanged` is no step. A change without a notification sends the core nothing, and
   the invariants are checked after it as after any step: what the app shows must still hold
@@ -496,7 +496,7 @@ while a context menu is open.
 - **A quit that waits.** An exploration sends the action that quits as any other it never sent
   in its view, with calls in flight or none; a random session sends none, and a session through
   a host sends it once in `quit_weight` sends of an action
-  ([ADR 0202](../../docs/adr/0202-a-session-through-the-host-quits-now-and-then.md)). While a
+  ([ADR 0202](../../docs/adr/index.md#0202)). While a
   quit waits, it goes on answering the effects held, failing them, reporting their progress and late reports, and the executor of a call that can be cancelled
   gives up with `Cancelled`, as one told to stop does; it also sends what a shell may send
   meanwhile, an edit, a task, a notification, which the runtime must refuse as `busy` and which
@@ -542,7 +542,7 @@ while a context menu is open.
   `calls(held)`, which is handed the calls the runtime holds, each with where it is in the turn
   of its subject, before each `execute`, `disturb`, `post` and `left`, and in a session through a
   host at each event; the world copies what it keeps of them
-  ([ADR 0201](../../docs/adr/0201-a-random-session-runs-through-the-host-with-the-world-on-its-threads.md)).
+  ([ADR 0201](../../docs/adr/index.md#0201)).
 - **What a failure left.** An executor that fails or is cancelled may have done some of its
   work. Where the simulator fails an effect, or cancels its call, it first asks the world's
   optional `left(arena, effect, job, failure, random)` what the effect left, with a generator
@@ -554,7 +554,7 @@ while a context menu is open.
   runs must take the same course.
 - **A world that behaves at random.** The `start` step holds a seed for the world, drawn from
   the generator, and the world's optional `begin(seed)` hook gets it before the runtime starts
-  ([ADR 0070](../../docs/adr/0070-the-start-of-a-session-carries-the-seed-of-its-world.md)). The
+  ([ADR 0070](../../docs/adr/index.md#0070)). The
   world seeds its own generator with it and draws from that for the state it starts in and in
   `execute`, and from nothing else. `candidates`, and a `fail` that returns null, run while a
   message is chosen and not when its step is replayed, so what they do at random they work out
@@ -566,19 +566,19 @@ while a context menu is open.
 
 A random session (`simulate`) starts at the first view. An **exploration** (`explore`) goes on
 from where earlier sessions reached something new, and says what no session reached
-([ADR 0069](../../docs/adr/0069-the-simulator-explores-from-the-prefixes-that-reached-something-new.md)):
+([ADR 0069](../../docs/adr/index.md#0069)):
 
 - **Points.** A point is one thing of the machine's tables that happened: a view was shown, an
   action a view accepts was sent there while available, where its condition can hold (one that
   reads a param the view doesn't hold, or holds there for no values of the few-valued variables
   it reads beside the view, can't,
-  [ADR 0077](../../docs/adr/0077-a-condition-names-the-variables-it-reads.md)), a case of a
+  [ADR 0077](../../docs/adr/index.md#0077)), a case of a
   route or its `otherwise` was taken, where some place takes it (below), an effect was asked
   for or ended with a result or an
   error, a report for a step that asked for an effect came after its call left that step and
   was refused as stale (`stale`; an effect that ends every call that asks for it, `ends_call`,
   has no such point, as no call leaves its step for a later one,
-  [ADR 0204](../../docs/adr/0204-a-source-says-how-many-runs-it-has-and-an-effect-whether-it-ends-its-call.md)),
+  [ADR 0204](../../docs/adr/index.md#0204)),
   a call of an operation
   ended, an operation took one of its error routes or one of the machine's, a task was started,
   a notification of a kind was sent, the world changed from outside and notified nothing
@@ -600,7 +600,7 @@ from where earlier sessions reached something new, and says what no session reac
   runs has neither point. An action of a view was withheld for a reason
   while the view was the top one: a view has a point for each reason the `when` of an action it
   accepts can give there (`M.conditions.reasonsIn`), so an exploration seeks each
-  ([ADR 0178](../../docs/adr/0178-an-action-that-is-not-offered-says-why-by-a-reason-of-its-condition.md)).
+  ([ADR 0178](../../docs/adr/index.md#0178)).
   `Simulation(M).Point` names one with
   the machine's enums, and `Simulation(M).points` lists them all, built at compile time from
   the tables. The simulator sees the views, actions, effects and forms; the runtime tells the
@@ -616,7 +616,7 @@ from where earlier sessions reached something new, and says what no session reac
   variable has many values, each case is tried alone: one that holds for no values is not
   taken, nor is any way after one that holds for every value; every other way is. A way no
   place takes has no point (`M.conditions.ways_taken`, `M.conditions.waysFrom`)
-  ([ADR 0205](../../docs/adr/0205-the-ways-of-a-route-are-tried-and-a-project-names-the-points-no-round-can-reach.md)).
+  ([ADR 0205](../../docs/adr/index.md#0205)).
 - **The points no round can reach.** What the machine says makes no point: an action whose
   condition can't hold in a view, a way no place takes, a source of one run on twice and a report
   late for an effect that ends its call. What only the app core keeps out, the project names: its
@@ -639,9 +639,9 @@ from where earlier sessions reached something new, and says what no session reac
   null where it holds none, with at most `uim.compile.tried_values` combinations; conditions
   that read the same have one. So a state that no message ended in before is kept though it
   made no point reachable yet
-  ([ADR 0078](../../docs/adr/0078-the-simulator-keeps-the-prefixes-that-ended-with-new-values.md)),
+  ([ADR 0078](../../docs/adr/index.md#0078)),
   and so is one where a menu first ended on an item of a new answer
-  ([ADR 0196](../../docs/adr/0196-a-condition-reads-a-projection-of-the-model-that-takes-a-param.md)).
+  ([ADR 0196](../../docs/adr/index.md#0196)).
   The runtime asks the app core for an answer as it handles the messages, so a step is
   replayed and shrunk as it is, and a world implements nothing for it.
 - **Rounds.** Each round makes a fresh core, replays a prefix and sends `budget.messages` random
@@ -652,7 +652,7 @@ from where earlier sessions reached something new, and says what no session reac
   for each other view with a point of it where it never was. An action that leads to a route,
   directly or through other routes, counts as never sent while a way of such a route that it
   takes from its view was never taken: sending it again may take the way left
-  ([ADR 0095](../../docs/adr/0095-an-action-counts-as-never-sent-while-its-route-has-a-way-not-taken.md)).
+  ([ADR 0095](../../docs/adr/index.md#0095)).
   The actions at a prefix's end are those of the top view of every window. A prefix weighs less
   each time its round reached nothing new, no point and no combination of values, and the points
   that share a prefix share that record; one after which no window shows a view and the app
@@ -680,7 +680,7 @@ from where earlier sessions reached something new, and says what no session reac
 - **Seeds.** `explore(gpa, io, &maker, seeds, budget)` runs an exploration for each seed of the
   list, with the budget for each, on a thread of `io` of its own; a list of one runs on the
   caller's thread
-  ([ADR 0180](../../docs/adr/0180-an-exploration-runs-several-seeds-at-once-and-a-point-any-of-them-reaches-is-reached.md)).
+  ([ADR 0180](../../docs/adr/index.md#0180)).
   The seeds share nothing: each has its own cores, worlds and runtimes, which `maker.make(a)`
   makes on its thread with the allocator `a` it is handed, and its own record. `maker` is a
   `*const`, or the exploration doesn't compile. Every seed allocates from `gpa`, which
@@ -701,7 +701,7 @@ from where earlier sessions reached something new, and says what no session reac
 
 A **session through a host** (`simulateHosted(gpa, io, &maker, seed, budget)`) runs the
 machine as an app does, with the world on the host's threads
-([ADR 0201](../../docs/adr/0201-a-random-session-runs-through-the-host-with-the-world-on-its-threads.md)):
+([ADR 0201](../../docs/adr/index.md#0201)):
 
 - **The host.** It runs any machine, one that names its windows too: it sends to every window
   and to the app, as `simulate` does, and the host's events hold every window (§6.4). It makes a
@@ -715,10 +715,10 @@ machine as an app does, with the world on the host's threads
   shown event, with the same payloads and edits, misuses, cancels, tasks, changes from outside
   and posts. Where the view offers the action that quits, the session sends it once in
   `quit_weight` (128) sends of an action, and chooses among the others otherwise
-  ([ADR 0202](../../docs/adr/0202-a-session-through-the-host-quits-now-and-then.md)): a session
+  ([ADR 0202](../../docs/adr/index.md#0202)): a session
   of a few hundred messages quits about once, with calls in flight or none. It queues each
   message with the host, and knows the event that answers it by the number the event names
-  ([ADR 0199](../../docs/adr/0199-an-event-names-the-message-it-answers.md)). It waits for the
+  ([ADR 0199](../../docs/adr/index.md#0199)). It waits for the
   answer to an action, an edit and a notification, which lead to an event for sure, and chooses
   on at once after one that may lead to none: a cancel, a start of a task, what a run posts. An
   effect no executor ran yet it fails now and then in place of running it, with `fail` and
@@ -728,7 +728,7 @@ machine as an app does, with the world on the host's threads
 - **The end.** The session ends at the `finished` that follows a quit, of its choosing or its own
   once `budget` messages are chosen, which it sends again where it was not taken, as one sent on
   a view another event changed is not; the quit waits for the calls that run
-  ([ADR 0200](../../docs/adr/0200-a-quit-waits-for-the-calls-that-run-and-says-what-it-waits-for.md)),
+  ([ADR 0200](../../docs/adr/index.md#0200)),
   so a call that never ends hangs the test, and the session needs no clock. With nothing to
   send and no call held, it quits; a machine where no action quits ends there.
 - **One lock.** The session holds one lock around every hook of the world: `execute` on an
@@ -772,7 +772,7 @@ The invariants live in two places:
     ended with, by the error route it follows, and the simulator, the probe while it runs,
     reports an `Internal` once, with its cause, at the check after the message the call ended
     in, whether the route shows the error or is quiet; what the event carries is not read for it
-    ([ADR 0211](../../docs/adr/0211-the-simulator-holds-an-internal-error-by-the-call-that-ended-with-it.md)).
+    ([ADR 0211](../../docs/adr/index.md#0211)).
     A session through a host holds it the same way. Every view other than a main view can be left. An effect in flight is held by
     an executor. No two writers of one subject hold its turn at once, a writer waits only behind
     a writer of its subject, and a call that only reads its subject never waits. No two effects
@@ -800,11 +800,11 @@ The invariants live in two places:
 ### 5.2 Recording and replaying a session
 
 A session's messages are enough to reach its state again, so a bug report carries them
-([ADR 0072](../../docs/adr/0072-the-runtime-tells-a-recorder-each-message-and-a-log-replays-them.md)).
+([ADR 0072](../../docs/adr/index.md#0072)).
 
 A log is handed out a line at a time, as each message is done, and says what it was recorded
 on, so a replay refuses a log of another machine and says where it takes another course
-([ADR 0160](../../docs/adr/0160-a-log-is-handed-out-line-by-line-and-says-what-it-was-recorded-on.md)).
+([ADR 0160](../../docs/adr/index.md#0160)).
 
 - **What is recorded.** The runtime's optional `recorder` is told each message it receives,
   with its data, before it handles it: a `Runtime(M).Input`, one case per message function
@@ -877,7 +877,7 @@ on, so a replay refuses a log of another machine and says where it takes another
   words what the session worded. `reader.replay(rt)` replays the rest at once and returns the
   last message it replayed. A `failed` event holds a `Runtime(M).Failed`, beside the
   `Runtime(M).Rejected` of a `rejected` one
-  ([ADR 0135](../../docs/adr/0135-a-replay-says-how-each-message-ended.md)).
+  ([ADR 0135](../../docs/adr/index.md#0135)).
 - **Checked.** `test/message_log_test.zig` records sessions the simulator drives with every
   kind of message, reads each log back and replays it on a fresh core, every check holding,
   which records the same log again and reaches the same state and view, and whose hooks were
@@ -937,7 +937,7 @@ handles the messages, whichever thread sent each. A message of an executor, of a
 the host itself is numbered as the shell's are; a query and the host's stop are not messages,
 and take none. Each function that queues a message returns its number, `run.post` and
 `run.start` among them, and each event names the message it answers (§6.3)
-([ADR 0199](../../docs/adr/0199-an-event-names-the-message-it-answers.md)).
+([ADR 0199](../../docs/adr/index.md#0199)).
 
 **Concurrency lives only in the executors.** File and network work runs on the threads of the
 host's `Io`, or whatever IO mechanism the executors use, and posts its outcome back to the
@@ -1039,7 +1039,7 @@ whichever machine it runs: one that names no windows has its one window in each.
   take that outcome as an executor's. A stop may cross an outcome already sent, and the shell
   passes over a stop of an effect it resolved. A shell that passes no stop callback hears of no
   stop
-  ([ADR 0212](../../docs/adr/0212-a-shell-is-told-to-stop-an-effect-of-its-own-where-an-executor-is-told-to-stop.md)).
+  ([ADR 0212](../../docs/adr/index.md#0212)).
 - **Sources.** A route names the runner of a source: `Host(M).sourceRoute(source, &impl)`. The
   host runs a source as it runs an effect: for each run the runtime turns on, it makes a `Run`
   with a copy of the run's request and runs the runner on a thread of its own, from on to off.
@@ -1051,12 +1051,12 @@ whichever machine it runs: one that names no windows has its one window in each.
   tells the runtime with `end_run`, with the error it returned. A task a run starts that can't
   start now doesn't, without an event, and a message of a run that is off is an ordinary race,
   dropped without one
-  ([ADR 0156](../../docs/adr/0156-the-machine-names-its-sources-and-the-host-runs-them.md)).
+  ([ADR 0156](../../docs/adr/index.md#0156)).
   `run.start(task)` returns the number of its message, as `run.post` does, 0 once the run is
   off, when nothing is sent; whether the start was taken, marked a call that runs, or was
   refused is the core's, and a runner that reports each change once relies on a task that runs
   once more, not on starting again
-  ([ADR 0198](../../docs/adr/0198-a-task-asked-for-while-it-runs-runs-once-more-where-it-says-so.md)).
+  ([ADR 0198](../../docs/adr/index.md#0198)).
 - **Intervals.** `uim.host.every` is the library's runner of a source whose request is an
   interval, `uim.Every`: each time the interval has passed, a run posts the one kind its source
   posts, or starts the one task its source starts; with `at_once`, it does so also as it is
@@ -1073,7 +1073,7 @@ whichever machine it runs: one that names no windows has its one window in each.
   shell stops a run when it is told it is off and at no other time: every run it is told is on,
   it is told once is off, by a message, at a quit or a failure, or at `destroy`, unless it ended
   by itself
-  ([ADR 0206](../../docs/adr/0206-destroy-turns-off-every-run-through-the-callback-that-turned-it-on.md)).
+  ([ADR 0206](../../docs/adr/index.md#0206)).
 - **Events.** Each message ends in at most one event for the callback: `shown`, `rejected`,
   `finished` or `failed`, handed to `onEvent` with the `Answers` of its message: its number, the
   runtime's `Message` that names its function and its id, and its `Sender`. A job's progress is
@@ -1116,8 +1116,8 @@ whichever machine it runs: one that names no windows has its one window in each.
   queued after the host's stop. The host then tells every executor to stop and waits for the
   executors and the runners; no callback runs after `destroy` returns, and by then every effect
   whose outcome the host did not handle has been told to stop
-  ([ADR 0206](../../docs/adr/0206-destroy-turns-off-every-run-through-the-callback-that-turned-it-on.md),
-  [ADR 0212](../../docs/adr/0212-a-shell-is-told-to-stop-an-effect-of-its-own-where-an-executor-is-told-to-stop.md)).
+  ([ADR 0206](../../docs/adr/index.md#0206),
+  [ADR 0212](../../docs/adr/index.md#0212)).
 
 ### 6.5 C ABI
 
@@ -1131,7 +1131,7 @@ and is handed no environment: what a project uses of the shell's environment is 
 settings, which the shell fills, and the project's `create` gets the settings. The core's `Io`
 holds no environment on any platform, so a child process started through it gets only the
 `environ_map` the project passes, and a project names its program by a path
-([ADR 0056](../../docs/adr/0056-a-core-has-no-environment-and-its-settings-name-what-it-uses.md)).
+([ADR 0056](../../docs/adr/index.md#0056)).
 Every message function, `app_start` among them, returns the number of its message (§6.2), a
 `uint64_t`. Until `app_start` every message function returns 0, a number no message gets, at
 once and queues nothing: a message sent before it is dropped, and no event answers it. A message
@@ -1142,7 +1142,7 @@ The shells get the ABI as one C header, which `uim-gen --prefix=app` writes from
 and its Zig types at build time. A project's build calls `addMachineHeader` with the machine's
 file and the modules it imports beside `uim`, a module of the build's options among them, which
 the generator compiles for the host
-([ADR 0183](../../docs/adr/0183-a-machines-header-is-generated-with-the-modules-its-build-names.md)).
+([ADR 0183](../../docs/adr/index.md#0183)).
 The header declares the functions, the event structs, an id type for
 every kind of id, a struct for every type a value of the ABI uses, and typed `static inline`
 functions for the machine at hand. These are its parts that are the same for every machine:
@@ -1483,12 +1483,12 @@ static inline const char *app_SortOrder_text(app_SortOrder value);  /* NULL for 
   opened, each an `app_window` with its id, its kind, its params, its stack of views, the error
   and the form of its top view, its actions and those withheld, its `revision`, its `front` and
   whether it is `closing`
-  ([ADR 0216](../../docs/adr/0216-a-machine-has-windows-each-with-its-own-views-and-calls.md)).
+  ([ADR 0216](../../docs/adr/index.md#0216)).
   `app_find_window(event, id)` finds one by its id, `app_window_params_<Kind>(window)` reads the
   params of a window of a kind that has them, and `app_blocking(event, window)` the call the
   window waits for, or the app for 0. The event holds `app_actions`, the app's actions offered
   with no window, and `error`, the app's error that no window shows
-  ([ADR 0224](../../docs/adr/0224-what-a-place-with-no-window-reads-and-what-a-reopen-leaves.md)).
+  ([ADR 0224](../../docs/adr/index.md#0224)).
   A message of the user's names its window by its id, an `app_window_id`, 0 for the app: the
   core gives a window its id as it opens and never gives it again. A call in flight, a shell
   effect and a run say the window they are of, 0 for none. A machine that names no windows has
@@ -1497,7 +1497,7 @@ static inline const char *app_SortOrder_text(app_SortOrder value);  /* NULL for 
 - **The open views.** The `stack` of a window has an entry for each open view, the bottom
   one first and the top one last, each an `app_open_view` with its view's id, its kind, its
   params and its view model
-  ([ADR 0169](../../docs/adr/0169-a-shown-event-carries-the-model-of-every-open-view.md)).
+  ([ADR 0169](../../docs/adr/index.md#0169)).
   `app_top(window)` gives the top one, which takes the input; `app_find_view(window, view)` the
   entry of a view wherever it is, the one nearest the top if the view is open twice.
   `app_shown_<View>(window)`, `app_params_<View>(window)` and `app_form_<Form>(window)` read the
@@ -1512,7 +1512,7 @@ static inline const char *app_SortOrder_text(app_SortOrder value);  /* NULL for 
   that of the entry nearest the top whose model is of the type. The header lists the views, so
   a shell that draws every view of one type with one piece of code names none of them, and a
   view the machine adds with the type is read without a change to the shell
-  ([ADR 0130](../../docs/adr/0130-the-header-reads-a-view-model-by-its-type-too.md)).
+  ([ADR 0130](../../docs/adr/index.md#0130)).
   `app_blocking(event, window)` finds
   the entry of a shown event's `running` that the window waits for, or `NULL`. An entry's `doing` is what the app
   core's `doing` hook says of the call and its step, a text that is empty without the hook and
@@ -1523,7 +1523,7 @@ static inline const char *app_SortOrder_text(app_SortOrder value);  /* NULL for 
   (not a struct without fields), reads it as its struct,
   and `NULL` for an entry that waits for another effect or has none; `app_running` has one
   layout for every machine, and its `effect` is the tag
-  ([ADR 0064](../../docs/adr/0064-an-entry-of-running-carries-its-progress-and-its-words-are-built-once.md)).
+  ([ADR 0064](../../docs/adr/index.md#0064)).
   `app_progress_as_<Type>(running)`, one per type that an effect names as its progress and that
   passes something, reads it as that struct for an entry whose effect is any of those that
   report the type, and `NULL` otherwise: the header lists the effects, so a shell that shows the
@@ -1531,7 +1531,7 @@ static inline const char *app_SortOrder_text(app_SortOrder value);  /* NULL for 
   read without a change to the shell. A type that is an enum reads as the pointer to its
   `uint32_t`, as the function of an effect does. `progress_as_<Type>` is checked with the other
   names
-  ([ADR 0068](../../docs/adr/0068-the-header-reads-the-progress-of-a-call-by-its-type-too.md)).
+  ([ADR 0068](../../docs/adr/index.md#0068)).
   And they pass each as its struct: one
   `app_send_<action>` per action, with the action's payload or without one (ADR 0050),
   `app_edit_<Form>_<field>` with one field's value, `app_report_<Effect>` with the progress
@@ -1588,7 +1588,7 @@ static inline const char *app_SortOrder_text(app_SortOrder value);  /* NULL for 
     `NULL` unless the tag names the case. A string case is its `const char *`, a case of
     `*const T` points to the `T`, and a case without a value (`void` or a struct without fields)
     has no field. It is laid out as an event is, whose `type` names the one pointer that is set
-    ([ADR 0061](../../docs/adr/0061-a-tagged-union-crosses-the-c-abi-as-a-tag-and-a-pointer-per-case.md))
+    ([ADR 0061](../../docs/adr/index.md#0061))
   - every struct is declared before any is defined, so one can point to another; a struct is
     defined after the structs it holds by value
 
@@ -1622,7 +1622,7 @@ static inline const char *app_SortOrder_text(app_SortOrder value);  /* NULL for 
   `app_<Union>_text(tag)`, which takes the tag. A form whose fields type declares
   `pub fn label(field: std.meta.FieldEnum(@This())) []const u8` gets `app_<Form>_label(field)`,
   which returns the label of the field and `NULL` for a value that is no field
-  ([ADR 0076](../../docs/adr/0076-a-form-labels-its-fields-as-an-enum-words-its-cases.md)). A
+  ([ADR 0076](../../docs/adr/index.md#0076)). A
   literal holds printable ASCII as it is, escapes `"`, `\` and `?` (no trigraph), writes a
   newline as `\n` and every other byte, UTF-8 among them, as a three-digit octal escape, which
   can't run into the character after it, as a hex escape can. A text with values in it is
@@ -1712,7 +1712,7 @@ It says what the machine does while its call runs, whatever steps the call takes
   action and payload, its params, its request, its step and what it kept, read-only and valid
   during the hook; null for a call of another operation. A call that waits for its turn was
   prepared when it was made, so a view model says what it is about to change before it starts
-  ([ADR 0131](../../docs/adr/0131-a-reading-hook-reads-what-a-call-in-flight-was-made-with.md)).
+  ([ADR 0131](../../docs/adr/index.md#0131)).
   The `shown` event carries the list too, and each of its entries also says what the call is
   doing, in the words of the app core's `doing` hook, which the runtime asks once per call when
   it builds the event (ADR 0064). An entry of an event holds no call, and is not handed to a
@@ -1723,7 +1723,7 @@ It says what the machine does while its call runs, whatever steps the call takes
   the event's view models. `Runtime.running(a)` hands a driver that calls a hook itself the
   list the hooks get, valid until the next message; a driver that calls one with no calls
   passes `&.{}`
-  ([ADR 0203](../../docs/adr/0203-a-driver-has-the-calls-in-flight-from-the-runtime-and-an-event-hands-none-to-a-hook.md)).
+  ([ADR 0203](../../docs/adr/index.md#0203)).
 - **Tasks.** The machine declares tasks under `tasks`, for example
   `.{ .name = .AutoSync, .op = .@"Op.Sync", .when = .signedIn }`. A source starts one, such as
   an interval, `.{ .name = .@"Sync.Due", .starts = &.{.AutoSync}, .when = .signedIn, .request =
@@ -1758,11 +1758,11 @@ It says what the machine does while its call runs, whatever steps the call takes
   other readers, and no writer waits for it. What it reads may be a writer's half-done state, and
   its outcome reaches `step` whenever it arrives: the app core names what its readers read so
   that the answer doesn't change, or drops or sets right what a half-done state brought
-  ([ADR 0081](../../docs/adr/0081-a-call-that-only-reads-its-subject-takes-no-turn.md)).
+  ([ADR 0081](../../docs/adr/index.md#0081)).
 - **The effects of one turn run one at a time.** What calls of different subjects touch for one
   step, such as a file of the app's, is a turn the machine names, which an effect takes
   ([format](ui-machine-format.md), section 5,
-  [ADR 0216](../../docs/adr/0216-a-machine-has-windows-each-with-its-own-views-and-calls.md)). A
+  [ADR 0216](../../docs/adr/index.md#0216)). A
   step that asks for such an effect waits until no effect of the turn asked for before it is in
   flight, across every call, in the order the steps asked, and holds the turn while its effect
   runs. Meanwhile the call is at its step with no effect handed out: its entry of `running` has
@@ -1803,7 +1803,7 @@ It says what the machine does while its call runs, whatever steps the call takes
      shows no error: the event carries none, and the one shown before is cleared, while `step`
      is handed `Cancelled` all the same
      ([format](ui-machine-format.md), section 5;
-     [ADR 0208](../../docs/adr/0208-an-error-route-says-that-its-error-is-not-shown-and-a-cancel-shows-none.md)).
+     [ADR 0208](../../docs/adr/index.md#0208)).
 - **Late messages.** `progress`, `cancel` and `resolve` for a call that is no longer in flight
   are ignored. They are ordinary races: the user presses Cancel as the result arrives, or a newer
   call replaced the one that just finished. `progress` and `resolve` of a step the call has left
@@ -1825,23 +1825,23 @@ It says what the machine does while its call runs, whatever steps the call takes
   effects the operation lists, each with its result or its error, and answers with `M.Next(op)`,
   the request of one of them, `done` or `fail`. The app core switches over `last` without a
   default. The wrong shape, and the request or the result of another effect, don't compile
-  ([ADR 0039](../../docs/adr/0039-a-hook-is-called-with-the-types-of-its-case.md),
-  [ADR 0060](../../docs/adr/0060-an-operation-is-steps-the-app-core-orders-and-an-executor-runs-one-effect.md)).
+  ([ADR 0039](../../docs/adr/index.md#0039),
+  [ADR 0060](../../docs/adr/index.md#0060)).
   Nor does an action that can't reach the operation, in a hook's switch over `call.action`, or a
   payload of the wrong type in `send`
-  ([ADR 0047](../../docs/adr/0047-a-reducer-gets-its-request-and-an-action-has-the-types-of-its-case.md)).
+  ([ADR 0047](../../docs/adr/index.md#0047)).
   An action has one payload type in the whole machine, and its case of `call.action` holds it
-  ([ADR 0050](../../docs/adr/0050-an-action-has-one-payload-type-and-a-call-carries-it-with-its-action.md)).
+  ([ADR 0050](../../docs/adr/index.md#0050)).
   The reading hooks, `state`, `prepare`, `viewModel`, `validate`, `doing`, `whyNot`, `slice`,
   `subject`, `sources` and `project`, are called on a `*const T` and take `*const T` or `T`;
   `App.of` refuses one that
   takes a pointer it can write through, such as `App.viewModel must take *const App: it only
   reads`. The other hooks take `*T`. `const` is shallow: it rules out a write to the app core's
   own fields, not one through a pointer the app core holds
-  ([ADR 0062](../../docs/adr/0062-a-hook-that-only-reads-gets-a-const-app-core.md)). So
+  ([ADR 0062](../../docs/adr/index.md#0062)). So
   `prepare` is a function of the model and the call: what a call changes when it starts, its
   first `step` changes, which for a call that waits for one of its subject is when its turn
-  comes ([ADR 0079](../../docs/adr/0079-prepare-only-reads-and-a-call-changes-the-model-in-its-first-step.md)).
+  comes ([ADR 0079](../../docs/adr/index.md#0079)).
 - **What a call keeps.** An operation may name the type of what its calls keep between their
   steps, `keeps`, a struct whose every field has a default; `M.KeptOf(op)` is that type, `void`
   without one. A call starts with `.{}`. `step` gets the call as `StepCall(op)`, whose `kept` is
@@ -1850,7 +1850,7 @@ It says what the machine does while its call runs, whatever steps the call takes
   M.KeptOf(op)`: null in `prepare` and `subject`, and for a call that was not prepared. The
   runtime frees both when the call ends, with `done`, with an error, or as a call a newer one
   replaced. It crosses no C ABI, is no part of `running`, and the simulator makes no value of it
-  ([ADR 0063](../../docs/adr/0063-a-call-keeps-a-value-of-the-app-cores-between-its-steps.md)).
+  ([ADR 0063](../../docs/adr/index.md#0063)).
 - **The call of a step.** A call takes no step before `prepare` made its request, so
   `StepCall(op).request` is an `M.OpRequestOf(op)`, the empty request for an operation without a
   request type; in `Call(op)` it is optional, since `prepare`, `subject` and `applyError` for a
@@ -1858,7 +1858,7 @@ It says what the machine does while its call runs, whatever steps the call takes
   is the call as a `Call(op)`: the same values, with `kept` as a `*const` and without `keep`. A
   function that `step` and another hook both use takes a `Call(op)`, and `step` hands it
   `call.read()`
-  ([ADR 0067](../../docs/adr/0067-the-call-of-a-step-has-its-request-and-reads-as-the-call-of-the-other-hooks.md)).
+  ([ADR 0067](../../docs/adr/index.md#0067)).
 - **The effect of a step.** `call.effect` is the effect of `call.step` as an `M.Effect`, null
   where `call.step` is, and `M.effectOf(op, e)` is the `M.Effect` of a case of `M.EffectOf(op)`.
   `M.requestOf(op, step)` is a `M.StepOf(op)` as the `M.Request` of one of all effects, and
@@ -1867,7 +1867,7 @@ It says what the machine does while its call runs, whatever steps the call takes
 - **An effect that ends its call.** An effect with `ends_call` is the last step of every call
   that asks for it: after it, `step` answers `done` or `fail`, and an effect it asks for is not
   asked for, the call failing with `Internal`, which the simulator reports as any `Internal`
-  ([ADR 0204](../../docs/adr/0204-a-source-says-how-many-runs-it-has-and-an-effect-whether-it-ends-its-call.md)).
+  ([ADR 0204](../../docs/adr/index.md#0204)).
 - **From outside the core** a value arrives as a case of a union: a shell's `resolve`, a
   driver's `progress`. A result of another effect than the one in flight becomes the error
   `Internal`, which `step` is handed; progress data of another effect is `rejected`.
@@ -1889,7 +1889,7 @@ It says what the machine does while its call runs, whatever steps the call takes
   `routesOf` goes once through its list, and a machine of 200 effects compiles and routes
   with the default limit in the project's code, as does one of 1100 actions in a view and 1100
   cases in a route
-  ([ADR 0134](../../docs/adr/0134-the-library-checks-routes-in-one-pass-and-raises-the-branch-limit-its-own-work-needs.md)).
+  ([ADR 0134](../../docs/adr/index.md#0134)).
 - **Names found by a hash.** Where the library looks a name up among many at compile time, it
   keeps the names in a table hashed on their bytes (`check.NameTable`), whose `get` gives the
   first put of a name, as a search in their order does: the action names of `compile.zig`, the

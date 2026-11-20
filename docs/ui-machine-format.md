@@ -160,7 +160,7 @@ pub const Preview = union(enum) {
 - **A tagged union** is a value that is one of several things, each with its own data, such
   as a preview that is empty, a text or an image. It stands where an enum may: as a field, as
   the item of a list, and as a whole value where the machine doesn't ask for a struct
-  ([ADR 0061](../../docs/adr/0061-a-tagged-union-crosses-the-c-abi-as-a-tag-and-a-pointer-per-case.md)).
+  ([ADR 0061](../../docs/adr/index.md#0061)).
   A case holds no value (`void` or a struct without fields), or a string, a number, a bool, an
   enum, a struct or a union, or a `*const T` of a struct or a union, through which a union may
   hold itself. A case that is a list or a `?T` gets a struct of its own, and a case can't be
@@ -276,7 +276,7 @@ operation.
   every view, one without `global` too, so an app names the action that quits once and every
   view takes it, whatever is on top and whatever call blocks. An app that asks before it quits
   gives that action a route to its question, which is no action that quits
-  ([ADR 0200](../../docs/adr/0200-a-quit-waits-for-the-calls-that-run-and-says-what-it-waits-for.md)).
+  ([ADR 0200](../../docs/adr/index.md#0200)).
   So is the global action whose `do` is `.close`, the one that closes a window, of which a machine
   has one at most (section 3.5). Every view also accepts the app's actions, where neither its own
   nor a global one it takes has the name
@@ -342,7 +342,7 @@ whose `when` names a condition with reasons (section 6) that gives `.no` is *wit
 `Shown` event lists it in `withheld` with the reason and `why`, the reason in the app's words,
 which the app core's `whyNot` hook says for the action. A shell shows `why` as the help of the
 disabled control. No action is both available and withheld
-([ADR 0178](../../docs/adr/0178-an-action-that-is-not-offered-says-why-by-a-reason-of-its-condition.md)).
+([ADR 0178](../../docs/adr/index.md#0178)).
 Every other action that is not available is in neither list, and nothing says why: one whose
 condition names no reasons, or can't hold in the view; one a call in flight keeps out, which
 `running` says, whatever its condition gives; and a submit whose form is not valid while its
@@ -445,7 +445,7 @@ The app core builds a view model for each open view, `view_model(view, params, r
 the view's own params, and the shell renders it. The runtime asks for every open view with each
 `Shown` event, so a view under a dialog, a popover or a menu, which stays on screen, shows what
 the model says now
-([ADR 0169](../../docs/adr/0169-a-shown-event-carries-the-model-of-every-open-view.md)).
+([ADR 0169](../../docs/adr/index.md#0169)).
 `view_model` is its type, a struct like `params`; `NotesModel` is in the example of section
 1.2. A view model carries only the first part of a long list; the shell reads the rest with
 `slice(window, list, offset, limit)`, which returns the items in that range of the window's
@@ -467,9 +467,9 @@ and gives the type of their items.
 
 A core serves every window of the app: one machine and one session, which opens a window per
 document and many at once
-([ADR 0216](../../docs/adr/0216-a-machine-has-windows-each-with-its-own-views-and-calls.md),
-[ADR 0220](../../docs/adr/0220-a-window-with-no-view-the-close-that-asks-and-the-steps-of-the-windows.md),
-[ADR 0221](../../docs/adr/0221-what-a-busy-window-takes-and-what-a-message-to-no-window-is.md)).
+([ADR 0216](../../docs/adr/index.md#0216),
+[ADR 0220](../../docs/adr/index.md#0220),
+[ADR 0221](../../docs/adr/index.md#0221)).
 
 ```zig
 .windows = &.{
@@ -514,7 +514,7 @@ document and many at once
   is not offered while the window's slot is taken, and reached from an operation's `then` while it
   is, fails the operation with `Busy`; reached through an error route while it is, the routing
   ends there, and the window stays as it is with the error that was being routed
-  ([ADR 0224](../../docs/adr/0224-what-a-place-with-no-window-reads-and-what-a-reopen-leaves.md)).
+  ([ADR 0224](../../docs/adr/index.md#0224)).
   The window's concurrent calls and tasks go on over a `.reopen`, with the window they were made
   in, and its counts of edits and refusals are kept. `.close` closes the window it is reached in.
 - **The start and the app.** The machine's `start` runs in no window. So do the app's actions,
@@ -582,7 +582,7 @@ state, the top view, which may be none yet, the action's context and a param of 
 action's payload and the current error (section 6).
 
 A way of a route can set params, for the view or the operation it leads to and for what
-follows ([ADR 0132](../../docs/adr/0132-a-way-of-a-route-sets-constant-params.md)):
+follows ([ADR 0132](../../docs/adr/index.md#0132)):
 
 ```zig
 .{ .name = .@"Export.Route", .cases = &.{
@@ -635,7 +635,7 @@ the action submitted, and the view stack) and hands it to the app core:
   an error that fails the operation. Whoever drives the runtime runs the effect and reports back
   with `resolve(id, step, …)`, under the id of the call and the effect's step: 1 for the first
   effect the call asks for, one more for each after it
-  ([ADR 0161](../../docs/adr/0161-an-effect-asked-for-has-its-number-in-its-call.md)). `step`
+  ([ADR 0161](../../docs/adr/index.md#0161)). `step`
   is handed how the effect ended, folds that into the model and answers with the next. One
   effect of a call is in flight at a time.
   What the machine does meanwhile depends on the operation's `mode` (section 5.2).
@@ -678,7 +678,7 @@ last step.
   call are handed the error as from any route, and a route it leads to reads it (`.@"error"`,
   section 6). Such as a cancel, after which the view the call was made from is shown as it
   was: `.{ .name = .Cancelled, .do = .stay, .quiet = true }`
-  ([ADR 0208](../../docs/adr/0208-an-error-route-says-that-its-error-is-not-shown-and-a-cancel-shows-none.md)).
+  ([ADR 0208](../../docs/adr/index.md#0208)).
 
 **The fields of an operation:**
 
@@ -710,7 +710,7 @@ last step.
   or an error, `Cancelled` among them, `step` answers `done` or an error. Where `step` asks for
   an effect after it, the runtime asks for none and fails the call with `Internal`, as if `step`
   had answered so. `false` by default
-  ([ADR 0204](../../docs/adr/0204-a-source-says-how-many-runs-it-has-and-an-effect-whether-it-ends-its-call.md)),
+  ([ADR 0204](../../docs/adr/index.md#0204)),
   such as an effect that saves what a call made, after which nothing is left to do:
   `.{ .name = .@"Notebook.Save", .request = Notebook, .ends_call = true }`. A report for a step
   of such an effect is never late for a call at a later step, so an exploration has no point of
@@ -757,12 +757,12 @@ the place for the latter. Latest wins for a reader as for any concurrent call: t
 begins at once, beside the effect of the one it replaced, which holds nothing. A reader is listed
 in `running` as any call; it leaves the view as it is, blocked while a blocking writer runs, and
 a blocking reader blocks it as any blocking call does
-([ADR 0081](../../docs/adr/0081-a-call-that-only-reads-its-subject-takes-no-turn.md)).
+([ADR 0081](../../docs/adr/index.md#0081)).
 
 **The effects of one turn run one at a time.** What many calls of different subjects touch for
 one step, such as a file of the app's that the calls of several documents write, is a **turn**
 the machine names, and an effect that touches it takes the turn
-([ADR 0216](../../docs/adr/0216-a-machine-has-windows-each-with-its-own-views-and-calls.md)):
+([ADR 0216](../../docs/adr/index.md#0216)):
 
 ```zig
 .turns = &.{.Library},
@@ -812,7 +812,7 @@ the machine names, and an effect that touches it takes the turn
   `not_available` (section 3.5). In a machine that names no windows every task is of the kind
   `main`.
 - **A start while it runs** does what the task's `while_running` says
-  ([ADR 0198](../../docs/adr/0198-a-task-asked-for-while-it-runs-runs-once-more-where-it-says-so.md)):
+  ([ADR 0198](../../docs/adr/index.md#0198)):
   - `.refused`, the default: it is rejected as `already_running`. The call that runs covers it,
     as a sync due while another runs.
   - `.once_more`: it is taken, and the event is a fresh `Shown`; it marks the call that runs,
@@ -922,7 +922,7 @@ A condition says whether something holds. The machine declares each in `conditio
 **variables** it reads, and names it where it stands. Its function is the public function of
 its name in the namespace `holds`; it takes exactly those variables, in their order, and
 returns `bool`, or `uim.Holds(Why)` for one that names its reasons (below)
-([ADR 0077](../../docs/adr/0077-a-condition-names-the-variables-it-reads.md)):
+([ADR 0077](../../docs/adr/index.md#0077)):
 
 ```zig
 .conditions = &.{
@@ -1008,7 +1008,7 @@ function of `M`'s types would be a value made of itself.
 
 **A condition may name its reasons**: `why`, an exhaustive enum of the ways it fails. Its
 function then returns `uim.Holds(Why)`, `.yes` or `.no` with a reason, in place of a `bool`
-([ADR 0178](../../docs/adr/0178-an-action-that-is-not-offered-says-why-by-a-reason-of-its-condition.md)):
+([ADR 0178](../../docs/adr/index.md#0178)):
 
 ```zig
 .{ .name = .canSync, .reads = &.{ .state(.@"account.signedIn"), .state(.@"sync.status") }, .why = SyncWithheld },
@@ -1060,7 +1060,7 @@ The live state is a projection of the model that takes no argument. A fact that 
 param, such as "the item this menu is on can be moved", is a **projection that takes a param**:
 the machine declares it with its name, the param it takes and the type of its answer, and a
 condition reads it as a variable
-([ADR 0196](../../docs/adr/0196-a-condition-reads-a-projection-of-the-model-that-takes-a-param.md)):
+([ADR 0196](../../docs/adr/index.md#0196)):
 
 ```zig
 .projections = &.{
@@ -1148,8 +1148,8 @@ Some messages come from outside without being asked for: a file changed, a minut
 task is due. The machine names where each comes from: a **source**, with the kinds of
 notification it posts, the tasks it starts, an optional condition `when`, an optional type
 of request, and how many runs it has, `runs`
-([ADR 0156](../../docs/adr/0156-the-machine-names-its-sources-and-the-host-runs-them.md),
-[ADR 0204](../../docs/adr/0204-a-source-says-how-many-runs-it-has-and-an-effect-whether-it-ends-its-call.md)).
+([ADR 0156](../../docs/adr/index.md#0156),
+[ADR 0204](../../docs/adr/index.md#0204)).
 
 - **A source is on once per request.** After each message the runtime reads each source's
   condition, which reads the live state and the top view as a task's does, and, while it holds,
@@ -1189,7 +1189,7 @@ of request, and how many runs it has, `runs`
   carries nothing or a time, `uim.Instant`; a source of an interval whose kind carries anything
   else is refused (section 9), and one that starts a task posts no time.
 - **The time is posted by an interval**
-  ([ADR 0158](../../docs/adr/0158-a-source-posts-the-time-and-a-message-carries-none.md)). A
+  ([ADR 0158](../../docs/adr/index.md#0158)). A
   message carries no time and no hook is handed one: an app core that words something by the
   time keeps the time in its model, set by the kind of an interval that carries a
   `uim.Instant`, milliseconds since the Unix epoch, UTC, which the host reads from its clock as
@@ -1244,7 +1244,7 @@ has received, and how many submits of it were refused.
    that param. A param of type `T` or `?T` sets a field of type `?T`, and one that is null
    leaves the field as it starts; a param and a field of one name and other types don't
    compile, for every view of a machine whose store is made
-   ([ADR 0066](../../docs/adr/0066-a-form-opens-with-the-params-of-its-view.md)). `openFor`
+   ([ADR 0066](../../docs/adr/index.md#0066)). `openFor`
    does nothing for a view without a form; `open` opens a form no view opens, or one that
    outlives its view. A preset from the model is set after, with `edit`. `edit` merges the
    fields an edit sends into what the store holds. The store copies what it keeps.
@@ -1257,7 +1257,7 @@ has received, and how many submits of it were refused.
    the branches that exist, can change while a dialog is open. It keeps the answer until a hook
    that can change the model runs.
 4. **The state of a field** is one of three, `uim.runtime.FieldState`
-   ([ADR 0124](../../docs/adr/0124-a-field-is-valid-quiet-or-shows-its-error.md)): `valid`;
+   ([ADR 0124](../../docs/adr/index.md#0124)): `valid`;
    `quiet`, not valid with nothing to show yet; or `error`, not valid with its error to show. A
    field with an error is in `error`; one without an error that `validate` marks in `quiet` is
    quiet; any other is valid. A form is valid when every field is. So an app core says that a
@@ -1273,7 +1273,7 @@ has received, and how many submits of it were refused.
    keeps its text.
 6. **Gating:** the machine only reads `valid`, through `valid_form` on the actions that submit.
    Such an action is not available while its form is not valid.
-7. **Refusing** ([ADR 0125](../../docs/adr/0125-a-form-refuses-a-submit-and-the-app-core-hears-of-it.md)):
+7. **Refusing** ([ADR 0125](../../docs/adr/index.md#0125)):
    a submit sent while its form is not valid, which nothing else keeps out (it is not stale or
    busy, its `when` holds and its payload is of its type), is refused by the form, not rejected.
    Nothing runs and the current error stays; the form's `refused` counts it, the app core's
@@ -1316,7 +1316,7 @@ const NoteFields = struct {
 - **Forms of one fields type** have the same labels, as they start alike.
 - A form has no placeholder per field: a text that depends on the model, such as a suggested
   name, is a field of a view model
-  ([ADR 0076](../../docs/adr/0076-a-form-labels-its-fields-as-an-enum-words-its-cases.md)).
+  ([ADR 0076](../../docs/adr/index.md#0076)).
 
 ## 9. Checks
 
@@ -1599,7 +1599,7 @@ of a notification an interval posts (section 7.3).
 Every message returns an event; none returns an error.
 
 **A quit waits for the calls that run**
-([ADR 0200](../../docs/adr/0200-a-quit-waits-for-the-calls-that-run-and-says-what-it-waits-for.md)).
+([ADR 0200](../../docs/adr/index.md#0200)).
 With no call that waits for an effect, `quit` finishes the session at once. With some, the
 runtime is quitting, and the event is a `Shown` with `quitting`. A call that waits for one of
 its subject ends at once, as does one whose step waits for the turn of its effect and one a
@@ -1689,13 +1689,13 @@ Calls and steps:
   request, the step it waits for and what it kept, to read during the hook; null for a call of
   another operation. A call that waits for one of its subject has all of it but a step, so a
   view model can say what such a call is about to change
-  ([ADR 0131](../../docs/adr/0131-a-reading-hook-reads-what-a-call-in-flight-was-made-with.md)).
+  ([ADR 0131](../../docs/adr/index.md#0131)).
   Only the runtime makes an entry of `running`, with its record of the call. The entries of a
   `Shown` event are data a driver copies, without the call, and are not handed to a hook: a
   driver that wants what a hook says of the calls in flight asks the runtime for the live
   state, a projection's answer or the event's view models, and one that calls a hook itself
   has the list from the runtime, `running(a)`, valid until the next message
-  ([ADR 0203](../../docs/adr/0203-a-driver-has-the-calls-in-flight-from-the-runtime-and-an-event-hands-none-to-a-hook.md)).
+  ([ADR 0203](../../docs/adr/index.md#0203)).
 - `doing(op, call)` says what a call in flight is doing, in the app's words, such as
   "Uploading…": `call.step` is its step, `call.effect` its effect. The runtime asks it once for
   each call when it builds a `Shown` event, and the call's entry in the event carries the text
@@ -1720,13 +1720,13 @@ Calls and steps:
   `subject`, `sources` and `project`, change nothing: the runtime calls them on a read-only app
   core, and what one
   allocates comes from the arena it is handed. What is worth keeping is kept by a hook that
-  changes the model ([ADR 0062](../../docs/adr/0062-a-hook-that-only-reads-gets-a-const-app-core.md)).
+  changes the model ([ADR 0062](../../docs/adr/index.md#0062)).
   `prepare` makes the request of a call from the model and the call alone; what a call changes
   when it starts, its first step changes, which for a call that waits for one of its subject
-  is when its turn comes ([ADR 0079](../../docs/adr/0079-prepare-only-reads-and-a-call-changes-the-model-in-its-first-step.md)).
+  is when its turn comes ([ADR 0079](../../docs/adr/index.md#0079)).
 - No hook is handed a time. A hook that words something by the time reads the time the model
   keeps, which an interval posted (section 7.3,
-  [ADR 0158](../../docs/adr/0158-a-source-posts-the-time-and-a-message-carries-none.md)).
+  [ADR 0158](../../docs/adr/index.md#0158)).
 
 The hooks:
 - `state(running)`
