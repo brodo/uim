@@ -3494,7 +3494,8 @@ pub fn Simulation(comptime M: type) type {
             /// closes and the app's; `withheld` is right (`offerHolds`); a blocking call of its
             /// own keeps out every action but the one that quits, the one that closes and the
             /// app's; a view other than a main view can be left; the form is the top view's; and a
-            /// close that waits has calls of its window to wait for, and takes no action.
+            /// close that waits takes no action, and has calls of its window to wait for but while
+            /// a quit waits, which leaves the windows as they are.
             fn windowHolds(sim: *Simulator, shown: *const Shown, w: *const OpenWindow, problems: *Problems) Err!void {
                 const depth = sim.rt.depth(w.id);
                 var entries = w.stack.len == depth;
@@ -3512,7 +3513,10 @@ pub fn Simulation(comptime M: type) type {
                 if (w.closing) {
                     if (w.actions.len != 0 or w.withheld.len != 0)
                         try problems.add("actions are offered or withheld while a close waits", .{});
-                    if (!sim.windowHasCalls(w.id)) try problems.add("a close waits, and no call of the window runs", .{});
+                    // While a quit waits, the windows stay as the quit left them: one whose close
+                    // waited stays, closing, once its last call ended, until the session finishes.
+                    if (!sim.rt.quitting() and !sim.windowHasCalls(w.id))
+                        try problems.add("a close waits, and no call of the window runs", .{});
                 }
 
                 const top = w.top() orelse {

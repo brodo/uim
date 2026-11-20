@@ -383,9 +383,9 @@ one message after another may read the event of its one window (`Runtime(M).One`
     the seeds of an exploration, and the host's threads, under the thread sanitizer
   - Zig: `src/sim.zig` (the simulator), `test/sim_test.zig`, `test/hosted_test.zig`, and on a
     machine of two kinds `test/windows_sim_test.zig`: two windows of one kind and of two kinds,
-    `.openEach`, `.openAt` and `.reopen`, the app's actions, a close while calls run, the points
-    of each kind, an invariant that names its window, and sessions through a host that send to
-    every window and to the app
+    `.openEach`, `.openAt` and `.reopen`, the app's actions, a close while calls run, a quit
+    that leaves a closing window as it is, the points of each kind, an invariant that names its
+    window, and sessions through a host that send to every window and to the app
 - Message log
   - What: A session's messages, recorded, written, read back and replayed on a fresh core,
     reach the state and the view of the recorded session (§5.2)
@@ -788,8 +788,8 @@ The invariants live in two places:
     app's slot for one of the app's, whose condition holds and whose form is valid, is offered,
     whatever another window runs; a blocking call keeps out every action of its window but the
     one that quits, the one that closes and the app's; and a closing window takes none, and has
-    a call of its own to wait for. No two windows of a kind have equal params, and no call
-    outlives its window
+    a call of its own to wait for, but while a quit waits, which leaves it open once its last
+    call ended. No two windows of a kind have equal params, and no call outlives its window
 - The project's own
   - Where: The project's simulation code (the `check` hook of its `World`), which is handed the
     shown event with every window and an entry for every open view, so it holds a view under a

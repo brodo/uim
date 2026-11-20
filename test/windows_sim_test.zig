@@ -1,7 +1,8 @@
 //! The simulator with windows (ADR 0216, its steps 5 and 6), on the machine of two kinds of
 //! windows_machine.zig. An exploration reaches the points of each kind, a session has two windows
 //! of one kind and of two kinds at once and sends the app's actions to no window, an invariant
-//! that fails names its window, and a session through a host sends to every window and to the app.
+//! that fails names its window, a quit leaves a window whose close waited as it is, and a session
+//! through a host sends to every window and to the app.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -209,6 +210,52 @@ test "a session through a host sends to each window and to the app, every invari
     };
     // The world's check saw what the events of the host held: windows of one kind and of two at once.
     try expect(seen.two_docs and seen.two_kinds);
+}
+
+test "a window whose close waited stays while a quit waits, after its last call ended" {
+    // The order a host's threads took now and then: each document loads, one of them closes
+    // while its load runs, the app quits, and that load ends before the other.
+    var seen: Core.Seen = .{};
+    const mk: Core.Make = .{ .seen = &seen };
+    const doc_a: S.WindowAt = .{ .kind = .Doc, .k = 0 };
+    const load_a: S.Ref = .{ .op = .@"Op.Load", .k = 0 };
+    const steps = [_]S.Recorded{
+        // The restore ends at once, and both loads stay in flight.
+        .{ .step = .{ .start = 0 }, .defers = &.{ false, true, true } },
+        .{ .step = .{ .send = .{ .window = doc_a, .action = .close, .payload = .none } } },
+        .{ .step = .{ .send = .{ .window = null, .action = .quit, .payload = .none } } },
+        .{ .step = .{ .finish = load_a } },
+    };
+    if (try S.replay(gpa, &mk, &steps, 0)) |v| {
+        defer v.deinit();
+        std.debug.print("{f}\n", .{v});
+        return error.TestUnexpectedViolation;
+    }
+    // The same course by hand: the window stays closing, with no call of its own, as the quit
+    // left it, and the session finishes with the other load.
+    const c = try mk.make(gpa);
+    defer c.destroy();
+    const rt = c.runtime;
+    _ = rt.start();
+    const restore = rt.takeStarted()[0];
+    _ = rt.resolve(restore.call.id, restore.step, .{ .result = .{ .Read = {} } });
+    const loads = rt.takeStarted();
+    try expectEqual(2, loads.len);
+    const a_id = loads[0].call.id;
+    const a_step = loads[0].step;
+    const b_id = loads[1].call.id;
+    const b_step = loads[1].step;
+    const doc = rt.windows(gpa);
+    defer gpa.free(doc);
+    try expect(rt.send(doc[0].id, .close, {}, null) == .shown);
+    try expect(rt.send(null, .quit, {}, null) == .shown);
+    const after = rt.resolve(a_id, a_step, .{ .result = .{ .Read = {} } });
+    try expect(after == .shown and after.shown.quitting);
+    const closing = after.shown.window(doc[0].id).?;
+    try expect(closing.closing and closing.stack.len == 0);
+    try expectEqual(1, after.shown.running.len);
+    try expect(after.shown.running[0].window.? != doc[0].id);
+    try expect(rt.resolve(b_id, b_step, .{ .result = .{ .Read = {} } }) == .finished);
 }
 
 test "an invariant that fails names its window, and a shorter session still fails it" {

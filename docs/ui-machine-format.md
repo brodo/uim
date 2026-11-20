@@ -1607,7 +1607,8 @@ newer one replaced, and no marked task starts again.
 Each that waits for an effect ends with the report of that effect, a result or a failure,
 whatever it reports, and asks for no further step: `step` is not handed it, and neither its
 `then` nor an error route is followed. Each that ends while others run shows the views again,
-and `Finished` follows the last. Meanwhile the runtime takes nothing but the reports of the
+and `Finished` follows the last. No window closes meanwhile: one whose close waited stays
+`closing` once its last call ended. Meanwhile the runtime takes nothing but the reports of the
 calls, their progress among them, and `refresh`; every run of a source is off, so what a run
 posts is `Rejected` as `run_off`, and any other message as `busy` (above). The driver tells every executor to stop, and what
 stopping means is the executor's: it ends at once, or goes on to the end of what it does.
