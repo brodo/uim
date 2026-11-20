@@ -1018,6 +1018,12 @@ function of `M`'s types would be a value made of itself.
   each value of its answer, of `?A` where the view holds the param as a `?T` and the function
   takes a `?A`. A condition with another variable, or more combinations, is taken as able to
   hold.
+- **A condition that is tried runs at compile time,** and so does one of a case of a route,
+  tried for the ways a place takes (`M.conditions.waysOf`). Its function reads only its
+  parameters and what compile time can:
+  one that reads a global `var`, calls an `extern` function or calls through a function pointer
+  fails with Zig's error, `unable to resolve comptime value` at the line of the function,
+  called at comptime from the library's `compile.zig`, and none of the library's (section 9).
 - **An action whose condition can't hold in a view,** by the rules above, is never
   available there, and the simulator has no point for it there.
 - A global action's condition reads the params of whichever view is on top as `.params`, the
@@ -1351,6 +1357,9 @@ A machine is checked when the core is compiled. Zig's compiler checks what Zig c
 - A constant in an action's `params`, or in the `params` of a way of a route, fits the param of
   that name, and names a param some view or operation declares.
 - A condition's function reads its parameters as their types say.
+- A condition that is tried at compile time (section 6) runs there. One whose function can't,
+  as one that reads a global `var`, fails with `unable to resolve comptime value` at the line
+  of its function: Zig has no way to tell beforehand whether a call can run at compile time.
 
 `uim.Compiled` checks the rest. The first problem is a compile error that says where it is,
 such as `views.Home.actions.open: reaches Item without its required params: id`:

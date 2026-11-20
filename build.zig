@@ -69,6 +69,10 @@ pub fn build(b: *std.Build) void {
                 "which a task doesn't have",
         },
         .{
+            .name = "condition_not_at_compile_time",
+            .@"error" = "condition_not_at_compile_time.zig:21:22: error: unable to resolve comptime value",
+        },
+        .{
             .name = "no_c_layout",
             .@"error" = "error: views.Home.actions.pick.payload: in no_c_layout.Pick.either: " ++
                 "C has no layout for the union no_c_layout.Either: a union that crosses is a union(enum)",
