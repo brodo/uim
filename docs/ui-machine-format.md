@@ -844,8 +844,8 @@ and for what records what a command did, then ends.
     once, so a third start changes nothing. When the marked call ends, the task starts in the
     message that ended it, as a start would then: where its `when` holds, a call of it begins,
     and its first effect is handed out with that message's; where it doesn't, the mark goes,
-    and nothing tells of it. A call that ends cancelled drops its mark, as does every call the
-    end of the session takes. A read asked for while a read runs, which may have begun before
+    and nothing tells of it. A call that ends cancelled drops its mark, as does every call a
+    close of its window or a quit stops. A read asked for while a read runs, which may have begun before
     what it is asked for, is such a task: the call that runs once more begins after it.
 
   Whatever became of a start, the run or the driver that sent it hears nothing more than the

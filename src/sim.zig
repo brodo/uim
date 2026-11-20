@@ -1464,23 +1464,29 @@ pub fn Simulation(comptime M: type) type {
         };
 
         /// A call of a task that runs once more, which a start of the task taken while it ran
-        /// marked, and the window it runs in, null for a task of the app.
+        /// marked, and the window it runs in, null for a task of the app. `cancelled` says
+        /// whether the last message that could end it ended it cancelled: a report of its effect
+        /// with `Cancelled`, or a cancel, which ends a step that waits for the turn of its effect.
         const Marked = Maybe(struct {
             task: M.Task,
             id: u64,
             window: ?u64,
+            cancelled: bool = false,
         }, has_any_tasks);
 
         /// An open window and the revision of its views.
         const Revised = struct { id: u64, revision: u64 };
 
         /// A message of a hosted session as far as a task that runs once more needs it, as the
-        /// runtime's recorder hears it, and the tasks the runtime's probe told of while it was
-        /// handled: a start of which it took while a call ran, and which it ran once more.
+        /// runtime's recorder hears it, and the tasks the runtime's probe told of: a start of
+        /// which it took while a call ran, in that message, and which it ran once more, in the
+        /// messages since the marks were last held against the runtime (`endedMarked`).
         const Told = struct {
             message: union(enum) {
                 /// A result or failure of the call `id`'s effect.
                 resolve: struct { id: u64, cancelled: bool },
+                /// A cancel of the call.
+                cancel: u64,
                 /// A start of the task, by `start_task` in the window, or by a run's `post_task`.
                 start: struct { task: M.Task, window: ?u64 = null, run: ?u64 = null },
                 other,
@@ -1494,6 +1500,7 @@ pub fn Simulation(comptime M: type) type {
                         .id = r.id,
                         .cancelled = r.outcome == .failure and r.outcome.failure.name == .Cancelled,
                     } },
+                    .cancel => |id| .{ .cancel = id },
                     .start_task => |t| if (comptime has_any_tasks)
                         .{ .start = .{ .task = t.task, .window = t.window } }
                     else
@@ -1843,8 +1850,9 @@ pub fn Simulation(comptime M: type) type {
                 if (sim.explorer) |ex| ex.reach(p);
             }
 
-            /// The runtime's probe: the way it took is a point, and a call that ended in
-            /// `Internal` is kept for the generic invariants.
+            /// The runtime's probe: the way it took is a point, a call that ended in `Internal`
+            /// is kept for the generic invariants, and a task taken while it ran or run once more
+            /// is told (`Told.note`).
             fn took(ptr: *anyopaque, way: Rt.Way) void {
                 const sim: *Simulator = @ptrCast(@alignCast(ptr));
                 switch (way) {
@@ -1852,7 +1860,7 @@ pub fn Simulation(comptime M: type) type {
                     .machine_error => |x| sim.endedWith(x.@"error"),
                     else => {},
                 }
-                if (sim.hosted) sim.told.note(way);
+                sim.told.note(way);
                 if (pointOf(way)) |p| sim.reach(p);
             }
 
@@ -2249,7 +2257,8 @@ pub fn Simulation(comptime M: type) type {
                 sim.rt.probe = heard.outer;
                 if (ev != .rejected) try sim.pass(h.request, outcome);
                 const cancelled = outcome == .failure and outcome.failure.name == .Cancelled;
-                sim.endedMarked(h.request.call.id, cancelled, ev, &heard.once_more);
+                sim.mayEnd(h.request.call.id, cancelled);
+                sim.endedMarked(ev, &heard.once_more);
                 return ev;
             }
 
@@ -2268,12 +2277,37 @@ pub fn Simulation(comptime M: type) type {
                 }
             };
 
-            /// After a resolve of the call `id`: a marked call that ended starts its task again,
-            /// unless it was this one and ended `cancelled`. Where the task's condition holds
-            /// after the message, in its window with a view open and no close waiting, or in no
-            /// window for a task of the app, a call of it began in it: it runs, or it ended in
-            /// the same message, at its first step, and the runtime told of it (`begun`).
-            fn endedMarked(sim: *Simulator, id: u64, cancelled: bool, ev: Event, begun: []const bool) void {
+            /// A message that may end the call `id` was sent: a report of its effect, which ends
+            /// it `cancelled` or not, or a cancel, which ends it cancelled where its step waits
+            /// for the turn of its effect. The later of them decides how a marked call ended.
+            fn mayEnd(sim: *Simulator, id: u64, cancelled: bool) void {
+                if (comptime !has_any_tasks) return;
+                for (sim.marked.items) |*mark| if (mark.id == id) {
+                    mark.cancelled = cancelled;
+                };
+            }
+
+            /// In a hosted session, or its replay: the runtime received `input`. The tasks run
+            /// once more are kept until the marks are held against the runtime.
+            fn hear(sim: *Simulator, input: Rt.Input) void {
+                const ran = sim.told.once_more;
+                sim.told = .of(input);
+                sim.told.once_more = ran;
+                switch (sim.told.message) {
+                    .resolve => |r| sim.mayEnd(r.id, r.cancelled),
+                    .cancel => |id| sim.mayEnd(id, true),
+                    else => {},
+                }
+            }
+
+            /// After a message that ended a call, whatever ended it: a resolve of its effect, a
+            /// newer call, its first step, a close or a quit that stopped it, or a cancel. A
+            /// marked call that ended starts its task again, unless it ended cancelled. Where the
+            /// task's condition holds after the message, in its window with a view open and no
+            /// close waiting, or in no window for a task of the app, a call of it began: it runs,
+            /// or it ended at its first step, and the runtime told of it (`begun`). A call that a
+            /// close or a quit stopped is of a window that closes or of a session that ends.
+            fn endedMarked(sim: *Simulator, ev: Event, begun: []const bool) void {
                 if (comptime !has_any_tasks) return;
                 var kept: usize = 0;
                 for (sim.marked.items) |mark| {
@@ -2282,7 +2316,7 @@ pub fn Simulation(comptime M: type) type {
                         kept += 1;
                         continue;
                     }
-                    if (cancelled and mark.id == id) continue;
+                    if (mark.cancelled) continue;
                     if (ev == .finished or ev == .failed or sim.rt.quitting()) continue;
                     const top: ?Rt.Frame = if (mark.window) |w| sim.rt.top(w) orelse continue else null;
                     if (mark.window) |w| if (ev == .shown) if (ev.shown.window(w)) |open| if (open.closing) continue;
@@ -3000,25 +3034,27 @@ pub fn Simulation(comptime M: type) type {
                     return sim.violate("{t} runs once more, but a start of it was refused as running", .{which});
             }
 
-            /// In a hosted session, or its replay: the message `told` names showed `ev`. A start the
-            /// probe told was taken while a call of its task ran marks that call; a result or failure
-            /// is held as where the simulator resolves a call (`endedMarked`), with the tasks the
-            /// probe told were run once more in the message.
+            /// In a hosted session, or its replay: the message `told` names showed `ev`, the last
+            /// of those the runtime handled since the last event. A start the probe told was taken
+            /// while a call of its task ran marks that call; the marks are then held against the
+            /// runtime as where the simulator sends a message (`endedMarked`), with the tasks the
+            /// probe told were run once more since the last event.
             fn shownHosted(sim: *Simulator, ev: Event) Allocator.Error!void {
                 if (comptime !has_any_tasks) return;
+                defer sim.told.once_more = @splat(false);
                 if (ev != .shown) return;
                 switch (sim.told.message) {
-                    .start => |s| if (sim.told.while_running[@backingInt(s.task)]) {
+                    .start => |s| if (sim.told.while_running[@backingInt(s.task)]) mark: {
                         // A task of a kind starts in the window the message names, or in that of
                         // the run that posted it.
                         const window: ?u64 = if (M.kindOfTask(s.task) == null)
                             null
-                        else if (s.run) |of_run| (sim.rt.runOf(of_run) orelse return).window else s.window;
+                        else if (s.run) |of_run| (sim.rt.runOf(of_run) orelse break :mark).window else s.window;
                         if (sim.callOfTask(s.task, window)) |id| try sim.markCall(s.task, id, window);
                     },
-                    .resolve => |r| sim.endedMarked(r.id, r.cancelled, ev, &sim.told.once_more),
-                    .other => {},
+                    else => {},
                 }
+                sim.endedMarked(ev, &sim.told.once_more);
             }
 
             /// While a quit waited, a message other than a report of a call was sent: the runtime
@@ -3375,6 +3411,12 @@ pub fn Simulation(comptime M: type) type {
                 }
                 if (ev == .failed)
                     return sim.violate("the machine failed: {t} — {s}", .{ ev.failed.reason, ev.failed.cause });
+                // A marked call may have ended without a report of its effect: a message refused
+                // ends none.
+                if (!sim.hosted) {
+                    if (ev != .rejected) sim.endedMarked(ev, &sim.told.once_more);
+                    sim.told.once_more = @splat(false);
+                }
                 defer sim.not_run = null;
                 if (check_after and ev != .finished) try sim.check(try sim.shownNow());
                 try sim.reachedNamed();
@@ -5091,7 +5133,7 @@ pub fn Simulation(comptime M: type) type {
                 if (!holding) s.lock();
                 defer if (!holding) s.unlock();
                 if (s.over) return;
-                s.sim.told = .of(input);
+                s.sim.hear(input);
                 s.record(.{ .message = .{ .input = input } }) catch s.stop("the simulator ran out of memory");
             }
 
@@ -5301,7 +5343,7 @@ pub fn Simulation(comptime M: type) type {
                         world.vtable.begin(world.ptr, s.world) catch |e| return sim.hookFailed("begin", e);
                     },
                     .message => |message| {
-                        sim.told = .of(message.input);
+                        sim.hear(message.input);
                         const ev = apply(rt, message.input);
                         try sim.refusedHosted(ev);
                         _ = rt.takeStarted();

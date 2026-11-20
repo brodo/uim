@@ -494,10 +494,13 @@ while a context menu is open.
   `already_running`, from a run or with `start_task`; after a message that ended a call of it a
   start marked, not cancelled, a call of the task began in that message where a view is open
   and its `when` holds: it runs, or the runtime's probe told of it (`once_more`), as it does of
-  a call that ended at its first step. Either is a violation otherwise. A session through a host
-  holds both, from what the runtime tells its recorder of each message, the refusals the host
-  drops among it, and from what it tells the probe: a start taken while a call of the task ran
-  (`while_running`) marks that call, and the task run once more (`once_more`).
+  a call that ended at its first step. Either is a violation otherwise. The marks are held
+  against the runtime after every message, whatever ended the call: a report of its effect, a
+  newer call that let it begin and end at its first step, or a cancel of a step that waits for
+  the turn of its effect. A session through a host holds both, from what the runtime tells its
+  recorder of each message, the refusals the host drops among it, and from what it tells the
+  probe: a start taken while a call of the task ran (`while_running`) marks that call, and the
+  task run once more (`once_more`) in the messages since the last event.
 - **A quit that waits.** An exploration sends the action that quits as any other it never sent
   in its view, with calls in flight or none; a random session sends none, and a session through
   a host sends it once in `quit_weight` sends of an action
