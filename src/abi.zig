@@ -109,8 +109,10 @@ pub const EffectFn = *const fn (ctx: ?*anyopaque, effect: *const Effect) callcon
 
 /// Tells the shell to stop the shell effect at `step` of the call
 /// `request_id`, on the core thread: its call was cancelled, or was replaced,
-/// or the session failed; a quit waits for it; or `destroy` runs. Once for an
-/// effect, unless its outcome reached the core first; a stop of an effect the
+/// or the session failed; its call stops, its window closing or the app
+/// quitting, and then also as each effect it asks for after is handed out; or
+/// `destroy` runs. Once for an effect, unless its outcome reached the core
+/// first; a stop of an effect the
 /// shell has resolved is passed over. What stopping means is the shell's: it
 /// ends the effect now or lets it run to its end. While the core lives the
 /// shell still resolves it: with `Cancelled` where it stopped it, else with
@@ -257,9 +259,10 @@ pub const Shown = extern struct {
     /// mode is blocking, if any, is the one the window waits for.
     running: [*]const Running,
     running_len: usize,
-    /// 1 while a quit waits for the calls of `running` to end: no action is
-    /// offered and none of them can be cancelled; `finished` follows the
-    /// last. A shell draws it as a blocking call, with nothing to cancel.
+    /// 1 while a quit waits for the calls of `running` to end, and for a
+    /// replaced one whose effect is in flight: no action is offered and none
+    /// of them can be cancelled; `finished` follows the last. A shell draws
+    /// it as a blocking call, with nothing to cancel.
     quitting: u8,
 
     /// The open window `id`, if it is open.

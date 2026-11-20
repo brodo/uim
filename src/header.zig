@@ -1256,8 +1256,9 @@ const fixed_types =
     \\ * that it doesn't list. `app_actions` are the app's actions offered with
     \\ * no window, which an item of the menu bar sends with no window open, and
     \\ * `error` the app's error that no window shows. `quitting` is 1 while a
-    \\ * quit waits for the calls of `running` to end: draw it as a blocking
-    \\ * call, with nothing to cancel; $P_EVENT_FINISHED follows the last. */
+    \\ * quit waits for the calls of `running` to end, and for a replaced one
+    \\ * whose effect is in flight: draw it as a blocking call, with nothing to
+    \\ * cancel; $P_EVENT_FINISHED follows the last. */
     \\typedef struct $p_shown {
     \\    const $p_window *windows; /* $p_find_window finds one by its id */
     \\    size_t windows_len;
@@ -1427,9 +1428,10 @@ const fixed_types =
     \\typedef void (*$p_effect_fn)(void *ctx, const $p_effect *effect);
     \\
     \\/* Tells the shell to stop the shell effect at `step` of the call `request_id`, on the core
-    \\ * thread: its call was cancelled, or was replaced, or the session failed; a quit waits for
-    \\ * it; or $p_destroy runs. Once for an effect, unless its outcome reached the core first; a
-    \\ * stop of an effect the shell has resolved is passed over. What stopping means is the
+    \\ * thread: its call was cancelled, or was replaced, or the session failed; its call stops, its
+    \\ * window closing or the app quitting, and then also as each effect it asks for after is
+    \\ * handed out; or $p_destroy runs. Once for an effect, unless its outcome reached the core
+    \\ * first; a stop of an effect the shell has resolved is passed over. What stopping means is the
     \\ * shell's: it ends the effect now or lets it run to its end. While the core lives the shell
     \\ * still resolves it: with Cancelled where it stopped it, else with its outcome. One in
     \\ * $p_destroy comes after the last event, and what the shell sends then is dropped. */

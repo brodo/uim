@@ -8,8 +8,10 @@
 //! to the executor of that effect on the threads of an `Io`, or to the shell.
 //! The host tells a shell's effect to stop where it tells an executor's job
 //! to: at a cancel of its call, in a call marked as cancelling, once its call
-//! is no longer in flight, while a quit waits, and at `destroy`; each at most
-//! once, before the event of the message that led to it. Each run of a
+//! is no longer in flight, while its call stops at the close of its window or
+//! a quit, as the effect it is at and as each it asks for is handed out, and
+//! at `destroy`; each at most once, before the event of the message that led
+//! to it. Each run of a
 //! source the runtime turns on goes to the runner of its source, on a
 //! thread of its own until it is off, or to the shell: `every` is the
 //! library's runner of an interval, and where an app core gets the time: a
@@ -690,9 +692,11 @@ pub fn Host(comptime M: type) type {
             onEffect: ?*const fn (ctx: ?*anyopaque, request: *const Request) void = null,
             /// Called on the core thread with the id of the call and the step
             /// of a shell effect to stop: its call was cancelled, or was
-            /// replaced, or the session failed; a quit waits for it; or
-            /// `destroy` runs. One asked for in a call marked as cancelling is
-            /// handed to `onEffect` and then told at once. Each effect is told
+            /// replaced, or the session failed; its call stops, its window
+            /// closing or the app quitting; or `destroy` runs. One asked for in
+            /// a call marked as cancelling, or by a call that stops
+            /// (`Request.stopping`), is handed to `onEffect` and then told at
+            /// once. Each effect is told
             /// at most once, before the event of the message that led to it,
             /// and by the time `destroy` returns every one whose outcome was
             /// not handled has been told: one at `destroy` after the last
@@ -1113,11 +1117,18 @@ pub fn Host(comptime M: type) type {
                     q.result = host.answer(q);
                 },
             }
-            // Work nobody waits for any more is told to stop, and every job while a quit waits: what
-            // stopping means is the executor's, which ends at once or goes on to its end.
+            // Work nobody waits for any more is told to stop, and every job of a call that stops, its
+            // window closing or the app quitting: what stopping means is the executor's, which ends
+            // at once or goes on to its end.
             if (has_effects) for (host.jobs.values()) |work| {
-                if (rt.quitting() or !rt.isInFlight(work.job.id)) work.cancel();
+                if (toStop(rt, work.job.id)) work.cancel();
             };
+        }
+
+        /// Is the effect of the call `id` to be told to stop? Its call is no longer in flight,
+        /// it stops, or a quit waits.
+        fn toStop(rt: *const Rt, id: u64) bool {
+            return rt.quitting() or !rt.isInFlight(id) or rt.isStopping(id);
         }
 
         /// Refuses a shell's message about a call whose effect an executor
@@ -1248,7 +1259,7 @@ pub fn Host(comptime M: type) type {
 
         /// Passes the effect a call asks for on: to its executor on a worker
         /// thread, or to the shell. One asked for in a call marked as
-        /// cancelling starts cancelled.
+        /// cancelling, or by a call that stops, starts cancelled.
         fn dispatch(host: *Self, request: *const Request) void {
             if (comptime !has_effects) unreachable;
             const effect = request.waitsFor().?;
@@ -1259,15 +1270,21 @@ pub fn Host(comptime M: type) type {
                 must(host.shell_effects.put(host.gpa, key, false));
                 onEffect(host.options.ctx, request);
                 // Handed, then told at once, as an executor's job starts cancelled.
-                if (host.runtime.isCancelling(key.id)) host.stopShellEffect(host.shell_effects.getIndex(key).?);
+                if (startsStopped(host.runtime, request)) host.stopShellEffect(host.shell_effects.getIndex(key).?);
                 return;
             };
             const work = host.newWork(request, executor);
-            if (host.runtime.isCancelling(request.call.id)) work.job.cancelled.store(true, .release);
+            if (startsStopped(host.runtime, request)) work.job.cancelled.store(true, .release);
             host.group.concurrent(host.io, runWork, .{work}) catch {
                 work.outcome = .{ .failure = .{ .name = .Internal, .cause = "no thread to run the executor on" } };
                 _ = host.mailbox.push(host.io, &work.done);
             };
+        }
+
+        /// Is the effect `request` asks for told to stop as it is handed out? Its call is
+        /// cancelling, or asked for it while it stops (`Request.stopping`).
+        fn startsStopped(rt: *const Rt, request: *const Request) bool {
+            return request.stopping or rt.isCancelling(request.call.id);
         }
 
         /// Tells the shell to stop the effect at `index` of `shell_effects`,
@@ -1282,13 +1299,13 @@ pub fn Host(comptime M: type) type {
 
         /// After a message, before its event: tells the shell to stop each
         /// effect of its own where an executor's job is told to stop: its
-        /// call is cancelling or no longer in flight, or a quit waits. Then
-        /// forgets each one told that the runtime no longer waits for.
+        /// call is cancelling, no longer in flight or stops, or a quit waits.
+        /// Then forgets each one told that the runtime no longer waits for.
         fn stopShellEffects(host: *Self) void {
             if (comptime !has_effects) return;
             const rt = host.runtime;
             for (host.shell_effects.keys(), 0..) |key, index| {
-                if (rt.quitting() or !rt.isInFlight(key.id) or rt.isCancelling(key.id)) host.stopShellEffect(index);
+                if (toStop(rt, key.id) or rt.isCancelling(key.id)) host.stopShellEffect(index);
             }
             var index: usize = 0;
             while (index < host.shell_effects.count()) {

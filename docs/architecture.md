@@ -200,8 +200,11 @@ The action that quits is named once, among the machine's global actions, and eve
 it, one that takes no other global action too, whatever is on top and whatever call blocks.
 With no call in flight the session is finished at the quit. With some, the runtime is
 quitting: it refuses every action, a second quit among them, as `busy`, the host tells every
-job to stop, and each call ends with the report of the effect it is at, whatever that reports,
-asking for no further step. A `Shown` with `quitting` follows the quit and each call that ends
+job to stop, and each call stops, as the calls of a window do at its close: `step` hears how
+each effect ended with `stopping`, each effect it asks for after is told to stop as it is
+handed out, and the call ends where `step` says so, following no route
+([ADR 0237](../../docs/adr/0237-a-call-of-a-window-that-closes-hears-how-its-effect-ended.md)).
+A `Shown` with `quitting` follows the quit and each call that ends
 while others run, its `running` the calls waited for with their words, and `finished` follows
 the last ([format](ui-machine-format.md), section 10). What stopping means is the executor's: it
 ends at once, or goes on to the end of what it does. A shell draws the event as it draws a
@@ -360,13 +363,15 @@ one message after another may read the event of its one window (`Runtime(M).One`
     and closed, a blocking call in each of two windows, a writer of one subject in one window
     waiting for one in another, a close that waits, the app's actions, a source per window, a
     message to a closed window, a projection read in no window, a `.reopen` met while an error
-    is routed, the app's error in the event and a cancel of a call of a closing window
+    is routed, the app's error in the event and a cancel of a call of a closing window; the
+    calls that stop at a close and a quit: a write, a read and a step that waits for its turn
+    in the window that closes, each heard with `stopping`, the effects asked for after marked
   - Uses: A toy `App`; the test acts as the host. A machine that names no windows is driven
     through its one window, whose event the test reads (`test/one_window.zig`)
   - Zig: `test/runtime_test.zig`, `test/steps_test.zig`, `test/sources_test.zig`,
     `test/reasons_test.zig`, `test/projections_test.zig`, `test/quit_test.zig`,
     `test/turns_test.zig`, `test/turns_spike_test.zig`, `test/two_payloads_spike_test.zig`,
-    `test/windows_spike_test.zig`
+    `test/windows_spike_test.zig`, `test/stopping_spike_test.zig`
 - App core
   - What: **Journeys**: send an action, check each effect its call asks for, resolve it with a
     prepared result, check the view, view model and state
@@ -502,7 +507,15 @@ while a context menu is open.
   meanwhile, an edit, a task, a notification, which the runtime must refuse as `busy` and which
   may change nothing shown. It holds that no action is offered or withheld, no call can be
   cancelled, the views stay as the quit left them, and that every call ends: once every
-  executor has answered, the session is finished. A world implements nothing for it.
+  executor has answered, the session is finished, and a window whose close waited has closed.
+- **A job told to stop.** The world's `execute` is told whether its executor was told to stop
+  by the time the effect began (`job.told_to_stop`): the request came marked, as an effect a
+  call asks for while it stops does, or its call stops, is cancelling or was replaced. It
+  answers as its executor does, with `Cancelled` where that ends the effect at once, or with
+  what the effect does where it runs to its end
+  ([ADR 0237](../../docs/adr/0237-a-call-of-a-window-that-closes-hears-how-its-effect-ended.md)).
+  A session through a host hands it what the host's job said as the executor began, and its
+  history keeps it, so a replay hands the same.
 - **Time.** The simulator has no time of its own. The world is asked what a run of an interval
   posts whose kind carries a time, a `uim.Instant`, as it is asked for any source, so the time
   is the world's: it moves it as a wall clock moves, forward and now and then back, keeps it
@@ -778,7 +791,8 @@ The invariants live in two places:
     a writer of its subject, and a call that only reads its subject never waits. No two effects
     of one turn are in flight at once, a step waits for its turn only behind steps of the turn
     that asked before it, and every one is handed out once the turn is its. Once every
-    executor has answered, nothing is running, and a session a quit waited for is finished.
+    executor has answered, within a bound of effects, nothing is running, a session a quit
+    waited for is finished, and a window whose close waited has closed.
     While a quit waits, no window and no app offers or withholds an action, no call can be
     cancelled and the views don't change. The windows of a shown event are the open windows, in
     the order they opened, and the stack of each is its open views, each with its params and a
@@ -1030,7 +1044,10 @@ whichever machine it runs: one that names no windows has its one window in each.
   where it tells an executor's job to stop, through the stop callback, with the id of the call
   and the step: at a cancel of its call; in a call marked as cancelling, when the effect is handed
   and then told at once; once its call is no longer in flight, replaced or ended by a failure;
-  while a quit waits; and at `destroy`. Each effect is told at most once, before the event of the
+  once its call stops, its window closing or a quit waiting, and then for each effect the call
+  asks for after, marked (`Request.stopping`), as it is handed and then told at once
+  ([ADR 0237](../../docs/adr/0237-a-call-of-a-window-that-closes-hears-how-its-effect-ended.md));
+  and at `destroy`. Each effect is told at most once, before the event of the
   message that led to it. The host keeps the shell's effects that are out, by call and step,
   beside its jobs; one leaves when its outcome is handled, or once it was told to stop and the
   runtime no longer waits for it. What stopping means is the shell's, as it is an executor's: it
@@ -1082,11 +1099,13 @@ whichever machine it runs: one that names no windows has its one window in each.
   the app, waits for a blocking call, the event is a `shown` whose `running` holds that call with
   its window, none for the app's, and its mode, blocking; a window that waits before its first
   view is listed with no view, and a start that waits in no window lists none.
-- **Quitting.** At a quit that waits, and after every message while it waits, the host tells
-  every job to stop, and the executor ends at once or goes on to its end; it tells the shell to
-  stop each effect of its own, before the event. It hands the runtime
-  each report, and the shell a `shown` with `quitting` as each call ends while others run, and
-  `finished` after the last (§2). The shell destroys the host after `finished`.
+- **Closing and quitting.** At a close or a quit that waits, and after every message while it
+  waits, the host tells every job of a call that stops to stop, and each job a stopping call
+  asks for after starts cancelled; the executor ends at once or goes on to its end. It tells the
+  shell to stop each effect of its own of such a call, before the event. It hands the runtime
+  each report, which `step` hears, and the shell a `shown` as each call ends while others run:
+  with `quitting` and then `finished` after the last at a quit (§2), without the window once its
+  last call ended at a close. The shell destroys the host after `finished`.
 - **Data.** A message carries its data as values of the machine's Zig types. The host copies
   them when the message is queued. The C ABI builds them from C structs in the message's own
   memory (§6.5), so the runtime and the app core only see Zig values.
@@ -1287,7 +1306,8 @@ typedef void (*app_event_fn)(void *ctx, const app_event *event);
 // The core tells the shell through on_effect_stop when the effect is to stop.
 typedef void (*app_effect_fn)(void *ctx, const app_effect *effect);
 // Tells the shell to stop the shell effect at `step` of the call `request_id`: its call was
-// cancelled, or was replaced, or the session failed; a quit waits for it; or app_destroy runs.
+// cancelled, or was replaced, or the session failed; its call stops, its window closing or the app
+// quitting, and then also as each effect it asks for after is handed out; or app_destroy runs.
 // Once for an effect, unless its outcome reached the core first; a stop of an effect the shell
 // has resolved is passed over. What stopping means is the shell's: it ends the effect now or lets
 // it run to its end. While the core lives the shell still resolves it: with Cancelled where it
@@ -1769,8 +1789,16 @@ It says what the machine does while its call runs, whatever steps the call takes
   none, `takeStarted` hands it out when the turn is its, and `calls()` says which turn each step
   waits for or holds, and when it asked, which the simulator checks. A turn never waits for a
   subject: a step holds one only while its effect is in flight, when it waits for nothing. A
-  quit ends a call that waits for a turn, as does a newer call that replaces it, and a cancel
-  ends its step with `Cancelled`, its effect never asked of an executor.
+  newer call that replaces a call that waits for a turn ends it, and a cancel, the close of its
+  window and a quit end its step with `Cancelled`, its effect never asked of an executor.
+- **Calls that stop.** At the close of its window, or a quit, a call stops: `step` hears how
+  each effect ended with `call.stopping`, each effect it asks for after is handed out marked and
+  told to stop, and where it ends, no target, `then` or error route is followed; one that waits
+  for its subject before its first step hears `Cancelled` through `applyError`, and one a newer
+  call replaced is waited for until its effect ends. The model hears how each command ended and
+  says what is left to do, such as recording what one that wrote did
+  ([format](ui-machine-format.md), section 5;
+  [ADR 0237](../../docs/adr/0237-a-call-of-a-window-that-closes-hears-how-its-effect-ended.md)).
 - **Late outcomes.** The runtime hands every outcome of an effect in flight to `step`. Whether an
   outcome still matters (its subject is no longer current, or newer facts arrived first) is the
   app core's decision, in `step`.
@@ -1796,8 +1824,8 @@ It says what the machine does while its call runs, whatever steps the call takes
      if it was too late.
   4. `step` is handed the step that ended, so the app core says what is left to do before the
      operation ends. The mark holds until a step ends with `Cancelled`: an effect asked for while
-     it holds starts cancelled. While a quit waits, a cancel is refused: every executor has
-     been told to stop, and the call ends with its report (§2).
+     it holds starts cancelled. While a quit waits, or a close of the call's window, a cancel
+     is refused: every executor of the call has been told to stop, and the call stops (§2).
   5. The operation's error, `Cancelled` or another, is routed like any other error. Routed to
      `stay`, a cancelled operation leaves its dialog open with its input. A route marked `quiet`
      shows no error: the event carries none, and the one shown before is cleared, while `step`

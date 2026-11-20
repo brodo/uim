@@ -532,9 +532,12 @@ document and many at once
 - **The close.** The one global action whose `do` is `.close` is taken by every view, whatever is
   on top and whatever blocks; a window with no view offers it and the app's actions. With no call
   of its window running, the window closes at the message. With some, it is `closing`: it takes no
-  action, each call of it, one a newer call replaced among them, ends with the report of the
-  effect it is at, taking no further step, and the window closes when the last has ended. Its runs
-  of sources are off at the close, and a cancel of one of its calls is refused. An app that asks
+  action, and each call of it stops (section 5): it takes its steps, every effect it asks for
+  told to stop, and ends where `step` says so, following no target, `then` or error route; one a
+  newer call replaced is waited for until its effect ends. The window closes when the last has
+  ended. Its runs of sources are off at the close, and a cancel of one of its calls is refused
+  ([ADR 0237](../../docs/adr/0237-a-call-of-a-window-that-closes-hears-how-its-effect-ended.md)).
+  An app that asks
   before a window closes gives its shell another action for the close, with a route to its
   question, which a blocking call keeps out.
 - **Live state.** The machine's `state` is the app's, read with `.state(…)`; a kind's `state` is
@@ -783,11 +786,33 @@ the machine names, and an effect that touches it takes the turn
   never wait for each other: a step holds a turn only while its effect is in flight, when it
   waits for nothing, so no two calls wait on each other through them. A call holds its subject
   while its step waits for a turn.
-- **A call that waits for a turn ends** at a quit, at once, as one that waits for its subject
-  does, and when a newer call replaces it: with no effect in flight it holds its subject no
-  longer, and the calls that waited for that subject begin, before the newer call. A cancel of
-  it ends its step with `Cancelled`, which `step` is handed, its effect never asked of an
-  executor.
+- **A call that waits for a turn ends** when a newer call replaces it: with no effect in flight
+  it holds its subject no longer, and the calls that waited for that subject begin, before the
+  newer call. A cancel of it ends its step with `Cancelled`, which `step` is handed, its effect
+  never asked of an executor, and so does the close of its window or a quit (below).
+
+**A call stops at the close of its window and at a quit**
+([ADR 0237](../../docs/adr/0237-a-call-of-a-window-that-closes-hears-how-its-effect-ended.md)).
+Its window or the app is going, and the model, which outlives a window, hears how each command
+ended and says what is left to do, as after a cancel:
+- **It takes its steps, `stopping`.** `step` is handed the outcome of the effect in flight as at
+  any step, with `call.stopping` set from that step on. Each effect it asks for is handed out
+  marked (`Request.stopping`), and the driver tells it to stop as it hands it out, as it tells
+  the effect in flight at the close or the quit. What stopping means is the executor's: it ends
+  at once with `Cancelled`, or runs to its end.
+- **It ends where `step` says so,** with `done` or an error, and no target, `then` or error route
+  of it is followed: its error reaches the model through `step`, as every error of a step does.
+- **One that waits for a turn is handed `Cancelled`:** one whose step waits for the turn of its
+  effect has that step end with `Cancelled`, which `step` is handed; one that waits for its
+  subject before its first step hears it through `applyError`, as a call a newer one replaced
+  does. No effect of it was asked of an executor.
+- **One a newer call replaced is waited for** until its effect ends. Its outcome goes to nobody,
+  since `applyError` heard `Superseded`.
+- **It starts no marked task again.**
+
+An app core that does nothing with `stopping` ends its call at the first `Cancelled`, and goes on
+after a command that wrote as if nothing closed. One that does asks for no read once stopping,
+and for what records what a command did, then ends.
 
 ### 5.1 Tasks
 
@@ -1489,7 +1514,8 @@ These are the events the runtime produces, in the reference runtime's names:
   one, is the call the window waits for (`blocking(window)`); then its `actions` hold at most the
   action that quits, the one that closes and the app's. A `closing` window offers no action,
   and none of its calls is `cancellable`: a cancel of one is refused as `not_cancellable`.
-  `quitting` says that a quit waits for the calls of `running` to end (below): no window offers an action or withholds one, no entry is
+  `quitting` says that a quit waits for the calls of `running` to end, and for a replaced one
+  whose effect is in flight (below): no window offers an action or withholds one, no entry is
   `cancellable`, and the views stay as the quit left them. A shell draws it as it draws a
   blocking call, with nothing to cancel. The host and the C ABI hand on this event whole, for a
   machine that names no windows too: its one window is the one the event lists. A test that
@@ -1600,18 +1626,20 @@ Every message returns an event; none returns an error.
 
 **A quit waits for the calls that run**
 ([ADR 0200](../../docs/adr/index.md#0200)).
-With no call that waits for an effect, `quit` finishes the session at once. With some, the
-runtime is quitting, and the event is a `Shown` with `quitting`. A call that waits for one of
-its subject ends at once, as does one whose step waits for the turn of its effect and one a
-newer one replaced, and no marked task starts again.
-Each that waits for an effect ends with the report of that effect, a result or a failure,
-whatever it reports, and asks for no further step: `step` is not handed it, and neither its
-`then` nor an error route is followed. Each that ends while others run shows the views again,
+With no call in flight, `quit` finishes the session at once. With some, the runtime is
+quitting, and the event is a `Shown` with `quitting`. Every call stops (section 5,
+[ADR 0237](../../docs/adr/0237-a-call-of-a-window-that-closes-hears-how-its-effect-ended.md)):
+one that waits for its subject ends at once, `applyError` handed `Cancelled`; one whose step waits
+for the turn of its effect has that step handed `Cancelled`; each takes its steps with
+`stopping`, every effect it asks for told to stop, and ends where `step` says so, following
+neither its `then` nor an error route; one a newer one replaced is waited for until its effect
+ends; and no marked task starts again. Each that ends while others run shows the views again,
 and `Finished` follows the last. No window closes meanwhile: one whose close waited stays
 `closing` once its last call ended. Meanwhile the runtime takes nothing but the reports of the
 calls, their progress among them, and `refresh`; every run of a source is off, so what a run
-posts is `Rejected` as `run_off`, and any other message as `busy` (above). The driver tells every executor to stop, and what
-stopping means is the executor's: it ends at once, or goes on to the end of what it does.
+posts is `Rejected` as `run_off`, and any other message as `busy` (above). The driver tells
+every executor to stop, and what stopping means is the executor's: it ends at once, or goes on
+to the end of what it does.
 
 **Outside a session.** A message before `start` is a bug in the caller, and so is an action or
 a task after the session finished: both are `Rejected` as `not_running`. Over the C ABI a message before
@@ -1670,10 +1698,13 @@ Calls and steps:
   case of `Last(op)`. The hook folds that into the model and answers with `Next(op)`: the request
   of the next effect, `done`, or an error that fails the operation. A call ends once, with the
   outcome of its last step. A call that a newer one replaced, which `apply_error` hears of as
-  `Superseded`, takes no further step.
+  `Superseded`, takes no further step. `call.stopping` says the call stops, its window closing
+  or the app quitting (section 5): what it asks for is told to stop, and where it ends, no route
+  of it is followed.
 - `apply_error(op, call, error)` hears of an error of a call that no `step` saw: `Busy`, when
   the slot is taken and the call is not prepared, the error `prepare` failed the call with,
-  which a hook that only reads can't keep, and `Superseded`.
+  which a hook that only reads can't keep, `Superseded`, and `Cancelled` for a call that waited
+  for its subject when its window closed or the app quit.
 - `on_refused(form)` hears of a submit the form of the top view refused because it was not
   valid (section 8); the top view is shown again after it. The hook is optional.
 - `subject(op, call)` says what the call acts on, for example which notebook, for an

@@ -1195,6 +1195,12 @@ pub fn Simulation(comptime M: type) type {
         pub const Job = struct {
             request: *const Request,
             failure: ?OpError = null,
+            /// The executor was told to stop by the time the effect began, as a host tells a
+            /// job: its call stops, its window closing or the app quitting, which a marked
+            /// request says (`Request.stopping`), or it is cancelling, or a newer call
+            /// replaced it. What stopping means is the world's, as it is an executor's: it ends
+            /// the effect with `Cancelled` (`job.fail(.Cancelled, cause)`), or runs it to its end.
+            told_to_stop: bool = false,
 
             /// Ends the effect with an error: `return job.fail(err, cause)`
             /// from `execute`, with the failure `OpError.of(err, cause)`. The
@@ -1232,7 +1238,7 @@ pub fn Simulation(comptime M: type) type {
             takes_calls: bool = false,
 
             pub const VTable = struct {
-                execute: *const fn (Allocator, *anyopaque, *const Request) anyerror!Outcome,
+                execute: *const fn (Allocator, *anyopaque, *const Request, bool) anyerror!Outcome,
                 candidates: *const fn (Allocator, *anyopaque, Place, []const u8, ?*const OpenWindow) anyerror!?Candidates,
                 begin: *const fn (*anyopaque, u64) anyerror!void,
                 disturb: *const fn (Allocator, *anyopaque, std.Random) anyerror!Disturbed,
@@ -1252,7 +1258,8 @@ pub fn Simulation(comptime M: type) type {
             ///   the effect finishes, which may be many messages after it was asked for, and
             ///   fails it with `job.fail`. Required if an effect has a result type; without it,
             ///   an effect without one ends with no result. It reads the effect's request
-            ///   (`job.request.effect`), the call's subject (`job.request.subject`) and the world,
+            ///   (`job.request.effect`), the call's subject (`job.request.subject`), whether it was
+            ///   told to stop (`job.told_to_stop`) and the world,
             ///   and nothing else, as a host's executor does: not the rest of the call, not the
             ///   runtime and not the app core. In a hosted session (`simulateHosted`) it runs on
             ///   a thread of the host's, while the core thread runs the runtime and the app core,
@@ -1332,14 +1339,14 @@ pub fn Simulation(comptime M: type) type {
                     fn self(p: *anyopaque) *T {
                         return @ptrCast(@alignCast(p));
                     }
-                    fn execute(a: Allocator, p: *anyopaque, request: *const Request) anyerror!Outcome {
+                    fn execute(a: Allocator, p: *anyopaque, request: *const Request, told: bool) anyerror!Outcome {
                         if (comptime !has_effects) unreachable;
                         switch (request.waitsFor().?) {
                             inline else => |effect| {
                                 const name = @tagName(effect);
                                 if (comptime !@hasDecl(T, "execute"))
                                     return .{ .result = @unionInit(M.Result, name, {}) };
-                                var job: Job = .{ .request = request };
+                                var job: Job = .{ .request = request, .told_to_stop = told };
                                 const result: M.ResultOf(effect) = self(p).execute(a, effect, &job) catch |e| {
                                     const reported: anyerror = e;
                                     if (reported == error.OpFailed) if (job.failure) |f| return .{ .failure = f };
@@ -1914,8 +1921,9 @@ pub fn Simulation(comptime M: type) type {
                 try sim.settle();
             }
 
-            /// Lets every effect in flight finish, and with them every call.
-            /// Afterwards nothing may be running.
+            /// Lets every effect in flight finish, and with them every call, within a bound of
+            /// effects. Afterwards nothing may be running: a quit has finished, and a closing
+            /// window closed, its calls having stopped.
             fn settle(sim: *Simulator) Err!void {
                 for (0..1000) |_| {
                     sim.between();
@@ -1931,6 +1939,9 @@ pub fn Simulation(comptime M: type) type {
                     const count = if (shown) |s| s.running.len else 0;
                     return sim.violate("calls still in flight after every executor answered: {d}", .{count});
                 }
+                // A close waits for the calls of its window, which stop: they end, and it closes.
+                for (shown.?.windows) |*w| if (w.closing)
+                    return sim.violate("a close still waits after every executor answered", .{});
             }
 
             fn random(sim: *Simulator) std.Random {
@@ -2298,10 +2309,19 @@ pub fn Simulation(comptime M: type) type {
             fn execute(sim: *Simulator, h: *Held) Err!Outcome {
                 try sim.handCalls();
                 const a = h.arena.allocator();
-                return sim.world.vtable.execute(a, sim.world.ptr, h.request) catch |e| {
+                const told = sim.toldToStop(h.request);
+                return sim.world.vtable.execute(a, sim.world.ptr, h.request, told) catch |e| {
                     if (e == error.OutOfMemory) return error.OutOfMemory;
                     return .{ .failure = .{ .name = .Internal, .cause = try a.print("{t}", .{e}) } };
                 };
+            }
+
+            /// Was the executor of the effect `request` waits for told to stop by now, as a host
+            /// tells a job: it came marked, its call stops or is cancelling, or a newer call
+            /// replaced it.
+            fn toldToStop(sim: *const Simulator, request: *const Request) bool {
+                const id = request.call.id;
+                return request.stopping or sim.rt.isStopping(id) or sim.rt.isCancelling(id) or !sim.inFlight(id);
             }
 
             /// Hands the world the calls the runtime holds now, before a hook that may change
@@ -3640,12 +3660,13 @@ pub fn Simulation(comptime M: type) type {
 
             /// While a quit waits, the runtime takes nothing but the reports of its calls: no
             /// window or app offers or withholds an action, no call can be cancelled, a call is in
-            /// flight, and the views of every window are those the quit left.
+            /// flight or a replaced one waits for its effect, and the views of every window are
+            /// those the quit left.
             fn quittingHolds(sim: *Simulator, shown: *const Shown, problems: *Problems) Err!void {
                 var offers = shown.app_actions.len != 0;
                 for (shown.windows) |*w| offers = offers or w.actions.len != 0 or w.withheld.len != 0;
                 if (offers) try problems.add("actions are offered or withheld while a quit waits", .{});
-                if (shown.running.len == 0) try problems.add("a quit waits, and no call runs", .{});
+                if (!sim.rt.hasCalls()) try problems.add("a quit waits, and no call runs", .{});
                 for (shown.running) |r| if (r.cancellable)
                     try problems.add("{t} can be cancelled while a quit waits", .{r.op});
                 const now = try problems.arena.alloc(Revised, shown.windows.len);
@@ -4599,12 +4620,13 @@ pub fn Simulation(comptime M: type) type {
             /// The world is handed the calls the runtime holds (`World.calls`).
             calls,
             /// An executor ran the effect at `step` of the call `id`, with the effect's request
-            /// and the call's subject, and it ended with `outcome`.
+            /// and the call's subject, told to stop by then or not, and it ended with `outcome`.
             execute: Maybe(struct {
                 id: u64,
                 step: u32,
                 effect: M.Request,
                 subject: ?M.Subject,
+                told_to_stop: bool,
                 outcome: Outcome,
             }, has_effects),
             /// The session failed the effect at `step` of the call `id` with the error, which
@@ -5107,12 +5129,15 @@ pub fn Simulation(comptime M: type) type {
                 const key: Key = .{ .id = job.id, .step = job.step };
                 try s.ran.put(gpa, key, {});
                 if (s.decided.fetchRemove(key)) |decided| return .{ .failure = typed.clone(job.arena, decided.value) };
-                const outcome = executeHosted(s.sim.world, job.arena, job.id, job.step, job.payload, job.subject);
+                // Told to stop as it began, or since: a replay hands the world the same.
+                const told = job.isCancelled();
+                const outcome = executeHosted(s.sim.world, job.arena, job.id, job.step, job.payload, job.subject, told);
                 try s.record(.{ .execute = .{
                     .id = job.id,
                     .step = job.step,
                     .effect = job.payload,
                     .subject = job.subject,
+                    .told_to_stop = told,
                     .outcome = outcome,
                 } });
                 return outcome;
@@ -5125,8 +5150,8 @@ pub fn Simulation(comptime M: type) type {
         };
 
         /// The world's `execute` of the effect `effect` at `step` of the call `id`, as an
-        /// executor runs it: with the effect's request and the call's subject, and the rest of
-        /// the call blank. An error is the error `Internal`.
+        /// executor runs it: with the effect's request, the call's subject and whether it was
+        /// told to stop, and the rest of the call blank. An error is the error `Internal`.
         fn executeHosted(
             world: World,
             arena: Allocator,
@@ -5134,6 +5159,7 @@ pub fn Simulation(comptime M: type) type {
             step: u32,
             effect: M.Request,
             subject: ?M.Subject,
+            told: bool,
         ) Outcome {
             if (comptime !has_effects) unreachable;
             var call = typed.blank(Rt.OpCall);
@@ -5146,7 +5172,7 @@ pub fn Simulation(comptime M: type) type {
                 .effect = effect,
                 .step = step,
             };
-            return world.vtable.execute(arena, world.ptr, &request) catch |e|
+            return world.vtable.execute(arena, world.ptr, &request, told) catch |e|
                 .{ .failure = .{ .name = .Internal, .cause = @errorName(e) } };
         }
 
@@ -5304,7 +5330,8 @@ pub fn Simulation(comptime M: type) type {
                         if (comptime !has_effects) unreachable;
                         var arena: ArenaAllocator = .init(sim.gpa);
                         defer arena.deinit();
-                        const outcome = executeHosted(world, arena.allocator(), x.id, x.step, x.effect, x.subject);
+                        const ran_in = arena.allocator();
+                        const outcome = executeHosted(world, ran_in, x.id, x.step, x.effect, x.subject, x.told_to_stop);
                         const otherwise = "replayed, the effect at step {d} of #{d} ended otherwise";
                         if (!typed.eql(outcome, x.outcome)) return sim.violate(otherwise, .{ x.step, x.id });
                     },

@@ -5,7 +5,9 @@
 //! is handed out; a step that waited for its turn is handed `Cancelled`; the window closes when
 //! the last of its calls ended, and no target, `then` or error route of a stopping call is
 //! followed. A quit does the same for every window, hands `applyError` a call that waited for its
-//! subject, and waits for a replaced call's effect. An exploration reaches each of those points.
+//! subject, and waits for a replaced call's effect. A host tells the effect a stopping call asks
+//! for to stop as it hands it out: an executor's job starts cancelled, and a shell's own effect is
+//! told to stop at once. An exploration reaches each of those points.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -338,6 +340,127 @@ test "a quit stops every call: one that waited for its subject hears `Cancelled`
             "Op.Write Record stopping;",
         d.c.heard.items,
     );
+}
+
+/// What a test of a host saw: the ids of the two windows, the shell's effects handed out ('e') and
+/// told to stop ('s'), and whether the session finished. A stop is answered with `Cancelled`.
+const ShellSeen = struct {
+    const Host = uim.Host(M);
+    mutex: std.Io.Mutex = .init,
+    host: ?*Host = null,
+    windows: [2]u64 = .{ 0, 0 },
+    seen: [8]u8 = undefined,
+    count: usize = 0,
+    finished: bool = false,
+
+    fn of(ctx: ?*anyopaque) *ShellSeen {
+        return @ptrCast(@alignCast(ctx.?));
+    }
+
+    fn note(s: *ShellSeen, b: u8) void {
+        if (s.count < s.seen.len) s.seen[s.count] = b;
+        s.count += 1;
+    }
+
+    fn onEvent(ctx: ?*anyopaque, event: Host.Event, _: Host.Answers) void {
+        const s = of(ctx);
+        s.mutex.lockUncancelable(std.testing.io);
+        defer s.mutex.unlock(std.testing.io);
+        switch (event) {
+            .shown => |shown| if (s.windows[0] == 0 and shown.windows.len == 2) {
+                s.windows = .{ shown.windows[0].id, shown.windows[1].id };
+            },
+            .finished => s.finished = true,
+            else => {},
+        }
+    }
+
+    fn onEffect(ctx: ?*anyopaque, _: *const Host.Request) void {
+        const s = of(ctx);
+        s.mutex.lockUncancelable(std.testing.io);
+        defer s.mutex.unlock(std.testing.io);
+        s.note('e');
+    }
+
+    fn onEffectStop(ctx: ?*anyopaque, id: u64, step: u32) void {
+        const s = of(ctx);
+        {
+            s.mutex.lockUncancelable(std.testing.io);
+            defer s.mutex.unlock(std.testing.io);
+            s.note('s');
+        }
+        _ = s.host.?.resolve(id, step, .{ .failure = .{ .name = .Cancelled, .cause = "stopped" } });
+    }
+
+    /// Waits until `done` holds of what was seen.
+    fn wait(s: *ShellSeen, comptime done: fn (*const ShellSeen) bool) !void {
+        for (0..20_000) |_| {
+            {
+                s.mutex.lockUncancelable(std.testing.io);
+                defer s.mutex.unlock(std.testing.io);
+                if (done(s)) return;
+            }
+            try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+        }
+        return error.Timeout;
+    }
+
+    fn opened(s: *const ShellSeen) bool {
+        return s.windows[0] != 0;
+    }
+
+    fn ended(s: *const ShellSeen) bool {
+        return s.finished;
+    }
+};
+
+test "a host tells the effect a stopping call asks for to stop as it hands it out, a job and a shell's own" {
+    const Host = ShellSeen.Host;
+    const Executor = struct {
+        /// Lets a write end.
+        go: std.atomic.Value(bool) = .init(false),
+        /// The record's job ran: 1 not told to stop as it started, 2 told.
+        record: std.atomic.Value(u8) = .init(0),
+
+        pub fn run(x: *@This(), comptime effect: M.Effect, job: *Host.Job, _: M.RequestOf(effect)) !void {
+            // A record is a write, which runs to its end; so does a write, once it may.
+            if (effect == .Record) return x.record.store(if (job.isCancelled()) 2 else 1, .release);
+            while (!x.go.load(.acquire)) try job.io.sleep(.fromMilliseconds(1), .awake);
+        }
+
+        pub fn cancel(_: *@This(), _: *Host.Job) void {}
+    };
+    for ([_]bool{ true, false }) |record_by_executor| {
+        var seen: ShellSeen = .{};
+        var counts: Seen = .{};
+        const mk: Core.Make = .{ .seen = &counts };
+        const c = try mk.make(gpa);
+        defer c.destroy();
+        var x: Executor = .{};
+        const all = Host.routesOf(&.{ .Write, .Read, .Record }, &x);
+        const writes = Host.routesOf(&.{ .Write, .Read }, &x);
+        const host = try Host.create(gpa, std.testing.io, c.runtime, .{
+            .routes = if (record_by_executor) &all else &writes,
+            .ctx = &seen,
+            .onEvent = ShellSeen.onEvent,
+            .onEffect = ShellSeen.onEffect,
+            .onEffectStop = ShellSeen.onEffectStop,
+        });
+        defer host.destroy();
+        seen.host = host;
+        _ = host.start();
+        try seen.wait(ShellSeen.opened);
+        _ = host.send(seen.windows[0], .write, {}, null);
+        _ = host.send(null, .quit, {}, null);
+        // The write ends; its step, stopping, asks for the record, which is told to stop at once.
+        x.go.store(true, .release);
+        try seen.wait(ShellSeen.ended);
+        if (record_by_executor) {
+            try expectEqual(2, x.record.load(.acquire));
+        } else {
+            try expectEqualStrings("es", seen.seen[0..seen.count]);
+        }
+    }
 }
 
 test "an exploration reaches a close and a quit that stop calls, and every point of them" {
