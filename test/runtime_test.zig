@@ -1574,13 +1574,14 @@ test "quit gets through a blocking request" {
     _ = s.rt.start();
     const save = (try s.requested(s.send(.save, {}))).call.id;
     try expectEqualSlices(s.rt.availableActions(), &.{.quit});
-    // The quit waits for the call, which ends with its report and takes no step after it.
+    // The quit waits for the call, whose `step` hears its report and ends it; no `then` follows.
     const quitting = try Modes.shown(s.send(.quit, {}));
     try expect(quitting.quitting);
     try expectEqual(save, quitting.blocking().?.id);
     try expectEqual(0, quitting.actions.len);
     try expect(s.resolveOk(save, .@"Op.Save") == .finished);
-    try expectEqual(0, s.world.applied.items.len);
+    try expectEqual(1, s.world.applied.items.len);
+    try expect(std.mem.startsWith(u8, s.world.applied.items[0], "Op.Save "));
 }
 
 test "the host runs requests the machine doesn't wait for" {

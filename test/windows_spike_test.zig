@@ -126,6 +126,8 @@ const Core = struct {
     dirty: bool = false,
     opened: u32 = 0,
     closed: u32 = 0,
+    /// The steps that heard their outcome while their call stopped (ADR 0237).
+    heard_stopping: u32 = 0,
 
     pub fn state(_: *const Core, _: Allocator, _: []const Rt.Running) State {
         return .{};
@@ -161,9 +163,12 @@ const Core = struct {
         return .{ .shelf = 0 };
     }
 
-    pub fn step(_: *Core, _: Allocator, comptime op: M.Operation, _: Rt.StepCall(op), last: ?M.Last(op)) M.Next(op) {
+    pub fn step(c: *Core, _: Allocator, comptime op: M.Operation, call: Rt.StepCall(op), last: ?M.Last(op)) M.Next(op) {
         if (last) |l| switch (l) {
-            inline else => |how| return if (how == .failure) .{ .fail = how.failure } else .done,
+            inline else => |how| {
+                if (call.stopping) c.heard_stopping += 1;
+                return if (how == .failure) .{ .fail = how.failure } else .done;
+            },
         };
         return switch (op) {
             .@"Op.Save", .@"Op.Keep" => if (comptime @hasField(M.Next(op), "Write")) .{ .Write = {} } else unreachable,
@@ -277,8 +282,10 @@ test "the subject's turn holds across windows, and a close that waits hands the 
     const closing = try shownOf(rt.send(ids[0], .close, {}, null));
     try expect(closing.window(ids[0]).?.closing);
     try expectEqual(0, closing.window(ids[0]).?.actions.len);
-    try expect(rt.isClosing(first.call.id));
+    try expect(rt.isClosing(first.call.id) and rt.isStopping(first.call.id));
+    // Its `step` hears how the write ended, stopping, and ends it: the window closes.
     const closed = try shownOf(done(rt, first));
+    try expectEqual(1, core.heard_stopping);
     try expectEqual(null, closed.window(ids[0]));
     try expectEqual(1, core.closed);
     // The waiting writer of the other window has its turn.
@@ -301,8 +308,10 @@ test "a close with a replaced call in flight waits for it, and a writer of anoth
     try expectEqual(0, rt.takeStarted().len);
     const closing = try shownOf(rt.send(ids[0], .close, {}, null));
     try expect(closing.window(ids[0]).?.closing);
-    // The replaced call's effect ends: the window closes, and the writer of the other has its turn.
+    // The replaced call's effect ends, and its outcome goes to nobody: the window closes, and the
+    // writer of the other has its turn.
     const closed = try shownOf(rt.resolve(old_id, old_step, .{ .result = .{ .Write = {} } }));
+    try expectEqual(0, core.heard_stopping);
     try expectEqual(null, closed.window(ids[0]));
     try expect(effectOf(rt.takeStarted(), .@"Op.Save") != null);
 }

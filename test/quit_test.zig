@@ -1,11 +1,12 @@
 //! A quit that waits for the calls that run (ui-machine-format.md, section 10): the action that
 //! quits is taken on every view, a dialog that takes no global action among them; with no call
 //! in flight the session finishes at the quit, and with some the runtime is quitting. It refuses
-//! every action, a call that waits for its turn ends at once, as does one a newer one replaced,
-//! and each that waits for an effect ends with its report and asks for no further step; each
-//! such end shows the views again, `quitting`, and `finished` follows the last. A host tells
-//! every job to stop at the quit, and an executor ends at once or goes on. A log of such a session
-//! replays, and an exploration reaches the point of a quit that waited.
+//! every action, and every call stops (ADR 0237): one that waits for its turn ends at once, one a
+//! newer one replaced is waited for until its effect ends, and `step` hears each report with
+//! `stopping`, where a core that stops asks for no read; each end shows the views again,
+//! `quitting`, and `finished` follows the last. A host tells every job to stop at the quit, and an
+//! executor ends at once or goes on. A log of such a session replays, and an exploration reaches
+//! the point of a quit that waited.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -82,7 +83,8 @@ const Host = uim.Host(M);
 const Log = uim.MessageLog(M);
 
 /// The app core, and the world of the simulator. `steps` says each step a call was handed:
-/// "Op.Save first", "Op.Save Write".
+/// "Op.Save first", "Op.Save Write", "Op.Save Write stopping". A save that stops reads nothing
+/// after its write.
 const Core = struct {
     gpa: Allocator,
     runtime: *Rt,
@@ -119,16 +121,16 @@ const Core = struct {
         return must(a.print("{t}: {s}", .{ op, if (call.effect) |e| @tagName(e) else "waiting" }));
     }
 
-    pub fn step(c: *Core, _: Allocator, comptime op: M.Operation, _: Rt.StepCall(op), last: ?M.Last(op)) M.Next(op) {
+    pub fn step(c: *Core, _: Allocator, comptime op: M.Operation, call: Rt.StepCall(op), last: ?M.Last(op)) M.Next(op) {
         const ended = if (last) |l| switch (l) {
             inline else => |_, effect| @tagName(effect),
         } else "first";
-        must(c.steps.print(c.gpa, "{t} {s};", .{ op, ended }));
+        must(c.steps.print(c.gpa, "{t} {s}{s};", .{ op, ended, if (call.stopping) " stopping" else "" }));
         const l = last orelse return switch (op) {
             .@"Op.Save", .@"Op.Write" => .{ .Write = {} },
             .@"Op.Load" => .{ .Read = {} },
         };
-        if (op == .@"Op.Save" and l == .Write) return .{ .Read = {} };
+        if (op == .@"Op.Save" and l == .Write and !call.stopping) return .{ .Read = {} };
         return .done;
     }
 
@@ -221,7 +223,7 @@ test "a quit waits for the calls that run, takes nothing but their reports, and 
     try expectEqual(.busy, try rejected(c.one().startTask(.Look)));
     try expect((try shown(c.one().refresh())).quitting);
 
-    // The save ends with its write, and asks for no read.
+    // The save hears its write, stopping, and asks for no read.
     const after_save = try shown(c.done(save));
     try expect(after_save.quitting);
     try expectEqual(revision, after_save.revision);
@@ -231,11 +233,11 @@ test "a quit waits for the calls that run, takes nothing but their reports, and 
     // The last call ends with a failure as with a result.
     const cancelled: Rt.Outcome = .{ .failure = .{ .name = .Cancelled, .cause = "told to stop" } };
     try expect(c.one().resolve(load.call.id, load.step, cancelled) == .finished);
-    try expectEqualStrings("Op.Load first;Op.Save first;", c.steps.items);
+    try expectEqualStrings("Op.Load first;Op.Save first;Op.Save Write stopping;Op.Load Read stopping;", c.steps.items);
     try expectEqual(.not_running, try rejected(c.one().send(.load, {}, null)));
 }
 
-test "a quit ends a call that waits for its turn and one a newer one replaced, and starts no marked task" {
+test "a quit ends a call that waits for its turn, waits for one a newer one replaced, and starts no marked task" {
     const c = Core.create(gpa);
     defer c.destroy();
     _ = c.one().start();
@@ -263,10 +265,17 @@ test "a quit ends a call that waits for its turn and one a newer one replaced, a
     _ = try shown(d.one().startTask(.Look));
     const quitting = try shown(d.one().send(.quit, {}, null));
     try expectEqual(2, quitting.running.len);
-    try expect(!d.one().awaits(first_id));
+    // The replaced load's effect is waited for: its outcome goes to nobody.
+    try expect(d.one().awaits(first_id));
     _ = try shown(d.done(look));
     try expectEqual(0, d.one().takeStarted().len);
-    try expect(d.done(second) == .finished);
+    const after_second = try shown(d.done(second));
+    try expect(after_second.quitting and after_second.running.len == 0);
+    try expect(d.one().resolve(first_id, 1, .{ .result = .{ .Read = {} } }) == .finished);
+    try expectEqualStrings(
+        "Op.Load first;Op.Load first;Op.Load first;Op.Load Read stopping;Op.Load Read stopping;",
+        d.steps.items,
+    );
 }
 
 test "a host tells every job to stop at a quit, shows each end, and finishes after the last report" {

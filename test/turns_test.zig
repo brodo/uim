@@ -295,19 +295,33 @@ test "a call holds its subject while its step waits for a turn another call's st
     try expectEqual(.Confirm, confirm.effect);
 }
 
-test "a quit ends a call that waits for a turn at once" {
+test "a quit hands a step that waits for a turn `Cancelled` at once, and the others go on stopping" {
     const c = Core.create(gpa);
     defer c.destroy();
-    var arena: std.heap.ArenaAllocator = .init(gpa);
-    defer arena.deinit();
     _ = c.one().start();
     const w = try saveWaits(c);
     const quitting = try shown(c.one().send(.quit, {}, null));
     try expect(quitting.quitting);
     try expectEqual(1, quitting.running.len);
+    // The save's step that waited is handed `Cancelled`, and the save fails with it.
     try expect(!c.runtime.isInFlight(w.save));
-    try expect(c.done(w.store) == .finished);
-    try expectEqual(0, c.runtime.takeStarted().len);
+    try expect(std.mem.endsWith(u8, c.steps.items, "Store Cancelled;"));
+    // The note's store ends, and each effect it asks for after comes marked, to be told to stop.
+    _ = try shown(c.done(w.store));
+    const write = try marked(c, .Write);
+    _ = try shown(c.done(write));
+    const store = try marked(c, .Store);
+    try expect(c.done(store) == .finished);
+}
+
+/// The one effect the last message handed out, of `effect` and marked as asked for by a call that
+/// stops.
+fn marked(c: *Core, effect: M.Effect) !Held {
+    const list = c.runtime.takeStarted();
+    if (list.len != 1) return error.TestExpectedOtherEffects;
+    try expect(list[0].stopping);
+    try expectEqual(effect, list[0].waitsFor().?);
+    return .{ .id = list[0].call.id, .step = list[0].step, .effect = effect };
 }
 
 test "a newer call ends a replaced one whose step waits for its turn" {

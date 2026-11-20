@@ -280,7 +280,12 @@ pub fn Runtime(comptime M: type) type {
         /// call a newer one replaced, so what `step` answers with may point
         /// into it. `request` is the request `prepare` made, which a call has
         /// before its first step: for an operation without a request type,
-        /// the empty request every such call has.
+        /// the empty request every such call has. `stopping` is true from the
+        /// step that hears its window close, or the app quit, on: every
+        /// effect it asks for is told to stop as it is handed out, and where
+        /// it ends, no target, `then` or error route of it is followed. What
+        /// is left to do then, such as recording what a command that wrote
+        /// did, is the app core's.
         pub fn StepCall(comptime op: M.Operation) type {
             return struct {
                 action: M.CallAction(op),
@@ -298,6 +303,7 @@ pub fn Runtime(comptime M: type) type {
                 effect: ?M.Effect,
                 kept: *M.KeptOf(op),
                 keep: Allocator,
+                stopping: bool = false,
 
                 /// The call as the other hooks of a call get it: the same
                 /// values, with `kept` as a `*const` to the same value and
@@ -329,6 +335,10 @@ pub fn Runtime(comptime M: type) type {
             subject: ?M.Subject,
             effect: ?M.Request = null,
             step: u32 = 0,
+            /// The call asked for its effect while it stops, its window closing or the app
+            /// quitting (`StepCall(op).stopping`): the driver tells the effect to stop as it
+            /// hands it out, an executor's job and a shell's own effect alike.
+            stopping: bool = false,
 
             /// The outcome never navigates: a concurrent operation, or a task.
             pub fn background(r: *const Request) bool {
@@ -955,8 +965,9 @@ pub fn Runtime(comptime M: type) type {
             /// - `applyError(comptime op, call: Call(op), err) void`: an error of a call that no
             ///   `step` saw: `Busy`, when the slot is taken and the call is not prepared, the
             ///   error `prepare` failed the call with, which a hook that only reads could not
-            ///   keep, and `Superseded`, when a newer call replaced it. `call.kept` is what a
-            ///   replaced call kept, which the runtime frees.
+            ///   keep, `Superseded`, when a newer call replaced it, and `Cancelled`, for a call
+            ///   that waited for its subject before its first step when its window closed or
+            ///   the app quit. `call.kept` is what a replaced call kept, which the runtime frees.
             /// - `onProgress(comptime op, call: Call(op), data: M.StepProgress(op)) void`.
             /// - `doing(arena, comptime op, call: Call(op)) []const u8`: what a call in flight
             ///   is doing, in the app's words, asked once per call when a `shown` event is
@@ -1007,6 +1018,7 @@ pub fn Runtime(comptime M: type) type {
                         out.request = @field(box.request.request, @tagName(op));
                         out.kept = keptOf(op, box);
                         out.keep = box.arena.allocator();
+                        out.stopping = box.stopping;
                         return out;
                     }
                     fn stateHook(a: Allocator, p: *const anyopaque, in_flight: []const Running) State {
@@ -1433,6 +1445,8 @@ pub fn Runtime(comptime M: type) type {
             once_more: bool = false,
             /// The id of the window it was made in, null for no window.
             window: ?u64 = null,
+            /// Its window closes, or the app quits: `StepCall(op).stopping`.
+            stopping: bool = false,
         };
 
         const FrameBox = struct {
@@ -2016,6 +2030,14 @@ pub fn Runtime(comptime M: type) type {
         /// so marked is cancelled at once: the driver tells its executor.
         pub fn isCancelling(rt: *const Self, request_id: u64) bool {
             return rt.cancelling.contains(request_id);
+        }
+
+        /// Does the call stop, its window closing or the app quitting, one a newer call
+        /// replaced among them? The driver tells the executor of its effect in flight to stop,
+        /// and each effect it asks for after comes marked (`Request.stopping`).
+        pub fn isStopping(rt: *const Self, request_id: u64) bool {
+            const box = rt.draining.get(request_id) orelse rt.findBox(request_id) orelse return false;
+            return box.stopping;
         }
 
         /// Where the call is in the turn of its subject, while the runtime
@@ -2936,82 +2958,84 @@ pub fn Runtime(comptime M: type) type {
             }
         }
 
-        /// A quit was reached. With no call that waits for an effect, the
-        /// session is finished. With some, the runtime is quitting: a call
-        /// that waits for its turn ends now, the turn of its subject or that
-        /// of the effect of its step, as does one a newer one replaced, and
-        /// each that waits for an effect ends with its report, asking for no
-        /// further step; no marked task starts again. The session is
-        /// finished when the last has ended.
+        /// A quit was reached. With no call in flight, the session is
+        /// finished. With some, the runtime is quitting, and every call stops
+        /// (`stopCalls`): it takes its steps, each effect it asks for told to
+        /// stop, and ends where `step` says so, following no target, `then`
+        /// or error route. One a newer one replaced is waited for until its
+        /// effect ends. The session is finished when the last has ended.
         fn quit(rt: *Self) Broken!Event {
-            for (rt.calls(rt.scratch.allocator())) |held| {
-                const box: *Box = @alignCast(@fieldParentPtr("request", @constCast(held.request)));
-                box.once_more = false;
-                if (held.turn != .waiting and box.in_effect_turn != .waits) continue;
-                rt.unlist(box);
-                rt.freeBox(box);
-            }
-            for (rt.draining.values()) |b| {
-                _ = rt.cancelling.remove(b.request.call.id);
-                rt.freeBox(b);
-            }
-            rt.draining.clearRetainingCapacity();
+            rt.status = .quitting;
+            if (try rt.stopCalls(null)) |ev| return ev;
             rt.changed();
             if (!rt.hasCalls()) {
                 rt.status = .finished;
                 return .finished;
             }
-            rt.status = .quitting;
             rt.probed(.quitting);
             return rt.snapshot();
         }
 
-        /// Does any call run, in a slot or in the background? One a newer call replaced, whose
-        /// effect is in flight, is not among them.
+        /// Does any call run, in a slot or in the background, or one a newer call replaced
+        /// wait for its effect in flight?
         pub fn hasCalls(rt: *const Self) bool {
             if (rt.app_slot.pending != null or rt.background.count() != 0) return true;
+            if (rt.draining.count() != 0) return true;
             for (rt.opened.items) |w| if (w.slot.pending != null) return true;
             return false;
         }
 
-        /// While quitting, the call of `box` reported how its effect ended: it
-        /// ends with it, and takes no step. The session is finished once no
-        /// call is left.
-        fn endQuitting(rt: *Self, box: *Box) Broken!Event {
-            rt.unlist(box);
-            rt.freeBox(box);
-            if (!rt.hasCalls()) {
-                rt.status = .finished;
-                return .finished;
+        /// The calls of the window `of`, or every call for null, stop: each is marked as
+        /// stopping and starts no marked task again. One that waits for its subject before its
+        /// first step ends, `applyError` handed `Cancelled`; one whose step waits for the turn
+        /// of its effect has that step end with `Cancelled`, which `step` is handed, its effect
+        /// never asked of an executor. The others go on to their steps, as their effects end.
+        /// Null, or the event that failed or finished the session on the way.
+        fn stopCalls(rt: *Self, of: ?u64) Broken!?Event {
+            const a = rt.scratch.allocator();
+            var at_turn: std.ArrayList(u64) = .empty;
+            for (rt.calls(a)) |held| {
+                const box: *Box = @alignCast(@fieldParentPtr("request", @constCast(held.request)));
+                if (of) |id| if (box.window != id) continue;
+                box.once_more = false;
+                box.stopping = true;
+                if (held.turn == .waiting) {
+                    const cause = print(a, "{t} was stopped before it began", .{box.request.call.op});
+                    const stopped_err: OpError = .{ .name = .Cancelled, .cause = cause };
+                    rt.app.vtable.applyError(rt.app.ptr, &box.request.call, box, stopped_err);
+                    rt.unlist(box);
+                    rt.freeBox(box);
+                    continue;
+                }
+                if (box.in_effect_turn == .waits) must(at_turn.append(a, box.request.call.id));
             }
-            return rt.snapshot();
+            rt.changed();
+            for (at_turn.items) |id| {
+                const box = rt.findBox(id) orelse continue;
+                if (box.in_effect_turn != .waits) continue;
+                box.in_effect_turn = .none;
+                const cause = print(a, "{t} was stopped while it waited for its turn", .{box.request.waitsFor().?});
+                const ev = try rt.stepEnded(box, .{ .failure = .{ .name = .Cancelled, .cause = cause } });
+                if (ev == .failed or ev == .finished) return ev;
+            }
+            return null;
         }
 
         /// The window `w` closes: at once where no call of it runs, its views closing; where
-        /// some do, it is `closing`, and takes no action: a call of it that waits for its turn
-        /// ends now, the turn of its subject or that of the effect of its step, no marked task
-        /// starts again, and each that waits for an effect, one a newer one replaced among
-        /// them, ends with its report, taking no further step. It closes when the last has
+        /// some do, it is `closing`, and takes no action, and its calls stop (`stopCalls`), one
+        /// a newer one replaced waited for until its effect ends. It closes when the last has
         /// ended. Its runs of sources are turned off at the close.
         fn close(rt: *Self, w: *Window) Broken!Event {
-            for (rt.calls(rt.scratch.allocator())) |held| {
-                const box: *Box = @alignCast(@fieldParentPtr("request", @constCast(held.request)));
-                if (box.window != w.id) continue;
-                box.once_more = false;
-                if (held.turn == .draining) continue;
-                if (held.turn != .waiting and box.in_effect_turn != .waits) continue;
-                rt.unlist(box);
-                rt.freeBox(box);
-            }
-            rt.turn(.{ .window = w.id }, &.{});
-            rt.changed();
-            if (!rt.windowHasCalls(w.id)) {
-                rt.closeNow(w);
-                // A writer of another window may begin now.
-                return try rt.beginWaiting() orelse rt.snapshot();
-            }
+            const id = w.id;
+            rt.turn(.{ .window = id }, &.{});
             w.closing = true;
-            rt.probed(.{ .closing = w.kind() });
+            if (try rt.stopCalls(id)) |ev| return ev;
+            rt.changed();
+            // A step a stopped call took may have ended the window's last call, and closed it.
+            if (rt.openWindow(id)) |open| {
+                if (rt.windowHasCalls(id)) rt.probed(.{ .closing = open.kind() }) else rt.closeNow(open);
+            }
+            // A writer of another window may begin now.
             return try rt.beginWaiting() orelse rt.snapshot();
         }
 
@@ -3024,20 +3048,23 @@ pub fn Runtime(comptime M: type) type {
             return false;
         }
 
-        /// While a close waits, the call of `box` of the window closing reported how its effect
-        /// ended: it ends with it, and takes no step, handing on the turns it held. The window
-        /// closes once no call of it is left.
-        fn endClosing(rt: *Self, box: *Box) Broken!Event {
-            const id = box.window.?;
-            rt.release(box);
-            rt.unlist(box);
-            rt.freeBox(box);
-            rt.closeIfDone(id);
+        /// A call that stopped ended, of the window `of`, null for none: the session is
+        /// finished once a quit has no call left, and the window closes once its close has
+        /// none of it left.
+        fn stoppedEnded(rt: *Self, of: ?u64) Broken!Event {
+            if (rt.status == .quitting) {
+                if (rt.hasCalls()) return rt.snapshot();
+                rt.status = .finished;
+                return .finished;
+            }
+            if (of) |id| rt.closeIfDone(id);
             return try rt.beginWaiting() orelse rt.snapshot();
         }
 
-        /// Closes the window `id` where a close waits for its calls and none is left.
+        /// Closes the window `id` where a close waits for its calls and none is left. While a
+        /// quit waits, no window closes.
         fn closeIfDone(rt: *Self, id: u64) void {
+            if (rt.status == .quitting) return;
             const w = rt.openWindow(id) orelse return;
             if (w.closing and !rt.windowHasCalls(id)) rt.closeNow(w);
         }
@@ -3060,21 +3087,22 @@ pub fn Runtime(comptime M: type) type {
                 // The replaced call's effect ended, and with it its hold on the subject and on
                 // the turn of the effect.
                 const of_window = entry.value.window;
+                const stopping = entry.value.stopping;
                 rt.release(entry.value);
                 rt.freeBox(entry.value);
                 rt.changed();
-                if (of_window) |id| rt.closeIfDone(id);
+                // Its outcome goes to nobody: `applyError` heard `Superseded`.
+                if (stopping) return rt.stoppedEnded(of_window);
                 return try rt.beginWaiting() orelse rt.snapshot();
             }
             const box = rt.findBox(request_id) orelse return rt.snapshot(); // late: the call ended
-            if (rt.status == .quitting) return rt.endQuitting(box);
-            if (box.window) |id| if (rt.openWindow(id).?.closing) return rt.endClosing(box);
             rt.release(box);
             return rt.stepEnded(box, outcome);
         }
 
         /// The effect of `box`'s step ended with `outcome`, which its `step` is handed. A step
-        /// that asks for an effect goes on, and a call that ends goes where its mode says.
+        /// that asks for an effect goes on, and a call that ends goes where its mode says; one
+        /// that stops goes nowhere: its window closes, or the app quits.
         fn stepEnded(rt: *Self, box: *Box, outcome: Outcome) Broken!Event {
             const request_id = box.request.call.id;
             // At a step it reached, the call waits for an effect.
@@ -3091,6 +3119,7 @@ pub fn Runtime(comptime M: type) type {
             // then its outcome goes where its mode says.
             rt.unlist(box);
             defer rt.freeBox(box);
+            if (box.stopping) return rt.stoppedEnded(box.window);
             try rt.endedTask(box, cancelled);
             const begun = try rt.beginWaiting();
             if (box.request.background()) return begun orelse rt.snapshot();
@@ -3107,9 +3136,9 @@ pub fn Runtime(comptime M: type) type {
 
         /// Hands `box`'s `step` the effect that ended, null for its first
         /// step. An effect it asks for is copied into the call, which then
-        /// waits for it: the driver takes it with `takeStarted`. After an
-        /// effect that ends its call, one it asks for is not: the call fails
-        /// with `Internal`.
+        /// waits for it: the driver takes it with `takeStarted`, marked as
+        /// `stopping` where the call stops. After an effect that ends its
+        /// call, one it asks for is not: the call fails with `Internal`.
         fn advance(rt: *Self, box: *Box, last: ?Ending) Went {
             const a = rt.scratch.allocator();
             const asked = rt.app.vtable.step(a, rt.app.ptr, box, last);
@@ -3129,6 +3158,8 @@ pub fn Runtime(comptime M: type) type {
                     _ = box.step_arena.reset(.retain_capacity);
                     box.request.effect = typed.clone(box.step_arena.allocator(), copy);
                     box.request.step += 1;
+                    // Told to stop as it is handed out.
+                    box.request.stopping = box.stopping;
                     box.turn = .begun;
                     box.progress = null;
                     _ = box.progress_arena.reset(.retain_capacity);
@@ -3673,7 +3704,10 @@ pub fn Runtime(comptime M: type) type {
                     must(rt.draining.put(rt.gpa, old.request.call.id, old));
                 } else {
                     freed_subject = freed_subject or old.turn == .begun;
+                    const of_window = old.window;
                     rt.freeBox(old);
+                    // The last call of a window whose close waited may have ended here.
+                    if (of_window) |id| rt.closeIfDone(id);
                 }
             }
             return freed_subject;
