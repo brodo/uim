@@ -49,7 +49,8 @@ The API of each part is described at the top of its file and on its declarations
   each message by their condition and the requests the app core gives (`takeSources`), whose
   messages name
   their run, the windows of a machine, each of a kind it names, with its own stack, error, form
-  and slot of calls, opened, brought to the front, reopened and closed by the targets of the
+  and slot of calls, opened, brought to the front, reopened, with the params of the context or
+  those a call found (`.reopenWith`, `reopens`), and closed by the targets of the
   windows, the app's actions and calls in no window, and the event of the one window of a
   machine that names none, which a test that drives it reads (`One`), and
   `App.of(&impl)` for the hooks of an app core, each handed the window it is about, each called with the types of the operation,

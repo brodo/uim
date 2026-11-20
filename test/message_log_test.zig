@@ -741,6 +741,10 @@ const Windowed = struct {
         return .{ .shelf = 0 };
     }
 
+    pub fn reopens(_: *const Windowed, _: Allocator, comptime op: M.Operation, call: Rt.Call(op)) M.ReopensOf(op) {
+        return windows.copyOf(call.params.doc);
+    }
+
     /// A call asks for one effect, a write or a read, and is done when it ends.
     pub fn step(
         _: *Windowed,

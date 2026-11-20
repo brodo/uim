@@ -72,6 +72,10 @@ const Core = struct {
         return .{ .shelf = 0 };
     }
 
+    pub fn reopens(_: *const Core, _: Allocator, comptime op: M.Operation, call: Rt.Call(op)) M.ReopensOf(op) {
+        return windows.copyOf(call.params.doc);
+    }
+
     pub fn step(c: *Core, _: Allocator, comptime op: M.Operation, call: Rt.StepCall(op), last: ?M.Last(op)) M.Next(op) {
         if (last) |l| switch (l) {
             inline else => |how| {

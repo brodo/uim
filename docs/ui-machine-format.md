@@ -242,9 +242,10 @@ A **target** says where to go next. It can be any of these:
 - `.replace(.Name)`: Close the top view unless it's a main view, then continue with the view,
   route or operation of that name. Used when a result dialog takes the place of the dialog that
   caused it (a sync conflict)
-- `.open(.Kind)`, `.openAt(.Kind, target)`, `.openEach(.Kind)`, `.reopen(.Kind)` and `.close`:
-  Open a window, bring it to the front, go on in it, give the window the machine is in other
-  params, and close it (section 3.5)
+- `.open(.Kind)`, `.openAt(.Kind, target)`, `.openEach(.Kind)`, `.reopen(.Kind)`,
+  `.reopenWith(.Kind)` and `.close`: Open a window, bring it to the front, go on in it, give the
+  window the machine is in other params, of the context or of what a call found, and close it
+  (section 3.5)
 
 `.back`, `.home`, `.stay`, `.replace` and a view act in the window the machine is in. What runs
 in no window, the start, the app's actions and tasks and what they lead to, goes on only to
@@ -517,6 +518,24 @@ document and many at once
   ([ADR 0224](../../docs/adr/index.md#0224)).
   The window's concurrent calls and tasks go on over a `.reopen`, with the window they were made
   in, and its counts of edits and refusals are kept. `.close` closes the window it is reached in.
+- **What a call found.** `.reopenWith(.Kind)` gives the window of a call that is done the params
+  of `Kind` the app core's `reopens(op, call)` reads from the call's request and what it kept,
+  such as the path of a document a call made, which is in no context; it then does what `.reopen`
+  does, a window that has those params elsewhere coming to the front
+  ([ADR 0239](../../docs/adr/0239-a-window-takes-the-params-a-call-found.md)):
+  ```zig
+  .{ .name = .@"Op.CreateNotebook", .then = .reopenWith(.Notebook), .request = NewNotebook, .keeps = Made, … },
+  ```
+  It is the `then` of a blocking operation, its own or that of an action that sends to it, and
+  nothing else: a detached or a concurrent operation follows its `then` when its call is made,
+  before the call found anything, and a route, an error route or an action's `do` has no call
+  that ended. A call that is done at its first step reopens so too. A call whose window closes,
+  or that a quit stops, follows no target, so nothing reopens, and `reopens` is not asked; a
+  task's call follows no `then`. The `.reopenWith`s of one operation name one kind, whose
+  params `reopens` gives, `M.ReopensOf(op)`. One reached in no window doesn't compile, as a
+  `.reopen` there doesn't. The log holds the params with the message that ended the call, so a
+  replay gives the window those of the session without asking `reopens`
+  ([architecture.md](architecture.md), section 5.2).
 - **The start and the app.** The machine's `start` runs in no window. So do the app's actions,
   offered whatever window is in front and with none, with an empty context and a condition that
   reads the live state of the app alone, and the app's tasks and sources. A call made in no window
@@ -1426,8 +1445,12 @@ such as `views.Home.actions.open: reaches Item without its required params: id`:
   kind, or one of a kind a task of another; a machine that names no windows closes one; two
   global actions close a window, or an app action does; a `.reopen` is reached with no action or
   operation on the way, from a kind's or the machine's `start` or the target of an `.openAt`; an
-  `.openAt` opens a kind whose `start` can take the window's slot before a view; what runs in no
-  window goes on to a view, `.back`, `.home`, `.replace`, `.reopen` or `.close`, such as
+  `.openAt` opens a kind whose `start` can take the window's slot before a view; a `.reopenWith`
+  is anything but the `then` of an operation, its own or an action's, such as `views.Home.actions.go:
+  a .reopenWith is the then of an operation alone: it reopens the window with what the call that
+  ended found`, the `then` of a detached or a concurrent operation, or one of an operation names
+  another kind than another of it; what runs in no
+  window goes on to a view, `.back`, `.home`, `.replace`, `.reopen`, `.reopenWith` or `.close`, such as
   `app.actions.home: it goes on to the view Home where it runs in no window: from the start, an
   app action or an app task`; a condition of an app action, task or source reads the view, a
   param, the params, a projection or the window's state, or one of a route reached in no window
@@ -1490,8 +1513,8 @@ carries nothing or a uim.Instant, but tick carries a Count`.
 machine needs, such as `step` for a machine with effects, `prepare` for one whose operations
 have a request type, `sources` for one with a source with a type of request, `whyNot` for
 one with a condition that names its reasons, `project` for one that declares projections,
-`windowState` for one with a kind of window with a state and `opens` for one with an
-`.openEach`. One without is
+`windowState` for one with a kind of window with a state, `opens` for one with an
+`.openEach` and `reopens` for one with a `.reopenWith`. One without is
 a compile error that names the hook, such as
 ``App has no `step` hook for the machine's effects``. A reading hook (section 10) takes
 `*const T` or `T` by value; one whose first parameter is a pointer it can write through is a
@@ -1761,7 +1784,7 @@ Calls and steps:
   the calls in flight change; so is the form of the top view, and so are the answers of the
   projections.
   The reading hooks, `state`, `prepare`, `view_model`, `validate`, `doing`, `why_not`, `slice`,
-  `subject`, `sources` and `project`, change nothing: the runtime calls them on a read-only app
+  `subject`, `reopens`, `sources` and `project`, change nothing: the runtime calls them on a read-only app
   core, and what one
   allocates comes from the arena it is handed. What is worth keeping is kept by a hook that
   changes the model ([ADR 0062](../../docs/adr/index.md#0062)).
@@ -1777,6 +1800,8 @@ The hooks:
 - `prepare(op, call)`: the request of the call, of the operation's type, or an error
 - `step(op, call, last)`: the request of the next effect, `done`, or an error
 - `subject(op, call)`
+- `reopens(op, call)`: the params of the kind its `.reopenWith` names, read from a call that is
+  done (section 3.5)
 - `edit(form, fields)`
 - `validate(form)`: the fields of the form, with an error and a hint per field and the fields
   that are quiet

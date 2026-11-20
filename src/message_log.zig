@@ -10,10 +10,15 @@
 //! it, of the effects it asked for and of the runs of sources it turned on
 //! and off. A result, a failure and a progress report hold the step of their
 //! call they report for, `step`, beside its `id`: a line of one without it is
-//! not one of a log, and is refused.
+//! not one of a log, and is refused. A message that met a `.reopenWith`, a
+//! result that ended a blocking call, holds the params each gave its window,
+//! in their order, in `reopened`, after its check; a line without it met
+//! none. A replay hands them to the runtime (`reopens_given`), which takes
+//! them in place of asking the app core's `reopens`.
 //!
 //!     {"machine":"1f0c…","settings":{"dir":"/tmp"}}
 //!     {"message":{"start":{}},"check":{"event":"9a3e…","effects":"0b11…","sources":"77d0…"}}
+//!     {"message":{"resolve":{…}},"check":{…},"reopened":[{"Doc":{"doc":"b"}}]}
 //!
 //! `MessageLog(M)` is the runtime's `Recorder`: set on a runtime before its
 //! session starts, it writes each message the runtime receives, with its
@@ -299,7 +304,7 @@ pub fn MessageLog(comptime M: type) type {
 
         fn led(ptr: *anyopaque, to: Rt.Led) void {
             const log: *Self = @ptrCast(@alignCast(ptr));
-            log.write(writeCheck, .{ log.writer, Check.of(to) });
+            log.write(writeCheck, .{ log.writer, Check.of(to), to.reopened });
         }
 
         fn write(log: *Self, comptime f: anytype, args: anytype) void {
@@ -325,14 +330,22 @@ pub fn MessageLog(comptime M: type) type {
             try writeValue(&jw, input);
         }
 
-        /// `,"check":{"event":…,"effects":…,"sources":…}}`, and the newline.
-        fn writeCheck(w: *Writer, check: Check) Writer.Error!void {
+        /// `,"check":{"event":…,"effects":…,"sources":…}`, then
+        /// `,"reopened":[<window>,…]` where the message met a `.reopenWith`, `}`
+        /// and the newline.
+        fn writeCheck(w: *Writer, check: Check, reopened: []const M.Window) Writer.Error!void {
             try w.writeAll(",\"check\":{");
             inline for (comptime std.enums.values(Part), 0..) |part, i| {
                 if (i != 0) try w.writeByte(',');
                 try w.print("\"{t}\":\"{x:0>16}\"", .{ part, @field(check, @tagName(part)) });
             }
-            try w.writeAll("}}\n");
+            try w.writeByte('}');
+            if (reopened.len != 0) {
+                try w.writeAll(",\"reopened\":");
+                var jw: Stringify = .{ .writer = w };
+                try writeValue(&jw, reopened);
+            }
+            try w.writeAll("}\n");
             try w.flush();
         }
 
@@ -369,6 +382,9 @@ pub fn MessageLog(comptime M: type) type {
             text: []const u8,
             input: Input,
             check: Check,
+            /// The params each `.reopenWith` the message met gave its window, in their order:
+            /// a replay hands them to the runtime in place of the app core's `reopens`.
+            reopened: []const M.Window = &.{},
         };
 
         /// Reads the text of a log a line at a time. The text must outlive
@@ -430,10 +446,14 @@ pub fn MessageLog(comptime M: type) type {
                 const text = r.nextLine() orelse return null;
                 _ = r.line.reset(.retain_capacity);
                 const a = r.line.allocator();
-                const object = try objectOf(try r.parse(a, text), &.{ "message", "check" });
+                const object = try objectOf(try r.parse(a, text), &.{ "message", "check", "reopened" });
                 const check = try objectOf(object.get("check") orelse return error.MissingField, &.{
                     "event", "effects", "sources",
                 });
+                const reopened: []const M.Window = if (object.get("reopened")) |given|
+                    try valueOf([]const M.Window, a, given)
+                else
+                    &.{};
                 defer r.index += 1;
                 return .{
                     .index = r.index,
@@ -444,6 +464,7 @@ pub fn MessageLog(comptime M: type) type {
                         .effects = try hashOf(check, "effects"),
                         .sources = try hashOf(check, "sources"),
                     },
+                    .reopened = reopened,
                 };
             }
 
@@ -520,6 +541,9 @@ pub fn MessageLog(comptime M: type) type {
                 if (r.differed != null) return null;
                 const line = try r.reader.next() orelse return null;
                 const rt = r.rt;
+                // The params the session's `.reopenWith`s gave, whatever `reopens` answers now.
+                rt.reopens_given = line.reopened;
+                defer rt.reopens_given = &.{};
                 const event = switch (line.input) {
                     .start => rt.start(),
                     .send => |s| rt.sendAny(s.window, s.action, s.payload, s.revision),

@@ -21,16 +21,16 @@ pub fn build(b: *std.Build) void {
 
     // The tests, each on machines written in Zig beside it.
     for ([_][]const u8{
-        "test/compile_test.zig",        "test/check_test.zig",          "test/runtime_test.zig",
-        "test/steps_test.zig",          "test/host_test.zig",           "test/sim_test.zig",
-        "test/typed_executor_test.zig", "test/message_log_test.zig",    "test/large_test.zig",
-        "test/time_test.zig",           "test/sources_test.zig",        "test/reasons_test.zig",
-        "test/projections_test.zig",    "test/once_more_test.zig",      "test/quit_test.zig",
-        "test/many_actions_test.zig",   "test/hosted_test.zig",         "test/ends_call_test.zig",
-        "test/quiet_error_test.zig",    "test/internal_error_test.zig", "test/hosted_once_more_test.zig",
-        "test/turns_spike_test.zig",    "test/turns_test.zig",          "test/two_payloads_spike_test.zig",
-        "test/windows_spike_test.zig",  "test/windows_sim_test.zig",    "test/stopping_spike_test.zig",
-        "test/once_more_ends_test.zig",
+        "test/compile_test.zig",        "test/check_test.zig",             "test/runtime_test.zig",
+        "test/steps_test.zig",          "test/host_test.zig",              "test/sim_test.zig",
+        "test/typed_executor_test.zig", "test/message_log_test.zig",       "test/large_test.zig",
+        "test/time_test.zig",           "test/sources_test.zig",           "test/reasons_test.zig",
+        "test/projections_test.zig",    "test/once_more_test.zig",         "test/quit_test.zig",
+        "test/many_actions_test.zig",   "test/hosted_test.zig",            "test/ends_call_test.zig",
+        "test/quiet_error_test.zig",    "test/internal_error_test.zig",    "test/hosted_once_more_test.zig",
+        "test/turns_spike_test.zig",    "test/turns_test.zig",             "test/two_payloads_spike_test.zig",
+        "test/windows_spike_test.zig",  "test/windows_sim_test.zig",       "test/stopping_spike_test.zig",
+        "test/once_more_ends_test.zig", "test/reopen_with_spike_test.zig",
     }) |path| {
         const tests = b.addTest(.{
             .root_module = b.createModule(.{
@@ -250,6 +250,31 @@ pub fn build(b: *std.Build) void {
             .name = "app_action_to_view",
             .@"error" = "error: app.actions.home: it goes on to the view Home where it runs in no window: " ++
                 "from the start, an app action or an app task",
+        },
+        .{
+            .name = "reopen_with_in_no_window",
+            .@"error" = "error: operations.Op.Make: it goes on to .reopenWith where it runs in no window: " ++
+                "from the start, an app action or an app task",
+        },
+        .{
+            .name = "reopen_with_not_a_then",
+            .@"error" = "error: views.Home.actions.go: a .reopenWith is the then of an operation alone: " ++
+                "it reopens the window with what the call that ended found",
+        },
+        .{
+            .name = "reopen_with_of_concurrent",
+            .@"error" = "error: operations.Op.Make: a .reopenWith follows a blocking operation alone: " ++
+                "a concurrent one follows its then when its call is made, before the call found anything",
+        },
+        .{
+            .name = "reopen_with_two_kinds",
+            .@"error" = "error: views.Home.actions.sheet: a .reopenWith of Sheet where another then of Op.Make " ++
+                "reopens Doc: the params of a call reopen one kind",
+        },
+        .{
+            .name = "app_core_without_reopens",
+            .@"error" = "app_core_without_reopens.Core has no `reopens` hook for the params of Doc " ++
+                "a call of Op.Make reopens its window with",
         },
     }) |case| {
         const refused = b.addTest(.{

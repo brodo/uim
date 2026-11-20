@@ -363,7 +363,10 @@ one message after another may read the event of its one window (`Runtime(M).One`
     and closed, a blocking call in each of two windows, a writer of one subject in one window
     waiting for one in another, a close that waits, the app's actions, a source per window, a
     message to a closed window, a projection read in no window, a `.reopen` met while an error
-    is routed, the app's error in the event and a cancel of a call of a closing window; the
+    is routed, the app's error in the event and a cancel of a call of a closing window; a
+    window that takes the params a call found, `.reopenWith`, with params of its own and with
+    those of a window elsewhere, from a call done at its first step, and none from a call
+    whose window closes; the
     calls that stop at a close and a quit: a write, a read and a step that waits for its turn
     in the window that closes, each heard with `stopping`, the effects asked for after marked
   - Uses: A toy `App`; the test acts as the host. A machine that names no windows is driven
@@ -371,7 +374,7 @@ one message after another may read the event of its one window (`Runtime(M).One`
   - Zig: `test/runtime_test.zig`, `test/steps_test.zig`, `test/sources_test.zig`,
     `test/reasons_test.zig`, `test/projections_test.zig`, `test/quit_test.zig`,
     `test/turns_test.zig`, `test/turns_spike_test.zig`, `test/two_payloads_spike_test.zig`,
-    `test/windows_spike_test.zig`, `test/stopping_spike_test.zig`
+    `test/windows_spike_test.zig`, `test/stopping_spike_test.zig`, `test/reopen_with_spike_test.zig`
 - App core
   - What: **Journeys**: send an action, check each effect its call asks for, resolve it with a
     prepared result, check the view, view model and state
@@ -609,8 +612,8 @@ from where earlier sessions reached something new, and says what no session reac
   (`window_reopened`), and a close was reached while calls of the window ran, and waited for them
   (`closing`): a kind has the first where a target opens a window of it, the second and the last
   where a target closes a window and, for `closing`, effects are asked for, and the third where a
-  `.reopen` names it; a machine that names no windows has none of them. A view, an action and a reason are points of the view, whichever window
-  shows it; an app action sent to no window is no point. A
+  `.reopen` or a `.reopenWith` names it; a machine that names no windows has none of them. A
+  view, an action and a reason are points of the view, whichever window shows it; an app action sent to no window is no point. A
   task that runs once more was started while a
   call of it ran (`while_running`), and ran once more (`once_more`); a task refused while it
   runs has neither point. An action of a view was withheld for a reason
@@ -836,8 +839,11 @@ on, so a replay refuses a log of another machine and says where it takes another
   start of a task that marks the call that runs is a message as any start, and the message that
   ends that call holds the call it began in its check of the effects: a replay marks and begins
   the same calls under the same ids. Once the message is handled it is told what the message
-  led to, a `Runtime(M).Led`: the event, the calls that asked for an effect in it and the runs of sources it turned on and off, as
-  `takeStarted` and `takeSources` hand them out after it. What a run of a source posted is
+  led to, a `Runtime(M).Led`: the event, the calls that asked for an effect in it and the runs
+  of sources it turned on and off, as `takeStarted` and `takeSources` hand them out after it,
+  and the params each `.reopenWith` it met gave its window, which the app core's `reopens` read
+  from the call that ended
+  ([ADR 0239](../../docs/adr/0239-a-window-takes-the-params-a-call-found.md)). What a run of a source posted is
   recorded with its run's id. The time an app core read is in the log as what was posted: the
   data of the notification of an interval. Queries (`slice`, `state`, the available actions)
   are not messages: they call only the reading hooks. What a driver drops before the runtime,
@@ -860,7 +866,9 @@ on, so a replay refuses a log of another machine and says where it takes another
   in the encoding `std.json.Stringify` gives the machine's Zig types (a case of a union is an
   object of one field named for it, a name of the machine a string, an absent value `null`),
   with its check: a hash of each part of what it led to, the event, the effects and the runs
-  of sources, 16 hex digits each. The event's hash takes in every entry of a shown event's
+  of sources, 16 hex digits each; and after it, where the message met a `.reopenWith`,
+  `reopened`, the params each gave its window, in their order, each a case of `M.Window`. A line
+  without `reopened` met none. The event's hash takes in every entry of a shown event's
   stack, so a message that changed only what a view under the top one shows differs in it,
   and the actions withheld with their reasons and words, and whether a quit waits. The digest
   takes in the reasons of the conditions, the actions each view accepts, the quit among them,
@@ -872,6 +880,7 @@ on, so a replay refuses a log of another machine and says where it takes another
   {"message":{"start":{}},"check":{"event":"…","effects":"…","sources":"…"}}
   {"message":{"post":{"run":1,"notification":{"tick":{"milliseconds":1767225600000}}}},"check":{…}}
   {"message":{"send":{"window":1,"action":"pick","payload":{"Pick":{"path":"a.txt"}},"revision":1}},"check":{…}}
+  {"message":{"resolve":{"id":4,"step":1,"outcome":{…}}},"check":{…},"reopened":[{"Doc":{"path":"b.txt"}}]}
   ```
 
   A float without a JSON number is the string `"NaN"`, `"Infinity"` or `"-Infinity"`, and a
@@ -896,7 +905,10 @@ on, so a replay refuses a log of another machine and says where it takes another
   the log's settings. The replay runs no effect, since the log holds how each ended, under the
   call ids and the steps the replay hands out again, and no source: the runtime turns the same
   runs on and off under the same ids, and the log holds what each posted, the time among it, so a replay
-  words what the session worded. `reader.replay(rt)` replays the rest at once and returns the
+  words what the session worded. It hands the runtime the params a line's `reopened` holds,
+  `rt.reopens_given`, for the message of that line, and the runtime gives each window the
+  params of the session in place of asking `reopens`, so a replay needs no hook to agree.
+  `reader.replay(rt)` replays the rest at once and returns the
   last message it replayed. A `failed` event holds a `Runtime(M).Failed`, beside the
   `Runtime(M).Rejected` of a `rejected` one
   ([ADR 0135](../../docs/adr/index.md#0135)).
@@ -911,6 +923,9 @@ on, so a replay refuses a log of another machine and says where it takes another
   time, and `test/typed_test.zig` one through the C header, with its settings and a float
   without a JSON number. `test/time_test.zig` replays a log whose session worded a time a
   source posted, which words it again, and reads no line with a member beside its message.
+  `test/reopen_with_spike_test.zig` replays sessions whose calls reopened their window with
+  what they found, with params of its own and with those of a window elsewhere, on a core whose
+  `reopens` answers otherwise and is never asked.
 
 ## 6. Threads, the core actor and the C ABI
 

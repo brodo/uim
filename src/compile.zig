@@ -349,6 +349,22 @@ pub fn Compiled(comptime d: def.Machine) type {
             return d.operations[@backingInt(op)].keeps orelse void;
         }
 
+        /// The kind of window a call of `op` that is done reopens its window as, by a
+        /// `.reopenWith` in its `then` or in that of an action that sends to it; null for none.
+        pub fn reopenKindOf(comptime op: Operation) ?WindowKind {
+            const k = comptime reopen_kinds[@backingInt(op)] orelse return null;
+            return @fromBackingInt(k);
+        }
+
+        const reopen_kinds = check.reopenWithKinds(&machine);
+
+        /// The params the app core's `reopens` gives for a call of `op` that is done, those of
+        /// the kind `reopenKindOf(op)`; `void` for an operation that reopens no window so.
+        pub fn ReopensOf(comptime op: Operation) type {
+            const kind = comptime reopenKindOf(op) orelse return void;
+            return WindowParamsOf(kind);
+        }
+
         /// How the effect `effect` ended: its result, or its error.
         pub fn Ended(comptime effect: Effect) type {
             return union(enum) {
@@ -2138,6 +2154,7 @@ pub fn Compiled(comptime d: def.Machine) type {
                 .open => return .{ .open = kindIndex(t.name.?, at) },
                 .open_each => return .{ .open_each = kindIndex(t.name.?, at) },
                 .reopen => return .{ .reopen = kindIndex(t.name.?, at) },
+                .reopen_with => return .{ .reopen_with = kindIndex(t.name.?, at) },
                 .open_at => {
                     const inner = target(t.at.?.*, at);
                     return .{ .open_at = .{ .kind = kindIndex(t.name.?, at), .target = &inner } };

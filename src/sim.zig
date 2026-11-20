@@ -380,8 +380,8 @@ pub fn Simulation(comptime M: type) type {
             window_opened: M.WindowKind,
             /// A window of the kind closed. A machine where no target closes a window has none.
             window_closed: M.WindowKind,
-            /// A window took the params of the kind, keeping its id. A kind no `.reopen` names
-            /// has none.
+            /// A window took the params of the kind, keeping its id. A kind no `.reopen` and no
+            /// `.reopenWith` names has none.
             window_reopened: M.WindowKind,
             /// A close of a window of the kind was reached while calls of it ran, and waited for
             /// them. A machine where no target closes a window, or that asks for no effect, has none.
@@ -529,7 +529,7 @@ pub fn Simulation(comptime M: type) type {
             for (all_targets) |t| switch (t) {
                 .open, .open_each => |k| opens[k] = true,
                 .open_at => |x| opens[x.kind] = true,
-                .reopen => |k| reopens[k] = true,
+                .reopen, .reopen_with => |k| reopens[k] = true,
                 .close => any_close = true,
                 else => {},
             };

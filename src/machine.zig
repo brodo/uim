@@ -206,6 +206,9 @@ pub const Target = union(enum) {
     open_each: Index,
     /// The window the machine is in, with the params of the context, of the kind.
     reopen: Index,
+    /// The window the machine is in, with the params of the kind the app
+    /// core's `reopens` reads from the call that ended.
+    reopen_with: Index,
     /// Close the window the machine is in.
     close,
 

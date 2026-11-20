@@ -25,7 +25,9 @@
 //! 2. Every view, route and operation can be reached from `start`, an app
 //!    action or a task, and some target opens each kind of window. The
 //!    windows fit: what runs in no window goes on to no view and closes or
-//!    reopens none, a `.reopen` follows an action or an operation, an
+//!    reopens none, a `.reopen` follows an action or an operation, a
+//!    `.reopenWith` is the `then` of a blocking operation alone, and names
+//!    one kind per operation, an
 //!    `.openAt` opens a kind whose `start` takes no slot before a view, one
 //!    global action closes a window at most, and a condition reads of a
 //!    window what its place has (`places`, `windowReadsOf`).
@@ -63,8 +65,9 @@ const step_answers = [_][]const u8{ "done", "fail" };
 /// operation has a request type; `step` if the machine has effects;
 /// `viewModel` if a view has a view model type; `validate` if it has forms;
 /// `subject` if an operation has a subject; `sources` if a source has a
-/// type of request; `whyNot` if a condition names its reasons; and `project`
-/// if the machine declares projections. A reading hook
+/// type of request; `whyNot` if a condition names its reasons; `project`
+/// if the machine declares projections; `opens` if a target is an
+/// `.openEach`; and `reopens` if a `then` is a `.reopenWith`. A reading hook
 /// (`reading_hooks`) whose first parameter is a pointer it can write through
 /// is refused too.
 pub fn appCore(comptime T: type, comptime M: type) ?[]const u8 {
@@ -95,6 +98,9 @@ pub fn appCore(comptime T: type, comptime M: type) ?[]const u8 {
     };
     if (!@hasDecl(T, "opens")) for (allTargetsOf(&M.machine)) |t| if (t == .open_each)
         return name ++ " has no `opens` hook for the windows of " ++ M.machine.windows[t.open_each].name;
+    if (!@hasDecl(T, "reopens")) for (M.machine.operations, reopenWithKinds(&M.machine)) |o, kind| if (kind) |k|
+        return name ++ " has no `reopens` hook for the params of " ++ M.machine.windows[k].name ++
+            " a call of " ++ o.name ++ " reopens its window with";
     for (reading_hooks) |hook| {
         if (!@hasDecl(T, hook)) continue;
         const info = @typeInfo(@TypeOf(@field(T, hook)));
@@ -112,9 +118,28 @@ pub fn appCore(comptime T: type, comptime M: type) ?[]const u8 {
 /// The hooks that only read the model. The runtime calls them on a
 /// `*const` app core, so they take `*const T` or `T` by value.
 const reading_hooks = [_][]const u8{
-    "state", "windowState", "opens",   "prepare", "viewModel", "validate",
-    "doing", "slice",       "subject", "sources", "whyNot",    "project",
+    "state", "windowState", "opens",   "reopens", "prepare", "viewModel", "validate",
+    "doing", "slice",       "subject", "sources", "whyNot",  "project",
 };
+
+/// The kind the `.reopenWith` of each operation of `t` names, in its own
+/// `then` or in that of an action that sends to it; null where none does. The
+/// checks refuse an operation whose `.reopenWith`s name two kinds.
+pub fn reopenWithKinds(comptime t: *const m.Tables) []const ?m.Index {
+    @setEvalBranchQuota(100_000_000);
+    var out: [t.operations.len]?m.Index = @splat(null);
+    for (t.operations, &out) |op, *k| if (op.then == .reopen_with) {
+        k.* = op.then.reopen_with;
+    };
+    var actions: []const m.Action = t.global;
+    for (t.app) |info| actions = actions ++ .{info.def.*};
+    for (t.views) |v| actions = actions ++ v.actions;
+    for (actions) |a| if (a.then) |then| if (a.do == .operation and then == .reopen_with) {
+        if (out[a.do.operation] == null) out[a.do.operation] = then.reopen_with;
+    };
+    const done = out;
+    return &done;
+}
 
 /// Every target of the tables `t`, and the targets they hold.
 fn allTargetsOf(comptime t: *const m.Tables) []const m.Target {
@@ -941,6 +966,7 @@ fn Checker(comptime compiled: Types) type {
             var closers = 0;
             for (d.global) |a| closers += @intFromBool(a.do.where == .close);
             if (closers > 1) return say("global", "one global action closes a window at most", .{});
+            if (c.reopensWith()) |p| return p;
             const all = c.allTargets();
             if (d.windows.len == 0) for (all) |x| if (x.target == .close) return say(
                 x.at,
@@ -981,6 +1007,7 @@ fn Checker(comptime compiled: Types) type {
                 const needs: ?[]const u8 = switch (x.target) {
                     .view => |v| "the view " ++ t.views[v].name,
                     .back, .home, .replace, .reopen, .close => "." ++ @tagName(x.target),
+                    .reopen_with => ".reopenWith",
                     else => null,
                 };
                 if (needs) |what| return say(
@@ -990,6 +1017,81 @@ fn Checker(comptime compiled: Types) type {
                 );
             }
             return c.windowReads(reached);
+        }
+
+        /// A `.reopenWith` is the `then` of a blocking operation, its own or that of an action
+        /// that sends to it, and nowhere else: what it reopens the window with is read from the
+        /// call that ended, which a detached or a concurrent operation has not when it follows
+        /// its `then`. The `.reopenWith`s of one operation name one kind.
+        fn reopensWith(comptime c: Self) ?[]const u8 {
+            const d = c.d;
+            const t = c.t;
+            // A `then`, with the operation it follows, null for an action's whose `do` is none.
+            const Then = struct { at: []const u8, target: m.Target, op: ?m.Index };
+            var others: []const Found = found("start", t.start);
+            for (t.windows) |k| others = others ++ found("windows." ++ k.name ++ ".start", k.start);
+            // The `do` of each action, and the action, in one order.
+            var dos: []const Found = &.{};
+            for (d.global, t.global) |a, ta| dos = dos ++ found("global.actions." ++ @tagName(a.name), ta.do);
+            for (d.app, t.app) |a, info| dos = dos ++ found("app.actions." ++ @tagName(a.name), info.def.do);
+            var all_actions: []const m.Action = t.global;
+            for (t.app) |info| all_actions = all_actions ++ .{info.def.*};
+            for (d.views, t.views) |v, tv| {
+                for (v.actions, tv.actions) |a, ta| {
+                    dos = dos ++ found("views." ++ @tagName(v.name) ++ ".actions." ++ @tagName(a.name), ta.do);
+                }
+                all_actions = all_actions ++ tv.actions;
+                if (tv.requires) |r| others = others ++ found("views." ++ @tagName(v.name) ++ ".requires", r);
+            }
+            var thens: []const Then = &.{};
+            for (dos, all_actions) |x, ta| if (ta.then) |then| {
+                const op: ?m.Index = if (ta.do == .operation) ta.do.operation else null;
+                thens = thens ++ .{Then{ .at = x.at, .target = then, .op = op }};
+            };
+            others = others ++ dos;
+            for (t.routes) |r| for (r.cases ++ .{r.otherwise}) |to| {
+                others = others ++ found("routes." ++ r.name, to);
+            };
+            for (d.operations, t.operations, 0..) |o, op, oi| {
+                thens = thens ++ .{Then{ .at = "operations." ++ op.name, .target = op.then, .op = oi }};
+                for (o.errors, op.errors) |e, route| {
+                    others = others ++ found("operations." ++ op.name ++ ".errors." ++ @tagName(e.name), route.target);
+                }
+            }
+            for (d.errors, t.errors) |e, route| others = others ++ found("errors." ++ @tagName(e.name), route.target);
+            // What a `.replace` and an `.openAt` go on to is no `then`.
+            for (thens) |x| switch (x.target) {
+                .replace => |inner| others = others ++ found(x.at, inner.*),
+                .open_at => |o| others = others ++ found(x.at, o.target.*),
+                else => {},
+            };
+            var i = 0;
+            while (i < others.len) : (i += 1) switch (others[i].target) {
+                .replace => |inner| others = others ++ found(others[i].at, inner.*),
+                .open_at => |o| others = others ++ found(others[i].at, o.target.*),
+                else => {},
+            };
+            for (others) |x| if (x.target == .reopen_with) return say(
+                x.at,
+                "a .reopenWith is the then of an operation alone: it reopens the window with what the call " ++
+                    "that ended found",
+                .{},
+            );
+            for (thens) |x| if (x.target == .reopen_with) if (x.op) |oi| {
+                if (t.operations[oi].mode != .blocking) return say(
+                    x.at,
+                    "a .reopenWith follows a blocking operation alone: a {t} one follows its then when its call is " ++
+                        "made, before the call found anything",
+                    .{t.operations[oi].mode},
+                );
+                const kind = reopenWithKinds(t)[oi].?;
+                if (x.target.reopen_with != kind) return say(
+                    x.at,
+                    "a .reopenWith of {s} where another then of {s} reopens {s}: the params of a call reopen one kind",
+                    .{ t.windows[x.target.reopen_with].name, t.operations[oi].name, t.windows[kind].name },
+                );
+            };
+            return null;
         }
 
         /// Does `target` reach a `.reopen` through routes alone?
@@ -1389,7 +1491,7 @@ fn nodeOf(comptime t: *const m.Tables, comptime target: m.Target) ?usize {
         .route => |i| t.views.len + i,
         .operation => |i| t.views.len + t.routes.len + i,
         .replace => |inner| nodeOf(t, inner.*),
-        .back, .home, .stay, .quit, .open, .open_at, .open_each, .reopen, .close => null,
+        .back, .home, .stay, .quit, .open, .open_at, .open_each, .reopen, .reopen_with, .close => null,
     };
 }
 
@@ -1397,7 +1499,7 @@ fn nodeOf(comptime t: *const m.Tables, comptime target: m.Target) ?usize {
 /// any other target.
 pub fn kindOpened(comptime target: m.Target) ?m.Index {
     return switch (target) {
-        .open, .open_each, .reopen => |k| k,
+        .open, .open_each, .reopen, .reopen_with => |k| k,
         .open_at => |o| o.kind,
         else => null,
     };
@@ -1482,7 +1584,9 @@ pub fn places(comptime t: *const m.Tables) []const Places {
         todo = todo[0 .. todo.len - 1];
         switch (hop.target) {
             .replace => |inner| todo = todo ++ .{Hop{ .target = inner.*, .kind = hop.kind }},
-            .open, .open_each, .reopen => |k| todo = todo ++ .{Hop{ .target = t.windows[k].start, .kind = k }},
+            .open, .open_each, .reopen, .reopen_with => |k| {
+                todo = todo ++ .{Hop{ .target = t.windows[k].start, .kind = k }};
+            },
             .open_at => |o| todo = todo ++ .{
                 Hop{ .target = t.windows[o.kind].start, .kind = o.kind },
                 Hop{ .target = o.target.*, .kind = o.kind },
@@ -1633,7 +1737,7 @@ fn reachesExclusive(
     comptime then_override: ?m.Target,
     comptime seen: []bool,
 ) bool {
-    if (target == .reopen) return true;
+    if (target == .reopen or target == .reopen_with) return true;
     const n = nodeOf(t, target) orelse return false;
     if (seen[n]) return false;
     seen[n] = true;

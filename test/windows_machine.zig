@@ -2,8 +2,9 @@
 //! windows_sim_test.zig and windows_abi_test.zig: the start restores two
 //! documents with `.openEach`, the app's actions open a document and the
 //! library, and bring the library forward at its find dialog with `.openAt`; a
-//! document's `rename` takes new params with `.reopen`, and every window
-//! closes, a close while a save or a scan runs waiting for it. A document's
+//! document's `rename` takes new params with `.reopen`, and its `copy` those
+//! of the document after it, which the call found, with `.reopenWith`; every
+//! window closes, a close while a save or a scan runs waiting for it. A document's
 //! view has a form, its note, so two windows show a form at once.
 
 const uim = @import("uim");
@@ -57,6 +58,7 @@ pub const machine: uim.Machine = .{
             .{ .name = .save, .do = .to(.@"Op.Save") },
             .{ .name = .keep, .do = .to(.@"Op.Keep") },
             .{ .name = .rename, .do = .reopen(.Doc), .payload = DocRef },
+            .{ .name = .copy, .do = .to(.@"Op.Copy") },
             .{ .name = .share, .do = .to(.Shared), .when = .clean },
             .{ .name = .trap, .do = .to(.Stuck) },
         } },
@@ -68,6 +70,7 @@ pub const machine: uim.Machine = .{
         .{ .name = .@"Op.Restore", .then = .openEach(.Doc), .effects = &.{.Read} },
         .{ .name = .@"Op.Load", .then = .to(.DocView), .params = DocRef, .effects = &.{.Read} },
         .{ .name = .@"Op.Scan", .then = .stay, .cancellable = true, .effects = &.{.Read} },
+        .{ .name = .@"Op.Copy", .then = .reopenWith(.Doc), .params = DocRef, .effects = &.{.Read} },
         .{ .name = .@"Op.Save", .then = .stay, .params = DocRef, .subject = true, .effects = &.{.Write} },
         .{
             .name = .@"Op.Keep",
@@ -83,3 +86,12 @@ pub const machine: uim.Machine = .{
 };
 
 pub const M = uim.Compiled(machine);
+
+/// The document a copy of `doc` makes: the one after it.
+pub fn copyOf(doc: Doc) DocRef {
+    return .{ .doc = switch (doc) {
+        .a => .b,
+        .b => .c,
+        .c => .a,
+    } };
+}

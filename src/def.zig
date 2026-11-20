@@ -136,9 +136,9 @@ pub const Window = struct {
 /// Where to go next: `.to(.Name)` for a view, a route or an operation,
 /// `.back`, `.home`, `.stay`, `.quit`, `.replace(.Name)`, or a target of the
 /// windows: `.open(.Kind)`, `.openAt(.Kind, target)`, `.openEach(.Kind)`,
-/// `.reopen(.Kind)` and `.close`.
+/// `.reopen(.Kind)`, `.reopenWith(.Kind)` and `.close`.
 pub const Target = struct {
-    where: enum { name, back, home, stay, quit, open, open_at, open_each, reopen, close },
+    where: enum { name, back, home, stay, quit, open, open_at, open_each, reopen, reopen_with, close },
     /// The view, route or operation, or the kind of window.
     name: ?Name = null,
     /// Close the top view unless it is a main view, then continue with `name`.
@@ -191,6 +191,13 @@ pub const Target = struct {
     /// the front instead.
     pub fn reopen(kind: Name) Target {
         return .{ .where = .reopen, .name = kind };
+    }
+
+    /// As `reopen`, with the params of `kind` the app core's `reopens` reads
+    /// from the call that ended: the `then` of a blocking operation, its own
+    /// or an action's, and nothing else.
+    pub fn reopenWith(kind: Name) Target {
+        return .{ .where = .reopen_with, .name = kind };
     }
 };
 
