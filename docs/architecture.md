@@ -243,7 +243,9 @@ A core serves every window of the app: one machine and one session, which opens 
 document and many at once, each of a kind the machine names
 ([ADR 0216](../../docs/adr/index.md#0216);
 [format](ui-machine-format.md), section 3.5). The runtime keeps what each window has in a
-`Window`: its id and its params, its stack of views and its revision, the error it shows, the
+`Window`: its id and its params, its stack of views, an array of the machine's `max_depth`
+([ADR 0240](../../docs/adr/0240-a-windows-stack-of-views-has-a-bound-the-machine-declares.md)),
+and its revision, the error it shows, the
 form of its top view with the edits and refusals of each form, its slot of blocking and detached
 calls, its live state and the answers of the projections read in it, and whether a close waits
 for its calls. The rest is the app's: its live state and the answers of the projections read in
@@ -331,6 +333,22 @@ one message after another may read the event of its one window (`Runtime(M).One`
   - What: What a machine compiles into, and the mistakes that keep one from compiling
   - Uses: Small machines, each with one mistake
   - Zig: `test/compile_test.zig`, `test/check_test.zig`
+- Stacks
+  - What: No stack of views a window can hold is deeper than the machine's `max_depth`: the
+    stacks of each kind of window are listed from the tables, every condition and every error
+    taken every way and the slot of the window followed, and the first that is too deep is
+    named by its views ([format](ui-machine-format.md), sections 3 and 9;
+    [ADR 0240](../../docs/adr/0240-a-windows-stack-of-views-has-a-bound-the-machine-declares.md)).
+    The library's own tests hold the list to machines it refuses and accepts: two dialogs that
+    open each other, a chain at the bound and one over it, a dialog that takes the place of
+    another, the error route of a detached operation over what is shown by then, the target of
+    an `.openAt`, a call that waited for its turn and ends inside the message of another, a
+    list at compile time and a machine too large for one; and to the runtime, which reaches
+    the stacks they name and fails the machine at a view past the bound, as the simulator
+    reports
+  - Uses: `uim.stacks.expectBounded(M)` in a test of the project, on its machine; it allocates
+    nothing
+  - Zig: `src/stacks.zig`, `test/stacks_test.zig`
 - Refusals
   - What: What Zig's compiler, the C ABI, the header, the host and the store of the forms refuse
     to compile: an unknown target, each kind of type without a C layout (named by its path from
@@ -802,7 +820,11 @@ The invariants live in two places:
     While a quit waits, no window and no app offers or withholds an action, no call can be
     cancelled and the views don't change. The windows of a shown event are the open windows, in
     the order they opened, and the stack of each is its open views, each with its params and a
-    view model of its view. Per window, and named by its kind and its id where a problem is one
+    view model of its view, and no deeper than the machine's `max_depth`: a stack the list of
+    `uim.stacks` does not hold and a session reaches fails the machine in the runtime, which
+    is a violation with a history that replays to it
+    ([ADR 0240](../../docs/adr/0240-a-windows-stack-of-views-has-a-bound-the-machine-declares.md)).
+    Per window, and named by its kind and its id where a problem is one
     of a window: its actions are its top view's, its global ones and the app's, or with no view
     the action that closes and the app's; an action no call of its window keeps out, nor the
     app's slot for one of the app's, whose condition holds and whose form is valid, is offered,

@@ -38,6 +38,9 @@ The API of each part is described at the top of its file and on its declarations
   reach each operation, what keeps `uim.host.every` from running a source (`check.everySource`),
   and which hook an app core lacks for a machine or takes a pointer it
   can write through where it only reads (`check.appCore`)
+- `src/stacks.zig`: The stacks of views a window of a machine can hold, listed from its tables
+  without allocating, and the check a test of the project calls, which fails where one is
+  deeper than the machine's `max_depth` and names it (`stacks.expectBounded(M)`)
 - `src/machine.zig`: The tables a machine compiles into
 - `src/runtime.zig`: `Runtime(M)`, which runs each operation as a call of steps the app core
   orders, one effect at a time, each with what it keeps between its steps, each effect with its

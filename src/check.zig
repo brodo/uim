@@ -15,7 +15,8 @@
 //!    has, as their functions take it there, one that names its reasons takes
 //!    as a `?T` a param the view of its action holds as one, and as a `?A`
 //!    the answer of a projection of one, the fields of a form may each be
-//!    left out, `then` follows an operation, a view can be left, a
+//!    left out, `then` follows an operation, a view can be left, a window's
+//!    stack holds a view (`max_depth`), a
 //!    `requires` leads to a view, what a call keeps is a struct whose every
 //!    field has a default, a turn is named once and an effect takes one the
 //!    machine names, an operation lists only effects the machine has,
@@ -443,6 +444,7 @@ fn Checker(comptime compiled: Types) type {
             if (@typeInfo(d.state) != .@"struct") return say("state", "the live state must be a struct", .{});
             if (d.settings) |S| if (@typeInfo(S) != .@"struct")
                 return say("settings", "the settings are a struct", .{});
+            if (d.max_depth == 0) return say("max_depth", "a window's stack holds its main view: at least 1", .{});
 
             var names: []const []const u8 = &.{};
             for (.{ "views", "routes", "operations" }) |kind| for (@field(d, kind)) |item| {

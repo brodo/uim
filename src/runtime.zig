@@ -97,7 +97,8 @@ pub const Failed = struct {
 
     pub const Reason = enum(u32) {
         /// The app core and the machine disagree: a view that may not be
-        /// shown has no view below it, or a param is missing.
+        /// shown has no view below it, or a param is missing; or a view would
+        /// be one more than the machine's `max_depth` in a window's stack.
         internal = 0,
         /// A target that needs an open view was reached with none open.
         no_view = 1,
@@ -1785,6 +1786,17 @@ pub fn Runtime(comptime M: type) type {
             }
         };
 
+        /// The open views of a window, the bottom one first: an array of the
+        /// machine's `max_depth`, which no stack is deeper than (`show`).
+        const Stack = struct {
+            held: [M.max_depth]*FrameBox = undefined,
+            len: usize = 0,
+
+            fn views(s: *const Stack) []const *FrameBox {
+                return s.held[0..s.len];
+            }
+        };
+
         /// What a window has: its id and its params, its stack of open views
         /// and the revision that counts its changes, the error it shows and
         /// its slot of blocking and detached calls, the form of its top view
@@ -1801,7 +1813,7 @@ pub fn Runtime(comptime M: type) type {
             /// A close waits for its calls to end.
             closing: bool = false,
             slot: Slot,
-            stack: std.ArrayList(*FrameBox) = .empty,
+            stack: Stack = .{},
             /// Counts the changes of the view stack.
             revision: u64 = 0,
             /// The form of the top view as `validate` said it last, in
@@ -1833,16 +1845,16 @@ pub fn Runtime(comptime M: type) type {
 
             /// The top view, if a view is open.
             fn top(w: *const Window) ?Frame {
-                if (w.stack.items.len == 0) return null;
-                return w.stack.items[w.stack.items.len - 1].frame;
+                if (w.stack.len == 0) return null;
+                return w.stack.held[w.stack.len - 1].frame;
             }
 
             /// The open view nearest the top that declares `list`, if any.
             fn openWithList(w: *const Window, list: M.List) ?Frame {
-                var i = w.stack.items.len;
+                var i = w.stack.len;
                 while (i > 0) {
                     i -= 1;
-                    const open = w.stack.items[i].frame;
+                    const open = w.stack.held[i].frame;
                     if (std.mem.indexOfScalar(m.Index, viewDef(open.view).lists, indexOf(list)) != null) return open;
                 }
                 return null;
@@ -1850,8 +1862,8 @@ pub fn Runtime(comptime M: type) type {
 
             /// The views of the stack, the bottom one first, allocated in `a`.
             fn stackViews(w: *const Window, a: Allocator) []const M.View {
-                const views = must(a.alloc(M.View, w.stack.items.len));
-                for (views, w.stack.items) |*v, f| v.* = f.frame.view;
+                const views = must(a.alloc(M.View, w.stack.len));
+                for (views, w.stack.views()) |*v, f| v.* = f.frame.view;
                 return views;
             }
         };
@@ -1937,13 +1949,13 @@ pub fn Runtime(comptime M: type) type {
         /// How many views are open in the window `id`, 0 for one that is not open.
         pub fn depth(rt: *const Self, window: u64) usize {
             const w = rt.openWindow(window) orelse return 0;
-            return w.stack.items.len;
+            return w.stack.len;
         }
 
         /// The open view at `index` of the window `id`, counted from the
         /// bottom of its stack.
         pub fn frameAt(rt: *const Self, window: u64, index: usize) Frame {
-            return rt.openWindow(window).?.stack.items[index].frame;
+            return rt.openWindow(window).?.stack.held[index].frame;
         }
 
         /// The revision of the view stack of the window `id`, as its last event says it, null
@@ -2459,7 +2471,7 @@ pub fn Runtime(comptime M: type) type {
             rt.begin();
             if (rt.stale(w, message, revision)) |ev| return ev;
             if (w.closing) return reject(message, .busy, "the window is closing");
-            const open = for (w.stack.items) |f| {
+            const open = for (w.stack.views()) |f| {
                 if (M.formOf(f.frame.view) == form) break true;
             } else false;
             if (!open) return reject(message, .no_form, print(
@@ -3135,7 +3147,7 @@ pub fn Runtime(comptime M: type) type {
         /// Closes `w`, whose calls ended: its views close, the app core hears of it, its runs
         /// are off, and it is freed when the next message begins.
         fn closeNow(rt: *Self, w: *Window) void {
-            while (w.stack.items.len != 0) rt.pop(w);
+            while (w.stack.len != 0) rt.pop(w);
             rt.app.vtable.onCloseWindow(rt.app.ptr, w.ref());
             rt.turn(.{ .window = w.id }, &.{});
             rt.probed(.{ .window_closed = w.kind() });
@@ -3460,10 +3472,10 @@ pub fn Runtime(comptime M: type) type {
                         const w = in orelse if (target == .stay) return rt.snapshot() else return rt.broken(
                             print(a, "'{t}' with no window", .{target}),
                         );
-                        if (w.stack.items.len == 0)
+                        if (w.stack.len == 0)
                             return rt.fail(.no_view, print(a, "'{t}' with no view open", .{target}));
-                        if (target == .back and w.stack.items.len > 1) rt.pop(w);
-                        while (target == .home and w.stack.items.len > 1) rt.pop(w);
+                        if (target == .back and w.stack.len > 1) rt.pop(w);
+                        while (target == .home and w.stack.len > 1) rt.pop(w);
                         return rt.snapshot();
                     },
                     .view => |v| {
@@ -3666,7 +3678,7 @@ pub fn Runtime(comptime M: type) type {
                 const busy_now: OpError = .{ .name = .Busy, .cause = cause };
                 return rt.onError(w, op, busy_now, null, action, payload, context);
             }
-            while (w.stack.items.len != 0) rt.pop(w);
+            while (w.stack.len != 0) rt.pop(w);
             rt.app.vtable.onCloseWindow(rt.app.ptr, w.ref());
             rt.turn(.{ .window = w.id }, &.{});
             // The old params stay until the next message: the context may point into them.
@@ -3818,7 +3830,7 @@ pub fn Runtime(comptime M: type) type {
             );
             const kind = viewDef(view).kind;
             switch (kind) {
-                .main => while (w.stack.items.len != 0) rt.pop(w),
+                .main => while (w.stack.len != 0) rt.pop(w),
                 .dialog => {
                     while (w.top()) |f| {
                         if (viewDef(f.view).kind.rank() == 0) break;
@@ -3831,14 +3843,30 @@ pub fn Runtime(comptime M: type) type {
                     rt.pop(w);
                 },
             }
+            // The stacks a window can hold are listed against the bound (stacks.zig).
+            if (w.stack.len == M.max_depth) return rt.broken(rt.tooDeep(w, view));
             rt.push(w, view, params);
+        }
+
+        /// The cause of a machine that fails as `view` would be one view more than the stack
+        /// of `w` holds: the bound, and the stack it would be, by its views' names.
+        fn tooDeep(rt: *Self, w: *const Window, view: M.View) []const u8 {
+            const a = rt.scratch.allocator();
+            var stack: []const u8 = "";
+            for (w.stack.views()) |f| stack = print(a, "{s}{t}, ", .{ stack, f.frame.view });
+            return print(
+                a,
+                "a window's stack holds {d} views at most (max_depth), and {t} would be one more: {s}{t}",
+                .{ M.max_depth, view, stack, view },
+            );
         }
 
         fn push(rt: *Self, w: *Window, view: M.View, params: M.ViewParams) void {
             const fb = must(rt.gpa.create(FrameBox));
             fb.arena = .init(rt.gpa);
             fb.frame = .{ .view = view, .params = typed.clone(fb.arena.allocator(), params) };
-            must(w.stack.append(rt.gpa, fb));
+            w.stack.held[w.stack.len] = fb;
+            w.stack.len += 1;
             w.revision += 1;
             rt.app.vtable.onOpen(rt.app.ptr, w.ref(), fb.frame);
             rt.changed();
@@ -3847,7 +3875,8 @@ pub fn Runtime(comptime M: type) type {
         /// Closes the top view of `w`. Its params stay until the next message
         /// begins: the context of the action that closed it may point into them.
         fn pop(rt: *Self, w: *Window) void {
-            const fb = w.stack.pop().?;
+            w.stack.len -= 1;
+            const fb = w.stack.held[w.stack.len];
             must(rt.closed.append(rt.gpa, fb));
             w.revision += 1;
             rt.app.vtable.onClose(rt.app.ptr, w.ref(), fb.frame);
@@ -3871,14 +3900,14 @@ pub fn Runtime(comptime M: type) type {
                     .window = .{ .rt = rt, .w = w },
                 };
                 if (M.conditions.requires(frame.view, cx)) return;
-                if (otherwise != .view and w.stack.items.len == 1) return rt.broken(print(
+                if (otherwise != .view and w.stack.len == 1) return rt.broken(print(
                     a,
                     "the `requires` of {t} does not hold and no view is below it",
                     .{frame.view},
                 ));
                 switch (otherwise) {
                     .back => rt.pop(w),
-                    .home => while (w.stack.items.len > 1) rt.pop(w),
+                    .home => while (w.stack.len > 1) rt.pop(w),
                     .view => |v| try rt.show(w, toEnum(M.View, v), windowContext(w)),
                     else => unreachable, // the checks allow only back, home or a view
                 }
@@ -3896,8 +3925,8 @@ pub fn Runtime(comptime M: type) type {
             for (windows_shown, rt.opened.items) |*out, w| {
                 const ref = w.ref();
                 // Every open view shows what the model says now: its view model is built with each event.
-                const stack = must(a.alloc(OpenView, w.stack.items.len));
-                for (stack, w.stack.items) |*open, fb| open.* = .{
+                const stack = must(a.alloc(OpenView, w.stack.len));
+                for (stack, w.stack.views()) |*open, fb| open.* = .{
                     .view = fb.frame.view,
                     .kind = viewDef(fb.frame.view).kind,
                     .params = fb.frame.params,
@@ -3941,7 +3970,7 @@ pub fn Runtime(comptime M: type) type {
             }
             if (rt.status != .quitting) for (rt.opened.items) |w| {
                 // A closing window waits for its calls, and closes when the last ends.
-                if (w.stack.items.len != 0 or w.slot.waiting() != null or w.closing) continue;
+                if (w.stack.len != 0 or w.slot.waiting() != null or w.closing) continue;
                 return rt.fail(.no_view, print(
                     rt.scratch.allocator(),
                     "no view is open in the window {d} of {t}",
@@ -4352,8 +4381,7 @@ pub fn Runtime(comptime M: type) type {
 
         /// Frees what `w` holds: its views, the call in its slot and its arenas.
         fn freeWindow(rt: *Self, w: *Window) void {
-            for (w.stack.items) |f| rt.freeFrame(f);
-            w.stack.deinit(rt.gpa);
+            for (w.stack.views()) |f| rt.freeFrame(f);
             if (w.slot.pending) |b| rt.freeBox(b);
             w.slot.err_arena.deinit();
             w.form_arena.deinit();

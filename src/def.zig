@@ -39,6 +39,10 @@ pub const Machine = struct {
     /// `main`, without params or state, opened at the start at `start` and
     /// never closed.
     windows: []const Window = &.{},
+    /// The most views the stack of one window holds, its main view counted.
+    /// `uim.stacks` lists the stacks a window can hold and refuses a machine
+    /// where one is deeper; the runtime keeps a stack in an array of it.
+    max_depth: usize = 8,
     /// The app's actions, offered whatever window is in front and with
     /// none: sent with no window, or to a window where no action of its
     /// own has the name, they act in no window, with an empty context.

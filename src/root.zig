@@ -8,6 +8,8 @@ pub const def = @import("def.zig");
 pub const machine = @import("machine.zig");
 pub const compile = @import("compile.zig");
 pub const check = @import("check.zig");
+/// Lists the stacks of views a window can hold, against the machine's `max_depth`.
+pub const stacks = @import("stacks.zig");
 pub const cabi = @import("cabi.zig");
 pub const typed = @import("typed.zig");
 pub const runtime = @import("runtime.zig");
@@ -45,6 +47,7 @@ test {
     _ = machine;
     _ = compile;
     _ = check;
+    _ = stacks;
     _ = cabi;
     _ = typed;
     _ = runtime;

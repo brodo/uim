@@ -3551,7 +3551,8 @@ pub fn Simulation(comptime M: type) type {
             }
 
             /// The invariants of the open window `w` of `shown`: its stack is one main view with
-            /// others on top, each with its params; it offers what the runtime offers there, its
+            /// others on top, each with its params, and no deeper than the machine's `max_depth`,
+            /// which the runtime fails the machine at; it offers what the runtime offers there, its
             /// top view's actions, global ones and the app's, or with no view the action that
             /// closes and the app's; `withheld` is right (`offerHolds`); a blocking call of its
             /// own keeps out every action but the one that quits, the one that closes and the
@@ -3567,6 +3568,20 @@ pub fn Simulation(comptime M: type) type {
                         std.meta.activeTag(open.view_model) == frame.view and typed.eql(open.params, frame.params);
                 };
                 if (!entries) try problems.add("Shown.stack is not the open views, each with its params", .{});
+                // The bound the machine declares, which the stacks listed for it are within (stacks.zig).
+                if (w.stack.len > M.max_depth) {
+                    var views: []const u8 = "";
+                    for (w.stack) |*open| views = try std.fmt.allocPrint(problems.arena, "{s}{s}{t}", .{
+                        views,
+                        if (views.len == 0) "" else ", ",
+                        open.view,
+                    });
+                    try problems.add("the stack holds {d} views, more than the machine's max_depth of {d}: {s}", .{
+                        w.stack.len,
+                        M.max_depth,
+                        views,
+                    });
+                }
 
                 const available = sim.rt.availableActions(w.id);
                 if (!std.mem.eql(M.Action, available, w.actions))

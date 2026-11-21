@@ -105,6 +105,11 @@ pub fn Compiled(comptime d: def.Machine) type {
         /// Does the machine name its kinds of windows? One that doesn't has
         /// the kind `main`, whose one window opens at the start and never closes.
         pub const names_windows = d.windows.len != 0;
+        /// The most views the stack of one window holds, its main view
+        /// counted (`def.Machine.max_depth`): the runtime keeps a stack in an
+        /// array of it, and `stacks.zig` lists the stacks a window can hold
+        /// against it. It is no part of the tables, nor of the digest.
+        pub const max_depth: usize = d.max_depth;
         /// A window as its kind and its params: the case of its kind, which
         /// holds the params (`void` for a kind without).
         pub const Window = UnionOf(WindowKind, kind_names, kind_params);

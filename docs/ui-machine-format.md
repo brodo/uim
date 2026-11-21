@@ -34,6 +34,7 @@ pub const machine: uim.Machine = .{
     .forms = &.{ … }, // the type of the fields of each form
     .texts = texts, // the namespace of the app's constant words
     .windows = &.{ … }, // the kinds of windows, each with its params, its state and its start
+    .max_depth = 4, // the most views the stack of one window holds
     .app = &.{ … }, // actions of the app, offered whatever window is in front and with none
     .global = &.{ … }, // actions
     .views = &.{ … },
@@ -57,6 +58,8 @@ pub const M = uim.Compiled(machine);
 - `windows` (optional): The kinds of windows, each with the type of its params, the type of its
   live state and the target a new window of it begins at. A machine without has one kind, `main`,
   whose one window opens at the start and never closes (section 3.5)
+- `max_depth` (optional): The most views the stack of one window holds, its main view counted:
+  8 where the machine declares none (section 3)
 - `app` (optional): The app's actions, offered whatever window is in front and with none, which
   act in no window: the menu bar's items that need no window (section 3.5)
 - `views` (required): The screens, dialogs, foldouts, popovers and menus (section 3)
@@ -299,6 +302,23 @@ always a main view. Showing a view changes the stack according to its kind:
 - `foldout` (rank 1), `popover` (rank 2), `menu` (rank 3): Transient views. Closes transient views
   on top whose rank is the same or higher, then opens on top. So a menu can open over a foldout,
   while a second foldout replaces the first
+
+**A stack has a bound the machine declares**
+([ADR 0240](../../docs/adr/0240-a-windows-stack-of-views-has-a-bound-the-machine-declares.md)):
+`max_depth`, the most views the stack of one window holds, its main view counted, 8 where the
+machine declares none. Only a dialog opened over a dialog makes a stack deeper, so two dialogs
+that each open the other would grow it for as long as they are sent. With the bound, the stacks a
+window can hold are a list:
+
+- **A test of the project lists them** (`uim.stacks.expectBounded(M)`, section 9), and fails
+  where one is deeper than `max_depth`, naming it. A dialog that opens over the one that led to
+  it, where it could take its place with `.replace`, pays for it in depth, and the stack named
+  says where.
+- **The runtime keeps a stack in an array of `max_depth` views.** A view that would be one more
+  fails the machine with `Failed` (section 10).
+- **The bound is of what the machine allows, not of what happens:** the list takes every
+  condition either way and every error route from every operation, so its deepest stack may be
+  one no session reaches.
 
 Each window has a stack of its own (section 3.5). For each view opened or closed the runtime
 calls the app core's `on_open(view, window, params)` and `on_close(view, window, params)`. The
@@ -689,7 +709,8 @@ last step.
 
   If none exists, the session fails with `Failed` and the reason `no_error_route`, because that's
   a bug in the machine. `Failed` has a reason and a cause; the other reasons are `internal`
-  (a view that may not be shown has no view below it, or a param is missing), `no_view` and `loop`. An
+  (a view that may not be shown has no view below it, a param is missing, or a view would be one
+  more than `max_depth` in a window's stack), `no_view` and `loop`. An
   unexpected crash in an executor is routed as the error `Internal`.
 - **The error itself**, `{name, cause}`, is attached to every `Shown` event until the user's
   next accepted action clears it. A dialog that a failure leads to, such as `ErrorDialog`,
@@ -1415,6 +1436,7 @@ such as `views.Home.actions.open: reaches Item without its required params: id`:
   of request.
 - A view, a route or an operation is defined twice, or a task has the name of one of them; an
   action is defined twice in one view.
+- `max_depth` is 0: a window's stack holds its main view.
 - An action of one name takes different payload types in two places, or a payload in one and
   none in another (section 3.1).
 - Two params or payload fields of the same name have different types, other than `?` (section
@@ -1509,6 +1531,52 @@ data is nothing or a `uim.Instant`, or starts one task. Another is a compile err
 posts 2 and starts 0`, or `sources.Clock: uim.host.every runs a source that posts a kind that
 carries nothing or a uim.Instant, but tick carries a Count`.
 
+A test of the project checks one thing more, when it runs: no stack a window can hold is
+deeper than the machine's `max_depth` (section 3,
+[ADR 0240](../../docs/adr/0240-a-windows-stack-of-views-has-a-bound-the-machine-declares.md)).
+
+```zig
+test "the stacks a window can hold are within max_depth" {
+    try uim.stacks.expectBounded(M);
+}
+```
+
+`uim.stacks` lists the stacks a window of each kind can hold, from the machine's tables alone,
+and the test fails with the first that is deeper, by its views, the bottom one first, such as
+`a window of main can hold a stack of 4 views, and the machine's max_depth is 3: Home, A, B, A`.
+`uim.stacks.problem(M)` returns that text, and `uim.stacks.listing(M, .{})` the list, with the
+deepest stack of each kind (`deepest(kind)`). The list follows what the runtime does, and takes
+every way what the tables don't say:
+
+- **Actions.** Every action the top view accepts is taken, but the app's, which act in no
+  window. While a detached call holds the slot of the window, the actions that could start a
+  blocking or detached operation are not (section 5.2); while a blocking call holds it, none is.
+- **Conditions.** A condition holds or doesn't: every case of a route and its `otherwise` are
+  taken, and the `requires` of the top view fails.
+- **Operations.** An operation fails where it is reached, with each of its error routes and
+  each of the machine's, and so does a blocking or detached one reached while the slot is taken.
+  Otherwise a concurrent one goes on with its `then`, a detached one takes the slot and goes on
+  with its `then`, and a blocking one takes the slot.
+- **The call in the slot ends,** from every stack reached while it holds the slot: a blocking
+  one with its `then`, an action's in place of its own, or with an error route; a detached one
+  leaving the stack as it is, or with an error route.
+- **Windows.** The target of each `.openAt` of the kind, wherever it stands in the machine, is
+  followed from every stack whose slot is free. A `.reopen` and a `.reopenWith` begin at the
+  `start` of the kind they name, or leave the window as it is, where another window has the
+  params or a call holds the slot.
+- **A call that waited for its turn.** A blocking or detached call that waits for the turn of
+  its subject (section 5) begins, and may end, inside the message that freed the turn: when a
+  concurrent operation replaces a call of its own whose step waited for the turn of an effect,
+  before that operation goes on with its `then`; and when a call ends, before its own `then` or
+  error route is followed. What such a call leads to in the window, the end of the call in its
+  slot or the target of an `.openAt`, is taken between those two steps.
+
+The list allocates nothing: it is held in arrays whose sizes `uim.stacks.Sizes` names, and a
+machine too large for them is refused with the size to raise, such as `the machine is too large
+for the listing of its stacks: more than 16384 states; a listing with a greater \`states\` in its
+uim.stacks.Sizes holds it` (`expectBoundedWith(M, sizes)`). So it runs when a machine is compiled
+too, for a machine small enough to afford it: `comptime uim.stacks.problemAtComptime(M, sizes)`.
+
 `App.of` checks the app core against the machine (`uim.check.appCore`): it has the hooks the
 machine needs, such as `step` for a machine with effects, `prepare` for one whose operations
 have a request type, `sources` for one with a source with a type of request, `whyNot` for
@@ -1592,7 +1660,10 @@ These are the events the runtime produces, in the reference runtime's names:
 - `Finished`: `quit` was reached with no call in flight, or the last call a quit waited for
   ended
 - `Failed(error, cause)`: The machine is broken: an error with no route, a view opened with a param
-  of the wrong type, more than 1000 steps through routes and operations in one message (also when
+  of the wrong type, a view that would be one more than the machine's `max_depth` in the stack of
+  its window (section 3), whose cause names the stack it would be, such as `a window's stack holds
+  3 views at most (max_depth), and A would be one more: Home, A, B, A`, more than 1000 steps
+  through routes and operations in one message (also when
   an error route leads back to the operation that failed), a view whose `requires` doesn't hold
   with no view below it to go back to, or a window with no view open, no blocking call of its own
   and no close waiting (`no_view`). Every later message returns the same event
