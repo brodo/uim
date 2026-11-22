@@ -230,6 +230,56 @@ test "a session through a host sends to each window and to the app, every invari
     try expect(seen.kinds());
 }
 
+test "sessions through a host reach the points of the windows and of a form, on threads and on a scheduler" {
+    var seen: Core.Seen = .{};
+    const mk: Core.Make = .{ .seen = &seen };
+    // On threads a session takes a course of its own each time: every one opens the documents
+    // the start restores.
+    var on_threads: S.PointSet = .{};
+    for (0..12) |seed| {
+        if (try S.simulateHostedCounting(gpa, std.testing.io, &mk, seed, 150, &on_threads)) |v| {
+            defer v.deinit();
+            std.debug.print("{f}\n", .{v});
+            return error.TestUnexpectedViolation;
+        }
+    }
+    try expect(on_threads.has(.{ .window_opened = .Doc }) and on_threads.has(.{ .view = .DocView }));
+    if (!sim.Scheduled.supported) return;
+    // On a scheduler the seeds give the courses.
+    const expected = [_]S.Point{
+        .{ .window_opened = .Doc },
+        .{ .window_closed = .Doc },
+        .{ .window_reopened = .Doc },
+        .{ .closing = .Doc },
+        .{ .window_opened = .Library },
+        .{ .window_closed = .Library },
+        .{ .valid = .Note },
+        .{ .view = .FindDialog },
+        .{ .action = .{ .view = .FindDialog, .action = .close } },
+        .{ .action = .{ .view = .DocView, .action = .new } },
+        .{ .action = .{ .view = .LibraryView, .action = .open } },
+    };
+    var on_scheduler: S.PointSet = .{};
+    for (0..24) |seed| {
+        const course = try S.courseScheduled(gpa, &mk, seed, 150);
+        defer course.deinit();
+        try expect(course.problem == null);
+        // The replay of its history counts the same, the points of the windows among them.
+        var replayed: S.PointSet = .{};
+        if (try S.replayHostedCounting(gpa, &mk, course.history, &replayed)) |v| {
+            defer v.deinit();
+            std.debug.print("{f}\n", .{v});
+            return error.TestUnexpectedViolation;
+        }
+        try expect(replayed.eql(&course.reached));
+        on_scheduler.add(&course.reached);
+    }
+    for (expected) |p| {
+        if (!on_scheduler.has(p)) std.debug.print("no session on a scheduler reached {f}\n", .{p});
+        try expect(on_scheduler.has(p));
+    }
+}
+
 test "a window whose close waited stays while a quit waits, after its last call ended" {
     // The order a host's threads took now and then: each document loads, one of them closes
     // while its load runs, the app quits, and that load ends before the other.

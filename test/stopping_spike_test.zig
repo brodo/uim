@@ -98,18 +98,25 @@ pub const M = uim.Compiled(machine);
 const S = sim.Simulation(M);
 const Rt = S.Rt;
 
-/// What the steps of the calls saw, across the sessions of an exploration.
+/// What the steps of the calls saw, across the sessions of an exploration, whose seeds count
+/// at once, each on a thread of its own.
 const Seen = struct {
     /// A step heard its outcome with `stopping`.
-    heard_stopping: usize = 0,
+    heard_stopping: Count = .init(0),
     /// A stopping call asked for an effect, which came marked.
-    asked_stopping: usize = 0,
+    asked_stopping: Count = .init(0),
     /// A step that waited for its turn was handed `Cancelled` at a close or a quit.
-    turn_stopped: usize = 0,
+    turn_stopped: Count = .init(0),
     /// `applyError` heard `Cancelled` for a call that waited for its subject.
-    waited_stopped: usize = 0,
+    waited_stopped: Count = .init(0),
     /// A step heard its outcome with `stopping` while a quit waited.
-    quit_stopping: usize = 0,
+    quit_stopping: Count = .init(0),
+
+    const Count = std.atomic.Value(usize);
+
+    fn count(n: *Count) void {
+        _ = n.fetchAdd(1, .monotonic);
+    }
 };
 
 /// The app core and the world. `heard` says each step a call was handed: "Op.Write Write
@@ -154,12 +161,12 @@ const Core = struct {
                     if (how == .failure) " failed" else "",
                     if (call.stopping) " stopping" else "",
                 }));
-                if (call.stopping) c.seen.heard_stopping += 1;
-                if (call.stopping and c.runtime.quitting()) c.seen.quit_stopping += 1;
+                if (call.stopping) Seen.count(&c.seen.heard_stopping);
+                if (call.stopping and c.runtime.quitting()) Seen.count(&c.seen.quit_stopping);
                 if (how == .failure) {
                     const record = comptime std.mem.eql(u8, @tagName(effect), "Record");
                     const stopped_turn = call.stopping and how.failure.name == .Cancelled and record;
-                    if (stopped_turn) c.seen.turn_stopped += 1;
+                    if (stopped_turn) Seen.count(&c.seen.turn_stopped);
                     return .{ .fail = how.failure };
                 }
                 const next: M.Next(op) = switch (op) {
@@ -174,7 +181,7 @@ const Core = struct {
                     },
                     else => .done,
                 };
-                if (call.stopping and next != .done and next != .fail) c.seen.asked_stopping += 1;
+                if (call.stopping and next != .done and next != .fail) Seen.count(&c.seen.asked_stopping);
                 return next;
             },
         }
@@ -182,7 +189,7 @@ const Core = struct {
 
     pub fn applyError(c: *Core, comptime op: M.Operation, _: Rt.Call(op), err: Rt.OpError) void {
         must(c.heard.print(c.gpa, "{t} {t};", .{ op, err.name }));
-        if (err.name == .Cancelled) c.seen.waited_stopped += 1;
+        if (err.name == .Cancelled) Seen.count(&c.seen.waited_stopped);
     }
 
     const Make = struct {
@@ -270,7 +277,7 @@ test "a closing window's calls hear their outcomes stopping, ask for marked effe
     try expect(w.closing);
     // The note's step that waited is handed `Cancelled`, and the note ends.
     try expectEqualStrings("Op.Save Write;Op.Note Record failed stopping;", d.c.heard.items);
-    try expectEqual(1, d.seen.turn_stopped);
+    try expectEqual(1, d.seen.turn_stopped.load(.monotonic));
     try expectEqual(3, closing.shown.running.len);
     try expect(d.rt.isStopping(write_a.id) and d.rt.isStopping(read_a.id) and !d.rt.isStopping(write_b.id));
     for (closing.shown.running) |r| if (r.window.? == d.a) try expect(!r.cancellable);
@@ -320,7 +327,7 @@ test "a quit stops every call: one that waited for its subject hears `Cancelled`
     const quitting = d.rt.send(null, .quit, {}, null);
     try expect(quitting == .shown and quitting.shown.quitting);
     try expectEqualStrings("Op.Read Superseded;Op.Store Cancelled;", d.c.heard.items);
-    try expectEqual(1, d.seen.waited_stopped);
+    try expectEqual(1, d.seen.waited_stopped.load(.monotonic));
     try expect(d.rt.isStopping(first_read.id));
 
     // The write asks for its record, marked, and its failure follows no route: no window changes.
@@ -476,10 +483,10 @@ test "an exploration reaches a close and a quit that stop calls, and every point
         if (!found.coverage.has(p)) std.debug.print("missed: {f}\n", .{p});
         try expect(found.coverage.has(p));
     }
-    try expect(seen.heard_stopping > 10);
-    try expect(seen.asked_stopping > 0);
-    try expect(seen.turn_stopped > 0);
-    try expect(seen.waited_stopped > 0);
+    try expect(seen.heard_stopping.load(.monotonic) > 10);
+    try expect(seen.asked_stopping.load(.monotonic) > 0);
+    try expect(seen.turn_stopped.load(.monotonic) > 0);
+    try expect(seen.waited_stopped.load(.monotonic) > 0);
 
     // An exploration sends the quit where it never did, at the start; a session through a host
     // quits while calls run, and the calls stop there.
@@ -490,5 +497,5 @@ test "an exploration reaches a close and a quit that stop calls, and every point
         std.debug.print("{f}\n", .{v});
         return error.TestUnexpectedViolation;
     };
-    try expect(hosted.quit_stopping > 0);
+    try expect(hosted.quit_stopping.load(.monotonic) > 0);
 }

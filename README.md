@@ -114,8 +114,9 @@ The API of each part is described at the top of its file and on its declarations
   at once, each on a thread of its own with cores its maker makes there, and returns the points
   every seed missed, how many seeds reached each other point, and the violation of the first
   seed in its list that found one. A session through a host runs the world as the executor of
-  every effect: on the host's threads (`simulateHosted`), or on a scheduler where its seed
-  gives its course (`simulateScheduled`)
+  an effect, or answers the effect itself as the shell, by a coin of its seed, and counts the
+  points it reaches, as the replay of its history does: on the host's threads
+  (`simulateHosted`), or on a scheduler where its seed gives its course (`simulateScheduled`)
 - `src/scheduled.zig`: `sim.Scheduled`, an `std.Io` for threading and the time whose tasks run
   as fibers on the thread that made it, one at a time, in an order its seed gives, with a time
   of its own; where every task waits it says who waits for what. On aarch64 and x86_64

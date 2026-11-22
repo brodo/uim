@@ -417,19 +417,25 @@ one message after another may read the event of its one window (`Runtime(M).One`
     several seeds at once (§5.1); random sessions through a host, which find a fault of a world
     that shows only in some orders of the host's threads, and whose history replays to it, and
     which run long and quit now and then; the same sessions on a scheduler, where a seed takes
-    the same course every time and a session in which every task waits is a violation
+    the same course every time and a session in which every task waits is a violation; the
+    points such a session reaches, which the replay of its history counts too, and the effects
+    it answers as the shell
   - Uses: The simulator + fakes, driven by a seed; `zig build test -Dsanitize-thread` runs
     the seeds of an exploration, and the host's threads, under the thread sanitizer
   - Zig: `src/sim.zig` (the simulator), `src/scheduled.zig` (the scheduler, `sim.Scheduled`),
     `src/sessions.zig` (the sessions that run, named as the process ends, `sim.sessions`),
     `test/ends_in_session.zig` (a program the build runs, whose sessions end at an assertion),
     `test/sim_test.zig`, `test/hosted_test.zig`, `test/scheduled_test.zig`,
+    `test/hosted_points_test.zig` (the points of sessions through a host beside an
+    exploration's, the same in the replay of each history, an effect answered as the shell and
+    a report that is late),
     `test/hosted_exploration_spike_test.zig` (a session on a scheduler continued with another
-    seed at a number of messages, the points its probe tells, and its violation shortened), and on a
+    seed at a number of messages, and its violation shortened), and on a
     machine of two kinds `test/windows_sim_test.zig`: two windows of one kind and of two kinds,
     `.openEach`, `.openAt` and `.reopen`, the app's actions, a close while calls run, a quit
     that leaves a closing window as it is, the points of each kind, an invariant that names its
-    window, and sessions through a host that send to every window and to the app
+    window, and sessions through a host that send to every window and to the app and reach the
+    points of the windows and of a form
 - Message log
   - What: A session's messages, recorded, written, read back and replayed on a fresh core,
     reach the state and the view of the recorded session (§5.2)
@@ -556,8 +562,9 @@ while a context menu is open.
   answers as its executor does, with `Cancelled` where that ends the effect at once, or with
   what the effect does where it runs to its end
   ([ADR 0237](../../docs/adr/0237-a-call-of-a-window-that-closes-hears-how-its-effect-ended.md)).
-  A session through a host hands it what the host's job said as the executor began, and its
-  history keeps it, so a replay hands the same.
+  A session through a host hands it what the host's job said as the executor began, or what
+  the host told the session of an effect it runs as the shell, and its history keeps it, so a
+  replay hands the same.
 - **Time.** The simulator has no time of its own. The world is asked what a run of an interval
   posts whose kind carries a time, a `uim.Instant`, as it is asked for any source, so the time
   is the world's: it moves it as a wall clock moves, forward and now and then back, keeps it
@@ -775,18 +782,40 @@ from where earlier sessions reached something new, and says what no session reac
   shows on request a point few seeds reach, without failing on it.
 
 A **session through a host** runs the machine as an app does, with the world as the executor
-of every effect ([ADR 0201](../../docs/adr/index.md#0201)). It runs on the host's threads
+of an effect, or as what the shell runs for it ([ADR 0201](../../docs/adr/index.md#0201),
+[ADR 0243](../../docs/adr/0243-the-simulation-runs-through-the-host-alone.md)). It runs on the
+host's threads
 (`simulateHosted(gpa, io, &maker, seed, budget)`), in the orders the threads take, or on a
 scheduler of the simulator's (`simulateScheduled(gpa, &maker, seed, budget)`), in an order the
 seed gives (**On a scheduler**, below):
 
 - **The host.** It runs any machine, one that names its windows too: it sends to every window
   and to the app, as `simulate` does, and the host's events hold every window (§6.4). It makes a
-  core of `maker`, and a `Host` on `io` whose executor of every effect
+  core of `maker`, and a `Host` on `io` whose executor of an effect
   is the world's `execute`, on the host's threads; the runs of the sources are the shell's
   (`onRun`), and the session posts for those that are on what the world's `post` says, or what
   an interval posts. `gpa` needn't serve threads: the session hands it to the host and the core
   behind a lock of its own.
+- **The shell's effects.** Which effects have an executor is the host's routes, not the
+  machine's, so the session draws it: each effect is the shell's by a coin of the seed
+  (`Options.shell_chance`, 0.5; 0 gives every effect an executor, 1 none), from a generator of
+  its own, so the session's other choices are those of a session whose executors run every
+  effect. The host hands such an effect to the session (`onEffect`) before the event of the
+  message that asked for it, and the session plays the shell as the simulator plays the
+  executor on one thread: it runs the world's `execute` for it on the core thread, under the
+  lock, at once or, as likely as an effect stays in flight (`keepsInFlightchance`), when it
+  chooses to, and reports the outcome with the host's `resolve`. While it holds one it
+  reports progress of it, fails it with `fail` and `left`, or gives it up for a cancel, which
+  it sends before the outcome `Cancelled`. `execute` is handed whether the host told the shell
+  to stop the effect (`onEffectStop`). Once its budget is sent, and where it has nothing else
+  to send, it answers every one it holds, as nothing else ends their calls.
+- **Late reports.** A step the session answered as the shell is one it reports for again, as
+  `Late` says, once its call has left it: the runtime refuses the report as `stale`. It reports
+  so only while the call waits at a later effect of the shell's, or for the turn of one: a host
+  refuses a shell's report for a call whose effect an executor runs, and drops one for a call
+  that ended, so neither reaches the runtime. The host hands the shell no event of a report
+  refused as stale: the session holds, where the runtime tells its recorder what the message
+  led to, that the runtime takes one outcome of a step and no second.
 - **Choosing.** The session chooses on the core thread, in the event callback, where it may read
   the runtime and the app core, with the simulator's own choosing: among the actions of the last
   shown event, with the same payloads and edits, misuses, cancels, tasks, changes from outside
@@ -801,7 +830,7 @@ seed gives (**On a scheduler**, below):
   effect no executor ran yet it fails now and then in place of running it, with `fail` and
   `left` on the core thread, and the executor returns that failure; a cancel of a call whose
   effect no executor ran makes it give up with `Cancelled`, after `left`. It sends no outcome
-  and no progress of an effect, which the executors report, and no late report.
+  and no progress of an executor's effect, which the executors report.
 - **The end.** The session ends at the `finished` that follows a quit, of its choosing or its own
   once `budget` messages are chosen, which it sends again where it was not taken, as one sent on
   a view another event changed is not; the quit waits for the calls that run
@@ -824,7 +853,30 @@ seed gives (**On a scheduler**, below):
   its own, as nothing else was handled between. No `failed` event; the quit that ends it
   finishes, with no call held; nothing leaks; and on real threads under `-Dsanitize-thread`, no
   data race. On real threads it does not promise the same course twice. It never has two
-  executors at work at once, and it reaches no `Point`, keeps no prefix and shrinks nothing.
+  executors at work at once, keeps no prefix and shrinks nothing.
+- **Its points.** A session counts the points it reaches (`PointSet`; `Course.reached`, and
+  `simulateHostedCounting`, which adds them to a set), of every kind an exploration counts,
+  each in one place, under the lock:
+  - as an event shows it: a view, a form valid, and a reason an action is withheld for;
+  - as the runtime's probe tells it: a case of a route and its `otherwise`, a call ended, an
+    error route, a run of a source on, off and on twice, a task started while it ran and run
+    once more, a quit and a close that waited, a turn that waited, and a window opened, closed
+    and reopened;
+  - as the runtime tells its recorder what a message led to: an action taken in a window whose
+    top view offered it as the message came, by the last shown event; a task started; a
+    notification taken, sent or posted by a run; and a report refused as stale, for the effect
+    its step asked for;
+  - as an effect is run: asked for, and ended with a result or an error, on the executor's
+    thread, or on the core thread where the session runs it as the shell;
+  - as the session decides it: an effect asked for and failed, where it fails one or gives
+    one up in place of its run, and a change from outside that notified nothing.
+
+  It counts nothing once it ended, so its points are those of its history, and
+  `replayHostedCounting(gpa, &maker, history, &reached)` counts the same, each where its entry
+  is replayed. What it reaches less often than an exploration: a report that is late, which
+  needs the step it is for and the one its call waits at to be the shell's at once; and an
+  action few sessions come to, as it starts from nothing each time and prefers nothing it
+  never did.
 - **The history.** Every change of the world happens under the lock, and every message of the
   runtime on the core thread, whose recorder the session is, so the session records one
   sequence (`HistoryEntry`): each message the runtime received, as a log has it, the session's
@@ -852,8 +904,9 @@ seed gives (**On a scheduler**, below):
   (`test/time_test.zig`). A file, a process, the network and randomness fail on it.
   `simulateScheduled` makes one of the seed and runs the session on it as a task of its own.
   The same seed takes the same course, so a violation is reproduced by its seed as well as by
-  its history; `courseScheduled` returns the whole course (`Course`: the history, the tasks
-  started, the changes of task and a hash of their order), which a test compares for two runs
+  its history; `courseScheduled` returns the whole course (`Course`: the history, the points
+  reached, the tasks started, the changes of task and a hash of their order), which a test
+  compares for two runs
   of a seed, and `courseScheduledWith` takes the simulator's options beside. Where no task can
   go on, none sleeps and the session has not ended, it ends as the violation "every task
   waits", which names each task by the order it was started in,
@@ -905,9 +958,9 @@ the library's while it runs, by one compare and swap, with a function that write
     reached.
   - `replay`: how many steps it was handed, and its messages. The caller has the steps.
   - a session on a scheduler: the call `courseScheduledWith(gpa, &maker, seed, budget,
-    options)`, which takes the same course to the assertion, and its history, each entry a
-    line, the last the message that failed: the session records a message as the runtime
-    receives it.
+    options)`, which takes the same course to the assertion, the effects it answers as the
+    shell, and its history, each entry a line, the last the message that failed: the session
+    records a message as the runtime receives it.
   - a session on real threads: its history, for reading, and the call that runs its seed on a
     scheduler, `simulateScheduled(gpa, &maker, seed, budget)`, which takes a course of its own
     and may not reach the assertion. Nothing printed runs such a session again: `replayHosted`

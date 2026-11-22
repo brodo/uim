@@ -366,15 +366,17 @@ test "on a scheduler, sessions keep the invariants, each seed the same course tw
     var switches: u64 = 0;
     var tasks: u64 = 0;
     const seeds = 40;
+    // An executor of the host's runs every effect: the session plays the shell for none.
+    const options: uim.sim.Options = .{ .shell_chance = 0 };
     for (0..seeds) |seed| {
-        const first = try S.courseScheduled(gpa, &fine, seed, 150);
+        const first = try S.courseScheduledWith(gpa, &fine, seed, 150, options);
         defer first.deinit();
         if (first.problem) |problem| {
             std.debug.print("seed {d}, on a scheduler: {s}\n", .{ seed, problem });
             for (first.history) |entry| std.debug.print("  {f}\n", .{entry});
             return error.TestUnexpectedViolation;
         }
-        const again = try S.courseScheduled(gpa, &fine, seed, 150);
+        const again = try S.courseScheduledWith(gpa, &fine, seed, 150, options);
         defer again.deinit();
         // The histories, entry by entry, and the order of the tasks: not the outcome alone.
         try expect(first.eql(&again));

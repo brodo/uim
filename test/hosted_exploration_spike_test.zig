@@ -5,12 +5,10 @@
 //! 1. A prefix is a seed and a number of messages. The place it names is where the session comes
 //!    to choose its next message with that many chosen (`Spike.at`): from there the session's
 //!    generator, its features and the scheduler's generator are another seed's (`Spike.then`).
-//! 2. The points of a session through the host: what the runtime's probe tells in a session and
-//!    in the replay of its history, and which kinds of point a batch of sessions reaches beside
-//!    an exploration on one thread.
-//! 3. A violation shortened: by dropping entries of its history and replaying it, and by leaving
+//! 2. A violation shortened: by dropping entries of its history and replaying it, and by leaving
 //!    choices of its session out and running it again on the scheduler.
 //!
+//! The points of a session through the host are built: hosted_points_test.zig holds them.
 //! `show` prints the numbers the comments of the tests give.
 
 const std = @import("std");
@@ -19,11 +17,14 @@ const uim = @import("uim");
 const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
 const gpa = std.testing.allocator;
-const io = std.testing.io;
 const Scheduled = uim.sim.Scheduled;
 
 /// Prints the numbers of each test.
 const show = false;
+
+/// The spike's sessions are those an executor of the host's runs every effect of: the session
+/// plays the shell for none, so its numbers are those of ADR 0243.
+const executors: uim.sim.Options = .{ .shell_chance = 0 };
 
 fn say(comptime fmt: []const u8, args: anytype) void {
     if (show) std.debug.print(fmt, args);
@@ -108,8 +109,6 @@ pub const machine: uim.Machine = .{
 pub const M = uim.Compiled(machine);
 const S = uim.sim.Simulation(M);
 const Rt = S.Rt;
-const Kind = std.meta.Tag(S.Point);
-const kinds = std.enums.values(Kind);
 
 /// The app core and the world of hosted_test.zig.
 const Core = struct {
@@ -241,14 +240,14 @@ test "a session of a seed, continued at a number of messages with another seed, 
     var went_on: usize = 0;
     var others: usize = 0;
     for (0..40) |seed| {
-        const plain = try S.courseScheduled(gpa, &fine, seed, budget);
+        const plain = try S.courseScheduledWith(gpa, &fine, seed, budget, executors);
         defer plain.deinit();
         try expect(plain.problem == null);
         for ([_]usize{ 3, 20, 60 }) |n| {
             asked += 1;
             // Told the place, a session takes the course it takes untold.
             var place: S.SpikePlace = .{};
-            const marked = try S.spikeCourse(gpa, &fine, seed, budget, .{}, .{ .at = n, .place = &place });
+            const marked = try S.spikeCourse(gpa, &fine, seed, budget, executors, .{ .at = n, .place = &place });
             defer marked.deinit();
             try expect(marked.eql(&plain));
             // A session that quit before it chose so many has no such place.
@@ -262,13 +261,13 @@ test "a session of a seed, continued at a number of messages with another seed, 
             for ([_]u64{ 1001 + seed, 2002 + seed }) |then| {
                 var first_place: S.SpikePlace = .{};
                 const spike: S.Spike = .{ .at = n, .then = then, .place = &first_place };
-                const first = try S.spikeCourse(gpa, &fine, seed, budget, .{}, spike);
+                const first = try S.spikeCourse(gpa, &fine, seed, budget, executors, spike);
                 continued[made] = first;
                 made += 1;
                 var again_place: S.SpikePlace = .{};
                 var again_spike = spike;
                 again_spike.place = &again_place;
-                const again = try S.spikeCourse(gpa, &fine, seed, budget, .{}, again_spike);
+                const again = try S.spikeCourse(gpa, &fine, seed, budget, executors, again_spike);
                 defer again.deinit();
                 // The same seed, number and seed to go on with: the same course, history by
                 // history and task by task, and it keeps the invariants.
@@ -298,116 +297,7 @@ test "a session of a seed, continued at a number of messages with another seed, 
     try expect(others * 10 >= places * 9);
 }
 
-// ---- 2. the points of a session through the host ----
-
-/// How many points of each kind `reached` holds.
-fn countKinds(reached: *const [S.points.len]bool) [kinds.len]usize {
-    var out: [kinds.len]usize = @splat(0);
-    for (S.points, reached) |p, yes| out[@backingInt(std.meta.activeTag(p))] += @intFromBool(yes);
-    return out;
-}
-
-test "the probe tells the points of a session through the host, and of its history replayed, the same" {
-    if (!Scheduled.supported) return error.SkipZigTest;
-    const fine: Core.Make = .{};
-    const sessions = 64;
-    const budget = 100;
-    var batch: S.SpikePoints = .{};
-    var batch_replayed: S.SpikePoints = .{};
-    var probe_points: usize = 0;
-    var same_probe: usize = 0;
-    var same_told: usize = 0;
-    for (0..sessions) |seed| {
-        var heard: S.SpikePoints = .{};
-        const course = try S.spikeCourse(gpa, &fine, seed, budget, .{}, .{ .points = &heard });
-        defer course.deinit();
-        try expect(course.problem == null);
-        var replayed: S.SpikePoints = .{};
-        if (try S.spikeReplay(gpa, &fine, course.history, &replayed, false)) |v| {
-            defer v.deinit();
-            std.debug.print("{f}\n", .{v});
-            return error.TestUnexpectedViolation;
-        }
-        // The history of a session is one a session could have taken (test 3).
-        if (try S.spikeReplay(gpa, &fine, course.history, null, true)) |v| {
-            defer v.deinit();
-            std.debug.print("{f}\n", .{v});
-            return error.TestUnexpectedViolation;
-        }
-        same_probe += @intFromBool(std.mem.eql(bool, &heard.probe, &replayed.probe));
-        same_told += @intFromBool(std.mem.eql(bool, &heard.told, &replayed.told));
-        probe_points += std.mem.count(bool, &heard.probe, &.{true});
-        for (&batch.probe, &batch.told, heard.probe, heard.told) |*p, *t, hp, ht| {
-            p.* = p.* or hp;
-            t.* = t.* or ht;
-        }
-        for (&batch_replayed.probe, &batch_replayed.told, replayed.probe, replayed.told) |*p, *t, hp, ht| {
-            p.* = p.* or hp;
-            t.* = t.* or ht;
-        }
-    }
-    // What the probe tells in a session, it tells in the replay of its history, session by
-    // session; and a session's probe tells points. What the simulator counts beside it differs
-    // in 28 of the 64: a session counts the failure it decides for an effect, a replay does not.
-    try expectEqual(sessions, same_probe);
-    try expect(probe_points > sessions);
-    try expect(same_told < sessions);
-
-    // An exploration on one thread with as many messages: 320 rounds of 20.
-    const explored = try S.explore(gpa, io, &fine, &.{1}, .{ .rounds = sessions * budget / 20, .messages = 20 });
-    defer explored.deinit();
-    try expect(explored.violation == null);
-    var on_one_thread: [S.points.len]bool = @splat(false);
-    for (explored.coverage.reached) |r| {
-        for (S.points, 0..) |p, i| if (uim.typed.eql(p, r.point)) {
-            on_one_thread[i] = true;
-        };
-    }
-    var all: [S.points.len]bool = @splat(true);
-    const of_machine = countKinds(&all);
-    const by_exploration = countKinds(&on_one_thread);
-    const by_probe = countKinds(&batch.probe);
-    const by_session = countKinds(&batch.told);
-    const by_replay = countKinds(&batch_replayed.told);
-    say("2. the probe told the same in {d} of {d} replays, the simulator counted the same in {d}\n", .{
-        same_probe, sessions, same_told,
-    });
-    say("   {d} rounds explored; points by kind: machine / exploration / sessions (probe) / replays\n", .{
-        explored.coverage.rounds,
-    });
-    for (kinds, 0..) |kind, k| if (of_machine[k] != 0) say("   {t}: {d} / {d} / {d} ({d}) / {d}\n", .{
-        kind, of_machine[k], by_exploration[k], by_session[k], by_probe[k], by_replay[k],
-    });
-
-    // The kinds of point the exploration reaches and no session through the host does: none of
-    // them is the probe's to tell, each is one the simulator counts where it hands the message
-    // to the runtime or plays the executor itself. Of the machine's 36 points the exploration
-    // reaches 33, the sessions 13: the 3 views and the 3 failures the simulator counts, and the
-    // 7 the probe tells (3 calls ended, the machine's error route, the source on and off, a quit
-    // that waited). They miss the 10 actions, the 3 effects asked for, their 3 results, the
-    // late report (1 of 3 reached on one thread), the task and the 2 notifications.
-    const Reach = enum { both, exploration_only, neither };
-    var reach: [kinds.len]Reach = @splat(.neither);
-    for (&reach, 0..) |*r, k| {
-        // A session reaches no point the exploration misses.
-        try expect(by_session[k] <= by_exploration[k]);
-        if (by_exploration[k] == 0) continue;
-        r.* = if (by_session[k] == 0) .exploration_only else .both;
-        // What a session reaches of a kind, it reaches all the exploration does, but the
-        // failures: it fails an effect only where it decides to, in place of its executor.
-        if (r.* == .both and kinds[k] != .failed) try expectEqual(by_exploration[k], by_session[k]);
-    }
-    const missed = [_]Kind{ .action, .asked, .result, .stale, .task, .notification };
-    for (kinds, reach) |kind, r| {
-        const expected: Reach = for (missed) |miss| {
-            if (miss == kind) break .exploration_only;
-        } else r;
-        try expectEqual(expected, r);
-    }
-    for (missed) |kind| try expect(reach[@backingInt(kind)] == .exploration_only);
-}
-
-// ---- 3. a violation shortened ----
+// ---- 2. a violation shortened ----
 
 /// `history` without the entry at `at`.
 fn without(history: []const S.HistoryEntry, at: usize) ![]S.HistoryEntry {
@@ -419,7 +309,8 @@ const Replayed = enum { same, other, none };
 /// What `history` replays to: the fault, another violation, or none. With `fits`, a history no
 /// session could have taken is a violation.
 fn replays(planted: *const Core.Make, history: []const S.HistoryEntry, fits: bool) !Replayed {
-    const found = try S.spikeReplay(gpa, planted, history, null, fits) orelse return .none;
+    const replayed = if (fits) S.spikeReplay(gpa, planted, history) else S.replayHosted(gpa, planted, history);
+    const found = try replayed orelse return .none;
     defer found.deinit();
     return if (isFault(found.problem)) .same else .other;
 }
@@ -462,7 +353,8 @@ test "a history with an entry dropped replays to the fault, to another violation
     var short_fitting: usize = 0;
     var fitting: [3]usize = @splat(0);
     for (0..24) |seed| {
-        const violation = try S.simulateScheduled(gpa, &planted, seed, 60) orelse continue;
+        const course = try S.courseScheduledWith(gpa, &planted, seed, 60, executors);
+        const violation = course.violation() orelse continue;
         defer violation.deinit();
         try expect(isFault(violation.problem));
         found += 1;
@@ -508,14 +400,14 @@ test "a history with an entry dropped replays to the fault, to another violation
         // executor runs an effect no call asked for.
         try expectEqual(Replayed.other, try replays(&planted, best, true));
         if (found == 1) {
-            say("3a. seed {d}, {d} entries, shortened as it replays:\n", .{ seed, history.len });
+            say("2a.seed {d}, {d} entries, shortened as it replays:\n", .{ seed, history.len });
             for (best) |entry| say("     {f}\n", .{entry});
             say("   held to what a session could have taken:\n", .{});
             for (best_fitting) |entry| say("     {f}\n", .{entry});
         }
     }
     try expect(found >= 8);
-    say("3a. {d} violations; entries dropped one by one, by kind: the fault / another violation / none\n", .{found});
+    say("2a.{d} violations; entries dropped one by one, by kind: the fault / another violation / none\n", .{found});
     var same: usize = 0;
     var other: usize = 0;
     var none: usize = 0;
@@ -567,11 +459,11 @@ test "a session with a choice left out is run again on the scheduler, and finds 
         for (0..24) |seed| {
             var chosen: usize = 0;
             const whole: S.Spike = .{ .apart = apart, .chosen = &chosen };
-            const first = try S.spikeCourse(gpa, &planted, seed, budget, .{}, whole);
+            const first = try S.spikeCourse(gpa, &planted, seed, budget, executors, whole);
             defer first.deinit();
             if (!isFault(first.problem)) continue;
             // The choices drawn apart, the seed still gives the course.
-            const again = try S.spikeCourse(gpa, &planted, seed, budget, .{}, whole);
+            const again = try S.spikeCourse(gpa, &planted, seed, budget, executors, whole);
             defer again.deinit();
             try expect(first.eql(&again));
             found += 1;
@@ -580,7 +472,7 @@ test "a session with a choice left out is run again on the scheduler, and finds 
 
             // The session ends at the fault: with as many choices as it made for its budget, it
             // finds it again.
-            const capped = try S.spikeCourse(gpa, &planted, seed, chosen, .{}, .{ .apart = apart });
+            const capped = try S.spikeCourse(gpa, &planted, seed, chosen, executors, .{ .apart = apart });
             defer capped.deinit();
             try expect(first.eql(&capped));
 
@@ -589,7 +481,7 @@ test "a session with a choice left out is run again on the scheduler, and finds 
             for (0..chosen) |k| {
                 left_out[k] = true;
                 defer left_out[k] = false;
-                const course = try S.spikeCourse(gpa, &planted, seed, chosen, .{}, .{
+                const course = try S.spikeCourse(gpa, &planted, seed, chosen, executors, .{
                     .apart = apart,
                     .left_out = &left_out,
                 });
@@ -609,7 +501,7 @@ test "a session with a choice left out is run again on the scheduler, and finds 
                     if (left_out[k]) continue;
                     left_out[k] = true;
                     runs += 1;
-                    const course = try S.spikeCourse(gpa, &planted, seed, chosen, .{}, .{
+                    const course = try S.spikeCourse(gpa, &planted, seed, chosen, executors, .{
                         .apart = apart,
                         .left_out = &left_out,
                     });
@@ -623,7 +515,7 @@ test "a session with a choice left out is run again on the scheduler, and finds 
             kept += chosen - std.mem.count(bool, left_out[0..chosen], &.{true});
             short += last;
         }
-        say("3b. {t}: {d} violations of {d} choices; one left out still finds the fault {d} times;\n", .{
+        say("2b.{t}: {d} violations of {d} choices; one left out still finds the fault {d} times;\n", .{
             apart, found, choices, same,
         });
         say("   shortened to {d} choices in {d} runs, histories of {d} entries in all to {d}\n", .{

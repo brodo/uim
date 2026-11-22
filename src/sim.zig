@@ -100,8 +100,14 @@
 //!
 //! A session through a host (`Session`) runs the machine as an app does: a
 //! `Host` runs the runtime on its core thread and the world's `execute` as the
-//! executor of every effect, and the session chooses its messages in the
-//! event callback. `simulateHosted` runs it on an `Io` of real threads, in the
+//! executor of an effect, and the session chooses its messages in the
+//! event callback. It plays the shell for the effects a coin of its seed
+//! leaves without an executor (`Options.shell_chance`): the host hands it
+//! each, and it runs the world's `execute` for it and reports its outcome,
+//! its progress and, for a step its call has left, what is late. It counts
+//! the points it reaches (`PointSet`), of every kind an exploration counts,
+//! and the replay of its history counts the same.
+//! `simulateHosted` runs it on an `Io` of real threads, in the
 //! orders the threads take, where the same seed may take another course.
 //! `simulateScheduled` runs it on a `Scheduled` it makes of the seed
 //! (scheduled.zig), an `Io` whose tasks all run on the caller's thread in an
@@ -112,8 +118,8 @@
 //! the session keeps a history, which `replayHosted` replays on one thread.
 //! What is named `Spike` or `spike…` is the spike of an exploration of such
 //! sessions (test/hosted_exploration_spike_test.zig): a session continued
-//! with another seed at a number of messages, the points it reaches, choices
-//! left out, and a replay held to what a session could have taken.
+//! with another seed at a number of messages, choices left out, and a replay
+//! held to what a session could have taken.
 //!
 //!     if (try S.simulateScheduled(gpa, &maker, 7, 400)) |found| {
 //!         defer found.deinit();
@@ -192,6 +198,10 @@ pub const Options = struct {
     keepsInFlightchance: f64 = 0.4,
     /// The features each session leaves out (`Swarm`).
     swarm: Swarm = .{},
+    /// How likely a session through a host plays the shell for an effect: its host then has no
+    /// executor of the effect and hands it to the session, which answers it as a shell does.
+    /// A session on one thread plays the executor of every effect, whatever this says.
+    shell_chance: f64 = 0.5,
 };
 
 /// Swarm testing (Groce, Zhang, Eide, Chen and Regehr, "Swarm Testing", ISSTA 2012): each random
@@ -1240,6 +1250,36 @@ pub fn Simulation(comptime M: type) type {
             };
         }
 
+        /// For each point of `points`, whether it was reached: what a session through a host
+        /// reached (`Course.reached`), or the replay of its history, or many of them together.
+        pub const PointSet = struct {
+            at: [layout.len]bool = @splat(false),
+
+            /// Was `p` reached? False for a point the machine has not.
+            pub fn has(set: *const PointSet, p: Point) bool {
+                return set.at[pointIndex(p) orelse return false];
+            }
+
+            /// How many points were reached.
+            pub fn count(set: *const PointSet) usize {
+                return std.mem.count(bool, &set.at, &.{true});
+            }
+
+            /// Adds the points of `other`.
+            pub fn add(set: *PointSet, other: *const PointSet) void {
+                for (&set.at, other.at) |*to, from| to.* = to.* or from;
+            }
+
+            pub fn eql(set: *const PointSet, other: *const PointSet) bool {
+                return std.mem.eql(bool, &set.at, &other.at);
+            }
+
+            /// Adds `p`, where the machine has such a point.
+            pub fn put(set: *PointSet, p: Point) void {
+                if (pointIndex(p)) |i| set.at[i] = true;
+            }
+        };
+
         fn ownError(op: M.Operation, route: m.Index) ?M.Error {
             if (comptime !has_operations) unreachable;
             return errorOf(tables.operations[@backingInt(op)].errors[route].@"error");
@@ -1379,8 +1419,10 @@ pub fn Simulation(comptime M: type) type {
             ///   and nothing else, as a host's executor does: not the rest of the call, not the
             ///   runtime and not the app core. In a hosted session (`simulateHosted`) it runs on
             ///   a thread of the host's, while the core thread runs the runtime and the app core,
-            ///   and the rest of the call is blank but for its id and its `step`; what it needs to
-            ///   know of the calls, the world keeps from `calls`.
+            ///   or on the core thread where the session runs the effect as the shell, before the
+            ///   event of the message that asked for it or after, and the rest of the call is
+            ///   blank but for its id and its `step`; what it needs to know of the calls, the
+            ///   world keeps from `calls`.
             /// - `fail(arena, comptime err: M.DataError, request) !?M.DataOf(err)`: the data of
             ///   the error `err` an executor would report for the effect `request` waits for, or
             ///   null if it couldn't fail with it now (the effect is then not failed). Asked only
@@ -1562,6 +1604,10 @@ pub fn Simulation(comptime M: type) type {
         const Held = struct {
             arena: ArenaAllocator,
             request: *const Request,
+            /// In a session through a host: the session plays the shell for the effect, and
+            /// answers it. Any other is an executor's of the host, which the session may fail
+            /// or give up in place of the run, and never answers itself.
+            shell: bool = false,
         };
 
         /// A step of a call that the simulator ended, kept while the runtime
@@ -1593,29 +1639,49 @@ pub fn Simulation(comptime M: type) type {
         /// An open window and the revision of its views.
         const Revised = struct { id: u64, revision: u64 };
 
-        /// A message of a hosted session as far as a task that runs once more needs it, as the
-        /// runtime's recorder hears it, and the tasks the runtime's probe told of: a start of
-        /// which it took while a call ran, in that message, and which it ran once more, in the
-        /// messages since the marks were last held against the runtime (`endedMarked`).
+        /// A message of a hosted session as far as its points and a task that runs once more
+        /// need it, as the runtime's recorder hears it, and the tasks the runtime's probe told
+        /// of: a start of which it took while a call ran, in that message, and which it ran once
+        /// more, in the messages since the marks were last held against the runtime
+        /// (`endedMarked`).
         const Told = struct {
             message: union(enum) {
-                /// A result or failure of the call `id`'s effect.
-                resolve: struct { id: u64, cancelled: bool },
+                /// A result or failure of the effect at `step` of the call `id`.
+                resolve: struct { id: u64, step: u32, cancelled: bool },
+                /// Progress of the effect at the step of the call.
+                progress: Key,
                 /// A cancel of the call.
                 cancel: u64,
                 /// A start of the task, by `start_task` in the window, or by a run's `post_task`.
                 start: struct { task: M.Task, window: ?u64 = null, run: ?u64 = null },
+                /// An action sent to a window: the point of it where the top view of the window
+                /// offered it as the message came, null where it did not.
+                send: ?Point,
+                /// A notification of the kind, sent or posted by a run.
+                notify: M.NotificationKind,
                 other,
             } = .other,
             while_running: [tables.tasks.len]bool = @splat(false),
             once_more: [tables.tasks.len]bool = @splat(false),
 
-            fn of(input: Rt.Input) Told {
+            /// `input`, which the runtime receives while it shows `last`.
+            fn of(input: Rt.Input, last: ?*const Shown) Told {
                 return .{ .message = switch (input) {
                     .resolve => |r| .{ .resolve = .{
                         .id = r.id,
+                        .step = r.step,
                         .cancelled = r.outcome == .failure and r.outcome.failure.name == .Cancelled,
                     } },
+                    .progress => |p| .{ .progress = .{ .id = p.id, .step = p.step } },
+                    .send => |s| .{ .send = sentIn(last, s.window, s.action) },
+                    .notify => |n| if (comptime notification_count != 0)
+                        .{ .notify = std.meta.activeTag(n) }
+                    else
+                        unreachable,
+                    .post => |p| if (comptime notification_count != 0)
+                        .{ .notify = std.meta.activeTag(p.notification) }
+                    else
+                        unreachable,
                     .cancel => |id| .{ .cancel = id },
                     .start_task => |t| if (comptime has_any_tasks)
                         .{ .start = .{ .task = t.task, .window = t.window } }
@@ -1627,6 +1693,16 @@ pub fn Simulation(comptime M: type) type {
                         unreachable,
                     else => .other,
                 } };
+            }
+
+            /// The point of `action` sent to the window `window` while `last` is shown: the top
+            /// view of the window offers it. Null for one sent to the app, to a window that is
+            /// not open or shows no view, and for one the window does not offer.
+            fn sentIn(last: ?*const Shown, window: ?u64, action: M.Action) ?Point {
+                const w = (last orelse return null).window(window orelse return null) orelse return null;
+                const top = w.top() orelse return null;
+                if (!contains(w.actions, action)) return null;
+                return .{ .action = .{ .view = top.view, .action = action } };
             }
 
             fn note(t: *Told, way: Rt.Way) void {
@@ -1715,8 +1791,14 @@ pub fn Simulation(comptime M: type) type {
             relaxed: bool = false,
             /// The session chose a random message: a violation names its features.
             chose: bool = false,
-            /// The spike of ADR 0243: where the points the session reaches are noted.
-            spike_points: ?*SpikePoints = null,
+            /// In a hosted session, or its replay: the points reached. A session counts them
+            /// under its lock, on the core thread and on the threads of its executors.
+            reached: PointSet = .{},
+            /// In a hosted session, or its replay: the effect each step of a call asked for, as
+            /// the runtime told of it, which names the effect a late report is for.
+            asked: Maybe(std.AutoHashMapUnmanaged(Key, M.Effect), has_effects) = if (has_effects) .empty else {},
+            /// In a hosted session, or its replay: the steps the runtime took an outcome of.
+            resolved: std.AutoHashMapUnmanaged(Key, void) = .empty,
 
             /// A simulator for a runtime that has not been started. `rt` and
             /// what `world` points to must outlive it. While it runs, it is the
@@ -1742,6 +1824,8 @@ pub fn Simulation(comptime M: type) type {
                 if (has_effects) for (sim.passed.items) |p| sim.freePassed(p);
                 sim.passed.deinit(sim.gpa);
                 sim.marked.deinit(sim.gpa);
+                if (has_effects) sim.asked.deinit(sim.gpa);
+                sim.resolved.deinit(sim.gpa);
                 sim.last_views.deinit(sim.gpa);
                 sim.record.deinit();
                 sim.scratch.deinit();
@@ -1974,9 +2058,7 @@ pub fn Simulation(comptime M: type) type {
             /// Counts `p` as reached by the message that runs, in an exploration, and notes it
             /// where the maker names it as one no round can reach.
             fn reach(sim: *Simulator, p: Point) void {
-                if (sim.spike_points) |heard| if (pointIndex(p)) |i| {
-                    heard.told[i] = true;
-                };
+                if (sim.hosted) sim.reached.put(p);
                 if (sim.never.len != 0 and sim.reached_named == null) if (pointIndex(p)) |i| if (sim.never[i]) {
                     sim.reached_named = p;
                 };
@@ -1988,15 +2070,18 @@ pub fn Simulation(comptime M: type) type {
             /// is told (`Told.note`).
             fn took(ptr: *anyopaque, way: Rt.Way) void {
                 const sim: *Simulator = @ptrCast(@alignCast(ptr));
+                // A hosted session counts under its lock, as its executors do, and nothing
+                // once it ended: its points are those of its history.
+                const locks = if (sim.session) |s| !s.holding else false;
+                if (locks) sim.session.?.lock();
+                defer if (locks) sim.session.?.unlock();
+                if (sim.session) |s| if (s.over) return;
                 switch (way) {
                     .op_error => |x| sim.endedWith(x.@"error"),
                     .machine_error => |x| sim.endedWith(x.@"error"),
                     else => {},
                 }
                 sim.told.note(way);
-                if (sim.spike_points) |heard| if (pointOf(way)) |p| if (pointIndex(p)) |i| {
-                    heard.probe[i] = true;
-                };
                 if (pointOf(way)) |p| sim.reach(p);
             }
 
@@ -2120,6 +2205,11 @@ pub fn Simulation(comptime M: type) type {
             fn weights(sim: *Simulator) Err![@typeInfo(Choice).@"enum".field_names.len]u32 {
                 const held: u32 = @intFromBool(sim.held.items.len != 0);
                 const in_flight: u32 = @intFromBool((try sim.flying()).len != 0);
+                // In a hosted session the executors finish their effects, and a host takes no
+                // progress of an executor's effect from the shell, nor its outcome: the session
+                // answers those it plays the shell for.
+                const answered: u32 = @intFromBool(sim.answersAny());
+                const reports: u32 = @intFromBool((try sim.flyingAnswered()).len != 0);
                 // In an exploration, what was never done comes first: an edit where an action
                 // never sent waits for a valid form, before an action that is available.
                 const to_fill: u32 = @intFromBool(sim.keepsKind(.edit) and try sim.editMissing());
@@ -2127,11 +2217,11 @@ pub fn Simulation(comptime M: type) type {
                 const to_fail: u32 = @intFromBool(sim.keepsKind(.fail) and sim.heldUnfailed() != null);
                 const runs_on: u32 = @intFromBool(has_sources and sim.rt.runs.items.len != 0);
                 sim.prunePassed();
-                const passed: u32 = @intFromBool(sim.passed.items.len != 0);
+                // Through a host a report can be late only while the call waits at an effect the
+                // session holds as the shell: as likely as that the session finishes that one.
+                const late_now: u32 = if (sim.hosted) 6 else 1;
+                const passed: u32 = if (sim.lateNow() != null) late_now else 0;
                 const unreported: u32 = @intFromBool(sim.passedUnreported() != null);
-                // In a hosted session the executors finish the effects, and a host takes no
-                // progress of an executor's effect from the shell, nor its outcome.
-                const serial: u32 = @intFromBool(!sim.hosted);
                 var out: [@typeInfo(Choice).@"enum".field_names.len]u32 = undefined;
                 for (&out, 0..) |*w, i| {
                     const choice: Choice = @fromBackingInt(@intCast(i));
@@ -2139,14 +2229,14 @@ pub fn Simulation(comptime M: type) type {
                         .send => 10 + 30 * unsent,
                         .edit => 4 + 120 * to_fill,
                         .misuse => 1,
-                        .finish => 6 * held * serial,
+                        .finish => 6 * answered,
                         .fail => 2 * held + 20 * to_fail,
-                        .progress => in_flight * serial,
+                        .progress => reports,
                         .cancel => in_flight,
                         .task => @intFromBool(has_tasks),
                         .change => 2,
                         .post => runs_on,
-                        .late => (passed + late_weight * unreported) * serial,
+                        .late => passed + late_weight * unreported,
                     };
                 }
                 return out;
@@ -2169,10 +2259,16 @@ pub fn Simulation(comptime M: type) type {
                     .send => return sim.pickSend(),
                     .edit => return sim.pickEdit(),
                     .misuse => return sim.pickMisuse(),
-                    .finish => return sim.finish(sim.refOf(r.uintLessThan(usize, sim.held.items.len))),
+                    .finish => {
+                        if (!sim.hosted) return sim.finish(sim.refOf(r.uintLessThan(usize, sim.held.items.len)));
+                        var shells: std.ArrayList(usize) = .empty;
+                        for (sim.held.items, 0..) |h, i| if (h.shell) try shells.append(sim.scratch.allocator(), i);
+                        if (shells.items.len == 0) return false;
+                        return sim.finish(sim.refOf(sim.choose(usize, shells.items)));
+                    },
                     .fail => return sim.pickFail(sim.heldUnfailed() orelse r.uintLessThan(usize, sim.held.items.len)),
                     .progress => {
-                        const index = sim.choose(usize, try sim.flying());
+                        const index = sim.choose(usize, try sim.flyingAnswered());
                         return sim.progress(sim.refOf(index), r.int(u32));
                     },
                     .cancel => {
@@ -2202,7 +2298,14 @@ pub fn Simulation(comptime M: type) type {
                         if (comptime !has_effects) return false;
                         sim.prunePassed();
                         if (sim.passed.items.len == 0) return false;
-                        const index = sim.passedUnreported() orelse r.uintLessThan(usize, sim.passed.items.len);
+                        const index = if (sim.hosted) at: {
+                            var now: std.ArrayList(usize) = .empty;
+                            for (sim.passed.items, 0..) |p, i| {
+                                if (sim.lateFits(p)) try now.append(sim.scratch.allocator(), i);
+                            }
+                            if (now.items.len == 0) return false;
+                            break :at sim.choose(usize, now.items);
+                        } else sim.passedUnreported() orelse r.uintLessThan(usize, sim.passed.items.len);
                         const late = sim.choose(Late, std.enums.values(Late));
                         return sim.lateReport(sim.passedRef(index), late, r.int(u64));
                     },
@@ -2223,6 +2326,50 @@ pub fn Simulation(comptime M: type) type {
                     kept += 1;
                 }
                 sim.passed.shrinkRetainingCapacity(kept);
+            }
+
+            /// Does a report for the passed step `p` reach the runtime now as one for a step its
+            /// call has left? Always where the simulator hands it over itself. Through a host,
+            /// where the call's outcome of that step was handled and the call waits at a later
+            /// one that no executor runs, an effect of the shell's or one that waits for its
+            /// turn: the host refuses a shell's report for a call whose effect an executor runs,
+            /// and drops one for a call that ended.
+            fn lateFits(sim: *const Simulator, p: *const Passed) bool {
+                if (comptime !has_effects) return false;
+                const s = sim.session orelse return true;
+                const now = sim.rt.request(p.id) orelse return false;
+                if (now.step <= p.step) return false;
+                const effect = now.waitsFor() orelse return false;
+                return !sim.rt.awaits(p.id) or s.shells[@backingInt(effect)];
+            }
+
+            /// The place in `passed` of the first step a report can be late for now (`lateFits`).
+            fn lateNow(sim: *const Simulator) ?usize {
+                if (comptime !has_effects) return null;
+                for (sim.passed.items, 0..) |p, i| if (sim.lateFits(p)) return i;
+                return null;
+            }
+
+            /// Does the simulator answer the held effect `h` itself, with its result, its
+            /// progress and what is late for it? It plays the executor of every effect on one
+            /// thread, and the shell for those of a session through a host that are the shell's.
+            fn answers(sim: *const Simulator, h: *const Held) bool {
+                return !sim.hosted or h.shell;
+            }
+
+            fn answersAny(sim: *const Simulator) bool {
+                for (sim.held.items) |h| if (sim.answers(h)) return true;
+                return false;
+            }
+
+            /// The places in `held` of the effects the simulator answers itself whose calls are
+            /// in flight (`flying`).
+            fn flyingAnswered(sim: *Simulator) Allocator.Error![]const usize {
+                const flies = try sim.flying();
+                if (!sim.hosted) return flies;
+                var out: std.ArrayList(usize) = .empty;
+                for (flies) |i| if (sim.held.items[i].shell) try out.append(sim.scratch.allocator(), i);
+                return out.items;
             }
 
             /// In an exploration, the place in `passed` of a step whose effect no report for a
@@ -2448,11 +2595,12 @@ pub fn Simulation(comptime M: type) type {
                 };
             }
 
-            /// In a hosted session, or its replay: the runtime received `input`. The tasks run
-            /// once more are kept until the marks are held against the runtime.
-            fn hear(sim: *Simulator, input: Rt.Input) void {
+            /// In a hosted session, or its replay: the runtime received `input` while it shows
+            /// `last`, what the last shown event showed. The tasks run once more are kept until
+            /// the marks are held against the runtime.
+            fn hear(sim: *Simulator, input: Rt.Input, last: ?*const Shown) void {
                 const ran = sim.told.once_more;
-                sim.told = .of(input);
+                sim.told = .of(input, last);
                 sim.told.once_more = ran;
                 switch (sim.told.message) {
                     .resolve => |r| sim.mayEnd(r.id, r.cancelled),
@@ -2935,9 +3083,16 @@ pub fn Simulation(comptime M: type) type {
                 if (comptime !has_operations) return false;
                 const a = sim.scratch.allocator();
                 const index = sim.heldIndex(ref) orelse return false;
+                if (!sim.answers(sim.held.items[index])) return false;
                 try sim.begin(.{ .finish = ref });
                 const h = sim.held.orderedRemove(index);
                 defer sim.freeHeld(h);
+                // In a hosted session it is the shell that runs the effect and reports its outcome.
+                if (sim.session) |s| {
+                    const key: Key = .{ .id = h.request.call.id, .step = h.request.step };
+                    try s.runAsShell(h.request, s.stopped.contains(key));
+                    return true;
+                }
                 const outcome = try sim.execute(h);
                 const call = &h.request.call;
                 const effect = h.request.waitsFor().?;
@@ -2965,9 +3120,11 @@ pub fn Simulation(comptime M: type) type {
                 try sim.askLeft(h, err, seed);
                 const call = &h.request.call;
                 const effect = h.request.waitsFor().?;
+                if (sim.hosted) sim.reach(.{ .asked = effect });
                 sim.effectEnded(effect, .{ .failure = err });
                 const what = try a.print("fail {t} {t} #{d} with {t}", .{ call.op, effect, call.id, err.name });
-                // In a hosted session its executor returns the failure in place of running it.
+                // In a hosted session its executor returns the failure in place of running it,
+                // or the session reports it as the shell.
                 if (sim.session) |s| {
                     const decided: HistoryEntry = .{ .fail = .{
                         .id = call.id,
@@ -2975,6 +3132,11 @@ pub fn Simulation(comptime M: type) type {
                         .@"error" = error_name,
                         .seed = seed,
                     } };
+                    if (h.shell) {
+                        try s.record(decided);
+                        try s.report(h.request, .{ .failure = err }, what);
+                        return true;
+                    }
                     try s.decide(h.request, err, decided);
                     try s.logLine(what);
                     return true;
@@ -3008,6 +3170,11 @@ pub fn Simulation(comptime M: type) type {
                 };
                 try sim.begin(.{ .progress = .{ .ref = ref, .seed = seed } });
                 const what = try a.print("progress #{d}", .{call.id});
+                // In a hosted session the shell reports the progress of its effect.
+                if (sim.session) |s| {
+                    const input: Rt.Input = .{ .progress = .{ .id = call.id, .step = held.step, .data = data } };
+                    return s.queue(input, .{ .expect = .any, .what = what });
+                }
                 try sim.did(what, sim.rt.progress(call.id, held.step, data), true);
                 return true;
             }
@@ -3037,12 +3204,23 @@ pub fn Simulation(comptime M: type) type {
                 };
                 try sim.begin(.{ .late = .{ .ref = ref, .late = late, .seed = seed } });
                 const failure: Outcome = .{ .failure = .{ .name = .Internal, .cause = "simulated late" } };
+                const what = try a.print("late {t} of {t} {t} #{d} step {d}", .{ late, p.op, p.effect, p.id, p.step });
+                // In a hosted session the shell reports it, and the host hands the shell no event
+                // of a report refused as stale: the session holds it, and counts its point, where
+                // the runtime tells its recorder what the message led to (`ledHosted`).
+                if (sim.session) |s| {
+                    const input: Rt.Input = switch (late) {
+                        .outcome => .{ .resolve = .{ .id = p.id, .step = p.step, .outcome = p.outcome } },
+                        .failure => .{ .resolve = .{ .id = p.id, .step = p.step, .outcome = failure } },
+                        .progress => .{ .progress = .{ .id = p.id, .step = p.step, .data = data.? } },
+                    };
+                    return s.queue(input, .{ .expect = .any, .what = what });
+                }
                 const ev = try sim.drive(switch (late) {
                     .outcome => sim.rt.resolve(p.id, p.step, p.outcome),
                     .failure => sim.rt.resolve(p.id, p.step, failure),
                     .progress => sim.rt.progress(p.id, p.step, data.?),
                 });
-                const what = try a.print("late {t} of {t} {t} #{d} step {d}", .{ late, p.op, p.effect, p.id, p.step });
                 const refused = ev == .rejected and ev.rejected.reason == .stale;
                 try sim.did(what, ev, false);
                 if (!refused) return sim.violate("a report for a step its call had left was not refused as stale", .{});
@@ -3075,19 +3253,29 @@ pub fn Simulation(comptime M: type) type {
                     const cause = try a.print("{t} was cancelled", .{h.request.call.op});
                     const failure: OpError = .{ .name = .Cancelled, .cause = cause };
                     try sim.askLeft(h, failure, seed);
+                    sim.reach(.{ .asked = h.request.waitsFor().? });
                     sim.effectEnded(h.request.waitsFor().?, .{ .failure = failure });
                     const step = h.request.step;
-                    try s.decide(h.request, failure, .{ .cancel = .{ .id = id, .step = step, .seed = seed } });
+                    const gave_up: HistoryEntry = .{ .cancel = .{ .id = id, .step = step, .seed = seed } };
                     const what = try a.print("cancel #{d}", .{id});
+                    const asks: Sent = .{
+                        .expect = .taken,
+                        .says = "cancelling a cancellable request in flight was rejected",
+                        .what = what,
+                    };
+                    // The shell is asked to cancel, and reports that its effect gave up.
+                    if (h.shell) {
+                        try s.record(gave_up);
+                        if (!quitting) _ = try s.queue(.{ .cancel = id }, asks);
+                        try s.report(h.request, .{ .failure = failure }, try a.print("give up #{d}", .{id}));
+                        return true;
+                    }
+                    try s.decide(h.request, failure, gave_up);
                     if (quitting) {
                         try s.logLine(what);
                         return true;
                     }
-                    return s.queue(.{ .cancel = id }, .{
-                        .expect = .taken,
-                        .says = "cancelling a cancellable request in flight was rejected",
-                        .what = what,
-                    });
+                    return s.queue(.{ .cancel = id }, asks);
                 }
                 const marked = if (quitting) sim.rt.refresh() else sim.rt.cancel(id);
                 const reason = try whyRejected(a, marked);
@@ -3185,18 +3373,51 @@ pub fn Simulation(comptime M: type) type {
                 try sim.marked.append(sim.gpa, .{ .task = which, .id = id, .window = window });
             }
 
-            /// In a hosted session, or its replay: the message `told` names led to `ev`. A start of a
-            /// task that runs once more is never refused as `already_running`, as where the simulator
-            /// sends it (`startedWhileRunning`). The host drops such a refusal: the session holds it
-            /// where the runtime tells its recorder what the message led to, and reads no runtime.
-            fn refusedHosted(sim: *Simulator, ev: Event) Err!void {
-                if (comptime !has_any_tasks) return;
-                const which = switch (sim.told.message) {
-                    .start => |t| t.task,
-                    else => return,
+            /// In a hosted session, or its replay: the message `told` names led to `ev`, and
+            /// `started` are the calls that asked for an effect in it. It reads no runtime. What
+            /// the message reached is counted here, as where the simulator sends it: an action
+            /// taken in a view that offered it, a task started, a notification taken, and a
+            /// report for a step its call had left, refused as stale. A host hands the shell no
+            /// event of such a report, nor of a task that can't start now, so what holds for them
+            /// is held here: a start of a task that runs once more is never refused as
+            /// `already_running` (`startedWhileRunning`), and the runtime takes one outcome of a
+            /// step and no second.
+            fn ledHosted(sim: *Simulator, ev: Event, started: []const *const Request) Err!void {
+                if (comptime has_effects) for (started) |asks| {
+                    try sim.asked.put(sim.gpa, .{ .id = asks.call.id, .step = asks.step }, asks.waitsFor().?);
                 };
-                if (runsOnceMore(which) and ev == .rejected and ev.rejected.reason == .already_running)
-                    return sim.violate("{t} runs once more, but a start of it was refused as running", .{which});
+                const taken = ev != .rejected;
+                const stale = ev == .rejected and ev.rejected.reason == .stale;
+                switch (sim.told.message) {
+                    .send => |sent| if (taken) if (sent) |point| sim.reach(point),
+                    .notify => |kind| if (taken) sim.reach(.{ .notification = kind }),
+                    .start => |t| {
+                        if (comptime !has_any_tasks) unreachable;
+                        if (taken) sim.reach(.{ .task = t.task });
+                        if (runsOnceMore(t.task) and !taken and ev.rejected.reason == .already_running)
+                            return sim.violate("{t} runs once more, but a start of it was refused as running", .{
+                                t.task,
+                            });
+                    },
+                    .resolve => |r| {
+                        if (comptime !has_effects) unreachable;
+                        const key: Key = .{ .id = r.id, .step = r.step };
+                        if (stale) return sim.reachedLate(key);
+                        if (!taken) return;
+                        if ((try sim.resolved.getOrPut(sim.gpa, key)).found_existing) return sim.violate(
+                            "the runtime took a second outcome of step {d} of #{d}, which its call had left",
+                            .{ r.step, r.id },
+                        );
+                    },
+                    .progress => |key| if (stale) sim.reachedLate(key),
+                    .cancel, .other => {},
+                }
+            }
+
+            /// A report for the step `key`, which its call had left, was refused as stale.
+            fn reachedLate(sim: *Simulator, key: Key) void {
+                if (comptime !has_effects) unreachable;
+                if (sim.asked.get(key)) |effect| sim.reach(.{ .stale = effect });
             }
 
             /// In a hosted session, or its replay: the message `told` names showed `ev`, the last
@@ -4138,9 +4359,10 @@ pub fn Simulation(comptime M: type) type {
             }
 
             fn writeOptions(w: *std.Io.Writer, options: Options) std.Io.Writer.Error!void {
-                try w.print(".{{ .keepsInFlightchance = {d}, .swarm = .{{ .full = {d} }} }}", .{
+                try w.print(".{{ .keepsInFlightchance = {d}, .swarm = .{{ .full = {d} }}, .shell_chance = {d} }}", .{
                     options.keepsInFlightchance,
                     options.swarm.full,
+                    options.shell_chance,
                 });
             }
 
@@ -4163,6 +4385,13 @@ pub fn Simulation(comptime M: type) type {
             fn history(n: *const Named, w: *std.Io.Writer) std.Io.Writer.Error!void {
                 const s = n.hosted orelse return w.writeAll("  it has not begun\n");
                 if (n.sim) |sim| try w.print("  its features: {f}\n", .{sim.features});
+                try w.writeAll("  the effects it answers as the shell:");
+                var none = true;
+                for (s.shells, 0..) |shell, i| if (shell) {
+                    none = false;
+                    try w.print(" {t}", .{@as(M.Effect, @fromBackingInt(@intCast(i)))});
+                };
+                try w.writeAll(if (none) " none\n" else "\n");
                 const locked = s.scheduled != null or for (0..2000) |_| {
                     if (s.mutex.tryLock()) break true;
                     std.Thread.yield() catch {};
@@ -5195,8 +5424,6 @@ pub fn Simulation(comptime M: type) type {
             then: ?u64 = null,
             /// Is told the place as the session comes to it.
             place: ?*SpikePlace = null,
-            /// Is told the points the session reaches.
-            points: ?*SpikePoints = null,
             /// What draws from a generator of the seed and the number of the choice, anew at
             /// each choice, so that a choice left out leaves the others their generators.
             apart: enum { nothing, choices, choices_and_scheduler } = .nothing,
@@ -5220,18 +5447,15 @@ pub fn Simulation(comptime M: type) type {
             now: i96 = 0,
         };
 
-        /// The spike's: for each point of `points`, whether the runtime's probe told of it, and
-        /// whether the simulator counted it as reached, what the probe told among it.
-        pub const SpikePoints = struct {
-            probe: [layout.len]bool = @splat(false),
-            told: [layout.len]bool = @splat(false),
-        };
-
         /// A random session through a host (`simulateHosted`): the host runs the runtime on its
-        /// core thread, and the world's `execute` as the executor of every effect, on its
-        /// threads. The session chooses its messages on the core thread, in the event callback,
-        /// with the simulator, and queues them; it keeps the history, and holds its lock around
-        /// every hook of the world. On a scheduler (`simulateScheduled`) it gives the scheduler a
+        /// core thread, and the world's `execute` as the executor of an effect, on its
+        /// threads, but for the effects the session plays the shell for (`shells`): those the
+        /// host hands the session, which runs the world's `execute` for each on the core thread
+        /// and reports its outcome, its progress, and now and then a report for a step its call
+        /// has left, as a shell does. The session chooses its messages on the core thread, in
+        /// the event callback, with the simulator, and queues them; it keeps the history, holds
+        /// its lock around every hook of the world, and counts the points it reaches (`PointSet`).
+        /// On a scheduler (`simulateScheduled`) it gives the scheduler a
         /// turn at every event it is handed, and its world one around every hook (`Turned`): the
         /// core thread takes its locks free and signals where no task waits, which never reaches
         /// the `Io`, so without the turns it handles message after message while the executors
@@ -5267,8 +5491,17 @@ pub fn Simulation(comptime M: type) type {
             quit_sent: bool = false,
             /// The failures it decided for effects no executor ran yet.
             decided: std.AutoHashMapUnmanaged(Key, OpError) = .empty,
-            /// The effects whose executor returned.
+            /// The effects whose executor returned, and those the session answered as the shell.
             ran: std.AutoHashMapUnmanaged(Key, void) = .empty,
+            /// For each effect, whether the session plays the shell for it: the host has no
+            /// executor of it, hands it to the session (`onEffect`), and the session answers it
+            /// with the world's `execute`, at once or when it chooses. Drawn from the seed.
+            shells: [effect_count]bool = @splat(false),
+            /// The effects the host handed the session as the shell. Only the core thread
+            /// reads it, and `stopped`.
+            handed: std.AutoHashMapUnmanaged(Key, void) = .empty,
+            /// The effects of the shell's the host told the session to stop.
+            stopped: std.AutoHashMapUnmanaged(Key, void) = .empty,
             /// The session ended: at `finished`, at a violation, or where nothing comes.
             over: bool = false,
             problem: ?[]const u8 = null,
@@ -5303,6 +5536,8 @@ pub fn Simulation(comptime M: type) type {
                 s.own.deinit(gpa);
                 s.decided.deinit(gpa);
                 s.ran.deinit(gpa);
+                s.handed.deinit(gpa);
+                s.stopped.deinit(gpa);
                 s.last_arena.deinit();
                 s.arena.deinit();
             }
@@ -5324,6 +5559,11 @@ pub fn Simulation(comptime M: type) type {
             fn logLine(s: *Session, what: []const u8) Allocator.Error!void {
                 const a = s.sim.record.allocator();
                 try s.sim.log.append(a, try a.dupe(u8, what));
+            }
+
+            /// The points the session reached. Read once no task of the session runs.
+            fn points(s: *const Session) PointSet {
+                return s.sim.reached;
             }
 
             /// The session ends; with `problem`, at a violation.
@@ -5349,6 +5589,8 @@ pub fn Simulation(comptime M: type) type {
                     .start_task => |t| host.startTask(t.window, t.task),
                     .post => |p| host.post(p.run, p.notification),
                     .post_task => |p| host.postTask(p.run, p.task),
+                    .resolve => |o| if (comptime has_effects) host.resolve(o.id, o.step, o.outcome) else unreachable,
+                    .progress => |p| if (comptime has_effects) host.progress(p.id, p.step, p.data) else unreachable,
                     else => unreachable,
                 };
                 try s.logLine(sent.what);
@@ -5385,6 +5627,114 @@ pub fn Simulation(comptime M: type) type {
                 const key: Key = .{ .id = request.call.id, .step = request.step };
                 try s.decided.put(s.sim.gpa, key, typed.clone(s.arena.allocator(), failure));
                 try s.record(entry);
+            }
+
+            // ---- the shell's effects, on the core thread ----
+
+            /// The host hands the session an effect of the shell's, before the event of the
+            /// message that asked for it. The session answers it at once, or keeps it in flight
+            /// as the simulator keeps one on one thread, and answers it when it chooses to.
+            fn onEffect(ctx: ?*anyopaque, request: *const Request) void {
+                const s: *Session = @ptrCast(@alignCast(ctx.?));
+                s.lock();
+                s.holding = true;
+                defer {
+                    s.holding = false;
+                    s.unlock();
+                }
+                if (s.over) return;
+                s.handedEffect(request) catch |e| switch (e) {
+                    error.Violation => s.stop(s.sim.problem),
+                    error.OutOfMemory => s.stop("the simulator ran out of memory"),
+                };
+            }
+
+            fn handedEffect(s: *Session, request: *const Request) Err!void {
+                if (comptime !has_effects) unreachable;
+                const sim = s.sim;
+                const key: Key = .{ .id = request.call.id, .step = request.step };
+                // A step of a call is handed out once.
+                std.debug.assert(!s.handed.contains(key) and !s.ran.contains(key));
+                try s.handed.put(sim.gpa, key, {});
+                if (sim.features.hold and sim.random().float(f64) < sim.options.keepsInFlightchance) return;
+                // Told to stop as it is handed out, as the host tells it right after.
+                try s.runAsShell(request, request.stopping or sim.rt.isCancelling(request.call.id));
+            }
+
+            /// The host tells the session to stop an effect of the shell's: the session lets
+            /// it run to its end, and hands the world's `execute` that it was told.
+            fn onEffectStop(ctx: ?*anyopaque, id: u64, step: u32) void {
+                const s: *Session = @ptrCast(@alignCast(ctx.?));
+                s.stopped.put(s.sim.gpa, .{ .id = id, .step = step }, {}) catch {
+                    s.lock();
+                    defer s.unlock();
+                    s.stop("the simulator ran out of memory");
+                };
+            }
+
+            /// The session runs the effect `request` waits for as the shell: the world's
+            /// `execute`, as an executor of the host's runs it, and its outcome reported to
+            /// the host. The core thread holds the lock.
+            fn runAsShell(s: *Session, request: *const Request, told: bool) Err!void {
+                if (comptime !has_effects) unreachable;
+                const sim = s.sim;
+                const a = sim.scratch.allocator();
+                const id = request.call.id;
+                const effect = request.waitsFor().?;
+                const outcome = executeHosted(sim.world, a, id, request.step, request.effect.?, request.subject, told);
+                try s.record(.{ .execute = .{
+                    .id = id,
+                    .step = request.step,
+                    .effect = request.effect.?,
+                    .subject = request.subject,
+                    .told_to_stop = told,
+                    .outcome = outcome,
+                } });
+                sim.reach(.{ .asked = effect });
+                sim.effectEnded(effect, outcome);
+                const what = switch (outcome) {
+                    .result => try a.print("finish {t} {t} #{d}, as the shell", .{ request.call.op, effect, id }),
+                    .failure => |e| try a.print("finish {t} {t} #{d} with {t}, as the shell", .{
+                        request.call.op,
+                        effect,
+                        id,
+                        e.name,
+                    }),
+                };
+                try s.report(request, outcome, what);
+            }
+
+            /// The session reports `outcome` of the effect `request` waits for to the host, as
+            /// the shell: the effect is answered, and its step is one a report can be late for
+            /// once its call has left it.
+            fn report(s: *Session, request: *const Request, outcome: Outcome, what: []const u8) Err!void {
+                if (comptime !has_effects) unreachable;
+                const key: Key = .{ .id = request.call.id, .step = request.step };
+                try s.ran.put(s.sim.gpa, key, {});
+                try s.sim.pass(request, outcome);
+                _ = try s.queue(.{ .resolve = .{ .id = key.id, .step = key.step, .outcome = outcome } }, .{
+                    .expect = .any,
+                    .what = what,
+                });
+            }
+
+            /// Answers every effect of the shell's the session keeps in flight, as the simulator
+            /// lets every effect finish as a session on one thread ends: nothing else ends
+            /// their calls. True if it answered one.
+            fn answerHeld(s: *Session) Err!bool {
+                if (comptime !has_effects) return false;
+                const sim = s.sim;
+                var any = false;
+                var index: usize = 0;
+                while (index < sim.held.items.len) {
+                    if (!sim.held.items[index].shell) {
+                        index += 1;
+                        continue;
+                    }
+                    any = true;
+                    _ = try sim.finish(sim.refOf(index));
+                }
+                return any;
             }
 
             // ---- on the core thread ----
@@ -5475,7 +5825,8 @@ pub fn Simulation(comptime M: type) type {
             }
 
             /// Holds a copy of each effect in flight that no executor ran and the session
-            /// decided nothing for: those it may fail, or give up for a cancel.
+            /// decided nothing for: those it may fail, or give up for a cancel. Those it plays
+            /// the shell for, and has not answered, are among them (`Held.shell`).
             fn holdPending(s: *Session) Err!void {
                 if (comptime !has_operations) return;
                 const sim = s.sim;
@@ -5486,7 +5837,11 @@ pub fn Simulation(comptime M: type) type {
                     if (r.effect == null or !sim.rt.awaits(r.call.id)) continue;
                     const key: Key = .{ .id = r.call.id, .step = r.step };
                     if (s.ran.contains(key) or s.decided.contains(key)) continue;
+                    // The shell answers what it was handed, and nothing before.
+                    const shell = s.shells[@backingInt(r.waitsFor().?)];
+                    if (shell and !s.handed.contains(key)) continue;
                     const h = try sim.hold(r);
+                    h.shell = shell;
                     sim.held.append(sim.gpa, h) catch |e| {
                         sim.freeHeld(h);
                         return e;
@@ -5555,6 +5910,7 @@ pub fn Simulation(comptime M: type) type {
             /// Where no action quits, it ends once the runtime holds no call.
             fn budgetSent(s: *Session) Err!void {
                 const sim = s.sim;
+                _ = try s.answerHeld();
                 if (s.quit_sent or sim.rt.quitting()) return;
                 if (s.quitAction()) |action| return s.sendQuit(action);
                 if (sim.rt.calls(sim.scratch.allocator()).len == 0) s.finish();
@@ -5564,6 +5920,7 @@ pub fn Simulation(comptime M: type) type {
             /// with none, nothing comes, and the session quits, or ends where no action quits.
             fn idle(s: *Session) Err!void {
                 const sim = s.sim;
+                if (try s.answerHeld()) return;
                 if (sim.rt.quitting() or sim.rt.calls(sim.scratch.allocator()).len != 0) return;
                 if (!s.quit_sent) if (s.quitAction()) |action| return s.sendQuit(action);
                 s.finish();
@@ -5614,18 +5971,19 @@ pub fn Simulation(comptime M: type) type {
                 if (!holding) s.lock();
                 defer if (!holding) s.unlock();
                 if (s.over) return;
-                s.sim.hear(input);
+                s.sim.hear(input, s.last);
                 s.record(.{ .message = .{ .input = input } }) catch s.stop("the simulator ran out of memory");
             }
 
-            /// The runtime's recorder: what the message led to, a refusal the host drops among it.
+            /// The runtime's recorder: what the message led to, a refusal the host drops among
+            /// it. The session counts what the message reached (`Simulator.ledHosted`).
             fn led(ptr: *anyopaque, what: Rt.Led) void {
                 const s: *Session = @ptrCast(@alignCast(ptr));
                 const holding = s.holding;
                 if (!holding) s.lock();
                 defer if (!holding) s.unlock();
                 if (s.over) return;
-                s.sim.refusedHosted(what.event) catch |e| switch (e) {
+                s.sim.ledHosted(what.event, what.started) catch |e| switch (e) {
                     error.Violation => s.stop(s.sim.problem),
                     error.OutOfMemory => s.stop("the simulator ran out of memory"),
                 };
@@ -5663,6 +6021,12 @@ pub fn Simulation(comptime M: type) type {
                     .told_to_stop = told,
                     .outcome = outcome,
                 } });
+                // An effect asked for, and how it ended, are counted where its executor ran it.
+                s.sim.reached.put(.{ .asked = job.effect });
+                s.sim.reached.put(switch (outcome) {
+                    .result => .{ .result = job.effect },
+                    .failure => .{ .failed = job.effect },
+                });
                 return outcome;
             }
 
@@ -5726,8 +6090,13 @@ pub fn Simulation(comptime M: type) type {
         }
 
         /// A random session through a host: a fresh core of `maker` (see `simulate`), and a
-        /// `Host` on `io` whose executor of every effect is the world's `execute`, on the host's
-        /// threads; the runs of the sources are the shell's. It chooses `budget` messages as
+        /// `Host` on `io` whose executor of an effect is the world's `execute`, on the host's
+        /// threads; the runs of the sources are the shell's, and so is each effect by a coin of
+        /// the seed (`Options.shell_chance`): the host has no executor of it and hands it to the
+        /// session, which runs the world's `execute` for it on the core thread, at once or when
+        /// it chooses, and reports its outcome, its progress and, for a step its call has left
+        /// for another of the shell's, what is late, as the simulator does on one thread. It
+        /// chooses `budget` messages as
         /// `simulate` does, among the actions of the last shown event, and `quit` once in
         /// `quit_weight` sends of an action where the view offers it, on the core thread in the
         /// event callback, where it reads the runtime and the app core, and queues each with the
@@ -5742,8 +6111,29 @@ pub fn Simulation(comptime M: type) type {
         /// `replayHosted` replays to it. On an `Io` of real threads the same seed may take another
         /// course; `simulateScheduled` runs the session on one where it takes the same.
         pub fn simulateHosted(gpa: Allocator, io: std.Io, maker: anytype, seed: u64, budget: usize) !?HostedViolation {
+            var reached: PointSet = .{};
+            return simulateHostedCounting(gpa, io, maker, seed, budget, &reached);
+        }
+
+        /// `simulateHosted`, and the points the session reached are added to `reached`: a view
+        /// shown, a form valid and a reason an action is withheld for, as each event shows
+        /// them; what the runtime's probe tells; an action, a task started, a notification and
+        /// a report refused as late, where the runtime tells its recorder what the message led
+        /// to; an effect asked for and how it ended, where its executor or the session as the
+        /// shell runs it, or where the session decides its failure; and a change from outside
+        /// that notified nothing, where the world made it. `replayHostedCounting` counts the
+        /// same of the session's history.
+        pub fn simulateHostedCounting(
+            gpa: Allocator,
+            io: std.Io,
+            maker: anytype,
+            seed: u64,
+            budget: usize,
+            reached: *PointSet,
+        ) !?HostedViolation {
             var locked: Locked = .{ .parent = gpa, .io = io };
             const went = try sessionOn(gpa, locked.allocator(), io, null, null, maker, seed, budget, .{}, .{});
+            reached.add(&went.reached);
             return went.violation(seed);
         }
 
@@ -5769,6 +6159,8 @@ pub fn Simulation(comptime M: type) type {
             problem: ?[]const u8,
             /// The whole history of the session, also of one that kept every invariant.
             history: []const HistoryEntry,
+            /// The points the session reached (`simulateHostedCounting`).
+            reached: PointSet,
             /// How many tasks the scheduler started: the session's own, the host's core thread and
             /// one for each effect an executor was started for.
             tasks: u32,
@@ -5792,14 +6184,14 @@ pub fn Simulation(comptime M: type) type {
             }
 
             /// Did the two sessions take the same course? The same history, entry by entry, with
-            /// the same end, and the same tasks in the same order.
+            /// the same end, the same points, and the same tasks in the same order.
             pub fn eql(a: *const Course, b: *const Course) bool {
                 const same_end = if (a.problem) |problem|
                     b.problem != null and std.mem.eql(u8, problem, b.problem.?)
                 else
                     b.problem == null;
                 return same_end and a.tasks == b.tasks and a.switches == b.switches and a.order == b.order and
-                    typed.eql(a.history, b.history);
+                    a.reached.eql(&b.reached) and typed.eql(a.history, b.history);
             }
         };
 
@@ -5891,6 +6283,7 @@ pub fn Simulation(comptime M: type) type {
                     .seed = seed,
                     .problem = problem,
                     .history = kept,
+                    .reached = if (reached.session) |session| session.points() else .{},
                     .tasks = scheduled.started,
                     .switches = scheduled.switches,
                     .order = scheduled.course,
@@ -5903,6 +6296,7 @@ pub fn Simulation(comptime M: type) type {
                 .seed = seed,
                 .problem = went.problem,
                 .history = went.history,
+                .reached = went.reached,
                 .tasks = scheduled.started,
                 .switches = scheduled.switches,
                 .order = scheduled.course,
@@ -5910,11 +6304,13 @@ pub fn Simulation(comptime M: type) type {
         }
 
         /// What a session through a host left, in `arena`: the invariant that did not hold, if
-        /// one, and its history, which is empty where it kept them all on real threads.
+        /// one, its history, which is empty where it kept them all on real threads, and the
+        /// points it reached.
         const Went = struct {
             arena: ArenaAllocator,
             problem: ?[]const u8,
             history: []const HistoryEntry,
+            reached: PointSet,
 
             fn of(gpa: Allocator, session: *const Session) Allocator.Error!Went {
                 var arena: ArenaAllocator = .init(gpa);
@@ -5923,7 +6319,7 @@ pub fn Simulation(comptime M: type) type {
                 const problem = if (session.problem) |problem| try a.dupe(u8, problem) else null;
                 const whole = problem != null or session.scheduled != null;
                 const history: []const HistoryEntry = if (whole) typed.clone(a, session.history.items) else &.{};
-                return .{ .arena = arena, .problem = problem, .history = history };
+                return .{ .arena = arena, .problem = problem, .history = history, .reached = session.points() };
             }
 
             fn violation(w: Went, seed: u64) ?HostedViolation {
@@ -5963,9 +6359,12 @@ pub fn Simulation(comptime M: type) type {
             };
             var sim: Simulator = .init(a, core.runtime, world, seed, options);
             defer sim.deinit();
-            sim.spike_points = spike.points;
             var session: Session = .init(&sim, io, budget);
             defer session.deinit();
+            // Which effects are the shell's is drawn from a generator of its own, so the
+            // session's other choices are those of a session whose executors run every effect.
+            var whose: std.Random.DefaultPrng = .init(seed ^ 0x5348_454c_4c00_0000);
+            for (&session.shells) |*shell| shell.* = whose.random().float(f64) < options.shell_chance;
             session.spike = spike;
             defer if (spike.chosen) |chosen| {
                 chosen.* = session.sent;
@@ -6002,15 +6401,23 @@ pub fn Simulation(comptime M: type) type {
                 return Went.of(gpa, &session);
             };
 
+            // An effect the session plays the shell for has no executor: the host hands it over.
             var routes: [effect_count]Host.Route = undefined;
-            for (&routes, 0..) |*route, i| route.* = .{
-                .effect = @fromBackingInt(@intCast(i)),
-                .executor = .{ .ptr = &session, .vtable = &Session.executor_vtable },
-            };
+            var routed: usize = 0;
+            for (session.shells, 0..) |shell, i| {
+                if (shell) continue;
+                routes[routed] = .{
+                    .effect = @fromBackingInt(@intCast(i)),
+                    .executor = .{ .ptr = &session, .vtable = &Session.executor_vtable },
+                };
+                routed += 1;
+            }
             const host = try Host.create(a, io, core.runtime, .{
-                .routes = &routes,
+                .routes = routes[0..routed],
                 .ctx = &session,
                 .onEvent = Session.onEvent,
+                .onEffect = Session.onEffect,
+                .onEffectStop = Session.onEffectStop,
                 .onRun = Session.onRun,
             });
             session.host = host;
@@ -6122,25 +6529,42 @@ pub fn Simulation(comptime M: type) type {
         /// invariants checked where it checked them. The violation, if one holds, with the
         /// history up to it: a violation's history replays to the same violation.
         pub fn replayHosted(gpa: Allocator, maker: anytype, history: []const HistoryEntry) !?HostedViolation {
-            return spikeReplay(gpa, maker, history, null, false);
+            var reached: PointSet = .{};
+            return replayHostedCounting(gpa, maker, history, &reached);
         }
 
-        /// The spike of ADR 0243: `replayHosted`, with the points the replay reaches noted in
-        /// `points_reached`. With `fits`, a history no session could have taken is a violation
-        /// where it shows: an `execute`, a failure or a give-up of an effect no call asked
-        /// for, and an outcome no executor made.
-        pub fn spikeReplay(
+        /// `replayHosted`, and the points the replay reached are added to `reached`: those the
+        /// session of the history counted (`simulateHostedCounting`), each where its entry is
+        /// replayed.
+        pub fn replayHostedCounting(
             gpa: Allocator,
             maker: anytype,
             history: []const HistoryEntry,
-            points_reached: ?*SpikePoints,
+            reached: *PointSet,
+        ) !?HostedViolation {
+            return replayOf(gpa, maker, history, reached, false);
+        }
+
+        /// The spike of ADR 0243: `replayHosted` where a history no session could have taken is
+        /// a violation where it shows: an `execute`, a failure or a give-up of an effect no call
+        /// asked for, and an outcome no executor made.
+        pub fn spikeReplay(gpa: Allocator, maker: anytype, history: []const HistoryEntry) !?HostedViolation {
+            var reached: PointSet = .{};
+            return replayOf(gpa, maker, history, &reached, true);
+        }
+
+        fn replayOf(
+            gpa: Allocator,
+            maker: anytype,
+            history: []const HistoryEntry,
+            reached: *PointSet,
             fits: bool,
         ) !?HostedViolation {
             const core = try maker.make(gpa);
             defer core.destroy();
             var sim: Simulator = .init(gpa, core.runtime, core.world, 0, .{});
             defer sim.deinit();
-            sim.spike_points = points_reached;
+            defer reached.add(&sim.reached);
             sim.hosted = true;
             sim.listen();
             var again: Replay = .{ .sim = &sim, .last_arena = .init(gpa), .spike_fits = fits };
@@ -6206,10 +6630,11 @@ pub fn Simulation(comptime M: type) type {
                                     o.id,
                                 });
                         }
-                        sim.hear(message.input);
+                        sim.hear(message.input, r.last);
                         const ev = apply(rt, message.input);
-                        try sim.refusedHosted(ev);
-                        for (rt.takeStarted()) |asks| {
+                        const started = rt.takeStarted();
+                        try sim.ledHosted(ev, started);
+                        for (started) |asks| {
                             const key: Key = .{ .id = asks.call.id, .step = asks.step };
                             if (r.spike_fits) try r.spike_asked.put(sim.gpa, key, {});
                         }
@@ -6243,6 +6668,9 @@ pub fn Simulation(comptime M: type) type {
                         const outcome = executeHosted(world, ran_in, x.id, x.step, x.effect, x.subject, x.told_to_stop);
                         const otherwise = "replayed, the effect at step {d} of #{d} ended otherwise";
                         if (!typed.eql(outcome, x.outcome)) return sim.violate(otherwise, .{ x.step, x.id });
+                        const effect = std.meta.activeTag(x.effect);
+                        sim.reach(.{ .asked = effect });
+                        sim.effectEnded(effect, outcome);
                     },
                     .fail => |x| {
                         const none = "replayed, no effect waits at step {d} of #{d} to fail";
@@ -6256,6 +6684,8 @@ pub fn Simulation(comptime M: type) type {
                                 x.id,
                             });
                         try leftOf(sim, request, failure, x.seed);
+                        sim.reach(.{ .asked = request.waitsFor().? });
+                        sim.effectEnded(request.waitsFor().?, .{ .failure = failure });
                     },
                     .cancel => |x| {
                         const request = waiting(sim, x.id, x.step) orelse
@@ -6265,12 +6695,16 @@ pub fn Simulation(comptime M: type) type {
                             });
                         try r.spikeEnds(x.id, x.step);
                         const cause = try a.print("{t} was cancelled", .{request.call.op});
-                        try leftOf(sim, request, .{ .name = .Cancelled, .cause = cause }, x.seed);
+                        const failure: OpError = .{ .name = .Cancelled, .cause = cause };
+                        try leftOf(sim, request, failure, x.seed);
+                        sim.reach(.{ .asked = request.waitsFor().? });
+                        sim.effectEnded(request.waitsFor().?, .{ .failure = failure });
                     },
                     .change => |seed| {
                         var prng: std.Random.DefaultPrng = .init(seed);
-                        _ = world.vtable.disturb(a, world.ptr, prng.random()) catch |e|
+                        const disturbed = world.vtable.disturb(a, world.ptr, prng.random()) catch |e|
                             return sim.hookFailed("disturb", e);
+                        if (disturbed == .changed) sim.reach(.changed);
                     },
                     .post => |p| {
                         const on = rt.runOf(p.run) orelse return sim.violate("replayed, the run #{d} is off", .{p.run});

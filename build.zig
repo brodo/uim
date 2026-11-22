@@ -32,7 +32,7 @@ pub fn build(b: *std.Build) void {
         "test/windows_spike_test.zig",            "test/windows_sim_test.zig",       "test/stopping_spike_test.zig",
         "test/once_more_ends_test.zig",           "test/reopen_with_spike_test.zig", "test/stacks_test.zig",
         "test/waiting_after_failure_test.zig",    "test/swarm_test.zig",             "test/scheduled_test.zig",
-        "test/hosted_exploration_spike_test.zig",
+        "test/hosted_exploration_spike_test.zig", "test/hosted_points_test.zig",
     }) |path| {
         const tests = b.addTest(.{
             .root_module = b.createModule(.{
@@ -60,7 +60,7 @@ pub fn build(b: *std.Build) void {
             .aarch64, .x86_64 => true,
             else => false,
         };
-        const swarm = ".{ .keepsInFlightchance = 0.4, .swarm = .{ .full = 3 } }";
+        const swarm = ".{ .keepsInFlightchance = 0.4, .swarm = .{ .full = 3 }, .shell_chance = 0.5 }";
         const Ends = struct { root: []const u8, kind: []const u8, scheduler: bool = false, names: []const []const u8 };
         for ([_]Ends{
             .{ .root = "test/ends_in_session.zig", .kind = "simulate", .names = &.{
