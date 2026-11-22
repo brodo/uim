@@ -95,6 +95,17 @@ app core is a deterministic function of the messages it receives: the simulator 
 run a seed again and replay its steps (§5.1), and a message log on it to bring a fresh core to
 the state of a recorded session (§5.2).
 
+**The runtime and the host assert what they need and what they leave**
+([ADR 0242](../../docs/adr/0242-the-core-asserts-what-must-hold-where-it-holds.md)). A function
+of theirs that changes state says so with `std.debug.assert`, from what it has at hand: that a
+call is handed no step at its first and the effect it waited for at each after, that a slot
+holds one call, that the id of a call, a window or a run is never 0 and never given twice, that
+a view opens over what its kind opens over and within the stack's bound, that the mailbox
+hands the core thread its messages in the order of their numbers. A build with safety checks
+(`Debug`, `ReleaseSafe`) ends the process where one fails. What comes from outside is not
+asserted: a message of a shell, an outcome of an executor and what a runner posts are refused
+with `rejected` or dropped as a race (§6.4), and a machine that is wrong does not compile.
+
 ## 2. The message cycle
 
 1. The shell sends a user action: `send(window, action, payload)`, to the window it acts in, or

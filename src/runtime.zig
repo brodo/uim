@@ -85,6 +85,7 @@ const m = @import("machine.zig");
 const typed = @import("typed.zig");
 const check = @import("check.zig");
 const must = @import("must.zig").must;
+const assert = std.debug.assert;
 
 /// A message that takes more steps than this through routes, operations and
 /// error routes without showing a view fails the machine.
@@ -1114,7 +1115,13 @@ pub fn Runtime(comptime M: type) type {
                         switch (made.request.call.op) {
                             inline else => |op| {
                                 const of_op: ?M.Last(op) = if (last) |l| lastOf(op, l) else null;
-                                const next: M.Next(op) = self(p).step(a, op, stepCallOf(op, made), of_op);
+                                const call = stepCallOf(op, made);
+                                // The first step is handed no step and no effect, each step after the
+                                // one that ended.
+                                assert((call.step == null) == (last == null));
+                                assert((call.effect == null) == (last == null));
+                                assert(call.stopping == made.stopping);
+                                const next: M.Next(op) = self(p).step(a, op, call, of_op);
                                 return askedOf(op, next);
                             },
                         }
@@ -1351,6 +1358,9 @@ pub fn Runtime(comptime M: type) type {
         /// Makes what a call of `box` keeps, `.{}`, in the call's arena; an
         /// operation without `keeps` has none.
         fn makeKept(box: *Box) void {
+            // Made once, before the first step: what `step` reads there is `.{}`.
+            assert(box.kept == null);
+            assert(box.request.step == 0 and box.request.effect == null);
             switch (box.request.call.op) {
                 inline else => |op| {
                     const K = M.KeptOf(op);
@@ -1927,6 +1937,10 @@ pub fn Runtime(comptime M: type) type {
         pub fn start(rt: *Self) Event {
             rt.heard(.start);
             if (rt.status != .new) return rt.after(reject(.start, .already_started, "the session has already started"));
+            // Before the start nothing opened, no call was made and no run turned on.
+            assert(rt.opened.items.len == 0 and rt.next_window == main_window);
+            assert(rt.next_id == 1 and rt.next_run == 1 and rt.next_asked == 1);
+            assert(rt.app_slot.pending == null and rt.background.count() == 0 and rt.draining.count() == 0);
             rt.status = .running;
             rt.begin();
             return rt.after(rt.guard(rt.resolveTarget(null, tables.start, null, .none, .{}, null, null, null)));
@@ -2321,6 +2335,9 @@ pub fn Runtime(comptime M: type) type {
                 if (box.run.id == on.id) break i;
             } else unreachable;
             const box = rt.runs.orderedRemove(at);
+            // A run is on while the session runs, and nowhere else.
+            assert(rt.status == .running);
+            assert(box.run.id == run and box.run.id < rt.next_run);
             must(rt.ended_runs.append(rt.gpa, box));
             const checked: ?OpError = if (err) |e| rt.checkError(box.run.source, e) else null;
             rt.app.vtable.onSourceEnded(rt.app.ptr, rt.refOfRun(box.run), box.run.request, checked);
@@ -2370,7 +2387,8 @@ pub fn Runtime(comptime M: type) type {
             if (rt.wrongStep(message, request_id, step)) |ev| return ev;
             if (rt.findBox(request_id)) |box| {
                 const r = &box.request;
-                // At a step it reached, the call waits for an effect.
+                // At a step it reached, the call waits for an effect, which was handed out.
+                assert(r.step == step and box.turn == .begun and box.in_effect_turn != .waits);
                 const effect = r.waitsFor().?;
                 if (std.meta.activeTag(data) != effect) return reject(message, .wrong_payload, print(
                     rt.scratch.allocator(),
@@ -2410,12 +2428,16 @@ pub fn Runtime(comptime M: type) type {
                 if (rt.closingCall(box)) return reject(message, .not_cancellable, "its window is closing");
                 // A step that waits for the turn of its effect ends now, its effect never handed.
                 if (box.in_effect_turn == .waits) {
+                    // It asked for the effect, so it has begun and is at that step.
+                    assert(box.turn == .begun and box.request.step != 0);
                     box.in_effect_turn = .none;
                     const cause = print(rt.scratch.allocator(), "{t} was cancelled while it waited for its turn", .{
                         box.request.waitsFor().?,
                     });
                     return rt.guard(rt.stepEnded(box, .{ .failure = .{ .name = .Cancelled, .cause = cause } }));
                 }
+                // Only a call in flight is marked: one a newer call replaced is not among them.
+                assert(box.turn != .draining and box.request.call.id == request_id);
                 must(rt.cancelling.put(rt.gpa, request_id, {}));
                 rt.changed();
             }
@@ -2560,6 +2582,8 @@ pub fn Runtime(comptime M: type) type {
                 const box = rt.findBox(id) orelse continue;
                 const r = &box.request;
                 if (r.effect == null or box.in_effect_turn == .waits) continue;
+                // What is handed out is a step of a call that has begun, numbered from 1.
+                assert(r.step != 0 and box.turn == .begun and r.call.id == id);
                 for (out.items) |seen| {
                     if (seen == r) break;
                 } else must(out.append(rt.scratch.allocator(), r));
@@ -2628,6 +2652,8 @@ pub fn Runtime(comptime M: type) type {
         /// Tells the recorder, if one is set, of a message the runtime received.
         fn heard(rt: *Self, input: Input) void {
             const r = rt.recorder orelse return;
+            // The message before it was told what it led to.
+            assert(rt.heard_at == null);
             rt.heard_at = .{ .started = rt.started.items.len, .switched = rt.switched.items.len };
             rt.reopened.clearRetainingCapacity();
             _ = rt.reopened_arena.reset(.retain_capacity);
@@ -2639,6 +2665,8 @@ pub fn Runtime(comptime M: type) type {
             const r = rt.recorder orelse return;
             const at = rt.heard_at orelse return;
             rt.heard_at = null;
+            // A message only adds to what the driver takes after it.
+            assert(at.started <= rt.started.items.len and at.switched <= rt.switched.items.len);
             r.led(r.ptr, .{
                 .event = ev,
                 .started = rt.startedSince(at.started),
@@ -2672,7 +2700,12 @@ pub fn Runtime(comptime M: type) type {
         /// its event is returned as it is.
         fn after(rt: *Self, ev: Event) Event {
             rt.updateSources();
+            // Outside a running session every run is off, and no error route is followed
+            // between two messages.
+            if (rt.status != .running) assert(rt.runs.items.len == 0 and rt.ended_runs.items.len == 0);
+            assert(rt.routing == 0);
             rt.led(ev);
+            assert(rt.heard_at == null);
             return ev;
         }
 
@@ -2779,6 +2812,11 @@ pub fn Runtime(comptime M: type) type {
                 if (containsRequest(given[0..k], wanted)) continue; // given twice: one run
                 if (holdsRequest(rt.runs.items, scope, wanted) or holdsRequest(rt.ended_runs.items, scope, wanted))
                     continue;
+                // A run is turned on while the session runs. Its id is never 0, and greater than
+                // that of every run turned on before it: no id is given twice.
+                assert(rt.status == .running);
+                assert(rt.next_run != 0);
+                if (rt.runs.items.len != 0) assert(rt.runs.items[rt.runs.items.len - 1].run.id < rt.next_run);
                 const box = must(rt.gpa.create(RunBox));
                 box.* = .{ .arena = .init(rt.gpa), .run = undefined };
                 const request_copy = typed.clone(box.arena.allocator(), wanted);
@@ -2795,6 +2833,9 @@ pub fn Runtime(comptime M: type) type {
             }
             var on: usize = 0;
             for (rt.runs.items) |box| on += @intFromBool(scope.has(box.run));
+            // No more runs than requests given, and one at most of a source of one run.
+            assert(on <= given.len);
+            if (tables.sources[indexOf(which.source)].runs == .one) assert(on <= 1);
             if (on >= 2) rt.probed(.{ .source_twice = which.source });
         }
 
@@ -2828,6 +2869,9 @@ pub fn Runtime(comptime M: type) type {
         }
 
         fn begin(rt: *Self) void {
+            // A message begins in a session, with no error route of the one before it left open.
+            assert(rt.inSession());
+            assert(rt.routing == 0);
             for (rt.closed.items) |f| rt.freeFrame(f);
             rt.closed.clearRetainingCapacity();
             for (rt.closed_windows.items) |w| rt.freeWindow(w);
@@ -2877,6 +2921,9 @@ pub fn Runtime(comptime M: type) type {
             ));
             if (refused != null and refused.? == .form) return rt.refuseSubmit(w, frame.?.view);
 
+            // The action is the window's own, and with no view open it is the one that closes.
+            assert(!info.app and !w.slot.busy(info));
+            if (frame == null) assert(info.def.do == .close);
             w.slot.clearError();
             // The window's params, then the top view's, then the action's
             // constants, then the payload. It points into the params, which
@@ -2926,6 +2973,7 @@ pub fn Runtime(comptime M: type) type {
         /// empty. It is checked against no revision.
         fn sendAppInner(rt: *Self, info: *const m.Accepted, payload: M.Payload) Broken!Event {
             const a = rt.scratch.allocator();
+            assert(info.app);
             const action = toEnum(M.Action, info.def.action);
             const message: Message = .{ .send = action };
             if (rt.app_slot.busy(info)) return reject(message, .busy, rt.waitingFor(&rt.app_slot));
@@ -2955,6 +3003,8 @@ pub fn Runtime(comptime M: type) type {
         /// that call, and any other is refused.
         fn startTaskInner(rt: *Self, in: ?*Window, task: M.Task, message: Message) Broken!Event {
             const id: ?u64 = if (in) |w| w.id else null;
+            // A task of a kind starts in a window of that kind, one of the app in none.
+            assert(M.kindOfTask(task) == if (in) |w| w.kind() else null);
             if (in) |w| {
                 if (w.closing) return reject(message, .busy, "the window is closing");
                 if (w.top() == null) return reject(message, .busy, "no view is open yet");
@@ -2962,6 +3012,8 @@ pub fn Runtime(comptime M: type) type {
             for (rt.background.values()) |b| {
                 if (b.request.call.task != task or b.window != id) continue;
                 if (taskDef(task).while_running == .refused) return reject(message, .already_running, "");
+                // A call of a window a close waits for is not marked: the start was refused above.
+                assert(b.request.call.mode == .concurrent and !b.stopping);
                 b.once_more = true;
                 rt.probed(.{ .while_running = task });
                 return rt.snapshot();
@@ -2978,6 +3030,8 @@ pub fn Runtime(comptime M: type) type {
         /// mark goes, and nothing tells of it.
         fn endedTask(rt: *Self, box: *const Box, cancelled: bool) Broken!void {
             if (!box.once_more or cancelled) return;
+            // Only a call of a task is marked, and one that stops is not.
+            assert(box.request.background() and !box.stopping);
             const task = box.request.call.task.?;
             const in = rt.windowOfCall(box);
             if (in) |w| if (w.top() == null or w.closing) return;
@@ -2989,6 +3043,10 @@ pub fn Runtime(comptime M: type) type {
         /// core's, as is an error `prepare` fails it with: it is begun all the same.
         fn beginTask(rt: *Self, in: ?*Window, task: M.Task) Broken!enum { begun, not_available } {
             const a = rt.scratch.allocator();
+            // No task begins in a window a close waits for, and none while a quit waits or once
+            // the session finished.
+            assert(rt.status != .new and rt.status != .quitting and rt.status != .finished);
+            if (in) |w| assert(!w.closing);
             const frame: ?Frame = if (in) |w| w.top().? else null;
             const cx: StateCx = .{
                 .state = rt.liveState(),
@@ -3023,6 +3081,7 @@ pub fn Runtime(comptime M: type) type {
                 .fail => return .begun,
                 .request => |request_of| {
                     rt.fillRequest(box, request_of);
+                    assert(!rt.background.contains(call.id));
                     must(rt.background.put(rt.gpa, call.id, box));
                     keep = true;
                     rt.changed();
@@ -3074,7 +3133,11 @@ pub fn Runtime(comptime M: type) type {
                 if (of) |id| if (box.window != id) continue;
                 box.once_more = false;
                 box.stopping = true;
+                assert(held.turn == box.turn);
                 if (held.turn == .waiting) {
+                    // It waits for its subject: no step of it was asked for, and no effect.
+                    assert(box.request.step == 0 and box.request.effect == null);
+                    assert(box.in_effect_turn == .none);
                     const cause = print(a, "{t} was stopped before it began", .{box.request.call.op});
                     const stopped_err: OpError = .{ .name = .Cancelled, .cause = cause };
                     rt.app.vtable.applyError(rt.app.ptr, &box.request.call, box, stopped_err);
@@ -3088,6 +3151,7 @@ pub fn Runtime(comptime M: type) type {
             for (at_turn.items) |id| {
                 const box = rt.findBox(id) orelse continue;
                 if (box.in_effect_turn != .waits) continue;
+                assert(box.turn == .begun and box.stopping);
                 box.in_effect_turn = .none;
                 const cause = print(a, "{t} was stopped while it waited for its turn", .{box.request.waitsFor().?});
                 const ev = try rt.stepEnded(box, .{ .failure = .{ .name = .Cancelled, .cause = cause } });
@@ -3127,6 +3191,8 @@ pub fn Runtime(comptime M: type) type {
         /// finished once a quit has no call left, and the window closes once its close has
         /// none of it left.
         fn stoppedEnded(rt: *Self, of: ?u64) Broken!Event {
+            // A call stops for a quit, or for the close of its window.
+            assert(rt.status == .quitting or of != null);
             if (rt.status == .quitting) {
                 if (rt.hasCalls()) return rt.snapshot();
                 rt.status = .finished;
@@ -3147,7 +3213,10 @@ pub fn Runtime(comptime M: type) type {
         /// Closes `w`, whose calls ended: its views close, the app core hears of it, its runs
         /// are off, and it is freed when the next message begins.
         fn closeNow(rt: *Self, w: *Window) void {
+            // A window's calls end before it closes.
+            assert(w.slot.pending == null);
             while (w.stack.len != 0) rt.pop(w);
+            assert(w.stack.len == 0);
             rt.app.vtable.onCloseWindow(rt.app.ptr, w.ref());
             rt.turn(.{ .window = w.id }, &.{});
             rt.probed(.{ .window_closed = w.kind() });
@@ -3163,6 +3232,9 @@ pub fn Runtime(comptime M: type) type {
                 // the turn of the effect.
                 const of_window = entry.value.window;
                 const stopping = entry.value.stopping;
+                // It was replaced with an effect in flight, which it still waited for.
+                assert(entry.value.turn == .draining and entry.value.in_effect_turn != .waits);
+                assert(entry.value.request.effect != null and entry.value.request.background());
                 rt.release(entry.value);
                 rt.freeBox(entry.value);
                 rt.changed();
@@ -3171,6 +3243,8 @@ pub fn Runtime(comptime M: type) type {
                 return try rt.beginWaiting() orelse rt.snapshot();
             }
             const box = rt.findBox(request_id) orelse return rt.snapshot(); // late: the call ended
+            // The message named the step the call waits at, whose effect was handed out.
+            assert(box.turn == .begun and box.in_effect_turn != .waits and box.request.step != 0);
             rt.release(box);
             return rt.stepEnded(box, outcome);
         }
@@ -3180,7 +3254,9 @@ pub fn Runtime(comptime M: type) type {
         /// that stops goes nowhere: its window closes, or the app quits.
         fn stepEnded(rt: *Self, box: *Box, outcome: Outcome) Broken!Event {
             const request_id = box.request.call.id;
-            // At a step it reached, the call waits for an effect.
+            // At a step it reached, the call waits for an effect, which holds no turn any more.
+            assert(box.turn == .begun and box.request.step != 0);
+            assert(box.in_effect_turn == .none);
             const effect = box.request.waitsFor().?;
             const checked: Outcome = switch (outcome) {
                 .failure => |e| .{ .failure = rt.reportedError(effect, e) },
@@ -3216,6 +3292,17 @@ pub fn Runtime(comptime M: type) type {
         /// call, one it asks for is not: the call fails with `Internal`.
         fn advance(rt: *Self, box: *Box, last: ?Ending) Went {
             const a = rt.scratch.allocator();
+            const at = box.request.step;
+            if (last) |before| {
+                // It has begun, and is handed the effect it waited for.
+                assert(box.turn == .begun and at != 0);
+                assert(box.request.waitsFor().? == before.effect);
+            } else {
+                // The first step: no effect was asked for, and a call that stops never begins.
+                assert(box.turn == .waiting and at == 0 and box.request.effect == null);
+                assert(!box.stopping and !box.request.stopping);
+            }
+            assert(box.in_effect_turn == .none);
             const asked = rt.app.vtable.step(a, rt.app.ptr, box, last);
             rt.changed();
             switch (asked) {
@@ -3238,8 +3325,11 @@ pub fn Runtime(comptime M: type) type {
                     box.turn = .begun;
                     box.progress = null;
                     _ = box.progress_arena.reset(.retain_capacity);
+                    // Each step asks after every step before it, of its call and of every other.
+                    assert(box.asked < rt.next_asked);
                     box.asked = rt.next_asked;
                     rt.next_asked += 1;
+                    assert(box.request.step == at + 1);
                     box.in_effect_turn = .none;
                     if (M.turnOf(std.meta.activeTag(copy))) |taken| {
                         // Behind an effect of its turn in flight, or a step that asked before it.
@@ -3264,6 +3354,9 @@ pub fn Runtime(comptime M: type) type {
         /// The first step of a call that was just made: it begins unless a
         /// writer of its subject holds the turn, and then waits (`going`).
         fn firstStep(rt: *Self, box: *Box) Went {
+            // It was just made, under an id the runtime handed out.
+            assert(box.turn == .waiting and box.request.step == 0);
+            assert(box.request.call.id != 0 and box.request.call.id < rt.next_id);
             if (rt.turnTaken(box)) return .going;
             return rt.advance(box, null);
         }
@@ -3297,7 +3390,11 @@ pub fn Runtime(comptime M: type) type {
         /// which a detached call followed when it was made.
         fn ended(rt: *Self, box: *Box, went: Went) Broken!Event {
             const call = &box.request.call;
+            // Only a blocking or detached call goes on from where it ended, and one that stops
+            // goes nowhere. It is out of its slot by now.
+            assert(!box.request.background() and !box.stopping);
             const w = rt.windowOfCall(box);
+            assert(rt.slotOf(w).pending != box);
             switch (went) {
                 .fail => |e| return rt.onError(w, call.op, e, null, call.action, call.payload, box.context),
                 .done => {
@@ -3349,6 +3446,8 @@ pub fn Runtime(comptime M: type) type {
         /// and the step that asked first among those that wait for it is handed its effect.
         fn release(rt: *Self, box: *Box) void {
             const held = box.in_effect_turn;
+            // Only a call that asked for an effect holds a turn or waits for one.
+            if (held != .none) assert(box.turn != .waiting and box.request.effect != null);
             box.in_effect_turn = .none;
             if (held != .holds) return;
             const freed = M.turnOf(box.request.waitsFor().?).?;
@@ -3362,6 +3461,9 @@ pub fn Runtime(comptime M: type) type {
                 if (next == null or waiter.asked < next.?.asked) next = waiter;
             }
             const handed = next orelse return;
+            // It waited at a step it asked for, and is another call than the one that held.
+            assert(handed != box and handed.turn == .begun and handed.in_effect_turn == .waits);
+            assert(handed.request.step != 0 and handed.asked > box.asked);
             handed.in_effect_turn = .holds;
             must(rt.started.append(rt.gpa, handed.request.call.id));
             rt.changed();
@@ -3379,7 +3481,16 @@ pub fn Runtime(comptime M: type) type {
             const id = box.request.call.id;
             _ = rt.cancelling.remove(id);
             const slot = rt.slotOf(rt.windowOfCall(box));
-            if (slot.pending == box) slot.pending = null else _ = rt.background.orderedRemove(id);
+            // It is in flight until now: in its slot, or among the calls of the background.
+            assert(box.turn != .draining);
+            if (slot.pending == box) {
+                assert(!box.request.background());
+                slot.pending = null;
+            } else {
+                assert(box.request.background());
+                const listed = rt.background.orderedRemove(id);
+                assert(listed);
+            }
             rt.changed();
         }
 
@@ -3593,6 +3704,10 @@ pub fn Runtime(comptime M: type) type {
                     .answered_arena = .init(rt.gpa),
                 };
                 w.window = typed.clone(w.params_arena.allocator(), params);
+                // Its id is never 0, and greater than that of every window opened before it:
+                // no id is given twice.
+                assert(w.id >= main_window);
+                if (rt.opened.items.len != 0) assert(rt.opened.items[rt.opened.items.len - 1].id < w.id);
                 rt.next_window += 1;
                 must(rt.opened.append(rt.gpa, w));
                 rt.app.vtable.onOpenWindow(rt.app.ptr, w.ref());
@@ -3618,6 +3733,8 @@ pub fn Runtime(comptime M: type) type {
         }
 
         fn toFront(rt: *Self, w: *Window) void {
+            // No window came to the front after the last that was counted.
+            assert(w.front <= rt.fronts);
             rt.fronts += 1;
             w.front = rt.fronts;
         }
@@ -3625,6 +3742,9 @@ pub fn Runtime(comptime M: type) type {
         /// Begins `w`, which just opened or took new params, at its kind's
         /// `start`, with its params as the context and nothing else.
         fn beginWindow(rt: *Self, w: *Window) Broken!Event {
+            // It just opened or took new params: it shows no view and waits for no call.
+            assert(w.stack.len == 0 and w.slot.pending == null);
+            assert(w.id >= main_window and w.id < rt.next_window);
             const start_of = tables.windows[indexOf(w.kind())].start;
             return rt.resolveTarget(w, start_of, null, .none, windowContext(w), null, null, null);
         }
@@ -3634,7 +3754,10 @@ pub fn Runtime(comptime M: type) type {
         /// those a replay gives (`reopens_given`), as `reopen` does. A recorder is told them.
         fn reopenWith(rt: *Self, in: ?*Window, box: *const Box, kind: m.Index) Broken!Event {
             const call = &box.request.call;
+            // The call is a blocking one that is done, and out of its slot.
+            assert(call.mode == .blocking and box.turn != .draining);
             const w = in orelse return rt.broken("a `.reopenWith` with no window");
+            assert(w.slot.pending != box and box.window == w.id);
             const params = if (rt.reopens_given.len != 0) given: {
                 const first = rt.reopens_given[0];
                 rt.reopens_given = rt.reopens_given[1..];
@@ -3752,8 +3875,12 @@ pub fn Runtime(comptime M: type) type {
                         // they were made before this one; where one of them ends, what it leads
                         // to is done, and this call goes on.
                         if (rt.replaceCalls(op, call.id)) _ = try rt.beginWaiting();
+                        // Its id is its own: no call the runtime holds has it.
+                        assert(!rt.background.contains(call.id) and !rt.draining.contains(call.id));
                         must(rt.background.put(rt.gpa, call.id, box));
                     } else {
+                        // A slot holds one call: it was free before the call was prepared.
+                        assert(slot.pending == null);
                         box.then_override = then_override;
                         slot.pending = box;
                     }
@@ -3800,6 +3927,9 @@ pub fn Runtime(comptime M: type) type {
                     i += 1;
                     continue;
                 }
+                // It is in flight, and was made before the call that replaces it.
+                assert(old.request.call.id < newer and old.turn != .draining);
+                assert(old.request.background());
                 rt.background.orderedRemoveAt(i);
                 _ = rt.cancelling.remove(old.request.call.id);
                 const cause = print(a, "call {d} replaced it", .{newer});
@@ -3807,6 +3937,7 @@ pub fn Runtime(comptime M: type) type {
                 rt.app.vtable.applyError(rt.app.ptr, &old.request.call, old, superseded);
                 // A step that waits for the turn of its effect has none in flight: it ends here.
                 if (old.turn == .begun and old.in_effect_turn != .waits) {
+                    assert(old.request.effect != null and old.request.step != 0);
                     old.turn = .draining;
                     must(rt.draining.put(rt.gpa, old.request.call.id, old));
                 } else {
@@ -3862,6 +3993,16 @@ pub fn Runtime(comptime M: type) type {
         }
 
         fn push(rt: *Self, w: *Window, view: M.View, params: M.ViewParams) void {
+            const kind = viewDef(view).kind;
+            // The stack has room, and what is under the view is what its kind opens over: a
+            // main view opens on none, a dialog over a main view or a dialog, and a transient
+            // view over one of a lower rank.
+            assert(w.stack.len < M.max_depth);
+            if (w.top()) |under| {
+                const rank = viewDef(under.view).kind.rank();
+                assert(kind != .main);
+                assert(if (kind == .dialog) rank == 0 else rank < kind.rank());
+            }
             const fb = must(rt.gpa.create(FrameBox));
             fb.arena = .init(rt.gpa);
             fb.frame = .{ .view = view, .params = typed.clone(fb.arena.allocator(), params) };
@@ -3875,6 +4016,7 @@ pub fn Runtime(comptime M: type) type {
         /// Closes the top view of `w`. Its params stay until the next message
         /// begins: the context of the action that closed it may point into them.
         fn pop(rt: *Self, w: *Window) void {
+            assert(w.stack.len != 0 and w.stack.len <= M.max_depth);
             w.stack.len -= 1;
             const fb = w.stack.held[w.stack.len];
             must(rt.closed.append(rt.gpa, fb));
@@ -4354,6 +4496,11 @@ pub fn Runtime(comptime M: type) type {
         fn fillRequest(rt: *Self, box: *Box, request_of: M.OpRequest) void {
             const call = &box.request.call;
             const def = opDef(call.op);
+            // The call takes the next id, which is never 0 and never given twice, and the
+            // request is that of its operation. It has not begun, and keeps nothing yet.
+            assert(call.id == rt.next_id and call.id != 0);
+            assert(std.meta.activeTag(request_of) == call.op);
+            assert(box.turn == .waiting and box.kept == null and !box.stopping);
             box.request.request = request_of;
             box.request.cancellable = def.cancellable;
             box.request.effect = null;

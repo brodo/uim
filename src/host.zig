@@ -45,6 +45,7 @@ const rt_mod = @import("runtime.zig");
 const def = @import("def.zig");
 const check = @import("check.zig");
 const must = @import("must.zig").must;
+const assert = std.debug.assert;
 
 /// Messages in arrival order. Queuing never fails and never waits for the
 /// core thread. Each message is numbered as it is queued, under the lock:
@@ -70,6 +71,13 @@ fn Mailbox(comptime Message: type) type {
             const number: u64 = if (msg.takesNumber()) mb.numbered + 1 else 0;
             if (number != 0) mb.numbered = number;
             msg.number = number;
+            // The queue has a head where it has a tail, the message is not its last already, and
+            // the numbers are in the order of the queue.
+            assert((mb.head == null) == (mb.tail == null));
+            if (mb.tail) |t| {
+                assert(t != msg and t.next == null);
+                if (number != 0) assert(t.number < number);
+            }
             if (mb.tail) |t| t.next = msg else mb.head = msg;
             mb.tail = msg;
             mb.mutex.unlock(io);
@@ -87,7 +95,14 @@ fn Mailbox(comptime Message: type) type {
 
         /// The next message if there is one. The caller holds the mutex or is the only thread left.
         fn take(mb: *Self) ?*Message {
-            const msg = mb.head orelse return null;
+            const msg = mb.head orelse {
+                assert(mb.tail == null);
+                return null;
+            };
+            // The last of the queue is the one with none after it, and none has a number the
+            // mailbox did not give.
+            assert(mb.tail != null and (msg.next == null) == (mb.tail == msg));
+            assert(msg.number <= mb.numbered);
             mb.head = msg.next;
             if (mb.head == null) mb.tail = null;
             return msg;
@@ -271,6 +286,9 @@ pub fn Host(comptime M: type) type {
 
             fn reportProgress(ptr: ?*anyopaque, job: *Job, data: M.Progress) void {
                 const host: *Self = @ptrCast(@alignCast(ptr.?));
+                // The job is one this host made, of a step of a call.
+                assert(Work.of(job).host == host);
+                assert(job.id != 0 and job.step != 0);
                 const d = host.draft();
                 const copy = typed.clone(d.arena, data);
                 _ = d.post(.{ .job_progress = .{ .id = job.id, .step = job.step, .data = copy } });
@@ -298,12 +316,17 @@ pub fn Host(comptime M: type) type {
             fn turnOff(work: *RunWork) void {
                 if (work.turned_off.swap(true, .acq_rel)) return;
                 work.run.off.set(work.run.io);
+                // Off before its runner is told, so what the runner wakes finds it off.
+                assert(work.run.isOff());
                 work.runner.vtable.off(work.runner.ptr, &work.run);
             }
 
             /// On the thread of the runner.
             fn reportPost(ptr: ?*anyopaque, run: *Run, posted: Run.Posted) u64 {
                 const host: *Self = @ptrCast(@alignCast(ptr.?));
+                // The run is one this host runs, under an id the runtime gave it.
+                assert(RunWork.of(run).host == host);
+                assert(run.id != 0);
                 const d = host.draft();
                 return switch (posted) {
                     .notification => |n| d.post(.{ .post = .{
@@ -807,6 +830,8 @@ pub fn Host(comptime M: type) type {
         /// Starts the core thread. `runtime` must not have been started, and
         /// must outlive the host.
         pub fn create(gpa: Allocator, io: Io, runtime: *Rt, options: Options) CreateError!*Self {
+            // The session is the host's to start: nothing ran in the runtime yet.
+            assert(runtime.status == .new);
             const host = try gpa.create(Self);
             errdefer gpa.destroy(host);
             host.* = .{
@@ -838,17 +863,27 @@ pub fn Host(comptime M: type) type {
         }
 
         fn shutDown(host: *Self) void {
+            // The stop is queued once: a host is destroyed once.
+            assert(host.stop.number == 0 and host.stop.next == null and host.stop.arena == null);
             _ = host.mailbox.push(host.io, &host.stop);
             host.core.await(host.io);
-            if (has_effects) for (host.jobs.values()) |work| work.cancel();
+            if (has_effects) for (host.jobs.values()) |work| {
+                work.cancel();
+                assert(work.job.isCancelled() and work.host == host);
+            };
             // A run is left until its runner's return is handled, so the runtime turned it off by a message,
             // or held it as on at the stop: either way it is off.
             for (host.runs.values()) |work| std.debug.assert(work.turned_off.load(.acquire));
             host.group.cancel(host.io);
-            while (host.mailbox.take()) |msg| switch (msg.body) {
-                .slice => |q| q.done.set(host.io),
-                else => host.release(msg),
-            };
+            while (host.mailbox.take()) |msg| {
+                // The stop was the last the core thread took.
+                assert(msg != &host.stop);
+                switch (msg.body) {
+                    .slice => |q| q.done.set(host.io),
+                    else => host.release(msg),
+                }
+            }
+            assert(host.mailbox.head == null and host.mailbox.tail == null);
             if (has_effects) for (host.jobs.values()) |work| host.freeWork(work);
             host.jobs.deinit(host.gpa);
             host.shell_effects.deinit(host.gpa);
@@ -870,7 +905,13 @@ pub fn Host(comptime M: type) type {
             /// Queues the message, and returns its number.
             pub fn post(d: Draft, body: Message.Body) u64 {
                 d.message.body = body;
-                return d.host.mailbox.push(d.host.io, d.message);
+                // A draft owns its memory, and is a message: it takes a number. What a job, a
+                // run or a query holds as a part of itself is no draft.
+                assert(d.message.arena != null and d.message.takesNumber());
+                assert(body != .done and body != .run_done);
+                const number = d.host.mailbox.push(d.host.io, d.message);
+                assert(number != 0);
+                return number;
             }
 
             pub fn discard(d: Draft) void {
@@ -1033,12 +1074,20 @@ pub fn Host(comptime M: type) type {
         fn coreThread(host: *Self) void {
             on_core_thread_of = host;
             defer on_core_thread_of = null;
+            // The number of the last message handled.
+            var handled: u64 = 0;
             while (true) {
                 const msg = host.mailbox.pop(host.io);
                 const last = msg.body == .stop;
                 _ = host.scratch.reset(.retain_capacity);
                 // Handling a message that is part of a job or a query may free it.
                 const owned = msg.arena != null;
+                // The messages are handled in the order of their numbers, none left out; a query
+                // and the stop have none, and own no memory.
+                if (msg.takesNumber()) {
+                    assert(msg.number == handled + 1);
+                    handled = msg.number;
+                } else assert(msg.number == 0 and !owned);
                 host.handle(msg);
                 if (owned) host.release(msg);
                 if (last) return;
@@ -1101,6 +1150,8 @@ pub fn Host(comptime M: type) type {
                     host.emit(msg, rt.endRun(e.run, e.@"error"));
                 },
                 .run_done => |work| {
+                    // A run is the host's from when it is turned on until its runner returned.
+                    assert(work.host == host and host.runs.get(work.run.id) == work);
                     _ = host.runs.swapRemove(work.run.id);
                     defer host.freeRunWork(work);
                     // A run the host turned off is off in the runtime already.
@@ -1108,6 +1159,7 @@ pub fn Host(comptime M: type) type {
                 },
                 .done => |work| {
                     if (comptime !has_effects) unreachable;
+                    assert(work.host == host and work.job.id != 0 and work.job.step != 0);
                     // The call's next effect may be its job before this one is freed.
                     if (host.jobs.get(work.job.id) == work) _ = host.jobs.swapRemove(work.job.id);
                     defer host.freeWork(work);
@@ -1212,6 +1264,8 @@ pub fn Host(comptime M: type) type {
 
         /// Runs `r` on a thread of its own, with a copy of its request.
         fn startRun(host: *Self, r: Rt.Run, runner: Runner) void {
+            // The runtime turns a run on once, under an id of its own that is never 0.
+            assert(r.id != 0 and !host.runs.contains(r.id));
             const work = must(host.gpa.create(RunWork));
             work.* = .{
                 .run = .{
@@ -1238,6 +1292,8 @@ pub fn Host(comptime M: type) type {
 
         /// On the thread of a run.
         fn runSource(work: *RunWork) void {
+            // Nothing ended the run before its runner ran.
+            assert(work.ended == null);
             work.ended = work.runner.vtable.run(work.runner.ptr, &work.run);
             // The core thread may free the run as soon as it is queued.
             _ = work.host.mailbox.push(work.run.io, &work.done);
@@ -1264,10 +1320,15 @@ pub fn Host(comptime M: type) type {
         fn dispatch(host: *Self, request: *const Request) void {
             if (comptime !has_effects) unreachable;
             const effect = request.waitsFor().?;
+            // What the runtime hands out is a step of a call, numbered from 1, under the id of
+            // the call, which is never 0.
+            assert(request.call.id != 0 and request.step != 0);
             const executor = host.executors[@backingInt(effect)] orelse {
                 const onEffect = host.options.onEffect orelse
                     return host.failLater(request, "no executor and no shell runs this effect");
                 const key: StepOf = .{ .id = request.call.id, .step = request.step };
+                // A step of a call is handed out once.
+                assert(!host.shell_effects.contains(key));
                 must(host.shell_effects.put(host.gpa, key, false));
                 onEffect(host.options.ctx, request);
                 // Handed, then told at once, as an executor's job starts cancelled.
@@ -1295,6 +1356,8 @@ pub fn Host(comptime M: type) type {
             if (told.*) return;
             told.* = true;
             const key = host.shell_effects.keys()[index];
+            // It names a step of a call, as the shell was handed it.
+            assert(key.id != 0 and key.step != 0);
             if (host.options.onEffectStop) |onEffectStop| onEffectStop(host.options.ctx, key.id, key.step);
         }
 
@@ -1332,6 +1395,8 @@ pub fn Host(comptime M: type) type {
         /// Fails an effect once the current message is handled.
         fn failLater(host: *Self, request: *const Request, cause: []const u8) void {
             const work = host.newWork(request, null);
+            // No executor runs it: its outcome is the host's.
+            assert(work.executor == null);
             work.outcome = .{ .failure = .{ .name = .Internal, .cause = cause } };
             _ = host.mailbox.push(host.io, &work.done);
         }
@@ -1369,6 +1434,9 @@ pub fn Host(comptime M: type) type {
             work.job.arena = arena;
             work.job.payload = typed.clone(arena, request.effect.?);
             work.job.subject = typed.clone(arena, request.subject);
+            // The job is of the step the call waits at, and its request the case of its effect.
+            assert(work.job.id != 0 and work.job.step != 0);
+            assert(std.meta.activeTag(work.job.payload) == work.job.effect);
             must(host.jobs.put(host.gpa, work.job.id, work));
             return work;
         }

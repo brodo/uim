@@ -24,6 +24,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ArenaAllocator = std.heap.ArenaAllocator;
 const typed = @import("typed.zig");
+const assert = std.debug.assert;
 
 /// The store of the values of the forms of the compiled machine `M`.
 pub fn FormStore(comptime M: type) type {
@@ -106,6 +107,8 @@ pub fn FormStore(comptime M: type) type {
             var arena: ArenaAllocator = .init(store.gpa);
             const copy = typed.clone(arena.allocator(), values);
             store.close(form);
+            // Closed, it holds no memory: the copy's is the only one of the form.
+            assert(store.arenas[@backingInt(form)] == null and store.get(form) == null);
             store.arenas[@backingInt(form)] = arena;
             @field(store.values, @tagName(form)) = copy;
         }
@@ -113,6 +116,8 @@ pub fn FormStore(comptime M: type) type {
         /// Forgets the values of `form`, which is not open any more.
         pub fn close(store: *Self, comptime form: M.Form) void {
             const held = &store.arenas[@backingInt(form)];
+            // A form has values exactly while it has the memory they point into.
+            assert((held.* != null) == (store.get(form) != null));
             if (held.*) |*arena| arena.deinit();
             held.* = null;
             @field(store.values, @tagName(form)) = null;
@@ -122,6 +127,7 @@ pub fn FormStore(comptime M: type) type {
         /// them. Nothing happens to a form that is not open.
         pub fn edit(store: *Self, comptime form: M.Form, fields: M.FieldsOf(form)) void {
             var values = store.get(form) orelse return;
+            assert(store.arenas[@backingInt(form)] != null);
             typed.merge(&values, fields);
             store.set(form, values);
         }
