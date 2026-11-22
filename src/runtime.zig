@@ -3044,8 +3044,8 @@ pub fn Runtime(comptime M: type) type {
         fn beginTask(rt: *Self, in: ?*Window, task: M.Task) Broken!enum { begun, not_available } {
             const a = rt.scratch.allocator();
             // No task begins in a window a close waits for, and none while a quit waits or once
-            // the session finished.
-            assert(rt.status != .new and rt.status != .quitting and rt.status != .finished);
+            // the session failed or finished.
+            assert(rt.status == .running);
             if (in) |w| assert(!w.closing);
             const frame: ?Frame = if (in) |w| w.top().? else null;
             const cx: StateCx = .{
@@ -3099,6 +3099,8 @@ pub fn Runtime(comptime M: type) type {
         /// or error route. One a newer one replaced is waited for until its
         /// effect ends. The session is finished when the last has ended.
         fn quit(rt: *Self) Broken!Event {
+            // A session that failed or finished reaches no quit.
+            assert(rt.status == .running or rt.status == .quitting);
             rt.status = .quitting;
             if (try rt.stopCalls(null)) |ev| return ev;
             rt.changed();
@@ -3273,6 +3275,8 @@ pub fn Runtime(comptime M: type) type {
             if (box.stopping) return rt.stoppedEnded(box.window);
             try rt.endedTask(box, cancelled);
             const begun = try rt.beginWaiting();
+            // One of them failed or finished the session: this call's outcome goes nowhere.
+            if (over(begun)) return begun.?;
             if (box.request.background()) return begun orelse rt.snapshot();
             return rt.ended(box, went);
         }
@@ -3378,11 +3382,21 @@ pub fn Runtime(comptime M: type) type {
                     rt.unlist(box);
                     defer rt.freeBox(box);
                     try rt.endedTask(box, false);
-                    if (!box.request.background()) event = try rt.ended(box, went);
+                    if (!box.request.background()) {
+                        event = try rt.ended(box, went);
+                        // The session is over: the calls that wait stay as they are.
+                        if (over(event)) return event;
+                    }
                     continue :outer;
                 }
                 return event;
             }
+        }
+
+        /// Did `event` fail or finish the session?
+        fn over(event: ?Event) bool {
+            const ev = event orelse return false;
+            return ev == .failed or ev == .finished;
         }
 
         /// Where the outcome of a blocking or detached call that ended goes:
@@ -3873,8 +3887,12 @@ pub fn Runtime(comptime M: type) type {
                     if (mode == .concurrent) {
                         // The calls that waited for the subject of one replaced begin first, as
                         // they were made before this one; where one of them ends, what it leads
-                        // to is done, and this call goes on.
-                        if (rt.replaceCalls(op, call.id)) _ = try rt.beginWaiting();
+                        // to is done, and this call goes on, unless it failed or finished the
+                        // session.
+                        if (rt.replaceCalls(op, call.id)) {
+                            const begun = try rt.beginWaiting();
+                            if (over(begun)) return begun;
+                        }
                         // Its id is its own: no call the runtime holds has it.
                         assert(!rt.background.contains(call.id) and !rt.draining.contains(call.id));
                         must(rt.background.put(rt.gpa, call.id, box));
