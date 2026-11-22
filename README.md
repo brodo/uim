@@ -113,7 +113,12 @@ The API of each part is described at the top of its file and on its declarations
   exploration takes as settled and holds against every round. An exploration runs several seeds
   at once, each on a thread of its own with cores its maker makes there, and returns the points
   every seed missed, how many seeds reached each other point, and the violation of the first
-  seed in its list that found one
+  seed in its list that found one. A session through a host runs the world as the executor of
+  every effect: on the host's threads (`simulateHosted`), or on a scheduler where its seed
+  gives its course (`simulateScheduled`)
+- `src/scheduled.zig`: `sim.Scheduled`, an `std.Io` for threading and the time whose tasks run
+  as fibers on the thread that made it, one at a time, in an order its seed gives, with a time
+  of its own; where every task waits it says who waits for what. On aarch64 and x86_64
 - `src/message_log.zig`: `MessageLog(M)`, the messages of a session recorded through the
   runtime's `recorder`, written to an `Io.Writer` as lines of JSON as each is done, after a
   first line that names the machine and holds the settings, each with a check of what it led

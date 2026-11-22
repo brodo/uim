@@ -1,6 +1,7 @@
 //! Where an app core gets the time: an interval run by `uim.host.every`
 //! posts it, a `uim.Instant` read from the clock of the host's `Io`, at once
-//! when its request says so; the log holds it as what was posted, so a
+//! when its request says so, and on a scheduler (`uim.sim.Scheduled`) at the
+//! scheduler's time, with no real wait; the log holds it as what was posted, so a
 //! replay words what the session worded; and in an exploration the world
 //! gives it, as it says what any source posts.
 
@@ -276,6 +277,62 @@ test "an interval at once posts as its run is turned on, for a kind and a task; 
         host.destroy();
         try expectEqual(.{ 0, 0, 0 }, watch.seen());
     }
+}
+
+/// The times a host's callback saw, in order, on a scheduler: each tick once.
+const Ticks = struct {
+    io: Io,
+    times: [3]i64 = undefined,
+    len: usize = 0,
+    /// Set once it holds three.
+    three: Io.Event = .unset,
+
+    fn onEvent(ctx: ?*anyopaque, event: Rt.Event, _: Host.Answers) void {
+        const t: *Ticks = @ptrCast(@alignCast(ctx.?));
+        const model = modelOf(event) catch return;
+        if (model.now == 0 or t.len == t.times.len) return;
+        if (t.len != 0 and t.times[t.len - 1] == model.now) return;
+        t.times[t.len] = model.now;
+        t.len += 1;
+        if (t.len == t.times.len) t.three.set(t.io);
+    }
+};
+
+test "on a scheduler, an interval posts at the scheduler's time, with no real wait" {
+    if (!uim.sim.Scheduled.supported) return error.SkipZigTest;
+    const real = std.testing.io;
+    const began = Io.Timestamp.now(real, .awake);
+    const start_ms: i64 = @intCast(@divExact(uim.sim.Scheduled.start, std.time.ns_per_ms));
+    for (0..8) |seed| {
+        const scheduled = try uim.sim.Scheduled.create(gpa, seed, .{});
+        defer scheduled.destroy();
+        const io = scheduled.io();
+        const t = Timed.create();
+        defer t.destroy();
+        t.clock = .minutes(1);
+        t.beat = .minutes(7);
+        t.pulse = .minutes(60);
+        var ticks: Ticks = .{ .io = io };
+        const host = try Host.create(gpa, io, t.runtime, .{
+            .sources = &every_route,
+            .ctx = &ticks,
+            .onEvent = Ticks.onEvent,
+        });
+        _ = host.start();
+        ticks.three.waitUncancelable(io);
+        // Destroying the host turns every run off: none waits its interval.
+        host.destroy();
+        // Each a minute of the scheduler's after the one before, to the millisecond.
+        try expectEqual([3]i64{ start_ms + 60_000, start_ms + 120_000, start_ms + 180_000 }, ticks.times);
+        try expectEqual(uim.sim.Scheduled.start + 180 * std.time.ns_per_s, scheduled.now);
+        // The beat and the pulse were not due in three minutes.
+        try expectEqual(.{ 0, 0 }, .{ t.beats, t.counted });
+        // The core thread, and a run of each of the three sources.
+        try expectEqual(4, scheduled.started);
+    }
+    // Twenty-four minutes of intervals took no time to speak of.
+    const took = began.durationTo(Io.Timestamp.now(real, .awake));
+    try expect(took.nanoseconds < 5 * std.time.ns_per_s);
 }
 
 /// A runner of the Clock's runs that posts a time of its own: what a host test does that needs one.

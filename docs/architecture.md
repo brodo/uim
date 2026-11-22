@@ -404,10 +404,12 @@ one message after another may read the event of its one window (`Runtime(M).One`
   - What: Random sessions with invariants checked after every message, and explorations of
     several seeds at once (§5.1); random sessions through a host, which find a fault of a world
     that shows only in some orders of the host's threads, and whose history replays to it, and
-    which run long and quit now and then
+    which run long and quit now and then; the same sessions on a scheduler, where a seed takes
+    the same course every time and a session in which every task waits is a violation
   - Uses: The simulator + fakes, driven by a seed; `zig build test -Dsanitize-thread` runs
     the seeds of an exploration, and the host's threads, under the thread sanitizer
-  - Zig: `src/sim.zig` (the simulator), `test/sim_test.zig`, `test/hosted_test.zig`, and on a
+  - Zig: `src/sim.zig` (the simulator), `src/scheduled.zig` (the scheduler, `sim.Scheduled`),
+    `test/sim_test.zig`, `test/hosted_test.zig`, `test/scheduled_test.zig`, and on a
     machine of two kinds `test/windows_sim_test.zig`: two windows of one kind and of two kinds,
     `.openEach`, `.openAt` and `.reopen`, the app's actions, a close while calls run, a quit
     that leaves a closing window as it is, the points of each kind, an invariant that names its
@@ -756,9 +758,11 @@ from where earlier sessions reached something new, and says what no session reac
   points fewer than `n` seeds reached, as a list of points with the count of each, so a test
   shows on request a point few seeds reach, without failing on it.
 
-A **session through a host** (`simulateHosted(gpa, io, &maker, seed, budget)`) runs the
-machine as an app does, with the world on the host's threads
-([ADR 0201](../../docs/adr/index.md#0201)):
+A **session through a host** runs the machine as an app does, with the world as the executor
+of every effect ([ADR 0201](../../docs/adr/index.md#0201)). It runs on the host's threads
+(`simulateHosted(gpa, io, &maker, seed, budget)`), in the orders the threads take, or on a
+scheduler of the simulator's (`simulateScheduled(gpa, &maker, seed, budget)`), in an order the
+seed gives (**On a scheduler**, below):
 
 - **The host.** It runs any machine, one that names its windows too: it sends to every window
   and to the app, as `simulate` does, and the host's events hold every window (§6.4). It makes a
@@ -786,7 +790,8 @@ machine as an app does, with the world on the host's threads
   once `budget` messages are chosen, which it sends again where it was not taken, as one sent on
   a view another event changed is not; the quit waits for the calls that run
   ([ADR 0200](../../docs/adr/index.md#0200)),
-  so a call that never ends hangs the test, and the session needs no clock. With nothing to
+  so the session needs no clock. A call that never ends hangs the test on real threads; on a
+  scheduler it ends the session as the violation "every task waits". With nothing to
   send and no call held, it quits; a machine where no action quits ends there.
 - **One lock.** The session holds one lock around every hook of the world: `execute` on an
   executor's thread, and `candidates`, `disturb`, `post`, `fail`, `left`, `calls` and `check` on
@@ -801,9 +806,9 @@ machine as an app does, with the world on the host's threads
   its `disturb` or `post` gave after the world gave it. The answer to a message of the session's
   is held as `simulate` holds it where no other event came between the one it was chosen on and
   its own, as nothing else was handled between. No `failed` event; the quit that ends it
-  finishes, with no call held; nothing leaks; and under `-Dsanitize-thread`, no data race. It
-  does not promise the same course twice, nor two executors at work at once, and it reaches no
-  `Point`, keeps no prefix and shrinks nothing.
+  finishes, with no call held; nothing leaks; and on real threads under `-Dsanitize-thread`, no
+  data race. On real threads it does not promise the same course twice. It never has two
+  executors at work at once, and it reaches no `Point`, keeps no prefix and shrinks nothing.
 - **The history.** Every change of the world happens under the lock, and every message of the
   runtime on the core thread, whose recorder the session is, so the session records one
   sequence (`HistoryEntry`): each message the runtime received, as a log has it, the session's
@@ -813,6 +818,37 @@ machine as an app does, with the world on the host's threads
   `replayHosted(gpa, &maker, history)` runs it on a fresh core and world on the caller's thread,
   and checks where the session checked: a violation prints its history (`HostedViolation`),
   which replays to the same violation, every time.
+- **On a scheduler.** `sim.Scheduled` (`src/scheduled.zig`) is an `std.Io` made with a seed, for
+  threading and the time and nothing else
+  ([ADR 0241](../../docs/adr/0241-a-session-through-the-host-runs-on-a-scheduler-the-simulator-controls.md)).
+  The host does all of its threading through its `Io`, so it runs on this one as it is: every
+  task, the core thread, each executor's job and each run of a source, is a fiber with a stack
+  of its own on the thread that made the scheduler, one runs at a time, and the scheduler
+  chooses the next by its seed wherever a task calls the `Io`: as a task is started, awaited or
+  cancelled, at a wait for a lock that is held, for a condition or for an event, as one of
+  those wakes a task, at a sleep and as a task ends. A lock taken free and a signal no task
+  waits for never reach the `Io`, and the core thread waits for nothing while its mailbox
+  holds a message, so the session gives the scheduler a turn (`Scheduled.turn`) at every event
+  it is handed and around every hook of the world: without them it handles message after
+  message while the executors it started wait. The time is the scheduler's: it starts at
+  `Scheduled.start` and moves, when no task can go on, to the time the earliest sleep or
+  timeout ends at, so a run of `every` posts at its interval with no real wait
+  (`test/time_test.zig`). A file, a process, the network and randomness fail on it.
+  `simulateScheduled` makes one of the seed and runs the session on it as a task of its own.
+  The same seed takes the same course, so a violation is reproduced by its seed as well as by
+  its history; `courseScheduled` returns the whole course (`Course`: the history, the tasks
+  started, the changes of task and a hash of their order), which a test compares for two runs
+  of a seed. Where no task can go on, none sleeps and the session has not ended, it ends as
+  the violation "every task waits", which names each task by the order it was started in,
+  the caller's as 0 and the session's as 1, and what it waits for, a lock, a condition or an
+  event as a numbered futex; the tasks are freed where they wait, and what they hold with
+  them. It finds no data race, as two tasks never run at once: the sessions on real threads
+  under the thread sanitizer do. It runs on aarch64 and x86_64 and not under the thread
+  sanitizer, which does not follow a change of stack (`Scheduled.supported`): elsewhere
+  `Scheduled.create` and `simulateScheduled` do not compile, and a test asks first and is
+  skipped. A task's stack is 16 MiB unless `Scheduled.create` is given another size
+  (`test/scheduled_test.zig`). The host's `slice` answers `error.WouldDeadlock` to every task
+  on it once the core thread runs, as it tells the core thread by a variable of the thread.
 
 The simulator is part of the library (`src/sim.zig`): `sim.Simulation(M)` for the compiled
 machine `M`. What it needs to know about a project comes from the project's `World`.

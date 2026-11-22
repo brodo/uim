@@ -97,6 +97,24 @@
 //!     const found = try S.explore(gpa, io, &maker, &.{ 1, 2 }, .{ .rounds = 2000, .messages = 20 });
 //!     defer found.deinit();
 //!     for (found.coverage.missed) |p| std.debug.print("{f}\n", .{p});
+//!
+//! A session through a host (`Session`) runs the machine as an app does: a
+//! `Host` runs the runtime on its core thread and the world's `execute` as the
+//! executor of every effect, and the session chooses its messages in the
+//! event callback. `simulateHosted` runs it on an `Io` of real threads, in the
+//! orders the threads take, where the same seed may take another course.
+//! `simulateScheduled` runs it on a `Scheduled` it makes of the seed
+//! (scheduled.zig), an `Io` whose tasks all run on the caller's thread in an
+//! order the seed gives and whose time is its own: the session gives the
+//! scheduler a turn at every event it is handed and around every hook of the
+//! world, the same seed takes the same course, and a session in which every
+//! task waits ends as a violation that says who waits for what. Either way
+//! the session keeps a history, which `replayHosted` replays on one thread.
+//!
+//!     if (try S.simulateScheduled(gpa, &maker, 7, 400)) |found| {
+//!         defer found.deinit();
+//!         std.debug.print("{f}\n", .{found});
+//!     }
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -109,6 +127,10 @@ const checks = @import("check.zig");
 const host_mod = @import("host.zig");
 const Instant = @import("def.zig").Instant;
 const RejectedReason = rt_mod.RejectedReason;
+
+/// The `Io` a session through a host runs on where its seed gives its course
+/// (`Simulation(M).simulateScheduled`): see scheduled.zig.
+pub const Scheduled = @import("scheduled.zig").Scheduled;
 
 /// Errors of the simulator's public functions: it ran out of memory for its
 /// own record. A violation is not an error; it is returned.
@@ -4944,10 +4966,16 @@ pub fn Simulation(comptime M: type) type {
         /// core thread, and the world's `execute` as the executor of every effect, on its
         /// threads. The session chooses its messages on the core thread, in the event callback,
         /// with the simulator, and queues them; it keeps the history, and holds its lock around
-        /// every hook of the world.
+        /// every hook of the world. On a scheduler (`simulateScheduled`) it gives the scheduler a
+        /// turn at every event it is handed, and its world one around every hook (`Turned`): the
+        /// core thread takes its locks free and signals where no task waits, which never reaches
+        /// the `Io`, so without the turns it handles message after message while the executors
+        /// it started wait.
         pub const Session = struct {
             sim: *Simulator,
             io: std.Io,
+            /// The scheduler `io` is of, where it is one.
+            scheduled: ?*Scheduled = null,
             host: *Host = undefined,
             /// How many messages it chooses before it sends a quit of its own.
             budget: usize,
@@ -5042,11 +5070,6 @@ pub fn Simulation(comptime M: type) type {
                 s.finish();
             }
 
-            fn violation(s: *const Session, gpa: Allocator) Allocator.Error!?HostedViolation {
-                const problem = s.problem orelse return null;
-                return try HostedViolation.of(gpa, s.sim.seed, problem, s.history.items);
-            }
-
             /// Queues `input` with the host, as a shell sends it, and keeps what its answer must
             /// be. True: the session chose a message.
             fn queue(s: *Session, input: Rt.Input, sent: Sent) Err!bool {
@@ -5101,6 +5124,7 @@ pub fn Simulation(comptime M: type) type {
 
             fn onEvent(ctx: ?*anyopaque, event: Host.Event, answers: Host.Answers) void {
                 const s: *Session = @ptrCast(@alignCast(ctx.?));
+                if (comptime Scheduled.supported) if (s.scheduled) |scheduled| scheduled.turn();
                 s.lock();
                 s.holding = true;
                 defer {
@@ -5408,16 +5432,202 @@ pub fn Simulation(comptime M: type) type {
         /// the runtime tells its recorder and its probe, and the world's `check`, and the answer
         /// to a message of its own where no other event came between. Each hook of the world runs
         /// under one lock, one at a time. Returns the violation, with the history that
-        /// `replayHosted` replays to it; the same seed may take another course.
+        /// `replayHosted` replays to it. On an `Io` of real threads the same seed may take another
+        /// course; `simulateScheduled` runs the session on one where it takes the same.
         pub fn simulateHosted(gpa: Allocator, io: std.Io, maker: anytype, seed: u64, budget: usize) !?HostedViolation {
             var locked: Locked = .{ .parent = gpa, .io = io };
-            const a = locked.allocator();
+            const went = try sessionOn(gpa, locked.allocator(), io, null, null, maker, seed, budget);
+            return went.violation(seed);
+        }
+
+        /// A session through a host as `simulateHosted` runs it, on a `Scheduled` it makes of
+        /// the seed: every task of the host runs on the caller's thread, one at a time, in an
+        /// order the seed gives, and the time is the scheduler's. The session gives the
+        /// scheduler a turn at every event it is handed and around every hook of the world. The
+        /// same seed takes the same course, so a violation is reproduced by its seed as well as
+        /// by its history. A session in which no task can go on ends as the violation "every
+        /// task waits", with each task and what it waits for. It finds no data race, as two tasks
+        /// never run at once. Where `Scheduled.supported` is false it does not compile.
+        pub fn simulateScheduled(gpa: Allocator, maker: anytype, seed: u64, budget: usize) !?HostedViolation {
+            const course = try courseScheduled(gpa, maker, seed, budget);
+            return course.violation();
+        }
+
+        /// A session on a scheduler, as it went (`courseScheduled`).
+        pub const Course = struct {
+            arena: ArenaAllocator,
+            /// The seed of the session.
+            seed: u64,
+            /// The invariant that did not hold, or null.
+            problem: ?[]const u8,
+            /// The whole history of the session, also of one that kept every invariant.
+            history: []const HistoryEntry,
+            /// How many tasks the scheduler started: the session's own, the host's core thread and
+            /// one for each effect an executor was started for.
+            tasks: u32,
+            /// How many times the scheduler changed from one task to another.
+            switches: u64,
+            /// A hash of the tasks the scheduler changed to, in order.
+            order: u64,
+
+            pub fn deinit(c: Course) void {
+                c.arena.deinit();
+            }
+
+            /// The violation of the course, if it has one. It takes the course's memory: either
+            /// the violation is freed, or nothing is left to free.
+            pub fn violation(c: Course) ?HostedViolation {
+                const problem = c.problem orelse {
+                    c.arena.deinit();
+                    return null;
+                };
+                return .{ .arena = c.arena, .seed = c.seed, .problem = problem, .history = c.history };
+            }
+
+            /// Did the two sessions take the same course? The same history, entry by entry, with
+            /// the same end, and the same tasks in the same order.
+            pub fn eql(a: *const Course, b: *const Course) bool {
+                const same_end = if (a.problem) |problem|
+                    b.problem != null and std.mem.eql(u8, problem, b.problem.?)
+                else
+                    b.problem == null;
+                return same_end and a.tasks == b.tasks and a.switches == b.switches and a.order == b.order and
+                    typed.eql(a.history, b.history);
+            }
+        };
+
+        /// `simulateScheduled`, with the whole course of the session in place of its violation:
+        /// what two runs of one seed are compared by.
+        pub fn courseScheduled(gpa: Allocator, maker: anytype, seed: u64, budget: usize) !Course {
+            // The scheduler draws from a generator of its own, seeded apart from the simulator's.
+            var seeds: std.Random.SplitMix64 = .init(seed);
+            const scheduled = try Scheduled.create(gpa, seeds.next(), .{});
+            defer scheduled.destroy();
+            var owned: Owned = .{ .parent = gpa };
+            defer owned.deinit();
+            const io = scheduled.io();
+            // The session is a task of its own, so that the caller's is the one that hears where
+            // every task waits, wherever the session's waits then.
+            var reached: Underway = .{};
+            const a = owned.allocator();
+            const Maker = @TypeOf(maker);
+            const Result = @TypeOf(sessionOn(gpa, a, io, scheduled, &reached, maker, seed, budget));
+            const Root = struct {
+                gpa: Allocator,
+                a: Allocator,
+                io: std.Io,
+                scheduled: *Scheduled,
+                reached: *Underway,
+                maker: Maker,
+                seed: u64,
+                budget: usize,
+                went: Result = undefined,
+
+                fn run(r: *@This()) void {
+                    r.went = sessionOn(r.gpa, r.a, r.io, r.scheduled, r.reached, r.maker, r.seed, r.budget);
+                }
+            };
+            var root: Root = .{
+                .gpa = gpa,
+                .a = a,
+                .io = io,
+                .scheduled = scheduled,
+                .reached = &reached,
+                .maker = maker,
+                .seed = seed,
+                .budget = budget,
+            };
+            var task = io.concurrent(Root.run, .{&root}) catch return error.OutOfMemory;
+            scheduled.drain() catch {
+                // No task runs on: what they hold is freed at once, their stacks with the scheduler.
+                defer owned.freeAll();
+                var arena: ArenaAllocator = .init(gpa);
+                errdefer arena.deinit();
+                const history: []const HistoryEntry = if (reached.session) |session| session.history.items else &.{};
+                const problem = try std.fmt.allocPrint(arena.allocator(), "{f}", .{scheduled.waits()});
+                const kept = typed.clone(arena.allocator(), history);
+                return .{
+                    .arena = arena,
+                    .seed = seed,
+                    .problem = problem,
+                    .history = kept,
+                    .tasks = scheduled.started,
+                    .switches = scheduled.switches,
+                    .order = scheduled.course,
+                };
+            };
+            task.await(io);
+            const went = try root.went;
+            return .{
+                .arena = went.arena,
+                .seed = seed,
+                .problem = went.problem,
+                .history = went.history,
+                .tasks = scheduled.started,
+                .switches = scheduled.switches,
+                .order = scheduled.course,
+            };
+        }
+
+        /// What a session through a host left, in `arena`: the invariant that did not hold, if
+        /// one, and its history, which is empty where it kept them all on real threads.
+        const Went = struct {
+            arena: ArenaAllocator,
+            problem: ?[]const u8,
+            history: []const HistoryEntry,
+
+            fn of(gpa: Allocator, session: *const Session) Allocator.Error!Went {
+                var arena: ArenaAllocator = .init(gpa);
+                errdefer arena.deinit();
+                const a = arena.allocator();
+                const problem = if (session.problem) |problem| try a.dupe(u8, problem) else null;
+                const whole = problem != null or session.scheduled != null;
+                const history: []const HistoryEntry = if (whole) typed.clone(a, session.history.items) else &.{};
+                return .{ .arena = arena, .problem = problem, .history = history };
+            }
+
+            fn violation(w: Went, seed: u64) ?HostedViolation {
+                const problem = w.problem orelse {
+                    w.arena.deinit();
+                    return null;
+                };
+                return .{ .arena = w.arena, .seed = seed, .problem = problem, .history = w.history };
+            }
+        };
+
+        /// The session of a scheduler, for the task that waits for it: what it reads the history
+        /// from where every task waits.
+        const Underway = struct { session: ?*const Session = null };
+
+        /// A session through a host on `io`, with `a` for all it allocates and `gpa` for what it
+        /// returns. `scheduled` is the scheduler `io` is of, where it is one.
+        fn sessionOn(
+            gpa: Allocator,
+            a: Allocator,
+            io: std.Io,
+            scheduled: ?*Scheduled,
+            reached: ?*Underway,
+            maker: anytype,
+            seed: u64,
+            budget: usize,
+        ) !Went {
             const core = try maker.make(a);
             defer core.destroy();
-            var sim: Simulator = .init(a, core.runtime, core.world, seed, .{});
+            var turned: Turned = undefined;
+            var world = core.world;
+            if (comptime Scheduled.supported) if (scheduled) |on| {
+                turned = .{ .inner = core.world, .scheduled = on };
+                world = turned.world();
+            };
+            var sim: Simulator = .init(a, core.runtime, world, seed, .{});
             defer sim.deinit();
             var session: Session = .init(&sim, io, budget);
             defer session.deinit();
+            session.scheduled = scheduled;
+            if (reached) |r| r.session = &session;
+            defer if (reached) |r| {
+                r.session = null;
+            };
             sim.session = &session;
             sim.hosted = true;
             sim.listen();
@@ -5430,7 +5640,7 @@ pub fn Simulation(comptime M: type) type {
                     error.Violation => session.stop(sim.problem),
                     error.OutOfMemory => return error.OutOfMemory,
                 }
-                return session.violation(gpa);
+                return Went.of(gpa, &session);
             };
 
             var routes: [effect_count]Host.Route = undefined;
@@ -5448,8 +5658,104 @@ pub fn Simulation(comptime M: type) type {
             _ = host.start();
             session.ended.waitUncancelable(io);
             host.destroy();
-            return session.violation(gpa);
+            return Went.of(gpa, &session);
         }
+
+        /// The world of a session on a scheduler: each hook of `inner`, with a turn of the
+        /// scheduler's before it and after.
+        const Turned = struct {
+            inner: World,
+            scheduled: *Scheduled,
+
+            fn world(t: *Turned) World {
+                return .{ .ptr = t, .vtable = &vtable, .leaves = t.inner.leaves, .takes_calls = t.inner.takes_calls };
+            }
+
+            /// Gives the scheduler a turn, and returns the world of the hook.
+            fn turn(p: *anyopaque) *const Turned {
+                const t: *const Turned = @ptrCast(@alignCast(p));
+                t.scheduled.turn();
+                return t;
+            }
+
+            fn execute(a: Allocator, p: *anyopaque, request: *const Request, told: bool) anyerror!Outcome {
+                const t = turn(p);
+                defer t.scheduled.turn();
+                return t.inner.vtable.execute(a, t.inner.ptr, request, told);
+            }
+
+            fn candidates(
+                a: Allocator,
+                p: *anyopaque,
+                place: Place,
+                name: []const u8,
+                window: ?*const OpenWindow,
+            ) anyerror!?Candidates {
+                const t = turn(p);
+                defer t.scheduled.turn();
+                return t.inner.vtable.candidates(a, t.inner.ptr, place, name, window);
+            }
+
+            fn begin(p: *anyopaque, seed: u64) anyerror!void {
+                const t = turn(p);
+                defer t.scheduled.turn();
+                return t.inner.vtable.begin(t.inner.ptr, seed);
+            }
+
+            fn disturb(a: Allocator, p: *anyopaque, random: std.Random) anyerror!Disturbed {
+                const t = turn(p);
+                defer t.scheduled.turn();
+                return t.inner.vtable.disturb(a, t.inner.ptr, random);
+            }
+
+            fn fail(a: Allocator, p: *anyopaque, request: *const Request, name: M.Error) anyerror!?OpError {
+                const t = turn(p);
+                defer t.scheduled.turn();
+                return t.inner.vtable.fail(a, t.inner.ptr, request, name);
+            }
+
+            fn check(p: *anyopaque, sim: *const Simulator, shown: *const Shown, problems: *Problems) anyerror!void {
+                const t = turn(p);
+                defer t.scheduled.turn();
+                return t.inner.vtable.check(t.inner.ptr, sim, shown, problems);
+            }
+
+            fn post(a: Allocator, p: *anyopaque, run: Rt.Run, random: std.Random) anyerror!?Posted {
+                const t = turn(p);
+                defer t.scheduled.turn();
+                return t.inner.vtable.post(a, t.inner.ptr, run, random);
+            }
+
+            fn left(
+                a: Allocator,
+                p: *anyopaque,
+                request: *const Request,
+                failure: OpError,
+                random: std.Random,
+            ) anyerror!void {
+                const t = turn(p);
+                defer t.scheduled.turn();
+                return t.inner.vtable.left(a, t.inner.ptr, request, failure, random);
+            }
+
+            fn calls(p: *anyopaque, held: []const Rt.InTurn) anyerror!void {
+                const t = turn(p);
+                defer t.scheduled.turn();
+                return t.inner.vtable.calls(t.inner.ptr, held);
+            }
+
+            const vtable: World.VTable = .{
+                .execute = execute,
+                .candidates = candidates,
+                .begin = begin,
+                .disturb = disturb,
+                .fail = fail,
+                .check = check,
+                .post = post,
+                .left = left,
+                .calls = calls,
+            };
+        };
 
         /// Replays the history of a hosted session on a fresh core of `maker` (see `simulate`),
         /// on the caller's thread: each message to the runtime and each hook of the world where
@@ -5703,6 +6009,65 @@ const Locked = struct {
         const l = lock(p);
         defer l.unlock();
         l.parent.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+/// An allocator that knows what it handed out and did not get back, so that all of it is freed
+/// at once (`freeAll`): what the tasks of a session hold in which every task waits, and none
+/// runs on to free it. For one thread.
+const Owned = struct {
+    parent: Allocator,
+    /// The length and the alignment of each block that is out, by its address.
+    out: std.AutoHashMapUnmanaged(usize, Block) = .empty,
+
+    const Block = struct { len: usize, alignment: std.mem.Alignment };
+
+    fn allocator(o: *Owned) Allocator {
+        return .{ .ptr = o, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn deinit(o: *Owned) void {
+        o.out.deinit(o.parent);
+    }
+
+    /// Frees every block that is out.
+    fn freeAll(o: *Owned) void {
+        var blocks = o.out.iterator();
+        while (blocks.next()) |entry| {
+            const memory: [*]u8 = @ptrFromInt(entry.key_ptr.*);
+            o.parent.rawFree(memory[0..entry.value_ptr.len], entry.value_ptr.alignment, @returnAddress());
+        }
+        o.out.clearRetainingCapacity();
+    }
+
+    fn alloc(p: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const o: *Owned = @ptrCast(@alignCast(p));
+        o.out.ensureUnusedCapacity(o.parent, 1) catch return null;
+        const memory = o.parent.rawAlloc(len, alignment, ret_addr) orelse return null;
+        o.out.putAssumeCapacity(@intFromPtr(memory), .{ .len = len, .alignment = alignment });
+        return memory;
+    }
+
+    fn resize(p: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const o: *Owned = @ptrCast(@alignCast(p));
+        if (!o.parent.rawResize(memory, alignment, new_len, ret_addr)) return false;
+        o.out.getPtr(@intFromPtr(memory.ptr)).?.len = new_len;
+        return true;
+    }
+
+    fn remap(p: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const o: *Owned = @ptrCast(@alignCast(p));
+        o.out.ensureUnusedCapacity(o.parent, 1) catch return null;
+        const moved = o.parent.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+        _ = o.out.remove(@intFromPtr(memory.ptr));
+        o.out.putAssumeCapacity(@intFromPtr(moved), .{ .len = new_len, .alignment = alignment });
+        return moved;
+    }
+
+    fn free(p: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const o: *Owned = @ptrCast(@alignCast(p));
+        _ = o.out.remove(@intFromPtr(memory.ptr));
+        o.parent.rawFree(memory, alignment, ret_addr);
     }
 };
 
