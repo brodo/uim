@@ -106,8 +106,10 @@ The API of each part is described at the top of its file and on its declarations
   event withholds to their conditions, and counts each reason a view can give as a point. It
   reads the answer of a projection for the top view's param as an input of the conditions. It runs
   random sessions (`simulate`) and explorations (`explore`), which replay the prefix of a
-  point of the machine and go on from there. A way of a route has a point where some place takes
-  it, tried at compile time, and a maker names the points no round can reach, which an
+  point of the machine and go on from there. Each random session, and each round after its
+  prefix, leaves out kinds of message, holding effects in flight and actions of its own, as
+  swarm testing does, and one in three keeps them all (`Swarm`). A way of a route has a point
+  where some place takes it, tried at compile time, and a maker names the points no round can reach, which an
   exploration takes as settled and holds against every round. An exploration runs several seeds
   at once, each on a thread of its own with cores its maker makes there, and returns the points
   every seed missed, how many seeds reached each other point, and the violation of the first

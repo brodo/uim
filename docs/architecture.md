@@ -589,6 +589,22 @@ while a context menu is open.
 - **One seed.** Every choice comes from one seeded random generator and the core is
   deterministic, so running a seed again reproduces its violation. Each seed runs twice and both
   runs must take the same course.
+- **Features left out (swarm testing).** A random session leaves out features of its own, as
+  swarm testing does (Groce, Zhang, Eide, Chen and Regehr, "Swarm Testing", ISSTA 2012): each
+  kind of message but sending an action (an edit, a misuse, an outcome of an effect, a failure,
+  progress, a cancel, a task, a change from outside, a post and a late report), holding an
+  effect in flight, and each action of the machine, each kept or left out by a fair coin. The
+  features come from the session's seed, from a generator of their own, so its other choices
+  are those of a session that keeps every feature, and one session in `Swarm.full` (three) keeps
+  every feature. A feature left out no longer undoes what another builds up, as a stack's `pop`
+  undoes its `push`: with no action that goes back a session goes deep, and with no outcome
+  sent the effects in flight pile up until the session settles. The kinds it keeps share the
+  length of the session that every kind would share. Where no kind it keeps has a message to
+  send now, a session chooses as one that keeps every feature does, so it never stands still;
+  the quit a session through a host sends is drawn apart from the actions it keeps. A
+  violation names the features its session left out. `Options.swarm` sets the share of
+  sessions that keep every feature, and `Swarm.off` makes every one keep them
+  (`test/swarm_test.zig`).
 - **A world that behaves at random.** The `start` step holds a seed for the world, drawn from
   the generator, and the world's optional `begin(seed)` hook gets it before the runtime starts
   ([ADR 0070](../../docs/adr/index.md#0070)). The
@@ -702,7 +718,11 @@ from where earlier sessions reached something new, and says what no session reac
   valid, an edit of that form comes before them, until four edits of the round left it invalid
   there. An edit of a round sets every field of its form now and then, and more often than not
   where it comes first, each from what the world says a user could pick and from its type
-  otherwise; an edit of a random session sets one field. `budget.rounds` bounds the rounds; the
+  otherwise; an edit of a random session sets one field. The messages after the prefix keep the
+  round's features (**Features left out**, `budget.swarm`): an action the round leaves out is
+  not sent, nor counts as one never sent there, in that round, and a failure, a late report or
+  an edit that would come first comes only in a round that keeps its kind. The prefix sends
+  what it recorded. `budget.rounds` bounds the rounds; the
   exploration ends before when every point is reached but those the maker names. The first
   round starts from nothing,
   and so does one in `budget.starts`, with a new seed for the world: a prefix carries the seed

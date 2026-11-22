@@ -310,10 +310,11 @@ test "every kind of message is sent" {
     var seen: std.EnumSet(std.meta.Tag(Busy.Step)) = .empty;
     var picked: usize = 0;
     var progress: i64 = 0;
+    // Sessions that keep every feature (`sim.Swarm`).
     for (1..4) |seed| {
         const core = try mk.make(gpa);
         defer core.destroy();
-        var s: Busy.Simulator = .init(gpa, core.runtime, core.world, seed, .{});
+        var s: Busy.Simulator = .init(gpa, core.runtime, core.world, seed, .{ .swarm = .off });
         defer s.deinit();
         try expect(try s.run(600) == null);
         for (s.steps.items) |recorded| seen.insert(recorded.step);
@@ -377,7 +378,7 @@ test "a union in a payload is a case the simulator chooses, with a value it make
     for (0..4) |seed| {
         const core = try mk.make(gpa);
         defer core.destroy();
-        var s: Busy.Simulator = .init(gpa, core.runtime, core.world, seed, .{});
+        var s: Busy.Simulator = .init(gpa, core.runtime, core.world, seed, .{ .swarm = .off });
         defer s.deinit();
         try expect(try s.run(400) == null);
         for (s.log.items) |line| {
@@ -464,7 +465,9 @@ test "a violation is printed with its seed and its last messages" {
     const text = try gpa.print("{f}", .{v});
     defer gpa.free(text);
     try expectContains(text, "a dialog is open\n  last messages:\n  ");
-    try expect(std.mem.endsWith(u8, text, "\n  send open {}"));
+    // The last message last, then the features the session left out (`sim.Swarm`).
+    try expectContains(text, "\n  send open {}\n  the session's features: ");
+    try expect(std.mem.indexOf(u8, text, "\n  the session's features: ").? > text.len - 120);
 }
 
 test "steps replay the course of a run" {
@@ -535,7 +538,7 @@ const Leaving = struct {
 test "a world is told what an effect the simulator fails or cancels left, and a replay tells it again" {
     const first = try Leaving.create();
     defer first.destroy();
-    var s: Busy.Simulator = .init(gpa, first.core.runtime, first.world, 3, .{});
+    var s: Busy.Simulator = .init(gpa, first.core.runtime, first.world, 3, .{ .swarm = .off });
     defer s.deinit();
     try expect(try s.run(600) == null);
     // Once for each effect failed and each call cancelled, and for nothing that finished.
@@ -649,7 +652,8 @@ test "the invariants are checked after a change from outside that notified nothi
     const mk: Quiet.Make = .{ .forbidden = 2 };
     var unnotified = false;
     for (0..20) |seed| {
-        const v = (try Busy.simulate(gpa, &mk, seed, 200)) orelse return error.TestExpectedViolation;
+        const v = (try Busy.simulateWith(gpa, &mk, seed, 200, .{ .swarm = .off })) orelse
+            return error.TestExpectedViolation;
         defer v.deinit();
         try expectEqualStrings("2 changes from outside", v.problem);
         try expect(std.mem.startsWith(u8, lastLine(v), "change"));
@@ -722,7 +726,7 @@ test "a world with only the hook its machine needs: the data of its errors" {
         }
     };
     var slow: Slow = .{};
-    var s: Busy.Simulator = .init(gpa, core.runtime, .of(&slow), 5, .{});
+    var s: Busy.Simulator = .init(gpa, core.runtime, .of(&slow), 5, .{ .swarm = .off });
     defer s.deinit();
     try expect(try s.run(400) == null);
     try expect(slow.failed != 0);
@@ -1442,7 +1446,7 @@ test "a core whose state answers a prefix kept for its values differently the se
     // most where the message reached no point first: in 200 messages two `up`s come in a
     // row. Replayed in a later core, whose dial doesn't turn, such a prefix sends its
     // messages again but ends with the dial at the start.
-    const found = try S.explore(gpa, io, &mk, &.{1}, .{ .rounds = 100, .messages = 200 });
+    const found = try S.explore(gpa, io, &mk, &.{1}, .{ .rounds = 100, .messages = 200, .swarm = .off });
     const v = found.violation orelse {
         found.deinit();
         return error.TestExpectedViolation;
@@ -1517,8 +1521,10 @@ test "an exploration sends an action again while a case of the route it leads to
     // route's `otherwise` was not, so a prefix that ends where `go` is available weighs as if it
     // was never sent, and `go` comes first there. An exploration that does so only for what was
     // never sent doesn't open the vault in as many rounds with this seed, and does with 28 seeds
-    // of 1 to 40: the switch must be off while `go` is chosen among seventeen actions.
-    const found = try S.explore(gpa, io, &mk, &.{1}, .{ .rounds = rounds, .messages = messages });
+    // of 1 to 40: the switch must be off while `go` is chosen among seventeen actions. Each round
+    // keeps every feature (`sim.Swarm`), so `go` is offered in every one.
+    const budget: S.Budget = .{ .rounds = rounds, .messages = messages, .swarm = .off };
+    const found = try S.explore(gpa, io, &mk, &.{1}, budget);
     defer found.deinit();
     try expect(found.violation == null);
     try expect(found.coverage.has(.{ .case = .{ .route = .@"Go.Route", .case = 0 } }));
@@ -1976,12 +1982,13 @@ test "an exploration fills in a form that random sessions of as many messages do
     for (0..rounds) |seed| {
         const core = try mk.make(gpa);
         defer core.destroy();
-        var s: S.Simulator = .init(gpa, core.runtime, core.world, seed, .{});
+        var s: S.Simulator = .init(gpa, core.runtime, core.world, seed, .{ .swarm = .off });
         defer s.deinit();
         try expect(try s.run(messages) == null);
         for (s.log.items) |line| opened += @intFromBool(std.mem.startsWith(u8, line, "send sign"));
     }
-    // They open the dialog often, and leave it before its form is filled in.
+    // Keeping every feature, they open the dialog often, and leave it before its form is filled
+    // in. (A session that leaves out the actions that leave the dialog may fill it in.)
     try expect(opened > rounds);
     try expect(!seen.contains(.Joined));
 
@@ -2043,7 +2050,7 @@ test "an edit gives up first place on a form the world has no valid values for" 
     var visits: Signup.Visits = .{};
     const mk: Signup.Make = .{ .seen = &seen, .without_mail = true, .visits = &visits };
     const messages = 20;
-    const found = try S.explore(gpa, io, &mk, &.{1}, .{ .rounds = 60, .messages = messages });
+    const found = try S.explore(gpa, io, &mk, &.{1}, .{ .rounds = 60, .messages = messages, .swarm = .off });
     defer found.deinit();
     try expect(found.violation == null);
     const coverage = found.coverage;
@@ -2062,7 +2069,7 @@ test "the seeds of an exploration run at once, and a point any of them reaches i
     const mk: Lottery.Make = .{};
     // In ten rounds, seeds 3 and 7 start a world where `go` is available and open the vault;
     // seed 1 doesn't.
-    const budget: S.Budget = .{ .rounds = 10, .messages = 20, .starts = 4 };
+    const budget: S.Budget = .{ .rounds = 10, .messages = 20, .starts = 4, .swarm = .off };
     const seeds = [_]u64{ 1, 3, 7 };
     var alone: [seeds.len]S.Explored = undefined;
     for (&alone, seeds) |*each, seed| each.* = try S.explore(gpa, io, &mk, &.{seed}, budget);
@@ -2112,7 +2119,8 @@ test "the seeds of an exploration run at once, and a point any of them reaches i
 test "an exploration says how thin its coverage is: the points fewer seeds reached" {
     const S = Lottery.S;
     const mk: Lottery.Make = .{};
-    const found = try S.explore(gpa, io, &mk, &.{ 1, 3, 7 }, .{ .rounds = 10, .messages = 20, .starts = 4 });
+    const budget: S.Budget = .{ .rounds = 10, .messages = 20, .starts = 4, .swarm = .off };
+    const found = try S.explore(gpa, io, &mk, &.{ 1, 3, 7 }, budget);
     defer found.deinit();
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();

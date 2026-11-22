@@ -39,6 +39,13 @@
 //! behaves randomly gets a seed of its own with the `start` step (`begin`),
 //! which the step keeps, so a replay gives it the same one.
 //!
+//! Each random session, and each round of an exploration after its prefix,
+//! leaves out features of its own, as swarm testing does (`Swarm`): kinds of
+//! message, holding effects in flight, and actions of the machine, each by a
+//! fair coin drawn from its seed; one in `Swarm.full` keeps every feature. A
+//! violation names the features its session left out. Replayed steps send what
+//! was recorded, whatever the features.
+//!
 //!     const S = uim.sim.Simulation(machine);
 //!     if (try S.simulate(gpa, &maker, 7, 300)) |found| {
 //!         const short = try S.shrink(gpa, &maker, found, 400);
@@ -76,8 +83,8 @@
 //! point the maker names in its `never` counts as reached, is not missed, and
 //! a round that reaches it is a violation; the exploration ends once every
 //! other point is reached. Now and then a round starts from
-//! nothing with a new seed for the world. It goes on with random messages that
-//! prefer what was never done: an action never sent in its view, or one that
+//! nothing with a new seed for the world. It goes on with random messages, of
+//! the features it keeps, that prefer what was never done: an action never sent in its view, or one that
 //! leads to such a case, an edit where an action never sent waits for a
 //! valid form, which may fill the whole form, until a few edits left it
 //! invalid, and an error an effect never ended with. A prefix that replays
@@ -149,6 +156,28 @@ pub const Candidates = union(enum) {
 pub const Options = struct {
     /// How likely an effect stays in flight instead of finishing at once.
     keepsInFlightchance: f64 = 0.4,
+    /// The features each session leaves out (`Swarm`).
+    swarm: Swarm = .{},
+};
+
+/// Swarm testing (Groce, Zhang, Eide, Chen and Regehr, "Swarm Testing", ISSTA 2012): each random
+/// session, and each round of an exploration after its prefix, keeps a set of features of its own
+/// and leaves the others out, each by a fair coin, drawn from the session's seed. The features
+/// are the kinds of message but sending an action (an edit, a misuse, an outcome of an effect, a
+/// failure, progress, a cancel, a task, a change from outside, a post and a late report), holding
+/// an effect in flight, and each action of the machine. A feature left out suppresses nothing
+/// another builds up: with no action that goes back, a session goes deep; with no outcome sent,
+/// the effects in flight pile up until the session settles; and a few kinds of message share a
+/// session's length that every kind would share. One session in `full` keeps every feature, so
+/// what needs many features at once is still reached. A session where no kind of message it keeps
+/// has one to send now sends one of any kind, as one that keeps every feature does, so it never
+/// stands still. Replaying recorded steps sends what was recorded, whatever the features.
+pub const Swarm = struct {
+    /// One session in this many keeps every feature; 1 keeps every feature in every session.
+    full: u32 = 3,
+
+    /// Every session keeps every feature.
+    pub const off: Swarm = .{ .full = 1 };
 };
 
 /// How many edits of a round may leave the form of a view invalid before an
@@ -854,6 +883,47 @@ pub fn Simulation(comptime M: type) type {
         const action_count = @typeInfo(M.Action).@"enum".field_names.len;
         const no_point = std.math.maxInt(u32);
 
+        /// The features a session keeps (`Swarm`): the kinds of message, holding an effect in
+        /// flight, and the actions. Sending an action is no feature: every session keeps it.
+        const Features = struct {
+            kinds: [choice_count]bool = @splat(true),
+            hold: bool = true,
+            actions: [action_count]bool = @splat(true),
+            /// Every feature is kept.
+            full: bool = true,
+
+            const choice_count = @typeInfo(Choice).@"enum".field_names.len;
+
+            /// The features of the session of `seed`, from a generator of their own, so the
+            /// session's other choices are those of a session that keeps every feature.
+            fn draw(seed: u64, swarm: Swarm) Features {
+                if (swarm.full <= 1) return .{};
+                var prng: std.Random.DefaultPrng = .init(seed ^ 0x5357_4152_4d00_0000);
+                const r = prng.random();
+                if (r.uintLessThan(u32, swarm.full) == 0) return .{};
+                var out: Features = .{ .full = false };
+                for (&out.kinds, 0..) |*kept, i| {
+                    if (@as(Choice, @fromBackingInt(@intCast(i))) != .send) kept.* = r.boolean();
+                }
+                out.hold = r.boolean();
+                for (&out.actions) |*kept| kept.* = r.boolean();
+                return out;
+            }
+
+            /// What the session leaves out, for a violation: the kinds of message, holding, and
+            /// how many actions.
+            pub fn format(f: Features, w: *std.Io.Writer) std.Io.Writer.Error!void {
+                if (f.full) return w.writeAll("every feature");
+                try w.writeAll("left out:");
+                for (f.kinds, 0..) |kept, i| {
+                    if (!kept) try w.print(" {t}", .{@as(Choice, @fromBackingInt(@intCast(i)))});
+                }
+                if (!f.hold) try w.writeAll(" hold");
+                const left_out = std.mem.count(bool, &f.actions, &.{false});
+                try w.print(", {d} of {d} actions", .{ left_out, action_count });
+            }
+        };
+
         /// For each view and action, the place of its point in `points`, `no_point` if the view
         /// doesn't accept the action or doesn't offer it.
         const action_points: [tables.views.len][action_count]u32 = blk: {
@@ -1154,6 +1224,9 @@ pub fn Simulation(comptime M: type) type {
             problem: []const u8,
             log: []const []const u8,
             steps: []const Recorded,
+            /// The features the session that found it left out (`Swarm`), where it sent random
+            /// messages; empty for one a replay found.
+            features: []const u8 = "",
 
             pub fn deinit(v: Violation) void {
                 v.arena.deinit();
@@ -1168,13 +1241,22 @@ pub fn Simulation(comptime M: type) type {
                 for (log, v.log) |*to, from| to.* = try a.dupe(u8, from);
                 const problem = try a.dupe(u8, v.problem);
                 const steps = typed.clone(a, v.steps);
+                const features = try a.dupe(u8, v.features);
                 // The arena is copied last, once it holds every block it took.
-                return .{ .arena = arena, .seed = v.seed, .problem = problem, .log = log, .steps = steps };
+                return .{
+                    .arena = arena,
+                    .seed = v.seed,
+                    .problem = problem,
+                    .log = log,
+                    .steps = steps,
+                    .features = features,
+                };
             }
 
             pub fn format(v: Violation, w: *std.Io.Writer) std.Io.Writer.Error!void {
                 try w.print("seed {d}, message {d}: {s}\n  last messages:", .{ v.seed, v.log.len, v.problem });
                 for (v.log[v.log.len -| 12..]) |line| try w.print("\n  {s}", .{line});
+                if (v.features.len != 0) try w.print("\n  the session's features: {s}", .{v.features});
             }
         };
 
@@ -1591,6 +1673,14 @@ pub fn Simulation(comptime M: type) type {
             /// In the replay of a hosted session, a message of the session's waited to be
             /// handled where the invariants are checked now (`settled`).
             waits: bool = false,
+            /// The features the random messages of the session keep (`Swarm`), drawn from its
+            /// seed. A replayed step sends what was recorded, whatever they are.
+            features: Features,
+            /// A random message is chosen with every feature kept: none the session keeps had
+            /// one to send (`pickOne`).
+            relaxed: bool = false,
+            /// The session chose a random message: a violation names its features.
+            chose: bool = false,
 
             /// A simulator for a runtime that has not been started. `rt` and
             /// what `world` points to must outlive it. While it runs, it is the
@@ -1602,6 +1692,7 @@ pub fn Simulation(comptime M: type) type {
                     .world = world,
                     .seed = seed,
                     .options = options,
+                    .features = .draw(seed, options.swarm),
                     .prng = .init(seed),
                     .record = .init(gpa),
                     .scratch = .init(gpa),
@@ -1790,12 +1881,13 @@ pub fn Simulation(comptime M: type) type {
             }
 
             /// In an exploration, does the top view of a window have an available action never
-            /// sent there?
+            /// sent there, which the round keeps?
             fn unsentAvailable(sim: *Simulator) Err!bool {
                 const ex = sim.explorer orelse return false;
                 for (sim.rt.windows(sim.scratch.allocator())) |ref| {
                     const view = (sim.rt.top(ref.id) orelse continue).view;
                     for (sim.rt.availableActions(ref.id)) |action| {
+                        if (!sim.keepsAction(action)) continue;
                         if (!ex.reached(.{ .action = .{ .view = view, .action = action } })) return true;
                     }
                 }
@@ -1811,16 +1903,18 @@ pub fn Simulation(comptime M: type) type {
                 const ex = sim.explorer orelse return null;
                 const form = w.form orelse return null;
                 const view = (w.top() orelse return null).view;
-                if (w.closing or form.valid or !unsentNeedsForm(ex, view)) return null;
+                if (w.closing or form.valid or !sim.unsentNeedsForm(ex, view)) return null;
                 if (sim.invalid_edits[@backingInt(view)] >= edit_tries) return null;
                 return form.form();
             }
 
-            /// Does `view` accept an action that needs a valid form and was never sent there?
-            fn unsentNeedsForm(ex: *const Explorer, view: M.View) bool {
+            /// Does `view` accept an action that needs a valid form, was never sent there, and
+            /// that the round keeps?
+            fn unsentNeedsForm(sim: *const Simulator, ex: *const Explorer, view: M.View) bool {
                 for (viewOf(view).accepts) |info| {
                     if (!info.def.valid_form) continue;
                     const action: M.Action = @fromBackingInt(@intCast(info.def.action));
+                    if (!sim.keepsAction(action)) continue;
                     if (!ex.reached(.{ .action = .{ .view = view, .action = action } })) return true;
                 }
                 return false;
@@ -1833,7 +1927,7 @@ pub fn Simulation(comptime M: type) type {
                 const ex = sim.explorer orelse return false;
                 const wants = for (sim.rt.windows(sim.scratch.allocator())) |ref| {
                     const view = (sim.rt.top(ref.id) orelse continue).view;
-                    if (unsentNeedsForm(ex, view)) break true;
+                    if (sim.unsentNeedsForm(ex, view)) break true;
                 } else false;
                 if (!wants) return false;
                 const shown = try sim.shownNow() orelse return false;
@@ -1900,9 +1994,30 @@ pub fn Simulation(comptime M: type) type {
                 }
             }
 
+            /// Does the session keep the kind of message `choice` (`Swarm`)?
+            fn keepsKind(sim: *const Simulator, choice: Choice) bool {
+                return sim.relaxed or sim.features.kinds[@backingInt(choice)];
+            }
+
+            /// Does the session keep the action `action` (`Swarm`)?
+            fn keepsAction(sim: *const Simulator, action: M.Action) bool {
+                return sim.relaxed or sim.features.actions[@backingInt(action)];
+            }
+
             /// Chooses a kind of message by weight, and a message of that kind, and sends it, or
-            /// tries another kind where there is none to send now. False if no kind has one.
+            /// tries another kind where there is none to send now. Where no kind the session
+            /// keeps has one, it chooses as a session that keeps every feature does. False if no
+            /// kind has one.
             fn pickOne(sim: *Simulator) Err!bool {
+                sim.chose = true;
+                if (try sim.pickKept()) return true;
+                if (sim.features.full) return false;
+                sim.relaxed = true;
+                defer sim.relaxed = false;
+                return sim.pickKept();
+            }
+
+            fn pickKept(sim: *Simulator) Err!bool {
                 var left = try sim.weights();
                 while (true) {
                     var total: u32 = 0;
@@ -1965,9 +2080,9 @@ pub fn Simulation(comptime M: type) type {
                 const in_flight: u32 = @intFromBool((try sim.flying()).len != 0);
                 // In an exploration, what was never done comes first: an edit where an action
                 // never sent waits for a valid form, before an action that is available.
-                const to_fill: u32 = @intFromBool(try sim.editMissing());
+                const to_fill: u32 = @intFromBool(sim.keepsKind(.edit) and try sim.editMissing());
                 const unsent: u32 = @intFromBool(to_fill == 0 and try sim.unsentAvailable());
-                const to_fail: u32 = @intFromBool(sim.heldUnfailed() != null);
+                const to_fail: u32 = @intFromBool(sim.keepsKind(.fail) and sim.heldUnfailed() != null);
                 const runs_on: u32 = @intFromBool(has_sources and sim.rt.runs.items.len != 0);
                 sim.prunePassed();
                 const passed: u32 = @intFromBool(sim.passed.items.len != 0);
@@ -1976,19 +2091,22 @@ pub fn Simulation(comptime M: type) type {
                 // progress of an executor's effect from the shell, nor its outcome.
                 const serial: u32 = @intFromBool(!sim.hosted);
                 var out: [@typeInfo(Choice).@"enum".field_names.len]u32 = undefined;
-                for (&out, 0..) |*w, i| w.* = switch (@as(Choice, @fromBackingInt(@intCast(i)))) {
-                    .send => 10 + 30 * unsent,
-                    .edit => 4 + 120 * to_fill,
-                    .misuse => 1,
-                    .finish => 6 * held * serial,
-                    .fail => 2 * held + 20 * to_fail,
-                    .progress => in_flight * serial,
-                    .cancel => in_flight,
-                    .task => @intFromBool(has_tasks),
-                    .change => 2,
-                    .post => runs_on,
-                    .late => (passed + late_weight * unreported) * serial,
-                };
+                for (&out, 0..) |*w, i| {
+                    const choice: Choice = @fromBackingInt(@intCast(i));
+                    w.* = if (!sim.keepsKind(choice)) 0 else switch (choice) {
+                        .send => 10 + 30 * unsent,
+                        .edit => 4 + 120 * to_fill,
+                        .misuse => 1,
+                        .finish => 6 * held * serial,
+                        .fail => 2 * held + 20 * to_fail,
+                        .progress => in_flight * serial,
+                        .cancel => in_flight,
+                        .task => @intFromBool(has_tasks),
+                        .change => 2,
+                        .post => runs_on,
+                        .late => (passed + late_weight * unreported) * serial,
+                    };
+                }
                 return out;
             }
 
@@ -2190,10 +2308,11 @@ pub fn Simulation(comptime M: type) type {
                     if (recorded.len == 0) break :blk false;
                     sim.replaying = recorded[1..];
                     break :blk recorded[0];
-                } else if (sim.unfailed(request) or sim.lateFor(request.call.id))
+                } else if ((sim.keepsKind(.fail) and sim.unfailed(request)) or
+                    (sim.keepsKind(.late) and sim.lateFor(request.call.id)))
                     true
                 else
-                    sim.random().float(f64) < sim.options.keepsInFlightchance;
+                    sim.features.hold and sim.random().float(f64) < sim.options.keepsInFlightchance;
                 try sim.defers.append(sim.record.allocator(), held);
                 sim.steps.items[sim.steps.items.len - 1].defers = sim.defers.items;
                 return held;
@@ -2424,9 +2543,10 @@ pub fn Simulation(comptime M: type) type {
                 return false;
             }
 
-            /// Sorts the actions `actions` offered in the window `w`, or by the app for null: those
-            /// an exploration wants first into `fresh`, those that quit, which a session through a
-            /// host sends, into `quits`, and the others as a place of `places`, where there are some.
+            /// Sorts the actions `actions` offered in the window `w`, or by the app for null, but
+            /// those the session leaves out (`Swarm`): those an exploration wants first into
+            /// `fresh`, those that quit, which a session through a host sends whatever it leaves
+            /// out, into `quits`, and the others as a place of `places`, where there are some.
             fn sortOffered(
                 sim: *Simulator,
                 a: Allocator,
@@ -2439,6 +2559,9 @@ pub fn Simulation(comptime M: type) type {
                 const view: ?M.View = if (w) |open| if (open.top()) |top| top.view else null else null;
                 var others: std.ArrayList(M.Action) = .empty;
                 for (actions) |action| {
+                    // A session through a host draws its quit apart from the features.
+                    const quits_hosted = sim.hosted and defOf(w, action).?.do == .quit;
+                    if (!quits_hosted and !sim.keepsAction(action)) continue;
                     if (sim.explorer) |ex| if (view) |v| if (ex.wants(v, action)) {
                         try fresh.append(a, .{ .window = w, .action = action });
                         continue;
@@ -3847,12 +3970,15 @@ pub fn Simulation(comptime M: type) type {
 
             /// The violation that ended the run. It takes the record with it.
             fn takeViolation(sim: *Simulator) Violation {
+                const features = if (!sim.chose) "" else sim.record.allocator().print("{f}", .{sim.features}) catch
+                    "(not kept: the simulator ran out of memory)";
                 const v: Violation = .{
                     .arena = sim.record,
                     .seed = sim.seed,
                     .problem = sim.problem,
                     .log = sim.log.items,
                     .steps = sim.steps.items,
+                    .features = features,
                 };
                 sim.record = .init(sim.gpa);
                 sim.log = .empty;
@@ -3870,15 +3996,20 @@ pub fn Simulation(comptime M: type) type {
         /// the fields `runtime: *Rt` (not started) and `world: World`, and with
         /// `destroy()`.
         pub fn simulate(gpa: Allocator, maker: anytype, seed: u64, steps: usize) !?Violation {
+            return simulateWith(gpa, maker, seed, steps, .{});
+        }
+
+        /// `simulate`, with the simulator's `options`.
+        pub fn simulateWith(gpa: Allocator, maker: anytype, seed: u64, steps: usize, options: Options) !?Violation {
             const first_core = try maker.make(gpa);
             defer first_core.destroy();
-            var first: Simulator = .init(gpa, first_core.runtime, first_core.world, seed, .{});
+            var first: Simulator = .init(gpa, first_core.runtime, first_core.world, seed, options);
             defer first.deinit();
             if (try first.run(steps)) |v| return v;
 
             const second_core = try maker.make(gpa);
             defer second_core.destroy();
-            var second: Simulator = .init(gpa, second_core.runtime, second_core.world, seed, .{});
+            var second: Simulator = .init(gpa, second_core.runtime, second_core.world, seed, options);
             defer second.deinit();
             if (try second.run(steps)) |v| return v;
 
@@ -3911,6 +4042,8 @@ pub fn Simulation(comptime M: type) type {
             /// One round in this many starts from nothing, as the first does,
             /// with a seed for the world of its own; 0 for the first alone.
             starts: usize = 16,
+            /// The features each round leaves out after its prefix (`Swarm`).
+            swarm: Swarm = .{},
         };
 
         /// The points the explorations of all the seeds reached together, each with its
@@ -4383,7 +4516,9 @@ pub fn Simulation(comptime M: type) type {
         /// input of the conditions (`inputs`). A prefix weighs more with each
         /// such action at its end, and with each that leads to a case of a
         /// route no round took, the more the more seldom it was available.
-        /// The first round starts from nothing,
+        /// The messages after a prefix keep the round's features (`budget.swarm`):
+        /// an action the round leaves out is not sent, nor counts as one never
+        /// sent, in that round. The first round starts from nothing,
         /// and so does one in `budget.starts`, each with a seed for the world
         /// of its own, which its prefixes carry. A seed drives every choice of
         /// its exploration, so the same seeds and budget give the same rounds
@@ -4532,7 +4667,7 @@ pub fn Simulation(comptime M: type) type {
                 const chosen = if (rounds == 1 or from_nothing) null else try ex.choose(r);
                 const core = try maker.make(gpa);
                 defer core.destroy();
-                var sim: Simulator = .init(gpa, core.runtime, core.world, r.int(u64), .{});
+                var sim: Simulator = .init(gpa, core.runtime, core.world, r.int(u64), .{ .swarm = budget.swarm });
                 defer sim.deinit();
                 sim.explorer = &ex;
                 sim.never = never;
