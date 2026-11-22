@@ -46,6 +46,90 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&b.addRunArtifact(tests).step);
     }
 
+    // A process that ends in a session names it (src/sessions.zig): test/ends_in_session.zig
+    // runs a session of each kind on a machine whose app core asserts what the third put
+    // breaks. Each run passes only if it ends by the signal of an abort, with Zig's panic line
+    // and with what names the session on its standard error, which the build shows for no run
+    // that passes. A session on a scheduler names the same history each time; the others are
+    // held to what every course of theirs prints. Where assertions are off, or the platform has
+    // no such signal, nothing is run.
+    const os = target.result.os.tag;
+    const signalled = os == .linux or os.isDarwin() or os.isBSD();
+    if (signalled and (optimize == .debug or optimize == .safe)) {
+        const has_scheduler = sanitize_thread != true and switch (target.result.cpu.arch) {
+            .aarch64, .x86_64 => true,
+            else => false,
+        };
+        const swarm = ".{ .keepsInFlightchance = 0.4, .swarm = .{ .full = 3 } }";
+        const Ends = struct { root: []const u8, kind: []const u8, scheduler: bool = false, names: []const []const u8 };
+        for ([_]Ends{
+            .{ .root = "test/ends_in_session.zig", .kind = "simulate", .names = &.{
+                "panic: reached unreachable code",
+                "\nuim: the process ends in a session of the simulator, on its thread:\n" ++
+                    "  a session on one thread, seed 7, in the first of its two runs\n" ++
+                    "  it runs again by: simulateWith(gpa, &maker, 7, 60, " ++ swarm ++ ")\n",
+                "  the messages the runtime handled, 22:\n    start\n",
+                "\n  its step 23, the last that began: send put\n",
+            } },
+            .{ .root = "test/ends_in_session.zig", .kind = "explore", .names = &.{
+                "panic: reached unreachable code",
+                "  a round of an exploration, seed 7, round 2 of at most 50, the first 1 steps its prefix\n" ++
+                    "  it runs again by: explore(gpa, io, &maker, &.{7}, .{ .rounds = 50, .messages = 60, " ++
+                    ".starts = 16, .swarm = .{ .full = 3 } }), in its round 2\n",
+                "\n  its step 14, the last that began: the result of an effect of Op.Put\n",
+            } },
+            .{ .root = "test/ends_in_session.zig", .kind = "scheduled", .scheduler = true, .names = &.{
+                "panic: reached unreachable code",
+                "\nuim: the process ends in a session of the simulator, on its thread:\n" ++
+                    "  a session through a host on a scheduler, seed 1\n" ++
+                    "  it runs again by: courseScheduledWith(gpa, &maker, 1, 60, " ++ swarm ++ ")\n",
+                "  its history, 19 entries, the last the newest:\n" ++
+                    "    start, seed 1, the world's 14971601782005023387\n",
+                "      execute Put #3 at step 1\n      check\n    result of #3 at step 1\n\n",
+            } },
+            .{ .root = "test/ends_in_session.zig", .kind = "replay", .scheduler = true, .names = &.{
+                "panic: reached unreachable code",
+                "  a replay of a history of 57 entries on one thread, at entry 19\n" ++
+                    "  it runs again by: replayHosted(gpa, &maker, history), with its history\n",
+                "      execute Put #3 at step 1\n      check\n    result of #3 at step 1\n\n",
+            } },
+            // On the host's core thread, which entered no session.
+            .{ .root = "test/ends_in_session.zig", .kind = "threads", .names = &.{
+                "panic: reached unreachable code",
+                "\nuim: the process ends on a thread that entered no session of the simulator; 1 ran:\n" ++
+                    "  a session through a host on real threads, seed 1\n" ++
+                    "  on threads the seed may take another course; on a scheduler it runs by: " ++
+                    "simulateScheduled(gpa, &maker, 1, 60), a course of its own\n",
+                "entries, the last the newest:\n    start, seed 1, the world's 14971601782005023387\n",
+                "    result of #3 at step 1\n\n",
+            } },
+            // With the simulator's panic handler in the program's root: named before the panic.
+            .{ .root = "test/ends_in_session_panic.zig", .kind = "simulate", .names = &.{
+                "\n  its step 23, the last that began: send put\n\nthread ",
+                "panic: reached unreachable code",
+            } },
+        }) |case| {
+            if (case.scheduler and !has_scheduler) continue;
+            const program = b.addExecutable(.{
+                .name = "ends_in_session",
+                .root_module = b.createModule(.{
+                    .root_source_file = b.path(case.root),
+                    .target = target,
+                    .optimize = optimize,
+                    .sanitize_thread = sanitize_thread,
+                    .imports = &.{.{ .name = "uim", .module = uim }},
+                }),
+            });
+            const run = b.addRunArtifact(program);
+            run.setName(b.fmt("run ends_in_session {s}", .{case.kind}));
+            run.addArgs(&.{ case.kind, if (std.mem.eql(u8, case.kind, "simulate") or
+                std.mem.eql(u8, case.kind, "explore")) "7" else "1", "60" });
+            run.addCheck(.{ .expect_term = .{ .signal = .ABRT } });
+            for (case.names) |text| run.expectStdErrMatch(text);
+            test_step.dependOn(&run.step);
+        }
+    }
+
     // What doesn't compile: each file of test/refused/ holds one mistake, which
     // Zig's compiler, the C ABI, the header or the host refuses. Its build
     // passes only if it fails with the error beside it.

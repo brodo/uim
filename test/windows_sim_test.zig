@@ -30,12 +30,21 @@ const Core = struct {
     dirty: std.EnumSet(Doc) = .empty,
     seen: *Seen,
 
+    /// The seeds of an exploration, each on a thread of its own, set them at once.
     const Seen = struct {
         /// Two windows of one kind were open at once, and windows of two kinds.
-        two_docs: bool = false,
-        two_kinds: bool = false,
+        two_docs: std.atomic.Value(bool) = .init(false),
+        two_kinds: std.atomic.Value(bool) = .init(false),
         /// A window of the library showed its find dialog.
-        found: bool = false,
+        found: std.atomic.Value(bool) = .init(false),
+
+        fn all(s: *const Seen) bool {
+            return s.kinds() and s.found.load(.monotonic);
+        }
+
+        fn kinds(s: *const Seen) bool {
+            return s.two_docs.load(.monotonic) and s.two_kinds.load(.monotonic);
+        }
     };
 
     pub fn destroy(c: *Core) void {
@@ -102,11 +111,11 @@ const Core = struct {
             .Doc => docs += 1,
             .Library => {
                 libraries += 1;
-                if (w.find(.FindDialog) != null) c.seen.found = true;
+                if (w.find(.FindDialog) != null) c.seen.found.store(true, .monotonic);
             },
         };
-        if (docs >= 2) c.seen.two_docs = true;
-        if (docs != 0 and libraries != 0) c.seen.two_kinds = true;
+        if (docs >= 2) c.seen.two_docs.store(true, .monotonic);
+        if (docs != 0 and libraries != 0) c.seen.two_kinds.store(true, .monotonic);
     }
 
     const Make = struct {
@@ -172,7 +181,7 @@ test "an exploration of a machine of two kinds reaches every point of each kind"
         .{ .view = .FindDialog },                             .{ .action = .{ .view = .FindDialog, .action = .close } },
         .{ .action = .{ .view = .DocView, .action = .new } },
     }) |p| try expect(found.coverage.has(p));
-    try expect(seen.two_docs and seen.two_kinds and seen.found);
+    try expect(seen.all());
 }
 
 test "a session sends to each window and to the app, and runs the same course twice" {
@@ -218,7 +227,7 @@ test "a session through a host sends to each window and to the app, every invari
         return error.TestUnexpectedViolation;
     };
     // The world's check saw what the events of the host held: windows of one kind and of two at once.
-    try expect(seen.two_docs and seen.two_kinds);
+    try expect(seen.kinds());
 }
 
 test "a window whose close waited stays while a quit waits, after its last call ended" {

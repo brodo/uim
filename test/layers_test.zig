@@ -1,7 +1,8 @@
 //! The library's own layers (docs/architecture.md, section 1): what a
 //! machine is written in and compiled into, and the runtime on it, do no
 //! IO; the simulator runs the seeds of an exploration on threads, and a session through a host, on
-//! threads or on its scheduler, an `Io` of fibers for threading and the time; the host
+//! threads or on its scheduler, an `Io` of fibers for threading and the time, and what names its
+//! sessions as the process ends handles a signal and writes to the standard error; the host
 //! runs threads and timers and no IO of an app's own; the C ABI sits on the host, and records a session in a
 //! message log when a shell asks it to. The build copies `src/` beside
 //! this file, so `@embedFile` reads it, and gives the copy's path as
@@ -18,6 +19,9 @@ const Layer = enum {
     c_layout,
     runtime,
     simulator,
+    /// What names the sessions that run as the process ends: it handles the signal of an abort
+    /// and writes to the standard error.
+    crash,
     /// The log that records the messages of a session and replays them.
     message_log,
     host,
@@ -53,6 +57,7 @@ const files = [_]check.File{
     file("runtime.zig", .runtime),
     file("sim.zig", .simulator),
     file("scheduled.zig", .simulator),
+    file("sessions.zig", .crash),
     file("message_log.zig", .message_log),
     file("host.zig", .host),
     file("abi.zig", .c_abi),
@@ -66,14 +71,16 @@ const rules: std.enums.EnumFieldStruct(Layer, check.Rules, null) = .{
     .machine = .{ .imports = &.{.machine}, .io = .none },
     .c_layout = .{ .imports = &.{}, .io = .none },
     .runtime = .{ .imports = &.{.machine}, .io = .none },
-    .simulator = .{ .imports = &.{ .machine, .runtime, .host, .simulator }, .io = .threads },
+    .simulator = .{ .imports = &.{ .machine, .runtime, .host, .simulator, .crash }, .io = .threads },
+    .crash = .{ .imports = &.{}, .io = .any },
     .message_log = .{ .imports = &.{ .machine, .runtime }, .io = .none },
     .host = .{ .imports = &.{ .machine, .runtime }, .io = .threads },
     .c_abi = .{ .imports = &.{ .machine, .c_layout, .runtime, .message_log, .host }, .io = .threads },
     .header = .{ .imports = &.{ .machine, .c_layout, .runtime, .c_abi }, .io = .none },
     .library = .{
         .imports = &.{
-            .machine, .c_layout, .runtime, .simulator, .message_log, .host, .c_abi, .header, .testing,
+            .machine, .c_layout, .runtime, .simulator, .crash, .message_log, .host, .c_abi, .header,
+            .testing,
         },
         .io = .none,
     },

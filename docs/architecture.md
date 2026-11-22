@@ -88,7 +88,8 @@ A test checks these layers from the source and from the types (§5,
 `std.time`, whose units and calendar read no clock
 ([ADR 0127](../../docs/adr/index.md#0127)).
 The simulator runs the seeds of an exploration on threads of the `Io` it is handed, and does no
-other IO (§5.1).
+other IO (§5.1), but in one file of a layer of its own: what names its sessions as the process
+ends (`src/sessions.zig`) handles the signal of an abort and writes to the standard error.
 
 "Pure" means no IO, no clock and no randomness. Time and ids come in as data. The runtime plus the
 app core is a deterministic function of the messages it receives: the simulator relies on it to
@@ -420,6 +421,8 @@ one message after another may read the event of its one window (`Runtime(M).One`
   - Uses: The simulator + fakes, driven by a seed; `zig build test -Dsanitize-thread` runs
     the seeds of an exploration, and the host's threads, under the thread sanitizer
   - Zig: `src/sim.zig` (the simulator), `src/scheduled.zig` (the scheduler, `sim.Scheduled`),
+    `src/sessions.zig` (the sessions that run, named as the process ends, `sim.sessions`),
+    `test/ends_in_session.zig` (a program the build runs, whose sessions end at an assertion),
     `test/sim_test.zig`, `test/hosted_test.zig`, `test/scheduled_test.zig`,
     `test/hosted_exploration_spike_test.zig` (a session on a scheduler continued with another
     seed at a number of messages, the points its probe tells, and its violation shortened), and on a
@@ -863,6 +866,58 @@ seed gives (**On a scheduler**, below):
   skipped. A task's stack is 16 MiB unless `Scheduled.create` is given another size
   (`test/scheduled_test.zig`). The host's `slice` answers `error.WouldDeadlock` to every task
   on it once the core thread runs, as it tells the core thread by a variable of the thread.
+
+A **process that ends in a session** names it on its standard error (`src/sessions.zig`,
+`sim.sessions`). An assertion that fails, in the runtime, the host or an app core
+([ADR 0242](../../docs/adr/0242-the-core-asserts-what-must-hold-where-it-holds.md)), ends the
+process where it stands, and no violation is returned. So every session is entered in a table of
+the library's while it runs, by one compare and swap, with a function that writes what names it:
+
+- **How it is written.** The first session a process enters installs a handler of `SIGABRT`,
+  which stays: **the simulator changes the process's handler of that signal from its first
+  session on**, and a process that runs no session keeps its own. Zig's panic writes its line
+  (`panic: …`) and its stack trace and aborts; the handler then writes the sessions, with
+  `write(2)` from a buffer on its stack and no allocation, puts back what handled the signal
+  before it and raises the signal again, so the process ends by the signal as it would without
+  the simulator. A test needs nothing for it: the root of a test's build is its runner, whose
+  panic handler a test file can't replace. A program that runs sessions may declare
+  `pub const panic = uim.sim.panic;` in its root file, which writes the sessions before Zig's
+  panic line; they are written once either way. On a platform without the signal
+  (`sim.sessions.signalled`, false on Windows) a test names nothing, and a program with the
+  panic handler does.
+- **Which sessions.** Those the thread that ends the process entered: a seed of an exploration
+  runs on a thread of its own, and a session on a scheduler has every task on the thread that
+  entered it. Where that thread entered none, every session that runs is written: a session
+  through a host on real threads fails on the host's core thread or an executor's. Its history
+  is then read under the session's lock where that comes free within a short time, and without
+  it where not, as the thread that ends the process may hold it. A table of 64 sessions is
+  kept; one entered beyond them is counted and not named.
+- **What names each kind,** after its kind and its seed:
+  - `simulate`, `simulateWith`: which of its two runs, the call that runs it again with its
+    steps and options, `simulateWith(gpa, &maker, seed, steps, options)`, the features it left
+    out, each message the runtime handled, and the step that began last, which is the message
+    that failed: a step is kept before the runtime gets it. The call reaches the assertion
+    again.
+  - a round of `explore`: its number, how many of its steps are its prefix, the call
+    `explore(gpa, io, &maker, &.{seed}, budget)` with the budget, which reaches the assertion
+    again in the round of that number, and the round's messages as above. A round by itself
+    runs again by nothing shorter: what it chooses follows from what the rounds before it
+    reached.
+  - `replay`: how many steps it was handed, and its messages. The caller has the steps.
+  - a session on a scheduler: the call `courseScheduledWith(gpa, &maker, seed, budget,
+    options)`, which takes the same course to the assertion, and its history, each entry a
+    line, the last the message that failed: the session records a message as the runtime
+    receives it.
+  - a session on real threads: its history, for reading, and the call that runs its seed on a
+    scheduler, `simulateScheduled(gpa, &maker, seed, budget)`, which takes a course of its own
+    and may not reach the assertion. Nothing printed runs such a session again: `replayHosted`
+    takes the entries of a history as values, which end with the process.
+  - `replayHosted`: the entry it ran, and the entries up to it. The caller has the history.
+- **Checked.** The build runs `test/ends_in_session.zig`, a program whose app core asserts what
+  the third put of a session breaks, once for each kind, and expects the signal, Zig's panic
+  line and the session's name on its standard error; `test/ends_in_session_panic.zig` is the
+  same program with the panic handler in its root. They run where assertions are on (`Debug`,
+  `ReleaseSafe`), and the kinds on a scheduler where the target has one.
 
 The simulator is part of the library (`src/sim.zig`): `sim.Simulation(M)` for the compiled
 machine `M`. What it needs to know about a project comes from the project's `World`.

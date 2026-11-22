@@ -136,6 +136,14 @@ const RejectedReason = rt_mod.RejectedReason;
 /// (`Simulation(M).simulateScheduled`): see scheduled.zig.
 pub const Scheduled = @import("scheduled.zig").Scheduled;
 
+/// The sessions that run now, which a process that ends in one names on the standard error:
+/// see sessions.zig.
+pub const sessions = @import("sessions.zig");
+
+/// The panic handler for the root file of a program that runs sessions:
+/// `pub const panic = uim.sim.panic;` (sessions.zig). A test needs none.
+pub const panic = sessions.panic;
+
 /// Errors of the simulator's public functions: it ran out of memory for its
 /// own record. A violation is not an error; it is returned.
 pub const Error = Allocator.Error;
@@ -4024,6 +4032,188 @@ pub fn Simulation(comptime M: type) type {
             }
         };
 
+        // ---- a session named as the process ends ----
+
+        /// What names a session while it runs, for a process that ends in it, as one does
+        /// where an assertion fails (sessions.zig): its kind, its seed, the call that runs it
+        /// again, and its messages or its history so far. It stays in place from `enter` to
+        /// `leave`.
+        const Named = struct {
+            seed: u64,
+            kind: Kind,
+            /// The simulator that runs now, while one does.
+            sim: ?*const Simulator = null,
+            /// The session through a host.
+            hosted: ?*Session = null,
+            entered: sessions.Session = undefined,
+            place: sessions.Place = null,
+
+            const Kind = union(enum) {
+                /// `simulate` and `simulateWith`: `run` is 1 in the first run of the seed.
+                simulate: struct { steps: usize, options: Options, run: u8 = 1 },
+                /// A seed of `explore`, in its round `round`, whose first `prefix` steps are
+                /// its prefix.
+                round: struct { budget: Budget, round: usize = 0, prefix: usize = 0 },
+                /// `replay`, of this many steps.
+                replay: usize,
+                /// `simulateHosted`.
+                threads: struct { budget: usize },
+                /// A session on a scheduler; `spiked` with what `spikeCourse` asks beside.
+                scheduled: struct { budget: usize, options: Options, spiked: bool },
+                /// `replayHosted`, which runs the entry `at` of `entries`, counted from 1.
+                replay_hosted: struct { entries: []const HistoryEntry, at: usize = 0 },
+            };
+
+            fn enter(n: *Named) void {
+                n.entered = .{ .context = n, .name = name };
+                n.place = sessions.enter(&n.entered);
+            }
+
+            fn leave(n: *Named) void {
+                sessions.leave(n.place);
+            }
+
+            fn name(context: *const anyopaque, w: *std.Io.Writer) std.Io.Writer.Error!void {
+                const n: *const Named = @ptrCast(@alignCast(context));
+                switch (n.kind) {
+                    .simulate => |k| {
+                        try w.print("  a session on one thread, seed {d}, in the {s} of its two runs\n", .{
+                            n.seed,
+                            if (k.run == 1) "first" else "second",
+                        });
+                        try w.print("  it runs again by: simulateWith(gpa, &maker, {d}, {d}, ", .{ n.seed, k.steps });
+                        try writeOptions(w, k.options);
+                        try w.writeAll(")\n");
+                        try n.messages(w);
+                    },
+                    .round => |k| {
+                        try w.print("  a round of an exploration, seed {d}, round {d} of at most {d}", .{
+                            n.seed,
+                            k.round,
+                            k.budget.rounds,
+                        });
+                        try w.print(", the first {d} steps its prefix\n", .{k.prefix});
+                        try w.print("  it runs again by: explore(gpa, io, &maker, &.{{{d}}}, ", .{n.seed});
+                        try w.print(".{{ .rounds = {d}, .messages = {d}, .starts = {d}, ", .{
+                            k.budget.rounds,
+                            k.budget.messages,
+                            k.budget.starts,
+                        });
+                        try w.print(".swarm = .{{ .full = {d} }} }}", .{k.budget.swarm.full});
+                        try w.print("), in its round {d}\n", .{k.round});
+                        try n.messages(w);
+                    },
+                    .replay => |steps| {
+                        try w.print("  a replay of {d} steps on one thread, seed {d}\n", .{ steps, n.seed });
+                        try w.print("  it runs again by: replay(gpa, &maker, steps, {d}), with its steps\n", .{n.seed});
+                        try n.messages(w);
+                    },
+                    .threads => |k| {
+                        try w.print("  a session through a host on real threads, seed {d}\n", .{n.seed});
+                        try w.print("  on threads the seed may take another course; on a scheduler it runs by: " ++
+                            "simulateScheduled(gpa, &maker, {d}, {d}), a course of its own\n", .{ n.seed, k.budget });
+                        try n.history(w);
+                    },
+                    .scheduled => |k| {
+                        try w.print("  a session through a host on a scheduler, seed {d}\n", .{n.seed});
+                        try w.print("  it runs again by: courseScheduledWith(gpa, &maker, {d}, {d}, ", .{
+                            n.seed,
+                            k.budget,
+                        });
+                        try writeOptions(w, k.options);
+                        try w.writeAll(")\n");
+                        if (k.spiked) try w.writeAll("  and by what its spike asks beside (spikeCourse)\n");
+                        try n.history(w);
+                    },
+                    .replay_hosted => |k| {
+                        try w.print("  a replay of a history of {d} entries on one thread, at entry {d}\n", .{
+                            k.entries.len,
+                            k.at,
+                        });
+                        try w.writeAll("  it runs again by: replayHosted(gpa, &maker, history), with its history\n");
+                        try w.writeAll("  the entries up to it:\n");
+                        for (k.entries[0..@min(k.at, k.entries.len)]) |entry| try w.print("    {f}\n", .{entry});
+                    },
+                }
+            }
+
+            fn writeOptions(w: *std.Io.Writer, options: Options) std.Io.Writer.Error!void {
+                try w.print(".{{ .keepsInFlightchance = {d}, .swarm = .{{ .full = {d} }} }}", .{
+                    options.keepsInFlightchance,
+                    options.swarm.full,
+                });
+            }
+
+            /// The messages of the simulator that runs: those the runtime handled, and the
+            /// step that ran last, which is kept before it is handed to the runtime.
+            fn messages(n: *const Named, w: *std.Io.Writer) std.Io.Writer.Error!void {
+                const sim = n.sim orelse return w.writeAll("  no simulator of it runs\n");
+                if (sim.chose) try w.print("  its features: {f}\n", .{sim.features});
+                try w.print("  the messages the runtime handled, {d}:\n", .{sim.log.items.len});
+                for (sim.log.items) |line| try w.print("    {s}\n", .{line});
+                if (sim.steps.items.len == 0) return;
+                try w.print("  its step {d}, the last that began: ", .{sim.steps.items.len});
+                try writeStep(w, sim.steps.items[sim.steps.items.len - 1].step);
+                try w.writeAll("\n");
+            }
+
+            /// The history of the session through a host. On real threads it is read under
+            /// the session's lock, which is kept, where it comes free within a short time: the
+            /// thread that ends the process may hold it.
+            fn history(n: *const Named, w: *std.Io.Writer) std.Io.Writer.Error!void {
+                const s = n.hosted orelse return w.writeAll("  it has not begun\n");
+                if (n.sim) |sim| try w.print("  its features: {f}\n", .{sim.features});
+                const locked = s.scheduled != null or for (0..2000) |_| {
+                    if (s.mutex.tryLock()) break true;
+                    std.Thread.yield() catch {};
+                } else false;
+                const entries = s.history.items;
+                try w.print("  its history, {d} entries{s}, the last the newest:\n", .{
+                    entries.len,
+                    if (locked) "" else ", read while its lock was held",
+                });
+                for (entries) |entry| try w.print("    {f}\n", .{entry});
+            }
+
+            fn writeStep(w: *std.Io.Writer, step: Step) std.Io.Writer.Error!void {
+                switch (step) {
+                    .start => |seed| try w.print("start, the world's seed {d}", .{seed}),
+                    .send => |s| try w.print("send {t}", .{s.action}),
+                    .edit => |e| if (comptime has_forms)
+                        try w.print("edit {t}", .{std.meta.activeTag(e.fields)})
+                    else
+                        unreachable,
+                    .misuse => |s| try w.print("send {t}, as a {t} message", .{ s.action, s.kind }),
+                    .finish => |ref| if (comptime has_operations)
+                        try w.print("the result of an effect of {t}", .{ref.op})
+                    else
+                        unreachable,
+                    .fail => |s| if (comptime has_operations)
+                        try w.print("the failure of an effect of {t}: {t}", .{ s.ref.op, s.error_name })
+                    else
+                        unreachable,
+                    .progress => |s| if (comptime has_operations)
+                        try w.print("progress of an effect of {t}", .{s.ref.op})
+                    else
+                        unreachable,
+                    .cancel => |s| if (comptime has_operations)
+                        try w.print("cancel a call of {t}", .{s.ref.op})
+                    else
+                        unreachable,
+                    .task => |t| if (comptime has_tasks) try w.print("start {t}", .{t.task}) else unreachable,
+                    .change => |seed| try w.print("a change from outside, seed {d}", .{seed}),
+                    .post => |p| if (comptime has_sources)
+                        try w.print("a post of a run of {t}, seed {d}", .{ p.source, p.seed })
+                    else
+                        unreachable,
+                    .late => |s| if (comptime has_operations)
+                        try w.print("a late report for a step of {t}: {t}", .{ s.ref.op, s.late })
+                    else
+                        unreachable,
+                }
+            }
+        };
+
         /// Runs one seed twice and checks that both runs took the same
         /// course: the core is deterministic. `maker.make(gpa)` returns a fresh
         /// core made with the allocator it is handed: a pointer to a value with
@@ -4035,17 +4225,26 @@ pub fn Simulation(comptime M: type) type {
 
         /// `simulate`, with the simulator's `options`.
         pub fn simulateWith(gpa: Allocator, maker: anytype, seed: u64, steps: usize, options: Options) !?Violation {
+            var named: Named = .{ .seed = seed, .kind = .{ .simulate = .{ .steps = steps, .options = options } } };
+            named.enter();
+            defer named.leave();
+
             const first_core = try maker.make(gpa);
             defer first_core.destroy();
             var first: Simulator = .init(gpa, first_core.runtime, first_core.world, seed, options);
             defer first.deinit();
+            named.sim = &first;
+            defer named.sim = null;
             if (try first.run(steps)) |v| return v;
 
             const second_core = try maker.make(gpa);
             defer second_core.destroy();
             var second: Simulator = .init(gpa, second_core.runtime, second_core.world, seed, options);
             defer second.deinit();
+            named.kind.simulate.run = 2;
+            named.sim = &second;
             if (try second.run(steps)) |v| return v;
+            named.sim = null;
 
             const a = first.trace.items;
             const b = second.trace.items;
@@ -4695,6 +4894,9 @@ pub fn Simulation(comptime M: type) type {
             var rounds: usize = 0;
             var violation: ?Violation = null;
             errdefer if (violation) |v| v.deinit();
+            var named: Named = .{ .seed = seed, .kind = .{ .round = .{ .budget = budget } } };
+            named.enter();
+            defer named.leave();
             while (rounds < budget.rounds and ex.count() + ex.named < points.len) {
                 rounds += 1;
                 const from_nothing = budget.starts != 0 and (rounds - 1) % budget.starts == 0;
@@ -4711,6 +4913,10 @@ pub fn Simulation(comptime M: type) type {
                 const entry = if (chosen) |i| &ex.entries.items[i] else null;
                 const prefix = if (entry) |e| e.steps else null;
                 const mark = if (entry) |e| e.mark else null;
+                named.kind.round.round = rounds;
+                named.kind.round.prefix = if (prefix) |steps| steps.len else 0;
+                named.sim = &sim;
+                defer named.sim = null;
                 if (try sim.round(prefix, mark, budget.messages)) |found| {
                     violation = found;
                     violation.?.seed = seed;
@@ -4729,6 +4935,9 @@ pub fn Simulation(comptime M: type) type {
             var sim: Simulator = .init(gpa, core.runtime, core.world, seed, .{});
             defer sim.deinit();
             sim.never = comptime namedBy(@TypeOf(maker.*));
+            var named: Named = .{ .seed = seed, .kind = .{ .replay = steps.len }, .sim = &sim };
+            named.enter();
+            defer named.leave();
             return sim.replay(steps);
         }
 
@@ -5770,6 +5979,18 @@ pub fn Simulation(comptime M: type) type {
             sim.hosted = true;
             sim.listen();
             core.runtime.recorder = .{ .ptr = &session, .heard = Session.heard, .led = Session.led };
+            const spiked = spike.at != null or spike.then != null or spike.apart != .nothing or spike.left_out.len != 0;
+            var named: Named = .{
+                .seed = seed,
+                .kind = if (scheduled == null)
+                    .{ .threads = .{ .budget = budget } }
+                else
+                    .{ .scheduled = .{ .budget = budget, .options = options, .spiked = spiked } },
+                .sim = &sim,
+                .hosted = &session,
+            };
+            named.enter();
+            defer named.leave();
 
             const world_seed = sim.random().int(u64);
             try session.record(.{ .start = .{ .seed = seed, .world = world_seed } });
@@ -5926,10 +6147,16 @@ pub fn Simulation(comptime M: type) type {
             defer again.last_arena.deinit();
             defer again.spike_asked.deinit(gpa);
             defer again.spike_made.deinit(gpa);
-            for (history, 1..) |entry, n| again.run(entry) catch |e| switch (e) {
-                error.Violation => return try HostedViolation.of(gpa, again.seed, sim.problem, history[0..n]),
-                else => |other| return other,
-            };
+            var named: Named = .{ .seed = 0, .kind = .{ .replay_hosted = .{ .entries = history } } };
+            named.enter();
+            defer named.leave();
+            for (history, 1..) |entry, n| {
+                named.kind.replay_hosted.at = n;
+                again.run(entry) catch |e| switch (e) {
+                    error.Violation => return try HostedViolation.of(gpa, again.seed, sim.problem, history[0..n]),
+                    else => |other| return other,
+                };
+            }
             return null;
         }
 
