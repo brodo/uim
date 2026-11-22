@@ -409,7 +409,9 @@ one message after another may read the event of its one window (`Runtime(M).One`
   - Uses: The simulator + fakes, driven by a seed; `zig build test -Dsanitize-thread` runs
     the seeds of an exploration, and the host's threads, under the thread sanitizer
   - Zig: `src/sim.zig` (the simulator), `src/scheduled.zig` (the scheduler, `sim.Scheduled`),
-    `test/sim_test.zig`, `test/hosted_test.zig`, `test/scheduled_test.zig`, and on a
+    `test/sim_test.zig`, `test/hosted_test.zig`, `test/scheduled_test.zig`,
+    `test/hosted_exploration_spike_test.zig` (a session on a scheduler continued with another
+    seed at a number of messages, the points its probe tells, and its violation shortened), and on a
     machine of two kinds `test/windows_sim_test.zig`: two windows of one kind and of two kinds,
     `.openEach`, `.openAt` and `.reopen`, the app's actions, a close while calls run, a quit
     that leaves a closing window as it is, the points of each kind, an invariant that names its
@@ -838,8 +840,9 @@ seed gives (**On a scheduler**, below):
   The same seed takes the same course, so a violation is reproduced by its seed as well as by
   its history; `courseScheduled` returns the whole course (`Course`: the history, the tasks
   started, the changes of task and a hash of their order), which a test compares for two runs
-  of a seed. Where no task can go on, none sleeps and the session has not ended, it ends as
-  the violation "every task waits", which names each task by the order it was started in,
+  of a seed, and `courseScheduledWith` takes the simulator's options beside. Where no task can
+  go on, none sleeps and the session has not ended, it ends as the violation "every task
+  waits", which names each task by the order it was started in,
   the caller's as 0 and the session's as 1, and what it waits for, a lock, a condition or an
   event as a numbered futex; the tasks are freed where they wait, and what they hold with
   them. It finds no data race, as two tasks never run at once: the sessions on real threads

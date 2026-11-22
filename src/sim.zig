@@ -110,6 +110,10 @@
 //! world, the same seed takes the same course, and a session in which every
 //! task waits ends as a violation that says who waits for what. Either way
 //! the session keeps a history, which `replayHosted` replays on one thread.
+//! What is named `Spike` or `spike…` is the spike of an exploration of such
+//! sessions (test/hosted_exploration_spike_test.zig): a session continued
+//! with another seed at a number of messages, the points it reaches, choices
+//! left out, and a replay held to what a session could have taken.
 //!
 //!     if (try S.simulateScheduled(gpa, &maker, 7, 400)) |found| {
 //!         defer found.deinit();
@@ -1703,6 +1707,8 @@ pub fn Simulation(comptime M: type) type {
             relaxed: bool = false,
             /// The session chose a random message: a violation names its features.
             chose: bool = false,
+            /// The spike of ADR 0243: where the points the session reaches are noted.
+            spike_points: ?*SpikePoints = null,
 
             /// A simulator for a runtime that has not been started. `rt` and
             /// what `world` points to must outlive it. While it runs, it is the
@@ -1960,6 +1966,9 @@ pub fn Simulation(comptime M: type) type {
             /// Counts `p` as reached by the message that runs, in an exploration, and notes it
             /// where the maker names it as one no round can reach.
             fn reach(sim: *Simulator, p: Point) void {
+                if (sim.spike_points) |heard| if (pointIndex(p)) |i| {
+                    heard.told[i] = true;
+                };
                 if (sim.never.len != 0 and sim.reached_named == null) if (pointIndex(p)) |i| if (sim.never[i]) {
                     sim.reached_named = p;
                 };
@@ -1977,6 +1986,9 @@ pub fn Simulation(comptime M: type) type {
                     else => {},
                 }
                 sim.told.note(way);
+                if (sim.spike_points) |heard| if (pointOf(way)) |p| if (pointIndex(p)) |i| {
+                    heard.probe[i] = true;
+                };
                 if (pointOf(way)) |p| sim.reach(p);
             }
 
@@ -4962,6 +4974,50 @@ pub fn Simulation(comptime M: type) type {
             }
         };
 
+        // ---- the spike of ADR 0243 (test/hosted_exploration_spike_test.zig) ----
+
+        /// The spike's: what a session on a scheduler is asked beside its seed and its budget.
+        pub const Spike = struct {
+            /// The place a prefix names, by how many messages the session chose: it is where the
+            /// session comes to choose its next message with this many chosen.
+            at: ?usize = null,
+            /// From the place on, the session's generator, its features and the scheduler's
+            /// generator are those of this seed.
+            then: ?u64 = null,
+            /// Is told the place as the session comes to it.
+            place: ?*SpikePlace = null,
+            /// Is told the points the session reaches.
+            points: ?*SpikePoints = null,
+            /// What draws from a generator of the seed and the number of the choice, anew at
+            /// each choice, so that a choice left out leaves the others their generators.
+            apart: enum { nothing, choices, choices_and_scheduler } = .nothing,
+            /// For each choice, by its number from 0, whether the session leaves it out: it
+            /// counts as chosen, and nothing is chosen. One past the end is not left out.
+            left_out: []const bool = &.{},
+            /// Is told how many messages the session chose, as it ends.
+            chosen: ?*usize = null,
+        };
+
+        /// The spike's: a place of a session on a scheduler, and what the scheduler had done
+        /// as the session came to it.
+        pub const SpikePlace = struct {
+            reached: bool = false,
+            /// How many entries the history had.
+            history: usize = 0,
+            tasks: u32 = 0,
+            switches: u64 = 0,
+            order: u64 = 0,
+            /// The scheduler's time.
+            now: i96 = 0,
+        };
+
+        /// The spike's: for each point of `points`, whether the runtime's probe told of it, and
+        /// whether the simulator counted it as reached, what the probe told among it.
+        pub const SpikePoints = struct {
+            probe: [layout.len]bool = @splat(false),
+            told: [layout.len]bool = @splat(false),
+        };
+
         /// A random session through a host (`simulateHosted`): the host runs the runtime on its
         /// core thread, and the world's `execute` as the executor of every effect, on its
         /// threads. The session chooses its messages on the core thread, in the event callback,
@@ -5009,6 +5065,8 @@ pub fn Simulation(comptime M: type) type {
             problem: ?[]const u8 = null,
             /// Set as it ends.
             ended: std.Io.Event = .unset,
+            /// The spike of ADR 0243.
+            spike: Spike = .{},
 
             const Pending = struct {
                 number: u64,
@@ -5239,9 +5297,49 @@ pub fn Simulation(comptime M: type) type {
                 const sim = s.sim;
                 while (!s.awaiting and !s.over) {
                     if (s.sent >= s.budget) return s.budgetSent();
+                    if (s.spikeLeavesOut()) {
+                        s.sent += 1;
+                        continue;
+                    }
                     if (!try sim.pickOne()) return s.idle();
                     s.sent += 1;
                 }
+            }
+
+            /// The spike's: the session comes to choose a message. At the place a prefix names,
+            /// the place is told and the generators change; where the choices draw apart, the
+            /// generator of this one is set. True where the choice is left out.
+            fn spikeLeavesOut(s: *Session) bool {
+                const sim = s.sim;
+                const spike = &s.spike;
+                const scheduler: ?*Scheduled = if (comptime Scheduled.supported) s.scheduled else null;
+                if (spike.at == s.sent) {
+                    if (spike.place) |place| if (!place.reached) {
+                        place.* = .{ .reached = true, .history = s.history.items.len };
+                        if (scheduler) |on| {
+                            place.tasks = on.started;
+                            place.switches = on.switches;
+                            place.order = on.course;
+                            place.now = on.now;
+                        }
+                    };
+                    if (spike.then) |seed| {
+                        // Once: the session comes here again where it found nothing to send.
+                        spike.at = null;
+                        sim.prng = .init(seed);
+                        sim.features = .draw(seed, sim.options.swarm);
+                        var seeds: std.Random.SplitMix64 = .init(seed);
+                        if (scheduler) |on| on.prng = .init(seeds.next());
+                    }
+                }
+                if (spike.apart != .nothing) {
+                    var seeds: std.Random.SplitMix64 = .init(sim.seed ^ (0x9e37_79b9_7f4a_7c15 *% (s.sent + 1)));
+                    sim.prng = .init(seeds.next());
+                    if (spike.apart == .choices_and_scheduler) if (scheduler) |on| {
+                        on.prng = .init(seeds.next());
+                    };
+                }
+                return s.sent < spike.left_out.len and spike.left_out[s.sent];
             }
 
             /// The budget is sent: the session sends a quit of its own, and ends at `finished`.
@@ -5436,7 +5534,7 @@ pub fn Simulation(comptime M: type) type {
         /// course; `simulateScheduled` runs the session on one where it takes the same.
         pub fn simulateHosted(gpa: Allocator, io: std.Io, maker: anytype, seed: u64, budget: usize) !?HostedViolation {
             var locked: Locked = .{ .parent = gpa, .io = io };
-            const went = try sessionOn(gpa, locked.allocator(), io, null, null, maker, seed, budget);
+            const went = try sessionOn(gpa, locked.allocator(), io, null, null, maker, seed, budget, .{}, .{});
             return went.violation(seed);
         }
 
@@ -5499,6 +5597,24 @@ pub fn Simulation(comptime M: type) type {
         /// `simulateScheduled`, with the whole course of the session in place of its violation:
         /// what two runs of one seed are compared by.
         pub fn courseScheduled(gpa: Allocator, maker: anytype, seed: u64, budget: usize) !Course {
+            return courseScheduledWith(gpa, maker, seed, budget, .{});
+        }
+
+        /// `courseScheduled`, with the simulator's options: how likely an effect stays in
+        /// flight, and the features the session leaves out.
+        pub fn courseScheduledWith(gpa: Allocator, maker: anytype, seed: u64, budget: usize, options: Options) !Course {
+            return spikeCourse(gpa, maker, seed, budget, options, .{});
+        }
+
+        /// The spike of ADR 0243: `courseScheduledWith`, and what `spike` asks of the session.
+        pub fn spikeCourse(
+            gpa: Allocator,
+            maker: anytype,
+            seed: u64,
+            budget: usize,
+            options: Options,
+            spike: Spike,
+        ) !Course {
             // The scheduler draws from a generator of its own, seeded apart from the simulator's.
             var seeds: std.Random.SplitMix64 = .init(seed);
             const scheduled = try Scheduled.create(gpa, seeds.next(), .{});
@@ -5511,7 +5627,7 @@ pub fn Simulation(comptime M: type) type {
             var reached: Underway = .{};
             const a = owned.allocator();
             const Maker = @TypeOf(maker);
-            const Result = @TypeOf(sessionOn(gpa, a, io, scheduled, &reached, maker, seed, budget));
+            const Result = @TypeOf(sessionOn(gpa, a, io, scheduled, &reached, maker, seed, budget, options, spike));
             const Root = struct {
                 gpa: Allocator,
                 a: Allocator,
@@ -5521,10 +5637,23 @@ pub fn Simulation(comptime M: type) type {
                 maker: Maker,
                 seed: u64,
                 budget: usize,
+                options: Options,
+                spike: Spike,
                 went: Result = undefined,
 
                 fn run(r: *@This()) void {
-                    r.went = sessionOn(r.gpa, r.a, r.io, r.scheduled, r.reached, r.maker, r.seed, r.budget);
+                    r.went = sessionOn(
+                        r.gpa,
+                        r.a,
+                        r.io,
+                        r.scheduled,
+                        r.reached,
+                        r.maker,
+                        r.seed,
+                        r.budget,
+                        r.options,
+                        r.spike,
+                    );
                 }
             };
             var root: Root = .{
@@ -5536,6 +5665,8 @@ pub fn Simulation(comptime M: type) type {
                 .maker = maker,
                 .seed = seed,
                 .budget = budget,
+                .options = options,
+                .spike = spike,
             };
             var task = io.concurrent(Root.run, .{&root}) catch return error.OutOfMemory;
             scheduled.drain() catch {
@@ -5610,6 +5741,8 @@ pub fn Simulation(comptime M: type) type {
             maker: anytype,
             seed: u64,
             budget: usize,
+            options: Options,
+            spike: Spike,
         ) !Went {
             const core = try maker.make(a);
             defer core.destroy();
@@ -5619,10 +5752,15 @@ pub fn Simulation(comptime M: type) type {
                 turned = .{ .inner = core.world, .scheduled = on };
                 world = turned.world();
             };
-            var sim: Simulator = .init(a, core.runtime, world, seed, .{});
+            var sim: Simulator = .init(a, core.runtime, world, seed, options);
             defer sim.deinit();
+            sim.spike_points = spike.points;
             var session: Session = .init(&sim, io, budget);
             defer session.deinit();
+            session.spike = spike;
+            defer if (spike.chosen) |chosen| {
+                chosen.* = session.sent;
+            };
             session.scheduled = scheduled;
             if (reached) |r| r.session = &session;
             defer if (reached) |r| {
@@ -5763,14 +5901,31 @@ pub fn Simulation(comptime M: type) type {
         /// invariants checked where it checked them. The violation, if one holds, with the
         /// history up to it: a violation's history replays to the same violation.
         pub fn replayHosted(gpa: Allocator, maker: anytype, history: []const HistoryEntry) !?HostedViolation {
+            return spikeReplay(gpa, maker, history, null, false);
+        }
+
+        /// The spike of ADR 0243: `replayHosted`, with the points the replay reaches noted in
+        /// `points_reached`. With `fits`, a history no session could have taken is a violation
+        /// where it shows: an `execute`, a failure or a give-up of an effect no call asked
+        /// for, and an outcome no executor made.
+        pub fn spikeReplay(
+            gpa: Allocator,
+            maker: anytype,
+            history: []const HistoryEntry,
+            points_reached: ?*SpikePoints,
+            fits: bool,
+        ) !?HostedViolation {
             const core = try maker.make(gpa);
             defer core.destroy();
             var sim: Simulator = .init(gpa, core.runtime, core.world, 0, .{});
             defer sim.deinit();
+            sim.spike_points = points_reached;
             sim.hosted = true;
             sim.listen();
-            var again: Replay = .{ .sim = &sim, .last_arena = .init(gpa) };
+            var again: Replay = .{ .sim = &sim, .last_arena = .init(gpa), .spike_fits = fits };
             defer again.last_arena.deinit();
+            defer again.spike_asked.deinit(gpa);
+            defer again.spike_made.deinit(gpa);
             for (history, 1..) |entry, n| again.run(entry) catch |e| switch (e) {
                 error.Violation => return try HostedViolation.of(gpa, again.seed, sim.problem, history[0..n]),
                 else => |other| return other,
@@ -5786,6 +5941,23 @@ pub fn Simulation(comptime M: type) type {
             last: ?*const Shown = null,
             /// The seed of the session.
             seed: u64 = 0,
+            /// The spike of ADR 0243: the history is held to what a session could have taken.
+            spike_fits: bool = false,
+            /// The spike's: the effects the calls asked for that no entry ran, failed or gave up.
+            spike_asked: std.AutoHashMapUnmanaged(Key, void) = .empty,
+            /// The spike's: the effects an entry ran, failed or gave up, whose outcome no
+            /// message reported.
+            spike_made: std.AutoHashMapUnmanaged(Key, void) = .empty,
+
+            /// The spike's: an entry runs, fails or gives up the effect at `step` of the call
+            /// `id`, which a call asked for and no entry ended before.
+            fn spikeEnds(r: *Replay, id: u64, step: u32) Err!void {
+                if (!r.spike_fits) return;
+                const key: Key = .{ .id = id, .step = step };
+                if (!r.spike_asked.remove(key))
+                    return r.sim.violate("replayed, no call asked for the effect at step {d} of #{d}", .{ step, id });
+                try r.spike_made.put(r.sim.gpa, key, {});
+            }
 
             fn run(r: *Replay, entry: HistoryEntry) Err!void {
                 const sim = r.sim;
@@ -5799,10 +5971,21 @@ pub fn Simulation(comptime M: type) type {
                         world.vtable.begin(world.ptr, s.world) catch |e| return sim.hookFailed("begin", e);
                     },
                     .message => |message| {
+                        if (r.spike_fits and message.input == .resolve) {
+                            const o = message.input.resolve;
+                            if (!r.spike_made.remove(.{ .id = o.id, .step = o.step }))
+                                return sim.violate("replayed, no executor made the outcome of step {d} of #{d}", .{
+                                    o.step,
+                                    o.id,
+                                });
+                        }
                         sim.hear(message.input);
                         const ev = apply(rt, message.input);
                         try sim.refusedHosted(ev);
-                        _ = rt.takeStarted();
+                        for (rt.takeStarted()) |asks| {
+                            const key: Key = .{ .id = asks.call.id, .step = asks.step };
+                            if (r.spike_fits) try r.spike_asked.put(sim.gpa, key, {});
+                        }
                         _ = rt.takeSources();
                         if (ev == .shown) {
                             _ = r.last_arena.reset(.retain_capacity);
@@ -5826,6 +6009,7 @@ pub fn Simulation(comptime M: type) type {
                     .calls => world.vtable.calls(world.ptr, rt.calls(a)) catch |e| return sim.hookFailed("calls", e),
                     .execute => |x| {
                         if (comptime !has_effects) unreachable;
+                        try r.spikeEnds(x.id, x.step);
                         var arena: ArenaAllocator = .init(sim.gpa);
                         defer arena.deinit();
                         const ran_in = arena.allocator();
@@ -5836,6 +6020,7 @@ pub fn Simulation(comptime M: type) type {
                     .fail => |x| {
                         const none = "replayed, no effect waits at step {d} of #{d} to fail";
                         const request = waiting(sim, x.id, x.step) orelse return sim.violate(none, .{ x.step, x.id });
+                        try r.spikeEnds(x.id, x.step);
                         const failed = world.vtable.fail(a, world.ptr, request, x.@"error") catch |e|
                             return sim.hookFailed("fail", e);
                         const failure = failed orelse
@@ -5851,6 +6036,7 @@ pub fn Simulation(comptime M: type) type {
                                 x.step,
                                 x.id,
                             });
+                        try r.spikeEnds(x.id, x.step);
                         const cause = try a.print("{t} was cancelled", .{request.call.op});
                         try leftOf(sim, request, .{ .name = .Cancelled, .cause = cause }, x.seed);
                     },
