@@ -91,11 +91,11 @@ pub const machine: uim.Machine = .{
 };
 
 pub const M = uim.Compiled(machine);
-const S = uim.sim.Simulation(M);
+pub const S = uim.sim.Simulation(M);
 const Rt = S.Rt;
 
 /// The app core, and the world.
-const Core = struct {
+pub const Core = struct {
     gpa: Allocator,
     runtime: *Rt,
     world: S.World,
@@ -107,12 +107,16 @@ const Core = struct {
     checks_calls: bool,
     /// Where the world's check writes how many messages the session had sent.
     sent: ?*usize,
+    /// What the world's check calls first, on the core thread at every event: a scheduler's turn.
+    between: ?Between,
     /// The app core: how many puts it has seen, the most a result said.
     seen: i64 = 0,
     /// The world: how many puts it made.
     made: i64 = 0,
     /// The world: how many calls it was handed last.
     handed: usize = 0,
+
+    pub const Between = struct { ptr: *anyopaque, call: *const fn (*anyopaque) void };
 
     pub fn destroy(c: *Core) void {
         c.runtime.destroy();
@@ -193,6 +197,7 @@ const Core = struct {
     }
 
     pub fn check(c: *Core, sim: *const S.Simulator, _: *const Rt.Shown, problems: *uim.sim.Problems) !void {
+        if (c.between) |b| b.call(b.ptr);
         if (c.sent) |sent| sent.* = sim.log.items.len;
         if ((c.planted or sim.quiet()) and c.seen != c.made)
             try problems.add("the core has seen {d} puts, and the world made {d}", .{ c.seen, c.made });
@@ -204,10 +209,11 @@ const Core = struct {
         });
     }
 
-    const Make = struct {
+    pub const Make = struct {
         planted: bool = false,
         checks_calls: bool = false,
         sent: ?*usize = null,
+        between: ?Between = null,
 
         pub fn make(mk: *const Make, a: Allocator) !*Core {
             const c = try a.create(Core);
@@ -218,6 +224,7 @@ const Core = struct {
                 .planted = mk.planted,
                 .checks_calls = mk.checks_calls,
                 .sent = mk.sent,
+                .between = mk.between,
             };
             c.runtime = Rt.create(a, .of(c));
             return c;
