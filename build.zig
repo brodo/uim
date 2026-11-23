@@ -87,8 +87,7 @@ pub fn build(b: *std.Build) void {
                     "  a session through a host on a scheduler, seed 14971601782005023387\n",
                 "  with them, it runs again by: courseTurns(gpa, &maker, turns, 62, " ++ swarm ++ ")\n",
                 "  its history, 31 entries, the last the newest:\n",
-                "    send put, revision 6 <- send put {}\n      execute Put #3 at step 1\n" ++
-                    "      check, while a message waits\n" ++
+                "    send put, revision 6 <- send put {}\n      execute Put #3 at step 1\n      check\n" ++
                     "    result of #3 at step 1\n\n",
             } },
             .{ .root = "test/ends_in_session.zig", .kind = "scheduled", .scheduler = true, .names = &.{

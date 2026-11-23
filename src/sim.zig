@@ -146,6 +146,7 @@ const RejectedReason = rt_mod.RejectedReason;
 /// The `Io` a session through a host runs on where its seed gives its course
 /// (`Simulation(M).simulateScheduled`): see scheduled.zig.
 pub const Scheduled = @import("scheduled.zig").Scheduled;
+
 /// The sessions that run now, which a process that ends in one names on the standard error:
 /// see sessions.zig.
 pub const sessions = @import("sessions.zig");
@@ -1333,6 +1334,12 @@ pub fn Simulation(comptime M: type) type {
         pub const Known = struct {
             points: std.bit_set.Static(layout.len) = .empty,
             tried: std.bit_set.Static(effect_count * error_count) = .empty,
+            /// An effect no report was late for yet, drawn as the round began among those a call
+            /// was seen to go on from, and the effects a call was seen to ask for right after it:
+            /// what a session aiming at a late report plays the shell for (`Session.shells`), as
+            /// a report is late through a host only for a step the shell ran while its call waits
+            /// at a later effect of the shell's.
+            shells: std.bit_set.Static(effect_count) = .empty,
         };
 
         fn ownError(op: M.Operation, route: m.Index) ?M.Error {
@@ -2536,29 +2543,6 @@ pub fn Simulation(comptime M: type) type {
                 };
             }
 
-            /// Keeps the step `step` of the call `id`, which asked for `effect` and ended with
-            /// `outcome`, as `pass` keeps one, where the runtime holds the call after it: of a
-            /// session's executor, whose outcome the runtime took.
-            fn passStep(sim: *Simulator, id: u64, step: u32, effect: M.Effect, outcome: Outcome) Allocator.Error!void {
-                if (comptime !has_effects) unreachable;
-                const now = sim.rt.request(id) orelse return;
-                const p = try sim.gpa.create(Passed);
-                p.* = .{
-                    .arena = .init(sim.gpa),
-                    .op = now.call.op,
-                    .id = id,
-                    .window = if (now.call.window) |w| w.id else null,
-                    .step = step,
-                    .effect = effect,
-                    .outcome = undefined,
-                };
-                p.outcome = typed.clone(p.arena.allocator(), outcome);
-                sim.passed.append(sim.gpa, p) catch |e| {
-                    sim.freePassed(p);
-                    return e;
-                };
-            }
-
             fn freePassed(sim: *Simulator, p: *Passed) void {
                 if (comptime !has_effects) unreachable;
                 p.arena.deinit();
@@ -3513,7 +3497,12 @@ pub fn Simulation(comptime M: type) type {
             /// step and no second.
             fn ledHosted(sim: *Simulator, ev: Event, started: []const *const Request) Err!void {
                 if (comptime has_effects) for (started) |asks| {
-                    try sim.asked.put(sim.gpa, .{ .id = asks.call.id, .step = asks.step }, asks.waitsFor().?);
+                    const effect = asks.waitsFor().?;
+                    const before: Key = .{ .id = asks.call.id, .step = asks.step -| 1 };
+                    if (sim.explorer) |ex| if (asks.step != 0) if (sim.asked.get(before)) |first| {
+                        ex.follows.set(@as(usize, @backingInt(first)) * effect_count + @backingInt(effect));
+                    };
+                    try sim.asked.put(sim.gpa, .{ .id = asks.call.id, .step = asks.step }, effect);
                 };
                 const taken = ev != .rejected;
                 const stale = ev == .rejected and ev.rejected.reason == .stale;
@@ -4810,6 +4799,11 @@ pub fn Simulation(comptime M: type) type {
             named: usize,
             /// Holds what `ends` holds of a round of sessions through a host, until it is kept.
             round_arena: ArenaAllocator,
+            /// For each two effects, at `first * effect_count + next`, whether a call asked for
+            /// `next` at the step right after one that asked for `first` (`Known.shells`).
+            follows: std.bit_set.Static(effect_count * effect_count) = .empty,
+            /// Draws the effect a round's sessions aim a late report at (`Known.shells`).
+            aim: std.Random.DefaultPrng,
 
             /// Why a prefix is kept: its last message reached a point, or,
             /// for an action point no round reached, left the action
@@ -4860,7 +4854,7 @@ pub fn Simulation(comptime M: type) type {
             /// than in each other view that accepts it.
             const elsewhere_share = 32;
 
-            fn init(gpa: Allocator, never: *const [layout.len]bool) Allocator.Error!Explorer {
+            fn init(gpa: Allocator, never: *const [layout.len]bool, seed: u64) Allocator.Error!Explorer {
                 var own: ArenaAllocator = .init(gpa);
                 errdefer own.deinit();
                 const a = own.allocator();
@@ -4897,6 +4891,7 @@ pub fn Simulation(comptime M: type) type {
                     .never = never,
                     .named = std.mem.count(bool, never, &.{true}),
                     .round_arena = .init(gpa),
+                    .aim = .init(seed ^ 0x4c41_5445_0000_0000),
                 };
             }
 
@@ -4915,6 +4910,21 @@ pub fn Simulation(comptime M: type) type {
                 known.* = .{};
                 for (0..points.len) |i| if (ex.reachedAt(i)) known.points.set(i);
                 for (ex.tried, 0..) |t, i| if (t) known.tried.set(i);
+                // One effect no report was late for yet, of those a call was seen to go on from.
+                var aims: std.bit_set.Static(effect_count) = .empty;
+                for (0..effect_count) |e| {
+                    if (ex.reached(.{ .stale = @fromBackingInt(@intCast(e)) })) continue;
+                    for (0..effect_count) |next| if (ex.follows.isSet(e * effect_count + next)) aims.set(e);
+                }
+                if (aims.count() == 0) return known;
+                var nth = ex.aim.random().uintLessThan(usize, aims.count());
+                var it = aims.iterator(.{});
+                const aim = while (it.next()) |e| {
+                    if (nth == 0) break e;
+                    nth -= 1;
+                } else unreachable;
+                known.shells.set(aim);
+                for (0..effect_count) |next| if (ex.follows.isSet(aim * effect_count + next)) known.shells.set(next);
                 return known;
             }
 
@@ -5392,7 +5402,7 @@ pub fn Simulation(comptime M: type) type {
         /// The exploration of one seed, on the thread that calls it.
         fn exploreSeed(gpa: Allocator, maker: anytype, seed: u64, budget: Budget) !Explored {
             const never = comptime namedBy(@TypeOf(maker.*));
-            var ex: Explorer = try .init(gpa, never);
+            var ex: Explorer = try .init(gpa, never, seed);
             defer ex.deinit();
             var prng: std.Random.DefaultPrng = .init(seed);
             const r = prng.random();
@@ -5788,17 +5798,6 @@ pub fn Simulation(comptime M: type) type {
             /// executor of it, hands it to the session (`onEffect`), and the session answers it
             /// with the world's `execute`, at once or when it chooses. Drawn from the seed.
             shells: [effect_count]bool = @splat(false),
-            /// For each effect, whether the session, in an exploration, plays the executor of it:
-            /// the host hands it over as the shell's, and the session runs the world's `execute`
-            /// for it on a task of its own (`emulate`), or returns the failure it decided, and
-            /// reports the outcome as an executor's comes, once that task runs. Of these, as of
-            /// the shell's, a step its call has left is one a report can be late for.
-            emulates: [effect_count]bool = @splat(false),
-            /// The tasks of the executors the session plays, which end before its host does.
-            tasks: std.ArrayList(std.Io.Future(void)) = .empty,
-            /// The outcomes of the steps the session's executors reported, until the runtime
-            /// takes each: then the step is one a report can be late for (`led`).
-            emulated: std.AutoHashMapUnmanaged(Key, Outcome) = .empty,
             /// The effects the host handed the session as the shell. Only the core thread
             /// reads it, and `stopped`.
             handed: std.AutoHashMapUnmanaged(Key, void) = .empty,
@@ -5852,8 +5851,6 @@ pub fn Simulation(comptime M: type) type {
                 s.ran.deinit(gpa);
                 s.handed.deinit(gpa);
                 s.stopped.deinit(gpa);
-                s.tasks.deinit(gpa);
-                s.emulated.deinit(gpa);
                 s.last_arena.deinit();
                 s.arena.deinit();
             }
@@ -5973,18 +5970,6 @@ pub fn Simulation(comptime M: type) type {
                 // A step of a call is handed out once.
                 std.debug.assert(!s.handed.contains(key) and !s.ran.contains(key));
                 try s.handed.put(sim.gpa, key, {});
-                // An effect the session plays the executor of runs on a task of its own.
-                if (s.emulates[@backingInt(request.waitsFor().?)]) {
-                    try s.tasks.ensureUnusedCapacity(sim.gpa, 1);
-                    const h = try sim.hold(request);
-                    const told = request.stopping or sim.rt.isCancelling(request.call.id);
-                    const task = s.io.concurrent(emulate, .{ s, h, told }) catch {
-                        sim.freeHeld(h);
-                        return error.OutOfMemory;
-                    };
-                    s.tasks.appendAssumeCapacity(task);
-                    return;
-                }
                 // In an exploration, an effect to fail stays, and one asked for after a step no
                 // report was late for yet, so that one can be: as on one thread (`keepsInFlight`).
                 if ((sim.keepsKind(.fail) and sim.unfailed(request)) or
@@ -6190,8 +6175,7 @@ pub fn Simulation(comptime M: type) type {
                     const shell = s.shells[@backingInt(r.waitsFor().?)];
                     if (shell and !s.handed.contains(key)) continue;
                     const h = try sim.hold(r);
-                    // One the session plays the executor of is held as an executor's is: to fail.
-                    h.shell = shell and !s.emulates[@backingInt(r.waitsFor().?)];
+                    h.shell = shell;
                     sim.held.append(sim.gpa, h) catch |e| {
                         sim.freeHeld(h);
                         return e;
@@ -6236,8 +6220,7 @@ pub fn Simulation(comptime M: type) type {
                 for (sim.rt.calls(sim.scratch.allocator())) |c| {
                     const r = c.request;
                     const effect = r.waitsFor() orelse continue;
-                    const executor = !s.shells[@backingInt(effect)] or s.emulates[@backingInt(effect)];
-                    if (sim.rt.awaits(r.call.id) and executor) return true;
+                    if (sim.rt.awaits(r.call.id) and !s.shells[@backingInt(effect)]) return true;
                 }
                 return false;
             }
@@ -6375,74 +6358,9 @@ pub fn Simulation(comptime M: type) type {
                     error.Violation => s.stop(s.sim.problem),
                     error.OutOfMemory => s.stop("the simulator ran out of memory"),
                 };
-                s.passEmulated(what.event) catch s.stop("the simulator ran out of memory");
-            }
-
-            /// The runtime took, or refused, the outcome one of the session's executors reported:
-            /// a step it took, of a call that goes on, is one a report can be late for.
-            fn passEmulated(s: *Session, ev: Event) Allocator.Error!void {
-                if (comptime !has_effects) return;
-                const r = switch (s.sim.told.message) {
-                    .resolve => |r| r,
-                    else => return,
-                };
-                const key: Key = .{ .id = r.id, .step = r.step };
-                const outcome = (s.emulated.fetchRemove(key) orelse return).value;
-                if (ev == .rejected) return;
-                const effect = s.sim.asked.get(key) orelse return;
-                try s.sim.passStep(key.id, key.step, effect, outcome);
             }
 
             // ---- on the threads of the executors ----
-
-            /// The executor the session plays of the effect of `h`, on a task of its own, as an
-            /// executor of the host's runs it: the world's `execute`, under the lock, with whether
-            /// it was told to stop by then, or the failure the session decided; the outcome goes
-            /// to the host as the shell's. Takes `h`.
-            fn emulate(s: *Session, h: *Held, told_as_handed: bool) void {
-                if (comptime !has_effects) unreachable;
-                s.lock();
-                defer s.unlock();
-                defer s.sim.freeHeld(h);
-                if (s.over) return;
-                s.emulatedRun(h, told_as_handed) catch |e| switch (e) {
-                    error.Violation => s.stop(s.sim.problem),
-                    error.OutOfMemory => s.stop("the simulator ran out of memory"),
-                };
-            }
-
-            fn emulatedRun(s: *Session, h: *Held, told_as_handed: bool) Err!void {
-                if (comptime !has_effects) unreachable;
-                const sim = s.sim;
-                const request = h.request;
-                const a = h.arena.allocator();
-                const key: Key = .{ .id = request.call.id, .step = request.step };
-                const effect = request.waitsFor().?;
-                try s.ran.put(sim.gpa, key, {});
-                const outcome: Outcome = if (s.decided.fetchRemove(key)) |decided|
-                    .{ .failure = typed.clone(a, decided.value) }
-                else outcome: {
-                    const told = told_as_handed or s.stopped.contains(key);
-                    const ran = executeHosted(sim.world, a, key.id, key.step, request.effect.?, request.subject, told);
-                    try s.record(.{ .execute = .{
-                        .id = key.id,
-                        .step = key.step,
-                        .effect = request.effect.?,
-                        .subject = request.subject,
-                        .told_to_stop = told,
-                        .outcome = ran,
-                    } });
-                    sim.reach(.{ .asked = effect });
-                    sim.effectEnded(effect, ran);
-                    break :outcome ran;
-                };
-                try s.emulated.put(sim.gpa, key, typed.clone(s.arena.allocator(), outcome));
-                const what = try a.print("{t} {t} #{d} ends, as an executor", .{ request.call.op, effect, key.id });
-                _ = try s.queue(.{ .resolve = .{ .id = key.id, .step = key.step, .outcome = outcome } }, .{
-                    .expect = .any,
-                    .what = what,
-                });
-            }
 
             /// The executor of every effect: the world's `execute`, under the lock, or the
             /// failure the session decided for the effect.
@@ -6821,12 +6739,11 @@ pub fn Simulation(comptime M: type) type {
         /// form, until a few edits left it invalid, an error an effect never ended with, which it
         /// fails an effect no executor ran yet with, or one of the shell's it holds, and a
         /// report late for a step whose effect none was late for, as the shell, for which it
-        /// holds the effect its call asks for next. Its host hands it every effect, and it plays
-        /// the executor of those the coin of its first seed leaves to an executor, each on a task
-        /// of its own (`Session.emulates`): a report can be late for any step whose call goes on.
-        /// At an event where a call waits for an effect an executor runs, it chooses nothing as
-        /// likely as an effect of the shell's is answered at once, and chooses at the event of
-        /// its outcome. It keeps the round's features
+        /// holds the effect its call asks for next; one session in two plays the shell beside for
+        /// an effect none was late for and the effects a call was seen to ask for right after it
+        /// (`Known.shells`). At an event where a call waits for an effect an executor runs, it
+        /// chooses nothing as likely as an effect of the shell's is answered at once, and chooses
+        /// at the event of its outcome. It keeps the round's features
         /// (`budget.swarm`) from its last turn on, drawn from its seed. The first round starts
         /// from nothing, and so does one in `budget.starts`. `budget.rounds` bounds the rounds,
         /// and the exploration ends before when every point is reached but those the maker
@@ -6893,7 +6810,7 @@ pub fn Simulation(comptime M: type) type {
         /// The exploration of one seed through a host, on the thread that calls it.
         fn exploreScheduledSeed(gpa: Allocator, maker: anytype, seed: u64, budget: Budget) !ExploredScheduled {
             const never = comptime namedBy(@TypeOf(maker.*));
-            var ex: Explorer = try .init(gpa, never);
+            var ex: Explorer = try .init(gpa, never, seed);
             defer ex.deinit();
             var prng: std.Random.DefaultPrng = .init(seed);
             const r = prng.random();
@@ -7007,13 +6924,10 @@ pub fn Simulation(comptime M: type) type {
             // session's other choices are those of a session whose executors run every effect.
             var whose: std.Random.DefaultPrng = .init(seed ^ 0x5348_454c_4c00_0000);
             for (&session.shells) |*shell| shell.* = whose.random().float(f64) < options.shell_chance;
-            // In an exploration the host hands every effect to the session, which plays the
-            // executor of those the coin leaves to an executor, on a task of its own: a report
-            // can then be late for any step whose call goes on (`Session.emulates`).
-            // The turns of a round hold what it knew, and run so wherever they run again.
-            if (asked.turns[0].known != null) for (&session.shells, &session.emulates) |*shell, *emulated| {
-                emulated.* = !shell.*;
-                shell.* = true;
+            // In an exploration, one session in two aims at a report late for an effect none was
+            // late for yet: it plays the shell for that effect and for what follows it too.
+            if (asked.turns[0].known) |known| if (whose.random().boolean()) {
+                for (&session.shells, 0..) |*shell, e| shell.* = shell.* or known.shells.isSet(e);
             };
             session.spike = spike;
             defer if (spike.chosen) |chosen| {
@@ -7083,9 +6997,6 @@ pub fn Simulation(comptime M: type) type {
             session.host = host;
             _ = host.start();
             session.ended.waitUncancelable(io);
-            // The executors the session played end before the host: once it ended they report
-            // nothing.
-            for (session.tasks.items) |*task| task.await(io);
             host.destroy();
             return Went.of(gpa, &session);
         }
