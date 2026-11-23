@@ -625,8 +625,13 @@ notebook, or a menu-bar action used while a context menu is open.
   message to send now, a session chooses as one that keeps every feature does, so it never
   stands still; the quit it sends is drawn apart from the actions it keeps. The name of a
   session as a process ends in it says its features. `Options.swarm` sets the share of
-  sessions that keep every feature, and `Swarm.off` makes every one keep them
-  (`test/swarm_test.zig`).
+  sessions that keep every feature, and `Swarm.off` makes every one keep them. A session keeps
+  one set for all its messages, or, with `Swarm.messages`, draws the next set after each that
+  many, from its seed and the number of the set, so that a long session tries several sets;
+  the first set is the one it keeps otherwise, so a session takes the course of one set up to
+  where it draws the next, and the same seed the same course. In a session of turns the count
+  starts again at each turn, from whose seed its sets are drawn. A replay sends what the history
+  holds, whatever the sets (`test/swarm_test.zig`).
 - **A world that behaves at random.** A session draws a seed for the world from its generator
   as it starts, which its history keeps, and the world's optional `begin(seed)` hook gets it
   before the runtime starts

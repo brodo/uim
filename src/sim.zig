@@ -27,7 +27,7 @@
 //!
 //! Each session leaves out features of its own, as swarm testing does (`Swarm`): kinds of message,
 //! holding effects in flight, and actions of the machine, each by a fair coin drawn from its seed;
-//! one in `Swarm.full` keeps every feature.
+//! one in `Swarm.full` keeps every feature. With `Swarm.messages` it draws another set as it goes.
 //!
 //! A session counts the points of the machine it reaches (`Point`, `points`, `PointSet`): a view
 //! shown, an action a view accepts sent there, where its condition can hold
@@ -166,10 +166,18 @@ pub const Options = struct {
 /// session's length that every kind would share. One session in `full` keeps every feature, so
 /// what needs many features at once is still reached. A session where no kind of message it keeps
 /// has one to send now sends one of any kind, as one that keeps every feature does, so it never
-/// stands still. A replay of a history sends what the history holds, whatever the features.
+/// stands still. A session may draw its features again as it goes (`messages`), so that a long
+/// one tries several sets. A replay of a history sends what the history holds, whatever the
+/// features.
 pub const Swarm = struct {
     /// One session in this many keeps every feature; 1 keeps every feature in every session.
     full: u32 = 3,
+    /// How many messages a session chooses with one set of features: after each this many, while
+    /// its budget is not sent, it draws the next set, from its seed and how many sets it drew,
+    /// as it drew the first, one in `full` keeping every feature. In a session of turns the
+    /// count starts again at each turn, whose seed the sets are drawn from. At least 1; null
+    /// keeps one set for the whole session.
+    messages: ?usize = null,
 
     /// Every session keeps every feature.
     pub const off: Swarm = .{ .full = 1 };
@@ -838,11 +846,13 @@ pub fn Simulation(comptime M: type) type {
 
             const choice_count = @typeInfo(Choice).@"enum".field_names.len;
 
-            /// The features of the session of `seed`, from a generator of their own, so the
-            /// session's other choices are those of a session that keeps every feature.
-            fn draw(seed: u64, swarm: Swarm) Features {
+            /// The features of the session of `seed`, its set `set` of them (`Swarm.messages`),
+            /// from a generator of their own, so the session's other choices are those of a
+            /// session that keeps every feature.
+            fn draw(seed: u64, set: u64, swarm: Swarm) Features {
                 if (swarm.full <= 1) return .{};
-                var prng: std.Random.DefaultPrng = .init(seed ^ 0x5357_4152_4d00_0000);
+                const of_set = set *% 0x9e37_79b9_7f4a_7c15;
+                var prng: std.Random.DefaultPrng = .init((seed ^ 0x5357_4152_4d00_0000) +% of_set);
                 const r = prng.random();
                 if (r.uintLessThan(u32, swarm.full) == 0) return .{};
                 var out: Features = .{ .full = false };
@@ -1707,7 +1717,7 @@ pub fn Simulation(comptime M: type) type {
                     .world = world,
                     .seed = seed,
                     .options = options,
-                    .features = .draw(seed, options.swarm),
+                    .features = .draw(seed, 0, options.swarm),
                     .prng = .init(seed),
                     .record = .init(gpa),
                     .scratch = .init(gpa),
@@ -3639,15 +3649,21 @@ pub fn Simulation(comptime M: type) type {
                 try w.print(".{{ .rounds = {d}, .messages = {d}, ", .{ budget.rounds, budget.messages });
                 if (budget.total_messages) |total| try w.print(".total_messages = {d}, ", .{total});
                 try w.print(".starts = {d}, ", .{budget.starts});
-                try w.print(".swarm = .{{ .full = {d} }} }}", .{budget.swarm.full});
+                try w.writeAll(".swarm = ");
+                try writeSwarm(w, budget.swarm);
+                try w.writeAll(" }");
             }
 
             fn writeOptions(w: *std.Io.Writer, options: Options) std.Io.Writer.Error!void {
-                try w.print(".{{ .hold_chance = {d}, .swarm = .{{ .full = {d} }}, .shell_chance = {d} }}", .{
-                    options.hold_chance,
-                    options.swarm.full,
-                    options.shell_chance,
-                });
+                try w.print(".{{ .hold_chance = {d}, .swarm = ", .{options.hold_chance});
+                try writeSwarm(w, options.swarm);
+                try w.print(", .shell_chance = {d} }}", .{options.shell_chance});
+            }
+
+            fn writeSwarm(w: *std.Io.Writer, swarm: Swarm) std.Io.Writer.Error!void {
+                try w.print(".{{ .full = {d}", .{swarm.full});
+                if (swarm.messages) |every| try w.print(", .messages = {d}", .{every});
+                try w.writeAll(" }");
             }
 
             /// The history of the session through a host. On real threads it is read under
@@ -3655,7 +3671,10 @@ pub fn Simulation(comptime M: type) type {
             /// thread that ends the process may hold it.
             fn history(n: *const Named, w: *std.Io.Writer) std.Io.Writer.Error!void {
                 const s = n.hosted orelse return w.writeAll("  it has not begun\n");
-                if (n.sim) |sim| try w.print("  its features: {f}\n", .{sim.features});
+                if (n.sim) |sim| try w.print("  its features{s}: {f}\n", .{
+                    if (sim.options.swarm.messages == null) "" else " now",
+                    sim.features,
+                });
                 try w.writeAll("  the effects it answers as the shell:");
                 var none = true;
                 for (s.shells, 0..) |shell, i| if (shell) {
@@ -4690,6 +4709,10 @@ pub fn Simulation(comptime M: type) type {
             turns: []const Turn = &.{},
             /// How many of `turns` the session took.
             turned: usize = 0,
+            /// The seed its features are drawn from: its own, or that of its last turn.
+            features_seed: u64 = 0,
+            /// How many messages it had chosen as it took that seed.
+            features_from: usize = 0,
             /// The places the session came to: it came to choose its next message with each
             /// number of messages chosen below this one.
             arrived: usize = 0,
@@ -4714,10 +4737,12 @@ pub fn Simulation(comptime M: type) type {
             };
 
             fn init(sim: *Simulator, io: std.Io, budget: usize) Session {
+                if (sim.options.swarm.messages) |every| std.debug.assert(every != 0);
                 return .{
                     .sim = sim,
                     .io = io,
                     .budget = budget,
+                    .features_seed = sim.seed,
                     .arena = .init(sim.gpa),
                     .last_arena = .init(sim.gpa),
                 };
@@ -5113,7 +5138,9 @@ pub fn Simulation(comptime M: type) type {
             /// The session comes to choose its next message with `sent` chosen. The first time it
             /// comes to this place, an exploration is told where the session is (`Explorer.cameTo`),
             /// and where a turn names the place and the budget is not sent, the session's
-            /// generator, its features and the scheduler's generator become the turn's seed's.
+            /// generator, its features and the scheduler's generator become the turn's seed's;
+            /// elsewhere it draws its next set of features where it chose as many messages with
+            /// the last as `Swarm.messages` says.
             fn arrive(s: *Session) Allocator.Error!void {
                 if (s.arrived > s.sent) return;
                 // The session comes to each place once, in order, and takes each turn at its
@@ -5124,16 +5151,30 @@ pub fn Simulation(comptime M: type) type {
                 if (sim.explorer) |ex| try ex.cameTo(sim.rt);
                 s.arrived = s.sent + 1;
                 s.counted();
-                if (s.turned == s.turns.len or s.turns[s.turned].at != s.sent or s.sent >= s.budget) return;
+                if (s.turned == s.turns.len or s.turns[s.turned].at != s.sent or s.sent >= s.budget) {
+                    return s.drawAgain();
+                }
                 const seed = s.turns[s.turned].seed;
                 sim.known = s.turns[s.turned].known;
                 s.turned += 1;
                 sim.prng = .init(seed);
-                sim.features = .draw(seed, sim.options.swarm);
+                sim.features = .draw(seed, 0, sim.options.swarm);
+                s.features_seed = seed;
+                s.features_from = s.sent;
                 if (comptime Scheduled.supported) if (s.scheduled) |on| {
                     var seeds: std.Random.SplitMix64 = .init(seed);
                     on.prng = .init(seeds.next());
                 };
+            }
+
+            /// Where the session chose as many messages with its set of features as
+            /// `Swarm.messages` says, and its budget is not sent, it draws the next set.
+            fn drawAgain(s: *Session) void {
+                const sim = s.sim;
+                const every = sim.options.swarm.messages orelse return;
+                const since = s.sent - s.features_from;
+                if (since == 0 or since % every != 0 or s.sent >= s.budget) return;
+                sim.features = .draw(s.features_seed, since / every, sim.options.swarm);
             }
 
             /// Tells an exploration the place of what the session reaches from now on: where it
@@ -5606,7 +5647,8 @@ pub fn Simulation(comptime M: type) type {
         /// waits for an effect an executor runs, it
         /// chooses nothing as likely as an effect of the shell's is answered at once, and chooses
         /// at the event of its outcome. It keeps the round's features
-        /// (`budget.swarm`) from its last turn on, drawn from its seed. The first round starts
+        /// (`budget.swarm`) from its last turn on, drawn from its seed, and again where
+        /// `Swarm.messages` says. The first round starts
         /// from nothing, and so does one in `budget.starts`. `budget.rounds` bounds the rounds,
         /// and `budget.total_messages` the messages they choose, those they replay too: a round
         /// begins while fewer were chosen. The exploration ends before when every point is
