@@ -8,7 +8,8 @@
 //! The same sessions on a scheduler (`simulateScheduled`), where every task of the host runs on
 //! the thread of the test in an order the seed gives: each seed takes the same course twice,
 //! history by history, the fault is found by the same seeds each time, and a session in which
-//! every task waits ends as a violation that says who waits for what.
+//! every task waits ends as a violation that says who waits for what, and leaves its place among
+//! the sessions a process names as it ends.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -405,5 +406,10 @@ test "on a scheduler, a session in which every task waits ends as a violation th
         defer again.deinit();
         try expectEqualStrings(found.problem, again.problem);
         try expect(uim.typed.eql(found.history, again.history));
+        // The session left its place among those a process that ends names: none runs now.
+        var buffer: [256]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buffer);
+        try uim.sim.sessions.write(&w);
+        try expectEqualStrings("", w.buffered());
     }
 }

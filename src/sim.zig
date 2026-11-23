@@ -5461,7 +5461,9 @@ pub fn Simulation(comptime M: type) type {
             var task = io.concurrent(Root.run, .{&root}) catch return error.OutOfMemory;
             scheduled.drain() catch {
                 // No task runs on: what they hold is freed at once, their stacks with the scheduler.
+                // The session, on its task's stack, leaves its place first.
                 defer owned.freeAll();
+                defer sessions.leave(reached.place);
                 var arena: ArenaAllocator = .init(gpa);
                 errdefer arena.deinit();
                 const history: []const HistoryEntry = if (reached.session) |session| session.history.items else &.{};
@@ -5671,8 +5673,12 @@ pub fn Simulation(comptime M: type) type {
         };
 
         /// The session of a scheduler, for the task that waits for it: what it reads the history
-        /// from where every task waits.
-        const Underway = struct { session: ?*const Session = null };
+        /// from where every task waits, and the place the session is named from as the process
+        /// ends, which it leaves then: the session's own task never ends to leave it.
+        const Underway = struct {
+            session: ?*const Session = null,
+            place: sessions.Place = null,
+        };
 
         /// A session through a host on `io`, with `a` for all it allocates and `gpa` for what it
         /// returns. `scheduled` is the scheduler `io` is of, where it is one.
@@ -5722,6 +5728,7 @@ pub fn Simulation(comptime M: type) type {
             if (reached) |r| r.session = &session;
             defer if (reached) |r| {
                 r.session = null;
+                r.place = null;
             };
             sim.session = &session;
             sim.listen();
@@ -5741,6 +5748,7 @@ pub fn Simulation(comptime M: type) type {
             };
             named.enter();
             defer named.leave();
+            if (reached) |r| r.place = named.place;
 
             const world_seed = sim.random().int(u64);
             try session.record(.{ .start = .{ .seed = seed, .world = world_seed } });
