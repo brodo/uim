@@ -1206,7 +1206,10 @@ test "a run turned on by a message queued before destroy is turned on and off" {
     try expect(r.runs.items[0] == .on);
     try expectEqual(r.runs.items[0].on.id, r.runs.items[1].off.id);
     try expectEqual(r.events.items.len, r.events_before_run.items[1]);
-    try expectEqual(turned_on, r.answered.items[r.answered.items.len - 1].number);
+    // The last message answered is the one that turned the runs on, or the change the runner posted
+    // where it began before the stop was queued.
+    const last = r.answered.items[r.answered.items.len - 1].number;
+    try expect(last == turned_on or last == turned_on + 1);
     // The runner's run is turned off as the shell's is, whether its runner began or not.
     try expectEqual(1, w.told.load(.monotonic));
     try expectEqual(w.began.load(.monotonic), w.returned.load(.monotonic));
