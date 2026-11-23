@@ -1878,7 +1878,7 @@ pub fn Simulation(comptime M: type) type {
                     if (sim.unsentNeedsForm(view)) break true;
                 } else false;
                 if (!missing) return false;
-                const shown = try sim.shownNow() orelse return false;
+                const shown = sim.shownNow() orelse return false;
                 for (shown.windows) |*w| if (sim.formToFill(w) != null) return true;
                 return false;
             }
@@ -2309,7 +2309,7 @@ pub fn Simulation(comptime M: type) type {
             /// there, and sends it.
             fn pickSend(sim: *Simulator) Err!bool {
                 const a = sim.scratch.allocator();
-                const shown = try sim.shownNow() orelse return false;
+                const shown = sim.shownNow() orelse return false;
                 // In an exploration, the actions never sent in their view come first, `quit` among
                 // them, and those that lead to a case of a route no round took, wherever they are
                 // offered. A session sends a `quit` once in `quit_weight` sends, and ends there.
@@ -2377,7 +2377,7 @@ pub fn Simulation(comptime M: type) type {
             fn pickEdit(sim: *Simulator) Err!bool {
                 if (comptime !has_forms) return false;
                 const a = sim.scratch.allocator();
-                const shown = try sim.shownNow() orelse return false;
+                const shown = sim.shownNow() orelse return false;
                 // The forms of the open views of every window whose close doesn't wait.
                 const Open = struct { window: *const OpenWindow, form: M.Form };
                 var forms: std.ArrayList(Open) = .empty;
@@ -2438,7 +2438,7 @@ pub fn Simulation(comptime M: type) type {
             /// refuses. An action of the app's is checked against no revision, so none is sent stale.
             fn pickMisuse(sim: *Simulator) Err!bool {
                 const a = sim.scratch.allocator();
-                const shown = try sim.shownNow() orelse return false;
+                const shown = sim.shownNow() orelse return false;
                 var viewed: std.ArrayList(*const OpenWindow) = .empty;
                 for (shown.windows) |*w| if (w.top() != null) try viewed.append(a, w);
                 if (viewed.items.len == 0) return false;
@@ -2523,7 +2523,7 @@ pub fn Simulation(comptime M: type) type {
             /// is offered there.
             fn send(sim: *Simulator, at: ?WindowAt, action: M.Action, payload: M.Payload) Err!bool {
                 const a = sim.scratch.allocator();
-                const shown = try sim.shownNow() orelse return false;
+                const shown = sim.shownNow() orelse return false;
                 const w: ?*const OpenWindow = if (at) |x| windowAt(shown, x) orelse return false else null;
                 if (!contains(if (w) |open| open.actions else shown.app_actions, action)) return false;
                 const text = switch (payload) {
@@ -2551,7 +2551,7 @@ pub fn Simulation(comptime M: type) type {
             fn edit(sim: *Simulator, at: WindowAt, fields: M.Fields) Err!bool {
                 if (comptime !has_forms) unreachable;
                 const a = sim.scratch.allocator();
-                const shown = try sim.shownNow() orelse return false;
+                const shown = sim.shownNow() orelse return false;
                 const w = windowAt(shown, at) orelse return false;
                 const form = std.meta.activeTag(fields);
                 const open = for (w.stack) |*v| {
@@ -2573,7 +2573,7 @@ pub fn Simulation(comptime M: type) type {
 
             fn misuse(sim: *Simulator, at: WindowAt, kind: Misuse, action: M.Action, payload: M.Payload) Err!bool {
                 const a = sim.scratch.allocator();
-                const shown = try sim.shownNow() orelse return false;
+                const shown = sim.shownNow() orelse return false;
                 const w = windowAt(shown, at) orelse return false;
                 const view = (w.top() orelse return false).view;
                 const info = findAccepted(view, action) orelse return false;
@@ -2652,7 +2652,7 @@ pub fn Simulation(comptime M: type) type {
                 const held = sim.held.items[index].request;
                 const call = &held.call;
                 if (!sim.inFlight(call.id)) return false;
-                const shown = try sim.shownNow() orelse return false;
+                const shown = sim.shownNow() orelse return false;
                 const w: ?*const OpenWindow = if (call.window) |made_in| shown.window(made_in.id) else null;
                 // The data comes from the step's own seed, so a replay sends the same.
                 const outer = sim.prng;
@@ -2681,7 +2681,7 @@ pub fn Simulation(comptime M: type) type {
                 if (comptime !has_effects) return false;
                 const a = sim.scratch.allocator();
                 const p = sim.passed.items[index];
-                const shown = try sim.shownNow() orelse return false;
+                const shown = sim.shownNow() orelse return false;
                 const w: ?*const OpenWindow = if (p.window) |id| shown.window(id) else null;
                 // The data comes from the step's own seed, so a replay sends the same.
                 const outer = sim.prng;
@@ -2775,7 +2775,7 @@ pub fn Simulation(comptime M: type) type {
             fn pickTask(sim: *Simulator, which: M.Task) Err!bool {
                 if (comptime !has_tasks) unreachable;
                 const a = sim.scratch.allocator();
-                const shown = try sim.shownNow() orelse return false;
+                const shown = sim.shownNow() orelse return false;
                 const kind = M.kindOfTask(which) orelse return sim.task(null, which);
                 var of_kind: std.ArrayList(*const OpenWindow) = .empty;
                 for (shown.windows) |*w| if (w.kind == kind and w.top() != null) try of_kind.append(a, w);
@@ -2791,7 +2791,7 @@ pub fn Simulation(comptime M: type) type {
             /// the app starts once the session shows something (`waitsUnseen`).
             fn task(sim: *Simulator, at: ?WindowAt, which: M.Task) Err!bool {
                 if (comptime !has_tasks) unreachable;
-                const shown = try sim.shownNow() orelse return false;
+                const shown = sim.shownNow() orelse return false;
                 const w: ?*const OpenWindow = if (at) |x| windowAt(shown, x) orelse return false else null;
                 if (w) |open| {
                     if (open.top() == null) return false;
@@ -2894,7 +2894,7 @@ pub fn Simulation(comptime M: type) type {
             /// the session shows nothing yet (`waitsUnseen`).
             fn change(sim: *Simulator, seed: u64) Err!bool {
                 const a = sim.scratch.allocator();
-                if (waitsUnseen(try sim.shownNow() orelse return false)) return false;
+                if (waitsUnseen(sim.shownNow() orelse return false)) return false;
                 const s = sim.session.?;
                 var prng: std.Random.DefaultPrng = .init(seed);
                 const disturbed = sim.world.vtable.disturb(a, sim.world.ptr, prng.random()) catch |e|
@@ -3142,12 +3142,10 @@ pub fn Simulation(comptime M: type) type {
             // ---- invariants ----
 
             /// What the last shown event showed, which is what the runtime shows while the core
-            /// thread hands it an event, every open window, copied; null before the first.
-            fn shownNow(sim: *Simulator) Err!?*const Shown {
-                const last = sim.session.?.last orelse return null;
-                const copy = try sim.scratch.allocator().create(Shown);
-                copy.* = typed.clone(sim.scratch.allocator(), last.*);
-                return copy;
+            /// thread hands it an event, every open window: the session's own copy, which stays
+            /// until its next event; null before the first.
+            fn shownNow(sim: *Simulator) ?*const Shown {
+                return sim.session.?.last;
             }
 
             /// Reaches what each window of `shown` shows: its views, the form of its top view
@@ -5041,13 +5039,18 @@ pub fn Simulation(comptime M: type) type {
 
             /// Holds a copy of each effect in flight that no executor ran and the session
             /// decided nothing for: those it may fail, or give up for a cancel. Those it plays
-            /// the shell for, and has not answered, are among them (`Held.shell`).
+            /// the shell for, and has not answered, are among them (`Held.shell`). They are held
+            /// in the order the runtime holds their calls; one held already, by its call and its
+            /// step, keeps its copy, and one no longer awaited is let go.
             fn holdPending(s: *Session) Err!void {
                 if (comptime !has_operations) return;
                 const sim = s.sim;
-                for (sim.held.items) |h| sim.freeHeld(h);
+                const a = sim.scratch.allocator();
+                const before = try a.alloc(?*Held, sim.held.items.len);
+                for (before, sim.held.items) |*b, h| b.* = h;
                 sim.held.clearRetainingCapacity();
-                for (sim.rt.calls(sim.scratch.allocator())) |c| {
+                defer for (before) |left| if (left) |h| sim.freeHeld(h);
+                for (sim.rt.calls(a)) |c| {
                     const r = c.request;
                     if (r.effect == null or !sim.rt.awaits(r.call.id)) continue;
                     const key: Key = .{ .id = r.call.id, .step = r.step };
@@ -5055,7 +5058,13 @@ pub fn Simulation(comptime M: type) type {
                     // The shell answers what it was handed, and nothing before.
                     const shell = s.shells[@backingInt(r.waitsFor().?)];
                     if (shell and !s.handed.contains(key)) continue;
-                    const h = try sim.hold(r);
+                    const kept = for (before) |*b| {
+                        const h = b.* orelse continue;
+                        if (h.request.call.id != key.id or h.request.step != key.step) continue;
+                        b.* = null;
+                        break h;
+                    } else null;
+                    const h = kept orelse try sim.hold(r);
                     h.shell = shell;
                     sim.held.append(sim.gpa, h) catch |e| {
                         sim.freeHeld(h);
@@ -6246,59 +6255,99 @@ const Locked = struct {
 
 /// An allocator that knows what it handed out and did not get back, so that all of it is freed
 /// at once (`freeAll`): what the tasks of a session hold in which every task waits, and none
-/// runs on to free it. For one thread.
+/// runs on to free it. For one thread. Each block it hands out is a block of `parent`'s that begins
+/// with a `Block`, which links the blocks that are out.
 const Owned = struct {
     parent: Allocator,
-    /// The length and the alignment of each block that is out, by its address.
-    out: std.AutoHashMapUnmanaged(usize, Block) = .empty,
+    /// The newest block that is out.
+    last: ?*Block = null,
 
-    const Block = struct { len: usize, alignment: std.mem.Alignment };
+    const Block = struct {
+        before: ?*Block,
+        after: ?*Block = null,
+        /// The length and the alignment of the memory handed out, after the block's head
+        /// (`head`).
+        len: usize,
+        alignment: std.mem.Alignment,
+    };
 
     fn allocator(o: *Owned) Allocator {
         return .{ .ptr = o, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
     }
 
     fn deinit(o: *Owned) void {
-        o.out.deinit(o.parent);
+        o.* = undefined;
+    }
+
+    /// The alignment of the parent's block of memory of `alignment`.
+    fn outer(alignment: std.mem.Alignment) std.mem.Alignment {
+        return alignment.max(.of(Block));
+    }
+
+    /// How long the head of a block of memory of `alignment` is: the memory follows it.
+    fn head(alignment: std.mem.Alignment) usize {
+        return outer(alignment).forward(@sizeOf(Block));
+    }
+
+    /// The block of `memory`, of `alignment`.
+    fn blockOf(memory: [*]u8, alignment: std.mem.Alignment) *Block {
+        return @ptrCast(@alignCast(memory - head(alignment)));
+    }
+
+    /// The parent's memory of `block`, which hands out `len` bytes of `alignment`.
+    fn whole(block: *Block, alignment: std.mem.Alignment, len: usize) []u8 {
+        const start: [*]u8 = @ptrCast(block);
+        return start[0 .. head(alignment) + len];
+    }
+
+    /// `block` is where its neighbours are to find it, as it came out or moved.
+    fn link(o: *Owned, block: *Block) void {
+        if (block.before) |b| b.after = block;
+        if (block.after) |a| a.before = block else o.last = block;
     }
 
     /// Frees every block that is out.
     fn freeAll(o: *Owned) void {
-        var blocks = o.out.iterator();
-        while (blocks.next()) |entry| {
-            const memory: [*]u8 = @ptrFromInt(entry.key_ptr.*);
-            o.parent.rawFree(memory[0..entry.value_ptr.len], entry.value_ptr.alignment, @returnAddress());
+        while (o.last) |block| {
+            o.last = block.before;
+            o.parent.rawFree(whole(block, block.alignment, block.len), outer(block.alignment), @returnAddress());
         }
-        o.out.clearRetainingCapacity();
     }
 
     fn alloc(p: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
         const o: *Owned = @ptrCast(@alignCast(p));
-        o.out.ensureUnusedCapacity(o.parent, 1) catch return null;
-        const memory = o.parent.rawAlloc(len, alignment, ret_addr) orelse return null;
-        o.out.putAssumeCapacity(@intFromPtr(memory), .{ .len = len, .alignment = alignment });
-        return memory;
+        const start = o.parent.rawAlloc(head(alignment) + len, outer(alignment), ret_addr) orelse return null;
+        const block: *Block = @ptrCast(@alignCast(start));
+        block.* = .{ .before = o.last, .len = len, .alignment = alignment };
+        o.link(block);
+        return start + head(alignment);
     }
 
     fn resize(p: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
         const o: *Owned = @ptrCast(@alignCast(p));
-        if (!o.parent.rawResize(memory, alignment, new_len, ret_addr)) return false;
-        o.out.getPtr(@intFromPtr(memory.ptr)).?.len = new_len;
+        const block = blockOf(memory.ptr, alignment);
+        const n = head(alignment) + new_len;
+        if (!o.parent.rawResize(whole(block, alignment, memory.len), outer(alignment), n, ret_addr)) return false;
+        block.len = new_len;
         return true;
     }
 
     fn remap(p: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
         const o: *Owned = @ptrCast(@alignCast(p));
-        o.out.ensureUnusedCapacity(o.parent, 1) catch return null;
-        const moved = o.parent.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
-        _ = o.out.remove(@intFromPtr(memory.ptr));
-        o.out.putAssumeCapacity(@intFromPtr(moved), .{ .len = new_len, .alignment = alignment });
-        return moved;
+        const old = whole(blockOf(memory.ptr, alignment), alignment, memory.len);
+        const n = head(alignment) + new_len;
+        const start = o.parent.rawRemap(old, outer(alignment), n, ret_addr) orelse return null;
+        const block: *Block = @ptrCast(@alignCast(start));
+        block.len = new_len;
+        o.link(block);
+        return start + head(alignment);
     }
 
     fn free(p: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
         const o: *Owned = @ptrCast(@alignCast(p));
-        _ = o.out.remove(@intFromPtr(memory.ptr));
-        o.parent.rawFree(memory, alignment, ret_addr);
+        const block = blockOf(memory.ptr, alignment);
+        if (block.after) |a| a.before = block.before else o.last = block.before;
+        if (block.before) |b| b.after = block.after;
+        o.parent.rawFree(whole(block, alignment, memory.len), outer(alignment), ret_addr);
     }
 };
