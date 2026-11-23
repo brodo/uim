@@ -66,13 +66,13 @@ pub fn build(b: *std.Build) void {
             .{ .root = "test/ends_in_session.zig", .kind = "explored", .scheduler = true, .names = &.{
                 "panic: reached unreachable code",
                 "\nuim: the process ends in a session of the simulator, on its thread:\n" ++
-                    "  round 3 of an exploration through a host, seed 1, of at most 50\n" ++
-                    "  it runs again in its round 3 by: exploreScheduled(gpa, io, &maker, &.{1}, .{ .rounds = 50, " ++
+                    "  round 4 of an exploration through a host, seed 1, of at most 50\n" ++
+                    "  it runs again in its round 4 by: exploreScheduled(gpa, io, &maker, &.{1}, .{ .rounds = 50, " ++
                     ".messages = 60, .starts = 16, .swarm = .{ .full = 3 } })\n" ++
                     "  a session through a host on a scheduler, seed 14971601782005023387\n",
-                "  with them, it runs again by: courseTurns(gpa, &maker, turns, 62, " ++ swarm ++ ")\n",
-                "  its history, 31 entries, the last the newest:\n",
-                "    send put, revision 6 <- send put {}\n      execute Put #3 at step 1\n      check\n" ++
+                "  with them, it runs again by: courseTurns(gpa, &maker, turns, 60, " ++ swarm ++ ")\n",
+                "  its history, 19 entries, the last the newest:\n",
+                "    send put, revision 1 <- send put {}\n      execute Put #3 at step 1\n      check\n" ++
                     "    result of #3 at step 1\n\n",
             } },
             .{ .root = "test/ends_in_session.zig", .kind = "scheduled", .scheduler = true, .names = &.{

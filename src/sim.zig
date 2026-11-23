@@ -1168,10 +1168,11 @@ pub fn Simulation(comptime M: type) type {
         /// scheduler's generator become those of `seed`, and from there it prefers what `known`
         /// does not hold, where it holds something. The first turn of a session is at 0, and its
         /// seed is the one the session starts with, of which the world's seed and the effects it
-        /// answers as the shell are drawn too. A list of turns, each after the first at a place
-        /// later than the one before, or the second at 0 too, gives a session its course
-        /// (`courseTurns`); a turn at a place the session never comes to, as at its end, names
-        /// nothing.
+        /// answers as the shell are drawn too; the session answers those `known.shells` of each
+        /// turn names as the shell as well, from its start. A list of turns, each after the first
+        /// at a place later than the one before, or the second at 0 too, gives a session its
+        /// course (`courseTurns`); a turn at a place the session never comes to, as at its end,
+        /// names nothing else.
         pub const Turn = struct {
             at: usize,
             seed: u64,
@@ -1212,11 +1213,13 @@ pub fn Simulation(comptime M: type) type {
         pub const Known = struct {
             points: std.bit_set.Static(layout.len) = .empty,
             tried: std.bit_set.Static(effect_count * error_count) = .empty,
-            /// An effect no report was late for yet, drawn as the round began among those a call
-            /// was seen to go on from, and the effects a call was seen to ask for right after it:
-            /// what a session aiming at a late report plays the shell for (`Session.shells`), as
-            /// a report is late through a host only for a step the shell ran while its call waits
-            /// at a later effect of the shell's.
+            /// Where the round aims at one, an effect no report was late for yet, drawn as the
+            /// round began among those a call was seen to go on from, and the effects a call was
+            /// seen to ask for right after it, but those a call of the prefix's session asked for
+            /// before the turn's place (`Explorer.knownNow`): what the turn aims a late report at.
+            /// A session plays the shell for those of each of its turns from its start
+            /// (`Session.shells`), as a report is late through a host only for a step the shell
+            /// ran while its call waits at a later effect of the shell's.
             shells: std.bit_set.Static(effect_count) = .empty,
         };
 
@@ -2821,9 +2824,12 @@ pub fn Simulation(comptime M: type) type {
                 if (comptime has_effects) for (started) |asks| {
                     const effect = asks.waitsFor().?;
                     const before: Key = .{ .id = asks.call.id, .step = asks.step -| 1 };
-                    if (sim.explorer) |ex| if (asks.step != 0) if (sim.asked.get(before)) |first| {
-                        ex.follows.set(@as(usize, @backingInt(first)) * effect_count + @backingInt(effect));
-                    };
+                    if (sim.explorer) |ex| {
+                        ex.asks(effect);
+                        if (asks.step != 0) if (sim.asked.get(before)) |first| {
+                            ex.follows.set(@as(usize, @backingInt(first)) * effect_count + @backingInt(effect));
+                        };
+                    }
                     try sim.asked.put(sim.gpa, .{ .id = asks.call.id, .step = asks.step }, effect);
                 };
                 const taken = ev != .rejected;
@@ -3780,6 +3786,9 @@ pub fn Simulation(comptime M: type) type {
             /// For each action point, how often a message ended with the
             /// action available in the top view, that view.
             seen: []u32,
+            /// For each point, how many rounds reached it, and for each combination of values,
+            /// how many met it: in the turns of their prefix too.
+            hits: [2][]u32,
             /// Where each message of this round ended; the simulator's record holds the actions.
             ends: std.ArrayList(End) = .empty,
             /// For each effect and error, whether the effect ended with the error.
@@ -3791,13 +3800,18 @@ pub fn Simulation(comptime M: type) type {
             never: *const [layout.len]bool,
             /// How many points the maker names.
             named: usize,
+            /// How many messages a round chooses after its last turn (`Budget.messages`).
+            messages: usize,
             /// Holds what `ends` holds of a round of sessions through a host, until it is kept.
             round_arena: ArenaAllocator,
             /// For each two effects, at `first * effect_count + next`, whether a call asked for
             /// `next` at the step right after one that asked for `first` (`Known.shells`).
             follows: std.bit_set.Static(effect_count * effect_count) = .empty,
-            /// Draws the effect a round's sessions aim a late report at (`Known.shells`).
+            /// Draws the effect a round's last turn aims a late report at (`Known.shells`).
             aim: std.Random.DefaultPrng,
+            /// For each effect, the number of the message of this round after which a call first
+            /// asked for it, counted as `first` counts; 0 for none.
+            requested: [effect_count]u32 = @splat(0),
 
             /// Why a prefix is kept: its last message reached a point, or,
             /// for an action point no round reached, left the action
@@ -3839,13 +3853,24 @@ pub fn Simulation(comptime M: type) type {
                 mark: Mark,
                 kept: u32 = 0,
                 fruitless: u32 = 0,
+                /// The effects a call of its session asked for before the place, and those one
+                /// asked for first after it in the round that kept it.
+                asked_before: Effects = .empty,
+                asked_after: Effects = .empty,
             };
+
+            const Effects = std.bit_set.Static(effect_count);
 
             /// How much more an action counts in the view it is available in
             /// than in each other view that accepts it.
             const elsewhere_share = 32;
 
-            fn init(gpa: Allocator, never: *const [layout.len]bool, seed: u64) Allocator.Error!Explorer {
+            fn init(
+                gpa: Allocator,
+                never: *const [layout.len]bool,
+                seed: u64,
+                messages: usize,
+            ) Allocator.Error!Explorer {
                 var own: ArenaAllocator = .init(gpa);
                 errdefer own.deinit();
                 const a = own.allocator();
@@ -3869,7 +3894,13 @@ pub fn Simulation(comptime M: type) type {
                 @memset(seen, 0);
                 const tried = try a.alloc(bool, effect_count * error_count);
                 @memset(tried, false);
+                var hits: [2][]u32 = undefined;
+                for (&hits, [_]usize{ points.len, input_values }) |*h, len| {
+                    h.* = try a.alloc(u32, len);
+                    @memset(h.*, 0);
+                }
                 return .{
+                    .hits = hits,
                     .gpa = gpa,
                     .corpus = .init(gpa),
                     .own = own,
@@ -3881,6 +3912,7 @@ pub fn Simulation(comptime M: type) type {
                     .tried = tried,
                     .never = never,
                     .named = std.mem.count(bool, never, &.{true}),
+                    .messages = messages,
                     .round_arena = .init(gpa),
                     .aim = .init(seed ^ 0x4c41_5445_0000_0000),
                 };
@@ -3895,33 +3927,48 @@ pub fn Simulation(comptime M: type) type {
             }
 
             /// What the exploration reached and tried before the round that begins now, kept
-            /// for good: what a session of the round prefers what is not in (`Turn.known`).
-            fn knownNow(ex: *Explorer) Allocator.Error!*const Known {
+            /// for good: what a session of the round prefers what is not in (`Turn.known`), and
+            /// the effects its last turn aims a late report at (`Known.shells`): one no report
+            /// was late for yet, of those a call was seen to go on from, and those a call was
+            /// seen to ask for right after it, but those a call of the session of `from`, the
+            /// prefix the round goes on from, asked for before its place, whose course another
+            /// route would change. Where a call asked for such an effect after the place, in the
+            /// round that kept the prefix, the round will likely come to it: it aims at one of
+            /// those three times in four. Otherwise one round in two aims at one of all.
+            fn knownNow(ex: *Explorer, from: ?*const Entry) Allocator.Error!*const Known {
                 const known = try ex.corpus.allocator().create(Known);
                 known.* = .{};
                 for (0..points.len) |i| if (ex.reachedAt(i)) known.points.set(i);
                 for (ex.tried, 0..) |t, i| if (t) known.tried.set(i);
-                // One effect no report was late for yet, of those a call was seen to go on from.
-                var aims: std.bit_set.Static(effect_count) = .empty;
+                const r = ex.aim.random();
+                const before: Effects = if (from) |e| e.asked_before else .empty;
+                var aims: Effects = .empty;
                 for (0..effect_count) |e| {
-                    if (ex.reached(.{ .stale = @fromBackingInt(@intCast(e)) })) continue;
+                    if (before.isSet(e) or ex.reached(.{ .stale = @fromBackingInt(@intCast(e)) })) continue;
                     for (0..effect_count) |next| if (ex.follows.isSet(e * effect_count + next)) aims.set(e);
                 }
+                const ahead = if (from) |e| aims.intersectWith(e.asked_after) else Effects.empty;
+                if (ahead.count() != 0 and r.uintLessThan(u8, 4) != 0) {
+                    aims = ahead;
+                } else if (!r.boolean()) return known;
                 if (aims.count() == 0) return known;
-                var nth = ex.aim.random().uintLessThan(usize, aims.count());
+                var nth = r.uintLessThan(usize, aims.count());
                 var it = aims.iterator(.{});
                 const aim = while (it.next()) |e| {
                     if (nth == 0) break e;
                     nth -= 1;
                 } else unreachable;
                 known.shells.set(aim);
-                for (0..effect_count) |next| if (ex.follows.isSet(aim * effect_count + next)) known.shells.set(next);
+                for (0..effect_count) |next| {
+                    if (ex.follows.isSet(aim * effect_count + next) and !before.isSet(next)) known.shells.set(next);
+                }
                 return known;
             }
 
             /// A round begins: nothing of it held yet.
             fn begin(ex: *Explorer) void {
                 for (&ex.first) |f| @memset(f, 0);
+                ex.requested = @splat(0);
                 @memset(ex.anywhere, 0);
                 ex.ends.clearRetainingCapacity();
                 _ = ex.round_arena.reset(.retain_capacity);
@@ -4003,6 +4050,14 @@ pub fn Simulation(comptime M: type) type {
                 if (first[i] == 0) first[i] = ex.now;
             }
 
+            /// A call of the message that runs asked for `effect`: the host routed it, to its
+            /// executor or to the shell.
+            fn asks(ex: *Explorer, effect: M.Effect) void {
+                if (ex.now == 0) return;
+                const first = &ex.requested[@backingInt(effect)];
+                if (first.* == 0) first.* = ex.now;
+            }
+
             /// Did this round or an earlier one reach `p`?
             fn reached(ex: *const Explorer, p: Point) bool {
                 return ex.reachedAt(pointIndex(p) orelse return true);
@@ -4034,10 +4089,15 @@ pub fn Simulation(comptime M: type) type {
                 ex.worths(worth);
                 const ws = try gpa.alloc(u64, ex.entries.items.len);
                 defer gpa.free(ws);
+                const rare = try gpa.alloc(u32, ex.entries.items.len);
+                defer gpa.free(rare);
+                ex.rarest(rare);
+                const uniform = r.uintLessThan(u32, uniform_share) == 0;
                 var total: u64 = 0;
-                for (ex.entries.items, ws) |*e, *w| {
-                    w.* = ex.weight(e, worth);
-                    total += w.*;
+                for (ex.entries.items, ws, rare) |*e, *w, h| {
+                    w.* = ex.weight(e, worth, h);
+                    if (uniform) w.* = @intFromBool(w.* != 0);
+                    total +|= w.*;
                 }
                 if (total == 0) return null;
                 var at = r.uintLessThan(u64, total);
@@ -4046,6 +4106,42 @@ pub fn Simulation(comptime M: type) type {
                     at -= w;
                 }
                 unreachable;
+            }
+
+            /// One round in this many of those that go on from a prefix chooses it among every
+            /// prefix that can go on, each as likely: no prefix starves.
+            const uniform_share = 8;
+
+            /// For each prefix, how many rounds reached the point, or met the combination of
+            /// values, it is kept for that the fewest rounds did: 0 for one kept for an action
+            /// point no round reached.
+            fn rarest(ex: *const Explorer, rare: []u32) void {
+                @memset(rare, std.math.maxInt(u32));
+                for (std.enums.values(Why)) |why| {
+                    const hits: ?[]const u32 = switch (why) {
+                        .reached => ex.hits[0],
+                        .value => ex.hits[1],
+                        .available, .anywhere => null,
+                    };
+                    for (ex.kept[@backingInt(why)], 0..) |k, i| if (k) |e| {
+                        rare[e] = @min(rare[e], if (hits) |h| h[i] else 0);
+                    };
+                }
+            }
+
+            /// How many times more a prefix kept for what no round reached weighs than one
+            /// kept for what every round reaches, as a round costs as much from either.
+            const rare_scale = 4096;
+
+            /// How much more a prefix at the place `at` weighs for the rarest of what it is kept
+            /// for, which `rare` rounds reached, as a power schedule of a fuzzer weighs an input:
+            /// the fewer rounds reached it the more, and less with each round that goes on from
+            /// the prefix, as each reaches it too; and the less the more messages a round from it
+            /// replays before its own `messages`, so the rounds of a budget go to rare places by
+            /// what they cost.
+            fn power(rare: u32, at: usize, messages: usize) u64 {
+                const own: u64 = messages + 1;
+                return @max(1, rare_scale * own / ((1 + @as(u64, rare)) * (own + at)));
             }
 
             /// What each action point adds to the weight of a prefix at whose
@@ -4074,21 +4170,22 @@ pub fn Simulation(comptime M: type) type {
                 return false;
             }
 
-            /// The weight of a prefix: the worth of the actions available at
-            /// its end, less each time it was chosen and its round reached
-            /// nothing new. A prefix kept for nothing any more, or one after
-            /// which no window shows a view and the app offers no action,
-            /// weighs nothing. An action sent in
-            /// every view that accepts it, whose routes took every case, is
-            /// worth nothing for good, so the prefix forgets it.
-            fn weight(ex: *const Explorer, e: *Entry, worth: []const u64) u64 {
+            /// The weight of a prefix: its power (`power`), for the rarest of what it is kept
+            /// for, which `rare` rounds reached, and the worth of the actions available at its
+            /// end, which counts as much against the power of a prefix of what no round reached
+            /// as against one of what every round reaches; less each time it was chosen and its
+            /// round reached nothing new. A prefix kept for nothing any more, or one after which
+            /// no window shows a view and the app offers no action, weighs nothing. An action
+            /// sent in every view that accepts it, whose routes took every case, is worth nothing
+            /// for good, so the prefix forgets it.
+            fn weight(ex: *const Explorer, e: *Entry, worth: []const u64, rare: u32) u64 {
                 if (e.kept == 0 or e.finished) return 0;
-                var w: u64 = 1024;
+                var w: u64 = 1024 * power(rare, e.at, ex.messages);
                 var left: usize = 0;
                 for (e.available) |i| if (ex.unsent[action_of[i]] != 0 or ex.leadsOn(i)) {
                     e.available[left] = i;
                     left += 1;
-                    w += worth[i];
+                    w +|= rare_scale * worth[i];
                 };
                 e.available = e.available[0..left];
                 return @max(1, w / (1 + @as(u64, e.fruitless)));
@@ -4111,6 +4208,9 @@ pub fn Simulation(comptime M: type) type {
                 @memset(made, null);
                 for (points, ex.first[@backingInt(Why.anywhere)], 0..) |p, *k, i| {
                     k.* = if (p == .action) ex.anywhere[action_of[i]] else 0;
+                }
+                for (ex.hits, [_]Why{ .reached, .value }) |hits, why| {
+                    for (hits, ex.first[@backingInt(why)]) |*h, k| h.* +|= @intFromBool(k != 0);
                 }
                 var new = false;
                 for (std.enums.values(Why)) |why| {
@@ -4158,6 +4258,10 @@ pub fn Simulation(comptime M: type) type {
                     .finished = !end.shows,
                     .mark = mark,
                 };
+                for (ex.requested, 0..) |first, e| {
+                    if (first == 0) continue;
+                    if (first <= k) entry.asked_before.set(e) else entry.asked_after.set(e);
+                }
                 // The first turn, and those before the place.
                 var n: usize = 1;
                 while (n < turns.len and turns[n].at < k - 1) n += 1;
@@ -5452,7 +5556,10 @@ pub fn Simulation(comptime M: type) type {
         /// Explores the machine with sessions through a host on a scheduler, from the places of
         /// sessions that reached something new. Each round is
         /// a session on a scheduler (`courseTurns`) with a fresh core, world and host: from
-        /// nothing, of a seed of its own, or from a prefix chosen by weight (`Explorer.choose`),
+        /// nothing, of a seed of its own, or from a prefix chosen by weight (`Explorer.choose`):
+        /// by the actions never sent at its end, and by how few rounds reached what it is kept
+        /// for and how many messages it replays (`Explorer.power`), or, one round in eight, at
+        /// random,
         /// a place of a session of earlier turns (`Prefix`), from which it turns to a seed
         /// of its own. It chooses `budget.messages` messages after its last turn, and a quit of
         /// its own. A point a session reached first is kept with the place where the session
@@ -5465,9 +5572,10 @@ pub fn Simulation(comptime M: type) type {
         /// form, until a few edits left it invalid, an error an effect never ended with, which it
         /// fails an effect no executor ran yet with, or one of the shell's it holds, and a
         /// report late for a step whose effect none was late for, as the shell, for which it
-        /// holds the effect its call asks for next; one session in two plays the shell beside for
-        /// an effect none was late for and the effects a call was seen to ask for right after it
-        /// (`Known.shells`). At an event where a call waits for an effect an executor runs, it
+        /// holds the effect its call asks for next; the last turn of a round may aim at an
+        /// effect none was late for and the effects a call was seen to ask for right after it,
+        /// which its session plays the shell for (`Known.shells`). At an event where a call
+        /// waits for an effect an executor runs, it
         /// chooses nothing as likely as an effect of the shell's is answered at once, and chooses
         /// at the event of its outcome. It keeps the round's features
         /// (`budget.swarm`) from its last turn on, drawn from its seed. The first round starts
@@ -5536,7 +5644,7 @@ pub fn Simulation(comptime M: type) type {
         /// The exploration of one seed through a host, on the thread that calls it.
         fn exploreScheduledSeed(gpa: Allocator, maker: anytype, seed: u64, budget: Budget) !ExploredScheduled {
             const never = comptime namedBy(@TypeOf(maker.*));
-            var ex: Explorer = try .init(gpa, never, seed);
+            var ex: Explorer = try .init(gpa, never, seed, budget.messages);
             defer ex.deinit();
             var prng: std.Random.DefaultPrng = .init(seed);
             const r = prng.random();
@@ -5551,7 +5659,7 @@ pub fn Simulation(comptime M: type) type {
                 const from_nothing = budget.starts != 0 and (rounds - 1) % budget.starts == 0;
                 const chosen = if (rounds == 1 or from_nothing) null else try ex.choose(r);
                 ex.begin();
-                const known = try ex.knownNow();
+                const known = try ex.knownNow(if (chosen) |i| &ex.entries.items[i] else null);
                 turns.clearRetainingCapacity();
                 if (chosen) |i| {
                     const entry = &ex.entries.items[i];
@@ -5653,9 +5761,12 @@ pub fn Simulation(comptime M: type) type {
             // session's other choices are those of a session whose executors run every effect.
             var whose: std.Random.DefaultPrng = .init(seed ^ 0x5348_454c_4c00_0000);
             for (&session.shells) |*shell| shell.* = whose.random().float(f64) < options.shell_chance;
-            // In an exploration, one session in two aims at a report late for an effect none was
-            // late for yet: it plays the shell for that effect and for what follows it too.
-            if (asked.turns[0].known) |known| if (whose.random().boolean()) {
+            // In an exploration, a turn may aim at a report late for an effect none was late for
+            // yet: the session plays the shell for that effect and for what follows it, from its
+            // start, as a host's routes are made once. A call of the session asks for none of them
+            // before the turn's place (`Explorer.knownNow`), so up to there the session takes the
+            // course of the turns before.
+            for (asked.turns) |turn| if (turn.known) |known| {
                 for (&session.shells, 0..) |*shell, e| shell.* = shell.* or known.shells.isSet(e);
             };
             session.turns = asked.turns[1..];

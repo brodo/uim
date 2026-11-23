@@ -835,8 +835,10 @@ seed gives (**On a scheduler**, below):
   message with `at` messages chosen, its generator, its features and the scheduler's generator
   become those of the turn's `seed`. Its first turn is at 0 and holds the seed it starts with, of
   which the world's seed and the effects it answers as the shell are drawn; each other is at a
-  place later than the one before, or the second at 0 too. A turn at a place the session never
-  comes to, as at its end once its budget is sent, names nothing.
+  place later than the one before, or the second at 0 too. A turn of an exploration holds what
+  its round knew (`Turn.known`), and the effects it aims a late report at, which the session
+  answers as the shell from its start. A turn at a place the session never comes to, as at its
+  end once its budget is sent, names nothing else.
   `courseTurns(gpa, &maker, turns, budget, options)` runs one: the same turns take the same
   course, and up to a turn's place the course of the turns before it
   (`test/hosted_exploration_test.zig`).
@@ -876,10 +878,22 @@ something new, and says what no session reached
   thirty-second for each other view with a point of it where it never was. An action that leads
   to a route, directly or through other routes, counts as never sent while a way of such a route
   that it takes from its view was never taken: sending it again may take the way left
-  ([ADR 0095](../../docs/adr/index.md#0095)). A prefix weighs less each time its round reached
-  nothing new, no point and no combination of values, and the points that share a prefix share
-  that record; one after which no window shows a view and the app offers no action weighs
-  nothing. The first round starts from nothing, and so does one in `budget.starts`, with a new
+  ([ADR 0095](../../docs/adr/index.md#0095)). Beside them, a prefix weighs by the rarest of what
+  it is kept for, as a power schedule of a coverage-guided fuzzer weighs an input: the exploration
+  counts the rounds that reached each point and met each combination of values, in the turns of
+  their prefix too, and a prefix weighs the more the fewer rounds reached the rarest point it is
+  kept for, up to 4096 times as much as one kept for what every round reaches, and fully where
+  it is kept for an action no round sent. Each round that goes on from it reaches that point
+  too, so a rare place gets rounds until it is no rarer than the others. That weight is shared
+  by what a round from the prefix costs: a prefix at a place of `at` messages weighs
+  `(messages + 1) / (messages + 1 + at)` of it, as its round replays them before its own. The
+  actions available count 4096 times as much as well, so an action never sent weighs against the
+  rarest prefix as it would against a prefix of what every round reaches. A
+  prefix weighs less each time its round reached nothing new, no point and no combination of
+  values, and the points that share a prefix share that record; one after which no window shows
+  a view and the app offers no action weighs nothing. One round in eight of those that go on
+  from a prefix chooses it among all that can go on, each as likely, so no prefix starves. The
+  first round starts from nothing, and so does one in `budget.starts`, with a new
   seed for the world: a prefix carries the seed of the round it comes from, so the corpus holds
   worlds of several seeds. `budget.rounds` bounds the rounds, and an exploration ends before when
   every point is reached but those the maker names.
@@ -894,9 +908,15 @@ something new, and says what no session reached
   report late for a step whose effect none was late for comes first among the late reports, for
   which the session holds, as the shell, the effect the call asks for next, so that the report
   reaches the runtime. As a report is late through a host only for a step the shell ran while its
-  call waits at a later effect of the shell's, one session in two plays the shell beside for an
-  effect no report was late for yet, drawn as its round began among those a call was seen to go
-  on from, and for the effects a call was seen to ask for right after it (`Known.shells`). Never
+  call waits at a later effect of the shell's, the last turn of a round may aim at an effect no
+  report was late for yet, drawn as its round began among those a call was seen to go on from:
+  the session plays the shell beside for it and for the effects a call was seen to ask for right
+  after it (`Known.shells`). The host's routes are made once, so the session plays the shell for
+  the aims of all its turns from its start; a turn aims at no effect a call of the session of its
+  prefix asked for before its place, so up to there the session takes the course of the turns
+  before it. Where a call asked for such an effect after the place, in the round that kept the
+  prefix, the round will likely come to it, and aims at one of those three times in four;
+  otherwise one round in two aims at one of all. Never
   is by what its turn holds (`Turn.known`): the points the exploration had reached, and the
   errors each effect had ended with, as the round that made the turn began, and what the session
   reached itself. It reads nothing else of the exploration, so the same turns take the same
@@ -905,7 +925,7 @@ something new, and says what no session reached
   leaves out is not sent, nor counts as one never sent, and a failure, a late report or an edit
   that would come first comes only in a session that keeps its kind. Which effects are the
   shell's is drawn from its first seed, as for any session through a host, and from the
-  `Known.shells` of its first turn. At an event where a
+  `Known.shells` of each of its turns. At an event where a
   call waits for an effect an executor runs, a session chooses nothing, as likely as an effect
   of the shell's is answered at once (`Options.hold_chance`), and chooses at the event its
   outcome leads to: so a session spends fewer of its messages while the calls it started run.

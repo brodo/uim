@@ -2082,10 +2082,10 @@ test "the seeds of an exploration run at once, and a point any of them reaches i
     if (!sim.Scheduled.supported) return error.SkipZigTest;
     const S = Lottery.S;
     const mk: Lottery.Make = .{};
-    // In ten rounds, seeds 3 and 7 start a world where `go` is available and open the vault;
+    // In ten rounds, seeds 70 and 84 start a world where `go` is available and open the vault;
     // seed 1 doesn't.
     const budget: S.Budget = .{ .rounds = 10, .messages = 20, .starts = 4, .swarm = .off };
-    const seeds = [_]u64{ 1, 3, 7 };
+    const seeds = [_]u64{ 1, 70, 84 };
     var alone: [seeds.len]S.ExploredScheduled = undefined;
     for (&alone, seeds) |*each, seed| each.* = try S.exploreScheduled(gpa, io, &mk, &.{seed}, budget);
     defer for (alone) |each| each.deinit();
@@ -2112,10 +2112,10 @@ test "the seeds of an exploration run at once, and a point any of them reaches i
     // The vault is reached by two seeds of three, with the shorter prefix of the two.
     const reached = coverage.find(vault).?;
     try expectEqual(2, reached.seeds);
-    const three = alone[1].coverage.find(vault).?.prefix;
-    const seven = alone[2].coverage.find(vault).?.prefix;
-    try expectEqual(@as(u64, if (seven.at < three.at) 7 else 3), reached.seed);
-    try expectEqual(@min(three.at, seven.at), reached.prefix.at);
+    const seventy = alone[1].coverage.find(vault).?.prefix;
+    const eighty_four = alone[2].coverage.find(vault).?.prefix;
+    try expectEqual(@as(u64, if (eighty_four.at < seventy.at) 84 else 70), reached.seed);
+    try expectEqual(@min(seventy.at, eighty_four.at), reached.prefix.at);
     var seen: std.EnumSet(Lottery.L.View) = .empty;
     const watching: Lottery.Make = .{ .seen = &seen };
     const course = try coursePrefix(S, &watching, reached, .{ .swarm = .off });
@@ -2137,7 +2137,7 @@ test "an exploration says how thin its coverage is: the points fewer seeds reach
     const S = Lottery.S;
     const mk: Lottery.Make = .{};
     const budget: S.Budget = .{ .rounds = 10, .messages = 20, .starts = 4, .swarm = .off };
-    const found = try S.exploreScheduled(gpa, io, &mk, &.{ 1, 3, 7 }, budget);
+    const found = try S.exploreScheduled(gpa, io, &mk, &.{ 1, 70, 84 }, budget);
     defer found.deinit();
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
