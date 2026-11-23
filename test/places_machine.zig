@@ -6,7 +6,7 @@ const uim = @import("uim");
 
 pub const State = struct {
     sync: Sync,
-    repo: ?Repo = null,
+    store: ?Store = null,
 };
 
 pub const Sync = struct {
@@ -16,7 +16,7 @@ pub const Sync = struct {
 
 pub const Status = enum { idle, busy };
 
-pub const Repo = struct {
+pub const Store = struct {
     open: bool,
 };
 
@@ -52,7 +52,7 @@ pub const machine: uim.Machine = .{
     .other_errors = &.{.@"Sync.Failed"},
     .conditions = &.{
         .{ .name = .notBusy, .reads = &.{.state(.@"sync.status")} },
-        .{ .name = .repoOpen, .reads = &.{.live} },
+        .{ .name = .storeOpen, .reads = &.{.live} },
         .{ .name = .pathIsAbsolute, .reads = &.{.param(.path)} },
         .{ .name = .onDetailWithPath, .reads = &.{ .view, .params } },
         .{ .name = .atLeastTwo, .reads = &.{.payload} },
@@ -87,7 +87,7 @@ pub const machine: uim.Machine = .{
             .kind = .dialog,
             .global = true,
             .params = Path,
-            .requires = .{ .holds = .repoOpen, .otherwise = .back },
+            .requires = .{ .holds = .storeOpen, .otherwise = .back },
             .actions = &.{
                 .{ .name = .close, .do = .back },
                 .{ .name = .reveal, .do = .back, .when = .pathIsAbsolute },
@@ -104,7 +104,7 @@ pub const machine: uim.Machine = .{
         .{ .name = .@"Op.Sync", .then = .stay, .mode = .concurrent },
         .{ .name = .@"Op.Tag", .then = .stay, .params = Tagged, .request = Tagged, .effects = &.{.Tag} },
     },
-    .effects = &.{.{ .name = .Tag, .request = Tagged, .result = Repo }},
+    .effects = &.{.{ .name = .Tag, .request = Tagged, .result = Store }},
     .tasks = &.{
         .{ .name = .AutoSync, .op = .@"Op.Sync", .when = .autoIsOn },
     },
@@ -123,9 +123,9 @@ pub const conditions = struct {
     }
 
     /// Reads the live state, whole, by value.
-    pub fn repoOpen(s: State) bool {
-        const repo = s.repo orelse return false;
-        return repo.open;
+    pub fn storeOpen(s: State) bool {
+        const store = s.store orelse return false;
+        return store.open;
     }
 
     /// Reads a param of its view.

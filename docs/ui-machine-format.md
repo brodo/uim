@@ -1325,7 +1325,7 @@ has received, and how many submits of it were refused.
    error and a hint per field (null for none) and the fields that are quiet. The runtime asks
    for the form of the top view when the view opens, after an edit, before an action with
    `valid_form`, and whenever the model may have changed since: the facts a rule reads, such as
-   the branches that exist, can change while a dialog is open. It keeps the answer until a hook
+   the names already taken, can change while a dialog is open. It keeps the answer until a hook
    that can change the model runs.
 4. **The state of a field** is one of three, `uim.runtime.FieldState`
    ([ADR 0124](../../docs/adr/index.md#0124)): `valid`;

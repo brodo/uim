@@ -109,7 +109,7 @@ pub const Machine = struct {
     subject: ?type = null,
     /// The app's text that never changes, the same on every platform: a
     /// namespace whose public declarations are each a text, such as
-    /// `pub const commit = "Commit";`. The header has a string constant
+    /// `pub const save = "Save";`. The header has a string constant
     /// `<P>_TEXT_<name>` for each.
     texts: type = struct {},
     /// The type of the settings a shell creates a core with, a struct. The
@@ -254,7 +254,7 @@ pub fn Holds(comptime Why: type) type {
 }
 
 /// A variable a condition reads: `.state(.@"sync.status")`, `.view`,
-/// `.param(.path)`, `.projection(.movable)`, `.window(.@"repo.busy")`, ….
+/// `.param(.path)`, `.projection(.movable)`, `.window(.@"store.busy")`, ….
 /// What a condition reads, its place must have: a task has no params and no
 /// projections, only a route has the context, the payload and the error,
 /// and what stands in no window, an `app` action, a task or a source of the

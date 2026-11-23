@@ -53,8 +53,8 @@ pub const Named = struct {
     view: ?[]const u8 = null,
 };
 
-pub const Repo = struct {
-    repo: []const u8,
+pub const Item = struct {
+    item: []const u8,
 };
 
 pub const OpRequest = struct {
@@ -254,7 +254,7 @@ pub const actions = struct {
             // keeps the action's.
             .{
                 .name = .ModeOf,
-                .cases = &.{.{ .when = .ok, .do = .to(.@"Op.A"), .params = .of(.{ .mode = "rebase" }) }},
+                .cases = &.{.{ .when = .ok, .do = .to(.@"Op.A"), .params = .of(.{ .mode = "fast" }) }},
                 .otherwise = .to(.@"Op.A"),
             },
         },
@@ -743,7 +743,7 @@ pub const reducers = struct {
         .errors = &.{.{ .name = .any, .do = .to(.Err) }},
         .notifications = &.{.{ .name = .watcher, .type = Watcher }},
         .forms = &.{.{ .name = .F, .type = FFields }},
-        .subject = Repo,
+        .subject = Item,
         .tasks = &.{.{ .name = .Bg, .op = .@"Op.Load" }},
         .views = &.{
             .{
@@ -831,7 +831,7 @@ pub const requests = struct {
         .state = State,
         .conditions = &.{.{ .name = .ok, .reads = &.{.state(.ok)} }},
         .holds = conditions,
-        .other_errors = &.{.@"Git.Boom"},
+        .other_errors = &.{.@"Store.Boom"},
         .core_errors = &.{.@"Form.Invalid"},
         .errors = &.{.{ .name = .any, .do = .to(.Err) }},
         .notifications = &.{.{ .name = .watcher, .type = Watcher }},
@@ -1015,7 +1015,7 @@ pub const subjects = struct {
                 },
             },
         },
-        .subject = Repo,
+        .subject = Item,
         .operations = &.{
             .{ .name = .@"Op.Named", .then = .stay, .subject = true, .effects = &.{.Named} },
             .{ .name = .@"Op.Bare", .then = .stay, .effects = &.{.Bare} },

@@ -60,7 +60,7 @@ const Core = struct {
         err: ?Rt.OpError,
     ) void {
         const name = if (err) |e| @tagName(e.name) else "nothing";
-        const at = if (@TypeOf(request) == types.Subject) request.repo else "";
+        const at = if (@TypeOf(request) == types.Subject) request.item else "";
         must(c.applied.append(c.a, must(c.a.print("ended {t} {s} {s}", .{ source, at, name }))));
     }
 
@@ -71,14 +71,14 @@ const Core = struct {
         return .{ .request = .{ .n = n } };
     }
 
-    /// A repository of its own for each operation, so that the calls of one operation run one at a time
+    /// An item of its own for each operation, so that the calls of one operation run one at a time
     /// and those of two run beside each other.
     pub fn subject(_: *const Core, _: Allocator, comptime op: g.Operation, _: Rt.Call(op)) g.Subject {
-        return .{ .repo = "/repo/" ++ @tagName(op) };
+        return .{ .item = "/item/" ++ @tagName(op) };
     }
 
     /// The one effect of the operation, with the call's request, then done with its result, or
-    /// failed with its error; asked again after `Git.Failed`.
+    /// failed with its error; asked again after `Store.Failed`.
     pub fn step(c: *Core, _: Allocator, comptime op: g.Operation, call: Rt.StepCall(op), last: ?g.Last(op)) g.Next(op) {
         const effect = comptime uim.compile.tagNames(g.EffectOf(op))[0];
         const l = last orelse return @unionInit(g.Next(op), effect, call.request);
@@ -89,7 +89,7 @@ const Core = struct {
                 return .done;
             },
             .failure => |err| {
-                if (err.name == .@"Git.Failed") return @unionInit(g.Next(op), effect, call.request);
+                if (err.name == .@"Store.Failed") return @unionInit(g.Next(op), effect, call.request);
                 must(c.applied.append(c.a, must(c.a.print("{t} {t}", .{ op, err.name }))));
                 return .{ .fail = err };
             },
@@ -173,7 +173,7 @@ const Gate = struct {
 
     pub fn run(gate: *Gate, comptime effect: g.Effect, job: *Job, request: g.RequestOf(effect)) !g.ResultOf(effect) {
         _ = gate.runs.fetchAdd(1, .monotonic);
-        try expect(std.mem.startsWith(u8, job.subject.?.repo, "/repo/"));
+        try expect(std.mem.startsWith(u8, job.subject.?.item, "/item/"));
         while (gate.held.load(.acquire)) {
             if (job.isCancelled()) {
                 _ = gate.stopped.fetchAdd(1, .monotonic);
@@ -204,8 +204,8 @@ const Watcher = struct {
     pub fn run(w: *Watcher, run_of: *Host.Run, folder: types.Subject) !void {
         _ = w.began.fetchAdd(1, .monotonic);
         defer _ = w.returned.fetchAdd(1, .monotonic);
-        if (std.mem.eql(u8, folder.repo, "/gone")) return run_of.fail(.@"Git.Failed", "the folder is gone");
-        _ = run_of.post(.changed, .{ .n = @intCast(folder.repo.len) });
+        if (std.mem.eql(u8, folder.item, "/gone")) return run_of.fail(.@"Store.Failed", "the folder is gone");
+        _ = run_of.post(.changed, .{ .n = @intCast(folder.item.len) });
         while (!run_of.isOff()) try w.io.sleep(.fromMilliseconds(1), .awake);
     }
 
@@ -811,7 +811,7 @@ test "an outcome of another effect, or data of another error, fails the effect a
     defer f.destroy();
     const outcomes = [_]Host.Outcome{
         .{ .result = .{ .Save = .{} } },
-        .{ .failure = .{ .name = .@"Clipboard.Denied", .data = .{ .@"Clipboard.Busy" = .{ .repo = "/r" } } } },
+        .{ .failure = .{ .name = .@"Clipboard.Denied", .data = .{ .@"Clipboard.Busy" = .{ .item = "/r" } } } },
     };
     for (outcomes, 0..) |outcome, i| {
         _ = f.host.send(main, .copy, {}, null);
@@ -866,7 +866,7 @@ test "the host drops a result and progress of a step the call has left, without 
     _ = f.host.progress(first.id, first.step, .{ .Push = .{ .n = 3 } });
     _ = try f.recorder.next("\"progress\":3");
     // The failure asks for the effect again, as the call's next step.
-    _ = f.host.resolve(first.id, first.step, .{ .failure = .{ .name = .@"Git.Failed", .cause = "again" } });
+    _ = f.host.resolve(first.id, first.step, .{ .failure = .{ .name = .@"Store.Failed", .cause = "again" } });
     _ = try f.recorder.next("\"op\":\"Op.Push\"");
     const second = try f.recorder.effect(1);
     try expectEqual(.{ first.id, @as(u32, 2) }, .{ second.id, second.step });
@@ -937,7 +937,7 @@ test "a shell effect asked for in a call marked as cancelling is handed, then to
     _ = f.host.cancel(first.id);
     _ = try r.stop(0);
     // The failure asks for the effect again, as the next step of the call marked as cancelling.
-    _ = f.host.resolve(first.id, first.step, .{ .failure = .{ .name = .@"Git.Failed", .cause = "again" } });
+    _ = f.host.resolve(first.id, first.step, .{ .failure = .{ .name = .@"Store.Failed", .cause = "again" } });
     const second = try r.effect(1);
     try expectEqual(.{ first.id, @as(u32, 2) }, .{ second.id, second.step });
     const stop = try r.stop(1);
@@ -1137,14 +1137,14 @@ test "a runner runs each run on a thread of its own, from on to off" {
     const f = try Fixture.started(.{});
     defer f.destroy();
     const w = &f.watcher;
-    _ = f.host.notify(.{ .want = .{ .folders = &.{ .{ .repo = "/a" }, .{ .repo = "/bb" } } } });
+    _ = f.host.notify(.{ .want = .{ .folders = &.{ .{ .item = "/a" }, .{ .item = "/bb" } } } });
     _ = try f.recorder.next("changed 2");
     try w.wait(&w.began, 2);
     // A folder no longer given is off: its runner is told, and returns. The other runs on.
-    _ = f.host.notify(.{ .want = .{ .folders = &.{.{ .repo = "/bb" }} } });
+    _ = f.host.notify(.{ .want = .{ .folders = &.{.{ .item = "/bb" }} } });
     try w.wait(&w.told, 1);
     try w.wait(&w.returned, 1);
-    _ = f.host.notify(.{ .want = .{ .folders = &.{.{ .repo = "/bb" }} } });
+    _ = f.host.notify(.{ .want = .{ .folders = &.{.{ .item = "/bb" }} } });
     _ = try f.recorder.next("\"external\":5");
     try expectEqual(2, w.began.load(.monotonic));
 }
@@ -1153,23 +1153,23 @@ test "a run that ends by itself is off, and on again once its request is given a
     const f = try Fixture.started(.{});
     defer f.destroy();
     const w = &f.watcher;
-    _ = f.host.notify(.{ .want = .{ .folders = &.{.{ .repo = "/gone" }} } });
-    _ = try f.recorder.next("ended Folder /gone Git.Failed");
+    _ = f.host.notify(.{ .want = .{ .folders = &.{.{ .item = "/gone" }} } });
+    _ = try f.recorder.next("ended Folder /gone Store.Failed");
     // Given again, it stays off.
-    _ = f.host.notify(.{ .want = .{ .folders = &.{.{ .repo = "/gone" }} } });
+    _ = f.host.notify(.{ .want = .{ .folders = &.{.{ .item = "/gone" }} } });
     _ = try f.recorder.next("\"external\":2");
     try expectEqual(1, w.began.load(.monotonic));
     try expectEqual(0, w.told.load(.monotonic));
     // After a message without it, it is on again.
     _ = f.host.notify(.{ .want = .{ .folders = &.{} } });
-    _ = f.host.notify(.{ .want = .{ .folders = &.{.{ .repo = "/gone" }} } });
+    _ = f.host.notify(.{ .want = .{ .folders = &.{.{ .item = "/gone" }} } });
     try w.wait(&w.began, 2);
 }
 
 test "destroy turns every run off and waits for its runner" {
     const f = try Fixture.started(.{});
     const w = &f.watcher;
-    _ = f.host.notify(.{ .want = .{ .folders = &.{ .{ .repo = "/a" }, .{ .repo = "/b" } }, .pulse = 1 } });
+    _ = f.host.notify(.{ .want = .{ .folders = &.{ .{ .item = "/a" }, .{ .item = "/b" } }, .pulse = 1 } });
     try w.wait(&w.began, 2);
     f.host.destroy();
     defer f.free();
@@ -1199,7 +1199,7 @@ test "a run turned on by a message queued before destroy is turned on and off" {
     const f = try Fixture.started(.{});
     const r = &f.recorder;
     const w = &f.watcher;
-    const turned_on = f.host.notify(.{ .want = .{ .shell = true, .folders = &.{.{ .repo = "/a" }} } });
+    const turned_on = f.host.notify(.{ .want = .{ .shell = true, .folders = &.{.{ .item = "/a" }} } });
     f.host.destroy();
     defer f.free();
     try expectEqual(2, r.runs.items.len);
@@ -1216,8 +1216,8 @@ test "destroy tells the shell of no run that a message turned off or that ended 
     const f = try Fixture.started(.{});
     const r = &f.recorder;
     const w = &f.watcher;
-    _ = f.host.notify(.{ .want = .{ .shell = true, .folders = &.{.{ .repo = "/gone" }} } });
-    _ = try r.next("ended Folder /gone Git.Failed");
+    _ = f.host.notify(.{ .want = .{ .shell = true, .folders = &.{.{ .item = "/gone" }} } });
+    _ = try r.next("ended Folder /gone Store.Failed");
     _ = f.host.notify(.{ .want = .{ .shell = false } });
     _ = try r.run(1);
     f.host.destroy();
@@ -1251,7 +1251,7 @@ test "the shell hears of a run of its source and posts for it" {
 test "a shell's message about a run of a runner is refused, and so is a source's kind without a run" {
     const f = try Fixture.started(.{});
     defer f.destroy();
-    _ = f.host.notify(.{ .want = .{ .folders = &.{.{ .repo = "/a" }} } });
+    _ = f.host.notify(.{ .want = .{ .folders = &.{.{ .item = "/a" }} } });
     _ = try f.recorder.next("changed 2");
     // The run of the folder has the id 1: the first the runtime turned on.
     const refused = f.host.post(1, .{ .changed = .{ .n = 9 } });
@@ -1301,7 +1301,7 @@ test "messages from many threads are each handled once, one at a time" {
     const done = try f.recorder.next(std.fmt.comptimePrint("\"settled\":{d},", .{loads}));
     try expectContains(done, std.fmt.comptimePrint("\"external\":{d}", .{notifies}));
     try expectContains(done, "\"running\":[]");
-    // The loads of one repository run one at a time: one replaced before its turn came never ran.
+    // The loads of one item run one at a time: one replaced before its turn came never ran.
     const runs = f.gate.runs.load(.monotonic);
     try expect(runs >= 1 and runs <= loads);
 }
@@ -1410,12 +1410,12 @@ test "an event names the message it answers: its number, its function, its sende
     try expectEqual(.{ @as(u8, 1), pushed }, .{ reported.has_id, reported.id });
 
     // A runner's post, and a runner that returned, name their runs.
-    _ = f.host.notify(.{ .want = .{ .folders = &.{.{ .repo = "/a" }} } });
+    _ = f.host.notify(.{ .want = .{ .folders = &.{.{ .item = "/a" }} } });
     _ = try r.next("changed 2");
     const posted = try answerOf(r, .post, .runner);
     try expectEqual(1, posted.has_id);
-    _ = f.host.notify(.{ .want = .{ .folders = &.{.{ .repo = "/gone" }} } });
-    _ = try r.next("ended Folder /gone Git.Failed");
+    _ = f.host.notify(.{ .want = .{ .folders = &.{.{ .item = "/gone" }} } });
+    _ = try r.next("ended Folder /gone Store.Failed");
     const ended = try answerOf(r, .end_run, .runner);
     try expect(ended.number > posted.number and ended.id != posted.id);
 
@@ -1467,19 +1467,19 @@ test "an executor runs on a test job, which records its progress" {
     var gate: Gate = .{ .io = std.testing.io };
     const routes = Host.routesOf(&.{ .Save, .Push }, &gate);
 
-    const push = Host.TestJob(.Push).create(arena, std.testing.io, .{ .n = 3 }, .{ .repo = "/repo/a" });
+    const push = Host.TestJob(.Push).create(arena, std.testing.io, .{ .n = 3 }, .{ .item = "/item/a" });
     try expectEqual(3, (try push.run(routes[1].executor)).n);
     try expectEqual(1, push.reported.items.len);
     try expectEqual(5, push.reported.items[0].n);
 
     // Routed to another effect, the executor fails the job.
-    const save = Host.TestJob(.Push).create(arena, std.testing.io, .{ .n = 1 }, .{ .repo = "/repo/a" });
+    const save = Host.TestJob(.Push).create(arena, std.testing.io, .{ .n = 1 }, .{ .item = "/item/a" });
     try std.testing.expectError(error.OpFailed, save.run(routes[0].executor));
     try expectEqual(.Internal, save.job.failure.?.name);
 
     // A job that is cancelled: the executor is told, and stops.
     gate.held.store(true, .release);
-    const held = Host.TestJob(.Save).create(arena, std.testing.io, .{ .n = 2 }, .{ .repo = "/repo/a" });
+    const held = Host.TestJob(.Save).create(arena, std.testing.io, .{ .n = 2 }, .{ .item = "/item/a" });
     held.cancel(routes[0].executor);
     try std.testing.expectError(error.OpFailed, held.run(routes[0].executor));
     try expectEqual(.Cancelled, held.job.failure.?.name);
@@ -1539,7 +1539,7 @@ fn cEffect(ctx: ?*anyopaque, effect: *const abi.Effect) callconv(.c) void {
     const r: *Recorder = @ptrCast(@alignCast(ctx.?));
     defer C.release_effect(effect);
     const about: *const Held(types.Subject) = @ptrCast(@alignCast(effect.subject.?));
-    if (!std.mem.startsWith(u8, std.mem.span(about.repo.?), "/repo/")) @panic("wrong subject");
+    if (!std.mem.startsWith(u8, std.mem.span(about.item.?), "/item/")) @panic("wrong subject");
     // Every call is made in the one window.
     if (effect.window != main) @panic("wrong window");
     const request: *const Held(types.N) = @ptrCast(@alignCast(effect.payload.?));
@@ -1672,14 +1672,14 @@ test "the C ABI: a session through the exported functions" {
     var revision: u64 = 7;
     const busy: abi.OpError = .{
         .error_id = @backingInt(g.Error.@"Clipboard.Busy"),
-        .data = &Held(types.Subject){ .repo = "\xff" },
+        .data = &Held(types.Subject){ .item = "\xff" },
     };
     const unreadable = [_]struct { u32, ?*const abi.Outcome, []const u8 }{
         .{ effectId("Copy"), null, "resolved without an outcome" },
         .{ 99, &.{}, "resolved with an unknown effect id" },
         .{ effectId("Copy"), &.{}, "the N is NULL" },
         .{ effectId("Copy"), &.{ .@"error" = &.{ .error_id = 99 } }, "resolved with an unknown error id" },
-        .{ effectId("Copy"), &.{ .@"error" = &busy }, "Subject.repo is not UTF-8" },
+        .{ effectId("Copy"), &.{ .@"error" = &busy }, "Subject.item is not UTF-8" },
     };
     for (unreadable, 3..) |case, index| {
         _ = C.send(core, main, revision, act(.copy), null);
@@ -2084,7 +2084,7 @@ test "a shown event as a struct: strings, arrays, and what can be absent" {
                 .params = .{ .Err = {} },
                 .view_model = .{ .Err = .{ .last = &.{"a\"b"}, .settled = 3, .progress = 0, .external = 0 } },
             },
-        }, .{ .name = .@"Git.Failed", .cause = "exit 1" }, &.{ .close, .save, .quit }, 12)},
+        }, .{ .name = .@"Store.Failed", .cause = "exit 1" }, &.{ .close, .save, .quit }, 12)},
         .app_actions = &.{},
         // The app's error, which no window shows.
         .@"error" = .{ .name = .@"Clipboard.Denied", .cause = "at the start" },
@@ -2122,7 +2122,7 @@ test "a shown event as a struct: strings, arrays, and what can be absent" {
     const under_model: *const Held(types.Model) = @ptrCast(@alignCast(under.view_model.?));
     try expectEqualStrings("under", std.mem.span(uim.cabi.itemsOf(types.Model, "last", under_model)[0].?));
     try expectEqual(1, under_model.settled);
-    try expectEqual(@backingInt(g.Error.@"Git.Failed"), window.@"error".?.error_id);
+    try expectEqual(@backingInt(g.Error.@"Store.Failed"), window.@"error".?.error_id);
     try expectEqualStrings("exit 1", std.mem.span(window.@"error".?.cause));
     try expectEqual(@backingInt(g.Error.@"Clipboard.Denied"), shown.@"error".?.error_id);
     try expectEqualStrings("at the start", std.mem.span(shown.@"error".?.cause));
@@ -2280,7 +2280,7 @@ const sample_open: Rt.OpenView = .{
 const sample_shown: Rt.Shown = .{
     .windows = &.{oneWindow(
         &.{ sample_open, sample_open, sample_open },
-        .{ .name = .@"Git.Failed", .cause = "because" },
+        .{ .name = .@"Store.Failed", .cause = "because" },
         &.{ .save, .load },
         1,
     )},

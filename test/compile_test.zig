@@ -12,8 +12,8 @@ const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
 const expectEqualStrings = std.testing.expectEqualStrings;
 
-fn state(status: t.Status, repo: ?t.Repo) t.State {
-    return .{ .sync = .{ .status = status, .labels = &.{.{ .key = "auto", .value = "on" }} }, .repo = repo };
+fn state(status: t.Status, store: ?t.Store) t.State {
+    return .{ .sync = .{ .status = status, .labels = &.{.{ .key = "auto", .value = "on" }} }, .store = store };
 }
 
 /// What a `when` and a `requires` read. The machine has no projections: nothing answers them.
@@ -93,10 +93,10 @@ test "the unions of the hooks have a case for each view, operation and effect" {
     try expectEqual(void, @FieldType(g.OpParams, "Op.Sync"));
     try expectEqual(t.Tagged, @FieldType(g.OpRequest, "Op.Tag"));
     try expectEqual(t.Tagged, @FieldType(g.Request, "Tag"));
-    try expectEqual(t.Repo, @FieldType(g.Result, "Tag"));
+    try expectEqual(t.Store, @FieldType(g.Result, "Tag"));
     try expectEqual(void, g.Subject); // the machine names no subject type
     try expectEqual(t.Tagged, g.OpRequestOf(.@"Op.Tag"));
-    try expectEqual(t.Repo, g.ResultOf(.Tag));
+    try expectEqual(t.Store, g.ResultOf(.Tag));
     try expectEqual(t.Path, g.ViewParamsOf(.Detail));
     try expectEqual(void, @FieldType(g.ViewModel, "Detail"));
     try expectEqual(0, @typeInfo(g.Fields).@"union".field_names.len);
@@ -217,14 +217,14 @@ test "the compiled machine says which variables each condition reads, and where 
     try expectEqual(g.Condition.onDetailWithPath, comptime c.whenOf(.Detail, .count).?); // a global one
     try expectEqual(null, comptime c.whenOf(.Home, .plain));
     try expectEqual(null, comptime c.whenOf(.Home, .reveal)); // Home doesn't accept it
-    try expectEqual(g.Condition.repoOpen, comptime c.requiresOf(.Detail).?);
+    try expectEqual(g.Condition.storeOpen, comptime c.requiresOf(.Detail).?);
     try expectEqual(null, comptime c.requiresOf(.Home));
     try expectEqual(g.Condition.syncFailedWithoutLabel, comptime c.caseOf(.Pick, 1));
     try expectEqual(g.Condition.autoIsOn, comptime c.taskWhenOf(.AutoSync).?);
 
     const busy = state(.busy, .{ .open = true });
     try expectEqual(t.Status.busy, c.valueOf(.@"state.sync.status", &busy));
-    try expect(c.valueOf(.live, &busy).repo.?.open);
+    try expect(c.valueOf(.live, &busy).store.?.open);
 }
 
 test "a condition that reads a param the top view doesn't hold doesn't hold, nor one whose T is null" {

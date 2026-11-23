@@ -76,8 +76,8 @@ fn World(comptime M: type) type {
         named_views: []const M.View = &.{},
         /// The `n` of the rows `slice` returns.
         rows: []const ?i64 = &.{},
-        /// The `repo` of the subject of an operation that has one.
-        subject_repo: []const u8 = "",
+        /// The `item` of the subject of an operation that has one.
+        subject_item: []const u8 = "",
         /// The `n` of a result that has one.
         n: ?i64 = null,
         pub const Spy = struct {
@@ -178,7 +178,7 @@ fn World(comptime M: type) type {
 
         pub fn subject(w: *const Self, _: Allocator, comptime op: M.Operation, call: R.Call(op)) M.Subject {
             w.saw("subject", op, call);
-            return .{ .repo = w.subject_repo };
+            return .{ .item = w.subject_item };
         }
 
         /// What a request is doing: its operation, its id and its request, as text.
@@ -675,8 +675,8 @@ test "the way a route takes adds its constants to the context, for the view or o
     try expectEqualStrings("squash", s.world.calls.items[s.world.calls.items.len - 1].params.@"Op.A".mode.?);
     _ = s.hnotify(.{ .ok = true });
     _ = s.hsend(.moded, {});
-    try expectEqualStrings("rebase", s.world.calls.items[s.world.calls.items.len - 1].params.@"Op.A".mode.?);
-    try expectEqualStrings("rebase", rt_actions.routeConstants(.ModeOf, 0).mode.?);
+    try expectEqualStrings("fast", s.world.calls.items[s.world.calls.items.len - 1].params.@"Op.A".mode.?);
+    try expectEqualStrings("fast", rt_actions.routeConstants(.ModeOf, 0).mode.?);
     try expectEqual(null, rt_actions.routeConstants(.ModeOf, null).mode);
 }
 
@@ -1082,8 +1082,8 @@ test "a request carries its subject if its operation has one" {
     const s = try Subjects.create();
     defer s.destroy();
     _ = s.rt.start();
-    s.world.subject_repo = "a";
-    try expectEqualStrings("a", (try s.requested(s.send(.named, {}))).subject.?.repo);
+    s.world.subject_item = "a";
+    try expectEqualStrings("a", (try s.requested(s.send(.named, {}))).subject.?.item);
     _ = s.resolveOk(1, .@"Op.Named");
     try expectEqual(null, (try s.requested(s.send(.bare, {}))).subject);
     _ = s.resolveOk(2, .@"Op.Bare");
@@ -1218,11 +1218,11 @@ test "an error outcome reaches applyError and routes" {
     defer s.destroy();
     _ = s.rt.start();
     _ = s.send(.run, {});
-    const ev = try Requests.shown(s.rt.resolve(1, 1, .{ .failure = .{ .name = .@"Git.Boom", .cause = "bad" } }));
+    const ev = try Requests.shown(s.rt.resolve(1, 1, .{ .failure = .{ .name = .@"Store.Boom", .cause = "bad" } }));
     try expectEqual(.Err, ev.top().view);
-    try expectEqual(.@"Git.Boom", ev.@"error".?.name);
+    try expectEqual(.@"Store.Boom", ev.@"error".?.name);
     try expectEqualStrings("bad", ev.@"error".?.cause);
-    try expectStrings(&.{"Op.A Git.Boom"}, s.world.applied.items);
+    try expectStrings(&.{"Op.A Store.Boom"}, s.world.applied.items);
 }
 
 test "a pure operation runs without a request" {
@@ -1259,7 +1259,7 @@ test "a request resolved with an error only the core raises is the error Interna
     try expect(!rt_requests.reportable(.@"Form.Invalid"));
     try expect(rt_requests.reportable(.Cancelled));
     try expect(rt_requests.reportable(.Internal));
-    try expect(rt_requests.reportable(.@"Git.Boom"));
+    try expect(rt_requests.reportable(.@"Store.Boom"));
 }
 
 test "an effect resolved with the result of another effect is the error Internal" {

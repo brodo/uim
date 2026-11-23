@@ -945,7 +945,7 @@ test "a reading hook takes a const app core or one by value, and a hook that cha
 
 test "a text is a constant of UTF-8, and the text of an enum is a function of its value" {
     const fine = struct {
-        pub const commit = "Commit";
+        pub const save = "Save";
         pub const ellipsis: []const u8 = "Working\u{2026}";
     };
     comptime var machine = machineOf(&.{home(&.{})}, &.{});
