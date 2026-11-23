@@ -1131,7 +1131,10 @@ pub fn Compiled(comptime d: def.Machine) type {
             }
 
             /// The condition of the `when` of the app's `action`, null for an
-            /// action without one, or one that is not the app's.
+            /// action without one, or one that is not the app's: an action of
+            /// a view, or a global one, is named by `whenOf` in a view that
+            /// accepts it, and an app's action by this alone, as no view
+            /// accepts it.
             pub fn appWhenOf(comptime action: Action) ?Condition {
                 for (machine.app) |info| if (info.def.action == @backingInt(action)) {
                     const a = d.app[info.place];

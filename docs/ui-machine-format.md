@@ -1117,7 +1117,8 @@ pub fn canSync(signed: bool, status: SyncStatus) uim.Holds(SyncWithheld) {
 `M.Variable` that of every variable a condition reads, named `state.a.b`, `param.name`,
 `projection.name`, `view` and so on; `M.ValueOf(variable)` is the type of its value.
 `M.conditions.reads(condition)` lists
-the variables of a condition in their order; `whenOf(view, action)`, `requiresOf(view)`,
+the variables of a condition in their order; `whenOf(view, action)`, `appWhenOf(action)` for
+an action of the app, which no view accepts, `requiresOf(view)`,
 `caseOf(route, case)`, `taskWhenOf(task)` and `sourceWhenOf(source)` name the condition that
 stands where; `canHold(view,
 source, place)` says whether the `when` of an action can hold in a view, and `reasonsIn(view,
@@ -1673,7 +1674,8 @@ of a notification an interval posts (section 7.3).
 - `start()` begins.
 - `send(window, action, payload, revision)` delivers a user action to a window, or to the app
   for none; `revision` is that of the window, and an app action is checked against none.
-- `windows()` lists the open windows, `window_of(id)` one of them, and `top(window)`,
+- `windows()` lists the open windows, `window_of(id)` one of them, by its id with its kind and
+  params, and nothing for one that closed or an id never handed out, and `top(window)`,
   `depth(window)` and `revision_of(window)` read one.
 - `request(request_id)` returns a call while it is in flight, and nothing after.
 - `edit(window, form, fields, revision)` reports edited form fields of a window, counts the edit,

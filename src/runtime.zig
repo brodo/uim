@@ -1953,8 +1953,10 @@ pub fn Runtime(comptime M: type) type {
             return out;
         }
 
-        /// The window `id` while it is open, as a hook is handed it; valid
-        /// until the next message.
+        /// The window `id` while it is open: its id with its kind and params,
+        /// as `windows` lists it and a hook is handed it; null for a window
+        /// that closed, or not yet opened, and for an id never handed out. Its
+        /// params are valid until the next message.
         pub fn windowOf(rt: *const Self, id: u64) ?M.WindowRef {
             const w = rt.openWindow(id) orelse return null;
             return w.ref();

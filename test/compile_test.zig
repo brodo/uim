@@ -1,7 +1,8 @@
 //! What `uim.Compiled` builds for the machine in places_machine.zig: the
 //! enums of its names, its tables, `Context`, `Payload`, the unions of the
 //! app core's hooks, the constants of its actions, and its conditions in
-//! every place one stands.
+//! every place one stands; and, on a machine of windows of its own, the condition of the `when` of
+//! an app's action.
 
 const std = @import("std");
 const uim = @import("uim");
@@ -310,4 +311,44 @@ test "a machine's digest is made when it is compiled, and differs with its names
     try expectEqual(digests[0], comptime little(.Home, Model, false).digest);
     try expectEqual(digests[0], comptime little(.Home, struct { title: []const u8, count: u32 }, false).digest);
     try expect(g.digest != digests[0]);
+}
+
+/// A machine of windows whose app has actions of its own, one with a `when` and one without, for
+/// `appWhenOf`.
+const AppActions = struct {
+    pub const State = struct { open: bool };
+
+    pub const holds = struct {
+        pub fn canQuit(open: bool) bool {
+            return !open;
+        }
+    };
+
+    pub const machine: uim.Machine = .{
+        .start = .open(.Main),
+        .state = State,
+        .conditions = &.{.{ .name = .canQuit, .reads = &.{.state(.open)} }},
+        .holds = holds,
+        .windows = &.{.{ .name = .Main, .start = .to(.Home) }},
+        .app = &.{
+            .{ .name = .about, .do = .open(.Main) },
+            .{ .name = .quit, .do = .quit, .when = .canQuit },
+        },
+        .global = &.{.{ .name = .close, .do = .close, .when = .canQuit }},
+        .views = &.{.{ .name = .Home, .kind = .main, .global = true, .actions = &.{
+            .{ .name = .refresh, .do = .stay, .when = .canQuit },
+        } }},
+    };
+
+    pub const M = uim.Compiled(machine);
+};
+
+test "appWhenOf names the condition of the when of an app's action, and none for one of a view" {
+    const a = AppActions.M.conditions;
+    try expectEqual(AppActions.M.Condition.canQuit, comptime a.appWhenOf(.quit).?);
+    try expectEqual(null, comptime a.appWhenOf(.about));
+    // An action of a view, or a global one, is not the app's, whatever its when.
+    try expectEqual(null, comptime a.appWhenOf(.refresh));
+    try expectEqual(null, comptime a.appWhenOf(.close));
+    try expectEqual(AppActions.M.Condition.canQuit, comptime a.whenOf(.Home, .refresh).?);
 }

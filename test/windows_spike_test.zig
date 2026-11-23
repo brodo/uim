@@ -13,7 +13,8 @@
 //! projection read in a route reached in no window, `project` handed no window and the answer
 //! kept for the app; a `Busy` of a `.reopen` met while an error is routed ends the routing; the
 //! app's error that no window shows is in the event; a cancel of a call of a closing window is
-//! refused.
+//! refused. `Runtime.windowOf` names an open window by its kind and params, as `windows` lists
+//! it, and none once it closed or for an id never handed out.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -680,4 +681,30 @@ test "a cancel of a call of a closing window is refused" {
     try expectEqual(.not_cancellable, rt.cancel(hold.call.id).rejected.reason);
     const closed = try shownOf3(rt.resolve(hold.call.id, hold.step, .{ .result = .{ .Read = {} } }));
     try expectEqual(null, closed.window(id));
+}
+
+test "windowOf names an open window by its kind and params, and none once it closed or for an id never given" {
+    var core: Core = .{};
+    const rt = Rt.create(gpa, .of(&core));
+    defer rt.destroy();
+    // Before the start no window is open.
+    try expectEqual(null, rt.windowOf(uim.runtime.main_window));
+    const ids = try started(rt);
+    const a = rt.windowOf(ids[0]).?;
+    try expectEqual(ids[0], a.id);
+    try expect(uim.typed.eql(a.window, M.Window{ .Doc = .{ .doc = .a } }));
+    try expect(uim.typed.eql(rt.windowOf(ids[1]).?.window, M.Window{ .Doc = .{ .doc = .b } }));
+    // It is the window `windows` lists by that id.
+    const listed = rt.windows(gpa);
+    defer gpa.free(listed);
+    for (listed) |w| try expect(uim.typed.eql(w, rt.windowOf(w.id).?));
+    const shown = try shownOf(rt.send(null, .library, {}, null));
+    const library = for (shown.windows) |w| {
+        if (w.id != ids[0] and w.id != ids[1]) break w.id;
+    } else return error.NoLibrary;
+    try expectEqual(M.WindowKind.Library, rt.windowOf(library).?.kind());
+    _ = try shownOf(rt.send(ids[0], .close, {}, null));
+    try expectEqual(null, rt.windowOf(ids[0]));
+    try expectEqual(ids[1], rt.windowOf(ids[1]).?.id);
+    try expectEqual(null, rt.windowOf(99));
 }
