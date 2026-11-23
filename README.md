@@ -104,24 +104,21 @@ The API of each part is described at the top of its file and on its declarations
   says what a run of an interval posts whose kind carries a `uim.Instant`. It reports now and
   then for a step a call has left, which must be refused as stale. It holds the actions a shown
   event withholds to their conditions, and counts each reason a view can give as a point. It
-  reads the answer of a projection for the top view's param as an input of the conditions. It runs
-  random sessions (`simulate`) and explorations (`explore`), which replay the prefix of a
-  point of the machine and go on from there. Each random session, and each round after its
-  prefix, leaves out kinds of message, holding effects in flight and actions of its own, as
-  swarm testing does, and one in three keeps them all (`Swarm`). A way of a route has a point
-  where some place takes it, tried at compile time, and a maker names the points no round can reach, which an
-  exploration takes as settled and holds against every round. An exploration runs several seeds
-  at once, each on a thread of its own with cores its maker makes there, and returns the points
-  every seed missed, how many seeds reached each other point, and the violation of the first
-  seed in its list that found one. A session through a host runs the world as the executor of
-  an effect, or answers the effect itself as the shell, by a coin of its seed, and counts the
-  points it reaches, as the replay of its history does: on the host's threads
-  (`simulateHosted`), or on a scheduler where its seed gives its course (`simulateScheduled`),
-  and where it turns to another seed at each place a list of turns names (`courseTurns`). An
-  exploration of such sessions (`exploreScheduled`) goes on from the places where a session
-  reached something new, prefers what no round had reached as its turn's round began, runs
-  its seeds on threads of their own, and names a violation by its round and the turns that
-  take the same course to it
+  reads the answer of a projection for the top view's param as an input of the conditions. It
+  runs sessions through a host, which run the world as the executor of an effect, or answer the
+  effect themselves as the shell, by a coin of their seed, and count the points of the machine
+  they reach, as the replay of their history does: on the host's threads (`simulateHosted`), or
+  on a scheduler where the seed gives the course (`simulateScheduled`), and where a session turns
+  to another seed at each place a list of turns names (`courseTurns`). Each session leaves out
+  kinds of message, holding effects in flight and actions of its own, as swarm testing does, and
+  one in three keeps them all (`Swarm`). An exploration of such sessions (`exploreScheduled`)
+  goes on from the places where a session reached something new, prefers what no round had
+  reached as its turn's round began, runs its seeds at once, each on a thread of its own with
+  cores its maker makes there, and returns the points every seed missed, how many seeds reached
+  each other point, and the violation of the first seed in its list that found one, named by its
+  round and the turns that take the same course to it. A way of a route has a point where some
+  place takes it, tried at compile time, and a maker names the points no round can reach, which
+  an exploration takes as settled and holds against every round
 - `src/scheduled.zig`: `sim.Scheduled`, an `std.Io` for threading and the time whose tasks run
   as fibers on the thread that made it, one at a time, in an order its seed gives, with a time
   of its own; where every task waits it says who waits for what. On aarch64 and x86_64

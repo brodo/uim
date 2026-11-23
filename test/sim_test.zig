@@ -56,6 +56,21 @@ fn Core(comptime M: type) type {
         asked: std.ArrayList(S.Place) = .empty,
         /// The calls of Op.Push that asked for their effect a second time.
         again: std.ArrayList(u64) = .empty,
+        /// Where it counts what it saw beside, so that a test reads it once the session that
+        /// made the core ended; null for nowhere.
+        out: ?*Out = null,
+
+        /// What cores counted: the places the simulator asked for a `path` or a `title` at, the
+        /// picks and the progress.
+        pub const Out = struct {
+            asked: std.ArrayList(S.Place) = .empty,
+            picked: usize = 0,
+            progress: i64 = 0,
+
+            fn deinit(o: *Out) void {
+                o.asked.deinit(gpa);
+            }
+        };
 
         pub fn destroy(c: *Self) void {
             c.asked.deinit(c.gpa);
@@ -123,11 +138,17 @@ fn Core(comptime M: type) type {
 
         fn applied(c: *Self, comptime op: M.Operation) void {
             if (c.bug == .flips and op == .@"Op.Flip") c.ok = false;
-            if (comptime is(op, "Op.Pick")) c.picked += 1;
+            if (comptime is(op, "Op.Pick")) {
+                c.picked += 1;
+                if (c.out) |out| out.picked += 1;
+            }
         }
 
         pub fn onProgress(c: *Self, comptime op: M.Operation, _: Rt.Call(op), data: M.StepProgress(op)) void {
-            if (comptime is(op, "Op.Push")) c.progress += 1 + data.Push.percent;
+            if (comptime is(op, "Op.Push")) {
+                c.progress += 1 + data.Push.percent;
+                if (c.out) |out| out.progress += 1 + data.Push.percent;
+            }
         }
 
         /// A view with a model shows whether `ok` holds.
@@ -178,6 +199,7 @@ fn Core(comptime M: type) type {
         ) !?sim.Candidates {
             const asks = std.mem.eql(u8, field, "path") or std.mem.eql(u8, field, "title");
             if (asks) try c.asked.append(c.gpa, place);
+            if (asks) if (c.out) |out| try out.asked.append(gpa, place);
             switch (place) {
                 .payload => {
                     if (std.mem.eql(u8, field, "path"))
@@ -239,6 +261,9 @@ fn Maker(comptime M: type) type {
         never_in_dialog: bool = false,
         always_ok: bool = false,
         ok_under_a_dialog: bool = false,
+        out: ?*Core(M).Out = null,
+        /// The world of each core in place of the core's own, where it is set.
+        world: ?S.World = null,
 
         pub fn make(mk: *const Self, a: Allocator) !*Core(M) {
             const c = try a.create(Core(M));
@@ -252,25 +277,38 @@ fn Maker(comptime M: type) type {
                 .always_ok = mk.always_ok,
                 .ok_under_a_dialog = mk.ok_under_a_dialog,
                 .forms = .init(a),
+                .out = mk.out,
             };
+            if (mk.world) |w| c.world = w;
             c.runtime = S.Rt.create(a, .of(c));
             return c;
         }
 
         /// The first violation among `seeds` seeds.
-        fn find(mk: *const Self, seeds: u64, steps: usize) !S.Violation {
-            for (0..seeds) |seed| if (try S.simulate(gpa, mk, seed, steps)) |v| return v;
+        fn find(mk: *const Self, seeds: u64, messages: usize) !S.HostedViolation {
+            for (0..seeds) |seed| if (try S.simulateScheduled(gpa, mk, seed, messages)) |v| return v;
             return error.TestExpectedViolation;
         }
 
-        fn expectFine(mk: *const Self, seeds: u64, steps: usize) !void {
-            for (0..seeds) |seed| if (try S.simulate(gpa, mk, seed, steps)) |v| {
+        fn expectFine(mk: *const Self, seeds: u64, messages: usize) !void {
+            for (0..seeds) |seed| if (try S.simulateScheduled(gpa, mk, seed, messages)) |v| {
                 defer v.deinit();
                 std.debug.print("{f}\n", .{v});
                 return error.TestUnexpectedViolation;
             };
         }
     };
+}
+
+/// What each message of the session's own in `history` was, as its log says it.
+fn ownMessages(a: Allocator, history: anytype) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    for (history) |entry| {
+        if (entry != .message) continue;
+        const own = entry.message.own orelse continue;
+        try out.append(a, own.sent.what);
+    }
+    return out.items;
 }
 
 fn expectContains(haystack: []const u8, needle: []const u8) !void {
@@ -280,8 +318,28 @@ fn expectContains(haystack: []const u8, needle: []const u8) !void {
     }
 }
 
+/// The last message of the session's own in the history of the violation `v`.
 fn lastLine(v: anytype) []const u8 {
-    return v.log[v.log.len - 1];
+    var i = v.history.len;
+    while (i > 0) {
+        i -= 1;
+        const entry = v.history[i];
+        if (entry == .message) if (entry.message.own) |own| return own.sent.what;
+    }
+    return "";
+}
+
+/// The session of the turns of the prefix of `r`, a point an exploration reached, with the place
+/// of the prefix as its budget, keeps every invariant and reaches the point; returns its course.
+fn coursePrefix(comptime S: type, mk: anytype, r: anytype, options: sim.Options) !S.Course {
+    const course = try S.courseTurns(gpa, mk, r.prefix.turns, r.prefix.at, options);
+    errdefer course.deinit();
+    if (course.problem) |problem| {
+        std.debug.print("{f}, its prefix: {s}\n", .{ r.point, problem });
+        return error.TestUnexpectedViolation;
+    }
+    try expect(course.reached.has(r.point));
+    return course;
 }
 
 /// Of the points of a world that changes nothing from outside without notifying the core, an
@@ -295,55 +353,76 @@ const Plain = sim.Simulation(plain);
 const Busy = sim.Simulation(busy);
 
 test "the planted machine is fine without a bug" {
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
     const mk: Maker(plain) = .{};
     try mk.expectFine(30, 60);
 }
 
 test "invariants hold on a machine that uses every kind of message" {
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
     const mk: Maker(busy) = .{};
     try mk.expectFine(40, 150);
 }
 
+/// What a session did, by the entries of its history.
+const Did = enum { send, misuse, edit, report, fail, progress, cancel, task, change, post, notify };
+
 test "every kind of message is sent" {
-    // Over a few sessions: a report for a step its call left is seldom, and needs a call at a later step.
-    const mk: Maker(busy) = .{};
-    var seen: std.EnumSet(std.meta.Tag(Busy.Step)) = .empty;
-    var picked: usize = 0;
-    var progress: i64 = 0;
-    // Sessions that keep every feature (`sim.Swarm`).
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
+    var out: Core(busy).Out = .{};
+    defer out.deinit();
+    const mk: Maker(busy) = .{ .out = &out };
+    var seen: std.EnumSet(Did) = .empty;
+    var late = false;
+    // Sessions that keep every feature (`sim.Swarm`), and play the shell for every effect, which
+    // reports progress and what is late.
     for (1..4) |seed| {
-        const core = try mk.make(gpa);
-        defer core.destroy();
-        var s: Busy.Simulator = .init(gpa, core.runtime, core.world, seed, .{ .swarm = .off });
-        defer s.deinit();
-        try expect(try s.run(600) == null);
-        for (s.steps.items) |recorded| seen.insert(recorded.step);
-        picked += core.picked;
-        progress += core.progress;
+        const course = try Busy.courseScheduledWith(gpa, &mk, seed, 600, .{ .swarm = .off, .shell_chance = 1 });
+        defer course.deinit();
+        try expect(course.problem == null);
+        late = late or course.reached.has(.{ .stale = .Push });
+        for (course.history) |entry| switch (entry) {
+            .fail => seen.insert(.fail),
+            .change => seen.insert(.change),
+            .message => |m| switch (m.input) {
+                .send => {
+                    const taken = if (m.own) |own| own.sent.expect == .taken else true;
+                    seen.insert(if (taken) .send else .misuse);
+                },
+                .edit => seen.insert(.edit),
+                .resolve => seen.insert(.report),
+                .progress => seen.insert(.progress),
+                .cancel => seen.insert(.cancel),
+                .start_task => seen.insert(.task),
+                .post, .post_task => seen.insert(.post),
+                .notify => seen.insert(.notify),
+                else => {},
+            },
+            else => {},
+        };
     }
-    try expectEqual(@typeInfo(Busy.Step).@"union".field_names.len, seen.count());
-    try expect(picked != 0);
-    try expect(progress != 0);
+    try expectEqual(@typeInfo(Did).@"enum".field_names.len, seen.count());
+    try expect(late);
+    try expect(out.picked != 0);
+    try expect(out.progress != 0);
 }
 
 test "an exploration reports for a step a call has left, which is refused, and reaches the point of its effect" {
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
     const mk: Maker(busy) = .{};
-    const found = try Busy.explore(gpa, io, &mk, &.{1}, .{ .rounds = 200, .messages = 40 });
+    const found = try Busy.exploreScheduled(gpa, io, &mk, &.{1}, .{ .rounds = 200, .messages = 40 });
     defer found.deinit();
     try expect(found.violation == null);
     // Op.Push asks for Push twice: the first is late once the call is at its second.
     try expect(found.coverage.has(.{ .stale = .Push }));
     // Every other operation asks for one effect, and none is late for a step its call left.
     for ([_]busy.Effect{ .Run, .Pick, .Slow, .Bg }) |effect| try expect(!found.coverage.has(.{ .stale = effect }));
-    // The prefix of the point ends with the report, which a replay sends again.
-    for (found.coverage.reached) |r| if (std.meta.eql(r.point, Busy.Point{ .stale = .Push })) {
-        try expect(r.prefix[r.prefix.len - 1].step == .late);
-    };
 }
 
 test "an exploration posts for the runs that are on, and reaches each source turned on, off and on twice" {
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
     const mk: Maker(busy) = .{};
-    const found = try Busy.explore(gpa, io, &mk, &.{1}, .{ .rounds = 200, .messages = 40 });
+    const found = try Busy.exploreScheduled(gpa, io, &mk, &.{1}, .{ .rounds = 200, .messages = 40 });
     defer found.deinit();
     if (found.violation) |v| {
         std.debug.print("{f}\n", .{v});
@@ -375,13 +454,14 @@ test "a union in a payload is a case the simulator chooses, with a value it make
     // case by its own.
     var file = false;
     var line_ = false;
-    for (0..4) |seed| {
-        const core = try mk.make(gpa);
-        defer core.destroy();
-        var s: Busy.Simulator = .init(gpa, core.runtime, core.world, seed, .{ .swarm = .off });
-        defer s.deinit();
-        try expect(try s.run(400) == null);
-        for (s.log.items) |line| {
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    for (0..6) |seed| {
+        const course = try Busy.courseScheduledWith(gpa, &mk, seed, 400, .{ .swarm = .off });
+        defer course.deinit();
+        try expect(course.problem == null);
+        for (try ownMessages(arena.allocator(), course.history)) |line| {
             if (!std.mem.startsWith(u8, line, "send pick ")) continue;
             inline for (@typeInfo(machines.Figure).@"union".field_names) |case| {
                 if (std.mem.indexOf(u8, line, "{\"" ++ case ++ "\":") != null) seen.insert(@field(Case, case));
@@ -396,6 +476,7 @@ test "a union in a payload is a case the simulator chooses, with a value it make
 }
 
 test "an operation that crashes in the app core" {
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
     const mk: Maker(plain) = .{ .bug = .crashes };
     const v = try mk.find(30, 60);
     defer v.deinit();
@@ -404,6 +485,7 @@ test "an operation that crashes in the app core" {
 }
 
 test "a project invariant about the live state" {
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
     const mk: Maker(plain) = .{ .bug = .flips, .always_ok = true };
     const v = try mk.find(30, 60);
     defer v.deinit();
@@ -411,20 +493,28 @@ test "a project invariant about the live state" {
 }
 
 test "a dialog that cannot be left" {
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
     const mk: Maker(no_way_out) = .{};
     const v = try mk.find(30, 60);
     defer v.deinit();
     try expectContains(v.problem, "Dlg cannot be left");
 }
 
-test "a core that is not deterministic" {
+test "a core that is not deterministic takes another course when its seed runs again" {
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
     const mk: Maker(plain) = .{ .bug = .dice };
-    const v = try mk.find(30, 60);
-    defer v.deinit();
-    try expectContains(v.problem, "two runs of the same seed differ");
+    const differs = for (0..30) |seed| {
+        const first = try Plain.courseScheduled(gpa, &mk, seed, 60);
+        defer first.deinit();
+        const second = try Plain.courseScheduled(gpa, &mk, seed, 60);
+        defer second.deinit();
+        if (!first.eql(&second)) break true;
+    } else false;
+    try expect(differs);
 }
 
 test "a project invariant about the view" {
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
     const mk: Maker(plain) = .{ .never_in_dialog = true };
     const v = try mk.find(30, 60);
     defer v.deinit();
@@ -434,6 +524,7 @@ test "a project invariant about the view" {
 
 test "a project invariant about a view under the top one" {
     // Op.Flip turns ok off in Home; the invariant reads Home's entry once a dialog is over it.
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
     const mk: Maker(plain) = .{ .bug = .flips, .ok_under_a_dialog = true };
     const v = try mk.find(30, 60);
     defer v.deinit();
@@ -441,50 +532,32 @@ test "a project invariant about a view under the top one" {
     try expectEqualStrings("send open {}", lastLine(v));
 }
 
-test "a violation shrinks to the messages that matter" {
-    const S = sim.Simulation(plain);
-    const mk: Maker(plain) = .{ .bug = .flips, .always_ok = true };
-    const short = try S.shrink(gpa, &mk, try mk.find(30, 200), 400);
-    defer short.deinit();
-    try expectEqualStrings("ok is off", short.problem);
-    try expectEqual(2, short.log.len);
-    try expectEqualStrings("start", short.log[0]);
-    try expectEqualStrings("send flip {}", short.log[1]);
-
-    // The shrunk steps reproduce it.
-    const again = (try S.replay(gpa, &mk, short.steps, 0)).?;
-    defer again.deinit();
-    try expectEqual(short.log.len, again.log.len);
-    for (short.log, again.log) |a, b| try expectEqualStrings(a, b);
-}
-
-test "a violation is printed with its seed and its last messages" {
+test "a violation is printed with its seed and its history, the message that broke it last" {
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
     const mk: Maker(plain) = .{ .never_in_dialog = true };
     const v = try mk.find(30, 60);
     defer v.deinit();
     const text = try gpa.print("{f}", .{v});
     defer gpa.free(text);
-    try expectContains(text, "a dialog is open\n  last messages:\n  ");
-    // The last message last, then the features the session left out (`sim.Swarm`).
-    try expectContains(text, "\n  send open {}\n  the session's features: ");
-    try expect(std.mem.indexOf(u8, text, "\n  the session's features: ").? > text.len - 120);
+    const head = try gpa.print("seed {d}, through a host: a dialog is open\n  the history, ", .{v.seed});
+    defer gpa.free(head);
+    try expect(std.mem.startsWith(u8, text, head));
+    // The message the dialog opened at, then its check.
+    try expectContains(text, " <- send open {}\n    check");
+    try expect(std.mem.endsWith(u8, text, "check"));
 }
 
-test "steps replay the course of a run" {
+test "a session's history replays to the points it reached" {
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
     const mk: Maker(busy) = .{};
-    const first_core = try mk.make(gpa);
-    defer first_core.destroy();
-    var first: Busy.Simulator = .init(gpa, first_core.runtime, first_core.world, 3, .{});
-    defer first.deinit();
-    try expect(try first.run(80) == null);
-
-    const second_core = try mk.make(gpa);
-    defer second_core.destroy();
-    var second: Busy.Simulator = .init(gpa, second_core.runtime, second_core.world, 0, .{});
-    defer second.deinit();
-    try expect(try second.replay(first.steps.items) == null);
-    try expectEqual(first.log.items.len, second.log.items.len);
-    for (first.log.items, second.log.items) |a, b| try expectEqualStrings(a, b);
+    for (0..4) |seed| {
+        const course = try Busy.courseScheduled(gpa, &mk, seed, 80);
+        defer course.deinit();
+        try expect(course.problem == null);
+        var replayed: Busy.PointSet = .{};
+        try expect(try Busy.replayHostedCounting(gpa, &mk, course.history, &replayed) == null);
+        try expect(replayed.eql(&course.reached));
+    }
 }
 
 /// The world of `busy` with the hook `left`, which writes down each effect it is asked about, the
@@ -493,22 +566,38 @@ const Leaving = struct {
     const Rt = Busy.Rt;
 
     core: *Core(busy),
+    runtime: *Rt,
     world: Busy.World,
-    left_by: std.ArrayList([]const u8) = .empty,
-    arena: std.heap.ArenaAllocator = .init(gpa),
+    /// Where it writes down what it is asked, a line each, in the arena of the list's owner.
+    left_by: *Lines,
 
-    fn create() !*Leaving {
-        const mk: Maker(busy) = .{};
-        const l = try gpa.create(Leaving);
-        l.* = .{ .core = try mk.make(gpa), .world = undefined };
-        l.world = .of(l);
-        return l;
-    }
+    /// The lines of the worlds of a session, in an arena of their own.
+    const Lines = struct {
+        arena: std.heap.ArenaAllocator = .init(gpa),
+        list: std.ArrayList([]const u8) = .empty,
 
-    fn destroy(l: *Leaving) void {
+        fn deinit(l: *Lines) void {
+            l.arena.deinit();
+        }
+    };
+
+    const Make = struct {
+        left_by: *Lines,
+
+        pub fn make(mk: *const Make, a: Allocator) !*Leaving {
+            const inner: Maker(busy) = .{};
+            const l = try a.create(Leaving);
+            const core = try inner.make(a);
+            l.* = .{ .core = core, .runtime = core.runtime, .world = undefined, .left_by = mk.left_by };
+            l.world = .of(l);
+            return l;
+        }
+    };
+
+    pub fn destroy(l: *Leaving) void {
+        const a = l.core.gpa;
         l.core.destroy();
-        l.arena.deinit();
-        gpa.destroy(l);
+        a.destroy(l);
     }
 
     pub fn fail(
@@ -528,40 +617,41 @@ const Leaving = struct {
         failure: Rt.OpError,
         random: std.Random,
     ) !void {
-        const line = try l.arena.allocator().print("{t} {t} {t} {d}", .{
-            job.request.call.op, effect, failure.name, random.int(u16),
-        });
-        try l.left_by.append(l.arena.allocator(), line);
+        const a = l.left_by.arena.allocator();
+        const line = try a.print("{t} {t} {t} {d}", .{ job.request.call.op, effect, failure.name, random.int(u16) });
+        try l.left_by.list.append(a, line);
     }
 };
 
 test "a world is told what an effect the simulator fails or cancels left, and a replay tells it again" {
-    const first = try Leaving.create();
-    defer first.destroy();
-    var s: Busy.Simulator = .init(gpa, first.core.runtime, first.world, 3, .{ .swarm = .off });
-    defer s.deinit();
-    try expect(try s.run(600) == null);
-    // Once for each effect failed and each call cancelled, and for nothing that finished.
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
+    var first: Leaving.Lines = .{};
+    defer first.deinit();
+    const mk: Leaving.Make = .{ .left_by = &first };
+    const course = try Busy.courseScheduledWith(gpa, &mk, 3, 600, .{ .swarm = .off });
+    defer course.deinit();
+    try expect(course.problem == null);
+    // Once for each effect failed and each call given up for a cancel, and for nothing that finished.
     var failed: usize = 0;
     var cancelled: usize = 0;
-    for (s.log.items) |line| {
-        failed += @intFromBool(std.mem.startsWith(u8, line, "fail "));
-        cancelled += @intFromBool(std.mem.startsWith(u8, line, "cancel "));
-    }
+    for (course.history) |entry| switch (entry) {
+        .fail => failed += 1,
+        .cancel => cancelled += 1,
+        else => {},
+    };
     try expect(failed != 0 and cancelled != 0);
-    try expectEqual(failed + cancelled, first.left_by.items.len);
+    try expectEqual(failed + cancelled, first.list.items.len);
     var told_cancelled: usize = 0;
-    for (first.left_by.items) |line| told_cancelled += @intFromBool(std.mem.indexOf(u8, line, " Cancelled ") != null);
+    for (first.list.items) |line| told_cancelled += @intFromBool(std.mem.indexOf(u8, line, " Cancelled ") != null);
     try expectEqual(cancelled, told_cancelled);
 
-    // The steps hold the seed of what the world draws.
-    const second = try Leaving.create();
-    defer second.destroy();
-    var t: Busy.Simulator = .init(gpa, second.core.runtime, second.world, 0, .{});
-    defer t.deinit();
-    try expect(try t.replay(s.steps.items) == null);
-    try expectEqual(first.left_by.items.len, second.left_by.items.len);
-    for (first.left_by.items, second.left_by.items) |x, y| try expectEqualStrings(x, y);
+    // The history holds the seed of what the world draws.
+    var second: Leaving.Lines = .{};
+    defer second.deinit();
+    const again: Leaving.Make = .{ .left_by = &second };
+    try expect(try Busy.replayHosted(gpa, &again, course.history) == null);
+    try expectEqual(first.list.items.len, second.list.items.len);
+    for (first.list.items, second.list.items) |x, y| try expectEqualStrings(x, y);
 }
 
 /// The world of `busy`, which changes from outside: one change in three it tells the core of, one
@@ -576,22 +666,33 @@ const Quiet = struct {
     world: Busy.World,
     forbidden: ?usize = null,
     changes: std.ArrayList(u16) = .empty,
+    /// Where the changes are copied to as it is destroyed, where it is set.
+    out: ?*std.ArrayList(u16) = null,
 
     const Make = struct {
         forbidden: ?usize = null,
+        out: ?*std.ArrayList(u16) = null,
 
         pub fn make(mk: *const Make, a: Allocator) !*Quiet {
             const inner: Maker(busy) = .{};
             const q = try a.create(Quiet);
             errdefer a.destroy(q);
             const core = try inner.make(a);
-            q.* = .{ .gpa = a, .core = core, .runtime = core.runtime, .world = undefined, .forbidden = mk.forbidden };
+            q.* = .{
+                .gpa = a,
+                .core = core,
+                .runtime = core.runtime,
+                .world = undefined,
+                .forbidden = mk.forbidden,
+                .out = mk.out,
+            };
             q.world = .of(q);
             return q;
         }
     };
 
     pub fn destroy(q: *Quiet) void {
+        if (q.out) |out| out.appendSlice(gpa, q.changes.items) catch @panic("out of memory");
         q.changes.deinit(q.gpa);
         q.core.destroy();
         q.gpa.destroy(q);
@@ -613,85 +714,84 @@ const Quiet = struct {
     }
 };
 
-test "a change from outside without a notification is a step, which a replay makes again" {
-    const mk: Quiet.Make = .{};
-    const first = try mk.make(gpa);
-    defer first.destroy();
-    var s: Busy.Simulator = .init(gpa, first.runtime, first.world, 3, .{});
-    defer s.deinit();
-    try expect(try s.run(400) == null);
-    // Each change is a step, with a notification or none; a draw that changed nothing is none.
+test "a change from outside, with a notification or none, is in the history, which replays it" {
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
+    var first: std.ArrayList(u16) = .empty;
+    defer first.deinit(gpa);
+    const mk: Quiet.Make = .{ .out = &first };
+    const course = try Busy.courseScheduled(gpa, &mk, 3, 400);
+    defer course.deinit();
+    try expect(course.problem == null);
+    // Each change is an entry, with a notification or none; a draw that changed nothing is none.
     var changes: usize = 0;
-    var unnotified: usize = 0;
-    for (s.steps.items, s.log.items) |recorded, line| {
-        if (recorded.step != .change) continue;
-        changes += 1;
-        if (std.mem.eql(u8, line, "change")) {
-            unnotified += 1;
-        } else try expectEqualStrings("change, notify watcher", line);
-    }
-    try expectEqual(first.changes.items.len, changes);
-    try expect(unnotified != 0 and unnotified != changes);
+    var notified: usize = 0;
+    for (course.history) |entry| switch (entry) {
+        .change => changes += 1,
+        .message => |m| if (m.input == .notify) {
+            notified += 1;
+        },
+        else => {},
+    };
+    try expectEqual(first.items.len, changes);
+    try expect(notified != 0 and notified != changes);
 
-    // A replay makes the same changes, and takes the same course.
-    const second = try mk.make(gpa);
-    defer second.destroy();
-    var t: Busy.Simulator = .init(gpa, second.runtime, second.world, 0, .{});
-    defer t.deinit();
-    try expect(try t.replay(s.steps.items) == null);
-    try std.testing.expectEqualSlices(u16, first.changes.items, second.changes.items);
-    try expectEqual(s.log.items.len, t.log.items.len);
-    for (s.log.items, t.log.items) |a, b| try expectEqualStrings(a, b);
-    try expectEqual(s.trace.items.len, t.trace.items.len);
-    for (s.trace.items, t.trace.items) |a, b| try expectEqualStrings(a, b);
+    // A replay makes the same changes.
+    var second: std.ArrayList(u16) = .empty;
+    defer second.deinit(gpa);
+    const again: Quiet.Make = .{ .out = &second };
+    try expect(try Busy.replayHosted(gpa, &again, course.history) == null);
+    try std.testing.expectEqualSlices(u16, first.items, second.items);
 }
 
 test "the invariants are checked after a change from outside that notified nothing" {
-    // The change that makes a problem is the last message, whether it notified or not; one
-    // of the seeds ends with one that notified nothing.
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
+    // The change that makes a problem comes last, with the check after it, whether it notified or
+    // not; one of the seeds ends with one that notified nothing.
     const mk: Quiet.Make = .{ .forbidden = 2 };
     var unnotified = false;
     for (0..20) |seed| {
-        const v = (try Busy.simulateWith(gpa, &mk, seed, 200, .{ .swarm = .off })) orelse
-            return error.TestExpectedViolation;
+        const course = try Busy.courseScheduledWith(gpa, &mk, seed, 200, .{ .swarm = .off });
+        const v = course.violation() orelse return error.TestExpectedViolation;
         defer v.deinit();
         try expectEqualStrings("2 changes from outside", v.problem);
-        try expect(std.mem.startsWith(u8, lastLine(v), "change"));
-        unnotified = unnotified or std.mem.eql(u8, lastLine(v), "change");
+        // No check comes between the last change and the one that fails.
+        const h = v.history;
+        try expect(h.len >= 2 and h[h.len - 1] == .check);
+        var i = h.len - 1;
+        while (i > 0 and h[i - 1] != .change) : (i -= 1) try expect(h[i - 1] != .check);
+        try expect(i != 0);
+        unnotified = unnotified or h[h.len - 2] == .change;
     }
     try expect(unnotified);
 }
 
-test "an exploration reaches a change from outside that notified nothing, and its prefix ends with it" {
+test "an exploration reaches a change from outside that notified nothing" {
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
     const S = Busy;
     const mk: Quiet.Make = .{};
-    const found = try S.explore(gpa, io, &mk, &.{1}, .{ .rounds = 100, .messages = 30 });
+    const found = try S.exploreScheduled(gpa, io, &mk, &.{1}, .{ .rounds = 100, .messages = 30 });
     defer found.deinit();
     try expect(found.violation == null);
     try expect(found.coverage.has(.changed));
-    for (found.coverage.reached) |r| if (r.point == .changed) {
-        try expect(r.prefix[r.prefix.len - 1].step == .change);
-    };
     const text = try gpa.print("{f}", .{S.Point{ .changed = {} }});
     defer gpa.free(text);
     try expectEqualStrings(".changed", text);
 
     // A world whose every change notifies the core never reaches it.
     const notifying: Maker(busy) = .{};
-    const other = try S.explore(gpa, io, &notifying, &.{1}, .{ .rounds = 100, .messages = 30 });
+    const other = try S.exploreScheduled(gpa, io, &notifying, &.{1}, .{ .rounds = 100, .messages = 30 });
     defer other.deinit();
     try expect(other.violation == null);
     try expect(!other.coverage.has(.changed));
 }
 
+/// A world of no hooks.
+var no_hooks: struct {} = .{};
+
 test "a world without hooks, for a machine without results and error data" {
-    const mk: Maker(plain) = .{};
-    const core = try mk.make(gpa);
-    defer core.destroy();
-    var nothing: struct {} = .{};
-    var s: Plain.Simulator = .init(gpa, core.runtime, .of(&nothing), 5, .{});
-    defer s.deinit();
-    try expect(try s.run(200) == null);
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
+    const mk: Maker(plain) = .{ .world = .of(&no_hooks) };
+    try mk.expectFine(4, 200);
 }
 
 test "a world without `fail`, for a machine whose only error with data is raised by its app core" {
@@ -699,49 +799,45 @@ test "a world without `fail`, for a machine whose only error with data is raised
     // An executor fails with no error of error_data: the simulator never asks for its data.
     try expectEqual(0, S.executor_data_errors.len);
     try expectEqual(1, @typeInfo(core_data.DataError).@"enum".field_names.len);
-    const mk: Maker(core_data) = .{};
-    const core = try mk.make(gpa);
-    defer core.destroy();
-    var nothing: struct {} = .{};
-    var s: S.Simulator = .init(gpa, core.runtime, .of(&nothing), 5, .{});
-    defer s.deinit();
-    try expect(try s.run(200) == null);
     // `busy`'s error with data is one an executor fails with: its worlds have the hook.
     try std.testing.expectEqualSlices(busy.DataError, &.{.@"E.Slow"}, Busy.executor_data_errors);
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
+    const mk: Maker(core_data) = .{ .world = .of(&no_hooks) };
+    try mk.expectFine(4, 200);
 }
 
+/// A world of `busy` with only the hook its machine needs: the data of its errors.
+const Slow = struct {
+    const Request = Busy.Rt.Request;
+    failed: usize = 0,
+
+    pub fn fail(w: *Slow, _: Allocator, comptime err: busy.DataError, _: *const Request) !?busy.DataOf(err) {
+        w.failed += 1;
+        // Now and then the executor could not fail so: the request is not failed.
+        if (w.failed % 2 == 0) return null;
+        return .{ .why = "slow", .again = &.{ .why = "slower" } };
+    }
+};
+
 test "a world with only the hook its machine needs: the data of its errors" {
-    const mk: Maker(busy) = .{};
-    const core = try mk.make(gpa);
-    defer core.destroy();
-    const Slow = struct {
-        const Self = @This();
-        const Request = Busy.Rt.Request;
-        failed: usize = 0,
-        pub fn fail(w: *Self, _: Allocator, comptime err: busy.DataError, _: *const Request) !?busy.DataOf(err) {
-            w.failed += 1;
-            // Now and then the executor could not fail so: the request is not failed.
-            if (w.failed % 2 == 0) return null;
-            return .{ .why = "slow", .again = &.{ .why = "slower" } };
-        }
-    };
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
     var slow: Slow = .{};
-    var s: Busy.Simulator = .init(gpa, core.runtime, .of(&slow), 5, .{ .swarm = .off });
-    defer s.deinit();
-    try expect(try s.run(400) == null);
+    const mk: Maker(busy) = .{ .world = .of(&slow) };
+    const course = try Busy.courseScheduledWith(gpa, &mk, 5, 400, .{ .swarm = .off });
+    defer course.deinit();
+    try expect(course.problem == null);
     try expect(slow.failed != 0);
 }
 
 test "the world is told where a value goes" {
-    const mk: Maker(busy) = .{};
-    const core = try mk.make(gpa);
-    defer core.destroy();
-    var s: Busy.Simulator = .init(gpa, core.runtime, core.world, 2, .{});
-    defer s.deinit();
-    try expect(try s.run(400) == null);
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
+    var out: Core(busy).Out = .{};
+    defer out.deinit();
+    const mk: Maker(busy) = .{ .out = &out };
+    try expect(try Busy.simulateScheduled(gpa, &mk, 2, 400) == null);
     var payload = false;
     var form = false;
-    for (core.asked.items) |place| switch (place) {
+    for (out.asked.items) |place| switch (place) {
         .payload => |action| {
             try expectEqual(.pick, action);
             payload = true;
@@ -756,19 +852,19 @@ test "the world is told where a value goes" {
 }
 
 test "a request is never failed with an error only the core raises" {
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
     const mk: Maker(busy) = .{};
     var failed: usize = 0;
     for (0..20) |seed| {
-        const core = try mk.make(gpa);
-        defer core.destroy();
-        var s: Busy.Simulator = .init(gpa, core.runtime, core.world, seed, .{});
-        defer s.deinit();
-        try expect(try s.run(150) == null);
-        for (s.log.items) |line| {
-            if (!std.mem.startsWith(u8, line, "fail ")) continue;
+        const course = try Busy.courseScheduled(gpa, &mk, seed, 150);
+        defer course.deinit();
+        try expect(course.problem == null);
+        for (course.history) |entry| {
+            if (entry != .fail) continue;
             failed += 1;
+            const name = @tagName(entry.fail.@"error");
             inline for (.{ "Busy", "Superseded", "Cancelled", "Form.Invalid" }) |raised| {
-                try expect(!std.mem.endsWith(u8, line, " with " ++ raised));
+                try expect(!std.mem.eql(u8, name, raised));
             }
         }
     }
@@ -811,6 +907,34 @@ const Tallies = struct {
         }
         return .done;
     }
+
+    const S = sim.Simulation(U.M);
+
+    /// The app core, its runtime and a world whose result counts 2^100.
+    const Counted = struct {
+        gpa: Allocator,
+        tallies: Tallies = .{},
+        runtime: *Rt,
+        world: S.World,
+
+        pub fn execute(_: *Counted, _: Allocator, comptime effect: U.M.Effect, _: *S.Job) !U.M.ResultOf(effect) {
+            return .{ .count = 1 << 100 };
+        }
+
+        pub fn destroy(c: *Counted) void {
+            c.runtime.destroy();
+            c.gpa.destroy(c);
+        }
+    };
+
+    const Make = struct {
+        pub fn make(_: *const Make, a: Allocator) !*Counted {
+            const c = try a.create(Counted);
+            c.* = .{ .gpa = a, .runtime = undefined, .world = .of(c) };
+            c.runtime = Rt.create(a, .of(&c.tallies));
+            return c;
+        }
+    };
 };
 
 test "a type without a C layout runs on the runtime and in the simulator" {
@@ -828,20 +952,9 @@ test "a type without a C layout runs on the runtime and in the simulator" {
     const shown = rt.resolve(started[0].call.id, started[0].step, .{ .result = .{ .Bump = .{ .count = big } } });
     try expectEqual(big, shown.shown.top().view_model.Home.count);
 
-    var again: Tallies = .{};
-    const core = Tallies.Rt.create(gpa, .of(&again));
-    defer core.destroy();
-    const Counter = struct {
-        const Self = @This();
-        const Job = sim.Simulation(U.M).Job;
-        pub fn execute(_: *Self, _: Allocator, comptime effect: U.M.Effect, _: *Job) !U.M.ResultOf(effect) {
-            return .{ .count = 1 << 100 };
-        }
-    };
-    var counter: Counter = .{};
-    var s: sim.Simulation(U.M).Simulator = .init(gpa, core, .of(&counter), 3, .{});
-    defer s.deinit();
-    try expect(try s.run(100) == null);
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
+    const mk: Tallies.Make = .{};
+    try expect(try Tallies.S.simulateScheduled(gpa, &mk, 3, 100) == null);
 }
 
 /// An app core and a world of the machine of steps of runtime_machines.zig:
@@ -855,14 +968,19 @@ const Folders = struct {
     gpa: Allocator,
     runtime: *Rt,
     world: S.World,
-    /// The effects the world ran, as "Op.Save Disk.Write".
-    ran: std.ArrayList([]const u8) = .empty,
-    waits: usize = 0,
-    beside: usize = 0,
-    arena: std.heap.ArenaAllocator,
+    out: *Out,
+
+    /// What the worlds of a maker saw: whether one ran the write of a save and its seal, how many
+    /// calls they saw waiting for one of their folder, and how many readers they saw with an effect
+    /// in flight beside a writer of their folder with one.
+    const Out = struct {
+        wrote: bool = false,
+        sealed: bool = false,
+        waits: usize = 0,
+        beside: usize = 0,
+    };
 
     pub fn destroy(f: *Folders) void {
-        f.arena.deinit();
         f.runtime.destroy();
         f.gpa.destroy(f);
     }
@@ -912,9 +1030,9 @@ const Folders = struct {
         return @unionInit(F.Next(op), effect, request);
     }
 
-    pub fn execute(f: *Folders, a: Allocator, comptime effect: F.Effect, job: *S.Job) !F.ResultOf(effect) {
-        const text = try f.arena.allocator().print("{t} {t}", .{ job.request.call.op, effect });
-        try f.ran.append(f.arena.allocator(), text);
+    pub fn execute(f: *Folders, a: Allocator, comptime effect: F.Effect, _: *S.Job) !F.ResultOf(effect) {
+        if (effect == .@"Disk.Write") f.out.wrote = true;
+        if (effect == .@"Disk.Seal") f.out.sealed = true;
         return switch (effect) {
             .@"Disk.Seal" => .{ .id = try a.dupe(u8, "s") },
             .@"Disk.Scan" => .{ .files = 1 },
@@ -926,13 +1044,13 @@ const Folders = struct {
     /// in flight beside a writer of their folder with one.
     pub fn check(f: *Folders, _: *const S.Simulator, shown: *const Rt.Shown, _: *sim.Problems) !void {
         for (shown.running) |r| {
-            f.waits += @intFromBool(r.effect == null);
+            f.out.waits += @intFromBool(r.effect == null);
             const reads = r.op == .@"Op.Look" or r.op == .@"Op.Survey";
             if (!reads or r.effect == null) continue;
             for (shown.running) |w| {
                 const writes = w.op != .@"Op.Look" and w.op != .@"Op.Survey";
                 if (writes and w.effect != null and std.mem.eql(u8, w.subject.?.path, r.subject.?.path))
-                    f.beside += 1;
+                    f.out.beside += 1;
             }
         }
     }
@@ -950,9 +1068,11 @@ const Folders = struct {
     }
 
     const Make = struct {
-        pub fn make(_: *const Make, a: Allocator) !*Folders {
+        out: *Out,
+
+        pub fn make(mk: *const Make, a: Allocator) !*Folders {
             const f = try a.create(Folders);
-            f.* = .{ .gpa = a, .runtime = undefined, .world = .of(f), .arena = .init(a) };
+            f.* = .{ .gpa = a, .runtime = undefined, .world = .of(f), .out = mk.out };
             f.runtime = Rt.create(a, .of(f));
             return f;
         }
@@ -960,35 +1080,19 @@ const Folders = struct {
 };
 
 test "the simulator holds and fails any step, the writers of one subject never overlap, and readers do" {
-    const mk: Folders.Make = .{};
-    for (0..30) |seed| if (try Folders.S.simulate(gpa, &mk, seed, 120)) |v| {
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
+    var out: Folders.Out = .{};
+    const mk: Folders.Make = .{ .out = &out };
+    for (0..30) |seed| if (try Folders.S.simulateScheduled(gpa, &mk, seed, 300)) |v| {
         defer v.deinit();
         std.debug.print("{f}\n", .{v});
         return error.TestUnexpectedViolation;
     };
-    // The steps of a save ran in their order, and the world answered each.
-    const f = try mk.make(gpa);
-    defer f.destroy();
-    var s: Folders.S.Simulator = .init(gpa, f.runtime, f.world, 4, .{});
-    defer s.deinit();
-    try expect(try s.run(300) == null);
-    var saw_write = false;
-    var held = false;
-    for (f.ran.items) |line| saw_write = saw_write or std.mem.eql(u8, line, "Op.Save Disk.Write");
-    for (s.log.items) |line| held = held or std.mem.startsWith(u8, line, "finish Op.Save Disk.Seal");
-    try expect(saw_write and held);
-    try expect(f.waits != 0);
-    // A reader of a folder runs beside a writer of it, in some session.
-    var beside: usize = 0;
-    for (0..10) |seed| {
-        const g = try mk.make(gpa);
-        defer g.destroy();
-        var t: Folders.S.Simulator = .init(gpa, g.runtime, g.world, seed, .{});
-        defer t.deinit();
-        try expect(try t.run(300) == null);
-        beside += g.beside;
-    }
-    try expect(beside != 0);
+    // The steps of a save ran, and the world answered each; calls waited for their folder, and a
+    // reader of a folder ran beside a writer of it.
+    try expect(out.wrote and out.sealed);
+    try expect(out.waits != 0);
+    try expect(out.beside != 0);
 }
 
 /// The app core and the world of `machines.locks`. `$.ok` holds, or, in a
@@ -1107,8 +1211,9 @@ test "an action whose condition can't hold in a view has no point there, and is 
     };
     // The runtime never makes one available there (an invariant of the simulator), and the
     // exploration reaches every point but a change from outside, which the world never makes.
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
     const mk: Reads.Make = .{};
-    const found = try S.explore(gpa, io, &mk, &.{1}, .{ .rounds = 60, .messages = 20 });
+    const found = try S.exploreScheduled(gpa, io, &mk, &.{1}, .{ .rounds = 60, .messages = 20 });
     defer found.deinit();
     try expect(found.violation == null);
     try expectMissedOnlyChanged(found.coverage.missed);
@@ -1194,8 +1299,9 @@ test "a way of a route that no place takes has no point, and an action leads to 
     // 4 views, 8 actions, 3 ways and a change from outside that notified nothing.
     try expectEqual(16, S.points.len);
     // The exploration reaches every point but a change from outside, which the world never makes.
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
     const mk: Ways.Make = .{};
-    const found = try S.explore(gpa, io, &mk, &.{1}, .{ .rounds = 60, .messages = 20 });
+    const found = try S.exploreScheduled(gpa, io, &mk, &.{1}, .{ .rounds = 60, .messages = 20 });
     defer found.deinit();
     try expect(found.violation == null);
     try expectMissedOnlyChanged(found.coverage.missed);
@@ -1203,10 +1309,11 @@ test "a way of a route that no place takes has no point, and an action leads to 
 }
 
 test "a point the maker names as one no round can reach is not missed, and the exploration ends without it" {
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
     const S = Ways.S;
     // The world never changes from outside: the maker names that point.
     const mk: Ways.Naming(&.{.changed}) = .{};
-    const found = try S.explore(gpa, io, &mk, &.{ 1, 2 }, .{ .rounds = 400, .messages = 20 });
+    const found = try S.exploreScheduled(gpa, io, &mk, &.{ 1, 2 }, .{ .rounds = 400, .messages = 20 });
     defer found.deinit();
     try expect(found.violation == null);
     try expectEqual(0, found.coverage.missed.len);
@@ -1214,20 +1321,22 @@ test "a point the maker names as one no round can reach is not missed, and the e
     for (found.coverage.explorations) |e| try expect(e.rounds < 400);
 }
 
-test "a round that reaches a point the maker names is a violation, which shrink shortens" {
+test "a round that reaches a point the maker names is a violation, which its turns and history run to again" {
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
     const S = Ways.S;
     const mk: Ways.Naming(&.{.{ .view = .Fast }}) = .{};
-    var found = try S.explore(gpa, io, &mk, &.{1}, .{ .rounds = 60, .messages = 20 });
+    const found = try S.exploreScheduled(gpa, io, &mk, &.{1}, .{ .rounds = 60, .messages = 20 });
     defer found.deinit();
     const v = found.violation orelse return error.TestExpectedViolation;
-    found.violation = null;
     const problem = ".{ .view = .Fast } was reached, which the maker names as a point no round can reach";
     try expectEqualStrings(problem, v.problem);
-    const short = try S.shrink(gpa, &mk, v, 400);
-    defer short.deinit();
-    // The start, and `pick`, which opens Fast.
-    try expectEqual(2, short.steps.len);
-    try expectEqualStrings(problem, short.problem);
+    const round = v.round.?;
+    const again = try S.courseTurns(gpa, &mk, round.turns, round.messages, round.options);
+    defer again.deinit();
+    try expectEqualStrings(problem, again.problem.?);
+    const replayed = (try S.replayHosted(gpa, &mk, v.history)).?;
+    defer replayed.deinit();
+    try expectEqualStrings(problem, replayed.problem);
 }
 
 /// The app core and the world of `machines.values`, whose state has the flag, the mode `c`
@@ -1283,8 +1392,9 @@ test "an action whose condition holds in a view for no values of what it reads h
     // 2 views; Home offers `open`, `pick` and `wide`, Dialog `close` and the three global ones;
     // and a change from outside that notified nothing.
     try expectEqual(10, S.points.len);
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
     const mk: Values.Make = .{};
-    const found = try S.explore(gpa, io, &mk, &.{1}, .{ .rounds = 60, .messages = 20 });
+    const found = try S.exploreScheduled(gpa, io, &mk, &.{1}, .{ .rounds = 60, .messages = 20 });
     defer found.deinit();
     try expect(found.violation == null);
     // Only `wide` in Home, which never holds, is not reached, and a change from outside, which
@@ -1295,23 +1405,18 @@ test "an action whose condition holds in a view for no values of what it reads h
 }
 
 test "an exploration reaches a view that random sessions of as many messages do not" {
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
     const S = Locks.S;
-    const rounds = 60;
+    const rounds = 120;
     const messages = 40;
     var seen: std.EnumSet(Locks.L.View) = .empty;
     var made: usize = 0;
     const mk: Locks.Make = .{ .seen = &seen, .made = &made };
-    for (0..rounds) |seed| {
-        const core = try mk.make(gpa);
-        defer core.destroy();
-        var s: S.Simulator = .init(gpa, core.runtime, core.world, seed, .{});
-        defer s.deinit();
-        try expect(try s.run(messages) == null);
-    }
+    for (0..rounds) |seed| try expect(try S.simulateScheduled(gpa, &mk, seed, messages) == null);
     try expect(!seen.contains(.Vault));
 
     seen = .empty;
-    const found = try S.explore(gpa, io, &mk, &.{1}, .{ .rounds = rounds, .messages = messages });
+    const found = try S.exploreScheduled(gpa, io, &mk, &.{1}, .{ .rounds = rounds, .messages = messages });
     defer found.deinit();
     try expect(found.violation == null);
     try expect(seen.contains(.Vault));
@@ -1329,16 +1434,13 @@ test "an exploration reaches a view that random sessions of as many messages do 
     try expect(coverage.missed[2] == .changed);
     try expectEqual(rounds, coverage.rounds);
 
-    // A prefix replays to its point: its last message reaches it.
+    // The session of a prefix's turns runs to its point.
     for (coverage.reached) |r| {
-        try expect(r.prefix.len != 0);
-        try expect(r.prefix[0].step == .start);
-    }
-    for (coverage.reached) |r| if (r.point == .view and r.point.view == .Vault) {
         seen = .empty;
-        try expect(try S.replay(gpa, &mk, r.prefix, 0) == null);
-        try expect(seen.contains(.Vault));
-    };
+        const course = try coursePrefix(S, &mk, r, .{});
+        course.deinit();
+        if (r.point == .view and r.point.view == .Vault) try expect(seen.contains(.Vault));
+    }
 }
 
 /// The app core and the world of `machines.dial`: `up` turns the dial a step
@@ -1411,60 +1513,25 @@ const Dial = struct {
 };
 
 test "an exploration goes on from where a message first ended with values a condition reads" {
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
     const S = Dial.S;
     const rounds = 200;
     const messages = 40;
     var opened = false;
     const mk: Dial.Make = .{ .opened = &opened };
-    for (0..rounds) |seed| {
-        const core = try mk.make(gpa);
-        defer core.destroy();
-        var s: S.Simulator = .init(gpa, core.runtime, core.world, seed, .{});
-        defer s.deinit();
-        try expect(try s.run(messages) == null);
-    }
+    for (0..rounds) |seed| try expect(try S.simulateScheduled(gpa, &mk, seed, messages) == null);
     // Five `up`s in a row, among seven actions, are seldom sent.
     try expect(!opened);
 
     // A message that first ends with the dial at a step is the end of a prefix, though it
     // reaches no point: each round can go on a step further. An exploration that keeps only
     // the prefixes of points doesn't open the vault in as many rounds with this seed.
-    const found = try S.explore(gpa, io, &mk, &.{1}, .{ .rounds = rounds, .messages = messages });
+    const found = try S.exploreScheduled(gpa, io, &mk, &.{1}, .{ .rounds = rounds, .messages = messages });
     defer found.deinit();
     try expect(found.violation == null);
     try expect(opened);
     try expect(found.coverage.has(.{ .action = .{ .view = .Home, .action = .open } }));
     try expect(found.coverage.has(.{ .view = .Vault }));
-}
-
-test "a core whose state answers a prefix kept for its values differently the second time" {
-    const S = Dial.S;
-    var opened = false;
-    var made: usize = 0;
-    const mk: Dial.Make = .{ .opened = &opened, .made = &made };
-    // The first round turns the dial, and keeps a prefix for each step it first ends with,
-    // most where the message reached no point first: in 200 messages two `up`s come in a
-    // row. Replayed in a later core, whose dial doesn't turn, such a prefix sends its
-    // messages again but ends with the dial at the start.
-    const found = try S.explore(gpa, io, &mk, &.{1}, .{ .rounds = 100, .messages = 200, .swarm = .off });
-    const v = found.violation orelse {
-        found.deinit();
-        return error.TestExpectedViolation;
-    };
-    found.coverage.deinit();
-    defer v.deinit();
-    // The violation is the prefix itself, at its last message.
-    var buf: [200]u8 = undefined;
-    const expected = try std.fmt.bufPrint(
-        &buf,
-        "two runs of the same seed differ at message {d}: " ++
-            "replayed, it did not end with the values of state.step it first ended with",
-        .{v.steps.len},
-    );
-    try expectEqualStrings(expected, v.problem);
-    try expect(v.steps.len > 1);
-    try expect(v.steps[0].step == .start);
-    try expect(made > 1);
 }
 
 /// The app core and the world of `machines.prompted`: `Op.Toggle` turns the
@@ -1523,8 +1590,9 @@ test "an exploration sends an action again while a case of the route it leads to
     // never sent doesn't open the vault in as many rounds with this seed, and does with 28 seeds
     // of 1 to 40: the switch must be off while `go` is chosen among seventeen actions. Each round
     // keeps every feature (`sim.Swarm`), so `go` is offered in every one.
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
     const budget: S.Budget = .{ .rounds = rounds, .messages = messages, .swarm = .off };
-    const found = try S.explore(gpa, io, &mk, &.{1}, budget);
+    const found = try S.exploreScheduled(gpa, io, &mk, &.{1}, budget);
     defer found.deinit();
     try expect(found.violation == null);
     try expect(found.coverage.has(.{ .case = .{ .route = .@"Go.Route", .case = 0 } }));
@@ -1533,47 +1601,28 @@ test "an exploration sends an action again while a case of the route it leads to
     try expectMissedOnlyChanged(found.coverage.missed);
 }
 
+/// Did the two explorations reach the same points in as many rounds, with the same prefixes, and
+/// miss the same?
+fn expectSameCoverage(a: anytype, b: anytype) !void {
+    try expectEqual(a.rounds, b.rounds);
+    try expectEqual(a.missed.len, b.missed.len);
+    for (a.missed, b.missed) |x, y| try expectEqual(x, y);
+    try expect(uim.typed.eql(a.reached, b.reached));
+}
+
 test "an exploration is driven by its seed" {
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
     const S = Locks.S;
     var seen: std.EnumSet(Locks.L.View) = .empty;
     var made: usize = 0;
     const mk: Locks.Make = .{ .seen = &seen, .made = &made };
     const budget: S.Budget = .{ .rounds = 30, .messages = 30 };
-    const first = try S.explore(gpa, io, &mk, &.{7}, budget);
+    const first = try S.exploreScheduled(gpa, io, &mk, &.{7}, budget);
     defer first.deinit();
-    const second = try S.explore(gpa, io, &mk, &.{7}, budget);
+    const second = try S.exploreScheduled(gpa, io, &mk, &.{7}, budget);
     defer second.deinit();
     try expect(first.violation == null and second.violation == null);
-    const a = first.coverage;
-    const b = second.coverage;
-    try expectEqual(a.rounds, b.rounds);
-    try expectEqual(a.missed.len, b.missed.len);
-    for (a.missed, b.missed) |x, y| try expectEqual(x, y);
-    try expectEqual(a.reached.len, b.reached.len);
-    for (a.reached, b.reached) |x, y| {
-        try expectEqual(x.point, y.point);
-        try expectEqual(x.prefix.len, y.prefix.len);
-    }
-}
-
-test "a core that answers a prefix differently the second time" {
-    const S = Locks.S;
-    var seen: std.EnumSet(Locks.L.View) = .empty;
-    var made: usize = 0;
-    const mk: Locks.Make = .{ .seen = &seen, .made = &made, .flaky = true };
-    const found = try S.explore(gpa, io, &mk, &.{1}, .{ .rounds = 200, .messages = 40 });
-    const v = found.violation orelse {
-        found.deinit();
-        return error.TestExpectedViolation;
-    };
-    found.coverage.deinit();
-    // Shrinking keeps it as it is: a replay does not compare two runs.
-    const short = try S.shrink(gpa, &mk, v, 400);
-    defer short.deinit();
-    try expectContains(short.problem, "two runs of the same seed differ");
-    try expectEqual(1, short.seed);
-    try expect(short.steps.len != 0);
-    try expect(short.steps[0].step == .start);
+    try expectSameCoverage(first.coverage, second.coverage);
 }
 
 /// The app core and the world of `machines.locks`, with a world that behaves
@@ -1668,14 +1717,18 @@ const Seeded = struct {
 };
 
 test "a world that behaves by its seed takes the same course when the seed runs again" {
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
     const S = Seeded.S;
     var notes: Seeded.Notes = .{};
     const mk: Seeded.Make = .{ .notes = &notes };
-    for (0..20) |seed| if (try S.simulate(gpa, &mk, seed, 60)) |v| {
-        defer v.deinit();
-        std.debug.print("{f}\n", .{v});
-        return error.TestUnexpectedViolation;
-    };
+    for (0..20) |seed| {
+        const first = try S.courseScheduled(gpa, &mk, seed, 60);
+        defer first.deinit();
+        const second = try S.courseScheduled(gpa, &mk, seed, 60);
+        defer second.deinit();
+        try expect(first.problem == null);
+        try expect(first.eql(&second));
+    }
     // Each seed ran twice, and the seeds don't agree on how the world starts.
     try expectEqual(40, notes.begun);
     try expect(notes.shut != 0 and notes.shut != notes.begun);
@@ -1683,10 +1736,11 @@ test "a world that behaves by its seed takes the same course when the seed runs 
 }
 
 test "the prefixes of an exploration carry the seed of their world" {
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
     const S = Seeded.S;
     var notes: Seeded.Notes = .{};
     const mk: Seeded.Make = .{ .notes = &notes };
-    const found = try S.explore(gpa, io, &mk, &.{1}, .{ .rounds = 600, .messages = 40, .starts = 4 });
+    const found = try S.exploreScheduled(gpa, io, &mk, &.{1}, .{ .rounds = 600, .messages = 40, .starts = 4 });
     defer found.deinit();
     try expect(found.violation == null);
     // Rounds started from nothing with more than one seed: the gate was open in some and shut in others.
@@ -1696,58 +1750,37 @@ test "the prefixes of an exploration carry the seed of their world" {
     try expect(coverage.has(.{ .result = .Open }));
     try expect(coverage.has(.{ .failed = .Open }));
 
-    // A prefix replays to its point: the world starts as it did, and draws what it drew.
+    // A prefix runs again to its point: the world starts as it did, and draws what it drew.
     for (coverage.reached) |r| switch (r.point) {
         .otherwise => {
             notes = .{};
-            try expect(try S.replay(gpa, &mk, r.prefix, 0) == null);
+            const course = try coursePrefix(S, &mk, r, .{});
+            course.deinit();
             try expectEqual(1, notes.shut);
         },
         .result => {
             notes = .{};
-            try expect(try S.replay(gpa, &mk, r.prefix, 0) == null);
+            const course = try coursePrefix(S, &mk, r, .{});
+            course.deinit();
             try expect(notes.opened != 0);
         },
         else => {},
     };
 }
 
-test "a violation of a world that behaves by its seed violates again when its steps are replayed" {
+test "a violation of a world that behaves by its seed violates again when its history is replayed" {
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
     const S = Seeded.S;
     var notes: Seeded.Notes = .{};
     const mk: Seeded.Make = .{ .notes = &notes, .limit = 0 };
-    const found = try S.explore(gpa, io, &mk, &.{1}, .{ .rounds = 600, .messages = 40, .starts = 4 });
-    const v = found.violation orelse {
-        found.deinit();
-        return error.TestExpectedViolation;
-    };
-    found.coverage.deinit();
-    try expectEqualStrings("the vault opened more than 0 times", v.problem);
-    const seed = v.steps[0].step.start;
-
-    const again = (try S.replay(gpa, &mk, v.steps, v.seed)) orelse {
-        v.deinit();
-        return error.TestExpectedViolation;
-    };
-    defer again.deinit();
-    try expectEqualStrings(v.problem, again.problem);
-    try expectEqual(v.steps.len, again.steps.len);
-
-    // The shorter session starts the world with the same seed.
-    const short = try S.shrink(gpa, &mk, v, 400);
-    defer short.deinit();
-    try expectEqualStrings("the vault opened more than 0 times", short.problem);
-    try expectEqual(seed, short.steps[0].step.start);
-}
-
-test "a world that draws from elsewhere than its seed replays a prefix differently" {
-    const S = Seeded.S;
-    var notes: Seeded.Notes = .{};
-    const mk: Seeded.Make = .{ .notes = &notes, .unseeded = true };
-    const found = try S.explore(gpa, io, &mk, &.{1}, .{ .rounds = 600, .messages = 40, .starts = 4 });
+    const found = try S.exploreScheduled(gpa, io, &mk, &.{1}, .{ .rounds = 600, .messages = 40, .starts = 4 });
     defer found.deinit();
     const v = found.violation orelse return error.TestExpectedViolation;
-    try expectContains(v.problem, "two runs of the same seed differ");
+    try expectEqualStrings("the vault opened more than 0 times", v.problem);
+    const again = (try S.replayHosted(gpa, &mk, v.history)) orelse return error.TestExpectedViolation;
+    defer again.deinit();
+    try expectEqualStrings(v.problem, again.problem);
+    try expectEqual(v.history.len, again.history.len);
 }
 
 /// The app core and the world of `machines.lottery`: `$.ok` holds in a world
@@ -1796,22 +1829,18 @@ const Lottery = struct {
 };
 
 test "an exploration reaches what lies behind an action that is seldom available" {
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
     const S = Lottery.S;
     const rounds = 100;
     const messages = 20;
     var seen: std.EnumSet(Lottery.L.View) = .empty;
     const mk: Lottery.Make = .{ .seen = &seen };
-    for (0..rounds) |seed| {
-        const core = try mk.make(gpa);
-        defer core.destroy();
-        var s: S.Simulator = .init(gpa, core.runtime, core.world, seed, .{});
-        defer s.deinit();
-        try expect(try s.run(messages) == null);
-    }
+    for (0..rounds) |seed| try expect(try S.simulateScheduled(gpa, &mk, seed, messages) == null);
     try expect(!seen.contains(.Vault));
 
     seen = .empty;
-    const found = try S.explore(gpa, io, &mk, &.{1}, .{ .rounds = rounds, .messages = messages, .starts = 4 });
+    const budget: S.Budget = .{ .rounds = rounds, .messages = messages, .starts = 4 };
+    const found = try S.exploreScheduled(gpa, io, &mk, &.{1}, budget);
     defer found.deinit();
     try expect(found.violation == null);
     const coverage = found.coverage;
@@ -1821,32 +1850,24 @@ test "an exploration reaches what lies behind an action that is seldom available
     try expectMissedOnlyChanged(coverage.missed);
     for (coverage.reached) |r| if (r.point == .view and r.point.view == .Vault) {
         seen = .empty;
-        try expect(try S.replay(gpa, &mk, r.prefix, 0) == null);
+        const course = try coursePrefix(S, &mk, r, .{});
+        course.deinit();
         try expect(seen.contains(.Vault));
     };
 }
 
 test "an exploration that weighs what is seldom available is driven by its seed" {
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
     const S = Lottery.S;
     var seen: std.EnumSet(Lottery.L.View) = .empty;
     const mk: Lottery.Make = .{ .seen = &seen };
     const budget: S.Budget = .{ .rounds = 120, .messages = 20, .starts = 4 };
-    const first = try S.explore(gpa, io, &mk, &.{7}, budget);
+    const first = try S.exploreScheduled(gpa, io, &mk, &.{7}, budget);
     defer first.deinit();
-    const second = try S.explore(gpa, io, &mk, &.{7}, budget);
+    const second = try S.exploreScheduled(gpa, io, &mk, &.{7}, budget);
     defer second.deinit();
     try expect(first.violation == null and second.violation == null);
-    const a = first.coverage;
-    const b = second.coverage;
-    try expectEqual(a.rounds, b.rounds);
-    try expectEqual(a.missed.len, b.missed.len);
-    for (a.missed, b.missed) |x, y| try expectEqual(x, y);
-    try expectEqual(a.reached.len, b.reached.len);
-    for (a.reached, b.reached) |x, y| {
-        try expectEqual(x.point, y.point);
-        try expectEqual(x.prefix.len, y.prefix.len);
-        for (x.prefix, y.prefix) |s, t| try expect(uim.typed.eql(s, t));
-    }
+    try expectSameCoverage(first.coverage, second.coverage);
 }
 
 /// The app core and the world of `machines.signup`: every field of a member
@@ -1973,19 +1994,22 @@ test "a machine has a point for each form: it was valid" {
 }
 
 test "an exploration fills in a form that random sessions of as many messages do not" {
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
     const S = Signup.S;
     const rounds = 30;
     const messages = 20;
     var seen: std.EnumSet(Signup.U.View) = .empty;
     const mk: Signup.Make = .{ .seen = &seen };
     var opened: usize = 0;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
     for (0..rounds) |seed| {
-        const core = try mk.make(gpa);
-        defer core.destroy();
-        var s: S.Simulator = .init(gpa, core.runtime, core.world, seed, .{ .swarm = .off });
-        defer s.deinit();
-        try expect(try s.run(messages) == null);
-        for (s.log.items) |line| opened += @intFromBool(std.mem.startsWith(u8, line, "send sign"));
+        const course = try S.courseScheduledWith(gpa, &mk, seed, messages, .{ .swarm = .off });
+        defer course.deinit();
+        try expect(course.problem == null);
+        for (try ownMessages(arena.allocator(), course.history)) |line| {
+            opened += @intFromBool(std.mem.startsWith(u8, line, "send sign"));
+        }
     }
     // Keeping every feature, they open the dialog often, and leave it before its form is filled
     // in. (A session that leaves out the actions that leave the dialog may fill it in.)
@@ -1993,7 +2017,7 @@ test "an exploration fills in a form that random sessions of as many messages do
     try expect(!seen.contains(.Joined));
 
     seen = .empty;
-    const found = try S.explore(gpa, io, &mk, &.{1}, .{ .rounds = rounds, .messages = messages });
+    const found = try S.exploreScheduled(gpa, io, &mk, &.{1}, .{ .rounds = rounds, .messages = messages });
     defer found.deinit();
     try expect(found.violation == null);
     const coverage = found.coverage;
@@ -2003,54 +2027,44 @@ test "an exploration fills in a form that random sessions of as many messages do
     try expect(seen.contains(.Joined));
     try expectMissedOnlyChanged(coverage.missed);
 
-    for (coverage.reached) |r| switch (r.point) {
-        .valid => |form| {
-            const last = r.prefix[r.prefix.len - 1].step;
-            // A note is valid when its dialog opens; a member's form after an edit, an
-            // ordinary step, which replays.
-            try expect(if (form == .Note) last == .send else last == .edit and last.edit.fields == .Member);
-            // The edit filled the whole form, the mail with an address the world offers.
-            if (form == .Member) {
-                const member = last.edit.fields.Member;
-                try expect(member.name != null and member.street != null and member.city != null);
-                try expect(std.mem.indexOfScalar(u8, member.mail.?, '@') != null);
-            }
-            try expect(try S.replay(gpa, &mk, r.prefix, 0) == null);
-        },
-        else => {},
-    };
+    // The session of the prefix of a member's form valid filled the whole form in one edit, the
+    // mail with an address the world offers.
+    const valid = coverage.find(.{ .valid = .Member }).?;
+    const course = try coursePrefix(S, &mk, valid, .{});
+    defer course.deinit();
+    const whole = for (course.history) |entry| {
+        if (entry != .message or entry.message.input != .edit) continue;
+        const fields = entry.message.input.edit.fields;
+        if (fields != .Member) continue;
+        const member = fields.Member;
+        if (member.name == null or member.street == null or member.city == null) continue;
+        if (std.mem.indexOfScalar(u8, member.mail orelse continue, '@') != null) break true;
+    } else false;
+    try expect(whole);
 }
 
 test "an exploration that fills in forms is driven by its seed" {
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
     const S = Signup.S;
     var seen: std.EnumSet(Signup.U.View) = .empty;
     const mk: Signup.Make = .{ .seen = &seen };
     const budget: S.Budget = .{ .rounds = 6, .messages = 10 };
-    const first = try S.explore(gpa, io, &mk, &.{7}, budget);
+    const first = try S.exploreScheduled(gpa, io, &mk, &.{7}, budget);
     defer first.deinit();
-    const second = try S.explore(gpa, io, &mk, &.{7}, budget);
+    const second = try S.exploreScheduled(gpa, io, &mk, &.{7}, budget);
     defer second.deinit();
     try expect(first.violation == null and second.violation == null);
-    const a = first.coverage;
-    const b = second.coverage;
-    try expectEqual(a.rounds, b.rounds);
-    try expectEqual(a.missed.len, b.missed.len);
-    for (a.missed, b.missed) |x, y| try expectEqual(x, y);
-    try expectEqual(a.reached.len, b.reached.len);
-    for (a.reached, b.reached) |x, y| {
-        try expectEqual(x.point, y.point);
-        try expectEqual(x.prefix.len, y.prefix.len);
-        for (x.prefix, y.prefix) |s, t| try expect(uim.typed.eql(s, t));
-    }
+    try expectSameCoverage(first.coverage, second.coverage);
 }
 
 test "an edit gives up first place on a form the world has no valid values for" {
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
     const S = Signup.S;
     var seen: std.EnumSet(Signup.U.View) = .empty;
     var visits: Signup.Visits = .{};
     const mk: Signup.Make = .{ .seen = &seen, .without_mail = true, .visits = &visits };
     const messages = 20;
-    const found = try S.explore(gpa, io, &mk, &.{1}, .{ .rounds = 60, .messages = messages, .swarm = .off });
+    const found = try S.exploreScheduled(gpa, io, &mk, &.{1}, .{ .rounds = 60, .messages = messages, .swarm = .off });
     defer found.deinit();
     try expect(found.violation == null);
     const coverage = found.coverage;
@@ -2065,19 +2079,20 @@ test "an edit gives up first place on a form the world has no valid values for" 
 }
 
 test "the seeds of an exploration run at once, and a point any of them reaches is reached" {
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
     const S = Lottery.S;
     const mk: Lottery.Make = .{};
     // In ten rounds, seeds 3 and 7 start a world where `go` is available and open the vault;
     // seed 1 doesn't.
     const budget: S.Budget = .{ .rounds = 10, .messages = 20, .starts = 4, .swarm = .off };
     const seeds = [_]u64{ 1, 3, 7 };
-    var alone: [seeds.len]S.Explored = undefined;
-    for (&alone, seeds) |*each, seed| each.* = try S.explore(gpa, io, &mk, &.{seed}, budget);
+    var alone: [seeds.len]S.ExploredScheduled = undefined;
+    for (&alone, seeds) |*each, seed| each.* = try S.exploreScheduled(gpa, io, &mk, &.{seed}, budget);
     defer for (alone) |each| each.deinit();
     const vault: S.Point = .{ .view = .Vault };
     try expect(!alone[0].coverage.has(vault) and alone[1].coverage.has(vault) and alone[2].coverage.has(vault));
 
-    const found = try S.explore(gpa, io, &mk, &seeds, budget);
+    const found = try S.exploreScheduled(gpa, io, &mk, &seeds, budget);
     defer found.deinit();
     try expect(found.violation == null);
     const coverage = found.coverage;
@@ -2099,11 +2114,12 @@ test "the seeds of an exploration run at once, and a point any of them reaches i
     try expectEqual(2, reached.seeds);
     const three = alone[1].coverage.find(vault).?.prefix;
     const seven = alone[2].coverage.find(vault).?.prefix;
-    try expectEqual(@as(u64, if (seven.len < three.len) 7 else 3), reached.seed);
-    try expectEqual(@min(three.len, seven.len), reached.prefix.len);
+    try expectEqual(@as(u64, if (seven.at < three.at) 7 else 3), reached.seed);
+    try expectEqual(@min(three.at, seven.at), reached.prefix.at);
     var seen: std.EnumSet(Lottery.L.View) = .empty;
     const watching: Lottery.Make = .{ .seen = &seen };
-    try expect(try S.replay(gpa, &watching, reached.prefix, 0) == null);
+    const course = try coursePrefix(S, &watching, reached, .{ .swarm = .off });
+    course.deinit();
     try expect(seen.contains(.Vault));
 
     // A point is missed where every seed missed it, and reached where one reached it.
@@ -2117,19 +2133,20 @@ test "the seeds of an exploration run at once, and a point any of them reaches i
 }
 
 test "an exploration says how thin its coverage is: the points fewer seeds reached" {
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
     const S = Lottery.S;
     const mk: Lottery.Make = .{};
     const budget: S.Budget = .{ .rounds = 10, .messages = 20, .starts = 4, .swarm = .off };
-    const found = try S.explore(gpa, io, &mk, &.{ 1, 3, 7 }, budget);
+    const found = try S.exploreScheduled(gpa, io, &mk, &.{ 1, 3, 7 }, budget);
     defer found.deinit();
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     try found.coverage.writeThin(&out.writer, 3);
     const text = out.written();
     const vault = found.coverage.find(.{ .view = .Vault }).?;
-    const line = try gpa.print("    .{{ .view = .Vault }}, // 2 of 3 seeds; the prefix of seed {d}, {d} steps\n", .{
+    const line = try gpa.print("    .{{ .view = .Vault }}, // 2 of 3 seeds; the prefix of seed {d}, {d} messages\n", .{
         vault.seed,
-        vault.prefix.len,
+        vault.prefix.at,
     });
     defer gpa.free(line);
     try expectContains(text, line);
@@ -2152,48 +2169,43 @@ test "an exploration says how thin its coverage is: the points fewer seeds reach
 }
 
 test "of the seeds that find a violation, the first in the list names it, on every run" {
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
     const S = Plain;
     // Op.Flip turns `ok` off, which every seed finds.
     const mk: Maker(plain) = .{ .bug = .flips, .always_ok = true };
     const budget: S.Budget = .{ .rounds = 40, .messages = 30 };
     for ([_][2]u64{ .{ 5, 9 }, .{ 9, 5 } }) |seeds| {
-        var alone: [2]S.Violation = undefined;
-        for (&alone, seeds) |*v, seed| {
-            const found = try S.explore(gpa, io, &mk, &.{seed}, budget);
-            found.coverage.deinit();
-            v.* = found.violation orelse return error.TestExpectedViolation;
+        var alone: [2]S.ExploredScheduled = undefined;
+        for (&alone, seeds) |*each, seed| {
+            each.* = try S.exploreScheduled(gpa, io, &mk, &.{seed}, budget);
+            if (each.violation == null) return error.TestExpectedViolation;
         }
-        defer for (alone) |v| v.deinit();
-        try expect(alone[0].steps.len != alone[1].steps.len);
+        defer for (alone) |each| each.deinit();
+        const first = alone[0].violation.?;
+        try expect(!uim.typed.eql(first.history, alone[1].violation.?.history));
         for (0..3) |_| {
-            const found = try S.explore(gpa, io, &mk, &seeds, budget);
-            defer found.coverage.deinit();
+            const found = try S.exploreScheduled(gpa, io, &mk, &seeds, budget);
+            defer found.deinit();
             const v = found.violation orelse return error.TestExpectedViolation;
-            {
-                errdefer v.deinit();
-                try expectEqual(seeds[0], v.seed);
-                try expectEqualStrings(alone[0].problem, v.problem);
-                try expectEqual(alone[0].steps.len, v.steps.len);
-                for (alone[0].log, v.log) |a, b| try expectEqualStrings(a, b);
-            }
-            // It shrinks as the violation of its seed alone does.
-            const short = try S.shrink(gpa, &mk, v, 400);
-            defer short.deinit();
-            try expectEqualStrings("ok is off", short.problem);
-            try expectEqual(seeds[0], short.seed);
+            try expectEqual(seeds[0], v.round.?.seed);
+            try expectEqualStrings(first.problem, v.problem);
+            try expect(uim.typed.eql(first.round, v.round));
+            try expect(uim.typed.eql(first.history, v.history));
         }
     }
 }
 
 test "the violation of several seeds owns all its memory, where the allocator grows nothing in place" {
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
     const S = Plain;
     const mk: Maker(plain) = .{ .bug = .flips, .always_ok = true };
     // Whether an arena grows a block in place or takes a new one goes by what lies beside it,
     // which the other threads move; one that never grows in place takes a new block each time.
     var failing: std.testing.FailingAllocator = .init(gpa, .{ .resize_fail_index = 0 });
-    const found = try S.explore(failing.allocator(), io, &mk, &.{ 5, 9 }, .{ .rounds = 40, .messages = 30 });
+    const budget: S.Budget = .{ .rounds = 40, .messages = 30 };
+    const found = try S.exploreScheduled(failing.allocator(), io, &mk, &.{ 5, 9 }, budget);
     defer found.deinit();
     const v = found.violation orelse return error.TestExpectedViolation;
-    try expectEqual(5, v.seed);
+    try expectEqual(5, v.round.?.seed);
     try expectEqualStrings("ok is off", v.problem);
 }

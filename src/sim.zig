@@ -1,130 +1,74 @@
 //! Simulation testing for a UI machine.
 //!
-//! A `Simulator` drives a `Runtime(M)` with random messages: user actions
-//! with generated payloads, form edits, results and failures of effects in
-//! any order, progress, cancelling, tasks, changes from outside, with a
-//! notification or none, and what the runs of the sources that are on post,
-//! and now and then a result, a
-//! failure or progress for a step a call has left, which the runtime must
-//! refuse as stale and which changes nothing. It acts as the host: it runs each
-//! effect a call asks for through the project's `World`, which answers
-//! effects, and keeps some of them in flight, so any step of a call can fail,
-//! be held, or have the world change before the next; an effect it fails or
-//! cancels leaves in the world what the world says it did; the world says what a
-//! run posts, also what an interval posts whose kind carries a time
-//! (`uim.Instant`), so the time is the world's: the simulator has none of its
-//! own. An interval whose kind carries nothing, or that starts a task, posts
-//! by itself when the simulator says it is due. After every message it
-//! checks invariants:
+//! A session through a host (`Session`) runs the machine as an app does: a `Host` runs a
+//! `Runtime(M)` on its core thread and the project's `World` as the executor of an effect, and
+//! the session chooses its messages in the event callback, with a `Simulator`: user actions with
+//! generated payloads, form edits, failures of effects, progress, cancelling, tasks, changes from
+//! outside, with a notification or none, and what the runs of the sources that are on post. It
+//! plays the shell for the effects a coin of its seed leaves without an executor
+//! (`Options.shell_chance`): the host hands it each, and it runs the world's `execute` for it, at
+//! once or when it chooses, and reports its outcome, its progress and, for a step its call has
+//! left, what is late, which the runtime must refuse as stale. An effect it fails or gives up for
+//! a cancel leaves in the world what the world says it did; the world says what a run posts, also
+//! what an interval posts whose kind carries a time (`uim.Instant`), so the time is the world's.
+//! An interval whose kind carries nothing, or that starts a task, posts by itself when the session
+//! says it is due. It also sends what a correct shell would not, which the runtime must refuse.
+//! After every event it checks invariants:
 //!
-//! - generic ones that hold for every machine (`Simulator.generic`),
-//! - and the project's own, in `World.check`, which may read the live state
-//!   and compare the core with the fake world: the view model of every open
-//!   view, a view under another too.
+//! - generic ones that hold for every machine in any order (`Simulator.generic`),
+//! - and the project's own, in `World.check`, which may read the live state and compare the core
+//!   with the fake world: the view model of every open view, a view under another too.
 //!
-//! It sends to any window: it chooses a window among those of the last
-//! event, or the app, and an action offered there, the action that closes a
-//! window among them, and edits and stale revisions per window. A step names
-//! a window by its kind and its place among the open windows of that kind.
+//! It sends to any window: it chooses a window among those of the last event, or the app, and an
+//! action offered there, the action that closes a window among them, and edits and stale
+//! revisions per window. The values it sends are made from the machine's types: a payload is a
+//! value of the type of its action, the fields of an edit one of the type of its form. A tagged
+//! union is a case it chooses, with a value of the case.
 //!
-//! The values it sends are made from the machine's types: a payload is a
-//! value of the type of its action, the fields of an edit one of the type of
-//! its form. A tagged union is a case it chooses, with a value of the case.
+//! Each session leaves out features of its own, as swarm testing does (`Swarm`): kinds of message,
+//! holding effects in flight, and actions of the machine, each by a fair coin drawn from its seed;
+//! one in `Swarm.full` keeps every feature.
 //!
-//! Everything is driven by one seed, and the core is deterministic. A
-//! `Violation` therefore names the seed and the messages that led to it, and
-//! running that seed again reproduces it. Each message is also kept as a step
-//! that can be replayed without the seed, so `shrink` can drop the steps that
-//! don't matter and report a short sequence that still violates. A world that
-//! behaves randomly gets a seed of its own with the `start` step (`begin`),
-//! which the step keeps, so a replay gives it the same one.
+//! A session counts the points of the machine it reaches (`Point`, `points`, `PointSet`): a view
+//! shown, an action a view accepts sent there, where its condition can hold
+//! (`M.conditions.canHold`), a case of a route or its `otherwise` taken, where some place takes it
+//! (`M.conditions.ways_taken`), an effect asked for, ended either way and, but one that ends its
+//! call, reported for after its call left its step, a call of an operation ended, an error route
+//! taken, a task started, a notification sent, a change from outside that notified nothing, a
+//! form valid, a run of a source turned on and off, a source of many runs on twice, a task that
+//! runs once more started while it ran and run once more, an action of a view withheld for a
+//! reason its condition can give there, a step that waited for the turn of its effect, per turn,
+//! and per kind of window one opened, closed and reopened, and a close that waited for calls. The
+//! runtime's `probe` tells it the routes, the error routes with the error each call ended with,
+//! the calls that ended, the tasks run once more and the windows.
 //!
-//! Each random session, and each round of an exploration after its prefix,
-//! leaves out features of its own, as swarm testing does (`Swarm`): kinds of
-//! message, holding effects in flight, and actions of the machine, each by a
-//! fair coin drawn from its seed; one in `Swarm.full` keeps every feature. A
-//! violation names the features its session left out. Replayed steps send what
-//! was recorded, whatever the features.
+//! `simulateHosted` runs a session on an `Io` of real threads, in the orders the threads take,
+//! where the same seed may take another course. `simulateScheduled` runs it on a `Scheduled` it
+//! makes of the seed (scheduled.zig), an `Io` whose tasks all run on the caller's thread in an
+//! order the seed gives and whose time is its own: the session gives the scheduler a turn at every
+//! event it is handed and around every hook of the world, the same seed takes the same course, and
+//! a session in which every task waits ends as a violation that says who waits for what. Either
+//! way the session keeps a history, which `replayHosted` replays on one thread to the same
+//! violation. A session on a scheduler takes turns (`Turn`, `courseTurns`): from where it comes to
+//! choose its next message with a number chosen, its generators are another seed's.
+//!
+//! `exploreScheduled` explores with such sessions: a round goes on from the place of a session
+//! where it reached something new (`Prefix`), with a turn of its own, and prefers what no round
+//! reached as the round of its turn began (`Turn.known`): an action never sent in its view, or one
+//! that leads to a way of a route that no round took, an edit where an action never sent waits for
+//! a valid form, an error an effect never ended with, and a report late for a step whose effect
+//! none was late for. A point the maker names in its `never` counts as reached, is not missed, and
+//! a round that reaches it is a violation. It runs each seed it is given on a thread of its own,
+//! and returns the violation of the first seed in the list that found one, named by its round, and
+//! a `Coverage` of all of them: the points a seed reached, each with the shortest prefix, how many
+//! seeds reached it and the seed of its prefix, and those every seed missed. A violation is not
+//! made shorter: its turns run its session again to it, and its history replays to it.
 //!
 //!     const S = uim.sim.Simulation(machine);
-//!     if (try S.simulate(gpa, &maker, 7, 300)) |found| {
-//!         const short = try S.shrink(gpa, &maker, found, 400);
-//!         defer short.deinit();
-//!         std.debug.print("{f}\n", .{short});
-//!     }
-//!
-//! A random session (`simulate`) starts at the first view. An exploration
-//! (`explore`) counts the machine's points (`Point`, `points`): a view
-//! shown, an action a view accepts sent there, where its condition can hold
-//! (`M.conditions.canHold`), a case of a route or its
-//! `otherwise` taken, where some place takes it (`M.conditions.ways_taken`),
-//! an effect asked for, ended either way and, but one that
-//! ends its call, reported for after its call left its step, a call of an
-//! operation ended, an error route taken, a task started, a notification
-//! sent, a change from outside that notified nothing, a form valid, a run of a
-//! source turned on and off, a source of many runs on twice, a task
-//! that runs once more started while it ran and run once more, an
-//! action of a view withheld for a reason its condition can give there, a
-//! step that waited for the turn of its effect, per turn, and per kind of
-//! window one opened, closed and reopened, and a close that waited for calls.
-//! A view, an action and a reason are points of a view, whichever window
-//! shows it. The runtime's `probe` tells it the routes, the error routes with
-//! the error each call ended with, the calls that ended, the tasks run once
-//! more and the windows. The steps up to the message that first
-//! reached a point are its prefix; so are those up to the message after which
-//! an action never sent in a view was first available, there or in any view,
-//! and those up to the first message that ended with a combination of values
-//! of what a condition reads of the view and of the state, where those have
-//! few values.
-//! Each round replays a prefix on a fresh core, chosen by weight: more with
-//! each such action at its end, the more the more seldom a message ended with
-//! it available, and with each action that leads to a way of a route that no
-//! round took, of those it takes from its view, as if it was never sent. A
-//! point the maker names in its `never` counts as reached, is not missed, and
-//! a round that reaches it is a violation; the exploration ends once every
-//! other point is reached. Now and then a round starts from
-//! nothing with a new seed for the world. It goes on with random messages, of
-//! the features it keeps, that prefer what was never done: an action never sent in its view, or one that
-//! leads to such a case, an edit where an action never sent waits for a
-//! valid form, which may fill the whole form, until a few edits left it
-//! invalid, and an error an effect never ended with. A prefix that replays
-//! differently is a violation. `explore` runs an exploration for each of the
-//! seeds it is given, each on a thread of its own, and returns the violation of
-//! the first seed in the list that found one, if any, and a `Coverage` of all
-//! of them: the points a seed reached, each with the shortest prefix, how many
-//! seeds reached it and the seed of its prefix, and those every seed missed.
-//!
-//!     const found = try S.explore(gpa, io, &maker, &.{ 1, 2 }, .{ .rounds = 2000, .messages = 20 });
+//!     const budget: S.Budget = .{ .rounds = 2000, .messages = 20 };
+//!     const found = try S.exploreScheduled(gpa, io, &maker, &.{ 1, 2 }, budget);
 //!     defer found.deinit();
 //!     for (found.coverage.missed) |p| std.debug.print("{f}\n", .{p});
-//!
-//! A session through a host (`Session`) runs the machine as an app does: a
-//! `Host` runs the runtime on its core thread and the world's `execute` as the
-//! executor of an effect, and the session chooses its messages in the
-//! event callback. It plays the shell for the effects a coin of its seed
-//! leaves without an executor (`Options.shell_chance`): the host hands it
-//! each, and it runs the world's `execute` for it and reports its outcome,
-//! its progress and, for a step its call has left, what is late. It counts
-//! the points it reaches (`PointSet`), of every kind an exploration counts,
-//! and the replay of its history counts the same.
-//! `simulateHosted` runs it on an `Io` of real threads, in the
-//! orders the threads take, where the same seed may take another course.
-//! `simulateScheduled` runs it on a `Scheduled` it makes of the seed
-//! (scheduled.zig), an `Io` whose tasks all run on the caller's thread in an
-//! order the seed gives and whose time is its own: the session gives the
-//! scheduler a turn at every event it is handed and around every hook of the
-//! world, the same seed takes the same course, and a session in which every
-//! task waits ends as a violation that says who waits for what. Either way
-//! the session keeps a history, which `replayHosted` replays on one thread.
-//! A session on a scheduler takes turns (`Turn`, `courseTurns`): from where it
-//! comes to choose its next message with a number chosen, its generators are
-//! another seed's. `exploreScheduled` explores with such sessions as `explore`
-//! does on one thread: a round goes on from the place of a session where it
-//! reached something new (`Prefix`), with a turn of its own, and prefers what
-//! no round reached as the round of its turn began (`Turn.known`).
-//! What is named `Spike` or `spike…` is the spike of shortening a violation of
-//! such sessions (test/hosted_exploration_spike_test.zig): choices left out,
-//! and a replay held to what a session could have taken.
 //!
 //!     if (try S.simulateScheduled(gpa, &maker, 7, 400)) |found| {
 //!         defer found.deinit();
@@ -333,60 +277,16 @@ pub fn Simulation(comptime M: type) type {
 
         /// A held effect, named by the operation of its call and its place
         /// among the effects held for calls of that operation, oldest first.
-        /// Unlike an id, it still means something after earlier steps are
-        /// dropped.
         pub const Ref = Maybe(struct {
             op: M.Operation,
             k: usize,
         }, has_operations);
 
-        /// An open window as a step names it: its kind, and its place among the open windows of
-        /// that kind, oldest first. Unlike an id, it still means something after earlier steps
-        /// are dropped.
+        /// An open window by its kind, and its place among the open windows of that kind,
+        /// oldest first.
         pub const WindowAt = struct {
             kind: M.WindowKind,
             k: usize,
-        };
-
-        /// One message in a form that can be replayed.
-        pub const Step = union(enum) {
-            /// The session starts. The seed is the world's: its `begin` gets
-            /// it, and a replayed start hands over the recorded one.
-            start: u64,
-            /// An action sent to the window, or to the app for null.
-            send: struct { window: ?WindowAt, action: M.Action, payload: M.Payload },
-            edit: Maybe(struct { window: WindowAt, fields: M.Fields }, has_forms),
-            misuse: struct { window: WindowAt, kind: Misuse, action: M.Action, payload: M.Payload },
-            finish: Ref,
-            /// The seed drives the world's `left`.
-            fail: Maybe(struct { ref: Ref, error_name: M.Error, seed: u64 }, has_operations),
-            /// The seed drives the data of the report.
-            progress: Maybe(struct { ref: Ref, seed: u64 }, has_operations),
-            /// The seed drives the world's `left`.
-            cancel: Maybe(struct { ref: Ref, seed: u64 }, has_operations),
-            /// A task started in the window, or in none for a task of the app.
-            task: Maybe(struct { window: ?WindowAt, task: M.Task }, has_tasks),
-            /// A change from outside, with a notification or none. The seed
-            /// drives the world's `disturb`, which a replay asks again, so a
-            /// replayed change may differ from the recorded one when the world
-            /// does.
-            change: u64,
-            /// A run of a source that is on posts: the run at `k` among those
-            /// of `source` that are on, oldest first. The seed drives the
-            /// world's `post`; an interval posts what it posts.
-            post: Maybe(struct { source: M.Source, k: usize, seed: u64 }, has_sources),
-            /// A report for a step its call has left, as `late` says: the
-            /// step at `ref` among those the simulator ended whose call the
-            /// runtime still holds (`Passed`). The seed drives the data of a
-            /// progress report.
-            late: Maybe(struct { ref: Ref, late: Late, seed: u64 }, has_operations),
-        };
-
-        /// A step with the decisions made while it ran: for each effect the
-        /// runtime handed out, whether it stayed in flight.
-        pub const Recorded = struct {
-            step: Step,
-            defers: []const bool = &.{},
         };
 
         // ---- points ----
@@ -1352,50 +1252,6 @@ pub fn Simulation(comptime M: type) type {
             return errorOf(tables.errors[route].@"error");
         }
 
-        /// An invariant did not hold. `log` lists the messages sent so far,
-        /// the last one last; `steps` holds them as replayable steps.
-        pub const Violation = struct {
-            arena: ArenaAllocator,
-            seed: u64,
-            problem: []const u8,
-            log: []const []const u8,
-            steps: []const Recorded,
-            /// The features the session that found it left out (`Swarm`), where it sent random
-            /// messages; empty for one a replay found.
-            features: []const u8 = "",
-
-            pub fn deinit(v: Violation) void {
-                v.arena.deinit();
-            }
-
-            /// The violation in an arena of `gpa`'s.
-            fn copy(v: Violation, gpa: Allocator) Allocator.Error!Violation {
-                var arena: ArenaAllocator = .init(gpa);
-                errdefer arena.deinit();
-                const a = arena.allocator();
-                const log = try a.alloc([]const u8, v.log.len);
-                for (log, v.log) |*to, from| to.* = try a.dupe(u8, from);
-                const problem = try a.dupe(u8, v.problem);
-                const steps = typed.clone(a, v.steps);
-                const features = try a.dupe(u8, v.features);
-                // The arena is copied last, once it holds every block it took.
-                return .{
-                    .arena = arena,
-                    .seed = v.seed,
-                    .problem = problem,
-                    .log = log,
-                    .steps = steps,
-                    .features = features,
-                };
-            }
-
-            pub fn format(v: Violation, w: *std.Io.Writer) std.Io.Writer.Error!void {
-                try w.print("seed {d}, message {d}: {s}\n  last messages:", .{ v.seed, v.log.len, v.problem });
-                for (v.log[v.log.len -| 12..]) |line| try w.print("\n  {s}", .{line});
-                if (v.features.len != 0) try w.print("\n  the session's features: {s}", .{v.features});
-            }
-        };
-
         /// Where a value the simulator makes goes, beside the name of its
         /// field: the payload of an action, a field of a form, or the data
         /// of a progress report of an effect. A field of a struct inside one
@@ -1784,7 +1640,7 @@ pub fn Simulation(comptime M: type) type {
             seed: u64,
             options: Options,
             prng: std.Random.DefaultPrng,
-            /// Holds the log, the steps and the trace. A violation takes it over.
+            /// Holds the log and the problem.
             record: ArenaAllocator,
             /// Holds the values of the message being chosen and run.
             scratch: ArenaAllocator,
@@ -1795,24 +1651,12 @@ pub fn Simulation(comptime M: type) type {
             passed: std.ArrayList(*Passed) = .empty,
             /// The messages sent so far.
             log: std.ArrayList([]const u8) = .empty,
-            /// The same messages as replayable steps.
-            steps: std.ArrayList(Recorded) = .empty,
-            /// What each message led to; two runs of one seed must agree on it.
-            trace: std.ArrayList([]const u8) = .empty,
-            /// The stacks of the windows of the last `Shown`, as text, for the trace of a rejection.
-            last_views: std.ArrayList(u8) = .empty,
-            /// The session ended with `quit`.
-            finished: bool = false,
             /// The revision of each window while a quit waits, as it was first shown, in the
             /// record's arena.
             quit_revisions: ?[]const Revised = null,
-            /// The deferral decisions of the step that runs.
-            defers: std.ArrayList(bool) = .empty,
-            /// The recorded decisions, while replaying a step.
-            replaying: ?[]const bool = null,
             problem: []const u8 = "",
-            /// The exploration this simulator runs a round of, which it tells
-            /// the points it reaches and asks what is left to reach.
+            /// The exploration whose round this simulator chooses for, which it tells the points
+            /// it reaches and the places of the session.
             explorer: ?*Explorer = null,
             /// For each point, whether the maker names it as one no round can reach; empty where
             /// it names none. Reaching one is a violation.
@@ -1833,39 +1677,34 @@ pub fn Simulation(comptime M: type) type {
             /// is in `internal_arena`.
             internal: ?OpError = null,
             internal_arena: ArenaAllocator,
-            /// In a hosted session, or its replay: the message the runtime handles last, and
-            /// what the probe told of it.
+            /// In a session, or its replay: the message the runtime handles last, and what the
+            /// probe told of it.
             told: Told = .{},
-            /// The hosted session this simulator chooses the messages of: it sends them through
-            /// its host, and holds the effects in flight that no executor has run yet.
+            /// The session this simulator chooses the messages of: it sends them through its
+            /// host, and holds the effects in flight that no executor has run yet. Null in a
+            /// replay, which chooses nothing.
             session: ?*Session = null,
-            /// It chooses for a hosted session, or replays one: a host's executors run the
-            /// effects, and the world is handed the calls as each message ends.
-            hosted: bool = false,
-            /// In the replay of a hosted session, a message of the session's waited to be
-            /// handled where the invariants are checked now (`settled`).
+            /// In the replay of a session, a message of the session's waited to be handled where
+            /// the invariants are checked now (`settled`).
             waits: bool = false,
             /// The features the random messages of the session keep (`Swarm`), drawn from its
-            /// seed. A replayed step sends what was recorded, whatever they are.
+            /// seed.
             features: Features,
             /// A random message is chosen with every feature kept: none the session keeps had
             /// one to send (`pickOne`).
             relaxed: bool = false,
-            /// The session chose a random message: a violation names its features.
-            chose: bool = false,
-            /// In a hosted session, or its replay: the points reached. A session counts them
-            /// under its lock, on the core thread and on the threads of its executors.
+            /// In a session, or its replay: the points reached. A session counts them under its
+            /// lock, on the core thread and on the threads of its executors.
             reached: PointSet = .{},
-            /// In a hosted session, or its replay: the effect each step of a call asked for, as
-            /// the runtime told of it, which names the effect a late report is for.
+            /// In a session, or its replay: the effect each step of a call asked for, as the
+            /// runtime told of it, which names the effect a late report is for.
             asked: Maybe(std.AutoHashMapUnmanaged(Key, M.Effect), has_effects) = if (has_effects) .empty else {},
-            /// In a hosted session, or its replay: the steps the runtime took an outcome of.
+            /// In a session, or its replay: the steps the runtime took an outcome of.
             resolved: std.AutoHashMapUnmanaged(Key, void) = .empty,
-            /// In a session through a host of an exploration: what the exploration had reached as
-            /// the round of the turn the session is in began (`Turn.known`). The session prefers
-            /// what neither it nor the session reached, as a round on one thread prefers what no
-            /// round reached, and reads nothing else of the exploration, so the same turns take
-            /// the same course in any round.
+            /// In a session of an exploration: what the exploration had reached as the round of
+            /// the turn the session is in began (`Turn.known`). The session prefers what neither
+            /// it nor the exploration reached, and reads nothing else of the exploration, so the
+            /// same turns take the same course in any round.
             known: ?*const Known = null,
             /// In such a session: for each effect and error, whether the effect ended with the
             /// error in the session.
@@ -1897,7 +1736,6 @@ pub fn Simulation(comptime M: type) type {
                 sim.marked.deinit(sim.gpa);
                 if (has_effects) sim.asked.deinit(sim.gpa);
                 sim.resolved.deinit(sim.gpa);
-                sim.last_views.deinit(sim.gpa);
                 sim.record.deinit();
                 sim.scratch.deinit();
                 sim.internal_arena.deinit();
@@ -1911,30 +1749,6 @@ pub fn Simulation(comptime M: type) type {
 
             // ---- running ----
 
-            /// Starts the session, sends up to `steps` random messages and
-            /// lets every request finish. Returns the violation, if an
-            /// invariant did not hold; the simulator can then only be destroyed.
-            pub fn run(sim: *Simulator, steps: usize) Error!?Violation {
-                sim.listen();
-                sim.runInner(steps) catch |e| switch (e) {
-                    error.Violation => return sim.takeViolation(),
-                    else => |other| return other,
-                };
-                return null;
-            }
-
-            /// Runs recorded steps, skipping those that no longer apply (e.g.
-            /// the action is not available or the request is not held), then
-            /// lets every request finish.
-            pub fn replay(sim: *Simulator, steps: []const Recorded) Error!?Violation {
-                sim.listen();
-                sim.replayInner(steps) catch |e| switch (e) {
-                    error.Violation => return sim.takeViolation(),
-                    else => |other| return other,
-                };
-                return null;
-            }
-
             /// True when no call is in flight, no effect is held and every message sent was
             /// handled (`settled`).
             pub fn quiet(sim: *const Simulator) bool {
@@ -1942,104 +1756,25 @@ pub fn Simulation(comptime M: type) type {
                 return sim.held.items.len == 0 and !rt.hasCalls() and rt.draining.count() == 0 and sim.settled();
             }
 
-            /// True when every message sent was handled: always in a simulator, which hands each
-            /// to the runtime as it sends it. In a hosted session, none of the session's waits in
-            /// the host's mailbox, such as a notification of a change from outside or the time a
-            /// run posts, which the world gave before the core gets it.
+            /// True when every message sent was handled: in a session, none of the session's
+            /// waits in the host's mailbox, such as a notification of a change from outside or
+            /// the time a run posts, which the world gave before the core gets it; in its replay,
+            /// none waited where the invariants are checked now.
             pub fn settled(sim: *const Simulator) bool {
                 if (sim.session) |s| return s.own.items.len == 0;
                 return !sim.waits;
             }
 
-            fn runInner(sim: *Simulator, steps: usize) Err!void {
-                _ = try sim.runStep(sim.firstStep());
-                try sim.randomMessages(steps);
-                try sim.settle();
-            }
-
-            /// A round of an exploration: replays `prefix`, or starts the
-            /// session if there is none, sends up to `messages` random
-            /// messages and lets every request finish. Every step of the
-            /// prefix applies, and its last message does again what `mark`
-            /// says it did first.
-            fn round(
-                sim: *Simulator,
-                prefix: ?[]const Recorded,
-                mark: ?Explorer.Mark,
-                messages: usize,
-            ) Error!?Violation {
-                sim.listen();
-                sim.roundInner(prefix, mark, messages) catch |e| switch (e) {
-                    error.Violation => return sim.takeViolation(),
-                    else => |other| return other,
-                };
-                return null;
-            }
-
-            fn roundInner(sim: *Simulator, prefix: ?[]const Recorded, mark: ?Explorer.Mark, messages: usize) Err!void {
-                const differ = "two runs of the same seed differ at message {d}: ";
-                const steps = prefix orelse {
-                    _ = try sim.runStep(sim.firstStep());
-                    return sim.continueRound(messages);
-                };
-                for (steps, 1..) |recorded, n| {
-                    sim.between();
-                    if (sim.finished) return sim.violate(differ ++ "the session finished before it", .{n});
-                    _ = sim.scratch.reset(.retain_capacity);
-                    sim.replaying = recorded.defers;
-                    if (!try sim.runStep(recorded.step))
-                        return sim.violate(differ ++ "its step did not apply when replayed", .{n});
-                }
-                sim.replaying = null;
-                if (mark) |k| if (sim.explorer.?.firstOf(k) != steps.len) {
-                    return switch (k.why) {
-                        .reached => sim.violate(
-                            differ ++ "replayed, it did not reach {f}",
-                            .{ steps.len, points[k.point] },
-                        ),
-                        .available => sim.violate(
-                            differ ++ "replayed, it did not make {f} available",
-                            .{ steps.len, points[k.point] },
-                        ),
-                        .anywhere => sim.violate(
-                            differ ++ "replayed, it did not make the action of {f} available",
-                            .{ steps.len, points[k.point] },
-                        ),
-                        .value => sim.violate(
-                            differ ++ "replayed, it did not end with the values of {s} it first ended with",
-                            .{ steps.len, inputName(k.point) },
-                        ),
-                    };
-                };
-                return sim.continueRound(messages);
-            }
-
-            fn continueRound(sim: *Simulator, messages: usize) Err!void {
-                try sim.randomMessages(messages);
-                try sim.settle();
-            }
-
-            /// The start of a session that replays none, with a seed for the world.
-            fn firstStep(sim: *Simulator) Step {
-                return .{ .start = sim.random().int(u64) };
-            }
-
-            /// No message runs: what happens now is not counted as a point.
-            fn between(sim: *Simulator) void {
-                if (sim.explorer) |ex| ex.now = 0;
-            }
-
-            /// Does the session prefer what was never done: a round of an exploration on one
-            /// thread, or a session through a host whose turn holds what its round knew?
+            /// Does the session prefer what was never done: a session whose turn holds what its
+            /// round knew?
             fn exploring(sim: *const Simulator) bool {
-                return sim.known != null or (sim.explorer != null and !sim.hosted);
+                return sim.known != null;
             }
 
-            /// In an exploration, was the point at `i` of `points` reached: on one thread by this
-            /// round or an earlier one, through a host by the session or as its turn's round
-            /// began (`known`). A point the maker names counts as reached.
+            /// In an exploration, was the point at `i` of `points` reached: by the session or as
+            /// its turn's round began (`known`). A point the maker names counts as reached.
             fn reachedAt(sim: *const Simulator, i: usize) bool {
-                const known = sim.known orelse return sim.explorer.?.reachedAt(i);
+                const known = sim.known.?;
                 return known.points.isSet(i) or sim.reached.at[i] or (sim.never.len != 0 and sim.never[i]);
             }
 
@@ -2051,7 +1786,7 @@ pub fn Simulation(comptime M: type) type {
             /// In an exploration, did `effect` end with the error `name`, as `reachedAt` counts?
             fn tried(sim: *const Simulator, effect: M.Effect, name: M.Error) bool {
                 const i = Explorer.tryIndex(effect, name);
-                const known = sim.known orelse return sim.explorer.?.tried[i];
+                const known = sim.known.?;
                 return known.tried.isSet(i) or sim.tried_here.isSet(i);
             }
 
@@ -2164,7 +1899,7 @@ pub fn Simulation(comptime M: type) type {
             /// Counts `p` as reached by the message that runs, in an exploration, and notes it
             /// where the maker names it as one no round can reach.
             fn reach(sim: *Simulator, p: Point) void {
-                if (sim.hosted) sim.reached.put(p);
+                sim.reached.put(p);
                 if (sim.never.len != 0 and sim.reached_named == null) if (pointIndex(p)) |i| if (sim.never[i]) {
                     sim.reached_named = p;
                 };
@@ -2213,18 +1948,8 @@ pub fn Simulation(comptime M: type) type {
                     .failure => |e| {
                         sim.reach(.{ .failed = effect });
                         if (sim.explorer) |ex| ex.tried[Explorer.tryIndex(effect, e.name)] = true;
-                        if (sim.hosted) sim.tried_here.set(Explorer.tryIndex(effect, e.name));
+                        sim.tried_here.set(Explorer.tryIndex(effect, e.name));
                     },
-                }
-            }
-
-            /// Sends up to `steps` random messages.
-            fn randomMessages(sim: *Simulator, steps: usize) Err!void {
-                for (0..steps) |_| {
-                    sim.between();
-                    if (sim.finished) break;
-                    _ = sim.scratch.reset(.retain_capacity);
-                    _ = try sim.pickOne();
                 }
             }
 
@@ -2243,7 +1968,6 @@ pub fn Simulation(comptime M: type) type {
             /// keeps has one, it chooses as a session that keeps every feature does. False if no
             /// kind has one.
             fn pickOne(sim: *Simulator) Err!bool {
-                sim.chose = true;
                 if (try sim.pickKept()) return true;
                 if (sim.features.full) return false;
                 sim.relaxed = true;
@@ -2267,40 +1991,6 @@ pub fn Simulation(comptime M: type) type {
                 }
             }
 
-            fn replayInner(sim: *Simulator, steps: []const Recorded) Err!void {
-                for (steps) |recorded| {
-                    if (sim.finished) break;
-                    _ = sim.scratch.reset(.retain_capacity);
-                    sim.replaying = recorded.defers;
-                    _ = try sim.runStep(recorded.step);
-                }
-                sim.replaying = &.{}; // settling defers nothing
-                try sim.settle();
-            }
-
-            /// Lets every effect in flight finish, and with them every call, within a bound of
-            /// effects. Afterwards nothing may be running: a quit has finished, and a closing
-            /// window closed, its calls having stopped.
-            fn settle(sim: *Simulator) Err!void {
-                for (0..1000) |_| {
-                    sim.between();
-                    if (sim.held.items.len == 0 or sim.finished) break;
-                    _ = sim.scratch.reset(.retain_capacity);
-                    _ = try sim.finish(sim.refOf(0));
-                }
-                sim.between();
-                if (sim.finished) return;
-                if (sim.rt.quitting()) return sim.violate("a quit still waits after every executor answered", .{});
-                const shown = try sim.shownNow();
-                if (shown == null or shown.?.running.len != 0) {
-                    const count = if (shown) |s| s.running.len else 0;
-                    return sim.violate("calls still in flight after every executor answered: {d}", .{count});
-                }
-                // A close waits for the calls of its window, which stop: they end, and it closes.
-                for (shown.?.windows) |*w| if (w.closing)
-                    return sim.violate("a close still waits after every executor answered", .{});
-            }
-
             fn random(sim: *Simulator) std.Random {
                 return sim.prng.random();
             }
@@ -2312,9 +2002,9 @@ pub fn Simulation(comptime M: type) type {
             fn weights(sim: *Simulator) Err![@typeInfo(Choice).@"enum".field_names.len]u32 {
                 const held: u32 = @intFromBool(sim.held.items.len != 0);
                 const in_flight: u32 = @intFromBool((try sim.flying()).len != 0);
-                // In a hosted session the executors finish their effects, and a host takes no
-                // progress of an executor's effect from the shell, nor its outcome: the session
-                // answers those it plays the shell for.
+                // The executors finish their effects, and a host takes no progress of an
+                // executor's effect from the shell, nor its outcome: the session answers those it
+                // plays the shell for.
                 const answered: u32 = @intFromBool(sim.answersAny());
                 const reports: u32 = @intFromBool((try sim.flyingAnswered()).len != 0);
                 // In an exploration, what was never done comes first: an edit where an action
@@ -2326,8 +2016,7 @@ pub fn Simulation(comptime M: type) type {
                 sim.prunePassed();
                 // Through a host a report can be late only while the call waits at an effect the
                 // session holds as the shell: as likely as that the session finishes that one.
-                const late_now: u32 = if (sim.hosted) 6 else 1;
-                const passed: u32 = if (sim.lateNow() != null) late_now else 0;
+                const passed: u32 = if (sim.lateNow() != null) 6 else 0;
                 const unreported: u32 = @intFromBool(sim.passedUnreported() != null);
                 var out: [@typeInfo(Choice).@"enum".field_names.len]u32 = undefined;
                 for (&out, 0..) |*w, i| {
@@ -2367,7 +2056,6 @@ pub fn Simulation(comptime M: type) type {
                     .edit => return sim.pickEdit(),
                     .misuse => return sim.pickMisuse(),
                     .finish => {
-                        if (!sim.hosted) return sim.finish(sim.refOf(r.uintLessThan(usize, sim.held.items.len)));
                         var shells: std.ArrayList(usize) = .empty;
                         for (sim.held.items, 0..) |h, i| if (h.shell) try shells.append(sim.scratch.allocator(), i);
                         if (shells.items.len == 0) return false;
@@ -2405,14 +2093,14 @@ pub fn Simulation(comptime M: type) type {
                         if (comptime !has_effects) return false;
                         sim.prunePassed();
                         if (sim.passed.items.len == 0) return false;
-                        const index = if (sim.hosted) sim.passedUnreported() orelse at: {
+                        const index = sim.passedUnreported() orelse at: {
                             var now: std.ArrayList(usize) = .empty;
                             for (sim.passed.items, 0..) |p, i| {
                                 if (sim.lateFits(p)) try now.append(sim.scratch.allocator(), i);
                             }
                             if (now.items.len == 0) return false;
                             break :at sim.choose(usize, now.items);
-                        } else sim.passedUnreported() orelse r.uintLessThan(usize, sim.passed.items.len);
+                        };
                         const late = sim.choose(Late, std.enums.values(Late));
                         return sim.lateReport(sim.passedRef(index), late, r.int(u64));
                     },
@@ -2457,15 +2145,10 @@ pub fn Simulation(comptime M: type) type {
                 return null;
             }
 
-            /// Does the simulator answer the held effect `h` itself, with its result, its
-            /// progress and what is late for it? It plays the executor of every effect on one
-            /// thread, and the shell for those of a session through a host that are the shell's.
-            fn answers(sim: *const Simulator, h: *const Held) bool {
-                return !sim.hosted or h.shell;
-            }
-
+            /// Does the session answer a held effect itself, as the shell, with its result, its
+            /// progress and what is late for it?
             fn answersAny(sim: *const Simulator) bool {
-                for (sim.held.items) |h| if (sim.answers(h)) return true;
+                for (sim.held.items) |h| if (h.shell) return true;
                 return false;
             }
 
@@ -2473,7 +2156,6 @@ pub fn Simulation(comptime M: type) type {
             /// in flight (`flying`).
             fn flyingAnswered(sim: *Simulator) Allocator.Error![]const usize {
                 const flies = try sim.flying();
-                if (!sim.hosted) return flies;
                 var out: std.ArrayList(usize) = .empty;
                 for (flies) |i| if (sim.held.items[i].shell) try out.append(sim.scratch.allocator(), i);
                 return out.items;
@@ -2565,11 +2247,6 @@ pub fn Simulation(comptime M: type) type {
                 return sim.rt.request(id) != null;
             }
 
-            fn isHeld(sim: *const Simulator, id: u64) bool {
-                for (sim.held.items) |h| if (h.request.call.id == id) return true;
-                return false;
-            }
-
             /// How a step names the request at `index` in `held`.
             fn refOf(sim: *const Simulator, index: usize) Ref {
                 if (comptime !has_operations) unreachable;
@@ -2591,112 +2268,7 @@ pub fn Simulation(comptime M: type) type {
                 return null;
             }
 
-            /// A step is about to run: keep it, and collect its deferral decisions.
-            fn begin(sim: *Simulator, step: Step) Allocator.Error!void {
-                const a = sim.record.allocator();
-                sim.defers = .empty;
-                try sim.steps.append(a, .{ .step = typed.clone(a, step) });
-                // A session through a host counts its places itself (`Session.counted`).
-                if (sim.explorer) |ex| if (!sim.hosted) {
-                    ex.now = @intCast(sim.steps.items.len);
-                };
-            }
-
-            /// Whether the effect that was just handed out stays in flight.
-            /// In an exploration, an effect to fail stays, so it can be failed, and so does one
-            /// asked for after a step no report was late for yet, so that one can be.
-            fn keepsInFlight(sim: *Simulator, request: *const Request) Allocator.Error!bool {
-                const held = if (sim.replaying) |recorded| blk: {
-                    if (recorded.len == 0) break :blk false;
-                    sim.replaying = recorded[1..];
-                    break :blk recorded[0];
-                } else if ((sim.keepsKind(.fail) and sim.unfailed(request)) or
-                    (sim.keepsKind(.late) and sim.lateFor(request.call.id)))
-                    true
-                else
-                    sim.features.hold and sim.random().float(f64) < sim.options.keepsInFlightchance;
-                try sim.defers.append(sim.record.allocator(), held);
-                sim.steps.items[sim.steps.items.len - 1].defers = sim.defers.items;
-                return held;
-            }
-
             // ---- the host ----
-
-            /// Runs the effects the calls ask for until they ask for no
-            /// more: each stays in flight or is answered at once, and an
-            /// answered one may lead to the next step. Returns the
-            /// runtime's last event.
-            fn drive(sim: *Simulator, first: Event) Err!Event {
-                if (comptime !has_operations) return first;
-                var ev = first;
-                while (true) {
-                    // Resolving a request invalidates the list, so the requests are held first.
-                    var started: std.ArrayList(*Held) = .empty;
-                    errdefer for (started.items) |h| sim.freeHeld(h);
-                    for (sim.rt.takeStarted()) |r| {
-                        sim.reach(.{ .asked = r.waitsFor().? });
-                        const h = try sim.hold(r);
-                        started.append(sim.scratch.allocator(), h) catch |e| {
-                            sim.freeHeld(h);
-                            return e;
-                        };
-                    }
-                    if (started.items.len == 0) return ev;
-                    while (started.items.len != 0) {
-                        if (try sim.runRequest(started.orderedRemove(0))) |out| ev = out;
-                    }
-                }
-            }
-
-            /// Runs one effect: it stays in flight, or the executor answers
-            /// at once. Returns the runtime's event, or null if the effect
-            /// is held. Takes `h`.
-            fn runRequest(sim: *Simulator, h: *Held) Err!?Event {
-                const held = sim.keepsInFlight(h.request) catch |e| {
-                    sim.freeHeld(h);
-                    return e;
-                };
-                if (held) {
-                    sim.held.append(sim.gpa, h) catch |e| {
-                        sim.freeHeld(h);
-                        return e;
-                    };
-                    return null;
-                }
-                defer sim.freeHeld(h);
-                const outcome = try sim.execute(h);
-                sim.effectEnded(h.request.waitsFor().?, outcome);
-                return try sim.resolve(h, outcome);
-            }
-
-            /// Resolves the step the held effect `h` is with `outcome`, and keeps it as
-            /// passed if the call goes on.
-            fn resolve(sim: *Simulator, h: *const Held, outcome: Outcome) Allocator.Error!Event {
-                var heard: Heard = .{ .outer = sim.rt.probe };
-                sim.rt.probe = .{ .ptr = &heard, .took = Heard.took };
-                const ev = sim.rt.resolve(h.request.call.id, h.request.step, outcome);
-                sim.rt.probe = heard.outer;
-                if (ev != .rejected) try sim.pass(h.request, outcome);
-                const cancelled = outcome == .failure and outcome.failure.name == .Cancelled;
-                sim.mayEnd(h.request.call.id, cancelled);
-                sim.endedMarked(ev, &heard.once_more);
-                return ev;
-            }
-
-            /// What the runtime's probe is told while the simulator resolves a call: the tasks a
-            /// call of which began in place of a marked one. It tells the probe set before it too.
-            const Heard = struct {
-                outer: ?Rt.Probe,
-                once_more: [tables.tasks.len]bool = @splat(false),
-
-                fn took(ptr: *anyopaque, way: Rt.Way) void {
-                    const heard: *Heard = @ptrCast(@alignCast(ptr));
-                    if (comptime has_any_tasks) if (way == .once_more) {
-                        heard.once_more[@backingInt(way.once_more)] = true;
-                    };
-                    if (heard.outer) |p| p.took(p.ptr, way);
-                }
-            };
 
             /// A message that may end the call `id` was sent: a report of its effect, which ends
             /// it `cancelled` or not, or a cancel, which ends it cancelled where its step waits
@@ -2762,34 +2334,6 @@ pub fn Simulation(comptime M: type) type {
                 return null;
             }
 
-            fn execute(sim: *Simulator, h: *Held) Err!Outcome {
-                try sim.handCalls();
-                const a = h.arena.allocator();
-                const told = sim.toldToStop(h.request);
-                return sim.world.vtable.execute(a, sim.world.ptr, h.request, told) catch |e| {
-                    if (e == error.OutOfMemory) return error.OutOfMemory;
-                    return .{ .failure = .{ .name = .Internal, .cause = try a.print("{t}", .{e}) } };
-                };
-            }
-
-            /// Was the executor of the effect `request` waits for told to stop by now, as a host
-            /// tells a job: it came marked, its call stops or is cancelling, or a newer call
-            /// replaced it.
-            fn toldToStop(sim: *const Simulator, request: *const Request) bool {
-                const id = request.call.id;
-                return request.stopping or sim.rt.isStopping(id) or sim.rt.isCancelling(id) or !sim.inFlight(id);
-            }
-
-            /// Hands the world the calls the runtime holds now, before a hook that may change
-            /// it: `execute`, `disturb`, `post` and `left`. A hosted session hands them as each
-            /// message ends instead.
-            fn handCalls(sim: *Simulator) Err!void {
-                if (sim.hosted or !sim.world.takes_calls) return;
-                const world = sim.world;
-                world.vtable.calls(world.ptr, sim.rt.calls(sim.scratch.allocator())) catch |e|
-                    return sim.hookFailed("calls", e);
-            }
-
             /// Copies `r`, which the runtime frees when the request ends.
             fn hold(sim: *Simulator, r: *const Request) Allocator.Error!*Held {
                 if (comptime !has_operations) unreachable;
@@ -2823,9 +2367,8 @@ pub fn Simulation(comptime M: type) type {
                 const shown = try sim.shownNow() orelse return false;
                 // In an exploration, the actions never sent in their view come first, `quit` among
                 // them, and those that lead to a case of a route no round took, wherever they are
-                // offered. A random session sends no `quit`, but one through a host does, once in
-                // `quit_weight` sends, and ends there. Then a window or the app is chosen, and
-                // actions offered there.
+                // offered. A session sends a `quit` once in `quit_weight` sends, and ends there.
+                // Then a window or the app is chosen, and actions offered there.
                 var fresh: std.ArrayList(Aimed) = .empty;
                 var quits: std.ArrayList(Aimed) = .empty;
                 var places: std.ArrayList(Offered) = .empty;
@@ -2848,7 +2391,7 @@ pub fn Simulation(comptime M: type) type {
 
             /// Sorts the actions `actions` offered in the window `w`, or by the app for null, but
             /// those the session leaves out (`Swarm`): those an exploration wants first into
-            /// `fresh`, those that quit, which a session through a host sends whatever it leaves
+            /// `fresh`, those that quit, which a session sends whatever it leaves
             /// out, into `quits`, and the others as a place of `places`, where there are some.
             fn sortOffered(
                 sim: *Simulator,
@@ -2862,16 +2405,16 @@ pub fn Simulation(comptime M: type) type {
                 const view: ?M.View = if (w) |open| if (open.top()) |top| top.view else null else null;
                 var others: std.ArrayList(M.Action) = .empty;
                 for (actions) |action| {
-                    // A session through a host draws its quit apart from the features.
-                    const quits_hosted = sim.hosted and defOf(w, action).?.do == .quit;
-                    if (!quits_hosted and !sim.keepsAction(action)) continue;
+                    // A session draws its quit apart from the features.
+                    const quit = defOf(w, action).?.do == .quit;
+                    if (!quit and !sim.keepsAction(action)) continue;
                     if (sim.exploring()) if (view) |v| if (sim.wants(v, action)) {
                         try fresh.append(a, .{ .window = w, .action = action });
                         continue;
                     };
-                    if (defOf(w, action).?.do != .quit) {
+                    if (!quit) {
                         try others.append(a, action);
-                    } else if (sim.hosted) try quits.append(a, .{ .window = w, .action = action });
+                    } else try quits.append(a, .{ .window = w, .action = action });
                 }
                 if (others.items.len != 0) try places.append(a, .{ .window = w, .actions = others.items });
             }
@@ -3029,31 +2572,7 @@ pub fn Simulation(comptime M: type) type {
                 return sim.fail(sim.refOf(index), sim.choose(M.Error, names.items), sim.leftSeed());
             }
 
-            // ---- running steps (each returns false if it doesn't apply now) ----
-
-            fn runStep(sim: *Simulator, step: Step) Err!bool {
-                return switch (step) {
-                    .start => |seed| sim.start(seed),
-                    .send => |s| sim.send(s.window, s.action, s.payload),
-                    .edit => |e| if (has_forms) sim.edit(e.window, e.fields) else false,
-                    .misuse => |s| sim.misuse(s.window, s.kind, s.action, s.payload),
-                    .finish => |ref| sim.finish(ref),
-                    .fail => |s| if (has_operations) sim.fail(s.ref, s.error_name, s.seed) else false,
-                    .progress => |s| if (has_operations) sim.progress(s.ref, s.seed) else false,
-                    .cancel => |s| if (has_operations) sim.cancel(s.ref, s.seed) else false,
-                    .task => |t| if (has_tasks) sim.task(t.window, t.task) else false,
-                    .change => |seed| sim.change(seed),
-                    .post => |p| if (has_sources) sim.post(p.source, p.k, p.seed) else false,
-                    .late => |s| if (has_operations) sim.lateReport(s.ref, s.late, s.seed) else false,
-                };
-            }
-
-            fn start(sim: *Simulator, seed: u64) Err!bool {
-                sim.world.vtable.begin(sim.world.ptr, seed) catch |e| return sim.hookFailed("begin", e);
-                try sim.begin(.{ .start = seed });
-                try sim.did("start", try sim.drive(sim.rt.start()), true);
-                return true;
-            }
+            // ---- sending messages (each returns false if it doesn't apply now) ----
 
             /// Sends `action` with `payload` to the window `at`, or to the app for null, where it
             /// is offered there.
@@ -3062,7 +2581,6 @@ pub fn Simulation(comptime M: type) type {
                 const shown = try sim.shownNow() orelse return false;
                 const w: ?*const OpenWindow = if (at) |x| windowAt(shown, x) orelse return false else null;
                 if (!contains(if (w) |open| open.actions else shown.app_actions, action)) return false;
-                try sim.begin(.{ .send = .{ .window = at, .action = action, .payload = payload } });
                 const text = switch (payload) {
                     inline else => |case| try show(a, case),
                 };
@@ -3071,28 +2589,17 @@ pub fn Simulation(comptime M: type) type {
                 // An action of the app's is checked against no revision.
                 const id: ?u64 = if (w) |open| open.id else null;
                 const revision: ?u64 = if (w) |open| open.revision else null;
-                if (sim.session) |s| {
-                    const input: Rt.Input = .{ .send = .{
-                        .window = id,
-                        .action = action,
-                        .payload = payload,
-                        .revision = revision,
-                    } };
-                    return s.queue(input, .{
-                        .expect = .taken,
-                        .says = try a.print("{t} was available in {s} but rejected", .{ action, where }),
-                        .what = what,
-                    });
-                }
-                const ev = try sim.drive(sim.rt.sendAny(id, action, payload, revision));
-                const reason = try whyRejected(a, ev);
-                if (reason == null) if (w) |open| if (open.top()) |top| {
-                    sim.reach(.{ .action = .{ .view = top.view, .action = action } });
-                };
-                try sim.did(what, ev, true);
-                if (reason) |why|
-                    return sim.violate("{t} was available in {s} but rejected: {s}", .{ action, where, why });
-                return true;
+                const input: Rt.Input = .{ .send = .{
+                    .window = id,
+                    .action = action,
+                    .payload = payload,
+                    .revision = revision,
+                } };
+                return sim.session.?.queue(input, .{
+                    .expect = .taken,
+                    .says = try a.print("{t} was available in {s} but rejected", .{ action, where }),
+                    .what = what,
+                });
             }
 
             /// Edits the form of an open view of the window `at`, whose close doesn't wait.
@@ -3107,30 +2614,16 @@ pub fn Simulation(comptime M: type) type {
                 } else false;
                 if (!open or w.closing) return false;
                 const quitting = sim.rt.quitting();
-                try sim.begin(.{ .edit = .{ .window = at, .fields = fields } });
                 const text = switch (fields) {
                     inline else => |x| try show(a, x),
                 };
                 const what = try a.print("edit {t} {s}{s}", .{ form, text, try whereTo(a, w) });
-                if (sim.session) |s| {
-                    return s.queue(.{ .edit = .{ .window = w.id, .fields = fields, .revision = w.revision } }, .{
-                        .expect = if (quitting) .busy else .taken,
-                        .says = try a.print("an edit of the open form {t} was rejected", .{form}),
-                        .what = what,
-                    });
-                }
-                const ev = sim.rt.edit(w.id, fields, w.revision);
-                const reason = try whyRejected(a, ev);
-                if (quitting) return sim.refusedWhileQuitting(what, ev, shown);
-                if (sim.explorer != null and sim.replaying == null and ev == .shown) if (ev.shown.window(w.id)) |after| {
-                    if (after.form) |f| if (after.top()) |top| {
-                        const count = &sim.invalid_edits[@backingInt(top.view)];
-                        if (f.form() == form and !f.valid) count.* +|= 1;
-                    };
-                };
-                try sim.did(what, ev, true);
-                if (reason) |why| return sim.violate("an edit of the open form {t} was rejected: {s}", .{ form, why });
-                return true;
+                const input: Rt.Input = .{ .edit = .{ .window = w.id, .fields = fields, .revision = w.revision } };
+                return sim.session.?.queue(input, .{
+                    .expect = if (quitting) .busy else .taken,
+                    .says = try a.print("an edit of the open form {t} was rejected", .{form}),
+                    .what = what,
+                });
             }
 
             fn misuse(sim: *Simulator, at: WindowAt, kind: Misuse, action: M.Action, payload: M.Payload) Err!bool {
@@ -3141,9 +2634,8 @@ pub fn Simulation(comptime M: type) type {
                 const info = findAccepted(view, action) orelse return false;
                 if (contains(w.actions, action) == (kind == .unavailable)) return false;
                 if (kind == .stale and info.app) return false;
-                try sim.begin(.{ .misuse = .{ .window = at, .kind = kind, .action = action, .payload = payload } });
                 const revision = w.revision - @intFromBool(kind == .stale);
-                if (sim.session) |s| return s.queue(.{ .send = .{
+                return sim.session.?.queue(.{ .send = .{
                     .window = w.id,
                     .action = action,
                     .payload = payload,
@@ -3157,64 +2649,18 @@ pub fn Simulation(comptime M: type) type {
                     .what = try a.print("misuse ({t})", .{kind}),
                     .submits = info.def.valid_form,
                 });
-                const ev = try sim.drive(sim.rt.sendAny(w.id, action, payload, revision));
-                if (kind == .unavailable and ev == .shown) {
-                    // A submit whose form is not valid, which nothing else keeps out, is the form's to
-                    // refuse: the top view is shown again, its form counts the submit, and nothing runs.
-                    // What the event says is read before `did` shows the view again.
-                    const now = ev.shown.window(w.id);
-                    const same_view = if (now) |open| open.revision == w.revision else false;
-                    const after = if (now) |open| open.form else null;
-                    try sim.did("misuse (unavailable): refused by its form", ev, true);
-                    const before = w.form orelse
-                        return sim.violate("{t} has no form to refuse a submit", .{action});
-                    if (!info.def.valid_form or before.valid)
-                        return sim.violate("{t}, not available, was not rejected", .{action});
-                    const counted = if (after) |f|
-                        f.form() == before.form() and f.refused == before.refused + 1
-                    else
-                        false;
-                    if (!same_view or !counted or sim.rt.waiting(w.id) != null)
-                        return sim.violate("a submit the form refused did more than count it: {t}", .{action});
-                    return true;
-                }
-                const was_rejected = ev == .rejected and ev.rejected.reason == switch (kind) {
-                    .stale => RejectedReason.stale,
-                    .payload => .wrong_payload,
-                    .unavailable => ev.rejected.reason, // busy or not available
-                };
-                try sim.did(try a.print("misuse ({t})", .{kind}), ev, false);
-                if (!was_rejected) return sim.violate("a {t} message was not rejected as one", .{kind});
-                const after = try sim.shownNow();
-                if (after == null or !typed.eql(after.?.*, shown.*))
-                    return sim.violate("a rejected {t} message changed what is shown", .{kind});
-                try sim.check(after);
-                return true;
             }
 
+            /// The shell runs the held effect at `ref` and reports its outcome.
             fn finish(sim: *Simulator, ref: Ref) Err!bool {
                 if (comptime !has_operations) return false;
-                const a = sim.scratch.allocator();
                 const index = sim.heldIndex(ref) orelse return false;
-                if (!sim.answers(sim.held.items[index])) return false;
-                try sim.begin(.{ .finish = ref });
+                if (!sim.held.items[index].shell) return false;
                 const h = sim.held.orderedRemove(index);
                 defer sim.freeHeld(h);
-                // In a hosted session it is the shell that runs the effect and reports its outcome.
-                if (sim.session) |s| {
-                    const key: Key = .{ .id = h.request.call.id, .step = h.request.step };
-                    try s.runAsShell(h.request, s.stopped.contains(key));
-                    return true;
-                }
-                const outcome = try sim.execute(h);
-                const call = &h.request.call;
-                const effect = h.request.waitsFor().?;
-                sim.effectEnded(effect, outcome);
-                const what = switch (outcome) {
-                    .result => try a.print("finish {t} {t} #{d}", .{ call.op, effect, call.id }),
-                    .failure => |e| try a.print("finish {t} {t} #{d} with {t}", .{ call.op, effect, call.id, e.name }),
-                };
-                try sim.did(what, try sim.drive(try sim.resolve(h, outcome)), true);
+                const s = sim.session.?;
+                const key: Key = .{ .id = h.request.call.id, .step = h.request.step };
+                try s.runAsShell(h.request, s.stopped.contains(key));
                 return true;
             }
 
@@ -3227,34 +2673,30 @@ pub fn Simulation(comptime M: type) type {
                 const failed = world.vtable.fail(held.arena.allocator(), world.ptr, held.request, error_name) catch |e|
                     return sim.hookFailed("fail", e);
                 const err = failed orelse return false;
-                try sim.begin(.{ .fail = .{ .ref = ref, .error_name = error_name, .seed = seed } });
                 const h = sim.held.orderedRemove(index);
                 defer sim.freeHeld(h);
                 try sim.askLeft(h, err, seed);
                 const call = &h.request.call;
                 const effect = h.request.waitsFor().?;
-                if (sim.hosted) sim.reach(.{ .asked = effect });
+                sim.reach(.{ .asked = effect });
                 sim.effectEnded(effect, .{ .failure = err });
                 const what = try a.print("fail {t} {t} #{d} with {t}", .{ call.op, effect, call.id, err.name });
-                // In a hosted session its executor returns the failure in place of running it,
-                // or the session reports it as the shell.
-                if (sim.session) |s| {
-                    const decided: HistoryEntry = .{ .fail = .{
-                        .id = call.id,
-                        .step = h.request.step,
-                        .@"error" = error_name,
-                        .seed = seed,
-                    } };
-                    if (h.shell) {
-                        try s.record(decided);
-                        try s.report(h.request, .{ .failure = err }, what);
-                        return true;
-                    }
-                    try s.decide(h.request, err, decided);
-                    try s.logLine(what);
+                // Its executor returns the failure in place of running it, or the session reports
+                // it as the shell.
+                const s = sim.session.?;
+                const decided: HistoryEntry = .{ .fail = .{
+                    .id = call.id,
+                    .step = h.request.step,
+                    .@"error" = error_name,
+                    .seed = seed,
+                } };
+                if (h.shell) {
+                    try s.record(decided);
+                    try s.report(h.request, .{ .failure = err }, what);
                     return true;
                 }
-                try sim.did(what, try sim.drive(try sim.resolve(h, .{ .failure = err })), true);
+                try s.decide(h.request, err, decided);
+                try s.logLine(what);
                 return true;
             }
 
@@ -3281,15 +2723,10 @@ pub fn Simulation(comptime M: type) type {
                         break :blk @unionInit(M.Progress, @tagName(effect), made);
                     },
                 };
-                try sim.begin(.{ .progress = .{ .ref = ref, .seed = seed } });
                 const what = try a.print("progress #{d}", .{call.id});
-                // In a hosted session the shell reports the progress of its effect.
-                if (sim.session) |s| {
-                    const input: Rt.Input = .{ .progress = .{ .id = call.id, .step = held.step, .data = data } };
-                    return s.queue(input, .{ .expect = .any, .what = what });
-                }
-                try sim.did(what, sim.rt.progress(call.id, held.step, data), true);
-                return true;
+                // The shell reports the progress of its effect.
+                const input: Rt.Input = .{ .progress = .{ .id = call.id, .step = held.step, .data = data } };
+                return sim.session.?.queue(input, .{ .expect = .any, .what = what });
             }
 
             /// Reports for a step its call has left, the passed step `ref`, as `late` says:
@@ -3315,34 +2752,17 @@ pub fn Simulation(comptime M: type) type {
                         break :blk @unionInit(M.Progress, @tagName(effect), made);
                     },
                 };
-                try sim.begin(.{ .late = .{ .ref = ref, .late = late, .seed = seed } });
                 const failure: Outcome = .{ .failure = .{ .name = .Internal, .cause = "simulated late" } };
                 const what = try a.print("late {t} of {t} {t} #{d} step {d}", .{ late, p.op, p.effect, p.id, p.step });
-                // In a hosted session the shell reports it, and the host hands the shell no event
-                // of a report refused as stale: the session holds it, and counts its point, where
-                // the runtime tells its recorder what the message led to (`ledHosted`).
-                if (sim.session) |s| {
-                    const input: Rt.Input = switch (late) {
-                        .outcome => .{ .resolve = .{ .id = p.id, .step = p.step, .outcome = p.outcome } },
-                        .failure => .{ .resolve = .{ .id = p.id, .step = p.step, .outcome = failure } },
-                        .progress => .{ .progress = .{ .id = p.id, .step = p.step, .data = data.? } },
-                    };
-                    return s.queue(input, .{ .expect = .any, .what = what });
-                }
-                const ev = try sim.drive(switch (late) {
-                    .outcome => sim.rt.resolve(p.id, p.step, p.outcome),
-                    .failure => sim.rt.resolve(p.id, p.step, failure),
-                    .progress => sim.rt.progress(p.id, p.step, data.?),
-                });
-                const refused = ev == .rejected and ev.rejected.reason == .stale;
-                try sim.did(what, ev, false);
-                if (!refused) return sim.violate("a report for a step its call had left was not refused as stale", .{});
-                const after = try sim.shownNow();
-                if (after == null or !typed.eql(after.?.*, shown.*))
-                    return sim.violate("a report for a step its call had left changed what is shown", .{});
-                sim.reach(.{ .stale = p.effect });
-                try sim.check(after);
-                return true;
+                // The shell reports it, and the host hands the shell no event of a report refused
+                // as stale: the session holds it, and counts its point, where the runtime tells
+                // its recorder what the message led to (`ledHosted`).
+                const input: Rt.Input = switch (late) {
+                    .outcome => .{ .resolve = .{ .id = p.id, .step = p.step, .outcome = p.outcome } },
+                    .failure => .{ .resolve = .{ .id = p.id, .step = p.step, .outcome = failure } },
+                    .progress => .{ .progress = .{ .id = p.id, .step = p.step, .data = data.? } },
+                };
+                return sim.session.?.queue(input, .{ .expect = .any, .what = what });
             }
 
             /// The executor gives a held effect up at once: it ends with
@@ -3353,59 +2773,41 @@ pub fn Simulation(comptime M: type) type {
                 const index = sim.heldIndex(ref) orelse return false;
                 const id = sim.held.items[index].request.call.id;
                 if (!sim.inFlight(id) or !sim.held.items[index].request.cancellable) return false;
-                try sim.begin(.{ .cancel = .{ .ref = ref, .seed = seed } });
                 // While a quit waits, or a close of the call's window, the executors of the calls
                 // it waits for were told to stop, and the runtime takes no cancel of one: the
                 // executor of a call that can be cancelled gives up at once.
                 const quitting = sim.rt.quitting() or sim.rt.isClosing(id);
-                // In a hosted session the executor gives up in place of running the effect, and
-                // the cancel goes to the host.
-                if (sim.session) |s| {
-                    const h = sim.held.orderedRemove(index);
-                    defer sim.freeHeld(h);
-                    const cause = try a.print("{t} was cancelled", .{h.request.call.op});
-                    const failure: OpError = .{ .name = .Cancelled, .cause = cause };
-                    try sim.askLeft(h, failure, seed);
-                    sim.reach(.{ .asked = h.request.waitsFor().? });
-                    sim.effectEnded(h.request.waitsFor().?, .{ .failure = failure });
-                    const step = h.request.step;
-                    const gave_up: HistoryEntry = .{ .cancel = .{ .id = id, .step = step, .seed = seed } };
-                    const what = try a.print("cancel #{d}", .{id});
-                    const asks: Sent = .{
-                        .expect = .taken,
-                        .says = "cancelling a cancellable request in flight was rejected",
-                        .what = what,
-                    };
-                    // The shell is asked to cancel, and reports that its effect gave up.
-                    if (h.shell) {
-                        try s.record(gave_up);
-                        if (!quitting) _ = try s.queue(.{ .cancel = id }, asks);
-                        try s.report(h.request, .{ .failure = failure }, try a.print("give up #{d}", .{id}));
-                        return true;
-                    }
-                    try s.decide(h.request, failure, gave_up);
-                    if (quitting) {
-                        try s.logLine(what);
-                        return true;
-                    }
-                    return s.queue(.{ .cancel = id }, asks);
-                }
-                const marked = if (quitting) sim.rt.refresh() else sim.rt.cancel(id);
-                const reason = try whyRejected(a, marked);
-                const ev = if (marked != .shown) marked else blk: {
-                    const h = sim.held.orderedRemove(index);
-                    defer sim.freeHeld(h);
-                    const cause = try a.print("{t} was cancelled", .{h.request.call.op});
-                    const failure: OpError = .{ .name = .Cancelled, .cause = cause };
-                    try sim.askLeft(h, failure, seed);
-                    const cancelled: Outcome = .{ .failure = failure };
-                    sim.effectEnded(h.request.waitsFor().?, cancelled);
-                    break :blk try sim.drive(try sim.resolve(h, cancelled));
+                // The executor gives up in place of running the effect, and the cancel goes to
+                // the host.
+                const s = sim.session.?;
+                const h = sim.held.orderedRemove(index);
+                defer sim.freeHeld(h);
+                const cause = try a.print("{t} was cancelled", .{h.request.call.op});
+                const failure: OpError = .{ .name = .Cancelled, .cause = cause };
+                try sim.askLeft(h, failure, seed);
+                sim.reach(.{ .asked = h.request.waitsFor().? });
+                sim.effectEnded(h.request.waitsFor().?, .{ .failure = failure });
+                const step = h.request.step;
+                const gave_up: HistoryEntry = .{ .cancel = .{ .id = id, .step = step, .seed = seed } };
+                const what = try a.print("cancel #{d}", .{id});
+                const asks: Sent = .{
+                    .expect = .taken,
+                    .says = "cancelling a cancellable request in flight was rejected",
+                    .what = what,
                 };
-                try sim.did(try a.print("cancel #{d}", .{id}), ev, true);
-                if (reason) |why|
-                    return sim.violate("cancelling a cancellable request in flight was rejected: {s}", .{why});
-                return true;
+                // The shell is asked to cancel, and reports that its effect gave up.
+                if (h.shell) {
+                    try s.record(gave_up);
+                    if (!quitting) _ = try s.queue(.{ .cancel = id }, asks);
+                    try s.report(h.request, .{ .failure = failure }, try a.print("give up #{d}", .{id}));
+                    return true;
+                }
+                try s.decide(h.request, failure, gave_up);
+                if (quitting) {
+                    try s.logLine(what);
+                    return true;
+                }
+                return s.queue(.{ .cancel = id }, asks);
             }
 
             /// The world is told what the held effect `h` left, which ends with `failure`, before
@@ -3418,7 +2820,6 @@ pub fn Simulation(comptime M: type) type {
             }
 
             fn askLeft(sim: *Simulator, h: *Held, failure: OpError, seed: u64) Err!void {
-                try sim.handCalls();
                 var prng: std.Random.DefaultPrng = .init(seed);
                 const world = sim.world;
                 world.vtable.left(h.arena.allocator(), world.ptr, h.request, failure, prng.random()) catch |e|
@@ -3453,30 +2854,8 @@ pub fn Simulation(comptime M: type) type {
                     which,
                     try whereTo(sim.scratch.allocator(), w),
                 });
-                if (sim.session) |s| {
-                    try sim.begin(.{ .task = .{ .window = at, .task = which } });
-                    const input: Rt.Input = .{ .start_task = .{ .window = id, .task = which } };
-                    return s.queue(input, .{ .expect = .any, .what = what });
-                }
-                const before = if (sim.rt.quitting()) shown else null;
-                try sim.begin(.{ .task = .{ .window = at, .task = which } });
-                const running = sim.callOfTask(which, id);
-                const ev = try sim.drive(sim.rt.startTask(id, which));
-                if (before) |earlier| return sim.refusedWhileQuitting(what, ev, earlier);
-                if (ev != .rejected) sim.reach(.{ .task = which });
-                try sim.did(what, ev, true);
-                return sim.startedWhileRunning(which, id, running, ev);
-            }
-
-            /// A start of `task` in the window `window`, or in none for null, led to `ev`, while
-            /// the call `running` of it ran there, if one did: a task that runs once more is never
-            /// refused as `already_running`, and a start of it taken marks that call.
-            fn startedWhileRunning(sim: *Simulator, which: M.Task, window: ?u64, running: ?u64, ev: Event) Err!bool {
-                if (!runsOnceMore(which)) return true;
-                if (ev == .rejected and ev.rejected.reason == .already_running)
-                    return sim.violate("{t} runs once more, but a start of it was refused as running", .{which});
-                if (running) |id| if (ev != .rejected and sim.inFlight(id)) try sim.markCall(which, id, window);
-                return true;
+                const input: Rt.Input = .{ .start_task = .{ .window = id, .task = which } };
+                return sim.session.?.queue(input, .{ .expect = .any, .what = what });
             }
 
             /// The call `id` of `which`, in the window `window` or in none, was marked.
@@ -3486,15 +2865,14 @@ pub fn Simulation(comptime M: type) type {
                 try sim.marked.append(sim.gpa, .{ .task = which, .id = id, .window = window });
             }
 
-            /// In a hosted session, or its replay: the message `told` names led to `ev`, and
-            /// `started` are the calls that asked for an effect in it. It reads no runtime. What
-            /// the message reached is counted here, as where the simulator sends it: an action
-            /// taken in a view that offered it, a task started, a notification taken, and a
-            /// report for a step its call had left, refused as stale. A host hands the shell no
-            /// event of such a report, nor of a task that can't start now, so what holds for them
-            /// is held here: a start of a task that runs once more is never refused as
-            /// `already_running` (`startedWhileRunning`), and the runtime takes one outcome of a
-            /// step and no second.
+            /// In a session, or its replay: the message `told` names led to `ev`, and `started`
+            /// are the calls that asked for an effect in it. It reads no runtime. What the
+            /// message reached is counted here: an action taken in a view that offered it, a task
+            /// started, a notification taken, and a report for a step its call had left, refused
+            /// as stale. A host hands the shell no event of such a report, nor of a task that
+            /// can't start now, so what holds for them is held here: a start of a task that runs
+            /// once more is never refused as `already_running`, and the runtime takes one outcome
+            /// of a step and no second.
             fn ledHosted(sim: *Simulator, ev: Event, started: []const *const Request) Err!void {
                 if (comptime has_effects) for (started) |asks| {
                     const effect = asks.waitsFor().?;
@@ -3561,66 +2939,36 @@ pub fn Simulation(comptime M: type) type {
                 sim.endedMarked(ev, &sim.told.once_more);
             }
 
-            /// While a quit waited, a message other than a report of a call was sent: the runtime
-            /// must refuse it as `busy`, and nothing it shows may change.
-            fn refusedWhileQuitting(sim: *Simulator, what: []const u8, ev: Event, before: *const Shown) Err!bool {
-                try sim.did(what, ev, false);
-                if (ev != .rejected or ev.rejected.reason != .busy)
-                    return sim.violate("{s} was taken while a quit waited", .{what});
-                const after = try sim.shownNow();
-                if (after == null or !typed.eql(after.?.*, before.*))
-                    return sim.violate("{s}, refused while a quit waited, changed what is shown", .{what});
-                try sim.check(after);
-                return true;
-            }
-
             /// The world changes from outside, as its `disturb` says: a step if it changed, which
             /// notifies the core if `disturb` says with what. Nothing if it didn't change, or while
             /// the session shows nothing yet (`waitsUnseen`).
             fn change(sim: *Simulator, seed: u64) Err!bool {
                 const a = sim.scratch.allocator();
                 if (waitsUnseen(try sim.shownNow() orelse return false)) return false;
-                try sim.handCalls();
+                const s = sim.session.?;
                 var prng: std.Random.DefaultPrng = .init(seed);
                 const disturbed = sim.world.vtable.disturb(a, sim.world.ptr, prng.random()) catch |e|
                     return sim.hookFailed("disturb", e);
-                if (disturbed != .unchanged) if (sim.session) |s| try s.record(.{ .change = seed });
+                if (disturbed != .unchanged) try s.record(.{ .change = seed });
                 switch (disturbed) {
                     .unchanged => return false,
                     .changed => {
-                        // The core is sent nothing: what it shows is read again, and checked
-                        // against the world that changed behind it.
-                        try sim.begin(.{ .change = seed });
+                        // The core is sent nothing: what it shows is checked against the world
+                        // that changed behind it.
                         sim.reach(.changed);
-                        if (sim.session) |s| {
-                            try s.logLine("change");
-                            try s.checkNow();
-                            return true;
-                        }
-                        try sim.did("change", sim.rt.refresh(), true);
+                        try s.logLine("change");
+                        try s.checkNow();
+                        return true;
                     },
                     .notified => |notification| {
                         const kind = std.meta.activeTag(notification);
-                        if (sim.session) |s| {
-                            try sim.begin(.{ .change = seed });
-                            return s.queue(.{ .notify = notification }, .{
-                                .expect = if (sim.rt.quitting()) .busy else .taken,
-                                .says = try a.print("the notification {t} was rejected", .{kind}),
-                                .what = try a.print("change, notify {t}", .{kind}),
-                            });
-                        }
-                        const before = if (sim.rt.quitting()) try sim.shownNow() else null;
-                        try sim.begin(.{ .change = seed });
-                        const ev = try sim.drive(sim.rt.notify(notification));
-                        if (before) |shown|
-                            return sim.refusedWhileQuitting(try a.print("change, notify {t}", .{kind}), ev, shown);
-                        const reason = try whyRejected(a, ev);
-                        if (reason == null) sim.reach(.{ .notification = kind });
-                        try sim.did(try a.print("change, notify {t}", .{kind}), ev, true);
-                        if (reason) |why| return sim.violate("the notification {t} was rejected: {s}", .{ kind, why });
+                        return s.queue(.{ .notify = notification }, .{
+                            .expect = if (sim.rt.quitting()) .busy else .taken,
+                            .says = try a.print("the notification {t} was rejected", .{kind}),
+                            .what = try a.print("change, notify {t}", .{kind}),
+                        });
                     },
                 }
-                return true;
             }
 
             /// The run at `k` among the runs of `source` that are on posts
@@ -3638,15 +2986,14 @@ pub fn Simulation(comptime M: type) type {
                 const posted: Posted = switch (source) {
                     inline else => |s| intervalOf(s),
                 } orelse blk: {
-                    try sim.handCalls();
                     var prng: std.Random.DefaultPrng = .init(seed);
                     const said = sim.world.vtable.post(a, sim.world.ptr, on, prng.random()) catch |e|
                         return sim.hookFailed("post", e);
-                    if (sim.session) |s| try s.record(.{ .post = .{ .run = on.id, .seed = seed } });
+                    try sim.session.?.record(.{ .post = .{ .run = on.id, .seed = seed } });
                     break :blk said orelse return false;
                 };
-                try sim.begin(.{ .post = .{ .source = source, .k = k, .seed = seed } });
-                if (sim.session) |s| switch (posted) {
+                const s = sim.session.?;
+                switch (posted) {
                     .notification => |notification| {
                         const kind = std.meta.activeTag(notification);
                         return s.queue(.{ .post = .{ .run = on.id, .notification = notification } }, .{
@@ -3666,40 +3013,7 @@ pub fn Simulation(comptime M: type) type {
                         }),
                         .what = try a.print("post {t} #{d} task {t}", .{ source, on.id, started }),
                     }),
-                };
-                switch (posted) {
-                    .notification => |notification| {
-                        const kind = std.meta.activeTag(notification);
-                        const ev = try sim.drive(sim.rt.post(on.id, notification));
-                        const reason = try whyRejected(a, ev);
-                        if (reason == null) sim.reach(.{ .notification = kind });
-                        try sim.did(try a.print("post {t} #{d} {t}", .{ source, on.id, kind }), ev, true);
-                        if (reason) |why|
-                            return sim.violate("{t} posted {t} for a run that is on, but it was rejected: {s}", .{
-                                source,
-                                kind,
-                                why,
-                            });
-                    },
-                    .task => |started| {
-                        // A task of a kind starts in the window of the run, one of the app in none.
-                        const in: ?u64 = if (M.kindOfTask(started) == null) null else on.window;
-                        const running = sim.callOfTask(started, in);
-                        const ev = try sim.drive(sim.rt.postTask(on.id, started));
-                        const refused = ev == .rejected and switch (ev.rejected.reason) {
-                            // A task that can't start now doesn't.
-                            .busy, .not_available, .already_running => false,
-                            else => true,
-                        };
-                        const reason = try whyRejected(a, ev);
-                        if (ev != .rejected) sim.reach(.{ .task = started });
-                        try sim.did(try a.print("post {t} #{d} task {t}", .{ source, on.id, started }), ev, true);
-                        const refusal = "{t} started {t} for a run that is on, but it was rejected: {s}";
-                        if (refused) return sim.violate(refusal, .{ source, started, reason.? });
-                        return sim.startedWhileRunning(started, in, running, ev);
-                    },
                 }
-                return true;
             }
 
             // ---- values from types ----
@@ -3877,88 +3191,20 @@ pub fn Simulation(comptime M: type) type {
 
             // ---- invariants ----
 
-            /// A message was sent and `ev` is what the runtime made of it.
-            fn did(sim: *Simulator, what: []const u8, ev: Event, check_after: bool) Err!void {
-                // The simulator reads the runs that are on from the runtime: what it turned on and off
-                // is taken, as a host takes it, and reaches points through the probe.
-                _ = sim.rt.takeSources();
-                const a = sim.record.allocator();
-                try sim.log.append(a, try a.dupe(u8, what));
-                sim.finished = ev == .finished;
-                var line: std.ArrayList(u8) = .empty;
-                try line.print(a, "{s} -> {t}", .{ what, ev });
-                if (ev == .shown) try sim.remember(ev.shown);
-                if (ev == .shown or ev == .rejected) try line.appendSlice(a, sim.last_views.items);
-                if (ev == .rejected) try line.print(a, ": {t} ({s})", .{ ev.rejected.reason, ev.rejected.detail });
-                try sim.trace.append(a, line.items);
-                if (sim.explorer) |ex| {
-                    // Each window with a view open ends the message with the actions its top view
-                    // offers there.
-                    var end: Explorer.End = .{ .shows = !sim.finished and sim.rt.availableActions(null).len != 0 };
-                    var available: std.ArrayList(u32) = .empty;
-                    if (!sim.finished) for (sim.rt.windows(sim.scratch.allocator())) |ref| {
-                        const top = sim.rt.top(ref.id) orelse continue;
-                        end.shows = true;
-                        const here = try a.dupe(M.Action, sim.rt.availableActions(ref.id));
-                        ex.saw(top.view, here);
-                        var values: [inputs.len]u32 = undefined;
-                        valuesOf(sim.rt, ref.id, top, &values);
-                        ex.sawValues(&values);
-                        for (here) |action| {
-                            const i = pointIndex(.{ .action = .{ .view = top.view, .action = action } }) orelse continue;
-                            try available.append(a, @intCast(i));
-                        }
-                    };
-                    end.available = available.items;
-                    while (ex.ends.items.len < sim.steps.items.len) try ex.ends.append(ex.gpa, .{});
-                    ex.ends.items[sim.steps.items.len - 1] = end;
-                }
-                if (ev == .failed)
-                    return sim.violate("the machine failed: {t} — {s}", .{ ev.failed.reason, ev.failed.cause });
-                // A marked call may have ended without a report of its effect: a message refused
-                // ends none.
-                if (!sim.hosted) {
-                    if (ev != .rejected) sim.endedMarked(ev, &sim.told.once_more);
-                    sim.told.once_more = @splat(false);
-                }
-                defer sim.not_run = null;
-                if (check_after and ev != .finished) try sim.check(try sim.shownNow());
-                try sim.reachedNamed();
-            }
-
-            /// What is shown now, every open window, copied; null after the session finished.
+            /// What the last shown event showed, which is what the runtime shows while the core
+            /// thread hands it an event, every open window, copied; null before the first.
             fn shownNow(sim: *Simulator) Err!?*const Shown {
-                // A hosted session reads what the last shown event showed, which is what the
-                // runtime shows while the core thread hands it an event.
-                if (sim.session) |s| {
-                    const last = s.last orelse return null;
-                    const copy = try sim.scratch.allocator().create(Shown);
-                    copy.* = typed.clone(sim.scratch.allocator(), last.*);
-                    return copy;
-                }
-                switch (sim.rt.refresh()) {
-                    .shown => |s| {
-                        try sim.remember(s);
-                        const copy = try sim.scratch.allocator().create(Shown);
-                        copy.* = typed.clone(sim.scratch.allocator(), s.*);
-                        return copy;
-                    },
-                    .failed => |f| return sim.violate("the machine failed: {t} — {s}", .{ f.reason, f.cause }),
-                    else => return null,
-                }
+                const last = sim.session.?.last orelse return null;
+                const copy = try sim.scratch.allocator().create(Shown);
+                copy.* = typed.clone(sim.scratch.allocator(), last.*);
+                return copy;
             }
 
-            /// Keeps the stacks of the windows of `shown`, which the trace of a later rejection
-            /// names, and reaches what each window shows: its views, the form of its top view
+            /// Reaches what each window of `shown` shows: its views, the form of its top view
             /// valid and the reasons its top view withholds actions for.
             fn remember(sim: *Simulator, shown: *const Shown) Allocator.Error!void {
-                sim.last_views.clearRetainingCapacity();
                 for (shown.windows) |*w| {
-                    if (M.names_windows) try sim.last_views.print(sim.gpa, " {t}#{d}:", .{ w.kind, w.id });
-                    for (w.stack) |*open| {
-                        try sim.last_views.print(sim.gpa, " {t}", .{open.view});
-                        sim.reach(.{ .view = open.view });
-                    }
+                    for (w.stack) |*open| sim.reach(.{ .view = open.view });
                     if (has_forms) if (w.form) |form| if (form.valid) sim.reach(.{ .valid = form.form() });
                     if (M.has_reasons) if (w.top()) |top| for (w.withheld) |held| {
                         sim.reach(.{ .reason = .{ .view = top.view, .reason = held.reason } });
@@ -4045,12 +3291,6 @@ pub fn Simulation(comptime M: type) type {
                     });
                 for (shown.running) |r| if (r.window) |id| if (shown.window(id) == null)
                     try problems.add("{t} #{d} runs in the window #{d}, which is not open", .{ r.op, r.id, id });
-
-                // Through a host, every effect goes to an executor of the host's.
-                if (!sim.hosted) for (shown.running) |running| {
-                    if (running.effect != null and !sim.isHeld(running.id))
-                        try problems.add("an effect is in flight that no executor holds: {t}", .{running.op});
-                };
                 if (has_operations) try sim.turns(problems);
             }
 
@@ -4348,27 +3588,6 @@ pub fn Simulation(comptime M: type) type {
                 if (e == error.OutOfMemory) return error.OutOfMemory;
                 return sim.violate("the simulation's " ++ hook ++ " failed: {t}", .{e});
             }
-
-            /// The violation that ended the run. It takes the record with it.
-            fn takeViolation(sim: *Simulator) Violation {
-                const features = if (!sim.chose) "" else sim.record.allocator().print("{f}", .{sim.features}) catch
-                    "(not kept: the simulator ran out of memory)";
-                const v: Violation = .{
-                    .arena = sim.record,
-                    .seed = sim.seed,
-                    .problem = sim.problem,
-                    .log = sim.log.items,
-                    .steps = sim.steps.items,
-                    .features = features,
-                };
-                sim.record = .init(sim.gpa);
-                sim.log = .empty;
-                sim.steps = .empty;
-                sim.trace = .empty;
-                sim.defers = .empty;
-                sim.problem = "";
-                return v;
-            }
         };
 
         // ---- a session named as the process ends ----
@@ -4388,21 +3607,13 @@ pub fn Simulation(comptime M: type) type {
             place: sessions.Place = null,
 
             const Kind = union(enum) {
-                /// `simulate` and `simulateWith`: `run` is 1 in the first run of the seed.
-                simulate: struct { steps: usize, options: Options, run: u8 = 1 },
-                /// A seed of `explore`, in its round `round`, whose first `prefix` steps are
-                /// its prefix.
-                round: struct { budget: Budget, round: usize = 0, prefix: usize = 0 },
-                /// `replay`, of this many steps.
-                replay: usize,
                 /// `simulateHosted`.
                 threads: struct { budget: usize },
-                /// A session on a scheduler, of its turns; `spiked` with what `spikeCourse` asks
-                /// beside; in a round of `exploreScheduled`, `round` names it.
+                /// A session on a scheduler, of its turns; in a round of `exploreScheduled`,
+                /// `round` names it.
                 scheduled: struct {
                     budget: usize,
                     options: Options,
-                    spiked: bool,
                     turns: []const Turn = &.{},
                     round: ?Round = null,
                 },
@@ -4426,33 +3637,6 @@ pub fn Simulation(comptime M: type) type {
             fn name(context: *const anyopaque, w: *std.Io.Writer) std.Io.Writer.Error!void {
                 const n: *const Named = @ptrCast(@alignCast(context));
                 switch (n.kind) {
-                    .simulate => |k| {
-                        try w.print("  a session on one thread, seed {d}, in the {s} of its two runs\n", .{
-                            n.seed,
-                            if (k.run == 1) "first" else "second",
-                        });
-                        try w.print("  it runs again by: simulateWith(gpa, &maker, {d}, {d}, ", .{ n.seed, k.steps });
-                        try writeOptions(w, k.options);
-                        try w.writeAll(")\n");
-                        try n.messages(w);
-                    },
-                    .round => |k| {
-                        try w.print("  a round of an exploration, seed {d}, round {d} of at most {d}", .{
-                            n.seed,
-                            k.round,
-                            k.budget.rounds,
-                        });
-                        try w.print(", the first {d} steps its prefix\n", .{k.prefix});
-                        try w.print("  it runs again by: explore(gpa, io, &maker, &.{{{d}}}, ", .{n.seed});
-                        try writeBudget(w, k.budget);
-                        try w.print("), in its round {d}\n", .{k.round});
-                        try n.messages(w);
-                    },
-                    .replay => |steps| {
-                        try w.print("  a replay of {d} steps on one thread, seed {d}\n", .{ steps, n.seed });
-                        try w.print("  it runs again by: replay(gpa, &maker, steps, {d}), with its steps\n", .{n.seed});
-                        try n.messages(w);
-                    },
                     .threads => |k| {
                         try w.print("  a session through a host on real threads, seed {d}\n", .{n.seed});
                         try w.print("  on threads the seed may take another course; on a scheduler it runs by: " ++
@@ -4489,7 +3673,6 @@ pub fn Simulation(comptime M: type) type {
                         });
                         try writeOptions(w, k.options);
                         try w.writeAll(")\n");
-                        if (k.spiked) try w.writeAll("  and by what its spike asks beside (spikeCourse)\n");
                         try n.history(w);
                     },
                     .replay_hosted => |k| {
@@ -4521,19 +3704,6 @@ pub fn Simulation(comptime M: type) type {
                 });
             }
 
-            /// The messages of the simulator that runs: those the runtime handled, and the
-            /// step that ran last, which is kept before it is handed to the runtime.
-            fn messages(n: *const Named, w: *std.Io.Writer) std.Io.Writer.Error!void {
-                const sim = n.sim orelse return w.writeAll("  no simulator of it runs\n");
-                if (sim.chose) try w.print("  its features: {f}\n", .{sim.features});
-                try w.print("  the messages the runtime handled, {d}:\n", .{sim.log.items.len});
-                for (sim.log.items) |line| try w.print("    {s}\n", .{line});
-                if (sim.steps.items.len == 0) return;
-                try w.print("  its step {d}, the last that began: ", .{sim.steps.items.len});
-                try writeStep(w, sim.steps.items[sim.steps.items.len - 1].step);
-                try w.writeAll("\n");
-            }
-
             /// The history of the session through a host. On real threads it is read under
             /// the session's lock, which is kept, where it comes free within a short time: the
             /// thread that ends the process may hold it.
@@ -4558,203 +3728,83 @@ pub fn Simulation(comptime M: type) type {
                 });
                 for (entries) |entry| try w.print("    {f}\n", .{entry});
             }
-
-            fn writeStep(w: *std.Io.Writer, step: Step) std.Io.Writer.Error!void {
-                switch (step) {
-                    .start => |seed| try w.print("start, the world's seed {d}", .{seed}),
-                    .send => |s| try w.print("send {t}", .{s.action}),
-                    .edit => |e| if (comptime has_forms)
-                        try w.print("edit {t}", .{std.meta.activeTag(e.fields)})
-                    else
-                        unreachable,
-                    .misuse => |s| try w.print("send {t}, as a {t} message", .{ s.action, s.kind }),
-                    .finish => |ref| if (comptime has_operations)
-                        try w.print("the result of an effect of {t}", .{ref.op})
-                    else
-                        unreachable,
-                    .fail => |s| if (comptime has_operations)
-                        try w.print("the failure of an effect of {t}: {t}", .{ s.ref.op, s.error_name })
-                    else
-                        unreachable,
-                    .progress => |s| if (comptime has_operations)
-                        try w.print("progress of an effect of {t}", .{s.ref.op})
-                    else
-                        unreachable,
-                    .cancel => |s| if (comptime has_operations)
-                        try w.print("cancel a call of {t}", .{s.ref.op})
-                    else
-                        unreachable,
-                    .task => |t| if (comptime has_tasks) try w.print("start {t}", .{t.task}) else unreachable,
-                    .change => |seed| try w.print("a change from outside, seed {d}", .{seed}),
-                    .post => |p| if (comptime has_sources)
-                        try w.print("a post of a run of {t}, seed {d}", .{ p.source, p.seed })
-                    else
-                        unreachable,
-                    .late => |s| if (comptime has_operations)
-                        try w.print("a late report for a step of {t}: {t}", .{ s.ref.op, s.late })
-                    else
-                        unreachable,
-                }
-            }
         };
-
-        /// Runs one seed twice and checks that both runs took the same
-        /// course: the core is deterministic. `maker.make(gpa)` returns a fresh
-        /// core made with the allocator it is handed: a pointer to a value with
-        /// the fields `runtime: *Rt` (not started) and `world: World`, and with
-        /// `destroy()`.
-        pub fn simulate(gpa: Allocator, maker: anytype, seed: u64, steps: usize) !?Violation {
-            return simulateWith(gpa, maker, seed, steps, .{});
-        }
-
-        /// `simulate`, with the simulator's `options`.
-        pub fn simulateWith(gpa: Allocator, maker: anytype, seed: u64, steps: usize, options: Options) !?Violation {
-            var named: Named = .{ .seed = seed, .kind = .{ .simulate = .{ .steps = steps, .options = options } } };
-            named.enter();
-            defer named.leave();
-
-            const first_core = try maker.make(gpa);
-            defer first_core.destroy();
-            var first: Simulator = .init(gpa, first_core.runtime, first_core.world, seed, options);
-            defer first.deinit();
-            named.sim = &first;
-            defer named.sim = null;
-            if (try first.run(steps)) |v| return v;
-
-            const second_core = try maker.make(gpa);
-            defer second_core.destroy();
-            var second: Simulator = .init(gpa, second_core.runtime, second_core.world, seed, options);
-            defer second.deinit();
-            named.kind.simulate.run = 2;
-            named.sim = &second;
-            if (try second.run(steps)) |v| return v;
-            named.sim = null;
-
-            const a = first.trace.items;
-            const b = second.trace.items;
-            const at = for (0..@min(a.len, b.len)) |i| {
-                if (!eql(a[i], b[i])) break i;
-            } else if (a.len == b.len) return null else @min(a.len, b.len);
-
-            var arena: ArenaAllocator = .init(gpa);
-            errdefer arena.deinit();
-            const log = try arena.allocator().alloc([]const u8, @min(at + 1, first.log.items.len));
-            for (log, first.log.items[0..log.len]) |*to, from| to.* = try arena.allocator().dupe(u8, from);
-            const differ = "two runs of the same seed differ at message {d}: {s} != {s}";
-            const problem = try arena.allocator().print(differ, .{
-                at + 1,
-                if (at < a.len) a[at] else "nothing",
-                if (at < b.len) b[at] else "nothing",
-            });
-            return .{ .arena = arena, .seed = seed, .problem = problem, .log = log, .steps = &.{} };
-        }
 
         /// How long an exploration runs.
         pub const Budget = struct {
             /// The most rounds it runs; it ends before when every point is reached but those
             /// the maker names in its `never`.
             rounds: usize,
-            /// How many random messages a round sends after its prefix.
+            /// How many random messages a round's session chooses after its last turn.
             messages: usize,
             /// One round in this many starts from nothing, as the first does,
             /// with a seed for the world of its own; 0 for the first alone.
             starts: usize = 16,
-            /// The features each round leaves out after its prefix (`Swarm`).
+            /// The features each round leaves out after its last turn (`Swarm`).
             swarm: Swarm = .{},
         };
 
         /// The points the explorations of all the seeds reached together, each with its
-        /// prefix, and those every seed missed: of `explore`.
-        pub const Coverage = CoverageOf([]const Recorded);
+        /// prefix, a place of a session through a host (`Prefix`), and those every seed
+        /// missed: of `exploreScheduled`.
+        pub const Coverage = struct {
+            /// Holds the prefixes and the lists.
+            arena: ArenaAllocator,
+            /// The points a seed reached, in the order of `points`.
+            reached: []const Reached,
+            /// The points no round of any seed reached, in the order of `points`, but those
+            /// the maker names in its `never`.
+            missed: []const Point,
+            /// How many rounds ran, of all the seeds.
+            rounds: usize,
+            /// The exploration of each seed, in the order of the seeds.
+            explorations: []const Exploration,
 
-        /// The coverage of `exploreScheduled`: each point's prefix is a place of a session
-        /// through a host (`Prefix`).
-        pub const ScheduledCoverage = CoverageOf(Prefix);
-
-        /// How long the prefix `p` is: its steps, or the messages its session chose.
-        fn prefixLen(p: anytype) usize {
-            return if (@TypeOf(p) == Prefix) p.at else p.len;
-        }
-
-        fn CoverageOf(comptime PrefixOf: type) type {
-            return struct {
-                /// Holds the prefixes and the lists.
-                arena: ArenaAllocator,
-                /// The points a seed reached, in the order of `points`.
-                reached: []const Reached,
-                /// The points no round of any seed reached, in the order of `points`, but those
-                /// the maker names in its `never`.
-                missed: []const Point,
-                /// How many rounds ran, of all the seeds.
-                rounds: usize,
-                /// The exploration of each seed, in the order of the seeds.
-                explorations: []const Exploration,
-
-                const Self = @This();
-
-                /// A point and its prefix: the steps that first reached it, its last
-                /// message the one that did, or the shortest that reached it since,
-                /// or the place of a session through a host where it was reached first;
-                /// of the seeds that reached it, the shortest, of the first seed in
-                /// the list where two are as short.
-                pub const Reached = struct {
-                    point: Point,
-                    prefix: PrefixOf,
-                    /// The seed whose exploration kept the prefix.
-                    seed: u64,
-                    /// How many seeds reached the point.
-                    seeds: usize,
-                };
-
-                /// What the exploration of one seed did.
-                pub const Exploration = struct {
-                    seed: u64,
-                    /// How many rounds it ran.
-                    rounds: usize,
-                    /// How many points it reached.
-                    reached: usize,
-                };
-
-                pub fn deinit(c: Self) void {
-                    c.arena.deinit();
-                }
-
-                /// Was `p` reached?
-                pub fn has(c: *const Self, p: Point) bool {
-                    return c.find(p) != null;
-                }
-
-                /// `p` as it was reached, or null if every seed missed it.
-                pub fn find(c: *const Self, p: Point) ?*const Reached {
-                    const i = pointIndex(p) orelse return null;
-                    for (c.reached) |*r| if (pointIndex(r.point) == i) return r;
-                    return null;
-                }
-
-                /// Writes how thin the coverage is: each point fewer than `fewer_than`
-                /// seeds reached, a line each, as Zig a list of points takes it, with
-                /// how many seeds reached it and the seed of its prefix.
-                pub fn writeThin(c: *const Self, w: *std.Io.Writer, fewer_than: usize) std.Io.Writer.Error!void {
-                    const unit = if (PrefixOf == Prefix) "messages" else "steps";
-                    for (c.reached) |r| if (r.seeds < fewer_than) try w.print(
-                        "    {f}, // {d} of {d} seeds; the prefix of seed {d}, {d} " ++ unit ++ "\n",
-                        .{ r.point, r.seeds, c.explorations.len, r.seed, prefixLen(r.prefix) },
-                    );
-                }
+            /// A point and its prefix: the place of a session where it was reached first, or
+            /// the shortest that reached it since; of the seeds that reached it, the shortest,
+            /// of the first seed in the list where two are as short.
+            pub const Reached = struct {
+                point: Point,
+                prefix: Prefix,
+                /// The seed whose exploration kept the prefix.
+                seed: u64,
+                /// How many seeds reached the point.
+                seeds: usize,
             };
-        }
 
-        /// What an exploration found: the violation, if an invariant did not
-        /// hold, and the coverage up to it. Of several seeds, the violation is
-        /// that of the first seed in the list that found one, named by its
-        /// `seed`, and the coverage that of every seed, each up to where it ended.
-        pub const Explored = struct {
-            violation: ?Violation,
-            coverage: Coverage,
+            /// What the exploration of one seed did.
+            pub const Exploration = struct {
+                seed: u64,
+                /// How many rounds it ran.
+                rounds: usize,
+                /// How many points it reached.
+                reached: usize,
+            };
 
-            pub fn deinit(e: Explored) void {
-                if (e.violation) |v| v.deinit();
-                e.coverage.deinit();
+            pub fn deinit(c: Coverage) void {
+                c.arena.deinit();
+            }
+
+            /// Was `p` reached?
+            pub fn has(c: *const Coverage, p: Point) bool {
+                return c.find(p) != null;
+            }
+
+            /// `p` as it was reached, or null if every seed missed it.
+            pub fn find(c: *const Coverage, p: Point) ?*const Reached {
+                const i = pointIndex(p) orelse return null;
+                for (c.reached) |*r| if (pointIndex(r.point) == i) return r;
+                return null;
+            }
+
+            /// Writes how thin the coverage is: each point fewer than `fewer_than` seeds
+            /// reached, a line each, as Zig a list of points takes it, with how many seeds
+            /// reached it and the seed of its prefix.
+            pub fn writeThin(c: *const Coverage, w: *std.Io.Writer, fewer_than: usize) std.Io.Writer.Error!void {
+                for (c.reached) |r| if (r.seeds < fewer_than) try w.print(
+                    "    {f}, // {d} of {d} seeds; the prefix of seed {d}, {d} messages\n",
+                    .{ r.point, r.seeds, c.explorations.len, r.seed, r.prefix.at },
+                );
             }
         };
 
@@ -4826,21 +3876,18 @@ pub fn Simulation(comptime M: type) type {
                 available: []const u32 = &.{},
             };
 
-            /// A prefix: its steps, or the turns of a session through a host and the place it
-            /// names, the action points available at its end,
-            /// whether it ended where no window shows a view and the app
-            /// offers no action, as where the session finished or the start
-            /// waits, what its last message did first, how many points or
-            /// combinations of values it is kept for, and how often a round
-            /// replayed it and reached nothing new.
+            /// A prefix: the turns of a session and the place it names, the action points
+            /// available there, whether it ended where no window shows a view and the app
+            /// offers no action, as where the session finished or the start waits, what its
+            /// last message did first, how many points or combinations of values it is kept
+            /// for, and how often a round went on from it and reached nothing new.
             const Entry = struct {
-                steps: []const Recorded = &.{},
-                /// Of a session through a host: its turns, those before `at`.
+                /// Its turns, those before `at`.
                 turns: []const Turn = &.{},
-                /// Of a session through a host: how many messages it chose at the place.
+                /// How many messages its session chose at the place.
                 at: usize = 0,
-                /// How long it is, to keep the shorter of two: its steps, or one more than
-                /// `at`, as `first` counts.
+                /// How long it is, to keep the shorter of two: one more than `at`, as `first`
+                /// counts.
                 len: usize,
                 available: []u32,
                 /// No window shows a view at its end, and the app offers no action.
@@ -4989,14 +4036,6 @@ pub fn Simulation(comptime M: type) type {
                 };
             }
 
-            /// The number of the message of this round after which `mark` first held.
-            fn firstOf(ex: *const Explorer, mark: Mark) u32 {
-                return switch (mark.why) {
-                    .anywhere => ex.anywhere[action_of[mark.point]],
-                    else => ex.first[@backingInt(mark.why)][mark.point],
-                };
-            }
-
             /// The action of each action point, as its place in `M.Action`; 0 for another point.
             const action_of: [layout.len]usize = blk: {
                 @setEvalBranchQuota(1_000_000);
@@ -5117,18 +4156,14 @@ pub fn Simulation(comptime M: type) type {
                 return @max(1, w / (1 + @as(u64, e.fruitless)));
             }
 
-            /// Keeps the steps up to the message after which each point first
-            /// held this round, as its prefix for that reason, where it has
-            /// none or a longer one. A point reached gives up its prefixes
-            /// for the other reasons. The same holds for each combination of
-            /// values of an input. The prefix replayed, `chosen`, counts as
-            /// fruitless if no point was reached, and no combination met,
-            /// that no round reached or met before.
-            fn keep(ex: *Explorer, round: Round, chosen: ?usize) Allocator.Error!void {
-                var len: usize = switch (round) {
-                    .steps => |steps| steps.len,
-                    .turns => ex.ends.items.len,
-                };
+            /// Keeps the place of the round's session, of its turns `turns`, where each point
+            /// first held this round, as its prefix for that reason, where it has none or a
+            /// longer one. A point reached gives up its prefixes for the other reasons. The same
+            /// holds for each combination of values of an input. The prefix the round went on
+            /// from, `chosen`, counts as fruitless if no point was reached, and no combination
+            /// met, that no round reached or met before.
+            fn keep(ex: *Explorer, turns: []const Turn, chosen: ?usize) Allocator.Error!void {
+                var len: usize = ex.ends.items.len;
                 for (ex.first) |f| for (f) |k| {
                     len = @max(len, k);
                 };
@@ -5149,7 +4184,7 @@ pub fn Simulation(comptime M: type) type {
                         if (kept[i] == null and (why == .reached or why == .value)) new = true;
                         if (why == .reached and kept[i] == null and points[i] == .action)
                             ex.unsent[action_of[i]] -= 1;
-                        const entry = try ex.entryAt(round, made, k, .{ .why = why, .point = i });
+                        const entry = try ex.entryAt(turns, made, k, .{ .why = why, .point = i });
                         ex.release(why, i);
                         kept[i] = entry;
                         ex.entries.items[entry].kept += 1;
@@ -5168,14 +4203,10 @@ pub fn Simulation(comptime M: type) type {
                 kept[i] = null;
             }
 
-            /// What a round ran: the steps of a round on one thread, or the turns of the session
-            /// through a host of a round of `exploreScheduled`.
-            const Round = union(enum) { steps: []const Recorded, turns: []const Turn };
-
-            /// The entry of the first `k` steps of this round, or of its session up to the place
-            /// with `k - 1` messages chosen, made once, for `mark`. An entry marked for another
-            /// reason than a point reached takes the mark of one.
-            fn entryAt(ex: *Explorer, round: Round, made: []?u32, k: u32, mark: Mark) Allocator.Error!u32 {
+            /// The entry of this round's session, of its turns `turns`, up to the place with
+            /// `k - 1` messages chosen, made once, for `mark`. An entry marked for another reason
+            /// than a point reached takes the mark of one.
+            fn entryAt(ex: *Explorer, turns: []const Turn, made: []?u32, k: u32, mark: Mark) Allocator.Error!u32 {
                 if (made[k - 1]) |index| {
                     const e = &ex.entries.items[index];
                     if (e.mark.why != .reached) e.mark = mark;
@@ -5189,25 +4220,20 @@ pub fn Simulation(comptime M: type) type {
                     .finished = !end.shows,
                     .mark = mark,
                 };
-                switch (round) {
-                    .steps => |steps| entry.steps = typed.clone(a, steps[0..k]),
-                    .turns => |turns| {
-                        // The first turn, and those before the place.
-                        var n: usize = 1;
-                        while (n < turns.len and turns[n].at < k - 1) n += 1;
-                        entry.turns = try a.dupe(Turn, turns[0..n]);
-                        entry.at = k - 1;
-                    },
-                }
+                // The first turn, and those before the place.
+                var n: usize = 1;
+                while (n < turns.len and turns[n].at < k - 1) n += 1;
+                entry.turns = try a.dupe(Turn, turns[0..n]);
+                entry.at = k - 1;
                 try ex.entries.append(ex.gpa, entry);
                 const index: u32 = @intCast(ex.entries.items.len - 1);
                 made[k - 1] = index;
                 return index;
             }
 
-            /// The coverage so far, of the exploration of `seed`: a `Coverage`, or a
-            /// `ScheduledCoverage`. It takes the corpus with it.
-            fn coverage(ex: *Explorer, comptime C: type, seed: u64, rounds: usize) Allocator.Error!C {
+            /// The coverage so far, of the exploration of `seed`. It takes the corpus with it.
+            fn coverage(ex: *Explorer, seed: u64, rounds: usize) Allocator.Error!Coverage {
+                const C = Coverage;
                 const a = ex.corpus.allocator();
                 var reached_: std.ArrayList(C.Reached) = .empty;
                 var missed: std.ArrayList(Point) = .empty;
@@ -5220,7 +4246,7 @@ pub fn Simulation(comptime M: type) type {
                     ];
                     try reached_.append(a, .{
                         .point = p,
-                        .prefix = if (C == ScheduledCoverage) .{ .turns = e.turns, .at = e.at } else e.steps,
+                        .prefix = .{ .turns = e.turns, .at = e.at },
                         .seed = seed,
                         .seeds = 1,
                     });
@@ -5238,91 +4264,6 @@ pub fn Simulation(comptime M: type) type {
                 return c;
             }
         };
-
-        /// Explores the machine from the prefixes that reached something new.
-        /// Each round makes a fresh core of `maker` (see `simulate`), replays
-        /// a prefix chosen by weight, sends `budget.messages` random messages
-        /// after it, preferring the actions never sent in their view and those
-        /// that lead to a case of a route no round took, an edit where an
-        /// action never sent waits for a valid form, which fills the whole
-        /// form more often than not, until a few edits left it invalid, and
-        /// the errors an effect never ended with, and lets every request
-        /// finish, with the invariants checked after every message. A message
-        /// that reaches a point first, or in fewer steps than its prefix,
-        /// makes the steps up to it the point's prefix. A message after which
-        /// an action is first available, in a view where it was never sent or
-        /// in any view while one that accepts it never sent it, makes the
-        /// steps up to it a prefix too, until the action is sent there, and
-        /// so does one that first ends with a combination of values of an
-        /// input of the conditions (`inputs`). A prefix weighs more with each
-        /// such action at its end, and with each that leads to a case of a
-        /// route no round took, the more the more seldom it was available.
-        /// The messages after a prefix keep the round's features (`budget.swarm`):
-        /// an action the round leaves out is not sent, nor counts as one never
-        /// sent, in that round. The first round starts from nothing,
-        /// and so does one in `budget.starts`, each with a seed for the world
-        /// of its own, which its prefixes carry. A seed drives every choice of
-        /// its exploration, so the same seeds and budget give the same rounds
-        /// and the same result.
-        ///
-        /// Each seed of `seeds` runs an exploration of its own, with `budget`,
-        /// on a thread of its own, which `io` runs; a list of one runs on the
-        /// caller's thread. The seeds share nothing: each makes its cores of
-        /// `maker`, a `*const`, on its thread, and their worlds and runtimes
-        /// are its own. Each allocates from `gpa`, the simulator and the cores
-        /// it makes (`maker.make(allocator)`), which `explore` hands to the
-        /// threads behind a lock of its own, so `gpa` needn't serve threads.
-        /// The coverage is that of all seeds together (`Coverage`), and the
-        /// violation that of the first seed in the list that found one, which
-        /// it names (`Violation.seed`), whichever ended first.
-        ///
-        /// The maker's `never`, a list of the points no round can reach by what
-        /// the app core does, is read at compile time (`namedBy`): each counts as
-        /// reached wherever the explorer chooses by what was reached, none is
-        /// missed, a seed's exploration ends once it reached every other point,
-        /// and a round that reaches one is a violation.
-        pub fn explore(gpa: Allocator, io: std.Io, maker: anytype, seeds: []const u64, budget: Budget) !Explored {
-            comptime {
-                const info = @typeInfo(@TypeOf(maker));
-                if (info != .pointer or !info.pointer.attrs.@"const") @compileError("explore takes its maker as a " ++
-                    "*const, which each seed's thread makes its cores of, not a " ++ @typeName(@TypeOf(maker)));
-            }
-            std.debug.assert(seeds.len != 0);
-            if (seeds.len == 1) return exploreSeed(gpa, maker, seeds[0], budget);
-
-            var locked: Locked = .{ .parent = gpa, .io = io };
-            const shared = locked.allocator();
-            const Ended = @TypeOf(exploreSeed(shared, maker, 0, budget));
-            const futures = try gpa.alloc(std.Io.Future(Ended), seeds.len);
-            defer gpa.free(futures);
-            const ended = try gpa.alloc(Ended, seeds.len);
-            defer gpa.free(ended);
-            const Seed = struct {
-                fn run(a: Allocator, mk: @TypeOf(maker), seed: u64, b: Budget) Ended {
-                    return exploreSeed(a, mk, seed, b);
-                }
-            };
-            var started: usize = 0;
-            const spawned = for (seeds, futures) |seed, *future| {
-                future.* = io.concurrent(Seed.run, .{ shared, maker, seed, budget }) catch |e| break e;
-                started += 1;
-            } else {};
-            for (futures[0..started], ended[0..started]) |*future, *e| e.* = future.await(io);
-            defer for (ended[0..started]) |e| if (e) |each| each.deinit() else |_| {};
-            try spawned;
-            const explored = try gpa.alloc(Explored, seeds.len);
-            defer gpa.free(explored);
-            for (ended, explored) |e, *each| each.* = try e;
-
-            var found: ?Violation = null;
-            errdefer if (found) |v| v.deinit();
-            for (explored) |each| if (each.violation) |v| {
-                found = try v.copy(gpa);
-                break;
-            };
-            const never = comptime namedBy(@TypeOf(maker.*));
-            return .{ .violation = found, .coverage = try merge(Explored, gpa, explored, never) };
-        }
 
         /// For each point, whether the maker of the type `Maker` names it in its `never`, a list
         /// of points no round can reach by what the app core does: `pub const never =
@@ -5352,12 +4293,11 @@ pub fn Simulation(comptime M: type) type {
         /// the seeds: a point is reached where a seed reached it, with the
         /// shortest prefix among them. A point `never` names is not missed.
         fn merge(
-            comptime E: type,
             gpa: Allocator,
-            explored: []const E,
+            explored: []const ExploredScheduled,
             never: *const [layout.len]bool,
-        ) Allocator.Error!@FieldType(E, "coverage") {
-            const C = @FieldType(E, "coverage");
+        ) Allocator.Error!Coverage {
+            const C = Coverage;
             var arena: ArenaAllocator = .init(gpa);
             errdefer arena.deinit();
             const a = arena.allocator();
@@ -5381,7 +4321,7 @@ pub fn Simulation(comptime M: type) type {
                     const r = each[k.*];
                     k.* += 1;
                     seeds += 1;
-                    if (best == null or prefixLen(r.prefix) < prefixLen(best.?.prefix)) best = r;
+                    if (best == null or r.prefix.at < best.?.prefix.at) best = r;
                 }
                 if (best) |r| try reached_.append(a, .{
                     .point = p,
@@ -5397,113 +4337,6 @@ pub fn Simulation(comptime M: type) type {
                 .rounds = rounds,
                 .explorations = explorations,
             };
-        }
-
-        /// The exploration of one seed, on the thread that calls it.
-        fn exploreSeed(gpa: Allocator, maker: anytype, seed: u64, budget: Budget) !Explored {
-            const never = comptime namedBy(@TypeOf(maker.*));
-            var ex: Explorer = try .init(gpa, never, seed);
-            defer ex.deinit();
-            var prng: std.Random.DefaultPrng = .init(seed);
-            const r = prng.random();
-            var rounds: usize = 0;
-            var violation: ?Violation = null;
-            errdefer if (violation) |v| v.deinit();
-            var named: Named = .{ .seed = seed, .kind = .{ .round = .{ .budget = budget } } };
-            named.enter();
-            defer named.leave();
-            while (rounds < budget.rounds and ex.count() + ex.named < points.len) {
-                rounds += 1;
-                const from_nothing = budget.starts != 0 and (rounds - 1) % budget.starts == 0;
-                const chosen = if (rounds == 1 or from_nothing) null else try ex.choose(r);
-                const core = try maker.make(gpa);
-                defer core.destroy();
-                var sim: Simulator = .init(gpa, core.runtime, core.world, r.int(u64), .{ .swarm = budget.swarm });
-                defer sim.deinit();
-                sim.explorer = &ex;
-                sim.never = never;
-                ex.begin();
-                const entry = if (chosen) |i| &ex.entries.items[i] else null;
-                const prefix = if (entry) |e| e.steps else null;
-                const mark = if (entry) |e| e.mark else null;
-                named.kind.round.round = rounds;
-                named.kind.round.prefix = if (prefix) |steps| steps.len else 0;
-                named.sim = &sim;
-                defer named.sim = null;
-                if (try sim.round(prefix, mark, budget.messages)) |found| {
-                    violation = found;
-                    violation.?.seed = seed;
-                    break;
-                }
-                try ex.keep(.{ .steps = sim.steps.items }, chosen);
-            }
-            return .{ .violation = violation, .coverage = try ex.coverage(Coverage, seed, rounds) };
-        }
-
-        /// Runs recorded steps against a fresh core of `maker` (see `simulate`). A point the
-        /// maker names as one no round can reach (`never`) is a violation where it is reached.
-        pub fn replay(gpa: Allocator, maker: anytype, steps: []const Recorded, seed: u64) !?Violation {
-            const core = try maker.make(gpa);
-            defer core.destroy();
-            var sim: Simulator = .init(gpa, core.runtime, core.world, seed, .{});
-            defer sim.deinit();
-            sim.never = comptime namedBy(@TypeOf(maker.*));
-            var named: Named = .{ .seed = seed, .kind = .{ .replay = steps.len }, .sim = &sim };
-            named.enter();
-            defer named.leave();
-            return sim.replay(steps);
-        }
-
-        /// The same kind of violation from fewer messages: drops chunks of steps, then
-        /// single steps, as long as a replay still violates (delta debugging). Replays
-        /// at most `budget` times. Takes `violation` and returns it or a shorter one.
-        pub fn shrink(gpa: Allocator, maker: anytype, violation: Violation, budget: usize) !Violation {
-            var best = violation;
-            errdefer best.deinit();
-            if (best.steps.len == 0) return best;
-            if (std.mem.startsWith(u8, best.problem, "two runs of the same seed differ")) return best;
-            const wanted = try kindOf(gpa, best.problem);
-            defer gpa.free(wanted);
-
-            var left = budget;
-            var n: usize = 2;
-            while (left > 0) {
-                const rest = best.steps[1..]; // the start step stays
-                if (rest.len == 0) break;
-                const size = @max(1, rest.len / n);
-                var stopped = false;
-                var i: usize = 0;
-                while (i < rest.len) : (i += size) {
-                    left -= 1;
-                    const after = rest[@min(i + size, rest.len)..];
-                    const candidate = try std.mem.concat(gpa, Recorded, &.{ best.steps[0..1], rest[0..i], after });
-                    defer gpa.free(candidate);
-                    if (try replay(gpa, maker, candidate, best.seed)) |found| {
-                        const kind = kindOf(gpa, found.problem) catch |e| {
-                            found.deinit();
-                            return e;
-                        };
-                        defer gpa.free(kind);
-                        if (eql(kind, wanted) and found.steps.len < best.steps.len) {
-                            best.deinit();
-                            best = found;
-                            n = @max(n - 1, 2);
-                            stopped = true;
-                            break;
-                        }
-                        found.deinit();
-                    }
-                    if (left == 0) {
-                        stopped = true;
-                        break;
-                    }
-                }
-                if (!stopped) {
-                    if (size == 1) break;
-                    n = @min(n * 2, rest.len);
-                }
-            }
-            return best;
         }
 
         // ---- a session through a host ----
@@ -5734,20 +4567,6 @@ pub fn Simulation(comptime M: type) type {
             }
         };
 
-        // ---- the spike of ADR 0243 (test/hosted_exploration_spike_test.zig) ----
-
-        /// The spike's: what a session on a scheduler is asked beside its turns and its budget.
-        pub const Spike = struct {
-            /// What draws from a generator of the seed and the number of the choice, anew at
-            /// each choice, so that a choice left out leaves the others their generators.
-            apart: enum { nothing, choices, choices_and_scheduler } = .nothing,
-            /// For each choice, by its number from 0, whether the session leaves it out: it
-            /// counts as chosen, and nothing is chosen. One past the end is not left out.
-            left_out: []const bool = &.{},
-            /// Is told how many messages the session chose, as it ends.
-            chosen: ?*usize = null,
-        };
-
         /// A random session through a host (`simulateHosted`): the host runs the runtime on its
         /// core thread, and the world's `execute` as the executor of an effect, on its
         /// threads, but for the effects the session plays the shell for (`shells`): those the
@@ -5818,8 +4637,9 @@ pub fn Simulation(comptime M: type) type {
             /// It keeps its history, which it returns as it ends: where it runs on a scheduler or
             /// ends at a violation, unless an exploration runs it and keeps no history.
             keeps_history: bool = true,
-            /// The spike of ADR 0243.
-            spike: Spike = .{},
+            /// The recorder the core's runtime had as the session began, as a project's log:
+            /// what the runtime tells the session, the session tells it too.
+            outer: ?Rt.Recorder = null,
 
             const Pending = struct {
                 number: u64,
@@ -6201,11 +5021,6 @@ pub fn Simulation(comptime M: type) type {
                 while (!s.awaiting and !s.over) {
                     try s.arrive();
                     if (s.sent >= s.budget) return s.budgetSent();
-                    if (s.spikeLeavesOut()) {
-                        s.sent += 1;
-                        s.counted();
-                        continue;
-                    }
                     if (!try sim.pickOne()) return s.idle();
                     s.sent += 1;
                     s.counted();
@@ -6259,22 +5074,6 @@ pub fn Simulation(comptime M: type) type {
                 const ex = s.sim.explorer orelse return;
                 const place = if (s.arrived > s.sent) s.sent + 1 else s.sent;
                 ex.now = @intCast(place + 1);
-            }
-
-            /// The spike's: the session comes to choose a message. Where the choices draw apart,
-            /// the generator of this one is set. True where the choice is left out.
-            fn spikeLeavesOut(s: *Session) bool {
-                const sim = s.sim;
-                const spike = &s.spike;
-                const scheduler: ?*Scheduled = if (comptime Scheduled.supported) s.scheduled else null;
-                if (spike.apart != .nothing) {
-                    var seeds: std.Random.SplitMix64 = .init(sim.seed ^ (0x9e37_79b9_7f4a_7c15 *% (s.sent + 1)));
-                    sim.prng = .init(seeds.next());
-                    if (spike.apart == .choices_and_scheduler) if (scheduler) |on| {
-                        on.prng = .init(seeds.next());
-                    };
-                }
-                return s.sent < spike.left_out.len and spike.left_out[s.sent];
             }
 
             /// The budget is sent: the session sends a quit of its own, and ends at `finished`.
@@ -6338,6 +5137,7 @@ pub fn Simulation(comptime M: type) type {
             /// lock, which the core thread holds already in the event callback.
             fn heard(ptr: *anyopaque, input: Rt.Input) void {
                 const s: *Session = @ptrCast(@alignCast(ptr));
+                if (s.outer) |outer| outer.heard(outer.ptr, input);
                 const holding = s.holding;
                 if (!holding) s.lock();
                 defer if (!holding) s.unlock();
@@ -6350,6 +5150,7 @@ pub fn Simulation(comptime M: type) type {
             /// it. The session counts what the message reached (`Simulator.ledHosted`).
             fn led(ptr: *anyopaque, what: Rt.Led) void {
                 const s: *Session = @ptrCast(@alignCast(ptr));
+                if (s.outer) |outer| outer.led(outer.ptr, what);
                 const holding = s.holding;
                 if (!holding) s.lock();
                 defer if (!holding) s.unlock();
@@ -6595,32 +5396,14 @@ pub fn Simulation(comptime M: type) type {
             return courseOn(gpa, maker, .{ .turns = turns, .budget = budget, .options = options });
         }
 
-        /// The spike of ADR 0243: `courseScheduledWith`, and what `spike` asks of the session.
-        pub fn spikeCourse(
-            gpa: Allocator,
-            maker: anytype,
-            seed: u64,
-            budget: usize,
-            options: Options,
-            spike: Spike,
-        ) !Course {
-            return courseOn(gpa, maker, .{
-                .turns = &.{.{ .at = 0, .seed = seed }},
-                .budget = budget,
-                .options = options,
-                .spike = spike,
-            });
-        }
-
         /// What a session through a host is asked: its turns, the first of which holds its seed,
-        /// how many messages it chooses before a quit of its own, the simulator's options, what
-        /// the spike asks, and, in a round of an exploration, the explorer it tells what it
-        /// reaches and the round, which names it where it ends the process.
+        /// how many messages it chooses before a quit of its own, the simulator's options, and,
+        /// in a round of an exploration, the explorer it tells what it reaches and the round,
+        /// which names it where it ends the process.
         const Asked = struct {
             turns: []const Turn,
             budget: usize,
             options: Options,
-            spike: Spike = .{},
             explorer: ?*Explorer = null,
             round: ?Named.Round = null,
 
@@ -6715,7 +5498,7 @@ pub fn Simulation(comptime M: type) type {
         /// one, and the coverage that of every seed, each up to where it ended.
         pub const ExploredScheduled = struct {
             violation: ?HostedViolation,
-            coverage: ScheduledCoverage,
+            coverage: Coverage,
 
             pub fn deinit(e: ExploredScheduled) void {
                 if (e.violation) |v| v.deinit();
@@ -6804,7 +5587,7 @@ pub fn Simulation(comptime M: type) type {
                 break;
             };
             const never = comptime namedBy(@TypeOf(maker.*));
-            return .{ .violation = found, .coverage = try merge(ExploredScheduled, gpa, explored, never) };
+            return .{ .violation = found, .coverage = try merge(gpa, explored, never) };
         }
 
         /// The exploration of one seed through a host, on the thread that calls it.
@@ -6854,9 +5637,9 @@ pub fn Simulation(comptime M: type) type {
                     break;
                 }
                 course.deinit();
-                try ex.keep(.{ .turns = turns.items }, chosen);
+                try ex.keep(turns.items, chosen);
             }
-            return .{ .violation = violation, .coverage = try ex.coverage(ScheduledCoverage, seed, rounds) };
+            return .{ .violation = violation, .coverage = try ex.coverage(seed, rounds) };
         }
 
         /// What a session through a host left, in `arena`: the invariant that did not hold, if
@@ -6905,7 +5688,6 @@ pub fn Simulation(comptime M: type) type {
             const seed = asked.seed();
             const budget = asked.budget;
             const options = asked.options;
-            const spike = asked.spike;
             const core = try maker.make(a);
             defer core.destroy();
             var turned: Turned = undefined;
@@ -6929,10 +5711,6 @@ pub fn Simulation(comptime M: type) type {
             if (asked.turns[0].known) |known| if (whose.random().boolean()) {
                 for (&session.shells, 0..) |*shell, e| shell.* = shell.* or known.shells.isSet(e);
             };
-            session.spike = spike;
-            defer if (spike.chosen) |chosen| {
-                chosen.* = session.sent;
-            };
             session.turns = asked.turns[1..];
             sim.known = asked.turns[0].known;
             session.scheduled = scheduled;
@@ -6946,16 +5724,15 @@ pub fn Simulation(comptime M: type) type {
                 r.session = null;
             };
             sim.session = &session;
-            sim.hosted = true;
             sim.listen();
+            // What the runtime tells the session, the session tells the recorder the core had.
+            session.outer = core.runtime.recorder;
             core.runtime.recorder = .{ .ptr = &session, .heard = Session.heard, .led = Session.led };
-            const spiked = spike.apart != .nothing or spike.left_out.len != 0;
             var named: Named = .{
                 .seed = seed,
                 .kind = if (scheduled == null) .{ .threads = .{ .budget = budget } } else .{ .scheduled = .{
                     .budget = budget,
                     .options = options,
-                    .spiked = spiked,
                     .turns = asked.turns,
                     .round = asked.round,
                 } },
@@ -7116,36 +5893,15 @@ pub fn Simulation(comptime M: type) type {
             history: []const HistoryEntry,
             reached: *PointSet,
         ) !?HostedViolation {
-            return replayOf(gpa, maker, history, reached, false);
-        }
-
-        /// The spike of ADR 0243: `replayHosted` where a history no session could have taken is
-        /// a violation where it shows: an `execute`, a failure or a give-up of an effect no call
-        /// asked for, and an outcome no executor made.
-        pub fn spikeReplay(gpa: Allocator, maker: anytype, history: []const HistoryEntry) !?HostedViolation {
-            var reached: PointSet = .{};
-            return replayOf(gpa, maker, history, &reached, true);
-        }
-
-        fn replayOf(
-            gpa: Allocator,
-            maker: anytype,
-            history: []const HistoryEntry,
-            reached: *PointSet,
-            fits: bool,
-        ) !?HostedViolation {
             const core = try maker.make(gpa);
             defer core.destroy();
             var sim: Simulator = .init(gpa, core.runtime, core.world, 0, .{});
             defer sim.deinit();
             defer reached.add(&sim.reached);
             sim.never = comptime namedBy(@TypeOf(maker.*));
-            sim.hosted = true;
             sim.listen();
-            var again: Replay = .{ .sim = &sim, .last_arena = .init(gpa), .spike_fits = fits };
+            var again: Replay = .{ .sim = &sim, .last_arena = .init(gpa) };
             defer again.last_arena.deinit();
-            defer again.spike_asked.deinit(gpa);
-            defer again.spike_made.deinit(gpa);
             var named: Named = .{ .seed = 0, .kind = .{ .replay_hosted = .{ .entries = history } } };
             named.enter();
             defer named.leave();
@@ -7167,23 +5923,6 @@ pub fn Simulation(comptime M: type) type {
             last: ?*const Shown = null,
             /// The seed of the session.
             seed: u64 = 0,
-            /// The spike of ADR 0243: the history is held to what a session could have taken.
-            spike_fits: bool = false,
-            /// The spike's: the effects the calls asked for that no entry ran, failed or gave up.
-            spike_asked: std.AutoHashMapUnmanaged(Key, void) = .empty,
-            /// The spike's: the effects an entry ran, failed or gave up, whose outcome no
-            /// message reported.
-            spike_made: std.AutoHashMapUnmanaged(Key, void) = .empty,
-
-            /// The spike's: an entry runs, fails or gives up the effect at `step` of the call
-            /// `id`, which a call asked for and no entry ended before.
-            fn spikeEnds(r: *Replay, id: u64, step: u32) Err!void {
-                if (!r.spike_fits) return;
-                const key: Key = .{ .id = id, .step = step };
-                if (!r.spike_asked.remove(key))
-                    return r.sim.violate("replayed, no call asked for the effect at step {d} of #{d}", .{ step, id });
-                try r.spike_made.put(r.sim.gpa, key, {});
-            }
 
             fn run(r: *Replay, entry: HistoryEntry) Err!void {
                 const sim = r.sim;
@@ -7197,22 +5936,9 @@ pub fn Simulation(comptime M: type) type {
                         world.vtable.begin(world.ptr, s.world) catch |e| return sim.hookFailed("begin", e);
                     },
                     .message => |message| {
-                        if (r.spike_fits and message.input == .resolve) {
-                            const o = message.input.resolve;
-                            if (!r.spike_made.remove(.{ .id = o.id, .step = o.step }))
-                                return sim.violate("replayed, no executor made the outcome of step {d} of #{d}", .{
-                                    o.step,
-                                    o.id,
-                                });
-                        }
                         sim.hear(message.input, r.last);
                         const ev = apply(rt, message.input);
-                        const started = rt.takeStarted();
-                        try sim.ledHosted(ev, started);
-                        for (started) |asks| {
-                            const key: Key = .{ .id = asks.call.id, .step = asks.step };
-                            if (r.spike_fits) try r.spike_asked.put(sim.gpa, key, {});
-                        }
+                        try sim.ledHosted(ev, rt.takeStarted());
                         _ = rt.takeSources();
                         if (ev == .shown) {
                             _ = r.last_arena.reset(.retain_capacity);
@@ -7237,7 +5963,6 @@ pub fn Simulation(comptime M: type) type {
                     .calls => world.vtable.calls(world.ptr, rt.calls(a)) catch |e| return sim.hookFailed("calls", e),
                     .execute => |x| {
                         if (comptime !has_effects) unreachable;
-                        try r.spikeEnds(x.id, x.step);
                         var arena: ArenaAllocator = .init(sim.gpa);
                         defer arena.deinit();
                         const ran_in = arena.allocator();
@@ -7251,7 +5976,6 @@ pub fn Simulation(comptime M: type) type {
                     .fail => |x| {
                         const none = "replayed, no effect waits at step {d} of #{d} to fail";
                         const request = waiting(sim, x.id, x.step) orelse return sim.violate(none, .{ x.step, x.id });
-                        try r.spikeEnds(x.id, x.step);
                         const failed = world.vtable.fail(a, world.ptr, request, x.@"error") catch |e|
                             return sim.hookFailed("fail", e);
                         const failure = failed orelse
@@ -7269,7 +5993,6 @@ pub fn Simulation(comptime M: type) type {
                                 x.step,
                                 x.id,
                             });
-                        try r.spikeEnds(x.id, x.step);
                         const cause = try a.print("{t} was cancelled", .{request.call.op});
                         const failure: OpError = .{ .name = .Cancelled, .cause = cause };
                         try leftOf(sim, request, failure, x.seed);
@@ -7493,37 +6216,3 @@ const Owned = struct {
         o.parent.rawFree(memory, alignment, ret_addr);
     }
 };
-
-/// What a problem is about, without the details that change when steps are
-/// dropped: its text up to the first `:` or `(`, with every number as `N`.
-fn kindOf(gpa: Allocator, problem: []const u8) Allocator.Error![]u8 {
-    const end = std.mem.indexOfAny(u8, problem, ":(") orelse problem.len;
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(gpa);
-    var in_number = false;
-    for (std.mem.trim(u8, problem[0..end], " ")) |c| {
-        const digit = std.ascii.isDigit(c);
-        if (!digit or !in_number) try out.append(gpa, if (digit) 'N' else c);
-        in_number = digit;
-    }
-    return out.toOwnedSlice(gpa);
-}
-
-fn eql(a: []const u8, b: []const u8) bool {
-    return std.mem.eql(u8, a, b);
-}
-
-fn containsName(list: []const []const u8, item: []const u8) bool {
-    for (list) |x| if (eql(x, item)) return true;
-    return false;
-}
-
-test "the kind of a problem leaves out what changes" {
-    const gpa = std.testing.allocator;
-    const a = try kindOf(gpa, "Dlg2 cannot be left: no available action");
-    defer gpa.free(a);
-    try std.testing.expectEqualStrings("DlgN cannot be left", a);
-    const b = try kindOf(gpa, "request 12 (Op.Run) lost");
-    defer gpa.free(b);
-    try std.testing.expectEqualStrings("request N", b);
-}

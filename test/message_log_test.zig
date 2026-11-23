@@ -28,6 +28,9 @@ const Busy = struct {
     forms: uim.FormStore(M) = .init(gpa),
     ok: bool = true,
     trail: std.ArrayList(u8) = .empty,
+    /// The simulator's session ends without destroying it: the test reads it afterwards, and
+    /// frees it (`free`).
+    kept: bool = false,
 
     fn create() *Busy {
         const c = must(gpa.create(Busy));
@@ -36,12 +39,31 @@ const Busy = struct {
         return c;
     }
 
-    fn destroy(c: *Busy) void {
+    pub fn destroy(c: *Busy) void {
+        if (!c.kept) c.free();
+    }
+
+    fn free(c: *Busy) void {
         c.trail.deinit(gpa);
         c.forms.deinit();
         c.runtime.destroy();
         gpa.destroy(c);
     }
+
+    /// Makes the one core of a session, kept past its end in `core`, its runtime recording into
+    /// `log`, which the session passes what its runtime tells it on to.
+    const Keep = struct {
+        core: *?*Busy,
+        log: *Recorded(M),
+
+        pub fn make(k: *const Keep, _: Allocator) !*Busy {
+            const c = create();
+            c.kept = true;
+            c.runtime.recorder = k.log.log.recorder();
+            k.core.* = c;
+            return c;
+        }
+    };
 
     fn note(c: *Busy, comptime format: []const u8, args: anytype) void {
         must(c.trail.print(gpa, format ++ ";", args));
@@ -161,10 +183,16 @@ fn Recorded(comptime M: type) type {
 
         /// A log for `rt`, set as its recorder.
         fn create(rt: *uim.Runtime(M)) *Self {
+            const r = unset();
+            rt.recorder = r.log.recorder();
+            return r;
+        }
+
+        /// A log no runtime records into yet.
+        fn unset() *Self {
             const r = must(gpa.create(Self));
             r.out = .init(gpa);
             r.log = .init(&r.out.writer, {});
-            rt.recorder = r.log.recorder();
             return r;
         }
 
@@ -271,15 +299,20 @@ const Session = struct {
 test "a replayed session of every kind of message reaches the state and the view of the recorded one" {
     const Kind = std.meta.Tag(Busy.Log.Input);
     var kinds: std.EnumSet(Kind) = .empty;
-    for (0..8) |seed| {
-        const original = Busy.create();
-        defer original.destroy();
-        const recorded = Recorded(Busy.M).create(original.runtime);
+    if (!uim.sim.Scheduled.supported) return error.SkipZigTest;
+    // A report of progress comes from the shell for an effect it runs, of an operation few
+    // sessions send: the 26th seed is the first to send one.
+    for (0..26) |seed| {
+        const recorded = Recorded(Busy.M).unset();
         defer recorded.destroy();
-        var s: Busy.S.Simulator = .init(gpa, original.runtime, original.world, seed, .{});
-        defer s.deinit();
-        try expect(try s.run(300) == null);
+        var kept: ?*Busy = null;
+        const keep: Busy.Keep = .{ .core = &kept, .log = recorded };
+        try expect(try Busy.S.simulateScheduled(gpa, &keep, seed, 300) == null);
+        const original = kept.?;
+        defer original.free();
+        // What the session set in its runtime ended with it.
         original.runtime.recorder = null;
+        original.runtime.probe = null;
         var read = try Busy.Log.Reader.init(gpa, recorded.text());
         defer read.deinit();
         while (try read.next()) |line| kinds.insert(std.meta.activeTag(line.input));
@@ -289,11 +322,12 @@ test "a replayed session of every kind of message reaches the state and the view
         try expectSame(original, copy);
     }
     // The simulator sends every kind of message but a refusal, which a driver
-    // sends for a message it could not read, and the end of a run, which a
-    // runner tells of (below).
+    // sends for a message it could not read, the end of a run, which a runner
+    // tells of (below), and a refresh: a session reads what the events show.
     var all: std.EnumSet(Kind) = .full;
     all.remove(.refuse);
     all.remove(.end_run);
+    all.remove(.refresh);
     try expect(kinds.supersetOf(all));
 }
 

@@ -1,7 +1,7 @@
 //! Random sessions through a host (`Simulation(M).simulateHosted`, architecture.md section 5.1):
 //! the world's `execute` runs on the host's threads, and the session chooses on the core thread.
-//! A world with a fault planted to show only in some orders, which the simulator never takes,
-//! is found through the host, and the history of the session replays to the same violation;
+//! A world with a fault planted to show only in some orders is found through the host, and the
+//! history of the session replays to the same violation;
 //! a world without it keeps every invariant, and is handed the calls the runtime holds. A session
 //! quits now and then: most run long, and some quit before their budget.
 //!
@@ -242,13 +242,7 @@ const Core = struct {
 
 test "a fault that shows only in some orders is found through a host, and its history replays to it" {
     const planted: Core.Make = .{ .planted = true };
-    // The simulator hands a result to the core as it executes the effect: it never finds it.
-    for (0..20) |seed| if (try S.simulate(gpa, &planted, seed, 100)) |v| {
-        defer v.deinit();
-        std.debug.print("{f}\n", .{v});
-        return error.TestUnexpectedViolation;
-    };
-    // Through a host, a check comes between a put an executor made and its result now and then.
+    // A check comes between a put an executor made and its result now and then.
     const found = for (0..64) |seed| {
         if (try S.simulateHosted(gpa, io, &planted, seed, 60)) |v| break v;
     } else return error.TestExpectedViolation;

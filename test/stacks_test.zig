@@ -430,17 +430,37 @@ test "a machine driven past its bound fails where the check refuses it" {
     );
 }
 
-test "the simulator reports a stack past the bound as a violation, with the seed that replays to it" {
+/// A core of `Looped` for the simulator, with a world of no hooks.
+const LoopedCore = struct {
     const S = uim.sim.Simulation(Looped);
-    var core: Plain = .{};
-    var nothing: struct {} = .{};
+
+    gpa: Allocator,
+    core: Plain = .{},
+    runtime: *S.Rt,
+    world: S.World,
+
+    pub fn destroy(c: *LoopedCore) void {
+        c.runtime.destroy();
+        c.gpa.destroy(c);
+    }
+
+    const Make = struct {
+        pub fn make(_: *const Make, a: Allocator) !*LoopedCore {
+            const c = try a.create(LoopedCore);
+            c.* = .{ .gpa = a, .runtime = undefined, .world = .of(&c.core) };
+            c.runtime = S.Rt.create(a, .of(&c.core));
+            return c;
+        }
+    };
+};
+
+test "the simulator reports a stack past the bound as a violation, with the seed that runs to it again" {
+    if (!uim.sim.Scheduled.supported) return error.SkipZigTest;
+    const S = LoopedCore.S;
+    const mk: LoopedCore.Make = .{};
     var found = false;
     for (0..20) |seed| {
-        const rt = uim.Runtime(Looped).create(gpa, .of(&core));
-        defer rt.destroy();
-        var s: S.Simulator = .init(gpa, rt, .of(&nothing), seed, .{});
-        defer s.deinit();
-        const violation = try s.run(200) orelse continue;
+        const violation = try S.simulateScheduled(gpa, &mk, seed, 200) orelse continue;
         defer violation.deinit();
         try expectEqual(seed, violation.seed);
         try expectEqualStrings(

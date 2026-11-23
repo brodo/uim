@@ -1,6 +1,6 @@
 //! The points of a session through a host (`Simulation(M).PointSet`, architecture.md section
-//! 5.1): a session counts the points of the machine it reaches, of every kind an exploration on
-//! one thread counts, and the replay of its history counts the same. It plays the shell for the
+//! 5.1): a session counts the points of the machine it reaches, of every kind an exploration
+//! counts, and the replay of its history counts the same. It plays the shell for the
 //! effects a coin of its seed leaves without an executor, and reports late for a step its call
 //! has left, which needs those effects: a host refuses a shell's report for a call whose effect
 //! an executor runs.
@@ -325,8 +325,9 @@ test "on a scheduler, sessions reach points of every kind, each history replays 
     // A session that quits at once reaches the start and its quit.
     try expect(fewest >= 2);
 
-    // An exploration on one thread with as many messages.
-    const explored = try S.explore(gpa, io, &fine, &.{1}, .{ .rounds = sessions * budget / 20, .messages = 20 });
+    // An exploration with as many messages.
+    const rounds = sessions * budget / 20;
+    const explored = try S.exploreScheduled(gpa, io, &fine, &.{1}, .{ .rounds = rounds, .messages = 20 });
     defer explored.deinit();
     try expect(explored.violation == null);
     var by_exploration: S.PointSet = .{};
@@ -340,12 +341,12 @@ test "on a scheduler, sessions reach points of every kind, each history replays 
     say("points by kind: machine / exploration ({d} rounds) / {d} sessions through a host\n", .{
         explored.coverage.rounds, sessions,
     });
-    for (kinds, of_machine, explored_kinds, session_kinds) |kind, has, one_thread, hosted| {
-        if (has != 0) say("  {t}: {d} / {d} / {d}\n", .{ kind, has, one_thread, hosted });
+    for (kinds, of_machine, explored_kinds, session_kinds) |kind, has, by_rounds, hosted| {
+        if (has != 0) say("  {t}: {d} / {d} / {d}\n", .{ kind, has, by_rounds, hosted });
     }
     say("  all: {d} / {d} / {d}\n", .{ S.points.len, by_exploration.count(), by_sessions.count() });
-    for (S.points, by_exploration.at, by_sessions.at) |p, one_thread, hosted| {
-        if (one_thread != hosted) say("  {f}: the {s} alone\n", .{ p, if (hosted) "sessions" else "exploration" });
+    for (S.points, by_exploration.at, by_sessions.at) |p, by_rounds, hosted| {
+        if (by_rounds != hosted) say("  {f}: the {s} alone\n", .{ p, if (hosted) "sessions" else "exploration" });
     }
 
     // The machine has points of 21 kinds, and the sessions reach points of each: what the
@@ -367,7 +368,7 @@ test "on a scheduler, sessions reach points of every kind, each history replays 
     try expectEqual(21, kinds_of_machine);
     // Point by point, the sessions reach what the exploration reaches, 41 of its 42, but a quit
     // in the dialog of an error: a session quits once in a few hundred messages.
-    for (S.points, by_exploration.at, by_sessions.at) |p, one_thread, hosted| if (one_thread and !hosted) {
+    for (S.points, by_exploration.at, by_sessions.at) |p, by_rounds, hosted| if (by_rounds and !hosted) {
         if (p == .action and p.action.action == .quit) continue;
         std.debug.print("the exploration reached {f}, and no session through a host\n", .{p});
         return error.TestExpectedPoint;

@@ -408,34 +408,27 @@ test "each point's prefix, a place of a session of turns, runs again to the poin
     try expect(deepest >= 3);
 }
 
-test "the exploration through a host reaches what the exploration on one thread reaches" {
+test "the exploration reaches every point of the machine a call can reach" {
     if (!Scheduled.supported) return error.SkipZigTest;
     const seeds = [_]u64{ 1, 2 };
     const scheduled = try S.exploreScheduled(gpa, io, &fine, &seeds, budget);
     defer scheduled.deinit();
     if (scheduled.violation) |v| return unexpected(v);
-    const one_thread = try S.explore(gpa, io, &fine, &seeds, budget);
-    defer one_thread.deinit();
-    try expect(one_thread.violation == null);
 
     const through_host = pointsOf(scheduled.coverage);
-    const on_one_thread = pointsOf(one_thread.coverage);
-    say("points by kind: exploration on one thread ({d} rounds) / through a host ({d} rounds)\n", .{
-        one_thread.coverage.rounds, scheduled.coverage.rounds,
-    });
-    for (kinds, countKinds(&on_one_thread), countKinds(&through_host)) |kind, one, hosted| {
-        if (one + hosted != 0) say("  {t}: {d} / {d}\n", .{ kind, one, hosted });
+    say("points by kind: of the machine / reached ({d} rounds)\n", .{scheduled.coverage.rounds});
+    var all: S.PointSet = .{};
+    for (S.points) |p| all.put(p);
+    for (kinds, countKinds(&all), countKinds(&through_host)) |kind, has, hosted| {
+        if (has != 0) say("  {t}: {d} / {d}\n", .{ kind, has, hosted });
     }
-    for (S.points, on_one_thread.at, through_host.at) |p, one, hosted| {
-        if (one != hosted) say("  {f}: {s} alone\n", .{ p, if (hosted) "through a host" else "on one thread" });
-    }
-    for (scheduled.coverage.missed) |p| say("  missed through a host: {f}\n", .{p});
-    for (scheduled.coverage.explorations) |e| say("  seed {d} through a host: {d} rounds\n", .{ e.seed, e.rounds });
-    // Each reaches the same 42 points of the 44 of the machine, of each of its 21 kinds, in 400
-    // rounds of each seed. Neither reports late for a put or a read: the app core ends every call
-    // at them, which the machine's tables don't say, so no call leaves their step for another.
-    try expect(through_host.eql(&on_one_thread));
-    try expect(scheduled.coverage.missed.len == one_thread.coverage.missed.len);
+    for (scheduled.coverage.missed) |p| say("  missed: {f}\n", .{p});
+    for (scheduled.coverage.explorations) |e| say("  seed {d}: {d} rounds\n", .{ e.seed, e.rounds });
+    // It reaches 42 points of the 44 of the machine, of each of its 21 kinds, in 400 rounds of
+    // each seed. It reports late for no put and no read: the app core ends every call at them,
+    // which the machine's tables don't say, so no call leaves their step for another.
+    try expectEqual(2, scheduled.coverage.missed.len);
+    for (scheduled.coverage.missed) |p| try expect(p == .stale);
 }
 
 test "a planted fault is found, named by its round, and its turns and its history run again to it" {

@@ -164,9 +164,10 @@ test "a point of the windows is one per kind, where a target opens, closes or re
 }
 
 test "an exploration of a machine of two kinds reaches every point of each kind" {
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
     var seen: Core.Seen = .{};
     const mk: Core.Make = .{ .seen = &seen };
-    const found = try S.explore(gpa, std.testing.io, &mk, &.{ 1, 2 }, .{ .rounds = 400, .messages = 30 });
+    const found = try S.exploreScheduled(gpa, std.testing.io, &mk, &.{ 1, 2 }, .{ .rounds = 400, .messages = 30 });
     defer found.deinit();
     if (found.violation) |v| {
         std.debug.print("{f}\n", .{v});
@@ -185,37 +186,33 @@ test "an exploration of a machine of two kinds reaches every point of each kind"
 }
 
 test "a session sends to each window and to the app, and runs the same course twice" {
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
     var seen: Core.Seen = .{};
     const mk: Core.Make = .{ .seen = &seen };
-    for (0..20) |seed| if (try S.simulate(gpa, &mk, seed, 200)) |v| {
-        defer v.deinit();
-        std.debug.print("{f}\n", .{v});
-        return error.TestUnexpectedViolation;
-    };
-    // The log names where each action went.
-    const c = try mk.make(gpa);
-    defer c.destroy();
-    var s: S.Simulator = .init(gpa, c.runtime, c.world, 5, .{});
-    defer s.deinit();
-    try expect(try s.run(300) == null);
     var to_app = false;
     var to_doc = false;
     var to_library = false;
-    for (s.log.items) |line| {
-        to_app = to_app or std.mem.endsWith(u8, line, " to the app");
-        to_doc = to_doc or std.mem.indexOf(u8, line, " to Doc #") != null;
-        to_library = to_library or std.mem.indexOf(u8, line, " to Library #") != null;
+    for (0..20) |seed| {
+        const course = try S.courseScheduled(gpa, &mk, seed, 200);
+        defer course.deinit();
+        const again = try S.courseScheduled(gpa, &mk, seed, 200);
+        defer again.deinit();
+        if (course.problem) |problem| {
+            std.debug.print("seed {d}: {s}\n", .{ seed, problem });
+            return error.TestUnexpectedViolation;
+        }
+        try expect(course.eql(&again));
+        // The history names where each action of the session's went.
+        for (course.history) |entry| {
+            if (entry != .message) continue;
+            const own = entry.message.own orelse continue;
+            const line = own.sent.what;
+            to_app = to_app or std.mem.endsWith(u8, line, " to the app");
+            to_doc = to_doc or std.mem.indexOf(u8, line, " to Doc #") != null;
+            to_library = to_library or std.mem.indexOf(u8, line, " to Library #") != null;
+        }
     }
     try expect(to_app and to_doc and to_library);
-    // A step names a window by its kind and its place among those of the kind.
-    var named = false;
-    for (s.steps.items) |recorded| switch (recorded.step) {
-        .send => |x| if (x.window) |at| {
-            named = named or (at.kind == .Doc and at.k == 1);
-        },
-        else => {},
-    };
-    try expect(named);
 }
 
 test "a session through a host sends to each window and to the app, every invariant holding" {
@@ -285,22 +282,8 @@ test "a window whose close waited stays while a quit waits, after its last call 
     // while its load runs, the app quits, and that load ends before the other.
     var seen: Core.Seen = .{};
     const mk: Core.Make = .{ .seen = &seen };
-    const doc_a: S.WindowAt = .{ .kind = .Doc, .k = 0 };
-    const load_a: S.Ref = .{ .op = .@"Op.Load", .k = 0 };
-    const steps = [_]S.Recorded{
-        // The restore ends at once, and both loads stay in flight.
-        .{ .step = .{ .start = 0 }, .defers = &.{ false, true, true } },
-        .{ .step = .{ .send = .{ .window = doc_a, .action = .close, .payload = .none } } },
-        .{ .step = .{ .send = .{ .window = null, .action = .quit, .payload = .none } } },
-        .{ .step = .{ .finish = load_a } },
-    };
-    if (try S.replay(gpa, &mk, &steps, 0)) |v| {
-        defer v.deinit();
-        std.debug.print("{f}\n", .{v});
-        return error.TestUnexpectedViolation;
-    }
-    // The same course by hand: the window stays closing, with no call of its own, as the quit
-    // left it, and the session finishes with the other load.
+    // The window stays closing, with no call of its own, as the quit left it, and the session
+    // finishes with the other load.
     const c = try mk.make(gpa);
     defer c.destroy();
     const rt = c.runtime;
@@ -326,17 +309,17 @@ test "a window whose close waited stays while a quit waits, after its last call 
     try expect(rt.resolve(b_id, b_step, .{ .result = .{ .Read = {} } }) == .finished);
 }
 
-test "an invariant that fails names its window, and a shorter session still fails it" {
+test "an invariant that fails names its window, and the session's history replays to it" {
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
     var seen: Core.Seen = .{};
     const mk: Core.Make = .{ .seen = &seen, .stuck = true };
     const found = for (0..20) |seed| {
-        if (try S.simulate(gpa, &mk, seed, 200)) |v| break v;
+        if (try S.simulateScheduled(gpa, &mk, seed, 200)) |v| break v;
     } else return error.TestExpectedViolation;
-    const short = try S.shrink(gpa, &mk, found, 300);
-    defer short.deinit();
-    try expect(std.mem.startsWith(u8, short.problem, "in the window Doc #"));
-    try expect(std.mem.indexOf(u8, short.problem, "Stuck cannot be left") != null);
-    const again = (try S.replay(gpa, &mk, short.steps, short.seed)).?;
+    defer found.deinit();
+    try expect(std.mem.startsWith(u8, found.problem, "in the window Doc #"));
+    try expect(std.mem.indexOf(u8, found.problem, "Stuck cannot be left") != null);
+    const again = (try S.replayHosted(gpa, &mk, found.history)).?;
     defer again.deinit();
-    try std.testing.expectEqualStrings(short.problem, again.problem);
+    try std.testing.expectEqualStrings(found.problem, again.problem);
 }

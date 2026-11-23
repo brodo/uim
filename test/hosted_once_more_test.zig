@@ -98,8 +98,9 @@ const Core = struct {
 const not_run = "Scan was started while it ran, and didn't run once more after its call ended, its condition held";
 
 test "an exploration reports a marked call after which the task didn't run once more" {
+    if (!uim.sim.Scheduled.supported) return error.SkipZigTest;
     const lying: Core.Make = .{ .lies = true };
-    const found = try S.explore(gpa, io, &lying, &.{1}, .{ .rounds = 100, .messages = 30 });
+    const found = try S.exploreScheduled(gpa, io, &lying, &.{1}, .{ .rounds = 100, .messages = 30 });
     defer found.deinit();
     const v = found.violation orelse return error.TestExpectedViolation;
     try expectEqualStrings(not_run, v.problem);

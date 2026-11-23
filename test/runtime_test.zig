@@ -1742,16 +1742,32 @@ test "the host, the C ABI and the simulator run a machine with nothing but views
     C.destroy(core);
     try std.testing.expectEqual(3, seen.shown.load(.monotonic));
 
+    if (!uim.sim.Scheduled.supported) return;
     const S = uim.sim.Simulation(rt_bare);
-    var project: BareProject = undefined;
-    var nothing: struct {} = .{};
-    for (0..5) |seed| {
-        const rt = BareProject.R.create(std.testing.allocator, project.app());
-        defer rt.destroy();
-        var s: S.Simulator = .init(std.testing.allocator, rt, .of(&nothing), seed, .{});
-        defer s.deinit();
-        try std.testing.expectEqual(null, try s.run(40));
-    }
+    const Core = struct {
+        const Self = @This();
+
+        gpa: Allocator,
+        project: BareProject = .{},
+        runtime: *S.Rt,
+        world: S.World,
+
+        pub fn destroy(c: *Self) void {
+            c.runtime.destroy();
+            c.gpa.destroy(c);
+        }
+
+        const Make = struct {
+            pub fn make(_: *const Make, a: Allocator) !*Self {
+                const c = try a.create(Self);
+                c.* = .{ .gpa = a, .runtime = undefined, .world = .of(&c.project) };
+                c.runtime = S.Rt.create(a, c.project.app());
+                return c;
+            }
+        };
+    };
+    const mk: Core.Make = .{};
+    for (0..5) |seed| try std.testing.expect(try S.simulateScheduled(std.testing.allocator, &mk, seed, 40) == null);
 }
 
 // ---- reducers: the request of a call, its action, a refused result ----

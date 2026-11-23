@@ -362,9 +362,10 @@ test "a reason a view can give is a point, and an exploration reaches each while
     defer gpa.free(text);
     try expectEqualStrings(".{ .reason = .{ .view = .Edit, .reason = .{ .canEnter = .locked } } }", text);
 
+    if (!uim.sim.Scheduled.supported) return error.SkipZigTest;
     var withheld: usize = 0;
     const mk: World.Make = .{ .withheld = &withheld };
-    const found = try S.explore(gpa, std.testing.io, &mk, &.{3}, .{ .rounds = 200, .messages = 30 });
+    const found = try S.exploreScheduled(gpa, std.testing.io, &mk, &.{3}, .{ .rounds = 200, .messages = 30 });
     defer found.deinit();
     if (found.violation) |v| {
         std.debug.print("{s}\n", .{v.problem});
@@ -375,7 +376,7 @@ test "a reason a view can give is a point, and an exploration reaches each while
         if (!found.coverage.has(p)) std.debug.print("not reached: {f}\n", .{p});
         try expect(found.coverage.has(p));
     };
-    try expect(try S.simulate(gpa, &mk, 5, 200) == null);
+    try expect(try S.simulateScheduled(gpa, &mk, 5, 200) == null);
 }
 
 // ---- the log ----

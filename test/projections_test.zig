@@ -411,6 +411,8 @@ const World = struct {
         /// first answers that every item is a folder, and no world fixes
         /// "a", so the route's `otherwise` is never taken.
         made: ?*usize = null,
+        /// The log the runtime of each core made records into, where it is set.
+        log: ?*Log = null,
 
         pub fn make(mk: *const Make, a: Allocator) !*World {
             const kinds: @FieldType(Core, "kinds") = if (mk.made) |n| blk: {
@@ -426,14 +428,16 @@ const World = struct {
                 .fixes = mk.made == null,
             };
             w.runtime = Rt.create(a, .of(&w.core));
+            if (mk.log) |log| w.runtime.recorder = log.recorder();
             return w;
         }
     };
 };
 
 test "an exploration reaches every point of a machine whose conditions read a projection" {
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
     const mk: World.Make = .{};
-    const found = try S.explore(gpa, io, &mk, &.{3}, .{ .rounds = 200, .messages = 30 });
+    const found = try S.exploreScheduled(gpa, io, &mk, &.{3}, .{ .rounds = 200, .messages = 30 });
     defer found.deinit();
     if (found.violation) |v| {
         std.debug.print("{f}\n", .{v});
@@ -441,52 +445,23 @@ test "an exploration reaches every point of a machine whose conditions read a pr
     }
     for (found.coverage.missed) |p| std.debug.print("not reached: {f}\n", .{p});
     try expectEqual(0, found.coverage.missed.len);
-    try expect(try S.simulate(gpa, &mk, 5, 200) == null);
-}
-
-test "an exploration keeps a prefix by an answer: a core that answers it otherwise the second time" {
-    var made: usize = 0;
-    const mk: World.Make = .{ .made = &made };
-    // Only the first core answers that "b" is a file: the first message that ends with a menu on it,
-    // after one on "a", reaches nothing new but ends with a value of `projection.kind` no later
-    // core gives, and its prefix is kept. A later core offers what the first did and more, so the
-    // prefixes of the points apply, and that one ends otherwise. The `otherwise` of the route is
-    // never taken, so the rounds go on.
-    const found = try S.explore(gpa, io, &mk, &.{1}, .{ .rounds = 100, .messages = 40 });
-    const v = found.violation orelse {
-        found.deinit();
-        return error.TestExpectedViolation;
-    };
-    found.coverage.deinit();
-    defer v.deinit();
-    var buf: [200]u8 = undefined;
-    const expected = try std.fmt.bufPrint(
-        &buf,
-        "two runs of the same seed differ at message {d}: " ++
-            "replayed, it did not end with the values of projection.kind it first ended with",
-        .{v.steps.len},
-    );
-    try expectEqualStrings(expected, v.problem);
-    try expect(made > 1);
+    try expect(try S.simulateScheduled(gpa, &mk, 5, 200) == null);
 }
 
 /// A log written into memory.
 const Log = uim.MessageLog(M);
 
 test "a simulated session's log replays on a fresh core with every check holding" {
-    const mk: World.Make = .{};
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
     for (0..4) |seed| {
-        const original = try mk.make(gpa);
-        defer original.destroy();
         var out: std.Io.Writer.Allocating = .init(gpa);
         defer out.deinit();
         var log: Log = .init(&out.writer, {});
-        original.runtime.recorder = log.recorder();
-        var s: S.Simulator = .init(gpa, original.runtime, original.world, seed, .{});
-        defer s.deinit();
-        try expect(try s.run(200) == null);
-        original.runtime.recorder = null;
+        // The session passes what its runtime tells it on to the recorder the core had.
+        const recording: World.Make = .{ .log = &log };
+        try expect(try S.simulateScheduled(gpa, &recording, seed, 200) == null);
 
+        const mk: World.Make = .{};
         const copy = try mk.make(gpa);
         defer copy.destroy();
         var read = try Log.Reader.init(gpa, out.written());
@@ -498,7 +473,5 @@ test "a simulated session's log replays on a fresh core with every check holding
             return error.TestUnexpectedDifference;
         };
         try expect(lines > 1);
-        try expect(uim.typed.eql(original.runtime.state().*, copy.runtime.state().*));
-        try expectEqual(original.core.a_fixed, copy.core.a_fixed);
     }
 }

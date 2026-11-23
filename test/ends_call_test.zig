@@ -154,8 +154,9 @@ test "an effect asked for after one that ends its call is not: the call fails wi
 }
 
 test "a simulation reports a call that asks for an effect after one that ends it" {
+    if (!uim.sim.Scheduled.supported) return error.SkipZigTest;
     const mk: Core.Make = .{ .asks_after = true };
-    const found = try S.explore(gpa, io, &mk, &.{1}, .{ .rounds = 20, .messages = 20 });
+    const found = try S.exploreScheduled(gpa, io, &mk, &.{1}, .{ .rounds = 20, .messages = 20 });
     defer found.deinit();
     const v = found.violation orelse return error.TestExpectedViolation;
     try expect(std.mem.indexOf(u8, v.problem, "Internal") != null);
@@ -167,8 +168,9 @@ test "an exploration has no point of a late report for an effect that ends its c
         .source_twice => return error.TestUnexpectedPoint,
         else => {},
     };
+    if (!uim.sim.Scheduled.supported) return error.SkipZigTest;
     const mk: Core.Make = .{};
-    const found = try S.explore(gpa, io, &mk, &.{1}, .{ .rounds = 100, .messages = 30 });
+    const found = try S.exploreScheduled(gpa, io, &mk, &.{1}, .{ .rounds = 100, .messages = 30 });
     defer found.deinit();
     if (found.violation) |v| std.debug.print("{s}\n", .{v.problem});
     try expect(found.violation == null);

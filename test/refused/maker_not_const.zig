@@ -32,5 +32,5 @@ const Make = struct {
 
 test {
     var mk: Make = .{};
-    _ = try S.explore(std.testing.allocator, std.testing.io, &mk, &.{ 1, 2 }, .{ .rounds = 1, .messages = 1 });
+    _ = try S.exploreScheduled(std.testing.allocator, std.testing.io, &mk, &.{ 1, 2 }, .{ .rounds = 1, .messages = 1 });
 }

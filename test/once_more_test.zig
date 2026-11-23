@@ -315,8 +315,9 @@ test "a simulation has the points of a task run once more for each such task, an
     defer gpa.free(text);
     try expectEqualStrings(".{ .while_running = .Look } .{ .once_more = .Scan }", text);
 
+    if (!uim.sim.Scheduled.supported) return error.SkipZigTest;
     const mk: Core.Make = .{};
-    const found = try S.explore(gpa, io, &mk, &.{1}, .{ .rounds = 100, .messages = 30 });
+    const found = try S.exploreScheduled(gpa, io, &mk, &.{1}, .{ .rounds = 100, .messages = 30 });
     defer found.deinit();
     if (found.violation) |v| std.debug.print("{s}\n", .{v.problem});
     try expect(found.violation == null);
@@ -341,8 +342,9 @@ test "a task run once more whose call ends at its first step runs once more, and
     try expectEqual(0, c.runtime.calls(arena.allocator()).len);
     try expectEqualStrings("Blink;Blink;", c.heard.items);
 
+    if (!uim.sim.Scheduled.supported) return error.SkipZigTest;
     const mk: Core.Make = .{};
-    const found = try S.explore(gpa, io, &mk, &.{2}, .{ .rounds = 100, .messages = 30 });
+    const found = try S.exploreScheduled(gpa, io, &mk, &.{2}, .{ .rounds = 100, .messages = 30 });
     defer found.deinit();
     if (found.violation) |v| std.debug.print("{s}\n", .{v.problem});
     try expect(found.violation == null);

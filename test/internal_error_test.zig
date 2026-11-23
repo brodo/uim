@@ -118,14 +118,15 @@ test "the probe is told the error a call ended with, which a quiet route doesn't
 }
 
 test "an exploration reports a call that ends in Internal by a quiet route" {
+    if (!uim.sim.Scheduled.supported) return error.SkipZigTest;
     const broken: Core.Make = .{ .breaks = true };
-    const found = try S.explore(gpa, io, &broken, &.{1}, .{ .rounds = 20, .messages = 20 });
+    const found = try S.exploreScheduled(gpa, io, &broken, &.{1}, .{ .rounds = 20, .messages = 20 });
     defer found.deinit();
     const v = found.violation orelse return error.TestExpectedViolation;
     try expectEqualStrings("an operation ended in Internal: Broken", v.problem);
     // A world that doesn't break keeps every invariant.
     const fine: Core.Make = .{ .breaks = false };
-    const kept = try S.explore(gpa, io, &fine, &.{1}, .{ .rounds = 20, .messages = 20 });
+    const kept = try S.exploreScheduled(gpa, io, &fine, &.{1}, .{ .rounds = 20, .messages = 20 });
     defer kept.deinit();
     if (kept.violation) |w| std.debug.print("{s}\n", .{w.problem});
     try expect(kept.violation == null);

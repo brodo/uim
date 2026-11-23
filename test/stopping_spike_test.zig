@@ -471,9 +471,10 @@ test "a host tells the effect a stopping call asks for to stop as it hands it ou
 }
 
 test "an exploration reaches a close and a quit that stop calls, and every point of them" {
+    if (!uim.sim.Scheduled.supported) return error.SkipZigTest;
     var seen: Seen = .{};
     const mk: Core.Make = .{ .seen = &seen };
-    const found = try S.explore(gpa, std.testing.io, &mk, &.{ 1, 2 }, .{ .rounds = 300, .messages = 40 });
+    const found = try S.exploreScheduled(gpa, std.testing.io, &mk, &.{ 1, 2 }, .{ .rounds = 300, .messages = 40 });
     defer found.deinit();
     if (found.violation) |v| {
         std.debug.print("{f}\n", .{v});

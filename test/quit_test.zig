@@ -398,8 +398,9 @@ test "an exploration reaches the point of a quit that waited, and every call end
     defer gpa.free(text);
     try expectEqualStrings(".quitting", text);
 
+    if (!uim.sim.Scheduled.supported) return error.SkipZigTest;
     const mk: Core.Make = .{};
-    const found = try S.explore(gpa, io, &mk, &.{ 1, 2 }, .{ .rounds = 200, .messages = 30 });
+    const found = try S.exploreScheduled(gpa, io, &mk, &.{ 1, 2 }, .{ .rounds = 200, .messages = 30 });
     defer found.deinit();
     if (found.violation) |v| std.debug.print("{s}\n", .{v.problem});
     try expect(found.violation == null);

@@ -276,8 +276,10 @@ pub fn Host(comptime M: type) type {
             done: Message,
             arena_state: ArenaAllocator,
 
+            /// The work of a job the host made: a `Work` may be aligned more than its job, as
+            /// where an outcome holds an `i128`.
             fn of(job: *Job) *Work {
-                return @fieldParentPtr("job", job);
+                return @alignCast(@fieldParentPtr("job", job));
             }
 
             fn cancel(work: *Work) void {

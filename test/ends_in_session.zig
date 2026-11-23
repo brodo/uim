@@ -5,7 +5,7 @@
 //! (`uim.sim.sessions`,architecture.md section 5.1): its kind, its seed, the call that runs it
 //! again and its messages or its history so far.
 //!
-//!     ends_in_session simulate|explore|explored|scheduled|threads|replay <seed> <budget>
+//!     ends_in_session explored|scheduled|threads|replay <seed> <budget>
 //!
 //! `explored` runs an exploration of sessions through a host on a scheduler (`exploreScheduled`).
 //!
@@ -132,9 +132,9 @@ const Core = struct {
     };
 };
 
-const Kind = enum { simulate, explore, explored, scheduled, threads, replay };
+const Kind = enum { explored, scheduled, threads, replay };
 
-const usage = "usage: ends_in_session simulate|explore|explored|scheduled|threads|replay <seed> <budget>\n";
+const usage = "usage: ends_in_session explored|scheduled|threads|replay <seed> <budget>\n";
 
 pub fn main(init: std.process.Init) !u8 {
     const gpa = init.gpa;
@@ -157,11 +157,6 @@ pub fn main(init: std.process.Init) !u8 {
     var asserts = true;
     const maker: Core.Make = .{ .asserts = &asserts };
     switch (kind) {
-        .simulate => if (try S.simulate(gpa, &maker, seed, budget)) |v| v.deinit(),
-        .explore => {
-            const found = try S.explore(gpa, init.io, &maker, &.{seed}, .{ .rounds = 50, .messages = budget });
-            found.deinit();
-        },
         .explored => if (comptime uim.sim.Scheduled.supported) {
             const found = try S.exploreScheduled(gpa, init.io, &maker, &.{seed}, .{ .rounds = 50, .messages = budget });
             found.deinit();

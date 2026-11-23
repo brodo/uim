@@ -93,7 +93,7 @@ ends (`src/sessions.zig`) handles the signal of an abort and writes to the stand
 
 "Pure" means no IO, no clock and no randomness. Time and ids come in as data. The runtime plus the
 app core is a deterministic function of the messages it receives: the simulator relies on it to
-run a seed again and replay its steps (§5.1), and a message log on it to bring a fresh core to
+run a seed again and replay a session's history (§5.1), and a message log on it to bring a fresh core to
 the state of a recorded session (§5.2).
 
 **The runtime and the host assert what they need and what they leave**
@@ -413,15 +413,15 @@ one message after another may read the event of its one window (`Runtime(M).One`
   - What: The core and fake executors fit together
   - Uses: `Host` + fake executors
 - Simulation
-  - What: Random sessions with invariants checked after every message, and explorations of
-    several seeds at once (§5.1); random sessions through a host, which find a fault of a world
-    that shows only in some orders of the host's threads, and whose history replays to it, and
-    which run long and quit now and then; the same sessions on a scheduler, where a seed takes
-    the same course every time and a session in which every task waits is a violation; the
-    points such a session reaches, which the replay of its history counts too, and the effects
-    it answers as the shell
-  - Uses: The simulator + fakes, driven by a seed; `zig build test -Dsanitize-thread` runs
-    the seeds of an exploration, and the host's threads, under the thread sanitizer
+  - What: Random sessions through a host with invariants checked after every event, and
+    explorations of such sessions, of several seeds at once (§5.1); sessions that find a fault
+    of a world that shows only in some orders of the host's threads, and whose history replays
+    to it, and which run long and quit now and then; the same sessions on a scheduler, where a
+    seed takes the same course every time and a session in which every task waits is a
+    violation; the points such a session reaches, which the replay of its history counts too,
+    and the effects it answers as the shell
+  - Uses: The simulator + fakes, driven by a seed; `zig build test -Dsanitize-thread` runs the
+    sessions on the host's threads under the thread sanitizer
   - Zig: `src/sim.zig` (the simulator), `src/scheduled.zig` (the scheduler, `sim.Scheduled`),
     `src/sessions.zig` (the sessions that run, named as the process ends, `sim.sessions`),
     `test/ends_in_session.zig` (a program the build runs, whose sessions end at an assertion),
@@ -429,8 +429,9 @@ one message after another may read the event of its one window (`Runtime(M).One`
     `test/hosted_points_test.zig` (the points of sessions through a host beside an
     exploration's, the same in the replay of each history, an effect answered as the shell and
     a report that is late),
-    `test/hosted_exploration_spike_test.zig` (a session on a scheduler continued with another
-    seed at a number of messages, and its violation shortened), and on a
+    `test/hosted_exploration_test.zig` (a session of turns, the prefixes of an exploration, which
+    run again to their points, and the points it reaches), `test/swarm_test.zig` (features left
+    out), and on a
     machine of two kinds `test/windows_sim_test.zig`: two windows of one kind and of two kinds,
     `.openEach`, `.openAt` and `.reopen`, the app's actions, a close while calls run, a quit
     that leaves a closing window as it is, the points of each kind, an invariant that names its
@@ -493,43 +494,41 @@ make the core's effects and their order explicit: "saving asks for `Note.Write {
 
 ### 5.1 Simulation testing
 
-Journeys test the paths someone thought of. A **simulation** sends random messages and checks
-after each one that the invariants still hold. It finds the combinations nobody wrote a journey
-for: a result that arrives after the user opened another notebook, or a menu-bar action used
-while a context menu is open.
+Journeys test the paths someone thought of. A **simulation** runs the machine through a host,
+sends random messages and checks after each event that the invariants still hold. It finds the
+combinations nobody wrote a journey for: a result that arrives after the user opened another
+notebook, or a menu-bar action used while a context menu is open.
 
 - **Messages.** The simulator picks among user actions with generated payloads, form edits,
   results and failures of effects in any order, progress, cancelling, tasks no source starts,
   changes from outside (**Changes from outside**), and what a run of a source posts. It also sends
   what a correct shell wouldn't (an unavailable action, a stale revision, a bad payload) and
-  checks that those are rejected and change nothing. Now and then it reports for a step a call
-  has left, while the call is at a later one: the outcome the effect ended with again, a
-  failure, or progress of it (a `late` step). The runtime must refuse it as `stale`, and nothing
-  shown may change.
+  checks that those are rejected. Now and then it reports, as the shell, for a step a call has
+  left, while the call is at a later one: the outcome the effect ended with again, a failure, or
+  progress of it (**Late reports**, below). The runtime must refuse it as `stale`.
 - **Windows.** The simulator sends to any window
   ([ADR 0216](../../docs/adr/index.md#0216)).
   It chooses a window among those of the last event, or the app, and an action offered there,
   the action that closes a window as any other, and sends an app action to no window; an edit
   goes to the window of its form, a stale revision is a window's, and a task of a kind starts in
-  a window of that kind with a view open. A step names a window by its kind and its place among
-  the open windows of that kind, which a replay of fewer steps still finds. While a close waits
+  a window of that kind with a view open. While a close waits
   for the calls of its window, the executor of one that can be cancelled gives up with
   `Cancelled`, as one told to stop does, and the runtime takes no cancel of it. While no window shows
   a view and a blocking call runs, as while the start waits, it sends no change from outside and
   starts no task of the app.
 - **Changes from outside.** The world's `disturb(arena, random)` changes the world outside the
-  app, with a generator of the step's own, and hands back what it did, a `Disturbed`:
+  app, with a generator of its own, and hands back what it did, a `Disturbed`:
   `.unchanged`, `.changed` for a change the core is told nothing of, or `.notified` with a
   notification of a kind no source posts
   ([ADR 0170](../../docs/adr/index.md#0170)).
-  A change, with a notification or none, is a step that holds its seed, and a replay makes it
-  again; `.unchanged` is no step. A change without a notification sends the core nothing, and
-  the invariants are checked after it as after any step: what the app shows must still hold
+  A change, with a notification or none, is an entry of the session's history that holds its
+  seed, and a replay makes it again; `.unchanged` is none. A change without a notification sends
+  the core nothing, and the invariants are checked after it: what the app shows must still hold
   against a world that changed behind it, where an invariant says so.
 - **Sources.** The simulator posts only for the runs that are on, which it reads from the
   runtime. The world is asked what a run posts (`World.post`, with the run's request and a
-  generator of the step's own), and posts nothing for one that is off. A source that
-  `uim.host.every` can run is an interval: it is due when the exploration chooses it, and posts
+  generator of its own), and posts nothing for one that is off. A source that
+  `uim.host.every` can run is an interval: it is due when the session chooses it, and posts
   its one kind that carries nothing, or starts its one task, without asking the world; for a
   kind that carries a time, the world is asked (**Time**). A task a run
   starts that can't start now doesn't, as with a host; any other refusal of a message of a run
@@ -540,22 +539,21 @@ while a context menu is open.
   start marked, not cancelled, a call of the task began in that message where a view is open
   and its `when` holds: it runs, or the runtime's probe told of it (`once_more`), as it does of
   a call that ended at its first step. Either is a violation otherwise. The marks are held
-  against the runtime after every message, whatever ended the call: a report of its effect, a
+  against the runtime after every event, whatever ended the call: a report of its effect, a
   newer call that let it begin and end at its first step, or a cancel of a step that waits for
-  the turn of its effect. A session through a host holds both, from what the runtime tells its
+  the turn of its effect. A session holds both, from what the runtime tells its
   recorder of each message, the refusals the host drops among it, and from what it tells the
   probe: a start taken while a call of the task ran (`while_running`) marks that call, and the
   task run once more (`once_more`) in the messages since the last event.
-- **A quit that waits.** An exploration sends the action that quits as any other it never sent
-  in its view, with calls in flight or none; a random session sends none, and a session through
-  a host sends it once in `quit_weight` sends of an action
-  ([ADR 0202](../../docs/adr/index.md#0202)). While a
-  quit waits, it goes on answering the effects held, failing them, reporting their progress and late reports, and the executor of a call that can be cancelled
-  gives up with `Cancelled`, as one told to stop does; it also sends what a shell may send
-  meanwhile, an edit, a task, a notification, which the runtime must refuse as `busy` and which
-  may change nothing shown. It holds that no action is offered or withheld, no call can be
-  cancelled, the views stay as the quit left them, and that every call ends: once every
-  executor has answered, the session is finished, and a window whose close waited has closed.
+- **A quit that waits.** A session sends the action that quits once in `quit_weight` sends of an
+  action, and an exploration as any other it never sent in its view, with calls in flight or none
+  ([ADR 0202](../../docs/adr/index.md#0202)). While a quit waits, it goes on answering the
+  effects of the shell's it holds, failing them, reporting their progress and late reports, and
+  the executor of a call that can be cancelled gives up with `Cancelled`, as one told to stop
+  does; it also sends what a shell may send meanwhile, an edit, a notification, which the runtime
+  must refuse as `busy`. It holds that no action is offered or withheld, no call can be
+  cancelled, the views stay as the quit left them, and that every call ends: the session ends at
+  the `finished` once every executor has answered.
 - **A job told to stop.** The world's `execute` is told whether its executor was told to stop
   by the time the effect began (`job.told_to_stop`): the request came marked, as an effect a
   call asks for while it stops does, or its call stops, is cancelling or was replaced. It
@@ -569,9 +567,9 @@ while a context menu is open.
   posts whose kind carries a time, a `uim.Instant`, as it is asked for any source, so the time
   is the world's: it moves it as a wall clock moves, forward and now and then back, keeps it
   for its fakes to stamp with, and an invariant reads it from the world or from the model.
-- **Steps.** Every effect a call asks for is one the simulator answers at once or holds, so it
-  fails any step, holds any in flight, and changes the world between two: a call that stops half
-  way is a case it finds.
+- **Steps.** Any effect a call asks for is one the session may fail before an executor runs it,
+  or hold as the shell, and the world may change between two: a call that stops half way is a
+  case it finds.
 - **Payloads.** Values are made from each action's payload type, and the fields of an edit from
   the type of its form. For names that mean something in the project, such as a note's id, the
   project says what a user could pick right now. It is told where the value goes: the payload
@@ -602,19 +600,18 @@ while a context menu is open.
   and the world, and nothing else, as a host's executor does: not the rest of the call, not the
   runtime and not the app core. What it needs to know of the calls, the world keeps from
   `calls(held)`, which is handed the calls the runtime holds, each with where it is in the turn
-  of its subject, before each `execute`, `disturb`, `post` and `left`, and in a session through a
-  host at each event; the world copies what it keeps of them
+  of its subject, at each event; the world copies what it keeps of them
   ([ADR 0201](../../docs/adr/index.md#0201)).
 - **What a failure left.** An executor that fails or is cancelled may have done some of its
   work. Where the simulator fails an effect, or cancels its call, it first asks the world's
   optional `left(arena, effect, job, failure, random)` what the effect left, with a generator
-  of the step's own, whose seed the step holds: the world changes as the work done so far
+  of its own, whose seed the history holds: the world changes as the work done so far
   changed it, and the call is handed the failure after. A world without the hook is left as it
   was, and draws no seed for it, so its course is the same as without it.
 - **One seed.** Every choice comes from one seeded random generator and the core is
-  deterministic, so running a seed again reproduces its violation. Each seed runs twice and both
-  runs must take the same course.
-- **Features left out (swarm testing).** A random session leaves out features of its own, as
+  deterministic, so a session on a scheduler that runs its seed again takes the same course to
+  its violation (**On a scheduler**, below); a test runs a seed twice and compares the courses.
+- **Features left out (swarm testing).** A session leaves out features of its own, as
   swarm testing does (Groce, Zhang, Eide, Chen and Regehr, "Swarm Testing", ISSTA 2012): each
   kind of message but sending an action (an edit, a misuse, an outcome of an effect, a failure,
   progress, a cancel, a task, a change from outside, a post and a late report), holding an
@@ -623,27 +620,24 @@ while a context menu is open.
   are those of a session that keeps every feature, and one session in `Swarm.full` (three) keeps
   every feature. A feature left out no longer undoes what another builds up, as a stack's `pop`
   undoes its `push`: with no action that goes back a session goes deep, and with no outcome
-  sent the effects in flight pile up until the session settles. The kinds it keeps share the
-  length of the session that every kind would share. Where no kind it keeps has a message to
-  send now, a session chooses as one that keeps every feature does, so it never stands still;
-  the quit a session through a host sends is drawn apart from the actions it keeps. A
-  violation names the features its session left out. `Options.swarm` sets the share of
+  sent the effects of the shell's it holds pile up until its budget is sent. The kinds it keeps
+  share the length of the session that every kind would share. Where no kind it keeps has a
+  message to send now, a session chooses as one that keeps every feature does, so it never
+  stands still; the quit it sends is drawn apart from the actions it keeps. The name of a
+  session as a process ends in it says its features. `Options.swarm` sets the share of
   sessions that keep every feature, and `Swarm.off` makes every one keep them
   (`test/swarm_test.zig`).
-- **A world that behaves at random.** The `start` step holds a seed for the world, drawn from
-  the generator, and the world's optional `begin(seed)` hook gets it before the runtime starts
+- **A world that behaves at random.** A session draws a seed for the world from its generator
+  as it starts, which its history keeps, and the world's optional `begin(seed)` hook gets it
+  before the runtime starts
   ([ADR 0070](../../docs/adr/index.md#0070)). The
   world seeds its own generator with it and draws from that for the state it starts in and in
   `execute`, and from nothing else. `candidates`, and a `fail` that returns null, run while a
-  message is chosen and not when its step is replayed, so what they do at random they work out
-  from the seed. `disturb` and `left` get the generator of their own step. A replayed `start`
-  hands over the seed it recorded.
-- **Shrinking.** Each message is also kept as a step that can be replayed without the seed. A
-  violation is reported with the shortest sequence of steps the simulator finds that still
-  violates: it replays the steps with chunks left out, then single ones (`shrink`).
+  message is chosen and not when its history is replayed, so what they do at random they work
+  out from the seed. `disturb` and `left` get the generator of their own entry, whose seed the
+  history keeps. A replay hands over the seeds the history recorded.
 
-A random session (`simulate`) starts at the first view. An **exploration** (`explore`) goes on
-from where earlier sessions reached something new, and says what no session reached
+The machine's **points** are what a session counts and an exploration seeks
 ([ADR 0069](../../docs/adr/index.md#0069)):
 
 - **Points.** A point is one thing of the machine's tables that happened: a view was shown, an
@@ -695,93 +689,6 @@ from where earlier sessions reached something new, and says what no session reac
   taken, nor is any way after one that holds for every value; every other way is. A way no
   place takes has no point (`M.conditions.ways_taken`, `M.conditions.waysFrom`)
   ([ADR 0205](../../docs/adr/index.md#0205)).
-- **The points no round can reach.** What the machine says makes no point: an action whose
-  condition can't hold in a view, a way no place takes, a source of one run on twice and a report
-  late for an effect that ends its call. What only the app core keeps out, the project names: its
-  maker declares `pub const never = [_]S.Point{ … }`, which `explore`, `shrink`, `replay`, every
-  session through a host and `replayHosted` read at compile time; a value that is not a point
-  of the machine, or a point named twice, doesn't compile, and a maker without `never` names
-  none. An exploration takes a point named
-  as settled: wherever it chooses by what was reached, the point counts as reached, so an action
-  that leads to a way named is not first for it. A round that reaches one is a violation, with
-  its steps, which `shrink` shortens.
-- **Prefixes.** The steps up to the message that first reached a point, with their deferral
-  decisions, are the point's prefix. A point has one; a shorter one that reaches it later takes
-  its place. An action point no round reached also has a prefix up to the message after which
-  the action was first available in its view, and one up to the message after which it was
-  first available in any view, until the point is reached: a state where a rare action is at
-  hand is kept though nothing new happened in it. And each input of a condition has a prefix
-  per combination of its values: the steps up to the first message that ended with it, or a
-  shorter one since. An input is what a condition reads of the view, of the values of the
-  state with few values (a `bool`, an exhaustive enum, an optional of one) and of the
-  projections that take a param, whose answer it reads for the argument the top view holds,
-  null where it holds none, with at most `uim.compile.tried_values` combinations; conditions
-  that read the same have one. So a state that no message ended in before is kept though it
-  made no point reachable yet
-  ([ADR 0078](../../docs/adr/index.md#0078)),
-  and so is one where a menu first ended on an item of a new answer
-  ([ADR 0196](../../docs/adr/index.md#0196)).
-  The runtime asks the app core for an answer as it handles the messages, so a step is
-  replayed and shrunk as it is, and a world implements nothing for it.
-- **Rounds.** Each round makes a fresh core, replays a prefix and sends `budget.messages` random
-  messages after it, then lets every request finish, with the invariants checked after every
-  message. A prefix is chosen by weight. The simulator counts how many messages ended with each
-  action available in each view; an action available at a prefix's end adds more the more
-  seldom it was available there, fully if it was never sent in that view and a thirty-second
-  for each other view with a point of it where it never was. An action that leads to a route,
-  directly or through other routes, counts as never sent while a way of such a route that it
-  takes from its view was never taken: sending it again may take the way left
-  ([ADR 0095](../../docs/adr/index.md#0095)).
-  The actions at a prefix's end are those of the top view of every window. A prefix weighs less
-  each time its round reached nothing new, no point and no combination of values, and the points
-  that share a prefix share that record; one after which no window shows a view and the app
-  offers no action weighs nothing. After it, the actions never
-  sent in their view, and those that lead to a way of a route never taken, come first, and an
-  effect that never ended with an error, or never with one an error route names, is held and
-  failed with such an error. An effect a call asks for after a step whose effect no late report
-  reached is held, and a late report for such a step comes first among them. Where the top view
-  accepts an action that needs a valid form and was never sent there, and its form is not
-  valid, an edit of that form comes before them, until four edits of the round left it invalid
-  there. An edit of a round sets every field of its form now and then, and more often than not
-  where it comes first, each from what the world says a user could pick and from its type
-  otherwise; an edit of a random session sets one field. The messages after the prefix keep the
-  round's features (**Features left out**, `budget.swarm`): an action the round leaves out is
-  not sent, nor counts as one never sent there, in that round, and a failure, a late report or
-  an edit that would come first comes only in a round that keeps its kind. The prefix sends
-  what it recorded. `budget.rounds` bounds the rounds; the
-  exploration ends before when every point is reached but those the maker names. The first
-  round starts from nothing,
-  and so does one in `budget.starts`, with a new seed for the world: a prefix carries the seed
-  of the round it comes from, so the corpus holds worlds of several seeds.
-- **Determinism.** Every step of a prefix applies when it is replayed, and its last message
-  reaches its point again, makes its action available again, or first ends with its values
-  again; anything else is a violation,
-  as two runs of a seed that differ are.
-  The seed drives the choice of prefixes and every message after them, so one seed and budget
-  give the same rounds and the same result. A violation holds the steps of its round, the prefix
-  among them, and `shrink` and `replay` take it.
-- **Seeds.** `explore(gpa, io, &maker, seeds, budget)` runs an exploration for each seed of the
-  list, with the budget for each, on a thread of `io` of its own; a list of one runs on the
-  caller's thread
-  ([ADR 0180](../../docs/adr/index.md#0180)).
-  The seeds share nothing: each has its own cores, worlds and runtimes, which `maker.make(a)`
-  makes on its thread with the allocator `a` it is handed, and its own record. `maker` is a
-  `*const`, or the exploration doesn't compile. Every seed allocates from `gpa`, which
-  `explore` hands to the threads behind a lock of its own, so `gpa` needn't serve threads. A
-  run takes the time of its slowest seed and the memory of all of them.
-- **Coverage.** `explore` returns the violation, if there is one, and a `Coverage` of all the
-  seeds together: the points a seed reached, each with the shortest prefix among the seeds that
-  reached it (of the first seed in the list where two are as short), the seed of that prefix
-  and how many seeds reached it; and those every seed missed, but those the maker names.
-  `explorations` says, per seed,
-  how many rounds it ran and points it reached. A violation of any seed is the exploration's:
-  that of the first seed in the list that found one, whichever ended first, so two runs say the
-  same; `Violation.seed` names it, and `shrink` and `replay` take it as they take one of a single
-  seed. A project's test lists the points its budget leaves out, as values of `Point`, and
-  fails on any other missed; a round may reach one. `writeThin(w, n)` writes the
-  points fewer than `n` seeds reached, as a list of points with the count of each, so a test
-  shows on request a point few seeds reach, without failing on it.
-
 A **session through a host** runs the machine as an app does, with the world as the executor
 of an effect, or as what the shell runs for it ([ADR 0201](../../docs/adr/index.md#0201),
 [ADR 0243](../../docs/adr/0243-the-simulation-runs-through-the-host-alone.md)). It runs on the
@@ -791,7 +698,7 @@ scheduler of the simulator's (`simulateScheduled(gpa, &maker, seed, budget)`), i
 seed gives (**On a scheduler**, below):
 
 - **The host.** It runs any machine, one that names its windows too: it sends to every window
-  and to the app, as `simulate` does, and the host's events hold every window (§6.4). It makes a
+  and to the app, and the host's events hold every window (§6.4). It makes a
   core of `maker`, and a `Host` on `io` whose executor of an effect
   is the world's `execute`, on the host's threads; the runs of the sources are the shell's
   (`onRun`), and the session posts for those that are on what the world's `post` says, or what
@@ -802,8 +709,8 @@ seed gives (**On a scheduler**, below):
   (`Options.shell_chance`, 0.5; 0 gives every effect an executor, 1 none), from a generator of
   its own, so the session's other choices are those of a session whose executors run every
   effect. The host hands such an effect to the session (`onEffect`) before the event of the
-  message that asked for it, and the session plays the shell as the simulator plays the
-  executor on one thread: it runs the world's `execute` for it on the core thread, under the
+  message that asked for it, and the session plays the shell: it runs the world's `execute` for
+  it on the core thread, under the
   lock, at once or, as likely as an effect stays in flight (`keepsInFlightchance`), when it
   chooses to, and reports the outcome with the host's `resolve`. While it holds one it
   reports progress of it, fails it with `fail` and `left`, or gives it up for a cancel, which
@@ -818,10 +725,10 @@ seed gives (**On a scheduler**, below):
   refused as stale: the session holds, where the runtime tells its recorder what the message
   led to, that the runtime takes one outcome of a step and no second.
 - **Choosing.** The session chooses on the core thread, in the event callback, where it may read
-  the runtime and the app core, with the simulator's own choosing: among the actions of the last
-  shown event, with the same payloads and edits, misuses, cancels, tasks, changes from outside
-  and posts. Where the view offers the action that quits, the session sends it once in
-  `quit_weight` (128) sends of an action, and chooses among the others otherwise
+  the runtime and the app core: among the actions of the last shown event, with payloads and
+  edits, misuses, cancels, tasks, changes from outside and posts. Where the view offers the
+  action that quits, the session sends it once in `quit_weight` (128) sends of an action, and
+  chooses among the others otherwise
   ([ADR 0202](../../docs/adr/index.md#0202)): a session
   of a few hundred messages quits about once, with calls in flight or none. It queues each
   message with the host, and knows the event that answers it by the number the event names
@@ -850,8 +757,10 @@ seed gives (**On a scheduler**, below):
   `sim.quiet()` true while the runtime holds no call and every message the session sent was
   handled; `sim.settled()` says the latter alone, which a world reads where the core gets what
   its `disturb` or `post` gave after the world gave it. The answer to a message of the session's
-  is held as `simulate` holds it where no other event came between the one it was chosen on and
-  its own, as nothing else was handled between. No `failed` event; the quit that ends it
+  is held where no other event came between the one it was chosen on and its own, as nothing
+  else was handled between: an action available is taken, and a message a correct shell would
+  not send is refused as it must be, but for a submit its form refuses. No `failed` event; the
+  quit that ends it
   finishes, with no call held; nothing leaks; and on real threads under `-Dsanitize-thread`, no
   data race. On real threads it does not promise the same course twice. It never has two
   executors at work at once and shrinks nothing. A point the maker names as one no round can
@@ -932,59 +841,111 @@ seed gives (**On a scheduler**, below):
   course, and up to a turn's place the course of the turns before it
   (`test/hosted_exploration_test.zig`).
 
-An **exploration through a host** (`exploreScheduled(gpa, io, &maker, seeds, budget)`) explores
-with sessions on a scheduler as `explore` does on one thread
-([ADR 0243](../../docs/adr/0243-the-simulation-runs-through-the-host-alone.md)), and returns an
-`ExploredScheduled` of the same shape as `Explored`: the violation, if one, and a
-`ScheduledCoverage`, whose prefix of a point is a place of a session (`Prefix`):
+An **exploration** (`exploreScheduled(gpa, io, &maker, seeds, budget)`) runs sessions through a
+host on a scheduler, round after round, each going on from where an earlier session reached
+something new, and says what no session reached
+([ADR 0069](../../docs/adr/index.md#0069),
+[ADR 0243](../../docs/adr/0243-the-simulation-runs-through-the-host-alone.md)). Where
+`Scheduled.supported` is false it does not compile, and a test asks first and is skipped:
 
 - **Places.** A session tells the exploration the place of what it reaches: where it comes to
   choose its next message with as many messages chosen as now, or with one more once it came
-  there. A point is kept with the place where a session reached it first: its prefix is the
-  turns before that place and the place, and the session of those turns with the place as its
-  budget reaches the point before it ends. So is the place where an action never sent in a view
-  was first available there or in any view, and where a combination of values of an input of the
-  conditions first held, each read from the runtime as the session comes to the place, with the
-  actions of the top view of each window, which a round that goes on from there chooses among. A
-  shorter prefix takes the place of a longer one, and prefixes weigh as those of `explore` do.
+  there. A point is kept with the place where a session reached it first: its prefix
+  (`Prefix`) is the turns before that place and the place, and the session of those turns with
+  the place as its budget reaches the point before it ends. A shorter prefix that reaches it
+  later takes its place. An action point no round reached also has a prefix up to the place
+  where the action was first available in its view, and one up to where it was first available
+  in any view, until the point is reached: a state where a rare action is at hand is kept though
+  nothing new happened in it. And each input of a condition has a prefix per combination of its
+  values: up to the first place where a session ended a message with it, or a shorter one since.
+  An input is what a condition reads of the view, of the values of the state with few values (a
+  `bool`, an exhaustive enum, an optional of one) and of the projections that take a param,
+  whose answer it reads for the argument the top view holds, null where it holds none, with at
+  most `uim.compile.tried_values` combinations; conditions that read the same have one. So a
+  state that no message ended in before is kept though it made no point reachable yet
+  ([ADR 0078](../../docs/adr/index.md#0078)),
+  and so is one where a menu first ended on an item of a new answer
+  ([ADR 0196](../../docs/adr/index.md#0196)). What is available and what an input holds is read
+  from the runtime as the session comes to the place, with the actions of the top view of each
+  window, which a round that goes on from there chooses among.
 - **Rounds.** Each round is a session with a fresh core, world, host and scheduler: from nothing,
   with a seed of its own, or from a prefix chosen by weight, with one more turn at the prefix's
   place, of a seed of the round's. It chooses `budget.messages` messages after its last turn and
-  then sends a quit of its own. The first round starts from nothing, and so does one in
-  `budget.starts`; `budget.rounds` bounds the rounds, and an exploration ends before when every
-  point is reached but those the maker names.
-- **What a session prefers.** From each turn on a session prefers what was never done, as a round
-  on one thread does: an action never sent in its view, or one that leads to a way of a route
-  never taken, an edit where an action never sent waits for a valid form, until a few edits of
-  the session left the form invalid there, an error an effect never ended with, with which it
-  fails an effect no executor ran yet or one of the shell's, which it holds for that, and a
-  report late for a step whose effect none was late for, for which it holds, as the shell, the
-  effect the call asks for next, so that the report reaches the runtime. As a report is late
-  through a host only for a step the shell ran while its call waits at a later effect of the
-  shell's, one session in two plays the shell beside for an effect no report was late for yet,
-  drawn as its round began among those a call was seen to go on from, and for the effects a call
-  was seen to ask for right after it (`Known.shells`). At an event where a call waits for an
-  effect an executor runs, a session chooses nothing, as likely as an effect of the shell's is
-  answered at once (`keepsInFlightchance`), and chooses at the event its outcome leads to: it
-  spends fewer of its messages while the calls it started run. Never is by what its
-  turn holds (`Turn.known`): the points the exploration had reached, and the errors each effect
-  had ended with, as the round that made the turn began, and what the session reached itself.
-  It reads nothing else of the exploration, so the same turns take the same course in any round,
-  and a prefix runs again as it went. Its features, from each turn on, are drawn from the turn's
-  seed, and which effects are the shell's from its first seed and the `Known.shells` of its first
-  turn.
+  then sends a quit of its own. A prefix weighs more with each action available at its end, the
+  more the more seldom it was available there, fully if it was never sent in that view and a
+  thirty-second for each other view with a point of it where it never was. An action that leads
+  to a route, directly or through other routes, counts as never sent while a way of such a route
+  that it takes from its view was never taken: sending it again may take the way left
+  ([ADR 0095](../../docs/adr/index.md#0095)). A prefix weighs less each time its round reached
+  nothing new, no point and no combination of values, and the points that share a prefix share
+  that record; one after which no window shows a view and the app offers no action weighs
+  nothing. The first round starts from nothing, and so does one in `budget.starts`, with a new
+  seed for the world: a prefix carries the seed of the round it comes from, so the corpus holds
+  worlds of several seeds. `budget.rounds` bounds the rounds, and an exploration ends before when
+  every point is reached but those the maker names.
+- **What a session prefers.** From each turn on a session prefers what was never done: the
+  actions never sent in their view, and those that lead to a way of a route never taken, come
+  first; where the top view accepts an action that needs a valid form and was never sent there,
+  and its form is not valid, an edit of that form comes before them, until four edits of the
+  session left it invalid there, and such an edit sets every field of its form more often than
+  not, each from what the world says a user could pick and from its type otherwise; an effect
+  that never ended with an error, or never with one an error route names, is failed with such an
+  error, one of the shell's, which the session holds for that, as one no executor ran yet; and a
+  report late for a step whose effect none was late for comes first among the late reports, for
+  which the session holds, as the shell, the effect the call asks for next, so that the report
+  reaches the runtime. As a report is late through a host only for a step the shell ran while its
+  call waits at a later effect of the shell's, one session in two plays the shell beside for an
+  effect no report was late for yet, drawn as its round began among those a call was seen to go
+  on from, and for the effects a call was seen to ask for right after it (`Known.shells`). Never
+  is by what its turn holds (`Turn.known`): the points the exploration had reached, and the
+  errors each effect had ended with, as the round that made the turn began, and what the session
+  reached itself. It reads nothing else of the exploration, so the same turns take the same
+  course in any round, and a prefix runs again as it went. Its features, from each turn on, are
+  drawn from the turn's seed (**Features left out**, `budget.swarm`): an action the session
+  leaves out is not sent, nor counts as one never sent, and a failure, a late report or an edit
+  that would come first comes only in a session that keeps its kind. Which effects are the
+  shell's is drawn from its first seed, as for any session through a host, and from the
+  `Known.shells` of its first turn. At an event where a
+  call waits for an effect an executor runs, a session chooses nothing, as likely as an effect
+  of the shell's is answered at once (`keepsInFlightchance`), and chooses at the event its
+  outcome leads to: so a session spends fewer of its messages while the calls it started run.
+- **The points no round can reach.** What the machine says makes no point: an action whose
+  condition can't hold in a view, a way no place takes, a source of one run on twice and a report
+  late for an effect that ends its call. What only the app core keeps out, the project names: its
+  maker declares `pub const never = [_]S.Point{ … }`, which `exploreScheduled`, every session
+  through a host and `replayHosted` read at compile time; a value that is not a point of the
+  machine, or a point named twice, doesn't compile, and a maker without `never` names none. An
+  exploration takes a point named as settled: wherever it chooses by what was reached, the point
+  counts as reached, so an action that leads to a way named is not first for it. A session that
+  reaches one is a violation.
 - **A violation** is not made shorter. `HostedViolation.round` names the exploration's seed, the
   round's number, the turns of its session and its budget of messages and options:
   `courseTurns` with them takes the same course to it, and its history replays to it
-  (`replayHosted`).
-- **Seeds.** Each seed runs on a thread of `io` of its own, with schedulers, cores and worlds of
-  its own, as `explore` runs it, and a list of one on the caller's thread; the coverage is that
-  of all of them, and the violation that of the first seed in the list that found one. The
-  tasks of a scheduler run on the thread that made it, and the host names its core thread by a
-  variable of the thread, so the sessions of several seeds share nothing but the table of
-  sessions (`src/sessions.zig`), which they enter by a compare and swap. The same seeds and
+  (`replayHosted`). A round does not check that it comes to its prefix's place as the session of
+  the prefix did: an app core or a world that takes another course for the same turns explores
+  what it explores, and a test that runs a seed twice finds it.
+- **Seeds.** Each seed runs an exploration of its own, with the budget, on a thread of `io` of
+  its own, with schedulers, cores and worlds of its own, which `maker.make(a)` makes on its
+  thread with the allocator `a` it is handed; a list of one runs on the caller's thread
+  ([ADR 0180](../../docs/adr/index.md#0180)). `maker` is a `*const`, or the exploration doesn't
+  compile. Every seed allocates from `gpa`, which `exploreScheduled` hands to the threads behind
+  a lock of its own, so `gpa` needn't serve threads. The tasks of a scheduler run on the thread
+  that made it, and the host names its core thread by a variable of the thread, so the sessions
+  of several seeds share nothing but the table of sessions (`src/sessions.zig`), which they enter
+  by a compare and swap. A run takes the time of its slowest seed and the memory of all of them.
+  The seed drives the choice of prefixes and every message after them, so the same seeds and
   budget give the same rounds, points, prefixes and violation. It runs where the scheduler does,
   and so not under the thread sanitizer.
+- **Coverage.** `exploreScheduled` returns an `ExploredScheduled`: the violation, if there is
+  one, and a `Coverage` of all the seeds together: the points a seed reached, each with the
+  shortest prefix among the seeds that reached it (of the first seed in the list where two are as
+  short), the seed of that prefix and how many seeds reached it; and those every seed missed, but
+  those the maker names. `explorations` says, per seed, how many rounds it ran and points it
+  reached. A violation of any seed is the exploration's: that of the first seed in the list that
+  found one, whichever ended first, so two runs say the same. A project's test lists the points
+  its budget leaves out, as values of `Point`, and fails on any other missed; a round may reach
+  one. `writeThin(w, n)` writes the points fewer than `n` seeds reached, as a list of points with
+  the count of each, so a test shows on request a point few seeds reach, without failing on it.
 
 A **process that ends in a session** names it on its standard error (`src/sessions.zig`,
 `sim.sessions`). An assertion that fails, in the runtime, the host or an app core
@@ -1012,17 +973,6 @@ the library's while it runs, by one compare and swap, with a function that write
   it where not, as the thread that ends the process may hold it. A table of 64 sessions is
   kept; one entered beyond them is counted and not named.
 - **What names each kind,** after its kind and its seed:
-  - `simulate`, `simulateWith`: which of its two runs, the call that runs it again with its
-    steps and options, `simulateWith(gpa, &maker, seed, steps, options)`, the features it left
-    out, each message the runtime handled, and the step that began last, which is the message
-    that failed: a step is kept before the runtime gets it. The call reaches the assertion
-    again.
-  - a round of `explore`: its number, how many of its steps are its prefix, the call
-    `explore(gpa, io, &maker, &.{seed}, budget)` with the budget, which reaches the assertion
-    again in the round of that number, and the round's messages as above. A round by itself
-    runs again by nothing shorter: what it chooses follows from what the rounds before it
-    reached.
-  - `replay`: how many steps it was handed, and its messages. The caller has the steps.
   - a session on a scheduler: the call `courseScheduledWith(gpa, &maker, seed, budget,
     options)`, or `courseTurns` with its turns where it has more than one, which takes the same
     course to the assertion, the effects it answers as the shell, and its history, each entry a
@@ -1041,9 +991,9 @@ the library's while it runs, by one compare and swap, with a function that write
 - **Checked.** The build runs `test/ends_in_session.zig`, a program whose app core asserts what
   the third put of a session breaks, once for each kind, and expects the signal, Zig's panic
   line and the session's name on its standard error; `test/ends_in_session_panic.zig` is the
-  same program with the panic handler in its root. They run where assertions are on (`Debug`,
-  `ReleaseSafe`), and the kinds on a scheduler, a round of `exploreScheduled` among them, where
-  the target has one.
+  same program with the panic handler in its root, which runs a session on real threads. They run
+  where assertions are on (`Debug`, `ReleaseSafe`), and the kinds on a scheduler, a round of
+  `exploreScheduled` among them, where the target has one.
 
 The simulator is part of the library (`src/sim.zig`): `sim.Simulation(M)` for the compiled
 machine `M`. What it needs to know about a project comes from the project's `World`.
@@ -1061,13 +1011,11 @@ The invariants live in two places:
     reports an `Internal` once, with its cause, at the check after the message the call ended
     in, whether the route shows the error or is quiet; what the event carries is not read for it
     ([ADR 0211](../../docs/adr/index.md#0211)).
-    A session through a host holds it the same way. Every view other than a main view can be left. An effect in flight is held by
-    an executor. No two writers of one subject hold its turn at once, a writer waits only behind
-    a writer of its subject, and a call that only reads its subject never waits. No two effects
-    of one turn are in flight at once, a step waits for its turn only behind steps of the turn
-    that asked before it, and every one is handed out once the turn is its. Once every
-    executor has answered, within a bound of effects, nothing is running, a session a quit
-    waited for is finished, and a window whose close waited has closed.
+    Every view other than a main view can be left. No two writers of one subject hold its turn
+    at once, a writer waits only behind a writer of its subject, and a call that only reads its
+    subject never waits. No two effects of one turn are in flight at once, a step waits for its
+    turn only behind steps of the turn that asked before it, and every one is handed out once
+    the turn is its. The session ends at the `finished` that follows its quit, with no call held.
     While a quit waits, no window and no app offers or withholds an action, no call can be
     cancelled and the views don't change. The windows of a shown event are the open windows, in
     the order they opened, and the stack of each is its open views, each with its params and a
@@ -1185,8 +1133,9 @@ on, so a replay refuses a log of another machine and says where it takes another
   last message it replayed. A `failed` event holds a `Runtime(M).Failed`, beside the
   `Runtime(M).Rejected` of a `rejected` one
   ([ADR 0135](../../docs/adr/index.md#0135)).
-- **Checked.** `test/message_log_test.zig` records sessions the simulator drives with every
-  kind of message, reads each log back and replays it on a fresh core, every check holding,
+- **Checked.** `test/message_log_test.zig` records sessions the simulator drives through a host
+  with every kind of message, the session passing what its runtime tells it on to the log the
+  core had as its recorder, reads each log back and replays it on a fresh core, every check holding,
   which records the same log again and reaches the same state and view, and whose hooks were
   handed the same values; it reads a log cut off in a line, refuses one of another machine
   before any message, and stops a replay at the message whose check differs, in each part. It

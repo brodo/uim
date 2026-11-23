@@ -21,18 +21,18 @@ pub fn build(b: *std.Build) void {
 
     // The tests, each on machines written in Zig beside it.
     for ([_][]const u8{
-        "test/compile_test.zig",                  "test/check_test.zig",             "test/runtime_test.zig",
-        "test/steps_test.zig",                    "test/host_test.zig",              "test/sim_test.zig",
-        "test/typed_executor_test.zig",           "test/message_log_test.zig",       "test/large_test.zig",
-        "test/time_test.zig",                     "test/sources_test.zig",           "test/reasons_test.zig",
-        "test/projections_test.zig",              "test/once_more_test.zig",         "test/quit_test.zig",
-        "test/many_actions_test.zig",             "test/hosted_test.zig",            "test/ends_call_test.zig",
-        "test/quiet_error_test.zig",              "test/internal_error_test.zig",    "test/hosted_once_more_test.zig",
-        "test/turns_spike_test.zig",              "test/turns_test.zig",             "test/two_payloads_spike_test.zig",
-        "test/windows_spike_test.zig",            "test/windows_sim_test.zig",       "test/stopping_spike_test.zig",
-        "test/once_more_ends_test.zig",           "test/reopen_with_spike_test.zig", "test/stacks_test.zig",
-        "test/waiting_after_failure_test.zig",    "test/swarm_test.zig",             "test/scheduled_test.zig",
-        "test/hosted_exploration_spike_test.zig", "test/hosted_points_test.zig",     "test/hosted_exploration_test.zig",
+        "test/compile_test.zig",               "test/check_test.zig",              "test/runtime_test.zig",
+        "test/steps_test.zig",                 "test/host_test.zig",               "test/sim_test.zig",
+        "test/typed_executor_test.zig",        "test/message_log_test.zig",        "test/large_test.zig",
+        "test/time_test.zig",                  "test/sources_test.zig",            "test/reasons_test.zig",
+        "test/projections_test.zig",           "test/once_more_test.zig",          "test/quit_test.zig",
+        "test/many_actions_test.zig",          "test/hosted_test.zig",             "test/ends_call_test.zig",
+        "test/quiet_error_test.zig",           "test/internal_error_test.zig",     "test/hosted_once_more_test.zig",
+        "test/turns_spike_test.zig",           "test/turns_test.zig",              "test/two_payloads_spike_test.zig",
+        "test/windows_spike_test.zig",         "test/windows_sim_test.zig",        "test/stopping_spike_test.zig",
+        "test/once_more_ends_test.zig",        "test/reopen_with_spike_test.zig",  "test/stacks_test.zig",
+        "test/waiting_after_failure_test.zig", "test/swarm_test.zig",              "test/scheduled_test.zig",
+        "test/hosted_points_test.zig",         "test/hosted_exploration_test.zig",
     }) |path| {
         const tests = b.addTest(.{
             .root_module = b.createModule(.{
@@ -63,21 +63,6 @@ pub fn build(b: *std.Build) void {
         const swarm = ".{ .keepsInFlightchance = 0.4, .swarm = .{ .full = 3 }, .shell_chance = 0.5 }";
         const Ends = struct { root: []const u8, kind: []const u8, scheduler: bool = false, names: []const []const u8 };
         for ([_]Ends{
-            .{ .root = "test/ends_in_session.zig", .kind = "simulate", .names = &.{
-                "panic: reached unreachable code",
-                "\nuim: the process ends in a session of the simulator, on its thread:\n" ++
-                    "  a session on one thread, seed 7, in the first of its two runs\n" ++
-                    "  it runs again by: simulateWith(gpa, &maker, 7, 60, " ++ swarm ++ ")\n",
-                "  the messages the runtime handled, 22:\n    start\n",
-                "\n  its step 23, the last that began: send put\n",
-            } },
-            .{ .root = "test/ends_in_session.zig", .kind = "explore", .names = &.{
-                "panic: reached unreachable code",
-                "  a round of an exploration, seed 7, round 2 of at most 50, the first 1 steps its prefix\n" ++
-                    "  it runs again by: explore(gpa, io, &maker, &.{7}, .{ .rounds = 50, .messages = 60, " ++
-                    ".starts = 16, .swarm = .{ .full = 3 } }), in its round 2\n",
-                "\n  its step 14, the last that began: the result of an effect of Op.Put\n",
-            } },
             .{ .root = "test/ends_in_session.zig", .kind = "explored", .scheduler = true, .names = &.{
                 "panic: reached unreachable code",
                 "\nuim: the process ends in a session of the simulator, on its thread:\n" ++
@@ -116,8 +101,8 @@ pub fn build(b: *std.Build) void {
                 "    result of #3 at step 1\n\n",
             } },
             // With the simulator's panic handler in the program's root: named before the panic.
-            .{ .root = "test/ends_in_session_panic.zig", .kind = "simulate", .names = &.{
-                "\n  its step 23, the last that began: send put\n\nthread ",
+            .{ .root = "test/ends_in_session_panic.zig", .kind = "threads", .names = &.{
+                "    result of #3 at step 1\n\nthread ",
                 "panic: reached unreachable code",
             } },
         }) |case| {
@@ -134,8 +119,7 @@ pub fn build(b: *std.Build) void {
             });
             const run = b.addRunArtifact(program);
             run.setName(b.fmt("run ends_in_session {s}", .{case.kind}));
-            run.addArgs(&.{ case.kind, if (std.mem.eql(u8, case.kind, "simulate") or
-                std.mem.eql(u8, case.kind, "explore")) "7" else "1", "60" });
+            run.addArgs(&.{ case.kind, "1", "60" });
             run.addCheck(.{ .expect_term = .{ .signal = .ABRT } });
             for (case.names) |text| run.expectStdErrMatch(text);
             test_step.dependOn(&run.step);
@@ -332,8 +316,8 @@ pub fn build(b: *std.Build) void {
         },
         .{
             .name = "maker_not_const",
-            .@"error" = "error: explore takes its maker as a *const, which each seed's thread makes its cores of, " ++
-                "not a *maker_not_const.Make",
+            .@"error" = "error: exploreScheduled takes its maker as a *const, which each seed's thread makes its " ++
+                "cores of, not a *maker_not_const.Make",
         },
         .{
             .name = "never_not_a_point",

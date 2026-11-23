@@ -211,34 +211,10 @@ test "a quit ends a marked call that waits for its subject, and the task runs no
     try expect(c.store(note) == .finished);
 }
 
-test "a simulation holds a mark against the runtime where a newer call ended the marked call" {
-    const mk: Core.Make = .{};
-    const main: S.WindowAt = .{ .kind = .main, .k = 0 };
-    const steps = [_]S.Recorded{
-        .{ .step = .{ .start = 0 } },
-        // The note's store stays in flight, holding the library.
-        .{
-            .step = .{ .send = .{ .window = main, .action = .note, .payload = M.payloadOf(.note, .{ .doc = .b }) } },
-            .defers = &.{true},
-        },
-        .{ .step = .{ .send = .{ .window = main, .action = .save, .payload = M.payloadOf(.save, .{ .doc = .a }) } } },
-        .{ .step = .{ .task = .{ .window = main, .task = .Scan } } },
-        .{ .step = .{ .task = .{ .window = main, .task = .Scan } } },
-        // The scan ends in this message, and runs once more: the simulator sees it here, and keeps
-        // no mark for the report of the note's store to find.
-        .{ .step = .{ .send = .{ .window = main, .action = .save, .payload = M.payloadOf(.save, .{ .doc = .a }) } } },
-        .{ .step = .{ .finish = .{ .op = .@"Op.Note", .k = 0 } } },
-    };
-    if (try S.replay(gpa, &mk, &steps, 0)) |v| {
-        defer v.deinit();
-        std.debug.print("{f}\n", .{v});
-        return error.TestUnexpectedViolation;
-    }
-}
-
 test "an exploration of calls of a task that end without a report holds every check" {
+    if (!uim.sim.Scheduled.supported) return error.SkipZigTest;
     const mk: Core.Make = .{};
-    const found = try S.explore(gpa, std.testing.io, &mk, &.{ 1, 2 }, .{ .rounds = 100, .messages = 30 });
+    const found = try S.exploreScheduled(gpa, std.testing.io, &mk, &.{ 1, 2 }, .{ .rounds = 100, .messages = 30 });
     defer found.deinit();
     if (found.violation) |v| std.debug.print("{s}\n", .{v.problem});
     try expect(found.violation == null);

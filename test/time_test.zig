@@ -75,6 +75,11 @@ const Timed = struct {
     world_now: i64 = 0,
     /// How often it was asked.
     asked: u32 = 0,
+    /// Where it writes what it counted as it is destroyed, where it is set.
+    tally: ?*Tally = null,
+
+    /// What a core and its world counted.
+    const Tally = struct { now: i64 = 0, beats: u32 = 0, counted: u32 = 0, world_now: i64 = 0, asked: u32 = 0 };
 
     fn create() *Timed {
         return createWith(gpa);
@@ -88,6 +93,13 @@ const Timed = struct {
     }
 
     pub fn destroy(t: *Timed) void {
+        if (t.tally) |out| out.* = .{
+            .now = t.now,
+            .beats = t.beats,
+            .counted = t.counted,
+            .world_now = t.world_now,
+            .asked = t.asked,
+        };
         t.runtime.destroy();
         t.gpa.destroy(t);
     }
@@ -156,17 +168,23 @@ const Timed = struct {
         return .{ .notification = .{ .tick = .{ .milliseconds = t.world_now } } };
     }
 
-    /// The app core has the world's time once the world gave one.
-    pub fn check(t: *Timed, _: *const S.Simulator, shown: *const Rt.Shown, problems: *uim.sim.Problems) !void {
+    /// The app core has the world's time once the world gave one and the core got every message
+    /// the session sent: through a host the time a run posts reaches the core after the world
+    /// gave it.
+    pub fn check(t: *Timed, sim: *const S.Simulator, shown: *const Rt.Shown, problems: *uim.sim.Problems) !void {
         const top = (shown.window(uim.runtime.main_window) orelse return).top() orelse return;
-        if (t.asked != 0 and t.now != t.world_now)
+        if (sim.settled() and t.asked != 0 and t.now != t.world_now)
             try problems.add("the time {d} is not the world's, {d}", .{ t.now, t.world_now });
         if (top.view_model.Home.now != t.now) try problems.add("Home shows another time", .{});
     }
 
     const Make = struct {
-        pub fn make(_: *const Make, a: Allocator) !*Timed {
-            return createWith(a);
+        tally: ?*Tally = null,
+
+        pub fn make(mk: *const Make, a: Allocator) !*Timed {
+            const t = createWith(a);
+            t.tally = mk.tally;
+            return t;
         }
     };
 };
@@ -420,33 +438,40 @@ test "a log refuses a line with a time beside its message, as it refuses any mem
     }
 }
 
-test "an exploration's world gives the time a run of the clock posts; an interval of nothing posts by itself" {
-    const t = Timed.create();
-    defer t.destroy();
-    var s: S.Simulator = .init(gpa, t.runtime, t.world, 5, .{});
-    defer s.deinit();
+test "a session's world gives the time a run of the clock posts; an interval of nothing posts by itself" {
+    if (!uim.sim.Scheduled.supported) return error.SkipZigTest;
+    var tally: Timed.Tally = .{};
+    const mk: Timed.Make = .{ .tally = &tally };
     // The world's invariant holds the app core's time against the world's.
-    try expect(try s.run(300) == null);
-    try expect(t.asked > 3);
+    const course = try S.courseScheduled(gpa, &mk, 5, 300);
+    defer course.deinit();
+    if (course.problem) |problem| {
+        std.debug.print("{s}\n", .{problem});
+        return error.TestUnexpectedViolation;
+    }
+    try expect(tally.asked > 3);
     // Beat and Pulse were never asked of the world, which refuses them: they posted by themselves.
-    try expect(t.beats > 0 and t.counted > 0);
-    try expectEqual(t.world_now, t.now);
+    try expect(tally.beats > 0 and tally.counted > 0);
+    try expectEqual(tally.world_now, tally.now);
 }
 
-test "a seed replays to the same times, which the world gave" {
-    const mk: Timed.Make = .{};
-    try expect(try S.simulate(gpa, &mk, 7, 300) == null);
+test "a seed runs again to the same times, and its history replays to them" {
+    if (!uim.sim.Scheduled.supported) return error.SkipZigTest;
+    var first: Timed.Tally = .{};
+    const one: Timed.Make = .{ .tally = &first };
+    const course = try S.courseScheduled(gpa, &one, 3, 120);
+    defer course.deinit();
+    try expect(course.problem == null);
 
-    const first = Timed.create();
-    defer first.destroy();
-    var a: S.Simulator = .init(gpa, first.runtime, first.world, 3, .{});
-    defer a.deinit();
-    try expect(try a.run(120) == null);
+    var second: Timed.Tally = .{};
+    const two: Timed.Make = .{ .tally = &second };
+    const again = try S.courseScheduled(gpa, &two, 3, 120);
+    defer again.deinit();
+    try expect(again.eql(&course));
+    try expectEqual(first, second);
 
-    const second = Timed.create();
-    defer second.destroy();
-    var b: S.Simulator = .init(gpa, second.runtime, second.world, 0, .{});
-    defer b.deinit();
-    try expect(try b.replay(a.steps.items) == null);
-    try expectEqual(.{ first.now, first.beats, first.counted }, .{ second.now, second.beats, second.counted });
+    var replayed: Timed.Tally = .{};
+    const mk: Timed.Make = .{ .tally = &replayed };
+    try expect(try S.replayHosted(gpa, &mk, course.history) == null);
+    try expectEqual(.{ first.now, first.beats, first.counted }, .{ replayed.now, replayed.beats, replayed.counted });
 }
