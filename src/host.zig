@@ -1162,8 +1162,10 @@ pub fn Host(comptime M: type) type {
                 .done => |work| {
                     if (comptime !has_effects) unreachable;
                     assert(work.host == host and work.job.id != 0 and work.job.step != 0);
-                    // The call's next effect may be its job before this one is freed.
-                    if (host.jobs.get(work.job.id) == work) _ = host.jobs.swapRemove(work.job.id);
+                    // The job is its call's until its outcome is handled (`newWork`). It leaves
+                    // the jobs before the outcome is, which may ask for the call's next effect.
+                    const kept = host.jobs.fetchSwapRemove(work.job.id);
+                    assert(kept != null and kept.?.value == work);
                     defer host.freeWork(work);
                     if (rt.awaits(work.job.id)) host.emit(msg, rt.resolve(work.job.id, work.job.step, work.outcome));
                 },
@@ -1439,7 +1441,13 @@ pub fn Host(comptime M: type) type {
             // The job is of the step the call waits at, and its request the case of its effect.
             assert(work.job.id != 0 and work.job.step != 0);
             assert(std.meta.activeTag(work.job.payload) == work.job.effect);
-            must(host.jobs.put(host.gpa, work.job.id, work));
+            // A call has one job at a time: the runtime hands out a call's next step only with
+            // the outcome of the one it waits at, which a shell can't report for a call of a
+            // job, and ids are never handed out twice. So the job of a step is the call's from
+            // here until its `done` is handled, and nothing replaces it in the jobs.
+            const slot = must(host.jobs.getOrPut(host.gpa, work.job.id));
+            assert(!slot.found_existing);
+            slot.value_ptr.* = work;
             return work;
         }
 
