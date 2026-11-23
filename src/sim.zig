@@ -991,23 +991,6 @@ pub fn Simulation(comptime M: type) type {
             break :blk n;
         };
 
-        /// The variables of each input, by their names.
-        const input_names: [inputs.len][]const u8 = blk: {
-            var out: [inputs.len][]const u8 = undefined;
-            for (inputs, &out) |in, *name| {
-                name.* = "";
-                for (in.vars, 0..) |v, i| name.* = name.* ++ (if (i == 0) "" else ", ") ++ @tagName(v);
-            }
-            break :blk out;
-        };
-
-        /// The variables of the input whose combination of values is at `at`
-        /// in the explorer's tables, by their names.
-        fn inputName(at: usize) []const u8 {
-            for (inputs, input_names) |in, name| if (at < in.at + in.count) return name;
-            unreachable;
-        }
-
         /// The combination of values of each input in the live state of
         /// `rt`, with `top` the top view of the open window `window`, as its
         /// place in the explorer's tables. A projection's value is the answer
@@ -3173,10 +3156,6 @@ pub fn Simulation(comptime M: type) type {
                 }
             }
 
-            fn liveState(sim: *Simulator) Rt.State {
-                return sim.rt.state().*;
-            }
-
             fn check(sim: *Simulator, shown: ?*const Shown) Err!void {
                 const s = shown orelse return sim.reachedNamed();
                 var problems: Problems = .{ .arena = sim.scratch.allocator() };
@@ -4038,13 +4017,6 @@ pub fn Simulation(comptime M: type) type {
             /// Is the point at `i` settled: a round reached it, or the maker names it?
             fn settled(ex: *const Explorer, i: usize) bool {
                 return ex.never[i] or ex.prefixes()[i] != null;
-            }
-
-            /// Is `action` in `view` one to send: no round sent it there, or
-            /// it leads to a case of a route that no round took (`leadsOn`)?
-            fn wants(ex: *const Explorer, view: M.View, action: M.Action) bool {
-                const i = pointIndex(.{ .action = .{ .view = view, .action = action } }) orelse return false;
-                return !ex.reachedAt(i) or ex.leadsOn(i);
             }
 
             fn count(ex: *const Explorer) usize {
