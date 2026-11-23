@@ -34,6 +34,11 @@ pub fn clone(arena: Allocator, x: anytype) @TypeOf(x) {
             inline for (s.field_names) |name| @field(out, name) = clone(arena, @field(x, name));
             return out;
         },
+        .array => {
+            var out: T = undefined;
+            for (&out, x) |*to, from| to.* = clone(arena, from);
+            return out;
+        },
         .@"union" => switch (x) {
             inline else => |case, tag| return @unionInit(T, @tagName(tag), clone(arena, case)),
         },
@@ -78,6 +83,10 @@ pub fn eql(a: anytype, b: @TypeOf(a)) bool {
         },
         .@"struct" => |s| {
             inline for (s.field_names) |name| if (!eql(@field(a, name), @field(b, name))) return false;
+            return true;
+        },
+        .array => {
+            for (a, b) |x, y| if (!eql(x, y)) return false;
             return true;
         },
         .@"union" => {

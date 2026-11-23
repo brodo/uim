@@ -698,9 +698,10 @@ from where earlier sessions reached something new, and says what no session reac
 - **The points no round can reach.** What the machine says makes no point: an action whose
   condition can't hold in a view, a way no place takes, a source of one run on twice and a report
   late for an effect that ends its call. What only the app core keeps out, the project names: its
-  maker declares `pub const never = [_]S.Point{ … }`, which `explore`, `shrink` and `replay`
-  read at compile time; a value that is not a point of the machine, or a point named twice,
-  doesn't compile, and a maker without `never` names none. An exploration takes a point named
+  maker declares `pub const never = [_]S.Point{ … }`, which `explore`, `shrink`, `replay`, every
+  session through a host and `replayHosted` read at compile time; a value that is not a point
+  of the machine, or a point named twice, doesn't compile, and a maker without `never` names
+  none. An exploration takes a point named
   as settled: wherever it chooses by what was reached, the point counts as reached, so an action
   that leads to a way named is not first for it. A round that reaches one is a violation, with
   its steps, which `shrink` shortens.
@@ -853,7 +854,8 @@ seed gives (**On a scheduler**, below):
   its own, as nothing else was handled between. No `failed` event; the quit that ends it
   finishes, with no call held; nothing leaks; and on real threads under `-Dsanitize-thread`, no
   data race. On real threads it does not promise the same course twice. It never has two
-  executors at work at once, keeps no prefix and shrinks nothing.
+  executors at work at once and shrinks nothing. A point the maker names as one no round can
+  reach (`never`) is a violation where it is reached, in a session and in its replay.
 - **Its points.** A session counts the points it reaches (`PointSet`; `Course.reached`, and
   `simulateHostedCounting`, which adds them to a set), of every kind an exploration counts,
   each in one place, under the lock:
@@ -873,10 +875,11 @@ seed gives (**On a scheduler**, below):
 
   It counts nothing once it ended, so its points are those of its history, and
   `replayHostedCounting(gpa, &maker, history, &reached)` counts the same, each where its entry
-  is replayed. What it reaches less often than an exploration: a report that is late, which
-  needs the step it is for and the one its call waits at to be the shell's at once; and an
-  action few sessions come to, as it starts from nothing each time and prefers nothing it
-  never did.
+  is replayed. What a session of a seed alone reaches less often than an exploration: a report
+  that is late, which needs the step it is for and the one its call waits at to be the shell's
+  at once; and an action few sessions come to, as it starts from nothing each time and prefers
+  nothing it never did. An exploration through a host (below) goes on from where a session
+  reached something new and prefers what was never done.
 - **The history.** Every change of the world happens under the lock, and every message of the
   runtime on the core thread, whose recorder the session is, so the session records one
   sequence (`HistoryEntry`): each message the runtime received, as a log has it, the session's
@@ -919,6 +922,62 @@ seed gives (**On a scheduler**, below):
   skipped. A task's stack is 16 MiB unless `Scheduled.create` is given another size
   (`test/scheduled_test.zig`). The host's `slice` answers `error.WouldDeadlock` to every task
   on it once the core thread runs, as it tells the core thread by a variable of the thread.
+- **Turns.** A session on a scheduler takes turns (`Turn`): where it comes to choose its next
+  message with `at` messages chosen, its generator, its features and the scheduler's generator
+  become those of the turn's `seed`. Its first turn is at 0 and holds the seed it starts with, of
+  which the world's seed and the effects it answers as the shell are drawn; each other is at a
+  place later than the one before, or the second at 0 too. A turn at a place the session never
+  comes to, as at its end once its budget is sent, names nothing.
+  `courseTurns(gpa, &maker, turns, budget, options)` runs one: the same turns take the same
+  course, and up to a turn's place the course of the turns before it
+  (`test/hosted_exploration_test.zig`).
+
+An **exploration through a host** (`exploreScheduled(gpa, io, &maker, seeds, budget)`) explores
+with sessions on a scheduler as `explore` does on one thread
+([ADR 0243](../../docs/adr/0243-the-simulation-runs-through-the-host-alone.md)), and returns an
+`ExploredScheduled` of the same shape as `Explored`: the violation, if one, and a
+`ScheduledCoverage`, whose prefix of a point is a place of a session (`Prefix`):
+
+- **Places.** A session tells the exploration the place of what it reaches: where it comes to
+  choose its next message with as many messages chosen as now, or with one more once it came
+  there. A point is kept with the place where a session reached it first: its prefix is the
+  turns before that place and the place, and the session of those turns with the place as its
+  budget reaches the point before it ends. So is the place where an action never sent in a view
+  was first available there or in any view, and where a combination of values of an input of the
+  conditions first held, each read from the runtime as the session comes to the place, with the
+  actions of the top view of each window, which a round that goes on from there chooses among. A
+  shorter prefix takes the place of a longer one, and prefixes weigh as those of `explore` do.
+- **Rounds.** Each round is a session with a fresh core, world, host and scheduler: from nothing,
+  with a seed of its own, or from a prefix chosen by weight, with one more turn at the prefix's
+  place, of a seed of the round's. It chooses `budget.messages` messages after its last turn and
+  then sends a quit of its own. The first round starts from nothing, and so does one in
+  `budget.starts`; `budget.rounds` bounds the rounds, and an exploration ends before when every
+  point is reached but those the maker names.
+- **What a session prefers.** From each turn on a session prefers what was never done, as a round
+  on one thread does: an action never sent in its view, or one that leads to a way of a route
+  never taken, an edit where an action never sent waits for a valid form, until a few edits of
+  the session left the form invalid there, an error an effect never ended with, with which it
+  fails an effect no executor ran yet or one of the shell's, which it holds for that, and a
+  report late for a step whose effect none was late for, for which it holds, as the shell, the
+  effect the call asks for next, so that the report reaches the runtime. Never is by what its
+  turn holds (`Turn.known`): the points the exploration had reached, and the errors each effect
+  had ended with, as the round that made the turn began, and what the session reached itself.
+  It reads nothing else of the exploration, so the same turns take the same course in any round,
+  and a prefix runs again as it went. Its features, from each turn on, are drawn from the turn's
+  seed, and which effects are the shell's from its first seed's coin, as for any session through
+  a host.
+- **A violation** is not made shorter. `HostedViolation.round` names the exploration's seed, the
+  round's number, the turns of its session and its budget of messages and options:
+  `courseTurns` with them takes the same course to it, and its history replays to it
+  (`replayHosted`).
+- **Seeds.** Each seed runs on a thread of `io` of its own, with schedulers, cores and worlds of
+  its own, as `explore` runs it, and a list of one on the caller's thread; the coverage is that
+  of all of them, and the violation that of the first seed in the list that found one. The
+  tasks of a scheduler run on the thread that made it, and the host names its core thread by a
+  variable of the thread, so the sessions of several seeds share nothing but the table of
+  sessions (`src/sessions.zig`), which they enter by a compare and swap. The same seeds and
+  budget give the same rounds, points, prefixes and violation. It runs where the scheduler does,
+  and so not under the thread sanitizer.
 
 A **process that ends in a session** names it on its standard error (`src/sessions.zig`,
 `sim.sessions`). An assertion that fails, in the runtime, the host or an app core
@@ -958,9 +1017,15 @@ the library's while it runs, by one compare and swap, with a function that write
     reached.
   - `replay`: how many steps it was handed, and its messages. The caller has the steps.
   - a session on a scheduler: the call `courseScheduledWith(gpa, &maker, seed, budget,
-    options)`, which takes the same course to the assertion, the effects it answers as the
-    shell, and its history, each entry a line, the last the message that failed: the session
-    records a message as the runtime receives it.
+    options)`, or `courseTurns` with its turns where it has more than one, which takes the same
+    course to the assertion, the effects it answers as the shell, and its history, each entry a
+    line, the last the message that failed: the session records a message as the runtime
+    receives it.
+  - a round of `exploreScheduled`: its number, the exploration's seed, the call
+    `exploreScheduled(gpa, io, &maker, &.{seed}, budget)` that reaches the assertion again in
+    the round of that number, and its session as above, its turns written with their places and
+    seeds; what each turn knew is not written, so `courseTurns` runs it again with turns a
+    caller holds, as a violation's.
   - a session on real threads: its history, for reading, and the call that runs its seed on a
     scheduler, `simulateScheduled(gpa, &maker, seed, budget)`, which takes a course of its own
     and may not reach the assertion. Nothing printed runs such a session again: `replayHosted`
@@ -970,7 +1035,8 @@ the library's while it runs, by one compare and swap, with a function that write
   the third put of a session breaks, once for each kind, and expects the signal, Zig's panic
   line and the session's name on its standard error; `test/ends_in_session_panic.zig` is the
   same program with the panic handler in its root. They run where assertions are on (`Debug`,
-  `ReleaseSafe`), and the kinds on a scheduler where the target has one.
+  `ReleaseSafe`), and the kinds on a scheduler, a round of `exploreScheduled` among them, where
+  the target has one.
 
 The simulator is part of the library (`src/sim.zig`): `sim.Simulation(M)` for the compiled
 machine `M`. What it needs to know about a project comes from the project's `World`.

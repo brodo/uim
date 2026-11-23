@@ -5,7 +5,9 @@
 //! (`uim.sim.sessions`,architecture.md section 5.1): its kind, its seed, the call that runs it
 //! again and its messages or its history so far.
 //!
-//!     ends_in_session simulate|explore|scheduled|threads|replay <seed> <budget>
+//!     ends_in_session simulate|explore|explored|scheduled|threads|replay <seed> <budget>
+//!
+//! `explored` runs an exploration of sessions through a host on a scheduler (`exploreScheduled`).
 //!
 //! `replay` runs the history of the seed's session on a scheduler with the assertion off,
 //! turns it on, and replays the history. Run by hand with the arguments a session printed, it
@@ -130,9 +132,9 @@ const Core = struct {
     };
 };
 
-const Kind = enum { simulate, explore, scheduled, threads, replay };
+const Kind = enum { simulate, explore, explored, scheduled, threads, replay };
 
-const usage = "usage: ends_in_session simulate|explore|scheduled|threads|replay <seed> <budget>\n";
+const usage = "usage: ends_in_session simulate|explore|explored|scheduled|threads|replay <seed> <budget>\n";
 
 pub fn main(init: std.process.Init) !u8 {
     const gpa = init.gpa;
@@ -147,7 +149,7 @@ pub fn main(init: std.process.Init) !u8 {
     };
     const seed = try std.fmt.parseInt(u64, args[2], 10);
     const budget = try std.fmt.parseInt(usize, args[3], 10);
-    if (!uim.sim.Scheduled.supported and (kind == .scheduled or kind == .replay)) {
+    if (!uim.sim.Scheduled.supported and (kind == .scheduled or kind == .replay or kind == .explored)) {
         std.debug.print("this target has no scheduler\n", .{});
         return 3;
     }
@@ -158,6 +160,10 @@ pub fn main(init: std.process.Init) !u8 {
         .simulate => if (try S.simulate(gpa, &maker, seed, budget)) |v| v.deinit(),
         .explore => {
             const found = try S.explore(gpa, init.io, &maker, &.{seed}, .{ .rounds = 50, .messages = budget });
+            found.deinit();
+        },
+        .explored => if (comptime uim.sim.Scheduled.supported) {
+            const found = try S.exploreScheduled(gpa, init.io, &maker, &.{seed}, .{ .rounds = 50, .messages = budget });
             found.deinit();
         },
         .scheduled => if (comptime uim.sim.Scheduled.supported) {

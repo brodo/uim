@@ -1,15 +1,12 @@
-//! The spike of ADR 0243 (the simulation runs through the host alone): what an exploration of
-//! sessions through the host on the scheduler relies on, tried on the machine and the world of
-//! hosted_test.zig before anything of the exploration is moved.
+//! The spike of ADR 0243 (the simulation runs through the host alone), on the machine and the
+//! world of hosted_test.zig: a violation of a session through the host shortened, by dropping
+//! entries of its history and replaying it, and by leaving choices of its session out and
+//! running it again on the scheduler. Neither is built: a violation through the host is not made
+//! shorter.
 //!
-//! 1. A prefix is a seed and a number of messages. The place it names is where the session comes
-//!    to choose its next message with that many chosen (`Spike.at`): from there the session's
-//!    generator, its features and the scheduler's generator are another seed's (`Spike.then`).
-//! 2. A violation shortened: by dropping entries of its history and replaying it, and by leaving
-//!    choices of its session out and running it again on the scheduler.
-//!
-//! The points of a session through the host are built: hosted_points_test.zig holds them.
-//! `show` prints the numbers the comments of the tests give.
+//! The points of a session through the host are built (hosted_points_test.zig), and so is the
+//! exploration of such sessions, of a prefix that is a list of seeds and places
+//! (hosted_exploration_test.zig). `show` prints the numbers the comments of the tests give.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -229,75 +226,7 @@ fn isFault(problem: ?[]const u8) bool {
     return if (problem) |p| std.mem.startsWith(u8, p, fault) else false;
 }
 
-// ---- 1. a prefix is a seed and a number of messages ----
-
-test "a session of a seed, continued at a number of messages with another seed, takes the same course twice" {
-    if (!Scheduled.supported) return error.SkipZigTest;
-    const fine: Core.Make = .{};
-    const budget = 150;
-    var asked: usize = 0;
-    var places: usize = 0;
-    var went_on: usize = 0;
-    var others: usize = 0;
-    for (0..40) |seed| {
-        const plain = try S.courseScheduledWith(gpa, &fine, seed, budget, executors);
-        defer plain.deinit();
-        try expect(plain.problem == null);
-        for ([_]usize{ 3, 20, 60 }) |n| {
-            asked += 1;
-            // Told the place, a session takes the course it takes untold.
-            var place: S.SpikePlace = .{};
-            const marked = try S.spikeCourse(gpa, &fine, seed, budget, executors, .{ .at = n, .place = &place });
-            defer marked.deinit();
-            try expect(marked.eql(&plain));
-            // A session that quit before it chose so many has no such place.
-            if (!place.reached) continue;
-            places += 1;
-            try expect(place.history <= plain.history.len);
-
-            var continued: [2]S.Course = undefined;
-            var made: usize = 0;
-            defer for (continued[0..made]) |c| c.deinit();
-            for ([_]u64{ 1001 + seed, 2002 + seed }) |then| {
-                var first_place: S.SpikePlace = .{};
-                const spike: S.Spike = .{ .at = n, .then = then, .place = &first_place };
-                const first = try S.spikeCourse(gpa, &fine, seed, budget, executors, spike);
-                continued[made] = first;
-                made += 1;
-                var again_place: S.SpikePlace = .{};
-                var again_spike = spike;
-                again_spike.place = &again_place;
-                const again = try S.spikeCourse(gpa, &fine, seed, budget, executors, again_spike);
-                defer again.deinit();
-                // The same seed, number and seed to go on with: the same course, history by
-                // history and task by task, and it keeps the invariants.
-                try expect(first.eql(&again));
-                try expect(first.problem == null);
-                // Up to the place it is the plain session of the seed: its history, and what the
-                // scheduler had done, to the task, the change of task and the time.
-                try expect(std.meta.eql(place, first_place));
-                try expect(std.meta.eql(place, again_place));
-                try expect(first.history.len >= place.history);
-                try expect(uim.typed.eql(first.history[0..place.history], plain.history[0..place.history]));
-                went_on += @intFromBool(!first.eql(&plain));
-            }
-            // Two seeds to go on with: two courses after the place.
-            others += @intFromBool(!continued[0].eql(&continued[1]));
-        }
-    }
-    say("1. places {d} of {d}; went on otherwise than the plain session {d} of {d}; ", .{
-        places, asked, went_on, 2 * places,
-    });
-    say("two seeds, two courses {d} of {d}\n", .{ others, places });
-    // 105 of the 120 places are reached, as 15 sessions quit before; 204 of the 210 sessions
-    // continued go on otherwise than the plain one, and 103 of the 105 pairs differ: a session
-    // near its end has little left to choose.
-    try expect(places * 2 > asked);
-    try expect(went_on * 10 >= 2 * places * 9);
-    try expect(others * 10 >= places * 9);
-}
-
-// ---- 2. a violation shortened ----
+// ---- a violation shortened ----
 
 /// `history` without the entry at `at`.
 fn without(history: []const S.HistoryEntry, at: usize) ![]S.HistoryEntry {

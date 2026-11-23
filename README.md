@@ -116,7 +116,12 @@ The API of each part is described at the top of its file and on its declarations
   seed in its list that found one. A session through a host runs the world as the executor of
   an effect, or answers the effect itself as the shell, by a coin of its seed, and counts the
   points it reaches, as the replay of its history does: on the host's threads
-  (`simulateHosted`), or on a scheduler where its seed gives its course (`simulateScheduled`)
+  (`simulateHosted`), or on a scheduler where its seed gives its course (`simulateScheduled`),
+  and where it turns to another seed at each place a list of turns names (`courseTurns`). An
+  exploration of such sessions (`exploreScheduled`) goes on from the places where a session
+  reached something new, prefers what no round had reached as its turn's round began, runs
+  its seeds on threads of their own, and names a violation by its round and the turns that
+  take the same course to it
 - `src/scheduled.zig`: `sim.Scheduled`, an `std.Io` for threading and the time whose tasks run
   as fibers on the thread that made it, one at a time, in an order its seed gives, with a time
   of its own; where every task waits it says who waits for what. On aarch64 and x86_64

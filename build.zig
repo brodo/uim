@@ -32,7 +32,7 @@ pub fn build(b: *std.Build) void {
         "test/windows_spike_test.zig",            "test/windows_sim_test.zig",       "test/stopping_spike_test.zig",
         "test/once_more_ends_test.zig",           "test/reopen_with_spike_test.zig", "test/stacks_test.zig",
         "test/waiting_after_failure_test.zig",    "test/swarm_test.zig",             "test/scheduled_test.zig",
-        "test/hosted_exploration_spike_test.zig", "test/hosted_points_test.zig",
+        "test/hosted_exploration_spike_test.zig", "test/hosted_points_test.zig",     "test/hosted_exploration_test.zig",
     }) |path| {
         const tests = b.addTest(.{
             .root_module = b.createModule(.{
@@ -77,6 +77,18 @@ pub fn build(b: *std.Build) void {
                     "  it runs again by: explore(gpa, io, &maker, &.{7}, .{ .rounds = 50, .messages = 60, " ++
                     ".starts = 16, .swarm = .{ .full = 3 } }), in its round 2\n",
                 "\n  its step 14, the last that began: the result of an effect of Op.Put\n",
+            } },
+            .{ .root = "test/ends_in_session.zig", .kind = "explored", .scheduler = true, .names = &.{
+                "panic: reached unreachable code",
+                "\nuim: the process ends in a session of the simulator, on its thread:\n" ++
+                    "  round 3 of an exploration through a host, seed 1, of at most 50\n" ++
+                    "  it runs again in its round 3 by: exploreScheduled(gpa, io, &maker, &.{1}, .{ .rounds = 50, " ++
+                    ".messages = 60, .starts = 16, .swarm = .{ .full = 3 } })\n" ++
+                    "  a session through a host on a scheduler, seed 14971601782005023387\n",
+                "  with them, it runs again by: courseTurns(gpa, &maker, turns, 63, " ++ swarm ++ ")\n",
+                "  its history, 27 entries, the last the newest:\n",
+                "      execute Put #3 at step 1\n    send put, revision 3 <- misuse (unavailable)\n      check\n" ++
+                    "    result of #3 at step 1\n\n",
             } },
             .{ .root = "test/ends_in_session.zig", .kind = "scheduled", .scheduler = true, .names = &.{
                 "panic: reached unreachable code",

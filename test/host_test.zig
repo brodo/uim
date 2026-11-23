@@ -423,9 +423,11 @@ const Recorder = struct {
             .events_before = r.events.items.len,
             .effects_before = r.effects.items.len,
         }) catch @panic("out of memory");
+        // Read under the lock: the test sets it while the core thread may be here.
+        const resolve_at_stop = r.resolve_at_stop;
         r.mutex.unlock(r.io);
         r.changed.broadcast(r.io);
-        if (r.resolve_at_stop) |host| {
+        if (resolve_at_stop) |host| {
             _ = host.resolve(request_id, step, .{ .failure = .{ .name = .Cancelled } });
         }
     }
@@ -1021,7 +1023,9 @@ test "destroy tells each shell effect not resolved to stop after the last event,
     // Handed during destroy: asked for by a message queued before it.
     const last = f.host.send(main, .push, {}, null);
     // What the shell sends from a stop at destroy is dropped.
+    r.mutex.lockUncancelable(r.io);
     r.resolve_at_stop = f.host;
+    r.mutex.unlock(r.io);
     f.host.destroy();
     defer f.free();
     try expectEqual(3, r.effects.items.len);

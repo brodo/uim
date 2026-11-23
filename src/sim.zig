@@ -116,10 +116,15 @@
 //! world, the same seed takes the same course, and a session in which every
 //! task waits ends as a violation that says who waits for what. Either way
 //! the session keeps a history, which `replayHosted` replays on one thread.
-//! What is named `Spike` or `spike…` is the spike of an exploration of such
-//! sessions (test/hosted_exploration_spike_test.zig): a session continued
-//! with another seed at a number of messages, choices left out, and a replay
-//! held to what a session could have taken.
+//! A session on a scheduler takes turns (`Turn`, `courseTurns`): from where it
+//! comes to choose its next message with a number chosen, its generators are
+//! another seed's. `exploreScheduled` explores with such sessions as `explore`
+//! does on one thread: a round goes on from the place of a session where it
+//! reached something new (`Prefix`), with a turn of its own, and prefers what
+//! no round reached as the round of its turn began (`Turn.known`).
+//! What is named `Spike` or `spike…` is the spike of shortening a violation of
+//! such sessions (test/hosted_exploration_spike_test.zig): choices left out,
+//! and a replay held to what a session could have taken.
 //!
 //!     if (try S.simulateScheduled(gpa, &maker, 7, 400)) |found| {
 //!         defer found.deinit();
@@ -1280,6 +1285,57 @@ pub fn Simulation(comptime M: type) type {
             }
         };
 
+        /// A turn of a session through a host on a scheduler: where the session comes to choose
+        /// its next message with `at` messages chosen, its generator, its features and the
+        /// scheduler's generator become those of `seed`, and from there it prefers what `known`
+        /// does not hold, where it holds something. The first turn of a session is at 0, and its
+        /// seed is the one the session starts with, of which the world's seed and the effects it
+        /// answers as the shell are drawn too. A list of turns, each after the first at a place
+        /// later than the one before, or the second at 0 too, gives a session its course
+        /// (`courseTurns`); a turn at a place the session never comes to, as at its end, names
+        /// nothing.
+        pub const Turn = struct {
+            at: usize,
+            seed: u64,
+            /// What an exploration had reached as the round began that made the turn: the
+            /// session prefers what neither it nor the session reached, from the turn to the
+            /// next. Null for a session that prefers nothing.
+            known: ?*const Known = null,
+
+            /// Each turn's place and seed, and whether it prefers what was not reached.
+            pub fn writeList(turns: []const Turn, w: *std.Io.Writer) std.Io.Writer.Error!void {
+                try w.writeAll("&.{");
+                for (turns, 0..) |t, i| {
+                    try w.print("{s} .{{ .at = {d}, .seed = {d}{s} }}", .{
+                        if (i == 0) "" else ",",
+                        t.at,
+                        t.seed,
+                        if (t.known == null) "" else ", .known = (what its round knew)",
+                    });
+                }
+                try w.writeAll(" }");
+            }
+        };
+
+        /// A prefix of an exploration of sessions through a host (`exploreScheduled`): the
+        /// session of `turns` up to where it comes to choose its next message with `at`
+        /// messages chosen. The session of `turns` with a budget of `at` messages reaches what
+        /// the prefix reached; a round that goes on from it is the session of `turns` and one
+        /// more turn at `at`, of a seed of the round's and what the exploration knew as it
+        /// began.
+        pub const Prefix = struct {
+            turns: []const Turn,
+            at: usize,
+        };
+
+        /// What an exploration had reached as a round began (`Turn.known`): the points, but
+        /// those the maker names, and for each effect and error whether the effect ended with
+        /// the error.
+        pub const Known = struct {
+            points: std.bit_set.Static(layout.len) = .empty,
+            tried: std.bit_set.Static(effect_count * error_count) = .empty,
+        };
+
         fn ownError(op: M.Operation, route: m.Index) ?M.Error {
             if (comptime !has_operations) unreachable;
             return errorOf(tables.operations[@backingInt(op)].errors[route].@"error");
@@ -1799,6 +1855,15 @@ pub fn Simulation(comptime M: type) type {
             asked: Maybe(std.AutoHashMapUnmanaged(Key, M.Effect), has_effects) = if (has_effects) .empty else {},
             /// In a hosted session, or its replay: the steps the runtime took an outcome of.
             resolved: std.AutoHashMapUnmanaged(Key, void) = .empty,
+            /// In a session through a host of an exploration: what the exploration had reached as
+            /// the round of the turn the session is in began (`Turn.known`). The session prefers
+            /// what neither it nor the session reached, as a round on one thread prefers what no
+            /// round reached, and reads nothing else of the exploration, so the same turns take
+            /// the same course in any round.
+            known: ?*const Known = null,
+            /// In such a session: for each effect and error, whether the effect ended with the
+            /// error in the session.
+            tried_here: std.bit_set.Static(effect_count * error_count) = .empty,
 
             /// A simulator for a runtime that has not been started. `rt` and
             /// what `world` points to must outlive it. While it runs, it is the
@@ -1958,15 +2023,50 @@ pub fn Simulation(comptime M: type) type {
                 if (sim.explorer) |ex| ex.now = 0;
             }
 
+            /// Does the session prefer what was never done: a round of an exploration on one
+            /// thread, or a session through a host whose turn holds what its round knew?
+            fn exploring(sim: *const Simulator) bool {
+                return sim.known != null or (sim.explorer != null and !sim.hosted);
+            }
+
+            /// In an exploration, was the point at `i` of `points` reached: on one thread by this
+            /// round or an earlier one, through a host by the session or as its turn's round
+            /// began (`known`). A point the maker names counts as reached.
+            fn reachedAt(sim: *const Simulator, i: usize) bool {
+                const known = sim.known orelse return sim.explorer.?.reachedAt(i);
+                return known.points.isSet(i) or sim.reached.at[i] or (sim.never.len != 0 and sim.never[i]);
+            }
+
+            /// In an exploration, was `p` reached (`reachedAt`)?
+            fn wasReached(sim: *const Simulator, p: Point) bool {
+                return sim.reachedAt(pointIndex(p) orelse return true);
+            }
+
+            /// In an exploration, did `effect` end with the error `name`, as `reachedAt` counts?
+            fn tried(sim: *const Simulator, effect: M.Effect, name: M.Error) bool {
+                const i = Explorer.tryIndex(effect, name);
+                const known = sim.known orelse return sim.explorer.?.tried[i];
+                return known.tried.isSet(i) or sim.tried_here.isSet(i);
+            }
+
+            /// In an exploration, is `action` in `view` one to send: never sent there, or it
+            /// leads to a case of a route that was never taken?
+            fn wants(sim: *const Simulator, view: M.View, action: M.Action) bool {
+                const i = pointIndex(.{ .action = .{ .view = view, .action = action } }) orelse return false;
+                if (!sim.reachedAt(i)) return true;
+                for (leads_to[i]) |p| if (!sim.reachedAt(p)) return true;
+                return false;
+            }
+
             /// In an exploration, is the effect `request` waits for one to
             /// fail: it never ended with an error, or never with one that an
             /// error route of its operation or of the machine names, or never
             /// with one that a route of any error takes?
             fn unfailed(sim: *const Simulator, request: *const Request) bool {
                 if (comptime !has_operations) return false;
-                const ex = sim.explorer orelse return false;
+                if (!sim.exploring()) return false;
                 const effect = request.waitsFor().?;
-                if (!ex.reached(.{ .failed = effect })) return true;
+                if (!sim.wasReached(.{ .failed = effect })) return true;
                 const own = tables.operations[@backingInt(request.call.op)].errors;
                 var any = false;
                 for ([_][]const m.ErrorRoute{ own, tables.errors }) |routes| for (routes) |route| {
@@ -1975,14 +2075,14 @@ pub fn Simulation(comptime M: type) type {
                         continue;
                     };
                     const name: M.Error = @fromBackingInt(@intCast(index));
-                    if (reportable(name) and !ex.tried[Explorer.tryIndex(effect, name)]) return true;
+                    if (reportable(name) and !sim.tried(effect, name)) return true;
                 };
                 if (!any) return false;
                 var others = false;
                 for (std.enums.values(M.Error)) |name| {
                     if (!reportable(name) or name == .Internal) continue;
                     if (named(own, name) or named(tables.errors, name)) continue;
-                    if (ex.tried[Explorer.tryIndex(effect, name)]) return false;
+                    if (sim.tried(effect, name)) return false;
                     others = true;
                 }
                 return others;
@@ -1995,7 +2095,7 @@ pub fn Simulation(comptime M: type) type {
 
             /// In an exploration, the place in `held` of an effect to fail, if one is held.
             fn heldUnfailed(sim: *const Simulator) ?usize {
-                if (sim.explorer == null) return null;
+                if (!sim.exploring()) return null;
                 for (sim.held.items, 0..) |h, i| if (sim.unfailed(h.request)) return i;
                 return null;
             }
@@ -2003,12 +2103,12 @@ pub fn Simulation(comptime M: type) type {
             /// In an exploration, does the top view of a window have an available action never
             /// sent there, which the round keeps?
             fn unsentAvailable(sim: *Simulator) Err!bool {
-                const ex = sim.explorer orelse return false;
+                if (!sim.exploring()) return false;
                 for (sim.rt.windows(sim.scratch.allocator())) |ref| {
                     const view = (sim.rt.top(ref.id) orelse continue).view;
                     for (sim.rt.availableActions(ref.id)) |action| {
                         if (!sim.keepsAction(action)) continue;
-                        if (!ex.reached(.{ .action = .{ .view = view, .action = action } })) return true;
+                        if (!sim.wasReached(.{ .action = .{ .view = view, .action = action } })) return true;
                     }
                 }
                 return false;
@@ -2020,22 +2120,22 @@ pub fn Simulation(comptime M: type) type {
             /// round left the form invalid there. None for a window whose close waits.
             fn formToFill(sim: *const Simulator, w: *const OpenWindow) ?M.Form {
                 if (comptime !has_forms) return null;
-                const ex = sim.explorer orelse return null;
+                if (!sim.exploring()) return null;
                 const form = w.form orelse return null;
                 const view = (w.top() orelse return null).view;
-                if (w.closing or form.valid or !sim.unsentNeedsForm(ex, view)) return null;
+                if (w.closing or form.valid or !sim.unsentNeedsForm(view)) return null;
                 if (sim.invalid_edits[@backingInt(view)] >= edit_tries) return null;
                 return form.form();
             }
 
             /// Does `view` accept an action that needs a valid form, was never sent there, and
             /// that the round keeps?
-            fn unsentNeedsForm(sim: *const Simulator, ex: *const Explorer, view: M.View) bool {
+            fn unsentNeedsForm(sim: *const Simulator, view: M.View) bool {
                 for (viewOf(view).accepts) |info| {
                     if (!info.def.valid_form) continue;
                     const action: M.Action = @fromBackingInt(@intCast(info.def.action));
                     if (!sim.keepsAction(action)) continue;
-                    if (!ex.reached(.{ .action = .{ .view = view, .action = action } })) return true;
+                    if (!sim.wasReached(.{ .action = .{ .view = view, .action = action } })) return true;
                 }
                 return false;
             }
@@ -2044,12 +2144,12 @@ pub fn Simulation(comptime M: type) type {
             /// (`formToFill`)?
             fn editMissing(sim: *Simulator) Err!bool {
                 if (comptime !has_forms) return false;
-                const ex = sim.explorer orelse return false;
-                const wants = for (sim.rt.windows(sim.scratch.allocator())) |ref| {
+                if (!sim.exploring()) return false;
+                const missing = for (sim.rt.windows(sim.scratch.allocator())) |ref| {
                     const view = (sim.rt.top(ref.id) orelse continue).view;
-                    if (sim.unsentNeedsForm(ex, view)) break true;
+                    if (sim.unsentNeedsForm(view)) break true;
                 } else false;
-                if (!wants) return false;
+                if (!missing) return false;
                 const shown = try sim.shownNow() orelse return false;
                 for (shown.windows) |*w| if (sim.formToFill(w) != null) return true;
                 return false;
@@ -2107,6 +2207,7 @@ pub fn Simulation(comptime M: type) type {
                     .failure => |e| {
                         sim.reach(.{ .failed = effect });
                         if (sim.explorer) |ex| ex.tried[Explorer.tryIndex(effect, e.name)] = true;
+                        if (sim.hosted) sim.tried_here.set(Explorer.tryIndex(effect, e.name));
                     },
                 }
             }
@@ -2298,7 +2399,7 @@ pub fn Simulation(comptime M: type) type {
                         if (comptime !has_effects) return false;
                         sim.prunePassed();
                         if (sim.passed.items.len == 0) return false;
-                        const index = if (sim.hosted) at: {
+                        const index = if (sim.hosted) sim.passedUnreported() orelse at: {
                             var now: std.ArrayList(usize) = .empty;
                             for (sim.passed.items, 0..) |p, i| {
                                 if (sim.lateFits(p)) try now.append(sim.scratch.allocator(), i);
@@ -2373,11 +2474,14 @@ pub fn Simulation(comptime M: type) type {
             }
 
             /// In an exploration, the place in `passed` of a step whose effect no report for a
-            /// step its call had left reached yet.
+            /// step its call had left reached yet, and that a report can be late for now
+            /// (`lateFits`).
             fn passedUnreported(sim: *const Simulator) ?usize {
                 if (comptime !has_effects) return null;
-                const ex = sim.explorer orelse return null;
-                for (sim.passed.items, 0..) |p, i| if (!ex.reached(.{ .stale = p.effect })) return i;
+                if (!sim.exploring()) return null;
+                for (sim.passed.items, 0..) |p, i| {
+                    if (!sim.wasReached(.{ .stale = p.effect }) and sim.lateFits(p)) return i;
+                }
                 return null;
             }
 
@@ -2385,8 +2489,8 @@ pub fn Simulation(comptime M: type) type {
             /// its call had left reached yet?
             fn lateFor(sim: *const Simulator, id: u64) bool {
                 if (comptime !has_effects) return false;
-                const ex = sim.explorer orelse return false;
-                for (sim.passed.items) |p| if (p.id == id and !ex.reached(.{ .stale = p.effect })) return true;
+                if (!sim.exploring()) return false;
+                for (sim.passed.items) |p| if (p.id == id and !sim.wasReached(.{ .stale = p.effect })) return true;
                 return false;
             }
 
@@ -2486,7 +2590,10 @@ pub fn Simulation(comptime M: type) type {
                 const a = sim.record.allocator();
                 sim.defers = .empty;
                 try sim.steps.append(a, .{ .step = typed.clone(a, step) });
-                if (sim.explorer) |ex| ex.now = @intCast(sim.steps.items.len);
+                // A session through a host counts its places itself (`Session.counted`).
+                if (sim.explorer) |ex| if (!sim.hosted) {
+                    ex.now = @intCast(sim.steps.items.len);
+                };
             }
 
             /// Whether the effect that was just handed out stays in flight.
@@ -2752,7 +2859,7 @@ pub fn Simulation(comptime M: type) type {
                     // A session through a host draws its quit apart from the features.
                     const quits_hosted = sim.hosted and defOf(w, action).?.do == .quit;
                     if (!quits_hosted and !sim.keepsAction(action)) continue;
-                    if (sim.explorer) |ex| if (view) |v| if (ex.wants(v, action)) {
+                    if (sim.exploring()) if (view) |v| if (sim.wants(v, action)) {
                         try fresh.append(a, .{ .window = w, .action = action });
                         continue;
                     };
@@ -2789,7 +2896,7 @@ pub fn Simulation(comptime M: type) type {
                 const missing: ?Open = for (shown.windows) |*w| {
                     if (sim.formToFill(w)) |f| break .{ .window = w, .form = f };
                 } else null;
-                const whole = sim.explorer != null and
+                const whole = sim.exploring() and
                     sim.random().uintLessThan(u8, 4) < @as(u8, if (missing == null) 1 else 3);
                 const chosen = missing orelse sim.choose(Open, forms.items);
                 switch (chosen.form) {
@@ -2898,14 +3005,14 @@ pub fn Simulation(comptime M: type) type {
                     if (std.mem.indexOfScalar(M.Error, names.items, name) != null) continue;
                     try others.append(a, name);
                 }
-                if (sim.explorer) |ex| {
+                if (sim.exploring()) {
                     // In an exploration, an error the effect never ended with comes first: one
                     // with a route of its own, then any other.
                     const effect = sim.held.items[index].request.waitsFor().?;
                     for ([_][]const M.Error{ names.items, others.items }) |list| {
                         var untried: std.ArrayList(M.Error) = .empty;
                         for (list) |name| {
-                            if (!ex.tried[Explorer.tryIndex(effect, name)]) try untried.append(a, name);
+                            if (!sim.tried(effect, name)) try untried.append(a, name);
                         }
                         if (untried.items.len != 0)
                             return sim.fail(sim.refOf(index), sim.choose(M.Error, untried.items), sim.leftSeed());
@@ -4279,11 +4386,22 @@ pub fn Simulation(comptime M: type) type {
                 replay: usize,
                 /// `simulateHosted`.
                 threads: struct { budget: usize },
-                /// A session on a scheduler; `spiked` with what `spikeCourse` asks beside.
-                scheduled: struct { budget: usize, options: Options, spiked: bool },
+                /// A session on a scheduler, of its turns; `spiked` with what `spikeCourse` asks
+                /// beside; in a round of `exploreScheduled`, `round` names it.
+                scheduled: struct {
+                    budget: usize,
+                    options: Options,
+                    spiked: bool,
+                    turns: []const Turn = &.{},
+                    round: ?Round = null,
+                },
                 /// `replayHosted`, which runs the entry `at` of `entries`, counted from 1.
                 replay_hosted: struct { entries: []const HistoryEntry, at: usize = 0 },
             };
+
+            /// A round of `exploreScheduled`: the exploration's seed and budget, and the round's
+            /// number.
+            const Round = struct { seed: u64, budget: Budget, number: usize };
 
             fn enter(n: *Named) void {
                 n.entered = .{ .context = n, .name = name };
@@ -4315,12 +4433,7 @@ pub fn Simulation(comptime M: type) type {
                         });
                         try w.print(", the first {d} steps its prefix\n", .{k.prefix});
                         try w.print("  it runs again by: explore(gpa, io, &maker, &.{{{d}}}, ", .{n.seed});
-                        try w.print(".{{ .rounds = {d}, .messages = {d}, .starts = {d}, ", .{
-                            k.budget.rounds,
-                            k.budget.messages,
-                            k.budget.starts,
-                        });
-                        try w.print(".swarm = .{{ .full = {d} }} }}", .{k.budget.swarm.full});
+                        try writeBudget(w, k.budget);
                         try w.print("), in its round {d}\n", .{k.round});
                         try n.messages(w);
                     },
@@ -4336,8 +4449,30 @@ pub fn Simulation(comptime M: type) type {
                         try n.history(w);
                     },
                     .scheduled => |k| {
+                        if (k.round) |r| {
+                            try w.print("  round {d} of an exploration through a host, seed {d}, of at most {d}\n", .{
+                                r.number,
+                                r.seed,
+                                r.budget.rounds,
+                            });
+                            try w.print("  it runs again in its round {d} by: exploreScheduled(gpa, io, &maker, " ++
+                                "&.{{{d}}}, ", .{ r.number, r.seed });
+                            try writeBudget(w, r.budget);
+                            try w.writeAll(")\n");
+                        }
                         try w.print("  a session through a host on a scheduler, seed {d}\n", .{n.seed});
-                        try w.print("  it runs again by: courseScheduledWith(gpa, &maker, {d}, {d}, ", .{
+                        if (k.round != null) {
+                            // Its turns hold what its round knew, which is not written out.
+                            try w.writeAll("  its turns: ");
+                            try Turn.writeList(k.turns, w);
+                            try w.print("\n  with them, it runs again by: courseTurns(gpa, &maker, turns, {d}, ", .{
+                                k.budget,
+                            });
+                        } else if (k.turns.len > 1) {
+                            try w.writeAll("  it runs again by: courseTurns(gpa, &maker, ");
+                            try Turn.writeList(k.turns, w);
+                            try w.print(", {d}, ", .{k.budget});
+                        } else try w.print("  it runs again by: courseScheduledWith(gpa, &maker, {d}, {d}, ", .{
                             n.seed,
                             k.budget,
                         });
@@ -4356,6 +4491,15 @@ pub fn Simulation(comptime M: type) type {
                         for (k.entries[0..@min(k.at, k.entries.len)]) |entry| try w.print("    {f}\n", .{entry});
                     },
                 }
+            }
+
+            fn writeBudget(w: *std.Io.Writer, budget: Budget) std.Io.Writer.Error!void {
+                try w.print(".{{ .rounds = {d}, .messages = {d}, .starts = {d}, ", .{
+                    budget.rounds,
+                    budget.messages,
+                    budget.starts,
+                });
+                try w.print(".swarm = .{{ .full = {d} }} }}", .{budget.swarm.full});
             }
 
             fn writeOptions(w: *std.Io.Writer, options: Options) std.Io.Writer.Error!void {
@@ -4509,68 +4653,85 @@ pub fn Simulation(comptime M: type) type {
         };
 
         /// The points the explorations of all the seeds reached together, each with its
-        /// prefix, and those every seed missed.
-        pub const Coverage = struct {
-            /// Holds the prefixes and the lists.
-            arena: ArenaAllocator,
-            /// The points a seed reached, in the order of `points`.
-            reached: []const Reached,
-            /// The points no round of any seed reached, in the order of `points`, but those
-            /// the maker names in its `never`.
-            missed: []const Point,
-            /// How many rounds ran, of all the seeds.
-            rounds: usize,
-            /// The exploration of each seed, in the order of the seeds.
-            explorations: []const Exploration,
+        /// prefix, and those every seed missed: of `explore`.
+        pub const Coverage = CoverageOf([]const Recorded);
 
-            /// A point and its prefix: the steps that first reached it, its last
-            /// message the one that did, or the shortest that reached it since;
-            /// of the seeds that reached it, the shortest, of the first seed in
-            /// the list where two are as short.
-            pub const Reached = struct {
-                point: Point,
-                prefix: []const Recorded,
-                /// The seed whose exploration kept the prefix.
-                seed: u64,
-                /// How many seeds reached the point.
-                seeds: usize,
-            };
+        /// The coverage of `exploreScheduled`: each point's prefix is a place of a session
+        /// through a host (`Prefix`).
+        pub const ScheduledCoverage = CoverageOf(Prefix);
 
-            /// What the exploration of one seed did.
-            pub const Exploration = struct {
-                seed: u64,
-                /// How many rounds it ran.
+        /// How long the prefix `p` is: its steps, or the messages its session chose.
+        fn prefixLen(p: anytype) usize {
+            return if (@TypeOf(p) == Prefix) p.at else p.len;
+        }
+
+        fn CoverageOf(comptime PrefixOf: type) type {
+            return struct {
+                /// Holds the prefixes and the lists.
+                arena: ArenaAllocator,
+                /// The points a seed reached, in the order of `points`.
+                reached: []const Reached,
+                /// The points no round of any seed reached, in the order of `points`, but those
+                /// the maker names in its `never`.
+                missed: []const Point,
+                /// How many rounds ran, of all the seeds.
                 rounds: usize,
-                /// How many points it reached.
-                reached: usize,
+                /// The exploration of each seed, in the order of the seeds.
+                explorations: []const Exploration,
+
+                const Self = @This();
+
+                /// A point and its prefix: the steps that first reached it, its last
+                /// message the one that did, or the shortest that reached it since,
+                /// or the place of a session through a host where it was reached first;
+                /// of the seeds that reached it, the shortest, of the first seed in
+                /// the list where two are as short.
+                pub const Reached = struct {
+                    point: Point,
+                    prefix: PrefixOf,
+                    /// The seed whose exploration kept the prefix.
+                    seed: u64,
+                    /// How many seeds reached the point.
+                    seeds: usize,
+                };
+
+                /// What the exploration of one seed did.
+                pub const Exploration = struct {
+                    seed: u64,
+                    /// How many rounds it ran.
+                    rounds: usize,
+                    /// How many points it reached.
+                    reached: usize,
+                };
+
+                pub fn deinit(c: Self) void {
+                    c.arena.deinit();
+                }
+
+                /// Was `p` reached?
+                pub fn has(c: *const Self, p: Point) bool {
+                    return c.find(p) != null;
+                }
+
+                /// `p` as it was reached, or null if every seed missed it.
+                pub fn find(c: *const Self, p: Point) ?*const Reached {
+                    const i = pointIndex(p) orelse return null;
+                    for (c.reached) |*r| if (pointIndex(r.point) == i) return r;
+                    return null;
+                }
+
+                /// Writes how thin the coverage is: each point fewer than `fewer_than`
+                /// seeds reached, a line each, as Zig a list of points takes it, with
+                /// how many seeds reached it and the seed of its prefix.
+                pub fn writeThin(c: *const Self, w: *std.Io.Writer, fewer_than: usize) std.Io.Writer.Error!void {
+                    const unit = if (PrefixOf == Prefix) "messages" else "steps";
+                    for (c.reached) |r| if (r.seeds < fewer_than) try w.print(
+                        "    {f}, // {d} of {d} seeds; the prefix of seed {d}, {d} " ++ unit ++ "\n",
+                        .{ r.point, r.seeds, c.explorations.len, r.seed, prefixLen(r.prefix) },
+                    );
+                }
             };
-
-            pub fn deinit(c: Coverage) void {
-                c.arena.deinit();
-            }
-
-            /// Was `p` reached?
-            pub fn has(c: *const Coverage, p: Point) bool {
-                return c.find(p) != null;
-            }
-
-            /// `p` as it was reached, or null if every seed missed it.
-            pub fn find(c: *const Coverage, p: Point) ?*const Reached {
-                const i = pointIndex(p) orelse return null;
-                for (c.reached) |*r| if (pointIndex(r.point) == i) return r;
-                return null;
-            }
-
-            /// Writes how thin the coverage is: each point fewer than `fewer_than`
-            /// seeds reached, a line each, as Zig a list of points takes it, with
-            /// how many seeds reached it and the seed of its prefix.
-            pub fn writeThin(c: *const Coverage, w: *std.Io.Writer, fewer_than: usize) std.Io.Writer.Error!void {
-                for (c.reached) |r| if (r.seeds < fewer_than) try w.print(
-                    "    {f}, // {d} of {d} seeds; the prefix of seed {d}, {d} steps\n",
-                    .{ r.point, r.seeds, c.explorations.len, r.seed, r.prefix.len },
-                );
-            }
-        };
+        }
 
         /// What an exploration found: the violation, if an invariant did not
         /// hold, and the coverage up to it. Of several seeds, the violation is
@@ -4625,6 +4786,8 @@ pub fn Simulation(comptime M: type) type {
             never: *const [layout.len]bool,
             /// How many points the maker names.
             named: usize,
+            /// Holds what `ends` holds of a round of sessions through a host, until it is kept.
+            round_arena: ArenaAllocator,
 
             /// Why a prefix is kept: its last message reached a point, or,
             /// for an action point no round reached, left the action
@@ -4647,14 +4810,22 @@ pub fn Simulation(comptime M: type) type {
                 available: []const u32 = &.{},
             };
 
-            /// A prefix: its steps, the action points available at its end,
+            /// A prefix: its steps, or the turns of a session through a host and the place it
+            /// names, the action points available at its end,
             /// whether it ended where no window shows a view and the app
             /// offers no action, as where the session finished or the start
             /// waits, what its last message did first, how many points or
             /// combinations of values it is kept for, and how often a round
             /// replayed it and reached nothing new.
             const Entry = struct {
-                steps: []const Recorded,
+                steps: []const Recorded = &.{},
+                /// Of a session through a host: its turns, those before `at`.
+                turns: []const Turn = &.{},
+                /// Of a session through a host: how many messages it chose at the place.
+                at: usize = 0,
+                /// How long it is, to keep the shorter of two: its steps, or one more than
+                /// `at`, as `first` counts.
+                len: usize,
                 available: []u32,
                 /// No window shows a view at its end, and the app offers no action.
                 finished: bool,
@@ -4703,6 +4874,7 @@ pub fn Simulation(comptime M: type) type {
                     .tried = tried,
                     .never = never,
                     .named = std.mem.count(bool, never, &.{true}),
+                    .round_arena = .init(gpa),
                 };
             }
 
@@ -4711,6 +4883,51 @@ pub fn Simulation(comptime M: type) type {
                 ex.entries.deinit(ex.gpa);
                 ex.corpus.deinit();
                 ex.own.deinit();
+                ex.round_arena.deinit();
+            }
+
+            /// What the exploration reached and tried before the round that begins now, kept
+            /// for good: what a session of the round prefers what is not in (`Turn.known`).
+            fn knownNow(ex: *Explorer) Allocator.Error!*const Known {
+                const known = try ex.corpus.allocator().create(Known);
+                known.* = .{};
+                for (0..points.len) |i| if (ex.reachedAt(i)) known.points.set(i);
+                for (ex.tried, 0..) |t, i| if (t) known.tried.set(i);
+                return known;
+            }
+
+            /// A round begins: nothing of it held yet.
+            fn begin(ex: *Explorer) void {
+                for (&ex.first) |f| @memset(f, 0);
+                @memset(ex.anywhere, 0);
+                ex.ends.clearRetainingCapacity();
+                _ = ex.round_arena.reset(.retain_capacity);
+            }
+
+            /// A session through a host comes to choose its next message (`Session.arrive`), at
+            /// the place `now` names, with the runtime `rt` as it stands: what a round that goes
+            /// on from there chooses among, kept as `did` keeps it after a message on one thread.
+            fn cameTo(ex: *Explorer, rt: *Rt) Allocator.Error!void {
+                if (ex.now == 0) return;
+                const a = ex.round_arena.allocator();
+                var end: End = .{ .shows = rt.availableActions(null).len != 0 };
+                var available: std.ArrayList(u32) = .empty;
+                for (rt.windows(a)) |ref| {
+                    const top = rt.top(ref.id) orelse continue;
+                    end.shows = true;
+                    const here = try a.dupe(M.Action, rt.availableActions(ref.id));
+                    ex.saw(top.view, here);
+                    var values: [inputs.len]u32 = undefined;
+                    valuesOf(rt, ref.id, top, &values);
+                    ex.sawValues(&values);
+                    for (here) |action| {
+                        const i = pointIndex(.{ .action = .{ .view = top.view, .action = action } }) orelse continue;
+                        try available.append(a, @intCast(i));
+                    }
+                }
+                end.available = available.items;
+                while (ex.ends.items.len < ex.now) try ex.ends.append(ex.gpa, .{});
+                ex.ends.items[ex.now - 1] = end;
             }
 
             /// The prefix of each point a round reached.
@@ -4875,8 +5092,16 @@ pub fn Simulation(comptime M: type) type {
             /// values of an input. The prefix replayed, `chosen`, counts as
             /// fruitless if no point was reached, and no combination met,
             /// that no round reached or met before.
-            fn keep(ex: *Explorer, steps: []const Recorded, chosen: ?usize) Allocator.Error!void {
-                const made = try ex.gpa.alloc(?u32, steps.len);
+            fn keep(ex: *Explorer, round: Round, chosen: ?usize) Allocator.Error!void {
+                var len: usize = switch (round) {
+                    .steps => |steps| steps.len,
+                    .turns => ex.ends.items.len,
+                };
+                for (ex.first) |f| for (f) |k| {
+                    len = @max(len, k);
+                };
+                for (ex.anywhere) |k| len = @max(len, k);
+                const made = try ex.gpa.alloc(?u32, len);
                 defer ex.gpa.free(made);
                 @memset(made, null);
                 for (points, ex.first[@backingInt(Why.anywhere)], 0..) |p, *k, i| {
@@ -4888,11 +5113,11 @@ pub fn Simulation(comptime M: type) type {
                     for (ex.first[@backingInt(why)], 0..) |k, i| {
                         if (k == 0) continue;
                         if (why != .reached and why != .value and ex.settled(i)) continue;
-                        if (kept[i]) |old| if (ex.entries.items[old].steps.len <= k) continue;
+                        if (kept[i]) |old| if (ex.entries.items[old].len <= k) continue;
                         if (kept[i] == null and (why == .reached or why == .value)) new = true;
                         if (why == .reached and kept[i] == null and points[i] == .action)
                             ex.unsent[action_of[i]] -= 1;
-                        const entry = try ex.entryAt(steps, made, k, .{ .why = why, .point = i });
+                        const entry = try ex.entryAt(round, made, k, .{ .why = why, .point = i });
                         ex.release(why, i);
                         kept[i] = entry;
                         ex.entries.items[entry].kept += 1;
@@ -4911,44 +5136,66 @@ pub fn Simulation(comptime M: type) type {
                 kept[i] = null;
             }
 
-            /// The entry of the first `k` steps of this round, made once, for
-            /// `mark`. An entry marked for another reason than a point reached
-            /// takes the mark of one.
-            fn entryAt(ex: *Explorer, steps: []const Recorded, made: []?u32, k: u32, mark: Mark) Allocator.Error!u32 {
-                if (made[k - 1]) |at| {
-                    const e = &ex.entries.items[at];
+            /// What a round ran: the steps of a round on one thread, or the turns of the session
+            /// through a host of a round of `exploreScheduled`.
+            const Round = union(enum) { steps: []const Recorded, turns: []const Turn };
+
+            /// The entry of the first `k` steps of this round, or of its session up to the place
+            /// with `k - 1` messages chosen, made once, for `mark`. An entry marked for another
+            /// reason than a point reached takes the mark of one.
+            fn entryAt(ex: *Explorer, round: Round, made: []?u32, k: u32, mark: Mark) Allocator.Error!u32 {
+                if (made[k - 1]) |index| {
+                    const e = &ex.entries.items[index];
                     if (e.mark.why != .reached) e.mark = mark;
-                    return at;
+                    return index;
                 }
                 const a = ex.corpus.allocator();
                 const end: End = if (k - 1 < ex.ends.items.len) ex.ends.items[k - 1] else .{};
-                try ex.entries.append(ex.gpa, .{
-                    .steps = typed.clone(a, steps[0..k]),
+                var entry: Entry = .{
+                    .len = k,
                     .available = try a.dupe(u32, end.available),
                     .finished = !end.shows,
                     .mark = mark,
-                });
-                const at: u32 = @intCast(ex.entries.items.len - 1);
-                made[k - 1] = at;
-                return at;
+                };
+                switch (round) {
+                    .steps => |steps| entry.steps = typed.clone(a, steps[0..k]),
+                    .turns => |turns| {
+                        // The first turn, and those before the place.
+                        var n: usize = 1;
+                        while (n < turns.len and turns[n].at < k - 1) n += 1;
+                        entry.turns = try a.dupe(Turn, turns[0..n]);
+                        entry.at = k - 1;
+                    },
+                }
+                try ex.entries.append(ex.gpa, entry);
+                const index: u32 = @intCast(ex.entries.items.len - 1);
+                made[k - 1] = index;
+                return index;
             }
 
-            /// The coverage so far, of the exploration of `seed`. It takes the corpus with it.
-            fn coverage(ex: *Explorer, seed: u64, rounds: usize) Allocator.Error!Coverage {
+            /// The coverage so far, of the exploration of `seed`: a `Coverage`, or a
+            /// `ScheduledCoverage`. It takes the corpus with it.
+            fn coverage(ex: *Explorer, comptime C: type, seed: u64, rounds: usize) Allocator.Error!C {
                 const a = ex.corpus.allocator();
-                var reached_: std.ArrayList(Coverage.Reached) = .empty;
+                var reached_: std.ArrayList(C.Reached) = .empty;
                 var missed: std.ArrayList(Point) = .empty;
                 for (points, ex.prefixes(), ex.never) |p, prefix, named| {
-                    if (prefix) |e| try reached_.append(a, .{
+                    const e = &ex.entries.items[
+                        prefix orelse {
+                            if (!named) try missed.append(a, p);
+                            continue;
+                        }
+                    ];
+                    try reached_.append(a, .{
                         .point = p,
-                        .prefix = ex.entries.items[e].steps,
+                        .prefix = if (C == ScheduledCoverage) .{ .turns = e.turns, .at = e.at } else e.steps,
                         .seed = seed,
                         .seeds = 1,
-                    }) else if (!named) try missed.append(a, p);
+                    });
                 }
-                const explorations = try a.alloc(Coverage.Exploration, 1);
+                const explorations = try a.alloc(C.Exploration, 1);
                 explorations[0] = .{ .seed = seed, .rounds = rounds, .reached = reached_.items.len };
-                const c: Coverage = .{
+                const c: C = .{
                     .arena = ex.corpus,
                     .reached = reached_.items,
                     .missed = missed.items,
@@ -5041,7 +5288,8 @@ pub fn Simulation(comptime M: type) type {
                 found = try v.copy(gpa);
                 break;
             };
-            return .{ .violation = found, .coverage = try merge(gpa, explored, comptime namedBy(@TypeOf(maker.*))) };
+            const never = comptime namedBy(@TypeOf(maker.*));
+            return .{ .violation = found, .coverage = try merge(Explored, gpa, explored, never) };
         }
 
         /// For each point, whether the maker of the type `Maker` names it in its `never`, a list
@@ -5071,11 +5319,17 @@ pub fn Simulation(comptime M: type) type {
         /// The coverage of the explorations of several seeds, in the order of
         /// the seeds: a point is reached where a seed reached it, with the
         /// shortest prefix among them. A point `never` names is not missed.
-        fn merge(gpa: Allocator, explored: []const Explored, never: *const [layout.len]bool) Allocator.Error!Coverage {
+        fn merge(
+            comptime E: type,
+            gpa: Allocator,
+            explored: []const E,
+            never: *const [layout.len]bool,
+        ) Allocator.Error!@FieldType(E, "coverage") {
+            const C = @FieldType(E, "coverage");
             var arena: ArenaAllocator = .init(gpa);
             errdefer arena.deinit();
             const a = arena.allocator();
-            const explorations = try a.alloc(Coverage.Exploration, explored.len);
+            const explorations = try a.alloc(C.Exploration, explored.len);
             const at = try gpa.alloc(usize, explored.len);
             defer gpa.free(at);
             @memset(at, 0);
@@ -5084,10 +5338,10 @@ pub fn Simulation(comptime M: type) type {
                 e.* = each.coverage.explorations[0];
                 rounds += each.coverage.rounds;
             }
-            var reached_: std.ArrayList(Coverage.Reached) = .empty;
+            var reached_: std.ArrayList(C.Reached) = .empty;
             var missed: std.ArrayList(Point) = .empty;
             for (points, 0..) |p, i| {
-                var best: ?Coverage.Reached = null;
+                var best: ?C.Reached = null;
                 var seeds: usize = 0;
                 for (explored, at) |e, *k| {
                     const each = e.coverage.reached;
@@ -5095,7 +5349,7 @@ pub fn Simulation(comptime M: type) type {
                     const r = each[k.*];
                     k.* += 1;
                     seeds += 1;
-                    if (best == null or r.prefix.len < best.?.prefix.len) best = r;
+                    if (best == null or prefixLen(r.prefix) < prefixLen(best.?.prefix)) best = r;
                 }
                 if (best) |r| try reached_.append(a, .{
                     .point = p,
@@ -5136,9 +5390,7 @@ pub fn Simulation(comptime M: type) type {
                 defer sim.deinit();
                 sim.explorer = &ex;
                 sim.never = never;
-                for (&ex.first) |f| @memset(f, 0);
-                @memset(ex.anywhere, 0);
-                ex.ends.clearRetainingCapacity();
+                ex.begin();
                 const entry = if (chosen) |i| &ex.entries.items[i] else null;
                 const prefix = if (entry) |e| e.steps else null;
                 const mark = if (entry) |e| e.mark else null;
@@ -5151,9 +5403,9 @@ pub fn Simulation(comptime M: type) type {
                     violation.?.seed = seed;
                     break;
                 }
-                try ex.keep(sim.steps.items, chosen);
+                try ex.keep(.{ .steps = sim.steps.items }, chosen);
             }
-            return .{ .violation = violation, .coverage = try ex.coverage(seed, rounds) };
+            return .{ .violation = violation, .coverage = try ex.coverage(Coverage, seed, rounds) };
         }
 
         /// Runs recorded steps against a fresh core of `maker` (see `simulate`). A point the
@@ -5378,13 +5630,42 @@ pub fn Simulation(comptime M: type) type {
         /// session's up to the violation, which `replayHosted` takes.
         pub const HostedViolation = struct {
             arena: ArenaAllocator,
-            /// The seed of the session.
+            /// The seed of the session: of its first turn.
             seed: u64,
             problem: []const u8,
             history: []const HistoryEntry,
+            /// Where an exploration found it (`exploreScheduled`); null for a session of a seed
+            /// alone.
+            round: ?InRound = null,
+
+            /// The round of an exploration a violation was found in. It is not made shorter: the
+            /// session of its turns, with as many messages and the options, takes the same course
+            /// to it (`courseTurns`), and its history replays to it (`replayHosted`).
+            pub const InRound = struct {
+                /// The seed of the exploration.
+                seed: u64,
+                /// Its number, from 1.
+                number: usize,
+                /// The turns of its session: those of its prefix and its own.
+                turns: []const Turn,
+                /// How many messages its session chose before a quit of its own.
+                messages: usize,
+                options: Options,
+            };
 
             pub fn deinit(v: HostedViolation) void {
                 v.arena.deinit();
+            }
+
+            /// A copy of the violation, with an arena of its own of `gpa`.
+            fn copy(v: HostedViolation, gpa: Allocator) Allocator.Error!HostedViolation {
+                var arena: ArenaAllocator = .init(gpa);
+                errdefer arena.deinit();
+                const a = arena.allocator();
+                const problem = try a.dupe(u8, v.problem);
+                const history = typed.clone(a, v.history);
+                const round = typed.clone(a, v.round);
+                return .{ .arena = arena, .seed = v.seed, .problem = problem, .history = history, .round = round };
             }
 
             fn of(
@@ -5401,29 +5682,30 @@ pub fn Simulation(comptime M: type) type {
                 return .{ .arena = arena, .seed = seed, .problem = copy_problem, .history = copy_history };
             }
 
-            /// The problem and the whole history, a line each.
+            /// The problem and the whole history, a line each; of a round, the call that runs
+            /// its session again.
             pub fn format(v: HostedViolation, w: *std.Io.Writer) std.Io.Writer.Error!void {
-                try w.print("seed {d}, through a host: {s}\n  the history, {d} entries:", .{
-                    v.seed,
-                    v.problem,
-                    v.history.len,
-                });
+                try w.print("seed {d}, through a host: {s}\n", .{ v.seed, v.problem });
+                if (v.round) |r| {
+                    try w.print("  round {d} of the exploration of seed {d}; its session runs again by: ", .{
+                        r.number,
+                        r.seed,
+                    });
+                    try w.print("courseTurns(gpa, &maker, violation.round.?.turns, {d}, ", .{r.messages});
+                    try Named.writeOptions(w, r.options);
+                    try w.writeAll(")\n  with the turns the violation holds: ");
+                    try Turn.writeList(r.turns, w);
+                    try w.writeAll("\n");
+                }
+                try w.print("  the history, {d} entries:", .{v.history.len});
                 for (v.history) |entry| try w.print("\n  {f}", .{entry});
             }
         };
 
         // ---- the spike of ADR 0243 (test/hosted_exploration_spike_test.zig) ----
 
-        /// The spike's: what a session on a scheduler is asked beside its seed and its budget.
+        /// The spike's: what a session on a scheduler is asked beside its turns and its budget.
         pub const Spike = struct {
-            /// The place a prefix names, by how many messages the session chose: it is where the
-            /// session comes to choose its next message with this many chosen.
-            at: ?usize = null,
-            /// From the place on, the session's generator, its features and the scheduler's
-            /// generator are those of this seed.
-            then: ?u64 = null,
-            /// Is told the place as the session comes to it.
-            place: ?*SpikePlace = null,
             /// What draws from a generator of the seed and the number of the choice, anew at
             /// each choice, so that a choice left out leaves the others their generators.
             apart: enum { nothing, choices, choices_and_scheduler } = .nothing,
@@ -5432,19 +5714,6 @@ pub fn Simulation(comptime M: type) type {
             left_out: []const bool = &.{},
             /// Is told how many messages the session chose, as it ends.
             chosen: ?*usize = null,
-        };
-
-        /// The spike's: a place of a session on a scheduler, and what the scheduler had done
-        /// as the session came to it.
-        pub const SpikePlace = struct {
-            reached: bool = false,
-            /// How many entries the history had.
-            history: usize = 0,
-            tasks: u32 = 0,
-            switches: u64 = 0,
-            order: u64 = 0,
-            /// The scheduler's time.
-            now: i96 = 0,
         };
 
         /// A random session through a host (`simulateHosted`): the host runs the runtime on its
@@ -5507,6 +5776,16 @@ pub fn Simulation(comptime M: type) type {
             problem: ?[]const u8 = null,
             /// Set as it ends.
             ended: std.Io.Event = .unset,
+            /// The turns of the session after its first (`Turn`), on a scheduler.
+            turns: []const Turn = &.{},
+            /// How many of `turns` the session took.
+            turned: usize = 0,
+            /// The places the session came to: it came to choose its next message with each
+            /// number of messages chosen below this one.
+            arrived: usize = 0,
+            /// It keeps its history, which it returns as it ends: where it runs on a scheduler or
+            /// ends at a violation, unless an exploration runs it and keeps no history.
+            keeps_history: bool = true,
             /// The spike of ADR 0243.
             spike: Spike = .{},
 
@@ -5519,6 +5798,8 @@ pub fn Simulation(comptime M: type) type {
                 sent: Sent,
                 /// It is the session's own quit.
                 quits: bool = false,
+                /// It is an edit of a form of this window.
+                edits: ?u64 = null,
             };
 
             fn init(sim: *Simulator, io: std.Io, budget: usize) Session {
@@ -5605,6 +5886,7 @@ pub fn Simulation(comptime M: type) type {
                     .number = number,
                     .chosen_at = s.seen,
                     .awaited = awaited,
+                    .edits = if (input == .edit) input.edit.window else null,
                     .sent = .{
                         .expect = sent.expect,
                         .says = try a.dupe(u8, sent.says),
@@ -5656,7 +5938,11 @@ pub fn Simulation(comptime M: type) type {
                 // A step of a call is handed out once.
                 std.debug.assert(!s.handed.contains(key) and !s.ran.contains(key));
                 try s.handed.put(sim.gpa, key, {});
-                if (sim.features.hold and sim.random().float(f64) < sim.options.keepsInFlightchance) return;
+                // In an exploration, an effect to fail stays, and one asked for after a step no
+                // report was late for yet, so that one can be: as on one thread (`keepsInFlight`).
+                if ((sim.keepsKind(.fail) and sim.unfailed(request)) or
+                    (sim.keepsKind(.late) and sim.lateFor(request.call.id)) or
+                    (sim.features.hold and sim.random().float(f64) < sim.options.keepsInFlightchance)) return;
                 // Told to stop as it is handed out, as the host tells it right after.
                 try s.runAsShell(request, request.stopping or sim.rt.isCancelling(request.call.id));
             }
@@ -5778,6 +6064,8 @@ pub fn Simulation(comptime M: type) type {
                 if (event == .finished) {
                     const left = sim.rt.calls(sim.scratch.allocator()).len;
                     if (left != 0) return sim.violate("the session finished, and the runtime holds {d} calls", .{left});
+                    // What the quit reached that the maker names, after the last check.
+                    try sim.reachedNamed();
                     return s.finish();
                 }
                 // The event is that of the last message the runtime handled, unless the host
@@ -5796,6 +6084,7 @@ pub fn Simulation(comptime M: type) type {
                 if (s.own.items.len == 0 or s.own.items[0].number != number) return;
                 const mine = s.own.orderedRemove(0);
                 s.answered(mine);
+                s.leftInvalid(mine, event);
                 const own: Own = .{ .sent = mine.sent, .between = s.seen != mine.chosen_at + 1 };
                 // The message is the last one the runtime received.
                 var i = s.history.items.len;
@@ -5814,6 +6103,19 @@ pub fn Simulation(comptime M: type) type {
             fn answered(s: *Session, mine: Pending) void {
                 if (mine.awaited) s.awaiting = false;
                 if (mine.quits) s.quit_sent = false;
+            }
+
+            /// In an exploration, an edit of the session's, `mine`, that `event` answers and
+            /// that left the form of its window's top view invalid counts for that view, as on
+            /// one thread: after a few, an edit no longer comes first there (`formToFill`).
+            fn leftInvalid(s: *Session, mine: Pending, event: Event) void {
+                if (comptime !has_forms) return;
+                const window = mine.edits orelse return;
+                if (!s.sim.exploring() or event != .shown) return;
+                const after = event.shown.window(window) orelse return;
+                const form = after.form orelse return;
+                const top = after.top() orelse return;
+                if (!form.valid) s.sim.invalid_edits[@backingInt(top.view)] +|= 1;
             }
 
             fn handCalls(s: *Session) Err!void {
@@ -5860,42 +6162,61 @@ pub fn Simulation(comptime M: type) type {
             fn choose(s: *Session) Err!void {
                 const sim = s.sim;
                 while (!s.awaiting and !s.over) {
+                    try s.arrive();
                     if (s.sent >= s.budget) return s.budgetSent();
                     if (s.spikeLeavesOut()) {
                         s.sent += 1;
+                        s.counted();
                         continue;
                     }
                     if (!try sim.pickOne()) return s.idle();
                     s.sent += 1;
+                    s.counted();
                 }
             }
 
-            /// The spike's: the session comes to choose a message. At the place a prefix names,
-            /// the place is told and the generators change; where the choices draw apart, the
-            /// generator of this one is set. True where the choice is left out.
+            /// The session comes to choose its next message with `sent` chosen. The first time it
+            /// comes to this place, an exploration is told where the session is (`Explorer.cameTo`),
+            /// and where a turn names the place and the budget is not sent, the session's
+            /// generator, its features and the scheduler's generator become the turn's seed's.
+            fn arrive(s: *Session) Allocator.Error!void {
+                if (s.arrived > s.sent) return;
+                // The session comes to each place once, in order, and takes each turn at its
+                // place, before its budget is sent.
+                std.debug.assert(s.arrived == s.sent);
+                std.debug.assert(s.turned == s.turns.len or s.turns[s.turned].at >= s.sent or s.sent >= s.budget);
+                const sim = s.sim;
+                if (sim.explorer) |ex| try ex.cameTo(sim.rt);
+                s.arrived = s.sent + 1;
+                s.counted();
+                if (s.turned == s.turns.len or s.turns[s.turned].at != s.sent or s.sent >= s.budget) return;
+                const seed = s.turns[s.turned].seed;
+                sim.known = s.turns[s.turned].known;
+                s.turned += 1;
+                sim.prng = .init(seed);
+                sim.features = .draw(seed, sim.options.swarm);
+                if (comptime Scheduled.supported) if (s.scheduled) |on| {
+                    var seeds: std.Random.SplitMix64 = .init(seed);
+                    on.prng = .init(seeds.next());
+                };
+            }
+
+            /// Tells an exploration the place of what the session reaches from now on: where it
+            /// comes to choose with as many messages chosen as now, or, once it came there, with
+            /// one more. The session of its turns with that many messages as its budget reaches
+            /// it before it ends.
+            fn counted(s: *Session) void {
+                const ex = s.sim.explorer orelse return;
+                const place = if (s.arrived > s.sent) s.sent + 1 else s.sent;
+                ex.now = @intCast(place + 1);
+            }
+
+            /// The spike's: the session comes to choose a message. Where the choices draw apart,
+            /// the generator of this one is set. True where the choice is left out.
             fn spikeLeavesOut(s: *Session) bool {
                 const sim = s.sim;
                 const spike = &s.spike;
                 const scheduler: ?*Scheduled = if (comptime Scheduled.supported) s.scheduled else null;
-                if (spike.at == s.sent) {
-                    if (spike.place) |place| if (!place.reached) {
-                        place.* = .{ .reached = true, .history = s.history.items.len };
-                        if (scheduler) |on| {
-                            place.tasks = on.started;
-                            place.switches = on.switches;
-                            place.order = on.course;
-                            place.now = on.now;
-                        }
-                    };
-                    if (spike.then) |seed| {
-                        // Once: the session comes here again where it found nothing to send.
-                        spike.at = null;
-                        sim.prng = .init(seed);
-                        sim.features = .draw(seed, sim.options.swarm);
-                        var seeds: std.Random.SplitMix64 = .init(seed);
-                        if (scheduler) |on| on.prng = .init(seeds.next());
-                    }
-                }
                 if (spike.apart != .nothing) {
                     var seeds: std.Random.SplitMix64 = .init(sim.seed ^ (0x9e37_79b9_7f4a_7c15 *% (s.sent + 1)));
                     sim.prng = .init(seeds.next());
@@ -6022,11 +6343,8 @@ pub fn Simulation(comptime M: type) type {
                     .outcome = outcome,
                 } });
                 // An effect asked for, and how it ended, are counted where its executor ran it.
-                s.sim.reached.put(.{ .asked = job.effect });
-                s.sim.reached.put(switch (outcome) {
-                    .result => .{ .result = job.effect },
-                    .failure => .{ .failed = job.effect },
-                });
+                s.sim.reach(.{ .asked = job.effect });
+                s.sim.effectEnded(job.effect, outcome);
                 return outcome;
             }
 
@@ -6132,7 +6450,9 @@ pub fn Simulation(comptime M: type) type {
             reached: *PointSet,
         ) !?HostedViolation {
             var locked: Locked = .{ .parent = gpa, .io = io };
-            const went = try sessionOn(gpa, locked.allocator(), io, null, null, maker, seed, budget, .{}, .{});
+            const turns: []const Turn = &.{.{ .at = 0, .seed = seed }};
+            const asked: Asked = .{ .turns = turns, .budget = budget, .options = .{} };
+            const went = try sessionOn(gpa, locked.allocator(), io, null, null, maker, asked);
             reached.add(&went.reached);
             return went.violation(seed);
         }
@@ -6204,7 +6524,25 @@ pub fn Simulation(comptime M: type) type {
         /// `courseScheduled`, with the simulator's options: how likely an effect stays in
         /// flight, and the features the session leaves out.
         pub fn courseScheduledWith(gpa: Allocator, maker: anytype, seed: u64, budget: usize, options: Options) !Course {
-            return spikeCourse(gpa, maker, seed, budget, options, .{});
+            const turns: []const Turn = &.{.{ .at = 0, .seed = seed }};
+            return courseOn(gpa, maker, .{ .turns = turns, .budget = budget, .options = options });
+        }
+
+        /// A session on a scheduler, as `courseScheduledWith` runs one, whose generators turn at
+        /// each of `turns` (`Turn`): `turns[0]` is at 0 and holds the seed the session starts
+        /// with, and each other is at a place later than the one before. Up to where it comes to
+        /// choose with as many messages chosen as a turn names, the session takes the course of
+        /// the session of the turns before it, and the same turns take the same course. A round
+        /// of `exploreScheduled` is such a session, and its violation names the call that runs it
+        /// again.
+        pub fn courseTurns(
+            gpa: Allocator,
+            maker: anytype,
+            turns: []const Turn,
+            budget: usize,
+            options: Options,
+        ) !Course {
+            return courseOn(gpa, maker, .{ .turns = turns, .budget = budget, .options = options });
         }
 
         /// The spike of ADR 0243: `courseScheduledWith`, and what `spike` asks of the session.
@@ -6216,6 +6554,41 @@ pub fn Simulation(comptime M: type) type {
             options: Options,
             spike: Spike,
         ) !Course {
+            return courseOn(gpa, maker, .{
+                .turns = &.{.{ .at = 0, .seed = seed }},
+                .budget = budget,
+                .options = options,
+                .spike = spike,
+            });
+        }
+
+        /// What a session through a host is asked: its turns, the first of which holds its seed,
+        /// how many messages it chooses before a quit of its own, the simulator's options, what
+        /// the spike asks, and, in a round of an exploration, the explorer it tells what it
+        /// reaches and the round, which names it where it ends the process.
+        const Asked = struct {
+            turns: []const Turn,
+            budget: usize,
+            options: Options,
+            spike: Spike = .{},
+            explorer: ?*Explorer = null,
+            round: ?Named.Round = null,
+
+            fn seed(asked: *const Asked) u64 {
+                return asked.turns[0].seed;
+            }
+        };
+
+        /// The session `asked` names on a scheduler made of its seed.
+        fn courseOn(gpa: Allocator, maker: anytype, asked: Asked) !Course {
+            // The first turn holds the seed the session starts with; the second may be at 0, where
+            // the session comes to choose its first message, and each other is later than the one
+            // before.
+            std.debug.assert(asked.turns.len != 0 and asked.turns[0].at == 0);
+            for (asked.turns[1..], asked.turns[0 .. asked.turns.len - 1], 1..) |t, before, i| {
+                std.debug.assert(t.at > before.at or i == 1);
+            }
+            const seed = asked.seed();
             // The scheduler draws from a generator of its own, seeded apart from the simulator's.
             var seeds: std.Random.SplitMix64 = .init(seed);
             const scheduled = try Scheduled.create(gpa, seeds.next(), .{});
@@ -6228,7 +6601,7 @@ pub fn Simulation(comptime M: type) type {
             var reached: Underway = .{};
             const a = owned.allocator();
             const Maker = @TypeOf(maker);
-            const Result = @TypeOf(sessionOn(gpa, a, io, scheduled, &reached, maker, seed, budget, options, spike));
+            const Result = @TypeOf(sessionOn(gpa, a, io, scheduled, &reached, maker, asked));
             const Root = struct {
                 gpa: Allocator,
                 a: Allocator,
@@ -6236,25 +6609,11 @@ pub fn Simulation(comptime M: type) type {
                 scheduled: *Scheduled,
                 reached: *Underway,
                 maker: Maker,
-                seed: u64,
-                budget: usize,
-                options: Options,
-                spike: Spike,
+                asked: Asked,
                 went: Result = undefined,
 
                 fn run(r: *@This()) void {
-                    r.went = sessionOn(
-                        r.gpa,
-                        r.a,
-                        r.io,
-                        r.scheduled,
-                        r.reached,
-                        r.maker,
-                        r.seed,
-                        r.budget,
-                        r.options,
-                        r.spike,
-                    );
+                    r.went = sessionOn(r.gpa, r.a, r.io, r.scheduled, r.reached, r.maker, r.asked);
                 }
             };
             var root: Root = .{
@@ -6264,10 +6623,7 @@ pub fn Simulation(comptime M: type) type {
                 .scheduled = scheduled,
                 .reached = &reached,
                 .maker = maker,
-                .seed = seed,
-                .budget = budget,
-                .options = options,
-                .spike = spike,
+                .asked = asked,
             };
             var task = io.concurrent(Root.run, .{&root}) catch return error.OutOfMemory;
             scheduled.drain() catch {
@@ -6303,6 +6659,152 @@ pub fn Simulation(comptime M: type) type {
             };
         }
 
+        /// What an exploration of sessions through a host found (`exploreScheduled`): the
+        /// violation, if an invariant did not hold, named by its round, and the coverage up to
+        /// it. Of several seeds, the violation is that of the first seed in the list that found
+        /// one, and the coverage that of every seed, each up to where it ended.
+        pub const ExploredScheduled = struct {
+            violation: ?HostedViolation,
+            coverage: ScheduledCoverage,
+
+            pub fn deinit(e: ExploredScheduled) void {
+                if (e.violation) |v| v.deinit();
+                e.coverage.deinit();
+            }
+        };
+
+        /// Explores the machine with sessions through a host on a scheduler, as `explore` does
+        /// on one thread, from the places of sessions that reached something new. Each round is
+        /// a session on a scheduler (`courseTurns`) with a fresh core, world and host: from
+        /// nothing, of a seed of its own, or from a prefix chosen by weight as `explore` chooses
+        /// one, a place of a session of earlier turns (`Prefix`), from which it turns to a seed
+        /// of its own. It chooses `budget.messages` messages after its last turn, and a quit of
+        /// its own. A point a session reached first is kept with the place where the session
+        /// came to choose its next message with as many messages chosen as when it reached it,
+        /// or with one more once it came there; so is the place where an action never sent in
+        /// a view was first available there or in any view, and where a combination of values
+        /// of an input of the conditions first held (`inputs`). From its last turn on a session
+        /// prefers what no round did: an action never sent in its view, or one that leads to a
+        /// case of a route no round took, an edit where an action never sent waits for a valid
+        /// form, until a few edits left it invalid, an error an effect never ended with, which it
+        /// fails an effect no executor ran yet with, or one of the shell's it holds, and a
+        /// report late for a step whose effect none was late for, as the shell, for which it
+        /// holds the effect its call asks for next. It keeps the round's features
+        /// (`budget.swarm`) from its last turn on, drawn from its seed. The first round starts
+        /// from nothing, and so does one in `budget.starts`. `budget.rounds` bounds the rounds,
+        /// and the exploration ends before when every point is reached but those the maker
+        /// names in its `never`, each of which is a violation where a session reaches it. A seed
+        /// drives every choice of its exploration and of its sessions, so the same seeds and
+        /// budget give the same rounds and the same result.
+        ///
+        /// A violation is not made shorter: it names its round and the turns of its session,
+        /// which `courseTurns` runs again to the same violation, and holds the session's
+        /// history, which `replayHosted` replays to it. A seed of `seeds` runs on a thread of
+        /// `io` of its own, each with its own schedulers, cores and worlds, as `explore` runs
+        /// it, and a list of one on the caller's thread. Where `Scheduled.supported` is false
+        /// it does not compile.
+        pub fn exploreScheduled(
+            gpa: Allocator,
+            io: std.Io,
+            maker: anytype,
+            seeds: []const u64,
+            budget: Budget,
+        ) !ExploredScheduled {
+            comptime {
+                const info = @typeInfo(@TypeOf(maker));
+                if (info != .pointer or !info.pointer.attrs.@"const") @compileError("exploreScheduled takes its " ++
+                    "maker as a *const, which each seed's thread makes its cores of, not a " ++
+                    @typeName(@TypeOf(maker)));
+            }
+            std.debug.assert(seeds.len != 0);
+            if (seeds.len == 1) return exploreScheduledSeed(gpa, maker, seeds[0], budget);
+
+            var locked: Locked = .{ .parent = gpa, .io = io };
+            const shared = locked.allocator();
+            const Ended = @TypeOf(exploreScheduledSeed(shared, maker, 0, budget));
+            const futures = try gpa.alloc(std.Io.Future(Ended), seeds.len);
+            defer gpa.free(futures);
+            const ended = try gpa.alloc(Ended, seeds.len);
+            defer gpa.free(ended);
+            const Seed = struct {
+                fn run(a: Allocator, mk: @TypeOf(maker), seed: u64, b: Budget) Ended {
+                    return exploreScheduledSeed(a, mk, seed, b);
+                }
+            };
+            var started: usize = 0;
+            const spawned = for (seeds, futures) |seed, *future| {
+                future.* = io.concurrent(Seed.run, .{ shared, maker, seed, budget }) catch |e| break e;
+                started += 1;
+            } else {};
+            for (futures[0..started], ended[0..started]) |*future, *e| e.* = future.await(io);
+            defer for (ended[0..started]) |e| if (e) |each| each.deinit() else |_| {};
+            try spawned;
+            const explored = try gpa.alloc(ExploredScheduled, seeds.len);
+            defer gpa.free(explored);
+            for (ended, explored) |e, *each| each.* = try e;
+
+            var found: ?HostedViolation = null;
+            errdefer if (found) |v| v.deinit();
+            for (explored) |each| if (each.violation) |v| {
+                found = try v.copy(gpa);
+                break;
+            };
+            const never = comptime namedBy(@TypeOf(maker.*));
+            return .{ .violation = found, .coverage = try merge(ExploredScheduled, gpa, explored, never) };
+        }
+
+        /// The exploration of one seed through a host, on the thread that calls it.
+        fn exploreScheduledSeed(gpa: Allocator, maker: anytype, seed: u64, budget: Budget) !ExploredScheduled {
+            const never = comptime namedBy(@TypeOf(maker.*));
+            var ex: Explorer = try .init(gpa, never);
+            defer ex.deinit();
+            var prng: std.Random.DefaultPrng = .init(seed);
+            const r = prng.random();
+            var turns: std.ArrayList(Turn) = .empty;
+            defer turns.deinit(gpa);
+            var rounds: usize = 0;
+            var violation: ?HostedViolation = null;
+            errdefer if (violation) |v| v.deinit();
+            const options: Options = .{ .swarm = budget.swarm };
+            while (rounds < budget.rounds and ex.count() + ex.named < points.len) {
+                rounds += 1;
+                const from_nothing = budget.starts != 0 and (rounds - 1) % budget.starts == 0;
+                const chosen = if (rounds == 1 or from_nothing) null else try ex.choose(r);
+                ex.begin();
+                const known = try ex.knownNow();
+                turns.clearRetainingCapacity();
+                if (chosen) |i| {
+                    const entry = &ex.entries.items[i];
+                    try turns.appendSlice(gpa, entry.turns);
+                    try turns.append(gpa, .{ .at = entry.at, .seed = r.int(u64), .known = known });
+                } else try turns.append(gpa, .{ .at = 0, .seed = r.int(u64), .known = known });
+                const messages = turns.getLast().at + budget.messages;
+                const course = try courseOn(gpa, maker, .{
+                    .turns = turns.items,
+                    .budget = messages,
+                    .options = options,
+                    .explorer = &ex,
+                    .round = .{ .seed = seed, .budget = budget, .number = rounds },
+                });
+                if (course.problem != null) {
+                    var found = course.violation().?;
+                    errdefer found.deinit();
+                    found.round = .{
+                        .seed = seed,
+                        .number = rounds,
+                        .turns = typed.clone(found.arena.allocator(), turns.items),
+                        .messages = messages,
+                        .options = options,
+                    };
+                    violation = found;
+                    break;
+                }
+                course.deinit();
+                try ex.keep(.{ .turns = turns.items }, chosen);
+            }
+            return .{ .violation = violation, .coverage = try ex.coverage(ScheduledCoverage, seed, rounds) };
+        }
+
         /// What a session through a host left, in `arena`: the invariant that did not hold, if
         /// one, its history, which is empty where it kept them all on real threads, and the
         /// points it reached.
@@ -6317,7 +6819,7 @@ pub fn Simulation(comptime M: type) type {
                 errdefer arena.deinit();
                 const a = arena.allocator();
                 const problem = if (session.problem) |problem| try a.dupe(u8, problem) else null;
-                const whole = problem != null or session.scheduled != null;
+                const whole = problem != null or (session.scheduled != null and session.keeps_history);
                 const history: []const HistoryEntry = if (whole) typed.clone(a, session.history.items) else &.{};
                 return .{ .arena = arena, .problem = problem, .history = history, .reached = session.points() };
             }
@@ -6344,11 +6846,12 @@ pub fn Simulation(comptime M: type) type {
             scheduled: ?*Scheduled,
             reached: ?*Underway,
             maker: anytype,
-            seed: u64,
-            budget: usize,
-            options: Options,
-            spike: Spike,
+            asked: Asked,
         ) !Went {
+            const seed = asked.seed();
+            const budget = asked.budget;
+            const options = asked.options;
+            const spike = asked.spike;
             const core = try maker.make(a);
             defer core.destroy();
             var turned: Turned = undefined;
@@ -6359,6 +6862,8 @@ pub fn Simulation(comptime M: type) type {
             };
             var sim: Simulator = .init(a, core.runtime, world, seed, options);
             defer sim.deinit();
+            // A point the maker names as one no round can reach is a violation where it is reached.
+            sim.never = comptime namedBy(@TypeOf(maker.*));
             var session: Session = .init(&sim, io, budget);
             defer session.deinit();
             // Which effects are the shell's is drawn from a generator of its own, so the
@@ -6369,7 +6874,14 @@ pub fn Simulation(comptime M: type) type {
             defer if (spike.chosen) |chosen| {
                 chosen.* = session.sent;
             };
+            session.turns = asked.turns[1..];
+            sim.known = asked.turns[0].known;
             session.scheduled = scheduled;
+            if (asked.explorer) |ex| {
+                sim.explorer = ex;
+                session.keeps_history = false;
+                session.counted();
+            }
             if (reached) |r| r.session = &session;
             defer if (reached) |r| {
                 r.session = null;
@@ -6378,13 +6890,16 @@ pub fn Simulation(comptime M: type) type {
             sim.hosted = true;
             sim.listen();
             core.runtime.recorder = .{ .ptr = &session, .heard = Session.heard, .led = Session.led };
-            const spiked = spike.at != null or spike.then != null or spike.apart != .nothing or spike.left_out.len != 0;
+            const spiked = spike.apart != .nothing or spike.left_out.len != 0;
             var named: Named = .{
                 .seed = seed,
-                .kind = if (scheduled == null)
-                    .{ .threads = .{ .budget = budget } }
-                else
-                    .{ .scheduled = .{ .budget = budget, .options = options, .spiked = spiked } },
+                .kind = if (scheduled == null) .{ .threads = .{ .budget = budget } } else .{ .scheduled = .{
+                    .budget = budget,
+                    .options = options,
+                    .spiked = spiked,
+                    .turns = asked.turns,
+                    .round = asked.round,
+                } },
                 .sim = &sim,
                 .hosted = &session,
             };
@@ -6565,6 +7080,7 @@ pub fn Simulation(comptime M: type) type {
             var sim: Simulator = .init(gpa, core.runtime, core.world, 0, .{});
             defer sim.deinit();
             defer reached.add(&sim.reached);
+            sim.never = comptime namedBy(@TypeOf(maker.*));
             sim.hosted = true;
             sim.listen();
             var again: Replay = .{ .sim = &sim, .last_arena = .init(gpa), .spike_fits = fits };
@@ -6655,6 +7171,7 @@ pub fn Simulation(comptime M: type) type {
                             const left = rt.calls(a).len;
                             if (left != 0)
                                 return sim.violate("the session finished, and the runtime holds {d} calls", .{left});
+                            try sim.reachedNamed();
                         }
                         try sim.shownHosted(ev);
                     },
