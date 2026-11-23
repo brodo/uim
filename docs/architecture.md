@@ -959,13 +959,20 @@ with sessions on a scheduler as `explore` does on one thread
   the session left the form invalid there, an error an effect never ended with, with which it
   fails an effect no executor ran yet or one of the shell's, which it holds for that, and a
   report late for a step whose effect none was late for, for which it holds, as the shell, the
-  effect the call asks for next, so that the report reaches the runtime. Never is by what its
+  effect the call asks for next, so that the report reaches the runtime. As a report is late
+  through a host only for a step the shell ran while its call waits at a later effect of the
+  shell's, one session in two plays the shell beside for an effect no report was late for yet,
+  drawn as its round began among those a call was seen to go on from, and for the effects a call
+  was seen to ask for right after it (`Known.shells`). At an event where a call waits for an
+  effect an executor runs, a session chooses nothing, as likely as an effect of the shell's is
+  answered at once (`keepsInFlightchance`), and chooses at the event its outcome leads to: it
+  spends fewer of its messages while the calls it started run. Never is by what its
   turn holds (`Turn.known`): the points the exploration had reached, and the errors each effect
   had ended with, as the round that made the turn began, and what the session reached itself.
   It reads nothing else of the exploration, so the same turns take the same course in any round,
   and a prefix runs again as it went. Its features, from each turn on, are drawn from the turn's
-  seed, and which effects are the shell's from its first seed's coin, as for any session through
-  a host.
+  seed, and which effects are the shell's from its first seed and the `Known.shells` of its first
+  turn.
 - **A violation** is not made shorter. `HostedViolation.round` names the exploration's seed, the
   round's number, the turns of its session and its budget of messages and options:
   `courseTurns` with them takes the same course to it, and its history replays to it

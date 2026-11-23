@@ -85,9 +85,9 @@ pub fn build(b: *std.Build) void {
                     "  it runs again in its round 3 by: exploreScheduled(gpa, io, &maker, &.{1}, .{ .rounds = 50, " ++
                     ".messages = 60, .starts = 16, .swarm = .{ .full = 3 } })\n" ++
                     "  a session through a host on a scheduler, seed 14971601782005023387\n",
-                "  with them, it runs again by: courseTurns(gpa, &maker, turns, 63, " ++ swarm ++ ")\n",
-                "  its history, 27 entries, the last the newest:\n",
-                "      execute Put #3 at step 1\n    send put, revision 3 <- misuse (unavailable)\n      check\n" ++
+                "  with them, it runs again by: courseTurns(gpa, &maker, turns, 62, " ++ swarm ++ ")\n",
+                "  its history, 31 entries, the last the newest:\n",
+                "    send put, revision 6 <- send put {}\n      execute Put #3 at step 1\n      check\n" ++
                     "    result of #3 at step 1\n\n",
             } },
             .{ .root = "test/ends_in_session.zig", .kind = "scheduled", .scheduler = true, .names = &.{
