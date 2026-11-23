@@ -3638,11 +3638,9 @@ pub fn Simulation(comptime M: type) type {
             }
 
             fn writeBudget(w: *std.Io.Writer, budget: Budget) std.Io.Writer.Error!void {
-                try w.print(".{{ .rounds = {d}, .messages = {d}, .starts = {d}, ", .{
-                    budget.rounds,
-                    budget.messages,
-                    budget.starts,
-                });
+                try w.print(".{{ .rounds = {d}, .messages = {d}, ", .{ budget.rounds, budget.messages });
+                if (budget.total_messages) |total| try w.print(".total_messages = {d}, ", .{total});
+                try w.print(".starts = {d}, ", .{budget.starts});
                 try w.print(".swarm = .{{ .full = {d} }} }}", .{budget.swarm.full});
             }
 
@@ -3687,6 +3685,12 @@ pub fn Simulation(comptime M: type) type {
             rounds: usize,
             /// How many random messages a round's session chooses after its last turn.
             messages: usize,
+            /// The most messages the sessions of its rounds choose in all, those a round replays
+            /// up to its last turn too: a round begins while fewer were chosen. A message costs
+            /// about as much in a prefix as after it, so this bounds the time an exploration
+            /// takes, where `rounds` bounds the rounds whatever their prefixes replay; null for
+            /// no bound but `rounds`.
+            total_messages: ?usize = null,
             /// One round in this many starts from nothing, as the first does,
             /// with a seed for the world of its own; 0 for the first alone.
             starts: usize = 16,
@@ -3729,6 +3733,11 @@ pub fn Simulation(comptime M: type) type {
                 rounds: usize,
                 /// How many points it reached.
                 reached: usize,
+                /// How many messages its rounds' sessions chose, those up to each round's last
+                /// turn too, which a round replays.
+                messages: usize = 0,
+                /// How many of `messages` the rounds replayed up to their last turn.
+                replayed: usize = 0,
             };
 
             pub fn deinit(c: Coverage) void {
@@ -3812,6 +3821,10 @@ pub fn Simulation(comptime M: type) type {
             /// For each effect, the number of the message of this round after which a call first
             /// asked for it, counted as `first` counts; 0 for none.
             requested: [effect_count]u32 = @splat(0),
+            /// How many messages the sessions of the rounds chose, and how many of them up to
+            /// each round's last turn.
+            ran: usize = 0,
+            replayed: usize = 0,
 
             /// Why a prefix is kept: its last message reached a point, or,
             /// for an action point no round reached, left the action
@@ -4294,7 +4307,13 @@ pub fn Simulation(comptime M: type) type {
                     });
                 }
                 const explorations = try a.alloc(C.Exploration, 1);
-                explorations[0] = .{ .seed = seed, .rounds = rounds, .reached = reached_.items.len };
+                explorations[0] = .{
+                    .seed = seed,
+                    .rounds = rounds,
+                    .reached = reached_.items.len,
+                    .messages = ex.ran,
+                    .replayed = ex.replayed,
+                };
                 const c: C = .{
                     .arena = ex.corpus,
                     .reached = reached_.items,
@@ -5580,7 +5599,9 @@ pub fn Simulation(comptime M: type) type {
         /// at the event of its outcome. It keeps the round's features
         /// (`budget.swarm`) from its last turn on, drawn from its seed. The first round starts
         /// from nothing, and so does one in `budget.starts`. `budget.rounds` bounds the rounds,
-        /// and the exploration ends before when every point is reached but those the maker
+        /// and `budget.total_messages` the messages they choose, those they replay too: a round
+        /// begins while fewer were chosen. The exploration ends before when every point is
+        /// reached but those the maker
         /// names in its `never`, each of which is a violation where a session reaches it. A seed
         /// drives every choice of its exploration and of its sessions, so the same seeds and
         /// budget give the same rounds and the same result.
@@ -5654,7 +5675,8 @@ pub fn Simulation(comptime M: type) type {
             var violation: ?HostedViolation = null;
             errdefer if (violation) |v| v.deinit();
             const options: Options = .{ .swarm = budget.swarm };
-            while (rounds < budget.rounds and ex.count() + ex.named < points.len) {
+            const total = budget.total_messages orelse std.math.maxInt(usize);
+            while (rounds < budget.rounds and ex.ran < total and ex.count() + ex.named < points.len) {
                 rounds += 1;
                 const from_nothing = budget.starts != 0 and (rounds - 1) % budget.starts == 0;
                 const chosen = if (rounds == 1 or from_nothing) null else try ex.choose(r);
@@ -5688,6 +5710,10 @@ pub fn Simulation(comptime M: type) type {
                     break;
                 }
                 course.deinit();
+                // The session came to the place of each number of messages chosen, up to all.
+                const ran = ex.ends.items.len -| 1;
+                ex.ran += ran;
+                ex.replayed += @min(ran, turns.getLast().at);
                 try ex.keep(turns.items, chosen);
             }
             return .{ .violation = violation, .coverage = try ex.coverage(seed, rounds) };

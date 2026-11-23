@@ -1625,6 +1625,36 @@ test "an exploration is driven by its seed" {
     try expectSameCoverage(first.coverage, second.coverage);
 }
 
+test "a budget of messages ends an exploration after the round that chose as many, as a budget of rounds would" {
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
+    const S = Locks.S;
+    var seen: std.EnumSet(Locks.L.View) = .empty;
+    var made: usize = 0;
+    const mk: Locks.Make = .{ .seen = &seen, .made = &made };
+    const unbounded = try S.exploreScheduled(gpa, io, &mk, &.{7}, .{ .rounds = 30, .messages = 30 });
+    defer unbounded.deinit();
+    const all = unbounded.coverage.explorations[0];
+    try expect(all.replayed != 0 and all.replayed < all.messages);
+    // Half the messages: the exploration ends after the round that chose the half.
+    const total = all.messages / 2;
+    const bounded = try S.exploreScheduled(gpa, io, &mk, &.{7}, .{
+        .rounds = 30,
+        .messages = 30,
+        .total_messages = total,
+    });
+    defer bounded.deinit();
+    const half = bounded.coverage.explorations[0];
+    try expect(half.rounds < 30 and half.messages >= total);
+    // As many rounds alone take the same course, and one round fewer chooses fewer.
+    const rounds = try S.exploreScheduled(gpa, io, &mk, &.{7}, .{ .rounds = half.rounds, .messages = 30 });
+    defer rounds.deinit();
+    try expectSameCoverage(bounded.coverage, rounds.coverage);
+    try expect(uim.typed.eql(bounded.coverage.explorations, rounds.coverage.explorations));
+    const fewer = try S.exploreScheduled(gpa, io, &mk, &.{7}, .{ .rounds = half.rounds - 1, .messages = 30 });
+    defer fewer.deinit();
+    try expect(fewer.coverage.explorations[0].messages < total);
+}
+
 /// The app core and the world of `machines.locks`, with a world that behaves
 /// by its seed: the gate is open or shut from the start, and the vault opens
 /// or jams by a generator the seed starts. One that is `unseeded` starts its

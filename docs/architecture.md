@@ -895,8 +895,12 @@ something new, and says what no session reached
   from a prefix chooses it among all that can go on, each as likely, so no prefix starves. The
   first round starts from nothing, and so does one in `budget.starts`, with a new
   seed for the world: a prefix carries the seed of the round it comes from, so the corpus holds
-  worlds of several seeds. `budget.rounds` bounds the rounds, and an exploration ends before when
-  every point is reached but those the maker names.
+  worlds of several seeds. `budget.rounds` bounds the rounds, and `budget.total_messages`, where
+  it is set, the messages their sessions choose in all, those a round replays up to its last
+  turn too: a round begins while fewer were chosen, so the last may go past it. A message costs
+  about as much in a prefix as after it, so the messages bound the time an exploration takes,
+  where the rounds don't: a seed whose prefixes are long replays more of them in each round. An
+  exploration ends before either when every point is reached but those the maker names.
 - **What a session prefers.** From each turn on a session prefers what was never done: the
   actions never sent in their view, and those that lead to a way of a route never taken, come
   first; where the top view accepts an action that needs a valid form and was never sent there,
@@ -960,8 +964,9 @@ something new, and says what no session reached
   one, and a `Coverage` of all the seeds together: the points a seed reached, each with the
   shortest prefix among the seeds that reached it (of the first seed in the list where two are as
   short), the seed of that prefix and how many seeds reached it; and those every seed missed, but
-  those the maker names. `explorations` says, per seed, how many rounds it ran and points it
-  reached. A violation of any seed is the exploration's: that of the first seed in the list that
+  those the maker names. `explorations` says, per seed, how many rounds it ran, points it
+  reached and messages its rounds chose, and how many of those they replayed up to their last
+  turn. A violation of any seed is the exploration's: that of the first seed in the list that
   found one, whichever ended first, so two runs say the same. A project's test lists the points
   its budget leaves out, as values of `Point`, and fails on any other missed; a round may reach
   one. `writeThin(w, n)` writes the points fewer than `n` seeds reached, as a list of points with
