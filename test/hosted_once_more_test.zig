@@ -1,5 +1,5 @@
 //! A task that runs once more, through a host (`Simulation(M).simulateHosted`, architecture.md
-//! section 5.1): a session holds, as `simulate` does, that a start of it is never refused as
+//! section 5.1): a session holds, among its generic invariants, that a start of it is never refused as
 //! running, and that after a message that ended a call a start marked, not cancelled, a call of
 //! the task began where its condition holds. A machine that keeps it passes; an app core whose
 //! state says, once, that the condition doesn't hold as the marked call ends, so that the runtime

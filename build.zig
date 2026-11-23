@@ -60,7 +60,7 @@ pub fn build(b: *std.Build) void {
             .aarch64, .x86_64 => true,
             else => false,
         };
-        const swarm = ".{ .keepsInFlightchance = 0.4, .swarm = .{ .full = 3 }, .shell_chance = 0.5 }";
+        const swarm = ".{ .hold_chance = 0.4, .swarm = .{ .full = 3 }, .shell_chance = 0.5 }";
         const Ends = struct { root: []const u8, kind: []const u8, scheduler: bool = false, names: []const []const u8 };
         for ([_]Ends{
             .{ .root = "test/ends_in_session.zig", .kind = "explored", .scheduler = true, .names = &.{

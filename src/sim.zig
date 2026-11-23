@@ -143,13 +143,15 @@ pub const Candidates = union(enum) {
 };
 
 pub const Options = struct {
-    /// How likely an effect stays in flight instead of finishing at once.
-    keepsInFlightchance: f64 = 0.4,
+    /// How likely an effect of the shell's, in a session that holds effects in flight
+    /// (`Swarm`), stays in flight instead of being answered at once. In an exploration, as likely
+    /// as one is answered at once, the session chooses nothing at an event where a call waits for
+    /// an executor.
+    hold_chance: f64 = 0.4,
     /// The features each session leaves out (`Swarm`).
     swarm: Swarm = .{},
     /// How likely a session through a host plays the shell for an effect: its host then has no
     /// executor of the effect and hands it to the session, which answers it as a shell does.
-    /// A session on one thread plays the executor of every effect, whatever this says.
     shell_chance: f64 = 0.5,
 };
 
@@ -164,7 +166,7 @@ pub const Options = struct {
 /// session's length that every kind would share. One session in `full` keeps every feature, so
 /// what needs many features at once is still reached. A session where no kind of message it keeps
 /// has one to send now sends one of any kind, as one that keeps every feature does, so it never
-/// stands still. Replaying recorded steps sends what was recorded, whatever the features.
+/// stands still. A replay of a history sends what the history holds, whatever the features.
 pub const Swarm = struct {
     /// One session in this many keeps every feature; 1 keeps every feature in every session.
     full: u32 = 3,
@@ -250,7 +252,7 @@ pub fn Simulation(comptime M: type) type {
 
         /// What a change from outside did, as the world's `disturb` hands it back.
         pub const Disturbed = union(enum) {
-            /// Nothing changed. No step is recorded.
+            /// Nothing changed. The history holds nothing of it.
             unchanged,
             /// The world changed, and the core is told nothing of it.
             changed,
@@ -274,13 +276,6 @@ pub fn Simulation(comptime M: type) type {
             }
             return .{ .task = @field(M.Task, @tagName(s.starts[0])) };
         }
-
-        /// A held effect, named by the operation of its call and its place
-        /// among the effects held for calls of that operation, oldest first.
-        pub const Ref = Maybe(struct {
-            op: M.Operation,
-            k: usize,
-        }, has_operations);
 
         /// An open window by its kind, and its place among the open windows of that kind,
         /// oldest first.
@@ -1313,7 +1308,13 @@ pub fn Simulation(comptime M: type) type {
 
             pub const VTable = struct {
                 execute: *const fn (Allocator, *anyopaque, *const Request, bool) anyerror!Outcome,
-                candidates: *const fn (Allocator, *anyopaque, Place, []const u8, ?*const OpenWindow) anyerror!?Candidates,
+                candidates: *const fn (
+                    Allocator,
+                    *anyopaque,
+                    Place,
+                    []const u8,
+                    ?*const OpenWindow,
+                ) anyerror!?Candidates,
                 begin: *const fn (*anyopaque, u64) anyerror!void,
                 disturb: *const fn (Allocator, *anyopaque, std.Random) anyerror!Disturbed,
                 fail: *const fn (Allocator, *anyopaque, *const Request, M.Error) anyerror!?OpError,
@@ -1394,9 +1395,9 @@ pub fn Simulation(comptime M: type) type {
             ///   is the step's own. Not called for a failure `execute` reports, which leaves what
             ///   `execute` did. Default: the world is left as it was.
             /// - `calls(held: []const Rt.InTurn) !void`: the calls the runtime holds, each with
-            ///   where it is in the turn of its subject and in that of its effect, which `execute`, `disturb`, `post` and
-            ///   `left` may go by: the world copies what it keeps of them, which are the runtime's
-            ///   and valid only during the hook. The simulator hands them before each of those
+            ///   where it is in the turn of its subject and in that of its effect, which `execute`,
+            ///   `disturb`, `post` and `left` may go by: the world copies what it keeps of them,
+            ///   which are the runtime's and valid only during the hook. The simulator hands them before each of those
             ///   hooks, and a hosted session as each message ends, with what the core thread saw
             ///   last. Default: nothing.
             pub fn of(impl: anytype) World {
@@ -2059,12 +2060,12 @@ pub fn Simulation(comptime M: type) type {
                         var shells: std.ArrayList(usize) = .empty;
                         for (sim.held.items, 0..) |h, i| if (h.shell) try shells.append(sim.scratch.allocator(), i);
                         if (shells.items.len == 0) return false;
-                        return sim.finish(sim.refOf(sim.choose(usize, shells.items)));
+                        return sim.finish(sim.choose(usize, shells.items));
                     },
                     .fail => return sim.pickFail(sim.heldUnfailed() orelse r.uintLessThan(usize, sim.held.items.len)),
                     .progress => {
                         const index = sim.choose(usize, try sim.flyingAnswered());
-                        return sim.progress(sim.refOf(index), r.int(u32));
+                        return sim.progress(index, r.int(u32));
                     },
                     .cancel => {
                         var cancellable: std.ArrayList(usize) = .empty;
@@ -2073,7 +2074,7 @@ pub fn Simulation(comptime M: type) type {
                             if (request.cancellable) try cancellable.append(sim.scratch.allocator(), i);
                         }
                         if (cancellable.items.len == 0) return false;
-                        return sim.cancel(sim.refOf(sim.choose(usize, cancellable.items)), sim.leftSeed());
+                        return sim.cancel(sim.choose(usize, cancellable.items), sim.leftSeed());
                     },
                     .task => {
                         if (comptime !has_tasks) return false;
@@ -2102,7 +2103,7 @@ pub fn Simulation(comptime M: type) type {
                             break :at sim.choose(usize, now.items);
                         };
                         const late = sim.choose(Late, std.enums.values(Late));
-                        return sim.lateReport(sim.passedRef(index), late, r.int(u64));
+                        return sim.lateReport(index, late, r.int(u64));
                     },
                 }
             }
@@ -2182,27 +2183,6 @@ pub fn Simulation(comptime M: type) type {
                 return false;
             }
 
-            /// How a step names the passed step at `index` in `passed`.
-            fn passedRef(sim: *const Simulator, index: usize) Ref {
-                if (comptime !has_effects) unreachable;
-                const op = sim.passed.items[index].op;
-                var k: usize = 0;
-                for (sim.passed.items[0..index]) |p| k += @intFromBool(p.op == op);
-                return .{ .op = op, .k = k };
-            }
-
-            /// The place in `passed` of the step a step names, if it is kept.
-            fn passedIndex(sim: *const Simulator, ref: Ref) ?usize {
-                if (comptime !has_effects) return null;
-                var k: usize = 0;
-                for (sim.passed.items, 0..) |p, i| {
-                    if (p.op != ref.op) continue;
-                    if (k == ref.k) return i;
-                    k += 1;
-                }
-                return null;
-            }
-
             /// Keeps the step `request` waited for, which ended with `outcome`, if the runtime
             /// still holds its call, which is then at a later step.
             fn pass(sim: *Simulator, request: *const Request, outcome: Outcome) Allocator.Error!void {
@@ -2245,27 +2225,6 @@ pub fn Simulation(comptime M: type) type {
             fn inFlight(sim: *const Simulator, id: u64) bool {
                 if (sim.rt.background.contains(id)) return true;
                 return sim.rt.request(id) != null;
-            }
-
-            /// How a step names the request at `index` in `held`.
-            fn refOf(sim: *const Simulator, index: usize) Ref {
-                if (comptime !has_operations) unreachable;
-                const op = sim.held.items[index].request.call.op;
-                var k: usize = 0;
-                for (sim.held.items[0..index]) |h| k += @intFromBool(h.request.call.op == op);
-                return .{ .op = op, .k = k };
-            }
-
-            /// The place in `held` of the request a step names, if it is held.
-            fn heldIndex(sim: *const Simulator, ref: Ref) ?usize {
-                if (comptime !has_operations) return null;
-                var k: usize = 0;
-                for (sim.held.items, 0..) |h, i| {
-                    if (h.request.call.op != ref.op) continue;
-                    if (k == ref.k) return i;
-                    k += 1;
-                }
-                return null;
             }
 
             // ---- the host ----
@@ -2564,12 +2523,12 @@ pub fn Simulation(comptime M: type) type {
                             if (!sim.tried(effect, name)) try untried.append(a, name);
                         }
                         if (untried.items.len != 0)
-                            return sim.fail(sim.refOf(index), sim.choose(M.Error, untried.items), sim.leftSeed());
+                            return sim.fail(index, sim.choose(M.Error, untried.items), sim.leftSeed());
                     }
                 }
                 if (others.items.len != 0) try names.append(a, sim.choose(M.Error, others.items));
                 if (names.items.len == 0) return false;
-                return sim.fail(sim.refOf(index), sim.choose(M.Error, names.items), sim.leftSeed());
+                return sim.fail(index, sim.choose(M.Error, names.items), sim.leftSeed());
             }
 
             // ---- sending messages (each returns false if it doesn't apply now) ----
@@ -2651,10 +2610,9 @@ pub fn Simulation(comptime M: type) type {
                 });
             }
 
-            /// The shell runs the held effect at `ref` and reports its outcome.
-            fn finish(sim: *Simulator, ref: Ref) Err!bool {
+            /// The shell runs the held effect at `index` in `held` and reports its outcome.
+            fn finish(sim: *Simulator, index: usize) Err!bool {
                 if (comptime !has_operations) return false;
-                const index = sim.heldIndex(ref) orelse return false;
                 if (!sim.held.items[index].shell) return false;
                 const h = sim.held.orderedRemove(index);
                 defer sim.freeHeld(h);
@@ -2664,10 +2622,11 @@ pub fn Simulation(comptime M: type) type {
                 return true;
             }
 
-            fn fail(sim: *Simulator, ref: Ref, error_name: M.Error, seed: u64) Err!bool {
+            /// The held effect at `index` in `held` fails with `error_name`, where the world's
+            /// `fail` makes the failure.
+            fn fail(sim: *Simulator, index: usize, error_name: M.Error, seed: u64) Err!bool {
                 if (comptime !has_operations) return false;
                 const a = sim.scratch.allocator();
-                const index = sim.heldIndex(ref) orelse return false;
                 const held = sim.held.items[index];
                 const world = sim.world;
                 const failed = world.vtable.fail(held.arena.allocator(), world.ptr, held.request, error_name) catch |e|
@@ -2700,10 +2659,10 @@ pub fn Simulation(comptime M: type) type {
                 return true;
             }
 
-            fn progress(sim: *Simulator, ref: Ref, seed: u64) Err!bool {
+            /// The shell reports progress of the held effect at `index` in `held`.
+            fn progress(sim: *Simulator, index: usize, seed: u64) Err!bool {
                 if (comptime !has_effects) return false;
                 const a = sim.scratch.allocator();
-                const index = sim.heldIndex(ref) orelse return false;
                 const held = sim.held.items[index].request;
                 const call = &held.call;
                 if (!sim.inFlight(call.id)) return false;
@@ -2729,13 +2688,13 @@ pub fn Simulation(comptime M: type) type {
                 return sim.session.?.queue(input, .{ .expect = .any, .what = what });
             }
 
-            /// Reports for a step its call has left, the passed step `ref`, as `late` says:
-            /// the runtime must refuse it as stale, and nothing it shows changes.
-            fn lateReport(sim: *Simulator, ref: Ref, late: Late, seed: u64) Err!bool {
+            /// Reports for a step its call has left, the passed step at `index` in `passed`, which
+            /// the caller pruned (`prunePassed`), as `late` says: the runtime must refuse it as
+            /// stale, and nothing it shows changes.
+            fn lateReport(sim: *Simulator, index: usize, late: Late, seed: u64) Err!bool {
                 if (comptime !has_effects) return false;
                 const a = sim.scratch.allocator();
-                sim.prunePassed();
-                const p = sim.passed.items[sim.passedIndex(ref) orelse return false];
+                const p = sim.passed.items[index];
                 const shown = try sim.shownNow() orelse return false;
                 const w: ?*const OpenWindow = if (p.window) |id| shown.window(id) else null;
                 // The data comes from the step's own seed, so a replay sends the same.
@@ -2765,12 +2724,11 @@ pub fn Simulation(comptime M: type) type {
                 return sim.session.?.queue(input, .{ .expect = .any, .what = what });
             }
 
-            /// The executor gives a held effect up at once: it ends with
+            /// The executor gives the held effect at `index` in `held` up at once: it ends with
             /// `Cancelled`, which the call's `step` is handed.
-            fn cancel(sim: *Simulator, ref: Ref, seed: u64) Err!bool {
+            fn cancel(sim: *Simulator, index: usize, seed: u64) Err!bool {
                 if (comptime !has_operations) return false;
                 const a = sim.scratch.allocator();
-                const index = sim.heldIndex(ref) orelse return false;
                 const id = sim.held.items[index].request.call.id;
                 if (!sim.inFlight(id) or !sim.held.items[index].request.cancellable) return false;
                 // While a quit waits, or a close of the call's window, the executors of the calls
@@ -2836,7 +2794,10 @@ pub fn Simulation(comptime M: type) type {
                 var of_kind: std.ArrayList(*const OpenWindow) = .empty;
                 for (shown.windows) |*w| if (w.kind == kind and w.top() != null) try of_kind.append(a, w);
                 if (of_kind.items.len == 0) return false;
-                const w = if (of_kind.items.len == 1) of_kind.items[0] else sim.choose(*const OpenWindow, of_kind.items);
+                const w = if (of_kind.items.len == 1)
+                    of_kind.items[0]
+                else
+                    sim.choose(*const OpenWindow, of_kind.items);
                 return sim.task(atOf(shown, w), which);
             }
 
@@ -3261,7 +3222,11 @@ pub fn Simulation(comptime M: type) type {
                 if (!listed) try problems.add("Shown.windows is not the open windows, in the order they opened", .{});
                 for (shown.windows, 0..) |*w, i| {
                     for (shown.windows[0..i]) |*other| if (other.kind == w.kind and typed.eql(other.params, w.params))
-                        try problems.add("the windows #{d} and #{d} of {t} have equal params", .{ other.id, w.id, w.kind });
+                        try problems.add("the windows #{d} and #{d} of {t} have equal params", .{
+                            other.id,
+                            w.id,
+                            w.kind,
+                        });
                     var own: Problems = .{ .arena = a };
                     try sim.windowHolds(shown, w, &own);
                     for (own.list.items) |problem| {
@@ -3697,8 +3662,8 @@ pub fn Simulation(comptime M: type) type {
             }
 
             fn writeOptions(w: *std.Io.Writer, options: Options) std.Io.Writer.Error!void {
-                try w.print(".{{ .keepsInFlightchance = {d}, .swarm = .{{ .full = {d} }}, .shell_chance = {d} }}", .{
-                    options.keepsInFlightchance,
+                try w.print(".{{ .hold_chance = {d}, .swarm = .{{ .full = {d} }}, .shell_chance = {d} }}", .{
+                    options.hold_chance,
                     options.swarm.full,
                     options.shell_chance,
                 });
@@ -3985,7 +3950,8 @@ pub fn Simulation(comptime M: type) type {
 
             /// A session through a host comes to choose its next message (`Session.arrive`), at
             /// the place `now` names, with the runtime `rt` as it stands: what a round that goes
-            /// on from there chooses among, kept as `did` keeps it after a message on one thread.
+            /// on from there chooses among, the actions available in each window and the values
+            /// of the inputs of the conditions, is kept for that place.
             fn cameTo(ex: *Explorer, rt: *Rt) Allocator.Error!void {
                 if (ex.now == 0) return;
                 const a = ex.round_arena.allocator();
@@ -4346,7 +4312,7 @@ pub fn Simulation(comptime M: type) type {
 
         /// What the answer to a message of a hosted session must be, where no other event came
         /// between the one the session chose it on and its own: then nothing else was handled
-        /// between, and it is held as `simulate` holds each message.
+        /// between, and the event is held to what the message must lead to (`judge`).
         pub const Expect = enum {
             /// It is taken: an action available in the view, an edit of an open form, a
             /// notification, what a run that is on posts, a cancel of a call in flight.
@@ -4767,7 +4733,7 @@ pub fn Simulation(comptime M: type) type {
 
             /// The host hands the session an effect of the shell's, before the event of the
             /// message that asked for it. The session answers it at once, or keeps it in flight
-            /// as the simulator keeps one on one thread, and answers it when it chooses to.
+            /// (`Options.hold_chance`) and answers it when it chooses to.
             fn onEffect(ctx: ?*anyopaque, request: *const Request) void {
                 const s: *Session = @ptrCast(@alignCast(ctx.?));
                 s.lock();
@@ -4791,10 +4757,11 @@ pub fn Simulation(comptime M: type) type {
                 std.debug.assert(!s.handed.contains(key) and !s.ran.contains(key));
                 try s.handed.put(sim.gpa, key, {});
                 // In an exploration, an effect to fail stays, and one asked for after a step no
-                // report was late for yet, so that one can be: as on one thread (`keepsInFlight`).
+                // report was late for yet, so that one can be; in a session that holds effects,
+                // one as likely as `Options.hold_chance`.
                 if ((sim.keepsKind(.fail) and sim.unfailed(request)) or
                     (sim.keepsKind(.late) and sim.lateFor(request.call.id)) or
-                    (sim.features.hold and sim.random().float(f64) < sim.options.keepsInFlightchance)) return;
+                    (sim.features.hold and sim.random().float(f64) < sim.options.hold_chance)) return;
                 // Told to stop as it is handed out, as the host tells it right after.
                 try s.runAsShell(request, request.stopping or sim.rt.isCancelling(request.call.id));
             }
@@ -4856,9 +4823,8 @@ pub fn Simulation(comptime M: type) type {
                 });
             }
 
-            /// Answers every effect of the shell's the session keeps in flight, as the simulator
-            /// lets every effect finish as a session on one thread ends: nothing else ends
-            /// their calls. True if it answered one.
+            /// Answers every effect of the shell's the session keeps in flight, as the session
+            /// ends: nothing else ends their calls. True if it answered one.
             fn answerHeld(s: *Session) Err!bool {
                 if (comptime !has_effects) return false;
                 const sim = s.sim;
@@ -4870,7 +4836,7 @@ pub fn Simulation(comptime M: type) type {
                         continue;
                     }
                     any = true;
-                    _ = try sim.finish(sim.refOf(index));
+                    _ = try sim.finish(index);
                 }
                 return any;
             }
@@ -4958,8 +4924,8 @@ pub fn Simulation(comptime M: type) type {
             }
 
             /// In an exploration, an edit of the session's, `mine`, that `event` answers and
-            /// that left the form of its window's top view invalid counts for that view, as on
-            /// one thread: after a few, an edit no longer comes first there (`formToFill`).
+            /// that left the form of its window's top view invalid counts for that view: after
+            /// `edit_tries`, an edit comes first there no more (`formToFill`).
             fn leftInvalid(s: *Session, mine: Pending, event: Event) void {
                 if (comptime !has_forms) return;
                 const window = mine.edits orelse return;
@@ -5009,7 +4975,7 @@ pub fn Simulation(comptime M: type) type {
                 try s.sim.check(s.last);
             }
 
-            /// Chooses messages, as `simulate` does, until one leads to an event for sure, the
+            /// Chooses messages (`Simulator.pickOne`) until one leads to an event for sure, the
             /// budget is sent or there is nothing to send now.
             fn choose(s: *Session) Err!void {
                 const sim = s.sim;
@@ -5017,7 +4983,7 @@ pub fn Simulation(comptime M: type) type {
                 // first now and then, as likely as an effect does not stay in flight, as an
                 // effect the session holds as the shell does: the session chooses at its event.
                 if (!s.awaiting and sim.exploring() and s.executorAnswers() and
-                    sim.random().float(f64) >= sim.options.keepsInFlightchance) return;
+                    sim.random().float(f64) >= sim.options.hold_chance) return;
                 while (!s.awaiting and !s.over) {
                     try s.arrive();
                     if (s.sent >= s.budget) return s.budgetSent();
@@ -5127,7 +5093,10 @@ pub fn Simulation(comptime M: type) type {
                     .revision = if (w) |open| open.revision else null,
                 } }, .{
                     .expect = .taken,
-                    .says = try a.print("{t} was available in {s} but rejected", .{ action, try Simulator.placeOf(a, w) }),
+                    .says = try a.print("{t} was available in {s} but rejected", .{
+                        action,
+                        try Simulator.placeOf(a, w),
+                    }),
                     .what = try a.print("send {t}, the session's last", .{action}),
                 });
                 if (s.own.items.len > at) s.own.items[at].quits = true;
@@ -5258,15 +5227,15 @@ pub fn Simulation(comptime M: type) type {
             }
         }
 
-        /// A random session through a host: a fresh core of `maker` (see `simulate`), and a
+        /// A random session through a host: a fresh core of `maker`, whose `make(a)` returns a
+        /// core with its `runtime`, not started, its `world`, and `destroy()`, and a
         /// `Host` on `io` whose executor of an effect is the world's `execute`, on the host's
         /// threads; the runs of the sources are the shell's, and so is each effect by a coin of
         /// the seed (`Options.shell_chance`): the host has no executor of it and hands it to the
         /// session, which runs the world's `execute` for it on the core thread, at once or when
         /// it chooses, and reports its outcome, its progress and, for a step its call has left
-        /// for another of the shell's, what is late, as the simulator does on one thread. It
-        /// chooses `budget` messages as
-        /// `simulate` does, among the actions of the last shown event, and `quit` once in
+        /// for another of the shell's, what is late. It chooses `budget` messages
+        /// (`Simulator.pickOne`), among the actions of the last shown event, and `quit` once in
         /// `quit_weight` sends of an action where the view offers it, on the core thread in the
         /// event callback, where it reads the runtime and the app core, and queues each with the
         /// host. Now and then it fails an effect no executor ran yet in place of running it, and
@@ -5508,11 +5477,11 @@ pub fn Simulation(comptime M: type) type {
             }
         };
 
-        /// Explores the machine with sessions through a host on a scheduler, as `explore` does
-        /// on one thread, from the places of sessions that reached something new. Each round is
+        /// Explores the machine with sessions through a host on a scheduler, from the places of
+        /// sessions that reached something new. Each round is
         /// a session on a scheduler (`courseTurns`) with a fresh core, world and host: from
-        /// nothing, of a seed of its own, or from a prefix chosen by weight as `explore` chooses
-        /// one, a place of a session of earlier turns (`Prefix`), from which it turns to a seed
+        /// nothing, of a seed of its own, or from a prefix chosen by weight (`Explorer.choose`),
+        /// a place of a session of earlier turns (`Prefix`), from which it turns to a seed
         /// of its own. It chooses `budget.messages` messages after its last turn, and a quit of
         /// its own. A point a session reached first is kept with the place where the session
         /// came to choose its next message with as many messages chosen as when it reached it,
@@ -5539,8 +5508,8 @@ pub fn Simulation(comptime M: type) type {
         /// A violation is not made shorter: it names its round and the turns of its session,
         /// which `courseTurns` runs again to the same violation, and holds the session's
         /// history, which `replayHosted` replays to it. A seed of `seeds` runs on a thread of
-        /// `io` of its own, each with its own schedulers, cores and worlds, as `explore` runs
-        /// it, and a list of one on the caller's thread. Where `Scheduled.supported` is false
+        /// `io` of its own, each with its own schedulers, cores and worlds, and a list of one on
+        /// the caller's thread. Where `Scheduled.supported` is false
         /// it does not compile.
         pub fn exploreScheduled(
             gpa: Allocator,
@@ -5882,7 +5851,7 @@ pub fn Simulation(comptime M: type) type {
             };
         };
 
-        /// Replays the history of a hosted session on a fresh core of `maker` (see `simulate`),
+        /// Replays the history of a hosted session on a fresh core of `maker` (`simulateHosted`),
         /// on the caller's thread: each message to the runtime and each hook of the world where
         /// the session ran it, an `execute` with its effect's request and subject, and the
         /// invariants checked where it checked them. The violation, if one holds, with the

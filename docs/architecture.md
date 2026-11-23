@@ -618,7 +618,7 @@ notebook, or a menu-bar action used while a context menu is open.
   effect in flight, and each action of the machine, each kept or left out by a fair coin. The
   features come from the session's seed, from a generator of their own, so its other choices
   are those of a session that keeps every feature, and one session in `Swarm.full` (three) keeps
-  every feature. A feature left out no longer undoes what another builds up, as a stack's `pop`
+  every feature. A feature left out undoes nothing another builds up, as a stack's `pop`
   undoes its `push`: with no action that goes back a session goes deep, and with no outcome
   sent the effects of the shell's it holds pile up until its budget is sent. The kinds it keeps
   share the length of the session that every kind would share. Where no kind it keeps has a
@@ -711,7 +711,7 @@ seed gives (**On a scheduler**, below):
   effect. The host hands such an effect to the session (`onEffect`) before the event of the
   message that asked for it, and the session plays the shell: it runs the world's `execute` for
   it on the core thread, under the
-  lock, at once or, as likely as an effect stays in flight (`keepsInFlightchance`), when it
+  lock, at once or, as likely as an effect stays in flight (`Options.hold_chance`, 0.4), when it
   chooses to, and reports the outcome with the host's `resolve`. While it holds one it
   reports progress of it, fails it with `fail` and `left`, or gives it up for a cancel, which
   it sends before the outcome `Cancelled`. `execute` is handed whether the host told the shell
@@ -907,7 +907,7 @@ something new, and says what no session reached
   shell's is drawn from its first seed, as for any session through a host, and from the
   `Known.shells` of its first turn. At an event where a
   call waits for an effect an executor runs, a session chooses nothing, as likely as an effect
-  of the shell's is answered at once (`keepsInFlightchance`), and chooses at the event its
+  of the shell's is answered at once (`Options.hold_chance`), and chooses at the event its
   outcome leads to: so a session spends fewer of its messages while the calls it started run.
 - **The points no round can reach.** What the machine says makes no point: an action whose
   condition can't hold in a view, a way no place takes, a source of one run on twice and a report
