@@ -46,9 +46,13 @@ pub const Scheduled = struct {
     /// Every other task that was started and not let go of, in the order they were started. A
     /// task of a group is let go of as it ends, any other as it is awaited.
     tasks: std.ArrayList(*Task) = .empty,
-    /// The tasks that ended and whose stacks are not freed: a task ends on its own stack, and the
-    /// next one to run frees it.
+    /// The tasks that ended and whose stacks are not kept in `spare` yet: a task ends on its own
+    /// stack, and the next one to run keeps it.
     ended: ?*Task = null,
+    /// The stacks of tasks that ended, which the next tasks started take before a new one is
+    /// allocated: a stack is mapped and unmapped by an allocator of pages, and its pages fault
+    /// in as a task first writes them. They are freed with the scheduler.
+    spare: std.ArrayList([]u8) = .empty,
     /// The time, in nanoseconds since the epoch.
     now: i96 = start,
     /// How many tasks were started.
@@ -77,8 +81,9 @@ pub const Scheduled = struct {
         stack_size: usize = default_stack_size,
     };
 
-    /// As much as `std.Thread` gives a thread, 16 MiB. A stack is freed as its task ends, and a
-    /// page of it that no task wrote costs no memory with an allocator that maps pages.
+    /// As much as `std.Thread` gives a thread, 16 MiB. A stack goes to the next task started as
+    /// its task ends, and a page of it that no task wrote costs no memory with an allocator that
+    /// maps pages.
     pub const default_stack_size = std.Thread.SpawnConfig.default_stack_size;
 
     pub const Error = error{
@@ -101,7 +106,8 @@ pub const Scheduled = struct {
         wake_at: ?i96 = null,
         cancel_requested: bool = false,
         protection: Io.CancelProtection = .unblocked,
-        /// Null for the task of the thread, and once the task ended and its stack is freed.
+        /// Null for the task of the thread, and once the task ended and its stack is kept in
+        /// `spare`.
         stack: ?[]u8 = null,
         /// The copy of what the task was started with and, for a future, room for its result.
         closure: []u8 = &.{},
@@ -157,6 +163,8 @@ pub const Scheduled = struct {
         s.reap();
         for (s.tasks.items) |task| s.free(task);
         s.tasks.deinit(s.gpa);
+        for (s.spare.items) |stack| s.gpa.rawFree(stack, stack_alignment, @returnAddress());
+        s.spare.deinit(s.gpa);
         s.gpa.destroy(s);
     }
 
@@ -284,6 +292,9 @@ pub const Scheduled = struct {
         closure_alignment: Alignment,
     ) Allocator.Error!*Task {
         try s.tasks.ensureUnusedCapacity(s.gpa, 1);
+        // Room to keep its stack once it ended, so that `reap` allocates nothing: there are never
+        // more stacks than tasks were held at once.
+        try s.spare.ensureTotalCapacity(s.gpa, s.tasks.items.len + 1);
         const task = try s.gpa.create(Task);
         errdefer s.gpa.destroy(task);
         // A task started with nothing has a closure of a byte: an allocator hands out no block of none.
@@ -294,8 +305,10 @@ pub const Scheduled = struct {
         @memcpy(closure[0..context.len], context);
         // Not through `alloc`, which fills what it hands out in a safe build: a stack is large,
         // and a task writes a small part of it.
-        const stack = s.gpa.rawAlloc(s.stack_size, stack_alignment, @returnAddress()) orelse
-            return error.OutOfMemory;
+        const stack = if (s.spare.pop()) |kept|
+            kept.ptr
+        else
+            s.gpa.rawAlloc(s.stack_size, stack_alignment, @returnAddress()) orelse return error.OutOfMemory;
         errdefer comptime unreachable;
         @as(*align(1) u64, @ptrCast(stack)).* = canary;
         const slot: **Task = @ptrFromInt(@intFromPtr(stack) + s.stack_size - 16);
@@ -362,21 +375,21 @@ pub const Scheduled = struct {
         unreachable; // a task that ended is not chosen again
     }
 
-    /// Frees the stack of each task that ended, and a task of a group with it. Never called on
+    /// Keeps the stack of each task that ended, and frees a task of a group. Never called on
     /// the stack of one of them.
     fn reap(s: *Scheduled) void {
         while (s.ended) |task| {
             s.ended = task.next_ended;
             task.next_ended = null;
-            s.freeStack(task);
+            s.keepStack(task);
             if (task.kind == .member) s.letGo(task);
         }
     }
 
-    fn freeStack(s: *Scheduled, task: *Task) void {
+    fn keepStack(s: *Scheduled, task: *Task) void {
         const stack = task.stack orelse return;
         checkStack(task);
-        s.gpa.rawFree(stack, stack_alignment, @returnAddress());
+        s.spare.appendAssumeCapacity(stack);
         task.stack = null;
     }
 
