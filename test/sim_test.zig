@@ -59,13 +59,25 @@ fn Core(comptime M: type) type {
         /// Where it counts what it saw beside, so that a test reads it once the session that
         /// made the core ended; null for nowhere.
         out: ?*Out = null,
+        /// Of `busy`, by its line: a run of it ended by itself with an error, and the line is
+        /// given still, so the runtime keeps it off.
+        kept_off: [3]bool = @splat(false),
+        /// Of `busy`, by its line: a run of it ended by itself.
+        ended_lines: [3]bool = @splat(false),
+        /// Of `busy`: the line whose run ended by itself with no error, which the core gives not
+        /// until the next notification.
+        rest: ?i64 = null,
 
         /// What cores counted: the places the simulator asked for a `path` or a `title` at, the
-        /// picks and the progress.
+        /// picks and the progress, and the ends of runs: the errors they ended with, whether one
+        /// ended with none, and how often a line was on again after a run of it ended.
         pub const Out = struct {
             asked: std.ArrayList(S.Place) = .empty,
             picked: usize = 0,
             progress: i64 = 0,
+            ended_with: std.EnumSet(M.Error) = .empty,
+            ended_with_none: bool = false,
+            on_again: usize = 0,
 
             fn deinit(o: *Out) void {
                 o.asked.deinit(gpa);
@@ -86,15 +98,52 @@ fn Core(comptime M: type) type {
             return .{ .ok = c.ok };
         }
 
-        /// The lines of `busy`, and an interval of a second.
+        /// The lines of `busy`, but the one that rests, and an interval of a second.
         pub fn sources(
             c: *const Self,
-            _: Allocator,
+            a: Allocator,
             comptime source: M.Source,
             _: ?M.WindowRef,
         ) M.SourceRequestsOf(source) {
             if (comptime M.SourceRequestOf(source) == uim.Every) return .{ .milliseconds = 1000 };
-            return machines.busy.lines(c.ok);
+            const all = machines.busy.lines(c.ok);
+            const resting = c.rest orelse return all;
+            var given: std.ArrayList(machines.At) = .empty;
+            for (all) |line| if (line.line != resting) given.append(a, line) catch @panic("out of memory");
+            return given.items;
+        }
+
+        /// A run of a line of `busy` ended by itself: with an error, the core gives its line still;
+        /// with none, it gives it again after the next notification.
+        pub fn onSourceEnded(
+            c: *Self,
+            comptime source: M.Source,
+            _: ?M.WindowRef,
+            request: M.SourceRequestOf(source),
+            err: ?Rt.OpError,
+        ) void {
+            if (comptime M.SourceRequestOf(source) != machines.At) unreachable; // an interval never ends
+            const line: usize = @intCast(request.line);
+            c.ended_lines[line] = true;
+            if (err) |e| {
+                c.kept_off[line] = true;
+                if (c.out) |out| out.ended_with.insert(e.name);
+                // The data of an error that carries it is the world's.
+                if (e.name == .@"E.Slow") std.debug.assert(std.mem.eql(u8, e.data.?.@"E.Slow".why, "closed"));
+            } else {
+                c.rest = request.line;
+                if (c.out) |out| out.ended_with_none = true;
+            }
+        }
+
+        /// The line that rests is given again.
+        pub fn onExternal(
+            c: *Self,
+            comptime kind: M.NotificationKind,
+            _: ?M.WindowRef,
+            _: M.NotificationOf(kind),
+        ) void {
+            c.rest = null;
         }
 
         pub fn prepare(c: *const Self, _: Allocator, comptime op: M.Operation, _: Rt.Call(op)) Rt.Prepared(op) {
@@ -121,7 +170,7 @@ fn Core(comptime M: type) type {
             };
             if (comptime effects.len == 0) unreachable;
             switch (l) {
-                inline else => |ended| switch (ended) {
+                inline else => |outcome| switch (outcome) {
                     .result => {
                         const first = std.mem.indexOfScalar(u64, c.again.items, call.id) == null;
                         if (comptime is(op, "Op.Push")) if (first) {
@@ -236,7 +285,28 @@ fn Core(comptime M: type) type {
             return .{ .notification = @unionInit(M.Notification, "seen", request) };
         }
 
-        pub fn check(c: *Self, _: *const S.Simulator, shown: *const Rt.Shown, problems: *sim.Problems) !void {
+        /// A run of a line ends as its stream closed.
+        pub fn ended(
+            _: *Self,
+            _: Allocator,
+            comptime source: M.Source,
+            _: M.SourceRequestOf(source),
+            comptime err: M.DataError,
+        ) !?M.DataOf(err) {
+            return .{ .why = "closed" };
+        }
+
+        pub fn check(c: *Self, s: *const S.Simulator, shown: *const Rt.Shown, problems: *sim.Problems) !void {
+            // A line whose run ended with an error, and which the core gives still, stays off; one
+            // that ended with none is on again once the core gives it again.
+            if (comptime @hasField(M.SourceRequest, "Lines")) for (s.rt.runsOn(problems.arena)) |on| {
+                if (on.source != .Lines) continue;
+                const line: usize = @intCast(on.request.Lines.line);
+                if (c.kept_off[line]) try problems.add("line {d} is on, whose run ended while it was given", .{line});
+                if (c.ended_lines[line]) if (c.out) |out| {
+                    out.on_again += 1;
+                };
+            };
             // The machine's one window, once it shows a view.
             const w = shown.window(uim.runtime.main_window) orelse return;
             const top = w.top() orelse return;
@@ -365,7 +435,7 @@ test "invariants hold on a machine that uses every kind of message" {
 }
 
 /// What a session did, by the entries of its history.
-const Did = enum { send, misuse, edit, report, fail, progress, cancel, task, change, post, notify };
+const Did = enum { send, misuse, edit, report, fail, progress, cancel, task, change, post, notify, end };
 
 test "every kind of message is sent" {
     if (!sim.Scheduled.supported) return error.SkipZigTest;
@@ -396,6 +466,7 @@ test "every kind of message is sent" {
                 .start_task => seen.insert(.task),
                 .post, .post_task => seen.insert(.post),
                 .notify => seen.insert(.notify),
+                .end_run => seen.insert(.end),
                 else => {},
             },
             else => {},
@@ -444,6 +515,80 @@ test "an exploration posts for the runs that are on, and reaches each source tur
     // The interval is a source of one run: it has no point of two runs on at once.
     try expect(!found.coverage.has(.{ .source_twice = .Beat }));
     for (Busy.points) |p| if (p == .source_twice) try expectEqual(.Lines, p.source_twice);
+}
+
+test "an exploration ends runs by themselves, with each error a runner can end with and none" {
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
+    var out: Core(busy).Out = .{};
+    defer out.deinit();
+    const mk: Maker(busy) = .{ .out = &out };
+    const found = try Busy.exploreScheduled(gpa, io, &mk, &.{1}, .{ .rounds = 200, .messages = 40 });
+    defer found.deinit();
+    if (found.violation) |v| {
+        std.debug.print("{f}\n", .{v});
+        return error.TestUnexpectedViolation;
+    }
+    try expect(found.coverage.has(.{ .source_ended = .Lines }));
+    // The interval is one `uim.host.every` can run, which the simulator never ends.
+    for (Busy.points) |p| if (p == .source_ended) try expectEqual(.Lines, p.source_ended);
+    // The app core heard each error an effect can end with but `Cancelled`, `Internal`, which
+    // the host makes of any error of a runner, an error with the data the world made, and none.
+    try expect(out.ended_with_none);
+    for ([_]busy.Error{ .Sometimes, .@"E.Slow", .Internal }) |e| {
+        if (!out.ended_with.contains(e)) std.debug.print("no run ended with {t}\n", .{e});
+        try expect(out.ended_with.contains(e));
+    }
+    try expectEqual(3, out.ended_with.count());
+    // A line whose run ended with no error was on again once the core gave it again, and the world's
+    // check held that one that ended with an error stayed off while it was given.
+    try expect(out.on_again != 0);
+}
+
+test "a session ends runs by themselves, and its history replays the ends" {
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
+    const mk: Maker(busy) = .{};
+    var ends: usize = 0;
+    for (0..4) |seed| {
+        const course = try Busy.courseScheduledWith(gpa, &mk, seed, 300, .{ .swarm = .off });
+        defer course.deinit();
+        if (course.problem) |problem| {
+            std.debug.print("seed {d}: {s}\n", .{ seed, problem });
+            return error.TestUnexpectedViolation;
+        }
+        for (course.history) |entry| if (entry == .message and entry.message.input == .end_run) {
+            ends += 1;
+        };
+        var replayed: Busy.PointSet = .{};
+        try expect(try Busy.replayHostedCounting(gpa, &mk, course.history, &replayed) == null);
+        try expect(replayed.eql(&course.reached));
+    }
+    try expect(ends != 0);
+}
+
+/// A world of `busy` without the hook `ended`: no run ends with an error that carries data.
+const Unended = struct {
+    pub fn fail(
+        _: *Unended,
+        _: Allocator,
+        comptime err: busy.DataError,
+        _: *const Busy.Rt.Request,
+    ) !?busy.DataOf(err) {
+        return .{ .why = "slow" };
+    }
+};
+
+test "a world without `ended` ends no run with an error that carries data" {
+    if (!sim.Scheduled.supported) return error.SkipZigTest;
+    var out: Core(busy).Out = .{};
+    defer out.deinit();
+    var unended: Unended = .{};
+    const mk: Maker(busy) = .{ .out = &out, .world = .of(&unended) };
+    const found = try Busy.exploreScheduled(gpa, io, &mk, &.{1}, .{ .rounds = 100, .messages = 40 });
+    defer found.deinit();
+    try expect(found.violation == null);
+    try expect(found.coverage.has(.{ .source_ended = .Lines }));
+    try expect(!out.ended_with.contains(.@"E.Slow"));
+    try expect(out.ended_with.contains(.Sometimes));
 }
 
 test "a union in a payload is a case the simulator chooses, with a value it makes" {
@@ -746,13 +891,16 @@ test "a change from outside, with a notification or none, is in the history, whi
 test "the invariants are checked after a change from outside that notified nothing" {
     if (!sim.Scheduled.supported) return error.SkipZigTest;
     // The change that makes a problem comes last, with the check after it, whether it notified or
-    // not; one of the seeds ends with one that notified nothing.
+    // not; one of the seeds ends with one that notified nothing. A session that quits before its
+    // second change keeps the invariants.
     const mk: Quiet.Make = .{ .forbidden = 2 };
     var unnotified = false;
+    var violated: usize = 0;
     for (0..20) |seed| {
         const course = try Busy.courseScheduledWith(gpa, &mk, seed, 200, .{ .swarm = .off });
-        const v = course.violation() orelse return error.TestExpectedViolation;
+        const v = course.violation() orelse continue;
         defer v.deinit();
+        violated += 1;
         try expectEqualStrings("2 changes from outside", v.problem);
         // No check comes between the last change and the one that fails.
         const h = v.history;
@@ -762,6 +910,7 @@ test "the invariants are checked after a change from outside that notified nothi
         try expect(i != 0);
         unnotified = unnotified or h[h.len - 2] == .change;
     }
+    try expect(violated >= 15);
     try expect(unnotified);
 }
 
@@ -823,9 +972,11 @@ test "a world with only the hook its machine needs: the data of its errors" {
     if (!sim.Scheduled.supported) return error.SkipZigTest;
     var slow: Slow = .{};
     const mk: Maker(busy) = .{ .world = .of(&slow) };
-    const course = try Busy.courseScheduledWith(gpa, &mk, 5, 400, .{ .swarm = .off });
-    defer course.deinit();
-    try expect(course.problem == null);
+    for (0..4) |seed| {
+        const course = try Busy.courseScheduledWith(gpa, &mk, seed, 400, .{ .swarm = .off });
+        defer course.deinit();
+        try expect(course.problem == null);
+    }
     try expect(slow.failed != 0);
 }
 

@@ -4,7 +4,8 @@
 //! `Runtime(M)` on its core thread and the project's `World` as the executor of an effect, and
 //! the session chooses its messages in the event callback, with a `Simulator`: user actions with
 //! generated payloads, form edits, failures of effects, progress, cancelling, tasks, changes from
-//! outside, with a notification or none, and what the runs of the sources that are on post. It
+//! outside, with a notification or none, what the runs of the sources that are on post, and the
+//! end of such a run by itself, with an error a runner could end it with or none. It
 //! plays the shell for the effects a coin of its seed leaves without an executor
 //! (`Options.shell_chance`): the host hands it each, and it runs the world's `execute` for it, at
 //! once or when it chooses, and reports its outcome, its progress and, for a step its call has
@@ -35,7 +36,8 @@
 //! (`M.conditions.ways_taken`), an effect asked for, ended either way and, but one that ends its
 //! call, reported for after its call left its step, a call of an operation ended, an error route
 //! taken, a task started, a notification sent, a change from outside that notified nothing, a
-//! form valid, a run of a source turned on and off, a source of many runs on twice, a task that
+//! form valid, a run of a source turned on and off, a source of many runs on twice, a run that
+//! ended by itself, a task that
 //! runs once more started while it ran and run once more, an action of a view withheld for a
 //! reason its condition can give there, a step that waited for the turn of its effect, per turn,
 //! and per kind of window one opened, closed and reopened, and a close that waited for calls. The
@@ -190,7 +192,7 @@ const edit_tries = 4;
 /// A form value longer than a field usually takes.
 const long_text = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
 
-const Choice = enum { send, edit, misuse, finish, fail, progress, cancel, task, change, post, late };
+const Choice = enum { send, edit, misuse, finish, fail, progress, cancel, task, change, post, late, end };
 
 /// `x` as JSON text without what is absent, for the log.
 fn show(a: Allocator, x: anytype) Allocator.Error![]const u8 {
@@ -340,6 +342,9 @@ pub fn Simulation(comptime M: type) type {
             /// Two runs of the source were on at once. Only a source of many
             /// runs has such a point: any other is on at most once.
             source_twice: M.Source,
+            /// A run of the source ended by itself, with an error or none. A source that
+            /// `uim.host.every` can run has no such point: the simulator ends none of its runs.
+            source_ended: M.Source,
             /// The task, which runs once more, was started while a call of it ran. A task whose
             /// start is refused while it runs has no such point, nor the next.
             while_running: M.Task,
@@ -401,6 +406,7 @@ pub fn Simulation(comptime M: type) type {
                     .source_on => |s| try w.print(".{{ .source_on = .{f} }}", .{id(s)}),
                     .source_off => |s| try w.print(".{{ .source_off = .{f} }}", .{id(s)}),
                     .source_twice => |s| try w.print(".{{ .source_twice = .{f} }}", .{id(s)}),
+                    .source_ended => |s| try w.print(".{{ .source_ended = .{f} }}", .{id(s)}),
                     .while_running => |t| try w.print(".{{ .while_running = .{f} }}", .{id(t)}),
                     .once_more => |t| try w.print(".{{ .once_more = .{f} }}", .{id(t)}),
                     .reason => |x| switch (x.reason) {
@@ -442,6 +448,7 @@ pub fn Simulation(comptime M: type) type {
             source_on: usize,
             source_off: usize,
             source_twice: usize,
+            source_ended: usize,
             while_running: usize,
             once_more: usize,
             reason: [tables.views.len]usize,
@@ -570,6 +577,35 @@ pub fn Simulation(comptime M: type) type {
             return s.requested and s.runs == .many;
         }
 
+        /// Does a run of `source` end by itself now and then? Not one `uim.host.every` can run,
+        /// which the simulator takes for an interval (`intervalOf`): `every` ends a run only for
+        /// an interval of 0.
+        fn ends(comptime source: M.Source) bool {
+            return comptime checks.everySource(M.definition, @tagName(source)) != null;
+        }
+
+        /// The sources whose runs end by themselves (`ends`): the place of each among them, null
+        /// for one that `uim.host.every` can run.
+        const ended_places: [tables.sources.len]?usize = blk: {
+            var out: [tables.sources.len]?usize = @splat(null);
+            var n: usize = 0;
+            for (&out, 0..) |*place, i| if (ends(@fromBackingInt(i))) {
+                place.* = n;
+                n += 1;
+            };
+            break :blk out;
+        };
+        const ended_count = blk: {
+            var n: usize = 0;
+            for (ended_places) |place| n += @intFromBool(place != null);
+            break :blk n;
+        };
+
+        /// Does `source` end by itself now and then (`ends`)?
+        fn endsSource(source: M.Source) bool {
+            return ended_places[@backingInt(source)] != null;
+        }
+
         /// The effects a report can be late for while their call is at a later step, those
         /// that don't end their call: the place of each among them, null for one that does.
         const stale_places: [tables.effects.len]?usize = blk: {
@@ -609,6 +645,14 @@ pub fn Simulation(comptime M: type) type {
         }
 
         const form_count = @typeInfo(M.Form).@"enum".field_names.len;
+        const source_count = tables.sources.len;
+
+        /// The place of a source and the error a run of it ended with, or none, in a record of
+        /// the ends (`Known.ended`).
+        fn endIndex(source: M.Source, err: ?M.Error) usize {
+            const e: usize = if (err) |name| @backingInt(name) else error_count;
+            return @as(usize, @backingInt(source)) * (error_count + 1) + e;
+        }
         const effect_count = @typeInfo(M.Effect).@"enum".field_names.len;
         const error_count = @typeInfo(M.Error).@"enum".field_names.len;
         const notification_count = @typeInfo(M.NotificationKind).@"enum".field_names.len;
@@ -699,6 +743,8 @@ pub fn Simulation(comptime M: type) type {
             at += tables.sources.len;
             l.source_twice = at;
             at += twice_count;
+            l.source_ended = at;
+            at += ended_count;
             l.while_running = at;
             at += once_more_count;
             l.once_more = at;
@@ -732,7 +778,7 @@ pub fn Simulation(comptime M: type) type {
         /// each error route it can take, each of the machine's error routes,
         /// the tasks, the kinds of notification, a change from outside that
         /// notified nothing, each form valid, each source turned on and off,
-        /// each of many runs on twice, each task that runs once
+        /// each of many runs on twice, each whose run ends by itself ended (`ends`), each task that runs once
         /// more started while it ran and run once more, a step that waited for each turn, and per
         /// kind a window opened, closed and reopened, and a close that waited, where a target
         /// does it (`window_targets`).
@@ -776,6 +822,7 @@ pub fn Simulation(comptime M: type) type {
                 out[layout.source_on + i] = .{ .source_on = @fromBackingInt(i) };
                 out[layout.source_off + i] = .{ .source_off = @fromBackingInt(i) };
                 if (twice_places[i]) |k| out[layout.source_twice + k] = .{ .source_twice = @fromBackingInt(i) };
+                if (ended_places[i]) |k| out[layout.source_ended + k] = .{ .source_ended = @fromBackingInt(i) };
             }
             for (once_more_places, 0..) |place, i| if (place) |k| {
                 out[layout.while_running + k] = .{ .while_running = @fromBackingInt(i) };
@@ -857,7 +904,11 @@ pub fn Simulation(comptime M: type) type {
                 if (r.uintLessThan(u32, swarm.full) == 0) return .{};
                 var out: Features = .{ .full = false };
                 for (&out.kinds, 0..) |*kept, i| {
-                    if (@as(Choice, @fromBackingInt(@intCast(i))) != .send) kept.* = r.boolean();
+                    const choice: Choice = @fromBackingInt(@intCast(i));
+                    // A machine whose runs never end draws nothing for an end, and takes the
+                    // course it takes without it.
+                    if (choice == .end and ended_count == 0) continue;
+                    if (choice != .send) kept.* = r.boolean();
                 }
                 out.hold = r.boolean();
                 for (&out.actions) |*kept| kept.* = r.boolean();
@@ -1075,6 +1126,10 @@ pub fn Simulation(comptime M: type) type {
                     if (comptime !has_sources) unreachable;
                     return layout.source_twice + (twice_places[@backingInt(s)] orelse return null);
                 },
+                .source_ended => |s| {
+                    if (comptime !has_sources) unreachable;
+                    return layout.source_ended + (ended_places[@backingInt(s)] orelse return null);
+                },
                 .while_running => |t| {
                     if (comptime tables.tasks.len == 0) unreachable;
                     return layout.while_running + (once_more_places[@backingInt(t)] orelse return null);
@@ -1223,6 +1278,9 @@ pub fn Simulation(comptime M: type) type {
         pub const Known = struct {
             points: std.bit_set.Static(layout.len) = .empty,
             tried: std.bit_set.Static(effect_count * error_count) = .empty,
+            /// For each source and error, and none, whether a run of the source ended by itself
+            /// with it (`endIndex`).
+            ended: std.bit_set.Static(source_count * (error_count + 1)) = .empty,
             /// Where the round aims at one, an effect no report was late for yet, drawn as the
             /// round began among those a call was seen to go on from, and the effects a call was
             /// seen to ask for right after it, but those a call of the prefix's session asked for
@@ -1301,6 +1359,8 @@ pub fn Simulation(comptime M: type) type {
             leaves: bool = false,
             /// It has the hook `calls`.
             takes_calls: bool = false,
+            /// It has the hook `ended`: a run may end with an error that carries data.
+            ends_with_data: bool = false,
 
             pub const VTable = struct {
                 execute: *const fn (Allocator, *anyopaque, *const Request, bool) anyerror!Outcome,
@@ -1318,6 +1378,7 @@ pub fn Simulation(comptime M: type) type {
                 post: *const fn (Allocator, *anyopaque, Rt.Run, std.Random) anyerror!?Posted,
                 left: *const fn (Allocator, *anyopaque, *const Request, OpError, std.Random) anyerror!void,
                 calls: *const fn (*anyopaque, []const Rt.InTurn) anyerror!void,
+                ended: *const fn (Allocator, *anyopaque, Rt.Run, M.Error) anyerror!?OpError,
             };
 
             /// Wraps a pointer to an implementation. Each hook about an
@@ -1396,6 +1457,14 @@ pub fn Simulation(comptime M: type) type {
             ///   which are the runtime's and valid only during the hook. The simulator hands them before each of those
             ///   hooks, and a hosted session as each message ends, with what the core thread saw
             ///   last. Default: nothing.
+            /// - `ended(arena, comptime source, request: M.SourceRequestOf(source), comptime err:
+            ///   M.DataError) !?M.DataOf(err)`: the data of the error `err` a runner of the run of
+            ///   `source` for `request`, which is on, would end it with, or null if it couldn't end
+            ///   with it now (the run is then not ended). It reads the world and changes nothing,
+            ///   and answers the same when the end is replayed, as `fail` does. Asked only for an
+            ///   error an executor fails with (`executor_data_errors`). Default: none, and the
+            ///   simulator ends no run with an error that carries data. An error without data needs
+            ///   nothing: the simulator ends a run with its name and the cause "simulated".
             pub fn of(impl: anytype) World {
                 const T = @typeInfo(@TypeOf(impl)).pointer.child;
                 comptime {
@@ -1492,6 +1561,21 @@ pub fn Simulation(comptime M: type) type {
                     fn calls(p: *anyopaque, held: []const Rt.InTurn) anyerror!void {
                         if (@hasDecl(T, "calls")) return self(p).calls(held);
                     }
+                    fn ended(a: Allocator, p: *anyopaque, run: Rt.Run, error_name: M.Error) anyerror!?OpError {
+                        if (comptime !has_sources) unreachable;
+                        // The simulator ends a run only with an error an executor fails with.
+                        inline for (executor_data_errors) |err| {
+                            if (std.mem.eql(u8, @tagName(err), @tagName(error_name))) {
+                                if (comptime !@hasDecl(T, "ended")) return null;
+                                const made: ?M.DataOf(err) = switch (run.request) {
+                                    inline else => |request, source| try self(p).ended(a, source, request, err),
+                                };
+                                const data = @unionInit(M.Failure, @tagName(err), made orelse return null);
+                                return .{ .name = error_name, .cause = "simulated", .data = data };
+                            }
+                        }
+                        return .{ .name = error_name, .cause = "simulated" };
+                    }
                     const vtable: VTable = .{
                         .execute = execute,
                         .candidates = candidates,
@@ -1502,6 +1586,7 @@ pub fn Simulation(comptime M: type) type {
                         .post = post,
                         .left = left,
                         .calls = calls,
+                        .ended = ended,
                     };
                 };
                 return .{
@@ -1509,6 +1594,7 @@ pub fn Simulation(comptime M: type) type {
                     .vtable = &Wrap.vtable,
                     .leaves = @hasDecl(T, "left"),
                     .takes_calls = @hasDecl(T, "calls"),
+                    .ends_with_data = @hasDecl(T, "ended"),
                 };
             }
         };
@@ -1574,6 +1660,9 @@ pub fn Simulation(comptime M: type) type {
                 send: ?Point,
                 /// A notification of the kind, sent or posted by a run.
                 notify: M.NotificationKind,
+                /// A run ended by itself, with the error or none: of the source, where the run
+                /// was on as the message came (`Simulator.hear`), null where it was off.
+                end: struct { source: ?M.Source = null, @"error": ?M.Error },
                 other,
             } = .other,
             while_running: [tables.tasks.len]bool = @splat(false),
@@ -1606,6 +1695,7 @@ pub fn Simulation(comptime M: type) type {
                         .{ .start = .{ .task = p.task, .run = p.run } }
                     else
                         unreachable,
+                    .end_run => |e| .{ .end = .{ .@"error" = if (e.@"error") |err| err.name else null } },
                     else => .other,
                 } };
             }
@@ -1706,6 +1796,9 @@ pub fn Simulation(comptime M: type) type {
             /// In such a session: for each effect and error, whether the effect ended with the
             /// error in the session.
             tried_here: std.bit_set.Static(effect_count * error_count) = .empty,
+            /// In such a session: for each source and error, and none, whether a run of the source
+            /// ended by itself with it in the session (`endIndex`).
+            ended_here: std.bit_set.Static(source_count * (error_count + 1)) = .empty,
 
             /// A simulator for a runtime that has not been started. `rt` and
             /// what `world` points to must outlive it. While it runs, it is the
@@ -2010,6 +2103,14 @@ pub fn Simulation(comptime M: type) type {
                 const unsent: u32 = @intFromBool(to_fill == 0 and try sim.unsentAvailable());
                 const to_fail: u32 = @intFromBool(sim.keepsKind(.fail) and sim.heldUnfailed() != null);
                 const runs_on: u32 = @intFromBool(has_sources and sim.rt.runs.items.len != 0);
+                // A run that ends by itself is on, and, in an exploration, one of a source no run
+                // of which ended yet.
+                var ends_on: u32 = 0;
+                var unended: u32 = 0;
+                if (comptime ended_count != 0) for (sim.rt.runs.items) |box| if (endsSource(box.run.source)) {
+                    ends_on = 1;
+                    if (sim.exploring() and !sim.wasReached(.{ .source_ended = box.run.source })) unended = 1;
+                };
                 sim.prunePassed();
                 // Through a host a report can be late only while the call waits at an effect the
                 // session holds as the shell: as likely as that the session finishes that one.
@@ -2030,6 +2131,7 @@ pub fn Simulation(comptime M: type) type {
                         .change => 2,
                         .post => runs_on,
                         .late => passed + late_weight * unreported,
+                        .end => ends_on + end_weight * unended,
                     };
                 }
                 return out;
@@ -2038,6 +2140,10 @@ pub fn Simulation(comptime M: type) type {
             /// How much more likely a report for a step a call has left is, in an exploration,
             /// where it would be the first for the effect of that step.
             const late_weight = 20;
+
+            /// How much more likely an end of a run is, in an exploration, while a run is on of a
+            /// source no run of which ended yet.
+            const end_weight = 20;
 
             /// A session through a host sends an action that quits once in this many sends of an
             /// action of its view, where the view offers one: a session of a few hundred messages
@@ -2101,7 +2207,50 @@ pub fn Simulation(comptime M: type) type {
                         const late = sim.choose(Late, std.enums.values(Late));
                         return sim.lateReport(index, late, r.int(u64));
                     },
+                    .end => return sim.pickEnd(),
                 }
+            }
+
+            /// Ends a run that is on of a source whose runs end by themselves, with an error a
+            /// runner could end it with, or none, each as likely: the errors an effect can end
+            /// with, but `Cancelled`, and `Internal`, which the host makes of any error a runner
+            /// returns. An error that carries data only where the world says what its data is
+            /// (`World.ended`). In an exploration, an error, or none, that no run of the source
+            /// ended with comes first.
+            fn pickEnd(sim: *Simulator) Err!bool {
+                if (comptime ended_count == 0) return false;
+                const a = sim.scratch.allocator();
+                var endable: std.ArrayList(Rt.Run) = .empty;
+                for (sim.rt.runsOn(a)) |on| if (endsSource(on.source)) try endable.append(a, on);
+                if (endable.items.len == 0) return false;
+                const on = sim.choose(Rt.Run, endable.items);
+                var errors: std.ArrayList(?M.Error) = .empty;
+                try errors.append(a, null);
+                for (std.enums.values(M.Error)) |name| {
+                    if (!reportable(name) and name != .Internal) continue;
+                    if (!sim.world.ends_with_data and carriesData(name)) continue;
+                    try errors.append(a, name);
+                }
+                if (sim.exploring()) {
+                    var untried: std.ArrayList(?M.Error) = .empty;
+                    for (errors.items) |err| {
+                        if (!sim.runEndedWith(on.source, err)) try untried.append(a, err);
+                    }
+                    if (untried.items.len != 0) return sim.end(on, sim.choose(?M.Error, untried.items));
+                }
+                return sim.end(on, sim.choose(?M.Error, errors.items));
+            }
+
+            /// Does the error `name` carry data, of an error an executor fails with?
+            fn carriesData(name: M.Error) bool {
+                for (executor_data_errors) |err| if (std.mem.eql(u8, @tagName(err), @tagName(name))) return true;
+                return false;
+            }
+
+            /// In an exploration, did a run of `source` end by itself with `err`, or none?
+            fn runEndedWith(sim: *const Simulator, source: M.Source, err: ?M.Error) bool {
+                const i = endIndex(source, err);
+                return sim.known.?.ended.isSet(i) or sim.ended_here.isSet(i);
             }
 
             /// Lets go of the steps whose call the runtime no longer holds: it
@@ -2245,6 +2394,10 @@ pub fn Simulation(comptime M: type) type {
                 switch (sim.told.message) {
                     .resolve => |r| sim.mayEnd(r.id, r.cancelled),
                     .cancel => |id| sim.mayEnd(id, true),
+                    // The runtime hears a message before it handles it: the run is still on.
+                    .end => if (sim.rt.runOf(input.end_run.run)) |on| {
+                        sim.told.message.end.source = on.source;
+                    },
                     else => {},
                 }
             }
@@ -2825,9 +2978,10 @@ pub fn Simulation(comptime M: type) type {
             /// In a session, or its replay: the message `told` names led to `ev`, and `started`
             /// are the calls that asked for an effect in it. It reads no runtime. What the
             /// message reached is counted here: an action taken in a view that offered it, a task
-            /// started, a notification taken, and a report for a step its call had left, refused
-            /// as stale. A host hands the shell no event of such a report, nor of a task that
-            /// can't start now, so what holds for them is held here: a start of a task that runs
+            /// started, a notification taken, a report for a step its call had left, refused
+            /// as stale, and the end of a run that was on. A host hands the shell no event of such
+            /// a report, nor of a task that can't start now, so what holds for them is held here:
+            /// a start of a task that runs
             /// once more is never refused as `already_running`, and the runtime takes one outcome
             /// of a step and no second.
             fn ledHosted(sim: *Simulator, ev: Event, started: []const *const Request) Err!void {
@@ -2866,8 +3020,17 @@ pub fn Simulation(comptime M: type) type {
                         );
                     },
                     .progress => |key| if (stale) sim.reachedLate(key),
+                    .end => |e| if (taken) if (e.source) |source| sim.endedRun(source, e.@"error"),
                     .cancel, .other => {},
                 }
+            }
+
+            /// A run of `source` that was on ended by itself with `err`, or none.
+            fn endedRun(sim: *Simulator, source: M.Source, err: ?M.Error) void {
+                if (comptime !has_sources) unreachable;
+                sim.reach(.{ .source_ended = source });
+                if (sim.explorer) |ex| ex.ended[endIndex(source, err)] = true;
+                sim.ended_here.set(endIndex(source, err));
             }
 
             /// A report for the step `key`, which its call had left, was refused as stale.
@@ -2974,6 +3137,28 @@ pub fn Simulation(comptime M: type) type {
                         .what = try a.print("post {t} #{d} task {t}", .{ source, on.id, started }),
                     }),
                 }
+            }
+
+            /// The run `on` ends by itself with `err`, or none, as the shell's runner of it tells
+            /// the host: of an error that carries data, the world's `ended` makes it, and the run
+            /// does not end where it makes none. Its answer is shown whether the run is still on
+            /// as the core handles it or a message before turned it off, which the runtime takes
+            /// for a race: it is never refused. The history holds the message, with the error and
+            /// its data, and nothing else of it: `ended` changes nothing.
+            fn end(sim: *Simulator, on: Rt.Run, err: ?M.Error) Err!bool {
+                if (comptime !has_sources) unreachable;
+                const a = sim.scratch.allocator();
+                const failure: ?OpError = if (err) |name| blk: {
+                    const world = sim.world;
+                    const made = world.vtable.ended(a, world.ptr, on, name) catch |e| return sim.hookFailed("ended", e);
+                    break :blk made orelse return false;
+                } else null;
+                const with: []const u8 = if (err) |name| try a.print(" with {t}", .{name}) else "";
+                return sim.session.?.queue(.{ .end_run = .{ .run = on.id, .@"error" = failure } }, .{
+                    .expect = .taken,
+                    .says = try a.print("a run of {t} ended by itself, but its end was rejected", .{on.source}),
+                    .what = try a.print("end {t} #{d}{s}", .{ on.source, on.id, with }),
+                });
             }
 
             // ---- values from types ----
@@ -3819,6 +4004,9 @@ pub fn Simulation(comptime M: type) type {
             ends: std.ArrayList(End) = .empty,
             /// For each effect and error, whether the effect ended with the error.
             tried: []bool,
+            /// For each source and error, and none, whether a run of the source ended by itself
+            /// with it (`endIndex`).
+            ended: []bool,
             /// The number of the message that runs, counted from 1; 0 between messages.
             now: u32 = 0,
             /// For each point, whether the maker names it as one no round can reach (`namedBy`):
@@ -3924,6 +4112,8 @@ pub fn Simulation(comptime M: type) type {
                 @memset(seen, 0);
                 const tried = try a.alloc(bool, effect_count * error_count);
                 @memset(tried, false);
+                const ended = try a.alloc(bool, source_count * (error_count + 1));
+                @memset(ended, false);
                 var hits: [2][]u32 = undefined;
                 for (&hits, [_]usize{ points.len, input_values }) |*h, len| {
                     h.* = try a.alloc(u32, len);
@@ -3940,6 +4130,7 @@ pub fn Simulation(comptime M: type) type {
                     .unsent = unsent,
                     .seen = seen,
                     .tried = tried,
+                    .ended = ended,
                     .never = never,
                     .named = std.mem.count(bool, never, &.{true}),
                     .messages = messages,
@@ -3970,6 +4161,7 @@ pub fn Simulation(comptime M: type) type {
                 known.* = .{};
                 for (0..points.len) |i| if (ex.reachedAt(i)) known.points.set(i);
                 for (ex.tried, 0..) |t, i| if (t) known.tried.set(i);
+                for (ex.ended, 0..) |e, i| if (e) known.ended.set(i);
                 const r = ex.aim.random();
                 const before: Effects = if (from) |e| e.asked_before else .empty;
                 var aims: Effects = .empty;
@@ -4806,6 +4998,7 @@ pub fn Simulation(comptime M: type) type {
                     .start_task => |t| host.startTask(t.window, t.task),
                     .post => |p| host.post(p.run, p.notification),
                     .post_task => |p| host.postTask(p.run, p.task),
+                    .end_run => |e| host.endRun(e.run, e.@"error"),
                     .resolve => |o| if (comptime has_effects) host.resolve(o.id, o.step, o.outcome) else unreachable,
                     .progress => |p| if (comptime has_effects) host.progress(p.id, p.step, p.data) else unreachable,
                     else => unreachable,
@@ -5922,7 +6115,13 @@ pub fn Simulation(comptime M: type) type {
             scheduled: *Scheduled,
 
             fn world(t: *Turned) World {
-                return .{ .ptr = t, .vtable = &vtable, .leaves = t.inner.leaves, .takes_calls = t.inner.takes_calls };
+                return .{
+                    .ptr = t,
+                    .vtable = &vtable,
+                    .leaves = t.inner.leaves,
+                    .takes_calls = t.inner.takes_calls,
+                    .ends_with_data = t.inner.ends_with_data,
+                };
             }
 
             /// Gives the scheduler a turn, and returns the world of the hook.
@@ -5998,6 +6197,12 @@ pub fn Simulation(comptime M: type) type {
                 return t.inner.vtable.calls(t.inner.ptr, held);
             }
 
+            fn ended(a: Allocator, p: *anyopaque, run: Rt.Run, name: M.Error) anyerror!?OpError {
+                const t = turn(p);
+                defer t.scheduled.turn();
+                return t.inner.vtable.ended(a, t.inner.ptr, run, name);
+            }
+
             const vtable: World.VTable = .{
                 .execute = execute,
                 .candidates = candidates,
@@ -6008,6 +6213,7 @@ pub fn Simulation(comptime M: type) type {
                 .post = post,
                 .left = left,
                 .calls = calls,
+                .ended = ended,
             };
         };
 

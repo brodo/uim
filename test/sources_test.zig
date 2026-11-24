@@ -190,11 +190,12 @@ test "the compiled machine names its sources, what each posts and starts, and th
     try expectEqualStrings("sources.Due.request", every_at);
 }
 
-test "a simulation has a point for each source turned on and off, and on twice for one of many runs" {
+test "a simulation has a point for each source turned on and off, on twice for one of many runs, and ended" {
     const S = uim.sim.Simulation(M);
     var on: usize = 0;
     var off: usize = 0;
     var twice: usize = 0;
+    var ended: usize = 0;
     for (S.points) |p| switch (p) {
         .source_on => on += 1,
         .source_off => off += 1,
@@ -202,9 +203,14 @@ test "a simulation has a point for each source turned on and off, and on twice f
             try expectEqual(.Watch, source);
             twice += 1;
         },
+        // A run ends by itself but one `uim.host.every` runs, which the simulator never ends.
+        .source_ended => |source| {
+            try expect(source != .Due);
+            ended += 1;
+        },
         else => {},
     };
-    try expectEqual(.{ 3, 3, 1 }, .{ on, off, twice });
+    try expectEqual(.{ 3, 3, 1, 2 }, .{ on, off, twice, ended });
     try expectEqual(.many, M.machine.sources[@backingInt(M.Source.Watch)].runs);
     try expectEqual(.one, M.machine.sources[@backingInt(M.Source.Due)].runs);
     try expectEqual(?uim.Every, M.SourceRequestsOf(.Due));

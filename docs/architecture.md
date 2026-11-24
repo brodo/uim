@@ -501,7 +501,8 @@ notebook, or a menu-bar action used while a context menu is open.
 
 - **Messages.** The simulator picks among user actions with generated payloads, form edits,
   results and failures of effects in any order, progress, cancelling, tasks no source starts,
-  changes from outside (**Changes from outside**), and what a run of a source posts. It also sends
+  changes from outside (**Changes from outside**), what a run of a source posts, and the end of a
+  run by itself (**Sources**). It also sends
   what a correct shell wouldn't (an unavailable action, a stale revision, a bad payload) and
   checks that those are rejected. Now and then it reports, as the shell, for a step a call has
   left, while the call is at a later one: the outcome the effect ended with again, a failure, or
@@ -533,7 +534,16 @@ notebook, or a menu-bar action used while a context menu is open.
   kind that carries a time, the world is asked (**Time**). A task a run
   starts that can't start now doesn't, as with a host; any other refusal of a message of a run
   that is on is a violation. The world says what a run posts, and the simulator posts it
-  whatever runs.
+  whatever runs. Now and then the simulator ends a run that is on by itself, as a runner that
+  returns does, of a source `uim.host.every` can't run: an interval never ends. It sends
+  `end_run` with an error a runner could end it with, or none, each as likely: an error an
+  effect can end with but `Cancelled`, or `Internal`, which the host makes of any error a runner
+  returns, with the cause "simulated", and the data of one that carries data from the world's
+  `ended`. Its end is never refused, whether the run is still on as the core handles it
+  or a message before turned it off; after it the run is off, the driver hears no `off` of it,
+  and the world is not asked what it posts. When the runtime turns it on again is the runtime's,
+  and the invariants are checked after the end as after any message. The history holds the
+  `end_run` as any message, with its error and data.
 - **Tasks that run once more.** A start of a task that runs once more is never refused as
   `already_running`, from a run or with `start_task`; after a message that ended a call of it a
   start marked, not cancelled, a call of the task began in that message where a view is open
@@ -593,9 +603,13 @@ notebook, or a menu-bar action used while a context menu is open.
   compile, with an error that names one such error. For a machine that has none, no world needs
   it. An error without data needs nothing: the simulator fails with its name. The others are
   optional: `disturb` (**Changes from outside**, default `.unchanged`), `post` (**Sources**,
-  default nothing), `left` (**What a failure left**), `begin` (**A world that behaves at
+  default nothing), `ended`, `left` (**What a failure left**), `begin` (**A world that behaves at
   random**), `candidates` (**Payloads**, default a value made from the type), `calls` and
-  `check`, the project's invariants, handed the last event with every window. `execute` reads
+  `check`, the project's invariants, handed the last event with every window.
+  `ended(arena, source, request, err)` hands back the data of an error that carries data, of
+  those an executor fails with, that a runner of the run would end it with, or null where it
+  couldn't now (the run is then not ended); it reads the world and changes nothing. A world
+  without it ends no run with an error that carries data (**Sources**). `execute` reads
   the effect's request, the call's subject
   and the world, and nothing else, as a host's executor does: not the rest of the call, not the
   runtime and not the app core. What it needs to know of the calls, the world keeps from
@@ -614,7 +628,8 @@ notebook, or a menu-bar action used while a context menu is open.
 - **Features left out (swarm testing).** A session leaves out features of its own, as
   swarm testing does (Groce, Zhang, Eide, Chen and Regehr, "Swarm Testing", ISSTA 2012): each
   kind of message but sending an action (an edit, a misuse, an outcome of an effect, a failure,
-  progress, a cancel, a task, a change from outside, a post and a late report), holding an
+  progress, a cancel, a task, a change from outside, a post, a late report and an end of a run),
+  holding an
   effect in flight, and each action of the machine, each kept or left out by a fair coin. The
   features come from the session's seed, from a generator of their own, so its other choices
   are those of a session that keeps every feature, and one session in `Swarm.full` (three) keeps
@@ -662,7 +677,8 @@ The machine's **points** are what a session counts and an exploration seeks
   (`changed`, one for the machine), a form was valid while its view was the top one: that is
   where an action that needs a valid form is available. A run of a source was turned on, one
   was turned off, and a source of many runs had two runs on at once; any other source is on at
-  most once, and has no such point. The kinds a source posts and the tasks it
+  most once, and has no such point. A run of a source ended by itself (`source_ended`), but of
+  one `uim.host.every` can run, which the simulator never ends. The kinds a source posts and the tasks it
   starts are points as every kind and task are. A quit was reached while calls ran, and waited
   for them (`quitting`, one for a machine where an action quits and effects are asked for). A
   step that asked for an effect of a turn waited for it (`turn_waited`, one per turn). Per kind
@@ -731,7 +747,8 @@ seed gives (**On a scheduler**, below):
   led to, that the runtime takes one outcome of a step and no second.
 - **Choosing.** The session chooses on the core thread, in the event callback, where it may read
   the runtime and the app core: among the actions of the last shown event, with payloads and
-  edits, misuses, cancels, tasks, changes from outside and posts. Where the view offers the
+  edits, misuses, cancels, tasks, changes from outside, posts and ends of runs, which it sends
+  with `Host.endRun`, as a shell does for a run of its own. Where the view offers the
   action that quits, the session sends it once in `quit_weight` (128) sends of an action, and
   chooses among the others otherwise
   ([ADR 0202](../../docs/adr/index.md#0202)): a session
@@ -739,7 +756,8 @@ seed gives (**On a scheduler**, below):
   message with the host, and knows the event that answers it by the number the event names
   ([ADR 0199](../../docs/adr/index.md#0199)). It waits for the
   answer to an action, an edit and a notification, which lead to an event for sure, and chooses
-  on at once after one that may lead to none: a cancel, a start of a task, what a run posts. An
+  on at once after one that may lead to none: a cancel, a start of a task, what a run posts, an
+  end of a run. An
   effect no executor ran yet it fails now and then in place of running it, with `fail` and
   `left` on the core thread, and the executor returns that failure; a cancel of a call whose
   effect no executor ran makes it give up with `Cancelled`, after `left`. It sends no outcome
@@ -752,7 +770,7 @@ seed gives (**On a scheduler**, below):
   scheduler it ends the session as the violation "every task waits". With nothing to
   send and no call held, it quits; a machine where no action quits ends there.
 - **One lock.** The session holds one lock around every hook of the world: `execute` on an
-  executor's thread, and `candidates`, `disturb`, `post`, `fail`, `left`, `calls` and `check` on
+  executor's thread, and `candidates`, `disturb`, `post`, `ended`, `fail`, `left`, `calls` and `check` on
   the core thread. A world needs no lock of its own, and one `execute` runs at a time: a session
   tests the order in which the host's threads start executors and hand in their outcomes, not
   two executors that work at once.
@@ -780,8 +798,8 @@ seed gives (**On a scheduler**, below):
     and reopened;
   - as the runtime tells its recorder what a message led to: an action taken in a window whose
     top view offered it as the message came, by the last shown event; a task started; a
-    notification taken, sent or posted by a run; and a report refused as stale, for the effect
-    its step asked for;
+    notification taken, sent or posted by a run; a report refused as stale, for the effect its
+    step asked for; and the end of a run that was on as the message came;
   - as an effect is run: asked for, and ended with a result or an error, on the executor's
     thread, or on the core thread where the session runs it as the shell;
   - as the session decides it: an effect asked for and failed, where it fails one or gives
@@ -913,7 +931,9 @@ something new, and says what no session reached
   session left it invalid there, and such an edit sets every field of its form more often than
   not, each from what the world says a user could pick and from its type otherwise; an effect
   that never ended with an error, or never with one an error route names, is failed with such an
-  error, one of the shell's, which the session holds for that, as one no executor ran yet; and a
+  error, one of the shell's, which the session holds for that, as one no executor ran yet; an
+  end of a run is likelier while a run is on of a source no run of which ended yet, and takes
+  first an error, or none, that no run of its source ended with; and a
   report late for a step whose effect none was late for comes first among the late reports, for
   which the session holds, as the shell, the effect the call asks for next, so that the report
   reaches the runtime. As a report is late through a host only for a step the shell ran while its
@@ -926,8 +946,9 @@ something new, and says what no session reached
   before it. Where a call asked for such an effect after the place, in the round that kept the
   prefix, the round will likely come to it, and aims at one of those three times in four;
   otherwise one round in two aims at one of all. Never
-  is by what its turn holds (`Turn.known`): the points the exploration had reached, and the
-  errors each effect had ended with, as the round that made the turn began, and what the session
+  is by what its turn holds (`Turn.known`): the points the exploration had reached, the errors
+  each effect had ended with and those the runs of each source had ended with, as the round that
+  made the turn began, and what the session
   reached itself. It reads nothing else of the exploration, so the same turns take the same
   course in any round, and a prefix runs again as it went. Its features, from each turn on, are
   drawn from the turn's seed (**Features left out**, `budget.swarm`): an action the session
