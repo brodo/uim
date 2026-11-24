@@ -2142,7 +2142,9 @@ pub fn Runtime(comptime M: type) type {
             for (rt.slotted(a)) |p| must(out.append(a, inTurn(p)));
             for (rt.background.values()) |b| must(out.append(a, inTurn(b)));
             for (rt.draining.values()) |b| must(out.append(a, inTurn(b)));
-            std.mem.sort(InTurn, out.items, {}, struct {
+            // No two calls share an id, so an unstable sort orders them as a stable one does,
+            // without the buffer of 512 items a stable sort fills in a safe build at each call.
+            std.mem.sortUnstable(InTurn, out.items, {}, struct {
                 fn less(_: void, x: InTurn, y: InTurn) bool {
                     return x.request.call.id < y.request.call.id;
                 }
