@@ -401,13 +401,17 @@ one message after another may read the event of its one window (`Runtime(M).One`
     those of a window elsewhere, from a call done at its first step, and none from a call
     whose window closes; the
     calls that stop at a close and a quit: a write, a read and a step that waits for its turn
-    in the window that closes, each heard with `stopping`, the effects asked for after marked
+    in the window that closes, each heard with `stopping`, the effects asked for after marked;
+    a question in the progress of a detached call, kept by `onProgress` and opened as a dialog
+    by the `requires` of the view on top, whose answer asks for an effect that names the call
+    while it runs, and which the call's end closes
   - Uses: A toy `App`; the test acts as the host. A machine that names no windows is driven
     through its one window, whose event the test reads (`test/one_window.zig`)
   - Zig: `test/runtime_test.zig`, `test/steps_test.zig`, `test/sources_test.zig`,
     `test/reasons_test.zig`, `test/projections_test.zig`, `test/quit_test.zig`,
     `test/turns_test.zig`, `test/turns_spike_test.zig`, `test/two_payloads_spike_test.zig`,
-    `test/windows_spike_test.zig`, `test/stopping_spike_test.zig`, `test/reopen_with_spike_test.zig`
+    `test/windows_spike_test.zig`, `test/stopping_spike_test.zig`, `test/reopen_with_spike_test.zig`,
+    `test/question_spike_test.zig`
 - App core
   - What: **Journeys**: send an action, check each effect its call asks for, resolve it with a
     prepared result, check the view, view model and state
