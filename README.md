@@ -10,8 +10,9 @@ The UI machine library. It needs Zig 0.17.1 and has no dependencies.
 The API of each part is described at the top of its file and on its declarations:
 
 - `src/def.zig`: A machine as its author writes it (`uim.Machine`), its sources among it, an
-  interval (`uim.Every`), the request of a source that `uim.host.every` runs, and what the
-  function of a condition that names its reasons returns (`uim.Holds(Why)`)
+  interval (`uim.Every`), the request of a source that `uim.host.every` runs, what the
+  function of a condition that names its reasons returns (`uim.Holds(Why)`), and a text that is
+  secret (`uim.Secret`), of which a log holds only whether it is empty
 - `src/compile.zig`: `Compiled(machine)`, the enums, unions and tables the rest runs a machine
   on, the type of each case (`M.RequestOf(effect)`, `M.OpRequestOf(op)`, `M.ViewModelOf(view)`,
   …), the types of a step of an operation, built from the effects it lists (`M.Last(op)`,
@@ -65,9 +66,10 @@ The API of each part is described at the top of its file and on its declarations
   a reason of their condition (`Withheld`), each with the words of the app core's `whyNot`, and
   the answers of the app core's `project` to the projections the conditions read, kept while
   the live state stands (`answer`)
-- `src/typed.zig`: Copying, comparing, hashing and picking values of a machine's types
+- `src/typed.zig`: Copying, comparing, hashing and picking values of a machine's types, and a
+  value as a log holds it (`typed.logged`), where its type declares `logged`
 - `src/form_store.zig`: `FormStore(M)`, the values of a machine's forms as an app core holds
-  them, each form opened with the params of its view
+  them, each form opened with the params of its view, each secret overwritten before it is freed
 - `src/host.zig`: `Host(M)`, the core thread, which numbers each message as it queues it,
   a message of the user's naming the window it was sent in, and
   hands each event, with every window, with the message it answers (`Answers`), with
@@ -90,14 +92,15 @@ The API of each part is described at the top of its file and on its declarations
   with its typed inline functions, which find a window of a shown event by its id and the call
   it waits for, read the params of a window, and a view model of a window by its view or its
   type wherever the view is in the stack, or of one open view, its texts as string constants, the text of each case of
-  an enum or a union that has one, the label of each field of a form that has them, and an id
-  for each reason of each condition
+  an enum or a union that has one, the label of each field of a form that has them, an id
+  for each reason of each condition, and `<prefix>_Secret`, by which a shell knows a secret field
 - `src/sim.zig`: `Simulation(M)`, the simulator, and `World.of(&impl)` for what a project
   tells it: its executor, which answers effects, typed per effect, the data of the errors an
   executor fails with, the values a user could pick where they go, in the window of the place,
   changes from outside, with a notification for the core or none, what a run of a source posts
   and its invariants, which see every window and the view model of every open view. It sends to
-  any window and to the app, closes windows as the user does, holds its invariants per window,
+  any window and to the app, types a secret as it types a text and writes each value of what
+  it sent as a log holds it, closes windows as the user does, holds its invariants per window,
   naming the window of a problem, and counts per kind of window one opened, closed and reopened
   and a close that waited for calls as points. A world
   that behaves at random is told its seed when a session starts. The time is the world's: it
@@ -128,7 +131,8 @@ The API of each part is described at the top of its file and on its declarations
 - `src/message_log.zig`: `MessageLog(M)`, the messages of a session recorded through the
   runtime's `recorder`, written to an `Io.Writer` as lines of JSON as each is done, after a
   first line that names the machine and holds the settings, each with a check of what it led
-  to; `MessageLog(M).Reader`, which reads them back a line at a time and replays them on a
+  to, each value written and hashed as a log holds it (`logged`); `MessageLog(M).Reader`,
+  which reads them back a line at a time and replays them on a
   fresh core, the times a source posted among them, refusing a log of another machine and
   stopping at the first message whose check differs
 - `src/layers.zig`: `layers.Layering(Layer)`, which checks that a project's files keep to their
@@ -136,7 +140,8 @@ The API of each part is described at the top of its file and on its declarations
   names followed across files; and from the types, what the public declarations of a layer
   hold, take and return
 - `test/`: The tests of each part, on machines written in Zig beside them; `test/header/` has a
-  shell in C and one in C++ on the header of a machine that names no windows, and one of each on
+  shell in C and one in C++ on the header of a machine that names no windows, whose form has a
+  secret field, and one of each on
   that of a machine of two kinds of windows, which the tests compile with every warning an error
 - `bench/`: `shown_bench.zig`, what a `Shown` event costs per message when the main view's model
   holds a long list, alone and under a menu: the hooks, the runtime around them, the C ABI's

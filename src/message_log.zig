@@ -44,12 +44,17 @@
 //!     var replay = try reader.replaying(fresh_rt);
 //!     while (try replay.next()) |replayed| if (replayed.differs) |part| … ;
 //!
-//! A value is written as `std.json.Stringify` writes the machine's Zig
-//! types, but for a float without a JSON number, which is the string
-//! `"NaN"`, `"Infinity"` or `"-Infinity"`, and a field of type `void`, which
-//! is `{}`. A struct, a union or an enum that declares `jsonStringify` is
-//! written by it, as `std.json` does: a project leaves a setting out of its
-//! log so, and the field's default is read back in its place.
+//! A value is written as a log holds it: a struct, a union or an enum that
+//! declares `pub fn logged(x: T) T` is written, and hashed in the check of
+//! each line, as `logged(x)` (`typed.logged`), wherever a value of it is in a
+//! message, in `reopened` and in the settings; `uim.Secret` keeps only whether
+//! its text is empty. A replay reads `logged(x)` back as the value (ADR 0249).
+//! It is written as `std.json.Stringify` writes the machine's Zig types, but
+//! for a float without a JSON number, which is the string `"NaN"`,
+//! `"Infinity"` or `"-Infinity"`, and a field of type `void`, which is `{}`.
+//! A struct, a union or an enum that declares `jsonStringify` is written by
+//! it, as `std.json` does: a project leaves a setting out of its log so, and
+//! the field's default is read back in its place.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -64,7 +69,8 @@ const typed = @import("typed.zig");
 pub const ReadError = std.json.ParseError(std.json.Scanner) || error{NoFirstLine};
 
 /// Writes `x`, a value of the types of a machine, as the JSON of a log: each
-/// value as a log holds it (`typed.logged`).
+/// value as a log holds it (`typed.logged`). A field that is null is left out
+/// where `jw`'s options say so, as `std.json` does; a log writes each.
 pub fn writeValue(jw: *Stringify, value: anytype) Stringify.Error!void {
     const T = @TypeOf(value);
     const x = typed.logged(value);
@@ -94,9 +100,13 @@ pub fn writeValue(jw: *Stringify, value: anytype) Stringify.Error!void {
         .@"struct" => |s| {
             if (comptime std.meta.hasFn(T, "jsonStringify")) return x.jsonStringify(jw);
             try jw.beginObject();
-            inline for (s.field_names) |name| {
-                try jw.objectField(name);
-                try writeValue(jw, @field(x, name));
+            inline for (s.field_names, s.field_types) |name, F| {
+                const left_out = @typeInfo(F) == .optional and
+                    !jw.options.emit_null_optional_fields and @field(x, name) == null;
+                if (!left_out) {
+                    try jw.objectField(name);
+                    try writeValue(jw, @field(x, name));
+                }
             }
             try jw.endObject();
         },

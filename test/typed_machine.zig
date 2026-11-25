@@ -2,7 +2,7 @@
 //! field, ints of several widths, a list of structs, types that hold
 //! themselves, an enum with a text, a tagged union as a field, as the items of
 //! a list and as a whole value, the machine's texts, a form with a label per
-//! field, progress as a struct that two effects report and as an enum, a
+//! field and a secret field, progress as a struct that two effects report and as an enum, a
 //! view model type that three views have and one that a fourth has, two
 //! sources of the shell's, one that posts and one that starts a task, and two
 //! conditions that name their reasons, whose ids follow one another.
@@ -149,11 +149,14 @@ pub const Tree = struct {
 pub const RenameFields = struct {
     name: ?[]const u8 = null,
     keep: ?bool = null,
+    /// A secret field: the header has it as the library's `t_Secret`.
+    password: ?uim.Secret = null,
 
     pub fn label(field: std.meta.FieldEnum(RenameFields)) []const u8 {
         return switch (field) {
             .name => "New name",
             .keep => "Keep the old one \u{2026}",
+            .password => "Password",
         };
     }
 };

@@ -1437,6 +1437,37 @@ pub fn labels(comptime d: def.Machine) ?[]const u8 {
     return null;
 }
 
+/// The first type of the machine named `Secret` among `T`, found at `at`, and the types it
+/// holds, or null; `def.Secret` is the library's own. The header names that one
+/// `<prefix>_Secret`, by which a shell knows a secret field, so no type of the machine has its
+/// name (ADR 0249).
+pub fn ownSecret(comptime at: []const u8, comptime T: type, comptime seen: *[]const type) ?[]const u8 {
+    if (T == def.Secret or std.mem.indexOfScalar(type, seen.*, T) != null) return null;
+    seen.* = seen.* ++ .{T};
+    switch (@typeInfo(T)) {
+        .optional => |o| return ownSecret(at, o.child, seen),
+        .pointer => |p| return ownSecret(at, p.child, seen),
+        .@"struct", .@"union", .@"enum" => {
+            const name = @typeName(T);
+            const short = name[if (std.mem.lastIndexOfScalar(u8, name, '.')) |dot| dot + 1 else 0..];
+            if (std.mem.eql(u8, short, "Secret")) return say(
+                at,
+                "the type {s} is named as uim.Secret, whose C name <prefix>_Secret tells a shell that a " ++
+                    "field is secret; a type of the machine is named otherwise",
+                .{name},
+            );
+            const types = switch (@typeInfo(T)) {
+                .@"struct" => |s| s.field_types,
+                .@"union" => |u| u.field_types,
+                else => &.{},
+            };
+            for (types) |F| if (ownSecret(at, F, seen)) |p| return p;
+            return null;
+        },
+        else => return null,
+    }
+}
+
 /// Is a value of `V` a text: a slice of bytes, or a pointer to an array of them?
 fn isText(comptime V: type) bool {
     const p = switch (@typeInfo(V)) {

@@ -32,6 +32,9 @@ pub const Instant = def.Instant;
 /// What the function of a condition that names its reasons returns: `.yes`,
 /// or `.no` with the reason.
 pub const Holds = def.Holds;
+/// A text that is secret, such as a password: a log holds only whether it is
+/// empty, and a field of a form of this type is drawn as one that hides it.
+pub const Secret = def.Secret;
 pub const Compiled = compile.Compiled;
 pub const Runtime = runtime.Runtime;
 pub const Host = host.Host;

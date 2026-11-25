@@ -1,11 +1,12 @@
-//! The spike of a value that says what a log holds of it
-//! (docs/adr/proposed/a-value-says-what-a-log-holds-of-it.md): a type of a machine that
-//! declares `pub fn logged(x: T) T` is written to a log as `logged(x)` and hashed so in the check
-//! of each line. `Secret`, a text whose `logged` keeps only whether it is empty, is a field of
-//! the form of a sign-in dialog, whose submit asks for an effect that carries it. The log of a
+//! A value that says what a log holds of it
+//! (docs/adr/0249-a-value-says-what-a-log-holds-of-it.md): a type of a machine that declares
+//! `pub fn logged(x: T) T` is written to a log as `logged(x)` and hashed so in the check of each
+//! line. `uim.Secret`, a text whose `logged` keeps only whether it is empty, is a field of the
+//! form of a sign-in dialog, whose submit asks for an effect that carries it. The log of a
 //! session that types a password holds no part of it, and replays with every check agreeing;
 //! an app core that words an error by the password's length replays otherwise, at the edit
-//! that typed it.
+//! that typed it. The simulator types a secret as it types a text, and its trace of a session
+//! holds what a log holds of it.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -16,14 +17,7 @@ const expectEqual = std.testing.expectEqual;
 const expectEqualStrings = std.testing.expectEqualStrings;
 const gpa = std.testing.allocator;
 
-/// A text that is secret: a log holds only whether it is empty.
-pub const Secret = struct {
-    text: []const u8,
-
-    pub fn logged(x: Secret) Secret {
-        return .{ .text = if (x.text.len == 0) "" else "•" };
-    }
-};
+const Secret = uim.Secret;
 
 pub const Login = struct {
     user: ?[]const u8 = null,
@@ -62,6 +56,8 @@ const Core = struct {
     forms: uim.FormStore(M) = .init(gpa),
     signed_in: bool = false,
     by_length: bool = false,
+    /// Set where an edit hands the core the password itself.
+    saw_password: ?*bool = null,
 
     fn deinit(c: *Core) void {
         c.forms.deinit();
@@ -81,6 +77,9 @@ const Core = struct {
     }
 
     pub fn edit(c: *Core, comptime form: M.Form, _: M.WindowRef, fields: M.FieldsOf(form)) void {
+        if (fields.password) |p| if (std.mem.eql(u8, p.text, password)) if (c.saw_password) |saw| {
+            saw.* = true;
+        };
         c.forms.edit(form, fields);
     }
 
@@ -227,11 +226,13 @@ test "a secret field crosses the C ABI as a struct of its text, and the header d
     var why: []const u8 = "";
     const back = try uim.cabi.read(Login, a, &held, &why);
     try expectEqualStrings(password, back.password.?.text);
-    // The header declares the field as it declares any struct's: nothing in it says it is secret.
+    // The header has the library's secret as the struct <prefix>_Secret of its text, by which a
+    // shell knows a secret field, and the field and its edit by it.
     var header: std.Io.Writer.Allocating = .init(gpa);
     defer header.deinit();
     try uim.header.write(M, "s", &header.writer);
     const h = header.written();
+    try expect(std.mem.indexOf(u8, h, "typedef struct s_Secret s_Secret;") != null);
     try expect(std.mem.indexOf(u8, h, "struct s_Secret {\n    const char *text;\n};") != null);
     try expect(std.mem.indexOf(u8, h, "uint8_t has_password;\n    s_Secret password;") != null);
     try expect(std.mem.indexOf(u8, h, "uint64_t revision, const s_Secret *value)") != null);
@@ -259,4 +260,75 @@ test "logged is a projection, and a value of a type without it is itself" {
     try expectEqual(Of.hashOf(login), Of.hashOf(other));
     try expect(Of.hashOf(login) != Of.hashOf(empty));
     try expectEqual(42, typed.logged(@as(u8, 42)));
+}
+
+const S = uim.sim.Simulation(M);
+
+/// The core of a session the simulator drives, and its world, which gives the empty text and the
+/// password for the field `password`.
+const Simulated = struct {
+    gpa: Allocator,
+    core: Core,
+    runtime: *S.Rt,
+    world: S.World,
+
+    pub fn destroy(s: *Simulated) void {
+        s.runtime.destroy();
+        s.core.deinit();
+        s.gpa.destroy(s);
+    }
+
+    pub fn candidates(
+        _: *Simulated,
+        _: Allocator,
+        _: S.Place,
+        field: []const u8,
+        _: ?*const S.Rt.OpenWindow,
+    ) !?uim.sim.Candidates {
+        if (!std.mem.eql(u8, field, "password")) return null;
+        return .{ .bytes = &.{ "", password } };
+    }
+
+    const Make = struct {
+        saw: *bool,
+
+        pub fn make(mk: *const Make, a: Allocator) !*Simulated {
+            const s = try a.create(Simulated);
+            s.* = .{
+                .gpa = a,
+                .core = .{ .forms = .init(a), .saw_password = mk.saw },
+                .runtime = undefined,
+                .world = .of(s),
+            };
+            s.runtime = S.Rt.create(a, .of(&s.core));
+            return s;
+        }
+    };
+};
+
+test "the simulator types a secret as a text, and its trace holds what a log holds of it" {
+    if (!uim.sim.Scheduled.supported) return error.SkipZigTest;
+    var saw = false;
+    const mk: Simulated.Make = .{ .saw = &saw };
+    var trace: std.ArrayList(u8) = .empty;
+    defer trace.deinit(gpa);
+    for (0..16) |seed| {
+        const course = try S.courseScheduled(gpa, &mk, seed, 40);
+        defer course.deinit();
+        if (course.problem) |problem| {
+            std.debug.print("seed {d}: {s}\n", .{ seed, problem });
+            return error.TestUnexpectedViolation;
+        }
+        for (course.history) |entry| {
+            if (entry != .message) continue;
+            const own = entry.message.own orelse continue;
+            try trace.appendSlice(gpa, own.sent.what);
+            try trace.append(gpa, '\n');
+        }
+    }
+    // The core was handed the password, and the trace holds "•" and the empty text in its place.
+    try expect(saw);
+    try expectNoPartOfPassword(trace.items);
+    try expect(std.mem.indexOf(u8, trace.items, "\"password\":{\"text\":\"•\"}") != null);
+    try expect(std.mem.indexOf(u8, trace.items, "\"password\":{\"text\":\"\"}") != null);
 }

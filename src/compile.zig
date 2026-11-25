@@ -605,6 +605,8 @@ pub fn Compiled(comptime d: def.Machine) type {
             if (check.problem(types, d, &tables)) |p| break :blk p;
             if (check.texts(d, crossings.types())) |p| break :blk p;
             if (check.labels(d)) |p| break :blk p;
+            var seen: []const type = &.{};
+            for (crossings.list) |c| if (check.ownSecret(c.at, c.T, &seen)) |p| break :blk p;
             break :blk unsaid();
         };
 

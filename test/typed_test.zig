@@ -234,7 +234,7 @@ test "an event holds copies of its params and its form, and the typed functions 
     try expect(h.t_shown_as_Tally(c) == null and h.t_model_as_Tally(top) == null);
     const form: *const h.t_form = c.form;
     try expectEqual(@as(c_uint, h.T_FORM_Rename), form.form_id);
-    try expectEqual(.{ 0, 3, 1, 2 }, .{ form.valid, form.edits, form.refused, form.fields_len });
+    try expectEqual(.{ 0, 3, 1, 3 }, .{ form.valid, form.edits, form.refused, form.fields_len });
     try expectEqualStrings("Taken", std.mem.span(h.t_Rename_error(form, h.T_Rename_name)));
     try expect(h.t_Rename_error(form, h.T_Rename_keep) == null); // quiet: not valid, nothing to show
     try expect(h.t_Rename_hint(form, h.T_Rename_name) == null);
@@ -244,6 +244,7 @@ test "an event holds copies of its params and its form, and the typed functions 
     const fields = h.t_form_Rename(c);
     try expectEqualStrings("a.txt", std.mem.span(fields.*.name));
     try expectEqual(.{ 1, 1 }, .{ fields.*.has_keep, fields.*.keep });
+    try expectEqual(0, fields.*.has_password);
 }
 
 test "the typed functions read the view model of a window by its type, whichever view it is" {
@@ -644,7 +645,12 @@ test "the header numbers views, operations, effects and enums as the machine doe
     try expectEqual(@backingInt(abi.Sender.executor), h.T_SENDER_EXECUTOR);
     try expectEqual(@backingInt(abi.Sender.runner), h.T_SENDER_RUNNER);
     try expectEqual(@backingInt(uim.runtime.RejectedReason.wrong_source), h.T_REJECTED_WRONG_SOURCE);
-    try expectEqual(.{ 0, 1 }, .{ h.T_Rename_name, h.T_Rename_keep });
+    try expectEqual(.{ 0, 1, 2 }, .{ h.T_Rename_name, h.T_Rename_keep, h.T_Rename_password });
+    // A secret field of a form is the library's struct of its text, and is edited by it.
+    try expectEqual([*c]const u8, @FieldType(h.t_Secret, "text"));
+    try expectEqual(h.t_Secret, @FieldType(h.t_RenameFields, "password"));
+    try expectEqual(u8, @FieldType(h.t_RenameFields, "has_password"));
+    try expectEqual([*c]const h.t_Secret, @typeInfo(@TypeOf(h.t_edit_Rename_password)).@"fn".param_types[3].?);
     inline for (abi.function_names) |name| try expect(@hasDecl(h, "t_" ++ name));
 }
 

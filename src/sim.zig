@@ -87,6 +87,8 @@ const compile = @import("compile.zig");
 const checks = @import("check.zig");
 const host_mod = @import("host.zig");
 const Instant = @import("def.zig").Instant;
+const Secret = @import("def.zig").Secret;
+const message_log = @import("message_log.zig");
 const RejectedReason = rt_mod.RejectedReason;
 
 /// The `Io` a session through a host runs on where its seed gives its course
@@ -194,10 +196,14 @@ const long_text = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
 
 const Choice = enum { send, edit, misuse, finish, fail, progress, cancel, task, change, post, late, end };
 
-/// `x` as JSON text without what is absent, for the log.
+/// `x` as JSON text without what is absent, for the trace of a session: each value as a message
+/// log holds it (`message_log.writeValue`), so a secret is in no trace.
 fn show(a: Allocator, x: anytype) Allocator.Error![]const u8 {
     if (@TypeOf(x) == void) return "{}";
-    return std.json.Stringify.valueAlloc(a, x, .{ .emit_null_optional_fields = false });
+    var out: std.Io.Writer.Allocating = .init(a);
+    var jw: std.json.Stringify = .{ .writer = &out.writer, .options = .{ .emit_null_optional_fields = false } };
+    message_log.writeValue(&jw, x) catch return error.OutOfMemory;
+    return out.toOwnedSlice();
 }
 
 /// Does a case of the type `Case` hold no union or struct, so a value of it
@@ -2583,7 +2589,7 @@ pub fn Simulation(comptime M: type) type {
             }
 
             /// A value for a form field: text a validator may refuse for a
-            /// string, otherwise a value of the field's type.
+            /// string and for the text of a `uim.Secret`, otherwise a value of the field's type.
             fn typedText(
                 sim: *Simulator,
                 comptime T: type,
@@ -3221,6 +3227,8 @@ pub fn Simulation(comptime M: type) type {
                 if (T == void) return;
                 if (try sim.picked(T, place, name, window)) |pick_| return pick_;
                 if (T == []const u8) return "sample";
+                // A secret is typed as a text is, by the name of its field.
+                if (T == Secret) return .{ .text = try sim.typedText([]const u8, place, name, window) };
                 switch (@typeInfo(T)) {
                     .bool => return r.boolean(),
                     .int => return r.intRangeAtMost(T, 0, 5),

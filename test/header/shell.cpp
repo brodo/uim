@@ -16,6 +16,11 @@ static void on_event(void *ctx, const t_event *event) {
     const t_RenameFields *rename = t_form_Rename(window);
     if (home && window->form == NULL) t_send_plain(core, id, window->revision);
     if (rename && rename->has_name) t_edit_Rename_name(core, id, window->revision, rename->name);
+    /* A secret field is the library's struct of its text, which a shell draws hidden. */
+    if (rename && rename->has_password) {
+        const t_Secret &password = rename->password;
+        if (password.text[0] != '\0') t_edit_Rename_password(core, id, window->revision, &password);
+    }
     if (window && t_Rename_error(window->form, T_Rename_name)) t_edit_Rename_keep(core, id, window->revision, 1);
     (void)t_Rename_hint(window ? window->form : NULL, T_Rename_keep);
     /* The label of a field: a constant of the form, NULL for a value that is no field. */

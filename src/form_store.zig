@@ -17,13 +17,15 @@
 //!
 //! Memory: the store copies what it is handed, each form into an arena of
 //! its own, and frees it when the form is closed, set again or the store is
-//! deinitialized. What `get` returns is valid until the form changes. When
-//! memory runs out, it aborts, as the runtime does.
+//! deinitialized; it overwrites the bytes of each `uim.Secret` it held before
+//! it frees them (ADR 0249). What `get` returns is valid until the form
+//! changes. When memory runs out, it aborts, as the runtime does.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ArenaAllocator = std.heap.ArenaAllocator;
 const typed = @import("typed.zig");
+const Secret = @import("def.zig").Secret;
 const assert = std.debug.assert;
 
 /// The store of the values of the forms of the compiled machine `M`.
@@ -55,7 +57,7 @@ pub fn FormStore(comptime M: type) type {
         }
 
         pub fn deinit(store: *Self) void {
-            for (&store.arenas) |*held| if (held.*) |*arena| arena.deinit();
+            inline for (names) |name| store.close(@field(M.Form, name));
             store.* = undefined;
         }
 
@@ -113,11 +115,13 @@ pub fn FormStore(comptime M: type) type {
             @field(store.values, @tagName(form)) = copy;
         }
 
-        /// Forgets the values of `form`, which is not open any more.
+        /// Forgets the values of `form`, which is not open any more. The bytes of each secret
+        /// it held are overwritten before they are freed.
         pub fn close(store: *Self, comptime form: M.Form) void {
             const held = &store.arenas[@backingInt(form)];
             // A form has values exactly while it has the memory they point into.
             assert((held.* != null) == (store.get(form) != null));
+            if (store.get(form)) |values| wipe(values);
             if (held.*) |*arena| arena.deinit();
             held.* = null;
             @field(store.values, @tagName(form)) = null;
@@ -131,6 +135,46 @@ pub fn FormStore(comptime M: type) type {
             typed.merge(&values, fields);
             store.set(form, values);
         }
+    };
+}
+
+/// Overwrites the bytes of each `Secret` that `x`, a value the store holds in its arena, holds.
+fn wipe(x: anytype) void {
+    const T = @TypeOf(x);
+    if (comptime !holdsSecret(T, &.{})) return;
+    if (T == Secret) return std.crypto.secureZero(u8, @constCast(x.text));
+    switch (@typeInfo(T)) {
+        .optional => if (x) |inner| wipe(inner),
+        .pointer => |p| switch (p.size) {
+            .slice => for (x) |item| wipe(item),
+            .one => wipe(x.*),
+            else => comptime unreachable, // the store copies no other pointer
+        },
+        .array => for (x) |item| wipe(item),
+        .@"struct" => |s| inline for (s.field_names) |name| wipe(@field(x, name)),
+        .@"union" => switch (x) {
+            inline else => |case| wipe(case),
+        },
+        else => comptime unreachable, // `holdsSecret` holds for no other type
+    }
+}
+
+/// Can a value of `T` hold a `Secret`? `seen` holds the types it is asked within.
+fn holdsSecret(comptime T: type, comptime seen: []const type) bool {
+    if (T == Secret) return true;
+    if (std.mem.indexOfScalar(type, seen, T) != null) return false;
+    const within = seen ++ .{T};
+    return switch (@typeInfo(T)) {
+        .optional => |o| holdsSecret(o.child, within),
+        .pointer => |p| holdsSecret(p.child, within),
+        .array => |a| holdsSecret(a.child, within),
+        .@"struct" => |s| for (s.field_types) |F| {
+            if (holdsSecret(F, within)) break true;
+        } else false,
+        .@"union" => |u| for (u.field_types) |F| {
+            if (holdsSecret(F, within)) break true;
+        } else false,
+        else => false,
     };
 }
 
@@ -249,6 +293,76 @@ test "an edit sets the fields it sends, and copies what it keeps" {
     // Opening again starts over.
     store.open(.Note);
     try std.testing.expectEqualStrings("", store.get(.Note).?.title.?);
+}
+
+/// An allocator that keeps what is freed readable, so a test reads what the store left in the
+/// memory it freed. `release` frees it.
+const Keeping = struct {
+    backing: Allocator,
+    freed: [32]struct { memory: []u8, alignment: std.mem.Alignment } = undefined,
+    count: usize = 0,
+
+    fn allocator(k: *Keeping) Allocator {
+        return .{ .ptr = k, .vtable = &.{
+            .alloc = alloc,
+            .resize = Allocator.noResize,
+            .remap = Allocator.noRemap,
+            .free = free,
+        } };
+    }
+
+    fn alloc(ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const k: *Keeping = @ptrCast(@alignCast(ptr));
+        return k.backing.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn free(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, _: usize) void {
+        const k: *Keeping = @ptrCast(@alignCast(ptr));
+        k.freed[k.count] = .{ .memory = memory, .alignment = alignment };
+        k.count += 1;
+    }
+
+    /// Does the memory freed so far hold `text`?
+    fn holds(k: *const Keeping, text: []const u8) bool {
+        for (k.freed[0..k.count]) |f| if (std.mem.indexOf(u8, f.memory, text) != null) return true;
+        return false;
+    }
+
+    fn release(k: *Keeping) void {
+        for (k.freed[0..k.count]) |f| k.backing.rawFree(f.memory, f.alignment, @returnAddress());
+        k.count = 0;
+    }
+};
+
+const Login = struct {
+    user: ?[]const u8 = null,
+    password: ?Secret = null,
+};
+
+const secret_machine = compile.Compiled(.{
+    .start = .to(.Home),
+    .state = struct {},
+    .forms = &.{.{ .name = .Login, .type = Login }},
+    .views = &.{.{ .name = .Home, .kind = .main, .form = .Login }},
+});
+
+test "the store overwrites a secret before it frees it: set again, closed, and deinitialized" {
+    var keeping: Keeping = .{ .backing = std.testing.allocator };
+    defer keeping.release();
+    var store: FormStore(secret_machine) = .init(keeping.allocator());
+    store.set(.Login, .{ .user = "ada", .password = .{ .text = "first-pw" } });
+    // An edit sets the form again: the values it held are freed, the secret overwritten first.
+    store.edit(.Login, .{ .password = .{ .text = "second-pw" } });
+    try std.testing.expectEqualStrings("second-pw", store.get(.Login).?.password.?.text);
+    try std.testing.expect(keeping.count != 0);
+    // What is freed stays readable: the user is there, and the secret is not.
+    try std.testing.expect(keeping.holds("ada"));
+    try std.testing.expect(!keeping.holds("first-pw"));
+    store.close(.Login);
+    try std.testing.expect(!keeping.holds("second-pw"));
+    store.set(.Login, .{ .password = .{ .text = "third-pw" } });
+    store.deinit();
+    try std.testing.expect(!keeping.holds("third-pw"));
 }
 
 test "a form opens with the params of its view, and keeps copies of them" {

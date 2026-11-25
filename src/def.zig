@@ -510,3 +510,20 @@ pub const Every = struct {
 pub const Instant = struct {
     milliseconds: i64,
 };
+
+/// A text that is secret, such as a password: a log holds only whether it is
+/// empty, the empty text for an empty one and "•" for any other, and the
+/// check of each line hashes that. A field of a form of type `?Secret` is a
+/// secret field: the header has it as the struct `<prefix>_Secret` with its
+/// text, by which a shell draws it as a field that hides what is typed. The
+/// store of the forms overwrites its bytes before it frees them. The app core
+/// sees what was typed; a replay of a log hands it what the log holds
+/// (ADR 0249).
+pub const Secret = struct {
+    text: []const u8,
+
+    /// What a log holds of `secret`: whether it is empty.
+    pub fn logged(secret: Secret) Secret {
+        return .{ .text = if (secret.text.len == 0) "" else "•" };
+    }
+};

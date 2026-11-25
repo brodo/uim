@@ -1393,6 +1393,37 @@ const NoteFields = struct {
   name, is a field of a view model
   ([ADR 0076](../../docs/adr/index.md#0076)).
 
+**Secret fields** ([ADR 0249](../../docs/adr/0249-a-value-says-what-a-log-holds-of-it.md)). A
+field of type `?uim.Secret` is a secret field, such as a password:
+
+```zig
+const SignInFields = struct {
+    user: ?[]const u8 = null,
+    password: ?uim.Secret = null, // uim.Secret: struct { text: []const u8 }
+};
+```
+
+- **The app core sees what was typed.** An edit carries the text, the form's view model
+  carries it as it carries any field's, and an app core validates it and puts it in the
+  request of an effect as it does a text.
+- **A log holds only whether it is empty.** `uim.Secret` declares `logged`, which keeps the
+  empty text and gives `"•"` for any other; a log writes that, and the check of each line hashes
+  it, wherever a secret is in a message, an event, an effect or a run of a source
+  ([architecture.md, section 5.2](architecture.md#52-recording-and-replaying-a-session)).
+  A replay hands the app core `"•"` in its place, so an app core decides nothing by more of a
+  secret than whether it is empty: a session where it does replays otherwise, at the first
+  message where it did. A secret is kept out only as long as it is a `uim.Secret`: one an app
+  core copies into a plain text is a text, and is written whole.
+- **A shell draws it hidden.** The header has `uim.Secret` as the struct `<p>_Secret` with its
+  `text`, where a text field is a `const char *`; a shell knows a secret field by that type and
+  draws it with its platform's field that hides what is typed. A machine with a type of its own
+  named `Secret` among the types that cross the C ABI doesn't compile (section 9).
+- **The store overwrites it.** `uim.FormStore(M)` overwrites the bytes of each secret it held
+  before it frees them: when the form closes, is set again (an edit sets it) or the store is
+  deinitialized. The other copies are not overwritten: those the runtime makes of a request and
+  of the fields of an event, those the C ABI makes for the shell, a queued edit, and what an app
+  core or an executor keeps.
+
 ## 9. Checks
 
 A machine is checked when the core is compiled. Zig's compiler checks what Zig can say:
@@ -1498,6 +1529,11 @@ such as `views.Home.actions.open: reaches Item without its required params: id`:
   label of a field is empty, is not UTF-8 or holds a zero byte (section 8), such as
   `forms.Note.label: of body: the label is empty; a form that declares labels labels every
   field`.
+- A type of the machine named `Secret`, among the types that cross and the types they hold, is
+  not `uim.Secret`, whose C name `<prefix>_Secret` tells a shell that a field is secret
+  (section 8), such as `forms.Login: the type app.Secret is named as uim.Secret, whose C name
+  <prefix>_Secret tells a shell that a field is secret; a type of the machine is named
+  otherwise`.
 
 - A condition with reasons gives one of them for no value of what it reads in any view where
   an action's `when` names it and can hold, or no action's `when` names it (section 6), such as
@@ -1506,7 +1542,7 @@ such as `views.Home.actions.open: reaches Item without its required params: id`:
 
 The declarations of the conditions are checked first. Reachability is only checked on a machine
 without the problems before it, detached operations after that, params after that, then texts,
-then labels, and the reasons last.
+then labels, then the name `Secret`, and the reasons last.
 
 The C ABI (`uim.abi.Abi`) and the header (`uim-gen`) check one thing more: every type that
 crosses has a C layout (section 1.2). A type without one is a compile error that names where it

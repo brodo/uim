@@ -71,7 +71,7 @@ const rules: std.enums.EnumFieldStruct(Layer, check.Rules, null) = .{
     .machine = .{ .imports = &.{.machine}, .io = .none },
     .c_layout = .{ .imports = &.{}, .io = .none },
     .runtime = .{ .imports = &.{.machine}, .io = .none },
-    .simulator = .{ .imports = &.{ .machine, .runtime, .host, .simulator, .crash }, .io = .threads },
+    .simulator = .{ .imports = &.{ .machine, .runtime, .message_log, .host, .simulator, .crash }, .io = .threads },
     .crash = .{ .imports = &.{}, .io = .any },
     .message_log = .{ .imports = &.{ .machine, .runtime }, .io = .none },
     .host = .{ .imports = &.{ .machine, .runtime }, .io = .threads },

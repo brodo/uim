@@ -32,7 +32,7 @@ pub fn build(b: *std.Build) void {
         "test/windows_spike_test.zig",         "test/windows_sim_test.zig",        "test/stopping_spike_test.zig",
         "test/once_more_ends_test.zig",        "test/reopen_with_spike_test.zig",  "test/stacks_test.zig",
         "test/waiting_after_failure_test.zig", "test/swarm_test.zig",              "test/scheduled_test.zig",
-        "test/hosted_points_test.zig",         "test/hosted_exploration_test.zig", "test/secret_spike_test.zig",
+        "test/hosted_points_test.zig",         "test/hosted_exploration_test.zig", "test/secret_test.zig",
     }) |path| {
         const tests = b.addTest(.{
             .root_module = b.createModule(.{
@@ -252,6 +252,11 @@ pub fn build(b: *std.Build) void {
             .@"error" = "error: views.Edit.params.title: the param is a i64, but the field of its name in the " ++
                 "form Note is a ?[]const u8; a param fills the field of its name in the view's form, " ++
                 "so it is a []const u8 or a ?[]const u8",
+        },
+        .{
+            .name = "own_secret",
+            .@"error" = "error: forms.Login: the type own_secret.Secret is named as uim.Secret, whose C name " ++
+                "<prefix>_Secret tells a shell that a field is secret; a type of the machine is named otherwise",
         },
         .{
             .name = "shown_as_one_c_name",

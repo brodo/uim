@@ -311,7 +311,10 @@ one message after another may read the event of its one window (`Runtime(M).One`
     form is valid, counts the edits it receives and the submits the form refused, and sends it
     with each `Shown` ([format](ui-machine-format.md), section 8). When to say nothing yet, such
     as before a field is edited, is the app core's to decide. The label of a field never
-    changes: the fields type declares it, and no event carries it
+    changes: the fields type declares it, and no event carries it. The store overwrites the
+    bytes of each `uim.Secret` it held before it frees them, when the form closes, is set again
+    or the store is deinitialized; the copies the runtime, the C ABI and an executor make are not
+    overwritten ([ADR 0249](../../docs/adr/0249-a-value-says-what-a-log-holds-of-it.md))
 
 ## 5. Testing
 
@@ -587,7 +590,12 @@ notebook, or a menu-bar action used while a context menu is open.
   of a payload can be a file and one of a form a folder, and the window of the place as the last
   event shows it: the one the action is sent to, of the form or of the call, none for an action
   sent to the app or a call made in no window. A tagged union is a case the simulator chooses,
-  and the project is asked for its value by the name of the case, as for a field.
+  and the project is asked for its value by the name of the case, as for a field. A
+  `uim.Secret` is typed as a text is, the project asked for it by the name of its field: the
+  app core is handed what was typed, and the line that says what the session sent, in its
+  history and in a violation's, writes each value as a message log holds it (§5.2), so a
+  secret is `"•"` or the empty text there
+  ([ADR 0249](../../docs/adr/0249-a-value-says-what-a-log-holds-of-it.md)).
 - **Outcomes.** The project's `World` executes each effect: it returns the result of the
   effect's type or fails it, as an executor does, and builds the data of an error that carries
   data. Nothing is made up from a type. The simulator fails an effect with any error of the
@@ -1159,6 +1167,18 @@ on, so a replay refuses a log of another machine and says where it takes another
   check hashes every NaN as one. The settings of a project have a JSON both ways: a struct, a
   union or an enum that declares `jsonStringify` is written by it, so a project leaves out of
   its log a setting that must not be in a report, and a field left out reads as its default.
+- **What a log holds of a value**
+  ([ADR 0249](../../docs/adr/0249-a-value-says-what-a-log-holds-of-it.md)). A struct, a union or
+  an enum of the machine that declares `pub fn logged(x: T) T` is written as `logged(x)`
+  (`uim.typed.logged`) wherever a value of it is in a message, in `reopened` and in the
+  settings, and the check hashes `logged(x)` wherever one is in the event, the effects and the
+  runs of sources. `logged` is a projection: `logged(logged(x))` is `logged(x)`. A replay reads
+  `logged(x)` back as the value, so it takes the course of the session where nothing the app
+  core decides, shows or asks for depends on more of `x` than `logged(x)` keeps, and its check
+  differs at the first message where something does. `uim.Secret`, a text such as a password,
+  keeps only whether it is empty: the empty text, or `"•"` for any other (§6.5, and
+  [ui-machine-format.md, section 8](ui-machine-format.md#8-forms)). A value `jsonStringify` leaves
+  out is still hashed whole. A machine with no such type writes the same lines and hashes.
 - **Reading.** `MessageLog(M).Reader.init(gpa, text)` reads the first line: `machine`, the
   digest of the machine the log was recorded on, and `settings`, the session's, null for a log
   of another machine, whose settings this one may not read. `reader.next()` reads a message at
@@ -1198,7 +1218,10 @@ on, so a replay refuses a log of another machine and says where it takes another
   source posted, which words it again, and reads no line with a member beside its message.
   `test/reopen_with_spike_test.zig` replays sessions whose calls reopened their window with
   what they found, with params of its own and with those of a window elsewhere, on a core whose
-  `reopens` answers otherwise and is never asked.
+  `reopens` answers otherwise and is never asked. `test/secret_test.zig` records a session that
+  types a password a letter at a time into a secret field and signs in with it: its log holds
+  no two bytes of the password and replays with every check agreeing, and a core that words an
+  error by the password's length replays otherwise at the first letter, in the event.
 
 ## 6. Threads, the core actor and the C ABI
 
@@ -1901,6 +1924,10 @@ static inline const char *app_SortOrder_text(app_SortOrder value);  /* NULL for 
   - `?T` has a `uint8_t has_x` in front of it. With `has_x` 0 the value is absent, and `x` must
     not be read
   - `?*const T`, for a struct that holds itself, is a pointer, `NULL` when absent
+  - `uim.Secret` is the struct `<prefix>_Secret` with its `const char *text`: a field of a form
+    of that type is a secret field, which a shell draws with its platform's field that hides what
+    is typed, and edits with a pointer to the struct. No type of the machine is named `Secret`
+    ([ADR 0249](../../docs/adr/0249-a-value-says-what-a-log-holds-of-it.md))
   - a struct without fields has one `uint8_t unused`, since C has no empty struct
   - a `union(enum)` is a struct `<prefix>_<type>` of its `tag`, the C enum
     `<prefix>_<type>_tag`, the index of the case with a constant `<PREFIX>_<type>_<case>` per
