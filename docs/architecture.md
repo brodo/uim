@@ -994,6 +994,23 @@ something new, and says what no session reached
   (`replayHosted`). A round does not check that it comes to its prefix's place as the session of
   the prefix did: an app core or a world that takes another course for the same turns explores
   what it explores, and a test that runs a seed twice finds it.
+- **Replayed through its log**
+  ([ADR 0249](../../docs/adr/0249-a-value-says-what-a-log-holds-of-it.md)). A session through a
+  host records each message its runtime receives as a message log holds it (§5.2), the lines of
+  messages without the first line, in memory, and tells the recorder the core had as well. Once
+  it ended, keeping every invariant, a fresh core of its maker is handed the lines, with no
+  world, no executor and no source, as any replay of a log is: where the check of a message
+  differs, the session ends as a violation that names the message, counted from 1, the part that
+  differs and the line. A line that reads as no message is one too. So an app core that decides,
+  shows or asks for by more of a value than its `logged` keeps, as by the letters of a
+  `uim.Secret`, is found, and so is a value that doesn't read back as it was written.
+  `Options.replay_log`, true by default, says whether a session is replayed so; an exploration
+  replays each round whose number `budget.replay_every` divides, 1 by default, null for none, and
+  the options of a violation's round say whether it was, so `courseTurns` replays it again.
+  `replayHosted` records the messages of the history it replays and replays them through the
+  log once the history kept every invariant, so a violation found so replays to it. A replay
+  makes one more core of the maker, and costs the session's messages again on the app core
+  alone.
 - **Seeds.** Each seed runs an exploration of its own, with the budget, on a thread of `io` of
   its own, with schedulers, cores and worlds of its own, which `maker.make(a)` makes on its
   thread with the allocator `a` it is handed; a list of one runs on the caller's thread
@@ -1150,6 +1167,9 @@ on, so a replay refuses a log of another machine and says where it takes another
   message is done, each flushed with its newline. `log.recorder()` is the runtime's recorder. A
   driver that wants the log in memory gives it a writer into memory; a host calls it on its
   core thread. A write that fails sets `log.failed`, and no line is written after it.
+  `MessageLog(M).messagesOnly(writer)` writes the lines of messages without the first line, and
+  `Reader.initMessages(gpa, text)` reads them as lines of this machine, with no settings: the
+  simulator records and replays a session so, whose cores its maker makes (§5.1).
 - **Through the C ABI.** A shell names a function with `app_record(core, on_line, ctx)`
   before `app_start`, and the core calls it with each line, on the core thread: the first
   with the message of `start`, each one after as its message is done, before the event it led
@@ -1179,9 +1199,11 @@ on, so a replay refuses a log of another machine and says where it takes another
   ```
 
   A float without a JSON number is the string `"NaN"`, `"Infinity"` or `"-Infinity"`, and a
-  check hashes every NaN as one. The settings of a project have a JSON both ways: a struct, a
-  union or an enum that declares `jsonStringify` is written by it, so a project leaves out of
-  its log a setting that must not be in a report, and a field left out reads as its default.
+  check hashes every NaN as one. A text that is no UTF-8, as a file name may be, is an array of
+  its bytes, as `std.json.Stringify` writes it, and reads back as the text. The settings of a
+  project have a JSON both ways: a struct, a union or an enum that declares `jsonStringify` is
+  written by it, so a project leaves out of its log a setting that must not be in a report, and
+  a field left out reads as its default.
 - **What a log holds of a value**
   ([ADR 0249](../../docs/adr/0249-a-value-says-what-a-log-holds-of-it.md)). A struct, a union or
   an enum of the machine that declares `pub fn logged(x: T) T` is written as `logged(x)`
@@ -1236,7 +1258,12 @@ on, so a replay refuses a log of another machine and says where it takes another
   `reopens` answers otherwise and is never asked. `test/secret_test.zig` records a session that
   types a password a letter at a time into a secret field and signs in with it: its log holds
   no two bytes of the password and replays with every check agreeing, and a core that words an
-  error by the password's length replays otherwise at the first letter, in the event.
+  error by the password's length replays otherwise at the first letter, in the event. An
+  exploration of its machine, whose world types the password into the field, replays every
+  round through its log with no violation; with the core that words by the length, it ends at
+  the first round that typed the password, with a violation that holds the line of the edit,
+  which holds `"•"`, that its round's turns run again to and its history replays to, and an
+  exploration that replays no round finds nothing.
 
 ## 6. Threads, the core actor and the C ABI
 

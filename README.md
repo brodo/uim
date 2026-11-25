@@ -130,7 +130,11 @@ The API of each part is described at the top of its file and on its declarations
   each other point, and the violation of the first seed in its list that found one, named by its
   round and the turns that take the same course to it. A way of a route has a point where some
   place takes it, tried at compile time, and a maker names the points no round can reach, which
-  an exploration takes as settled and holds against every round
+  an exploration takes as settled and holds against every round. A session that kept every
+  invariant is replayed through its message log on a fresh core of its maker, and the first
+  message whose check differs is a violation, so an app core that decides by more of a value
+  than a log keeps of it, as by a secret's letters, is found: every session by default, and
+  each n-th round of an exploration where its budget says so (`replay_every`)
 - `src/scheduled.zig`: `sim.Scheduled`, an `std.Io` for threading and the time whose tasks run
   as fibers on the thread that made it, one at a time, in an order its seed gives, with a time
   of its own; where every task waits it says who waits for what. On aarch64 and x86_64
@@ -140,7 +144,8 @@ The API of each part is described at the top of its file and on its declarations
   to, each value written and hashed as a log holds it (`logged`); `MessageLog(M).Reader`,
   which reads them back a line at a time and replays them on a
   fresh core, the times a source posted among them, refusing a log of another machine and
-  stopping at the first message whose check differs
+  stopping at the first message whose check differs; `messagesOnly` and `Reader.initMessages`
+  write and read the lines of messages without the first line, as the simulator does
 - `src/layers.zig`: `layers.Layering(Layer)`, which checks that a project's files keep to their
   layers: from their source, their imports, their IO and what they read of the process, with
   names followed across files; and from the types, what the public declarations of a layer

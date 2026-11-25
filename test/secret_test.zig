@@ -291,12 +291,14 @@ const Simulated = struct {
 
     const Make = struct {
         saw: *bool,
+        /// The core words its error by the password's length.
+        by_length: bool = false,
 
         pub fn make(mk: *const Make, a: Allocator) !*Simulated {
             const s = try a.create(Simulated);
             s.* = .{
                 .gpa = a,
-                .core = .{ .forms = .init(a), .saw_password = mk.saw },
+                .core = .{ .forms = .init(a), .saw_password = mk.saw, .by_length = mk.by_length },
                 .runtime = undefined,
                 .world = .of(s),
             };
@@ -331,4 +333,54 @@ test "the simulator types a secret as a text, and its trace holds what a log hol
     try expectNoPartOfPassword(trace.items);
     try expect(std.mem.indexOf(u8, trace.items, "\"password\":{\"text\":\"•\"}") != null);
     try expect(std.mem.indexOf(u8, trace.items, "\"password\":{\"text\":\"\"}") != null);
+}
+
+test "an exploration replays each session through its log, and keeps a core that decides by what the log keeps" {
+    if (!uim.sim.Scheduled.supported) return error.SkipZigTest;
+    var saw = false;
+    const mk: Simulated.Make = .{ .saw = &saw };
+    const found = try S.exploreScheduled(gpa, std.testing.io, &mk, &.{1}, .{ .rounds = 60, .messages = 30 });
+    defer found.deinit();
+    if (found.violation) |v| {
+        std.debug.print("{f}\n", .{v});
+        return error.TestUnexpectedViolation;
+    }
+    // Its sessions typed the password, which every replay was handed as "•", and the core
+    // decides only by whether it is empty.
+    try expect(saw);
+}
+
+test "an exploration finds a core that decides by a secret's length, by the replay of a session's log" {
+    if (!uim.sim.Scheduled.supported) return error.SkipZigTest;
+    var saw = false;
+    const mk: Simulated.Make = .{ .saw = &saw, .by_length = true };
+    const found = try S.exploreScheduled(gpa, std.testing.io, &mk, &.{1}, .{ .rounds = 60, .messages = 30 });
+    defer found.deinit();
+    const v = found.violation orelse return error.TestExpectedViolation;
+    // The first edit that typed the password: the session's core found no fault with its twelve
+    // letters, the replay's is handed "•" and words "3 letters, at least 8". The violation names
+    // the message and holds its line, which holds what the log keeps of the password.
+    const replayed = "replayed through its message log on a fresh core, message ";
+    try expect(std.mem.startsWith(u8, v.problem, replayed));
+    try expect(std.mem.indexOf(u8, v.problem, "led otherwise, in its event: {\"message\":{\"edit\":") != null);
+    try expect(std.mem.indexOf(u8, v.problem, "\"password\":{\"text\":\"•\"}") != null);
+    try expectNoPartOfPassword(v.problem);
+    // Its round's session runs again to it, with the turns and the options it names.
+    const round = v.round.?;
+    try expect(round.options.replay_log);
+    const again = try S.courseTurns(gpa, &mk, round.turns, round.messages, round.options);
+    defer again.deinit();
+    try expectEqualStrings(v.problem, again.problem.?);
+    // Its history replays to it, recorded as a log and replayed through it.
+    const replayed_again = try S.replayHosted(gpa, &mk, v.history) orelse return error.TestExpectedViolation;
+    defer replayed_again.deinit();
+    try expectEqualStrings(v.problem, replayed_again.problem);
+    // An exploration that replays no round finds nothing.
+    const unreplayed = try S.exploreScheduled(gpa, std.testing.io, &mk, &.{1}, .{
+        .rounds = 60,
+        .messages = 30,
+        .replay_every = null,
+    });
+    defer unreplayed.deinit();
+    try expectEqual(null, unreplayed.violation);
 }

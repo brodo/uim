@@ -401,6 +401,9 @@ fn lastLine(v: anytype) []const u8 {
 
 /// The session of the turns of the prefix of `r`, a point an exploration reached, with the place
 /// of the prefix as its budget, keeps every invariant and reaches the point; returns its course.
+/// The options of a session of a core that is its world: no replay through its log.
+const no_log: sim.Options = .{ .replay_log = false };
+
 fn coursePrefix(comptime S: type, mk: anytype, r: anytype, options: sim.Options) !S.Course {
     const course = try S.courseTurns(gpa, mk, r.prefix.turns, r.prefix.at, options);
     errdefer course.deinit();
@@ -1809,7 +1812,9 @@ test "a budget of messages ends an exploration after the round that chose as man
 /// The app core and the world of `machines.locks`, with a world that behaves
 /// by its seed: the gate is open or shut from the start, and the vault opens
 /// or jams by a generator the seed starts. One that is `unseeded` starts its
-/// generator from how many worlds began before it, not from the seed.
+/// generator from how many worlds began before it, not from the seed. The app core is its world:
+/// its state is what `begin` drew, which no message carries, so no log of a session replays it,
+/// and none of its sessions is replayed through its log (`no_log`).
 const Seeded = struct {
     const L = machines.locks.M;
     const S = sim.Simulation(L);
@@ -1903,9 +1908,9 @@ test "a world that behaves by its seed takes the same course when the seed runs 
     var notes: Seeded.Notes = .{};
     const mk: Seeded.Make = .{ .notes = &notes };
     for (0..20) |seed| {
-        const first = try S.courseScheduled(gpa, &mk, seed, 60);
+        const first = try S.courseScheduledWith(gpa, &mk, seed, 60, no_log);
         defer first.deinit();
-        const second = try S.courseScheduled(gpa, &mk, seed, 60);
+        const second = try S.courseScheduledWith(gpa, &mk, seed, 60, no_log);
         defer second.deinit();
         try expect(first.problem == null);
         try expect(first.eql(&second));
@@ -1921,7 +1926,12 @@ test "the prefixes of an exploration carry the seed of their world" {
     const S = Seeded.S;
     var notes: Seeded.Notes = .{};
     const mk: Seeded.Make = .{ .notes = &notes };
-    const found = try S.exploreScheduled(gpa, io, &mk, &.{1}, .{ .rounds = 600, .messages = 40, .starts = 4 });
+    const found = try S.exploreScheduled(gpa, io, &mk, &.{1}, .{
+        .rounds = 600,
+        .messages = 40,
+        .starts = 4,
+        .replay_every = null,
+    });
     defer found.deinit();
     try expect(found.violation == null);
     // Rounds started from nothing with more than one seed: the gate was open in some and shut in others.
@@ -1935,13 +1945,13 @@ test "the prefixes of an exploration carry the seed of their world" {
     for (coverage.reached) |r| switch (r.point) {
         .otherwise => {
             notes = .{};
-            const course = try coursePrefix(S, &mk, r, .{});
+            const course = try coursePrefix(S, &mk, r, no_log);
             course.deinit();
             try expectEqual(1, notes.shut);
         },
         .result => {
             notes = .{};
-            const course = try coursePrefix(S, &mk, r, .{});
+            const course = try coursePrefix(S, &mk, r, no_log);
             course.deinit();
             try expect(notes.opened != 0);
         },
@@ -1954,7 +1964,12 @@ test "a violation of a world that behaves by its seed violates again when its hi
     const S = Seeded.S;
     var notes: Seeded.Notes = .{};
     const mk: Seeded.Make = .{ .notes = &notes, .limit = 0 };
-    const found = try S.exploreScheduled(gpa, io, &mk, &.{1}, .{ .rounds = 600, .messages = 40, .starts = 4 });
+    const found = try S.exploreScheduled(gpa, io, &mk, &.{1}, .{
+        .rounds = 600,
+        .messages = 40,
+        .starts = 4,
+        .replay_every = null,
+    });
     defer found.deinit();
     const v = found.violation orelse return error.TestExpectedViolation;
     try expectEqualStrings("the vault opened more than 0 times", v.problem);
@@ -1966,7 +1981,8 @@ test "a violation of a world that behaves by its seed violates again when its hi
 
 /// The app core and the world of `machines.lottery`: `$.ok` holds in a world
 /// whose seed is a multiple of `odds`, one in eight. The views it is shown
-/// are counted in `seen`, if it is set.
+/// are counted in `seen`, if it is set. The app core is its world, as `Seeded`'s is: none of its
+/// sessions is replayed through its log (`no_log`).
 const Lottery = struct {
     const L = machines.lottery.M;
     const S = sim.Simulation(L);
@@ -2016,11 +2032,13 @@ test "an exploration reaches what lies behind an action that is seldom available
     const messages = 20;
     var seen: std.EnumSet(Lottery.L.View) = .empty;
     const mk: Lottery.Make = .{ .seen = &seen };
-    for (0..rounds) |seed| try expect(try S.simulateScheduled(gpa, &mk, seed, messages) == null);
+    for (0..rounds) |seed| {
+        try expect((try S.courseScheduledWith(gpa, &mk, seed, messages, no_log)).violation() == null);
+    }
     try expect(!seen.contains(.Vault));
 
     seen = .empty;
-    const budget: S.Budget = .{ .rounds = rounds, .messages = messages, .starts = 4 };
+    const budget: S.Budget = .{ .rounds = rounds, .messages = messages, .starts = 4, .replay_every = null };
     const found = try S.exploreScheduled(gpa, io, &mk, &.{1}, budget);
     defer found.deinit();
     try expect(found.violation == null);
@@ -2031,7 +2049,7 @@ test "an exploration reaches what lies behind an action that is seldom available
     try expectMissedOnlyChanged(coverage.missed);
     for (coverage.reached) |r| if (r.point == .view and r.point.view == .Vault) {
         seen = .empty;
-        const course = try coursePrefix(S, &mk, r, .{});
+        const course = try coursePrefix(S, &mk, r, no_log);
         course.deinit();
         try expect(seen.contains(.Vault));
     };
@@ -2042,7 +2060,7 @@ test "an exploration that weighs what is seldom available is driven by its seed"
     const S = Lottery.S;
     var seen: std.EnumSet(Lottery.L.View) = .empty;
     const mk: Lottery.Make = .{ .seen = &seen };
-    const budget: S.Budget = .{ .rounds = 120, .messages = 20, .starts = 4 };
+    const budget: S.Budget = .{ .rounds = 120, .messages = 20, .starts = 4, .replay_every = null };
     const first = try S.exploreScheduled(gpa, io, &mk, &.{7}, budget);
     defer first.deinit();
     const second = try S.exploreScheduled(gpa, io, &mk, &.{7}, budget);
@@ -2265,7 +2283,7 @@ test "the seeds of an exploration run at once, and a point any of them reaches i
     const mk: Lottery.Make = .{};
     // In ten rounds, seeds 70 and 84 start a world where `go` is available and open the vault;
     // seed 1 doesn't.
-    const budget: S.Budget = .{ .rounds = 10, .messages = 20, .starts = 4, .swarm = .off };
+    const budget: S.Budget = .{ .rounds = 10, .messages = 20, .starts = 4, .swarm = .off, .replay_every = null };
     const seeds = [_]u64{ 1, 70, 84 };
     var alone: [seeds.len]S.ExploredScheduled = undefined;
     for (&alone, seeds) |*each, seed| each.* = try S.exploreScheduled(gpa, io, &mk, &.{seed}, budget);
@@ -2299,7 +2317,7 @@ test "the seeds of an exploration run at once, and a point any of them reaches i
     try expectEqual(@min(seventy.at, eighty_four.at), reached.prefix.at);
     var seen: std.EnumSet(Lottery.L.View) = .empty;
     const watching: Lottery.Make = .{ .seen = &seen };
-    const course = try coursePrefix(S, &watching, reached, .{ .swarm = .off });
+    const course = try coursePrefix(S, &watching, reached, .{ .swarm = .off, .replay_log = false });
     course.deinit();
     try expect(seen.contains(.Vault));
 
@@ -2317,7 +2335,7 @@ test "an exploration says how thin its coverage is: the points fewer seeds reach
     if (!sim.Scheduled.supported) return error.SkipZigTest;
     const S = Lottery.S;
     const mk: Lottery.Make = .{};
-    const budget: S.Budget = .{ .rounds = 10, .messages = 20, .starts = 4, .swarm = .off };
+    const budget: S.Budget = .{ .rounds = 10, .messages = 20, .starts = 4, .swarm = .off, .replay_every = null };
     const found = try S.exploreScheduled(gpa, io, &mk, &.{ 1, 70, 84 }, budget);
     defer found.deinit();
     var out: std.Io.Writer.Allocating = .init(gpa);

@@ -32,7 +32,10 @@
 //! to a fresh runtime, in order, as the driver did, on a fresh app core
 //! made from the log's settings: it refuses a log of another machine before
 //! any message, compares the check of each message with what the message
-//! led to on the replay, and stops at the first that differs.
+//! led to on the replay, and stops at the first that differs. A log made by
+//! `messagesOnly` writes the lines of messages without the first line, and
+//! `Reader.initMessages` reads them: the simulator replays each session it
+//! records so, on a fresh core its maker makes (sim.zig).
 //!
 //!     var log: uim.MessageLog(M) = .init(&writer, settings);
 //!     rt.recorder = log.recorder();
@@ -51,7 +54,9 @@
 //! its text is empty. A replay reads `logged(x)` back as the value (ADR 0249).
 //! It is written as `std.json.Stringify` writes the machine's Zig types, but
 //! for a float without a JSON number, which is the string `"NaN"`,
-//! `"Infinity"` or `"-Infinity"`, and a field of type `void`, which is `{}`.
+//! `"Infinity"` or `"-Infinity"`, and a field of type `void`, which is `{}`. A text
+//! that is no UTF-8 is an array of its bytes, as `std.json.Stringify` writes it, and
+//! reads back as the text.
 //! A struct, a union or an enum that declares `jsonStringify` is written by
 //! it, as `std.json` does: a project leaves a setting out of its log so, and
 //! the field's default is read back in its place.
@@ -171,6 +176,13 @@ pub fn valueOf(comptime T: type, a: Allocator, json: std.json.Value) std.json.Pa
             .slice => {
                 if (p.child == u8) return switch (json) {
                     .string => |s| try a.dupe(u8, s),
+                    // Bytes that are no UTF-8, as a file name may be: `std.json.Stringify` writes
+                    // them as an array of their numbers.
+                    .array => |array| {
+                        const bytes = try a.alloc(u8, array.items.len);
+                        for (bytes, array.items) |*byte, from| byte.* = try valueOf(u8, a, from);
+                        return bytes;
+                    },
                     else => error.UnexpectedToken,
                 };
                 const array = switch (json) {
@@ -300,6 +312,13 @@ pub fn MessageLog(comptime M: type) type {
             var log: Self = .{ .writer = writer };
             log.write(writeFirst, .{ writer, settings });
             return log;
+        }
+
+        /// A log that writes to `writer` the lines of messages alone, without the first line:
+        /// what a reader made by `Reader.initMessages` reads. The simulator records each
+        /// session so, whose cores its maker makes, and not the settings.
+        pub fn messagesOnly(writer: *Writer) Self {
+            return .{ .writer = writer };
         }
 
         /// The recorder to set on a runtime, as `rt.recorder`, before its
@@ -446,6 +465,21 @@ pub fn MessageLog(comptime M: type) type {
                 r.* = undefined;
             }
 
+            /// Reads `text`, the lines of messages a log made without its first line wrote
+            /// (`MessageLog.messagesOnly`), as lines of a log of this machine: its settings are
+            /// null. The simulator replays a session so, whose maker makes the fresh core.
+            pub fn initMessages(gpa: Allocator, text: []const u8) Reader {
+                return .{
+                    .gpa = gpa,
+                    .text = text,
+                    .at = 0,
+                    .machine = M.digest,
+                    .settings = null,
+                    .first = .init(gpa),
+                    .line = .init(gpa),
+                };
+            }
+
             /// Was the log recorded on this machine?
             pub fn ofThisMachine(r: *const Reader) bool {
                 return r.machine == M.digest;
@@ -584,6 +618,28 @@ pub fn MessageLog(comptime M: type) type {
             }
         };
     };
+}
+
+test "a text that is no UTF-8 is an array of its bytes, and reads back" {
+    var arena: ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Named = struct { path: []const u8, other: ?[]const u8 };
+    const named: Named = .{ .path = "latin-\xe9.txt", .other = "plain" };
+    var out: Writer.Allocating = .init(a);
+    var jw: Stringify = .{ .writer = &out.writer };
+    try writeValue(&jw, named);
+    try std.testing.expectEqualStrings(
+        \\{"path":[108,97,116,105,110,45,233,46,116,120,116],"other":"plain"}
+    , out.written());
+    const options: std.json.ParseOptions = .{ .allocate = .alloc_always, .parse_numbers = false };
+    const json = try std.json.parseFromSliceLeaky(std.json.Value, a, out.written(), options);
+    const read = try valueOf(Named, a, json);
+    try std.testing.expectEqualStrings(named.path, read.path);
+    try std.testing.expectEqualStrings("plain", read.other.?);
+    // A number that is no byte is none.
+    const wide = try std.json.parseFromSliceLeaky(std.json.Value, a, "[300]", options);
+    try std.testing.expectError(error.Overflow, valueOf([]const u8, a, wide));
 }
 
 test "a float without a JSON number is a string, and reads back" {

@@ -307,7 +307,10 @@ test "a replayed session of every kind of message reaches the state and the view
         defer recorded.destroy();
         var kept: ?*Busy = null;
         const keep: Busy.Keep = .{ .core = &kept, .log = recorded };
-        try expect(try Busy.S.simulateScheduled(gpa, &keep, seed, 300) == null);
+        // The maker keeps the one core it makes, whose log the test replays itself: the session
+        // is not replayed through its log, which makes a core of the maker again.
+        const course = try Busy.S.courseScheduledWith(gpa, &keep, seed, 300, .{ .replay_log = false });
+        try expect(course.violation() == null);
         const original = kept.?;
         defer original.free();
         // What the session set in its runtime ended with it.

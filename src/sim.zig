@@ -66,6 +66,13 @@
 //! seeds reached it and the seed of its prefix, and those every seed missed. A violation is not
 //! made shorter: its turns run its session again to it, and its history replays to it.
 //!
+//! A session through a host records the messages of its runtime as a message log holds them
+//! (message_log.zig), and once it ended keeping every invariant, it is replayed through that log
+//! on a fresh core of its maker (`Options.replay_log`): the first message whose check differs is
+//! a violation, which names it and holds its line. So an app core that decides by more of a value
+//! than a log keeps of it, as by a secret's letters, is found (ADR 0249). An exploration replays
+//! each round whose number `Budget.replay_every` divides, every round by default.
+//!
 //!     const S = uim.sim.Simulation(machine);
 //!     const budget: S.Budget = .{ .rounds = 2000, .messages = 20 };
 //!     const found = try S.exploreScheduled(gpa, io, &maker, &.{ 1, 2 }, budget);
@@ -157,6 +164,14 @@ pub const Options = struct {
     /// How likely a session through a host plays the shell for an effect: its host then has no
     /// executor of the effect and hands it to the session, which answers it as a shell does.
     shell_chance: f64 = 0.5,
+    /// Is a session that kept every invariant replayed through its message log
+    /// (docs/adr/0249-a-value-says-what-a-log-holds-of-it.md)? The session records each
+    /// message its runtime receives as a log holds it (`MessageLog`), and, once it ended, a
+    /// fresh core of its maker is handed the lines of the log, with no world, no executor and
+    /// no source: where the check of a message differs, the session ends as a violation that
+    /// names the message and holds its line. So an app core that decides by more of a value
+    /// than its `logged` keeps, as by a secret's letters, is found.
+    replay_log: bool = true,
 };
 
 /// Swarm testing (Groce, Zhang, Eide, Chen and Regehr, "Swarm Testing", ISSTA 2012): each random
@@ -3920,13 +3935,20 @@ pub fn Simulation(comptime M: type) type {
                 try w.print(".starts = {d}, ", .{budget.starts});
                 try w.writeAll(".swarm = ");
                 try writeSwarm(w, budget.swarm);
+                // The default, every round, is not written.
+                if (budget.replay_every) |every| {
+                    if (every != 1) try w.print(", .replay_every = {d}", .{every});
+                } else try w.writeAll(", .replay_every = null");
                 try w.writeAll(" }");
             }
 
             fn writeOptions(w: *std.Io.Writer, options: Options) std.Io.Writer.Error!void {
                 try w.print(".{{ .hold_chance = {d}, .swarm = ", .{options.hold_chance});
                 try writeSwarm(w, options.swarm);
-                try w.print(", .shell_chance = {d} }}", .{options.shell_chance});
+                try w.print(", .shell_chance = {d}", .{options.shell_chance});
+                // The default, a replay, is not written.
+                if (!options.replay_log) try w.writeAll(", .replay_log = false");
+                try w.writeAll(" }");
             }
 
             fn writeSwarm(w: *std.Io.Writer, swarm: Swarm) std.Io.Writer.Error!void {
@@ -3982,6 +4004,10 @@ pub fn Simulation(comptime M: type) type {
             starts: usize = 16,
             /// The features each round leaves out after its last turn (`Swarm`).
             swarm: Swarm = .{},
+            /// Each round whose number this divides is replayed through its message log
+            /// (`Options.replay_log`): 1 replays every round, n the n-th, the 2n-th and so on;
+            /// null none. A replay costs the round's messages again, on the app core alone.
+            replay_every: ?usize = 1,
         };
 
         /// The points the explorations of all the seeds reached together, each with its
@@ -6047,10 +6073,13 @@ pub fn Simulation(comptime M: type) type {
             var rounds: usize = 0;
             var violation: ?HostedViolation = null;
             errdefer if (violation) |v| v.deinit();
-            const options: Options = .{ .swarm = budget.swarm };
             const total = budget.total_messages orelse std.math.maxInt(usize);
             while (rounds < budget.rounds and ex.ran < total and ex.count() + ex.named < points.len) {
                 rounds += 1;
+                const options: Options = .{
+                    .swarm = budget.swarm,
+                    .replay_log = if (budget.replay_every) |every| rounds % every == 0 else false,
+                };
                 const from_nothing = budget.starts != 0 and (rounds - 1) % budget.starts == 0;
                 const chosen = if (rounds == 1 or from_nothing) null else try ex.choose(r);
                 ex.begin();
@@ -6183,6 +6212,11 @@ pub fn Simulation(comptime M: type) type {
             };
             sim.session = &session;
             sim.listen();
+            // The session's log, which it is replayed through once it ended, and the recorder the
+            // core had: the runtime tells both what the session tells it.
+            var logged: Logged = .init(a, core.runtime.recorder);
+            defer logged.deinit();
+            if (options.replay_log) core.runtime.recorder = logged.recorder();
             // What the runtime tells the session, the session tells the recorder the core had.
             session.outer = core.runtime.recorder;
             core.runtime.recorder = .{ .ptr = &session, .heard = Session.heard, .led = Session.led };
@@ -6234,8 +6268,80 @@ pub fn Simulation(comptime M: type) type {
             _ = host.start();
             session.ended.waitUncancelable(io);
             host.destroy();
+            if (options.replay_log and session.problem == null) {
+                if (try logged.replay(a, session.arena.allocator(), maker)) |problem| session.problem = problem;
+            }
             return Went.of(gpa, &session);
         }
+
+        const Log = message_log.MessageLog(M);
+
+        /// The message log of a session, in memory: what a session that kept every invariant is
+        /// replayed through (`Options.replay_log`). Its recorder writes each message the runtime
+        /// receives, and tells the recorder the core had.
+        const Logged = struct {
+            out: std.Io.Writer.Allocating,
+            log: Log,
+            outer: ?Rt.Recorder,
+
+            fn init(a: Allocator, outer: ?Rt.Recorder) Logged {
+                return .{ .out = .init(a), .log = undefined, .outer = outer };
+            }
+
+            fn deinit(l: *Logged) void {
+                l.out.deinit();
+            }
+
+            /// The recorder of the runtime. `l` stays where it is while the runtime records.
+            fn recorder(l: *Logged) Rt.Recorder {
+                l.log = .messagesOnly(&l.out.writer);
+                return .{ .ptr = l, .heard = heard, .led = led };
+            }
+
+            fn heard(ptr: *anyopaque, input: Rt.Input) void {
+                const l: *Logged = @ptrCast(@alignCast(ptr));
+                if (l.outer) |outer| outer.heard(outer.ptr, input);
+                const log = l.log.recorder();
+                log.heard(log.ptr, input);
+            }
+
+            fn led(ptr: *anyopaque, to: Rt.Led) void {
+                const l: *Logged = @ptrCast(@alignCast(ptr));
+                if (l.outer) |outer| outer.led(outer.ptr, to);
+                const log = l.log.recorder();
+                log.led(log.ptr, to);
+            }
+
+            /// Replays the log on a fresh core of `maker`, made with `a`, which runs no effect
+            /// and no source: the log holds how each effect ended and what each run posted. Null
+            /// where every check agrees; else the problem, in `out`: the first message whose
+            /// check differs, with its place and its line, or a line that reads as no message.
+            fn replay(l: *Logged, a: Allocator, out: Allocator, maker: anytype) Error!?[]const u8 {
+                if (l.log.failed) return error.OutOfMemory;
+                const text = l.out.written();
+                const core = try maker.make(a);
+                defer core.destroy();
+                core.runtime.recorder = null;
+                var reader: Log.Reader = .initMessages(a, text);
+                defer reader.deinit();
+                var again = reader.replaying(core.runtime) catch unreachable;
+                while (true) {
+                    const from = reader.at;
+                    const replayed = again.next() catch |e| {
+                        const end = std.mem.indexOfScalarPos(u8, text, from, '\n') orelse text.len;
+                        return try std.fmt.allocPrint(out, "replayed through its message log, message {d} reads " ++
+                            "as none ({t}): {s}", .{ reader.index + 1, e, text[from..end] });
+                    } orelse return null;
+                    const part = replayed.differs orelse continue;
+                    return try std.fmt.allocPrint(out, "replayed through its message log on a fresh core, " ++
+                        "message {d} of the session led otherwise, in its {t}: {s}", .{
+                        replayed.index + 1,
+                        part,
+                        replayed.text,
+                    });
+                }
+            }
+        };
 
         /// The world of a session on a scheduler: each hook of `inner`, with a turn of the
         /// scheduler's before it and after.
@@ -6374,6 +6480,11 @@ pub fn Simulation(comptime M: type) type {
             sim.listen();
             var again: Replay = .{ .sim = &sim, .last_arena = .init(gpa) };
             defer again.last_arena.deinit();
+            // The messages of the history are recorded as a log, which the replay is replayed
+            // through once it kept every invariant, as the session was (`Options.replay_log`).
+            var logged: Logged = .init(gpa, core.runtime.recorder);
+            defer logged.deinit();
+            core.runtime.recorder = logged.recorder();
             var named: Named = .{ .seed = 0, .kind = .{ .replay_hosted = .{ .entries = history } } };
             named.enter();
             defer named.leave();
@@ -6384,7 +6495,11 @@ pub fn Simulation(comptime M: type) type {
                     else => |other| return other,
                 };
             }
-            return null;
+            core.runtime.recorder = logged.outer;
+            var arena: ArenaAllocator = .init(gpa);
+            defer arena.deinit();
+            const problem = try logged.replay(gpa, arena.allocator(), maker) orelse return null;
+            return try HostedViolation.of(gpa, again.seed, problem, history);
         }
 
         /// The replay of the history of a hosted session.
