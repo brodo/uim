@@ -63,9 +63,11 @@ const typed = @import("typed.zig");
 /// line, or a line is not one of a log of this machine.
 pub const ReadError = std.json.ParseError(std.json.Scanner) || error{NoFirstLine};
 
-/// Writes `x`, a value of the types of a machine, as the JSON of a log.
-pub fn writeValue(jw: *Stringify, x: anytype) Stringify.Error!void {
-    const T = @TypeOf(x);
+/// Writes `x`, a value of the types of a machine, as the JSON of a log: each
+/// value as a log holds it (`typed.logged`).
+pub fn writeValue(jw: *Stringify, value: anytype) Stringify.Error!void {
+    const T = @TypeOf(value);
+    const x = typed.logged(value);
     switch (@typeInfo(T)) {
         .void => {
             try jw.beginObject();

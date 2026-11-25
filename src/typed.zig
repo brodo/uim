@@ -99,13 +99,25 @@ pub fn eql(a: anytype, b: @TypeOf(a)) bool {
     }
 }
 
+/// `x` as a log holds it: `T.logged(x)` where its type `T`, a struct, a
+/// union or an enum, declares `pub fn logged(x: T) T`, and `x` itself
+/// otherwise. `logged` is a projection: what it gives, it gives again.
+pub fn logged(x: anytype) @TypeOf(x) {
+    const T = @TypeOf(x);
+    return switch (@typeInfo(T)) {
+        .@"struct", .@"union", .@"enum" => if (comptime std.meta.hasFn(T, "logged")) T.logged(x) else x,
+        else => x,
+    };
+}
+
 /// Hands `x`, a value of the types of a machine, all the way down to
 /// `hasher`, which has `update(bytes)`, as `std.hash.Wyhash` does: values
 /// that are the same all the way down, a float by its bits and every NaN as
 /// one, hand it the same bytes, and each length and each case is handed with
-/// them.
-pub fn hash(hasher: anytype, x: anytype) void {
-    const T = @TypeOf(x);
+/// them. Each value is handed as a log holds it (`logged`).
+pub fn hash(hasher: anytype, value: anytype) void {
+    const T = @TypeOf(value);
+    const x = logged(value);
     switch (@typeInfo(T)) {
         .void => {},
         .bool => hasher.update(&[_]u8{@intFromBool(x)}),
