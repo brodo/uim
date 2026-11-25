@@ -1321,3 +1321,177 @@ test "a machine that names no windows closes none, and an openAt opens a kind wh
         "app.actions.find: it opens Doc at a target, but the kind's start can take the window's slot before a view",
     );
 }
+
+/// A machine whose operation `op` asks with the dialog `ask`, with the views `more` and the
+/// effects `effects`.
+fn askingMachine(
+    comptime op: Operation,
+    comptime ask: View,
+    comptime more: []const View,
+    comptime effects: []const uim.def.Effect,
+) Machine {
+    return .{
+        .start = .to(.Home),
+        .state = State,
+        .views = &[_]View{
+            .{ .name = .Home, .kind = .main, .actions = &.{.{ .name = .go, .do = .to(.@"Op.Ask") }} },
+            ask,
+        } ++ more,
+        .operations = &.{op},
+        .effects = effects,
+        .errors = &.{.{ .name = .any, .do = .stay }},
+        .conditions = &.{.{ .name = .ok, .reads = &.{.state(.ok)} }},
+        .holds = conditions,
+    };
+}
+
+/// The dialog `Ask` with `actions`.
+fn askView(comptime actions: []const Action) View {
+    return .{ .name = .Ask, .kind = .dialog, .actions = actions };
+}
+
+const work: []const uim.def.Effect = &.{.{ .name = .Work }};
+const asks_op: Operation = .{
+    .name = .@"Op.Ask",
+    .then = .stay,
+    .cancellable = true,
+    .effects = &.{.Work},
+    .asks = &.{.Ask},
+};
+const ask_view: View = .{ .name = .Ask, .kind = .dialog, .actions = &.{
+    .{ .name = .yes, .do = .answer },
+    .{ .name = .no, .do = .cancel },
+} };
+
+test "an operation that asks names views, once each, is blocking or detached and cancellable" {
+    try expectFine(askingMachine(asks_op, ask_view, &.{}, work));
+    comptime var detached = asks_op;
+    detached.mode = .detached;
+    try expectFine(askingMachine(detached, ask_view, &.{}, work));
+    comptime var nowhere = asks_op;
+    nowhere.asks = &.{ .Ask, .Nowhere };
+    try expectProblem(
+        askingMachine(nowhere, ask_view, &.{}, work),
+        "operations.Op.Ask.asks.Nowhere: the machine has no such view",
+    );
+    comptime var twice = asks_op;
+    twice.asks = &.{ .Ask, .Ask };
+    try expectProblem(
+        askingMachine(twice, ask_view, &.{}, work),
+        "operations.Op.Ask.asks.Ask: the view is already listed",
+    );
+    comptime var concurrent = asks_op;
+    concurrent.mode = .concurrent;
+    try expectProblem(
+        askingMachine(concurrent, ask_view, &.{}, work),
+        "operations.Op.Ask.asks: a concurrent operation never navigates, so it asks nothing: a call that asks " ++
+            "is blocking or detached",
+    );
+    comptime var stuck = asks_op;
+    stuck.cancellable = false;
+    try expectProblem(
+        askingMachine(stuck, ask_view, &.{}, work),
+        "operations.Op.Ask.asks: a question can be cancelled, so an operation that asks is cancellable",
+    );
+}
+
+/// An operation that asks and lists the effect `effect`, called `name`, is refused; one that asks
+/// nothing may list it.
+fn expectEffectOfQuestion(comptime effect: uim.def.Name, comptime name: []const u8) !void {
+    comptime var op = asks_op;
+    op.effects = &.{effect};
+    try expectProblem(
+        askingMachine(op, ask_view, &.{}, &.{.{ .name = effect }}),
+        "operations.Op.Ask.effects." ++ name ++ ": an operation that asks lists no effect called \"" ++ name ++
+            "\": its question is called so in `step`",
+    );
+    comptime var quiet = op;
+    quiet.asks = &.{};
+    try expectFine(.{
+        .start = .to(.Home),
+        .state = State,
+        .views = &.{home(&.{.{ .name = .go, .do = .to(.@"Op.Ask") }})},
+        .operations = &.{quiet},
+        .effects = &.{.{ .name = effect }},
+    });
+}
+
+test "an operation that asks lists no effect called ask or asked; one that asks nothing may" {
+    try expectEffectOfQuestion(.ask, "ask");
+    try expectEffectOfQuestion(.asked, "asked");
+}
+
+test "a view an operation asks with is a dialog that answers and cancels, and is left by nothing else" {
+    try expectProblem(
+        askingMachine(asks_op, askView(&.{.{ .name = .no, .do = .cancel }}), &.{}, work),
+        "views.Ask: a view an operation asks with needs an action that answers",
+    );
+    try expectProblem(
+        askingMachine(asks_op, askView(&.{.{ .name = .yes, .do = .answer }}), &.{}, work),
+        "views.Ask: a view an operation asks with needs an action that cancels",
+    );
+    try expectProblem(
+        askingMachine(asks_op, .{ .name = .Ask, .kind = .dialog, .actions = &.{
+            .{ .name = .yes, .do = .answer },
+            .{ .name = .no, .do = .cancel },
+            .{ .name = .later, .do = .back },
+        } }, &.{}, work),
+        "views.Ask.actions.later: an action of a view an operation asks with answers, cancels, stays, quits or " ++
+            "closes the window: it is left by the end of its question alone",
+    );
+    // Its other actions stay, quit or close.
+    try expectFine(askingMachine(asks_op, .{ .name = .Ask, .kind = .dialog, .actions = &.{
+        .{ .name = .yes, .do = .answer },
+        .{ .name = .no, .do = .cancel },
+        .{ .name = .again, .do = .stay },
+        .{ .name = .quit, .do = .quit },
+    } }, &.{}, work));
+    try expectProblem(
+        askingMachine(asks_op, .{ .name = .Ask, .kind = .popover, .actions = ask_view.actions }, &.{}, work),
+        "views.Ask: a view an operation asks with is a dialog",
+    );
+    comptime var required = ask_view;
+    required.requires = .{ .holds = .ok, .otherwise = .back };
+    try expectProblem(
+        askingMachine(asks_op, required, &.{}, work),
+        "views.Ask: a view an operation asks with has no requires: it stays while its call asks",
+    );
+    comptime var global = ask_view;
+    global.global = true;
+    try expectProblem(
+        askingMachine(asks_op, global, &.{}, work),
+        "views.Ask: a view an operation asks with takes no global actions but the ones that quit and close",
+    );
+}
+
+test "no target opens a view an operation asks with, and .answer and .cancel are an action's of such a view" {
+    try expectProblem(
+        askingMachine(asks_op, ask_view, &.{.{ .name = .Opener, .kind = .dialog, .actions = &.{
+            .{ .name = .ask, .do = .to(.Ask) },
+            .{ .name = .leave, .do = .back },
+        } }}, work),
+        "views.Opener.actions.ask: it opens Ask, which an operation asks with: only its call opens it",
+    );
+    try expectProblem(
+        askingMachine(asks_op, ask_view, &.{.{ .name = .Lone, .kind = .dialog, .actions = &.{
+            .{ .name = .yes, .do = .answer },
+            .{ .name = .leave, .do = .back },
+        } }}, work),
+        "views.Lone.actions.yes: it answers or cancels a question, but no operation asks with the view",
+    );
+    comptime var elsewhere = asks_op;
+    elsewhere.errors = &.{.{ .name = .any, .do = .cancel }};
+    try expectProblem(
+        askingMachine(elsewhere, ask_view, &.{}, work),
+        "operations.Op.Ask.errors.any: .answer and .cancel are the do of an action of a view an operation asks with",
+    );
+}
+
+test "the params of a view an operation asks with are those step gives: no way supplies them" {
+    // `Ask` requires an `id`, which neither `Home` nor its action has: `step` gives it with `ask`.
+    comptime var with_id = ask_view;
+    with_id.params = Id;
+    const m = askingMachine(asks_op, with_id, &.{}, work);
+    try expectFine(m);
+    try std.testing.expectEqual(Id, @FieldType(uim.Compiled(m).AskOf(.@"Op.Ask"), "Ask"));
+}

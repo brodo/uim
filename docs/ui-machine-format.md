@@ -227,7 +227,8 @@ pub const SortOrder = enum {
   operations start with `Op.` and routes end in `.Route` or start with `Prompt.`.
 - **Effect names** are `PascalCase` segments joined by dots too, in a namespace of their own,
   such as `Note.Write`; by convention the first names what the effect acts on. No effect is
-  called `done` or `fail`, which `step` answers with.
+  called `done` or `fail`, which `step` answers with, and an operation that asks (section 5)
+  lists none called `ask` or `asked`, its question in `step`.
 - **Turn names** are `PascalCase` too, in a namespace of their own, such as `Library`: the
   thing the effects that take the turn touch.
 - **Kinds of windows** are `PascalCase`, in a namespace of their own, such as `Notebook`.
@@ -249,6 +250,9 @@ A **target** says where to go next. It can be any of these:
   `.reopenWith(.Kind)` and `.close`: Open a window, bring it to the front, go on in it, give the
   window the machine is in other params, of the context or of what a call found, and close it
   (section 3.5)
+- `.answer` and `.cancel`: Only as the `do` of an action of a view an operation asks with
+  (section 5, [ADR 0251](../../docs/adr/0251-a-call-asks-the-person-and-waits-for-the-answer.md)):
+  hand the call that asked the answer, or cancel it, and close the view
 
 `.back`, `.home`, `.stay`, `.replace` and a view act in the window the machine is in. What runs
 in no window, the start, the app's actions and tasks and what they lead to, goes on only to
@@ -302,6 +306,15 @@ always a main view. Showing a view changes the stack according to its kind:
 - `foldout` (rank 1), `popover` (rank 2), `menu` (rank 3): Transient views. Closes transient views
   on top whose rank is the same or higher, then opens on top. So a menu can open over a foldout,
   while a second foldout replaces the first
+
+**A view an operation asks with** (an operation's `asks`, section 5) is a dialog that only a
+question of a call of that operation opens: no target names it. It opens over the call's window,
+on top of whatever is shown, with the params `step` gave, and nothing opens over it while the
+call asks. It has an action whose `do` is `.answer` and one whose `do` is `.cancel`; its other
+actions stay, quit or close the window; it has no `requires` and takes no global actions but
+the ones that quit and close. So it is left only by an answer, a cancel, the end of its call or
+with its window
+([ADR 0251](../../docs/adr/0251-a-call-asks-the-person-and-waits-for-the-answer.md)).
 
 **A stack has a bound the machine declares**
 ([ADR 0240](../../docs/adr/0240-a-windows-stack-of-views-has-a-bound-the-machine-declares.md)):
@@ -741,6 +754,8 @@ last step.
 - `reads`: `true` means a call of it only reads its subject: it takes no turn of its subject
   (below). Only an operation with a subject reads one
 - `effects`: The names of the effects its `step` may ask for, each once
+- `asks`: The views a call of it may ask the person with, each once (below). Only a blocking or
+  a detached operation that is `cancellable` names any
 
 **The fields of an effect:**
 
@@ -854,6 +869,56 @@ An app core that does nothing with `stopping` ends its call at the first `Cancel
 after a command that wrote as if nothing closed. One that does asks for no read once stopping,
 and for what records what a command did, then ends.
 
+**A call may ask the person and wait for the answer**
+([ADR 0251](../../docs/adr/0251-a-call-asks-the-person-and-waits-for-the-answer.md)), such as a
+sync whose server wants a passphrase halfway through. The operation names the dialogs it may
+ask with in `asks` (section 3):
+
+```zig
+.{
+    .name = .@"Op.Sync",
+    .then = .back,
+    .cancellable = true,
+    .effects = &.{ .@"Notes.Upload", .@"Notes.Unlock" },
+    .asks = &.{.PassphraseDialog},
+},
+.{ .name = .PassphraseDialog, .kind = .dialog, .form = .Passphrase, .params = Prompt, .actions = &.{
+    .{ .name = .@"dialog.submit", .do = .answer, .valid_form = true },
+    .{ .name = .@"dialog.cancel", .do = .cancel },
+} },
+```
+
+- **`step` asks.** Where `step` is handed how an effect ended, it may answer with `ask`: one of
+  the views of `asks` with that view's params (`M.AskOf(op)`), as it answers with the next
+  effect. The effect before ended with "this is asked" as its result, in the app's own types.
+  The call is then at its step with no effect handed out, as one that waits for a turn is; its
+  entry in `running` says `asking` with the view, and `doing` is handed it (`call.asking`).
+- **The view opens over the call's window,** on top of whatever is shown, with the params `step`
+  gave, and stays on top while the call asks: no other blocking or detached call holds the slot
+  to end over it, and a concurrent call and a task never navigate.
+- **An answer goes on.** An action of the view whose `do` is `.answer` hands the call on: `step`
+  is handed `asked` (`M.Asked(op)`), whose `result` names the view and the action, with the
+  action's payload in its own type (`M.AnsweredOf(op)`, a case per view, each a case per action
+  that answers). An action with `valid_form` submits the view's form as any submit does, and the
+  form is still open while `step` reads it from the app core's store. `step` answers with the
+  next step: an effect that carries the answer, another question, `done` or an error. The view
+  closes after it.
+- **A cancel ends it.** An action whose `do` is `.cancel` cancels the call, as the driver's
+  `cancel(id)` does, and closes the view. No effect is in flight, so `step` is handed `asked`
+  with the error `Cancelled` at once, and may ask for one more effect that gives up what the
+  effect before left waiting, before it ends the call with `Cancelled`. The driver's
+  `cancel(id)`, the close of the window and a quit reach a call that asks as they reach one that
+  waits for a turn: `step` is handed `Cancelled`, `stopping` at a close or a quit, and the view
+  closes with it.
+- **A question that can't be asked fails the call with `Internal`:** one of a call of a task or
+  of no window, of a call that stops, one at the first step, one after an effect that ends its
+  call, one right after a question that was cancelled, and one in a window that shows no view
+  yet.
+- **A log has the lines it has.** A question is what `step` answered to a `resolve`, and an
+  answer is a `send`; a secret typed into the view is a `uim.Secret` (section 8). No executor
+  knows of a question: what one keeps alive between the effect that asked and the one that
+  carries the answer, by the id of the call, is its own.
+
 ### 5.1 Tasks
 
 ```zig
@@ -891,7 +956,9 @@ and for what records what a command did, then ends.
   Whatever became of a start, the run or the driver that sent it hears nothing more than the
   event: a runner reports a fact from outside, and what the core does with it is the machine's.
 - **Never navigates.** The outcome of each step goes to the app core's `step` only. The
-  operation's `then` and `errors` aren't used, and the top view is shown again.
+  operation's `then` and `errors` aren't used, and the top view is shown again. Nor does it ask:
+  `step` sees `call.task` and asks nothing, and a question of a task's call fails it with
+  `Internal` (section 5).
 - **Errors** are the app core's business. It can show them as a notice in the view model, for
   example, rather than as a dialog. The same holds for the outcome of a concurrent operation.
 
@@ -924,6 +991,11 @@ An operation's `mode` says what the machine does while its call runs, whatever s
   other can start. An action *could start* one if its `do` leads to one before a view is shown.
   Routes count with every case, and a concurrent operation counts with its `then`. Such actions
   are unavailable while the slot is taken, so a rejected action never leaves anything half done.
+- **A blocking call that asks blocks nothing but its slot.** While it asks (section 5), the
+  actions of the view it asks with are taken as beside a detached call, and it holds the slot as
+  a detached call does. When the question has ended it blocks again. It is the one blocking call
+  with actions taken; its entry in `running` says `asking`, so a shell draws no blocking call over
+  the view.
 - **Latest wins.** Starting a concurrent operation again replaces its call in flight, which
   takes no further step: the outcome of its effect in flight is not handed to `step`. Calls
   made by tasks aren't replaced.
@@ -1485,6 +1557,28 @@ such as `views.Home.actions.open: reaches Item without its required params: id`:
 - An operation's `keeps` is not a struct, or has a field without a default.
 - An effect is defined twice or called `done` or `fail`; an operation lists an effect the
   machine doesn't have, or one twice; no operation lists an effect.
+- Of the questions (section 5,
+  [ADR 0251](../../docs/adr/0251-a-call-asks-the-person-and-waits-for-the-answer.md)): an
+  operation's `asks` names a view the machine doesn't have, or one twice, such as
+  `operations.Op.Sync.asks.Passphrase: the machine has no such view`; an operation that asks is
+  concurrent (`operations.Op.Sync.asks: a concurrent operation never navigates, so it asks
+  nothing: a call that asks is blocking or detached`) or not `cancellable` (`a question can be
+  cancelled, so an operation that asks is cancellable`), or lists an effect called `ask` or
+  `asked` (`operations.Op.Sync.effects.ask: an operation that asks lists no effect called "ask":
+  its question is called so in \`step\``). A view an operation asks with is not a dialog, has a
+  `requires`, or takes the global actions (`views.PassphraseDialog: a view an operation asks
+  with takes no global actions but the ones that quit and close`); it has no action whose `do`
+  is `.answer`, or none whose `do` is `.cancel` (`a view an operation asks with needs an action
+  that cancels`); another action of it does more than stay, quit or close the window
+  (`views.PassphraseDialog.actions.later: an action of a view an operation asks with answers,
+  cancels, stays, quits or closes the window: it is left by the end of its question alone`). A
+  target opens it (`views.Home.actions.ask: it opens PassphraseDialog, which an operation asks
+  with: only its call opens it`): its params are those `step` gives with `ask` alone, which
+  `M.AskOf(op)` holds whole, so no way supplies them and none is checked for them. `.answer` or
+  `.cancel` is the `do` of an action of a view no operation asks with (`views.Lone.actions.yes:
+  it answers or cancels a question, but no operation asks with the view`), or stands anywhere
+  else, such as `operations.Op.Sync.errors.any: .answer and .cancel are the do of an action of
+  a view an operation asks with`.
 - A turn is named twice in `turns`, or an effect takes a turn `turns` doesn't name, such as
   `effects.Save.turn: the machine names no turn Library in \`turns\``.
 - `then` is used on an action whose `do` isn't an operation.
@@ -1587,7 +1681,8 @@ every way what the tables don't say:
 
 - **Actions.** Every action the top view accepts is taken, but the app's, which act in no
   window. While a detached call holds the slot of the window, the actions that could start a
-  blocking or detached operation are not (section 5.2); while a blocking call holds it, none is.
+  blocking or detached operation are not (section 5.2); while a blocking call holds it, none is,
+  but while it asks (below).
 - **Conditions.** A condition holds or doesn't: every case of a route and its `otherwise` are
   taken, and the `requires` of the top view fails.
 - **Operations.** An operation fails where it is reached, with each of its error routes and
@@ -1597,6 +1692,11 @@ every way what the tables don't say:
 - **The call in the slot ends,** from every stack reached while it holds the slot: a blocking
   one with its `then`, an action's in place of its own, or with an error route; a detached one
   leaving the stack as it is, or with an error route.
+- **Questions.** The call in the slot asks with each view its operation names in `asks`, over
+  the stack, from every stack reached while it holds the slot with a view open. While that view
+  is on top, its actions are taken as beside a detached call, a blocking one's too, and the call
+  doesn't end; an answer or a cancel closes the view, the call holding the slot still. So a view
+  asked with counts over every stack its operation's call can be in flight under.
 - **Windows.** The target of each `.openAt` of the kind, wherever it stands in the machine, is
   followed from every stack whose slot is free. A `.reopen` and a `.reopenWith` begin at the
   `start` of the kind they name, or leave the window as it is, where another window has the
@@ -1649,10 +1749,14 @@ These are the events the runtime produces, in the reference runtime's names:
   where it shows what belongs to no window. `running` lists every call in flight with its
   window, none for one made in no window, its `mode`, `cancellable`, `cancelling`, its subject, the effect it waits for (none while it waits
   for a call of its subject, or for the turn of the effect of its step), the data of that
-  effect's latest progress report and `doing`, what it is doing in the app's words (empty for an
-  app core without the `doing` hook). The entry of a window whose mode is `blocking`, if there is
-  one, is the call the window waits for (`blocking(window)`); then its `actions` hold at most the
-  action that quits, the one that closes and the app's. A `closing` window offers no action,
+  effect's latest progress report, `asking`, the view it asks the person with while it asks
+  (section 5; it then waits for no effect), and `doing`, what it is doing in the app's words
+  (empty for an app core without the `doing` hook). The entry of a window whose mode is
+  `blocking` and that asks nothing, if there is one, is the call the window waits for
+  (`blocking(window)`); then its `actions` hold at most the action that quits, the one that
+  closes and the app's. While a blocking call asks, the window waits for the person: its
+  `actions` are those of the view asked with, as beside a detached call, and a shell draws no
+  blocking call over the view. A `closing` window offers no action,
   and none of its calls is `cancellable`: a cancel of one is refused as `not_cancellable`.
   `quitting` says that a quit waits for the calls of `running` to end, and for a replaced one
   whose effect is in flight (below): no window offers an action or withholds one, no entry is
@@ -1752,7 +1856,8 @@ of a notification an interval posts (section 7.3).
 - `cancel(request_id)` marks a cancellable call as cancelling and shows the top view again;
   the host then tells the executor of its effect in flight, whatever step it is at. A call
   whose step waits for the turn of its effect is not marked: its step ends with `Cancelled`,
-  which `step` is handed, as from an executor (section 5).
+  which `step` is handed, as from an executor (section 5). Nor is a call that asks: its
+  question ends with `Cancelled`, which `step` is handed, and the view it asked with closes.
 - `slice(window, list, offset, limit, revision)` returns the items of a range of a long list in
   the view model of the open view of the window nearest the top that declares it (section 3.4),
   or nothing if it is stale. A list no open view declares, or
@@ -1774,7 +1879,8 @@ With no call in flight, `quit` finishes the session at once. With some, the runt
 quitting, and the event is a `Shown` with `quitting`. Every call stops (section 5,
 [ADR 0237](../../docs/adr/0237-a-call-of-a-window-that-closes-hears-how-its-effect-ended.md)):
 one that waits for its subject ends at once, `applyError` handed `Cancelled`; one whose step waits
-for the turn of its effect has that step handed `Cancelled`; each takes its steps with
+for the turn of its effect has that step handed `Cancelled`, and one that asks its question,
+the view it asked with closing; each takes its steps with
 `stopping`, every effect it asks for told to stop, and ends where `step` says so, following
 neither its `then` nor an error route; one a newer one replaced is waited for until its effect
 ends; and no marked task starts again. Each that ends while others run shows the views again,
@@ -1840,8 +1946,11 @@ Calls and steps:
 - `step(op, call, last)` orders the steps of a call. `last` is null for the first step; after
   that it is the effect that ended, with its result or its error, `Cancelled` among them, as a
   case of `Last(op)`. The hook folds that into the model and answers with `Next(op)`: the request
-  of the next effect, `done`, or an error that fails the operation. A call ends once, with the
-  outcome of its last step. A call that a newer one replaced, which `apply_error` hears of as
+  of the next effect, `done`, or an error that fails the operation. For an operation that asks,
+  `Next(op)` has `ask` too, a question (`AskOf(op)`), and `Last(op)` has `asked`, how it ended
+  (`Asked(op)`): its answer, by view and action with the action's payload (`AnsweredOf(op)`),
+  or `Cancelled` (section 5). A question that can't be asked fails the call with `Internal`.
+  A call ends once, with the outcome of its last step. A call that a newer one replaced, which `apply_error` hears of as
   `Superseded`, takes no further step. `call.stopping` says the call stops, its window closing
   or the app quitting (section 5): what it asks for is told to stop, and where it ends, no route
   of it is followed.
@@ -1857,7 +1966,8 @@ Calls and steps:
   its type is the machine's `subject` (section 1). An executor acts on the subject and never on
   whatever is current when the effect reaches it.
 - `running` is the list of the calls in flight, each with its id, operation, task, mode,
-  subject, the effect it waits for and that effect's latest progress data. The runtime keeps the
+  subject, the effect it waits for and that effect's latest progress data, and the view it asks
+  with while it asks (`asking`). The runtime keeps the
   calls, each with what it kept, which is no field of `running`; `state`, `view_model` and
   `project` are handed `running`, so the app core keeps no table of its own. It is data: it holds no words.
   An entry reads what its call was made with, for the operation the app core names: `call(op)`
@@ -1873,7 +1983,8 @@ Calls and steps:
   has the list from the runtime, `running(a)`, valid until the next message
   ([ADR 0203](../../docs/adr/index.md#0203)).
 - `doing(op, call)` says what a call in flight is doing, in the app's words, such as
-  "Uploading…": `call.step` is its step, `call.effect` its effect. The runtime asks it once for
+  "Uploading…": `call.step` is its step, `call.effect` its effect, and `call.asking` the view it
+  asks the person with while it asks, when it has no step. The runtime asks it once for
   each call when it builds a `Shown` event, and the call's entry in the event carries the text
   as `doing`. The hook is optional: without it the text is empty.
 - `why_not(condition, reason, action)` says why an action of the top view is withheld, in the

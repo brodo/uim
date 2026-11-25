@@ -373,6 +373,34 @@ test "an entry of running carries a copy of its progress, which the typed functi
     try expect(h.t_progress_Fs_Run(null) == null);
 }
 
+test "an entry of running says the view a call asks with, and t_blocking passes over a call that asks" {
+    var stack: [2]Rt.OpenView = undefined;
+    const windows = [_]Rt.OpenWindow{windowWith(&stack, "a")};
+    var shown = shownOf(&windows);
+    var asks = entry(1, .@"Op.Run", null, null);
+    asks.mode = .blocking;
+    asks.asking = .Err;
+    var waits = entry(2, .@"Op.Pick", .@"Fs.Pick", null);
+    waits.mode = .blocking;
+    shown.running = &.{ asks, waits };
+    const event = try abi.writeEvent(g, std.testing.allocator, .{ .shown = &shown }, sent_first);
+    defer abi.releaseEvent(event);
+    const c: *const h.t_event = @ptrCast(event);
+    const running: [*]const h.t_running = c.shown.*.running;
+    // The call that asks, with the view it asks with, and no effect.
+    try expectEqual(1, running[0].has_asking);
+    try expectEqual(@as(c_uint, h.T_VIEW_Err), running[0].asking);
+    try expectEqual(0, running[0].has_effect);
+    try expectEqual(.{ 0, 0 }, .{ running[1].has_asking, running[1].asking });
+    // The window waits for the person while a blocking call asks: t_blocking finds the other.
+    try expectEqual(&running[1], h.t_blocking(c, main));
+    shown.running = &.{asks};
+    const only = try abi.writeEvent(g, std.testing.allocator, .{ .shown = &shown }, sent_first);
+    defer abi.releaseEvent(only);
+    try expect(h.t_blocking(@ptrCast(only), main) == null);
+    try expect(only.shown.?.blocking(main) == null);
+}
+
 test "the typed functions read the progress of an entry by its type, whichever effect reports it" {
     var stack: [2]Rt.OpenView = undefined;
     const windows = [_]Rt.OpenWindow{windowWith(&stack, "a")};

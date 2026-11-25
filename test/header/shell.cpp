@@ -72,6 +72,8 @@ static void on_event(void *ctx, const t_event *event) {
             if (gauge && gauge->has_phase) (void)gauge->phase[0];
             if (gauge) (void)gauge->done;
             if (speed) (void)t_Speed_text(*speed);
+            /* A call that asks the person: the view it asks with, named for a log. */
+            if (event->shown->running[i].has_asking) (void)t_view_name(event->shown->running[i].asking);
         }
     }
     /* The progress of the blocking request by its type, whichever effect reports it: NULL for another type. */

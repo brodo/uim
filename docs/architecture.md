@@ -698,7 +698,10 @@ The machine's **points** are what a session counts and an exploration seeks
   (`window_reopened`), and a close was reached while calls of the window ran, and waited for them
   (`closing`): a kind has the first where a target opens a window of it, the second and the last
   where a target closes a window and, for `closing`, effects are asked for, and the third where a
-  `.reopen` or a `.reopenWith` names it; a machine that names no windows has none of them. A
+  `.reopen` or a `.reopenWith` names it; a machine that names no windows has none of them. Per
+  view an operation names in its `asks`, a call of it asked with the view (`question`), the
+  question was answered (`answered`) and cancelled (`question_cancelled`), whichever way
+  (ADR 0251). A
   view, an action and a reason are points of the view, whichever window shows it; an app action sent to no window is no point. A
   task that runs once more was started while a
   call of it ran (`while_running`), and ran once more (`once_more`); a task refused while it
@@ -1091,7 +1094,10 @@ The invariants live in two places:
     the action that closes and the app's; an action no call of its window keeps out, nor the
     app's slot for one of the app's, whose condition holds and whose form is valid, is offered,
     whatever another window runs; a blocking call keeps out every action of its window but the
-    one that quits, the one that closes and the app's; and a closing window takes none, and has
+    one that quits, the one that closes and the app's, and while it asks only what a detached
+    call keeps out; a call that asks shows the view it asks with on top and waits for no effect,
+    and a view an operation asks with is open only on top, while a call of its window asks with
+    it (ADR 0251); and a closing window takes none, and has
     a call of its own to wait for, but while a quit waits, which leaves it open once its last
     call ended. No two windows of a kind have equal params, and no call outlives its window
 - The project's own
@@ -1562,10 +1568,11 @@ typedef struct app_shown {
     size_t app_actions_len;
     const app_error_info *error;   // the app's error that no window shows, or NULL
     const app_running *running;    // {id, window, op, has_task, task, has_effect, effect, mode,
-                                   // cancellable, cancelling, doing, has_progress, progress} each, a
-                                   // call in flight, the window it was made in (0 for none), the
-                                   // effect it waits for and its latest progress; app_blocking finds
-                                   // the one a window, or the app, waits for
+                                   // cancellable, cancelling, doing, has_progress, progress,
+                                   // has_asking, asking} each, a call in flight, the window it was
+                                   // made in (0 for none), the effect it waits for, its latest
+                                   // progress and the view it asks the person with; app_blocking
+                                   // finds the one a window, or the app, waits for
     size_t running_len;
     uint8_t quitting;              // 1 while a quit waits for the calls of `running` to end: draw
                                    // it as a blocking call, with nothing to cancel (§2)
@@ -1863,7 +1870,11 @@ static inline const char *app_SortOrder_text(app_SortOrder value);  /* NULL for 
   `app_blocking(event, window)` finds
   the entry of a shown event's `running` that the window waits for, or `NULL`. An entry's `doing` is what the app
   core's `doing` hook says of the call and its step, a text that is empty without the hook and
-  never `NULL`, and its `effect` is the effect it waits for, if `has_effect`. Its `progress` is
+  never `NULL`, and its `effect` is the effect it waits for, if `has_effect`. Its `asking` is
+  the view it asks the person with, open over its window, if `has_asking`: such a call waits for
+  no effect, the window waits for the person, and `app_blocking` passes over a blocking call
+  that asks, so a shell draws no blocking call over the view
+  ([ADR 0251](../../docs/adr/0251-a-call-asks-the-person-and-waits-for-the-answer.md)). Its `progress` is
   the data of the latest progress report of that effect, written into the event, if
   `has_progress`: 0 for a call that reported nothing and for an effect without a progress type.
   `app_progress_<Effect>(running)`, one per effect with a progress type that passes something
@@ -2132,6 +2143,21 @@ It says what the machine does while its call runs, whatever steps the call takes
   says what is left to do, such as recording what one that wrote did
   ([format](ui-machine-format.md), section 5;
   [ADR 0237](../../docs/adr/0237-a-call-of-a-window-that-closes-hears-how-its-effect-ended.md)).
+- **Calls that ask the person.** A blocking or detached operation names the dialogs it may ask
+  with in `asks`. Where `step` is handed how an effect ended, it may answer `ask` with one of
+  them and its params: the runtime opens the dialog over the call's window, on top of whatever
+  is shown, and the call waits at its step with no effect handed out, as one that waits for a
+  turn does; its entry of `running` says `asking`, and `doing` is handed it. A blocking call
+  that asks lets the dialog's actions through and holds the slot as a detached call does. The
+  dialog's `.answer` hands `step` the answer, by view and action with the action's payload, and
+  its form while it is open; its `.cancel`, the driver's `cancel`, the close of the window and a
+  quit hand it `Cancelled`, after which it may ask for one more effect. The dialog closes after
+  `step` answered. A question of a task's call, of a call of no window or that stops, at the
+  first step, after an effect that ends its call, right after a cancelled question, or in a
+  window with no view yet fails the call with `Internal`. No executor and no log line knows of a
+  question: it is what `step` answered to a `resolve`, and the answer is a `send`
+  ([format](ui-machine-format.md), section 5;
+  [ADR 0251](../../docs/adr/0251-a-call-asks-the-person-and-waits-for-the-answer.md)).
 - **Late outcomes.** The runtime hands every outcome of an effect in flight to `step`. Whether an
   outcome still matters (its subject is no longer current, or newer facts arrived first) is the
   app core's decision, in `step`.
@@ -2184,7 +2210,10 @@ It says what the machine does while its call runs, whatever steps the call takes
   compile time, with its types, and a typed executor for one effect with the effect's: the app
   core builds a request of the operation's type, `step` is handed `M.Last(op)`, a union of the
   effects the operation lists, each with its result or its error, and answers with `M.Next(op)`,
-  the request of one of them, `done` or `fail`. The app core switches over `last` without a
+  the request of one of them, `done` or `fail`. For an operation that asks, `M.Next(op)` has
+  `ask`, one of its views with that view's params (`M.AskOf(op)`), and `M.Last(op)` has `asked`,
+  the answer, a case per view and per action that answers holding the action's payload
+  (`M.AnsweredOf(op)`), or `Cancelled` (ADR 0251). The app core switches over `last` without a
   default. The wrong shape, and the request or the result of another effect, don't compile
   ([ADR 0039](../../docs/adr/index.md#0039),
   [ADR 0060](../../docs/adr/index.md#0060)).

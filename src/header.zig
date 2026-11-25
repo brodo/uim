@@ -410,13 +410,15 @@ fn typedFunctions(comptime M: type, h: Header) Writer.Error!void {
         \\}
         \\
         \\/* The blocking request the window `window` waits for, or the app for 0: the
-        \\ * entry of a shown event's `running` of that window whose mode is blocking,
-        \\ * or NULL for none and for another event. */
+        \\ * entry of a shown event's `running` of that window whose mode is blocking
+        \\ * and that asks nothing, or NULL for none and for another event. While a
+        \\ * call asks, the window waits for the person. */
         \\static inline const $p_running *$p_blocking(const $p_event *event, $p_window_id window) {
         \\    if (!event || !event->shown) return NULL;
         \\    for (size_t i = 0; i < event->shown->running_len; i++) {
         \\        const $p_running *running = &event->shown->running[i];
-        \\        if (running->mode == $P_MODE_BLOCKING && running->window == window) return running;
+        \\        if (running->mode == $P_MODE_BLOCKING && !running->has_asking && running->window == window)
+        \\            return running;
         \\    }
         \\    return NULL;
         \\}
@@ -1171,6 +1173,10 @@ const fixed_types =
     \\    /* if `has_progress`: the latest report; $p_progress_<Effect> reads it by its effect,
     \\     * $p_progress_as_<Type> by its type */
     \\    const void *progress;
+    \\    /* whether it asks the person: a call that asks waits for no effect, and a
+    \\     * shell draws none that blocks over the view it asks with */
+    \\    uint8_t has_asking;
+    \\    $p_view_id asking; /* if `has_asking`: the view it asks with, open over its window */
     \\} $p_running;
     \\
     \\/* The form of the top view: whether it is valid, its fields ($p_form_<Form>

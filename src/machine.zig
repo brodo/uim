@@ -107,6 +107,17 @@ pub const Action = struct {
     valid_form: bool = false,
     /// The case of `Payload` it takes: a value of its tag, 0 for none.
     payload: Index = 0,
+    /// It ends the question of the call that asks with its view (`def.Target.answer` and
+    /// `def.Target.cancel`): its `do` is `.stay`, which it never reaches.
+    question: ?QuestionEnd = null,
+};
+
+/// How an action of a view a call asks with ends the question.
+pub const QuestionEnd = enum {
+    /// The view closes and `step` is handed the answer.
+    answer,
+    /// The view closes and the call is cancelled.
+    cancel,
 };
 
 pub const Route = struct {
@@ -128,6 +139,8 @@ pub const Operation = struct {
     subject: bool = false,
     /// It only reads its subject, and takes no turn of it.
     reads: bool = false,
+    /// The views a call of it may ask with: values of the `View` enum.
+    asks: []const Index = &.{},
 };
 
 pub const Effect = struct {

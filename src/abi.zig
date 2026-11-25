@@ -271,9 +271,12 @@ pub const Shown = extern struct {
         return null;
     }
 
-    /// The blocking call the window `id` waits for, or the app for 0, if any.
+    /// The blocking call the window `id` waits for, or the app for 0, if any:
+    /// one that asks nothing. While it asks, the window waits for the person.
     pub fn blocking(shown: *const Shown, id: u64) ?*const Running {
-        for (shown.running[0..shown.running_len]) |*r| if (r.mode == .blocking and r.window == id) return r;
+        for (shown.running[0..shown.running_len]) |*r| {
+            if (r.mode == .blocking and r.has_asking == 0 and r.window == id) return r;
+        }
         return null;
     }
 };
@@ -366,6 +369,11 @@ pub const Running = extern struct {
     /// what `progress` points to.
     has_progress: u8,
     progress: Shaped,
+    /// Whether it asks the person (`asks`): `asking` is the id of the view it
+    /// asks with, open over its window. A call that asks waits for no effect,
+    /// and a shell draws none that blocks over the view.
+    has_asking: u8,
+    asking: u32,
 };
 
 /// The functions that send a message. `fail` sends a `resolve`.
@@ -508,6 +516,8 @@ pub fn writeEvent(
                     .task = if (r.task) |task| @backingInt(task) else 0,
                     .has_effect = @intFromBool(r.effect != null),
                     .effect = if (r.effect) |effect| @backingInt(effect) else 0,
+                    .has_asking = @intFromBool(r.asking != null),
+                    .asking = if (r.asking) |view| @backingInt(view) else 0,
                     .mode = switch (r.mode) {
                         .blocking => .blocking,
                         .detached => .detached,

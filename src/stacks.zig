@@ -20,7 +20,7 @@
 //! - Every action the top view accepts is taken, but the app's, which act in
 //!   no window, and, while a detached call holds the slot, those that could
 //!   start a blocking or detached operation. While a blocking call holds it,
-//!   none is.
+//!   none is, but while it asks (below).
 //! - A condition holds or doesn't: every case of a route and its `otherwise`
 //!   are taken, and the `requires` of the top view fails.
 //! - An operation fails where it is reached, `prepare` refusing it, with each
@@ -32,6 +32,11 @@
 //!   blocking one with `then`, the action's in place of its own, or with an
 //!   error route; a detached one leaving the stack as it is, or with an error
 //!   route.
+//! - The call that holds the slot asks with each view its operation names in
+//!   `asks` (ADR 0251), over the stack, from every state it holds it in with
+//!   a view open. While that view is on top, its actions are taken as beside
+//!   a detached call, a blocking one's too; the call doesn't end; and an
+//!   answer or a cancel closes the view, the call holding the slot still.
 //! - The target of each `.openAt` of the kind, wherever it stands in the
 //!   machine, is followed from every state whose slot is free.
 //! - A `.reopen` and a `.reopenWith` begin at the `start` of the kind they
@@ -270,6 +275,12 @@ pub fn Listing(comptime max_depth: usize, comptime sizes: Sizes) type {
             return e.waiting and of.mode != .concurrent and writes(of);
         }
 
+        /// Does a call of the operation `op` ask with the view `v`?
+        fn asksWith(e: *const Self, op: u16, v: u16) bool {
+            for (e.t.operations[op].asks) |a| if (a == v) return true;
+            return false;
+        }
+
         fn opensAt(e: *const Self, kind: u16) bool {
             for (e.open_ats[0..e.open_at_count]) |o| if (o.kind == kind) return true;
             return false;
@@ -400,19 +411,31 @@ pub fn Listing(comptime max_depth: usize, comptime sizes: Sizes) type {
             if (at.len == 0 and slot.op == none and resumes == 0)
                 return e.go(at, t.windows[at.kind].start, none, none);
 
-            const blocked = slot.op != none and t.operations[slot.op].mode == .blocking;
+            // The call in the slot asks with the view on top: its actions are taken though it
+            // blocks, and it ends only once the view closes. Where it asks with none, it may ask
+            // with each of its views, over whatever is shown.
+            const asking = slot.op != none and at.len != 0 and e.asksWith(slot.op, e.stack[at.len - 1]);
+            if (slot.op != none and !asking and at.len != 0) for (t.operations[slot.op].asks) |v| e.show(at, v);
+            const blocked = slot.op != none and t.operations[slot.op].mode == .blocking and !asking;
             if (at.len != 0 and !blocked) {
                 const top = &t.views[e.stack[at.len - 1]];
                 // Between two messages, an action of the top view is sent.
                 if (resumes == 0) for (top.accepts) |info| {
                     if (info.app or (slot.op != none and info.exclusive)) continue;
+                    // An answer or a cancel closes the view the call asked with, which goes on.
+                    if (info.def.question != null) {
+                        if (asking) e.arrive(at, e.stack[0 .. at.len - 1], null);
+                        continue;
+                    }
                     e.go(at, info.def.do, e.thenOf(info.def.then), none);
                 };
                 if (top.requires) |otherwise| e.go(at, otherwise, none, none);
             }
             var free = at;
             free.slot = .{};
-            if (slot.op != none) {
+            if (asking) {
+                // It ends after its view closed, by an answer, a cancel, or with its window.
+            } else if (slot.op != none) {
                 // The call in the slot ends: inside a message, only one that waited for its turn.
                 if (resumes != 0) {
                     if (e.waits(slot.op)) e.ended(free, slot);

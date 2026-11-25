@@ -2004,7 +2004,9 @@ test "the event structs are laid out as C lays them out" {
     try expectEqual(doing + word, @offsetOf(abi.Running, "has_progress"));
     const progress = std.mem.alignForward(usize, doing + word + 1, word);
     try expectEqual(progress, @offsetOf(abi.Running, "progress"));
-    try expectEqual(std.mem.alignForward(usize, progress + word, 8), @sizeOf(abi.Running));
+    try expectEqual(progress + word, @offsetOf(abi.Running, "has_asking"));
+    try expectEqual(progress + word + 4, @offsetOf(abi.Running, "asking"));
+    try expectEqual(std.mem.alignForward(usize, progress + word + 8, 8), @sizeOf(abi.Running));
 
     try expectEqual(.{ word, 2 * word }, .{ @offsetOf(abi.ErrorInfo, "cause"), @sizeOf(abi.ErrorInfo) });
     try expectEqual(.{ word, 2 * word }, .{ @offsetOf(abi.Rejected, "detail"), @sizeOf(abi.Rejected) });

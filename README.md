@@ -16,7 +16,9 @@ The API of each part is described at the top of its file and on its declarations
 - `src/compile.zig`: `Compiled(machine)`, the enums, unions and tables the rest runs a machine
   on, the type of each case (`M.RequestOf(effect)`, `M.OpRequestOf(op)`, `M.ViewModelOf(view)`,
   …), the types of a step of an operation, built from the effects it lists (`M.Last(op)`,
-  `M.Next(op)`, `M.effectOf(op, e)`, `M.requestOf(op, step)`, …), what a call of it keeps between its steps
+  `M.Next(op)`, `M.effectOf(op, e)`, `M.requestOf(op, step)`, …), the question of an operation
+  that asks and its answer, typed per view and action (`M.AskOf(op)`, `M.Asked(op)`,
+  `M.AnsweredOf(op)`), what a call of it keeps between its steps
   (`M.KeptOf(op)`), the actions that can reach an operation, each with its payload
   (`M.ActionOf(op)`), the one payload type of an action (`M.PayloadOf(action)`), the form of a
   view (`M.formOf(view)`), the fields of a form as an enum (`M.FieldOf(form)`) and the label of
@@ -47,7 +49,9 @@ The API of each part is described at the top of its file and on its declarations
   orders, one effect at a time, each with what it keeps between its steps, each effect with its
   number in the call, which a result, a failure and a progress report name, refusing one of a
   step the call has left as `stale`, and failing with `Internal` a call that asks for an effect
-  after one that ends its call (`ends_call`), the calls of one
+  after one that ends its call (`ends_call`), a call that asks the person with a dialog its
+  operation names (`asks`) and waits, with no effect handed out, for the dialog's answer, typed
+  per view and action, or its cancel (`.answer`, `.cancel`, ADR 0251), the calls of one
   subject one after the other, the effects of one turn one at a time, in the order their steps
   asked for them (`turns`, `Effect.turn`), the runs of the sources, turned on and off after
   each message by their condition and the requests the app core gives (`takeSources`), whose
@@ -81,7 +85,8 @@ The API of each part is described at the top of its file and on its declarations
   time: a kind it posts that carries a `uim.Instant` carries the time of the clock of the
   host's `Io` as it posts
 - `src/abi.zig`: `Abi(Project)` and `exportAll`, the C ABI of a core, whose shown event holds
-  every window (`Window`) with the app's actions and error, whose messages name the window they
+  every window (`Window`) with the app's actions and error, and every call in flight
+  (`Running`), with the view it asks the person with while it asks, whose messages name the window they
   are for by its id, 0 for the app, which records the
   session's message log when the shell asks and hands it each line as its message is done,
   and hands the shell the runs of the sources without a route, for which it posts by the
@@ -102,7 +107,8 @@ The API of each part is described at the top of its file and on its declarations
   any window and to the app, types a secret as it types a text and writes each value of what
   it sent as a log holds it, closes windows as the user does, holds its invariants per window,
   naming the window of a problem, and counts per kind of window one opened, closed and reopened
-  and a close that waited for calls as points. A world
+  and a close that waited for calls as points, and per view an operation asks with a question
+  asked, answered and cancelled. A world
   that behaves at random is told its seed when a session starts. The time is the world's: it
   says what a run of an interval posts whose kind carries a `uim.Instant`. It ends a run of a
   source that is not an interval by itself now and then, with an error a runner could end it

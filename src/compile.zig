@@ -383,9 +383,99 @@ pub fn Compiled(comptime d: def.Machine) type {
             return UnionOf(EffectOf(op), listed(op), listedTypes(op, RequestOf));
         }
 
-        /// The effect of `op` that ended, with its result or its error.
+        /// The effect of `op` that ended, with its result or its error; for an operation that
+        /// asks (`asks`), or the question it asked: `asked`, answered or cancelled
+        /// (`Asked(op)`).
         pub fn Last(comptime op: Operation) type {
-            return UnionOf(EffectOf(op), listed(op), listedTypes(op, Ended));
+            if (comptime !asks(op)) return UnionOf(EffectOf(op), listed(op), listedTypes(op, Ended));
+            const names = listed(op) ++ .{"asked"};
+            return UnionOf(EnumOf(names), names, listedTypes(op, Ended) ++ .{Asked(op)});
+        }
+
+        /// How a question of `op` ended: its answer, or the error `Cancelled`, where the
+        /// person cancelled it, the driver cancelled the call, or its window closed or the app
+        /// quit.
+        pub fn Asked(comptime op: Operation) type {
+            return union(enum) {
+                result: AnsweredOf(op),
+                failure: OpError,
+            };
+        }
+
+        /// The answer to a question of `op`, as `step` is handed it: a case per view `op`
+        /// asks with, which holds the answer in that view (`AnsweredIn(view)`). The view's
+        /// form, if it has one, is still open while `step` reads it.
+        pub fn AnsweredOf(comptime op: Operation) type {
+            const o = d.operations[@backingInt(op)];
+            var names: [o.asks.len][]const u8 = undefined;
+            var types: [o.asks.len]type = undefined;
+            for (o.asks, &names, &types) |v, *name, *T| {
+                name.* = @tagName(v);
+                T.* = AnsweredIn(@field(View, @tagName(v)));
+            }
+            const done_names = names;
+            const done_types = types;
+            return UnionOf(EnumOf(&done_names), &done_names, &done_types);
+        }
+
+        /// An answer in `view`: a case per action of it that answers (`.answer`), which holds
+        /// the action's payload (`PayloadOf(action)`, `void` for none).
+        pub fn AnsweredIn(comptime view: View) type {
+            const names = answering(view);
+            var types: [names.len]type = undefined;
+            for (names, &types) |name, *T| T.* = PayloadOf(@field(Action, name));
+            const done = types;
+            return UnionOf(EnumOf(names), names, &done);
+        }
+
+        /// The actions of `view` that answer a question, in their order.
+        fn answering(comptime view: View) []const []const u8 {
+            var names: []const []const u8 = &.{};
+            for (d.views[@backingInt(view)].actions) |a| {
+                if (a.do.where == .answer) names = names ++ .{@tagName(a.name)};
+            }
+            return names;
+        }
+
+        /// The answer of `action`, with `payload`, in `view`, a view `op` asks with, as
+        /// `AnsweredOf(op)`. The runtime takes an answer only from an action of the view that
+        /// answers, with the payload of the action's type.
+        pub fn answeredOf(comptime op: Operation, view: View, action: Action, payload: Payload) AnsweredOf(op) {
+            inline for (d.operations[@backingInt(op)].asks) |v| {
+                const asked = @field(View, @tagName(v));
+                if (view == asked) {
+                    inline for (comptime answering(asked)) |name| {
+                        const by = @field(Action, name);
+                        if (action == by) {
+                            const value = @field(payload, payload_names[payload_case[@backingInt(by)]]);
+                            const in = @unionInit(AnsweredIn(asked), name, value);
+                            return @unionInit(AnsweredOf(op), @tagName(v), in);
+                        }
+                    }
+                    std.debug.panic("{t} was answered by {t}, which answers no question in it", .{ view, action });
+                }
+            }
+            std.debug.panic("{t} was answered in {t}, which it doesn't ask with", .{ op, view });
+        }
+
+        /// Does a call of `op` ask the person?
+        pub fn asks(comptime op: Operation) bool {
+            return d.operations[@backingInt(op)].asks.len != 0;
+        }
+
+        /// A question of `op`: one of the views it asks with, with its params, which only
+        /// `step` gives: no target opens such a view.
+        pub fn AskOf(comptime op: Operation) type {
+            const o = d.operations[@backingInt(op)];
+            var names: [o.asks.len][]const u8 = undefined;
+            var types: [o.asks.len]type = undefined;
+            for (o.asks, &names, &types) |v, *name, *T| {
+                name.* = @tagName(v);
+                T.* = ViewParamsOf(@field(View, @tagName(v)));
+            }
+            const done_names = names;
+            const done_types = types;
+            return UnionOf(EnumOf(&done_names), &done_names, &done_types);
         }
 
         /// The progress of a step of `op`: the data of the effect it reports for.
@@ -395,11 +485,13 @@ pub fn Compiled(comptime d: def.Machine) type {
 
         /// What the app core's `step` answers for `op`: the request of one of
         /// the effects it lists, `done`, or `fail` with the error that fails
-        /// the operation.
+        /// the operation; for an operation that asks, also `ask`, a question
+        /// (`AskOf(op)`).
         pub fn Next(comptime op: Operation) type {
             const names = listed(op);
             const all = names ++ .{ "done", "fail" };
             const types = listedTypes(op, RequestOf) ++ .{ void, OpError };
+            if (comptime asks(op)) return UnionOf(EnumOf(all ++ .{"ask"}), all ++ .{"ask"}, types ++ .{AskOf(op)});
             return UnionOf(EnumOf(all), all, types);
         }
 
@@ -1970,6 +2062,7 @@ pub fn Compiled(comptime d: def.Machine) type {
                 .cancellable = o.cancellable,
                 .subject = o.subject,
                 .reads = o.reads,
+                .asks = indicesOf(namesOf(d.views), o.asks),
             };
             var tasks: [d.tasks.len]m.Task = undefined;
             for (&tasks, d.tasks) |*out, t| out.* = .{
@@ -2120,6 +2213,11 @@ pub fn Compiled(comptime d: def.Machine) type {
                     .then = if (a.then) |t| target(t, here) else null,
                     .valid_form = a.valid_form,
                     .payload = if (a.payload) |P| std.mem.indexOfScalar(type, payload_cases, P).? else 0,
+                    .question = switch (a.do.where) {
+                        .answer => .answer,
+                        .cancel => .cancel,
+                        else => null,
+                    },
                 };
             }
             const done = out;
@@ -2161,6 +2259,8 @@ pub fn Compiled(comptime d: def.Machine) type {
                 .stay => return .stay,
                 .quit => return .quit,
                 .close => return .close,
+                // The action holds it (`m.Action.question`); check.zig refuses it anywhere else.
+                .answer, .cancel => return .stay,
                 .open => return .{ .open = kindIndex(t.name.?, at) },
                 .open_each => return .{ .open_each = kindIndex(t.name.?, at) },
                 .reopen => return .{ .reopen = kindIndex(t.name.?, at) },

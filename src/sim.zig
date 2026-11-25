@@ -378,6 +378,16 @@ pub fn Simulation(comptime M: type) type {
             /// A close of a window of the kind was reached while calls of it ran, and waited for
             /// them. A machine where no target closes a window, or that asks for no effect, has none.
             closing: M.WindowKind,
+            /// A call of the operation asked the person with the view. There is one for each view
+            /// each operation names in its `asks`, and so for the next two.
+            question: Asking,
+            /// A question of a call of the operation was answered in the view.
+            answered: Asking,
+            /// A question of a call of the operation was cancelled, by the view's `.cancel`, the
+            /// driver's `cancel`, the close of its window or a quit.
+            question_cancelled: Asking,
+
+            pub const Asking = Rt.Way.Asking;
 
             /// The point as a Zig literal, the way a test lists it.
             pub fn format(p: Point, w: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -427,6 +437,10 @@ pub fn Simulation(comptime M: type) type {
                     .window_closed => |k| try w.print(".{{ .window_closed = .{f} }}", .{id(k)}),
                     .window_reopened => |k| try w.print(".{{ .window_reopened = .{f} }}", .{id(k)}),
                     .closing => |k| try w.print(".{{ .closing = .{f} }}", .{id(k)}),
+                    inline .question, .answered, .question_cancelled => |x, tag| try w.print(
+                        ".{{ .{t} = .{{ .op = .{f}, .view = .{f} }} }}",
+                        .{ tag, id(x.op), id(x.view) },
+                    ),
                 }
             }
 
@@ -464,8 +478,28 @@ pub fn Simulation(comptime M: type) type {
             window_closed: usize,
             window_reopened: usize,
             closing: usize,
+            question: usize,
+            answered: usize,
+            question_cancelled: usize,
             len: usize,
         };
+
+        /// Each view each operation asks with (`asks`), in the order of the operations and of
+        /// their `asks`: a question, an answer and a cancel each have a point per pair.
+        const questions: []const Point.Asking = blk: {
+            var out: []const Point.Asking = &.{};
+            for (tables.operations, 0..) |op, i| for (op.asks) |v| {
+                out = out ++ .{Point.Asking{ .op = @fromBackingInt(i), .view = @fromBackingInt(v) }};
+            };
+            break :blk out;
+        };
+
+        /// The place of a question of `op` with `view` among `questions`, null for a view `op`
+        /// doesn't ask with.
+        fn questionPlace(x: Point.Asking) ?usize {
+            for (questions, 0..) |q, i| if (q.op == x.op and q.view == x.view) return i;
+            return null;
+        }
 
         const turn_count = @typeInfo(M.Turn).@"enum".field_names.len;
 
@@ -771,6 +805,12 @@ pub fn Simulation(comptime M: type) type {
             at += window_targets.reopened.count;
             l.closing = at;
             at += window_targets.closing.count;
+            l.question = at;
+            at += questions.len;
+            l.answered = at;
+            at += questions.len;
+            l.question_cancelled = at;
+            at += questions.len;
             l.len = at;
             break :blk l;
         };
@@ -785,9 +825,10 @@ pub fn Simulation(comptime M: type) type {
         /// the tasks, the kinds of notification, a change from outside that
         /// notified nothing, each form valid, each source turned on and off,
         /// each of many runs on twice, each whose run ends by itself ended (`ends`), each task that runs once
-        /// more started while it ran and run once more, a step that waited for each turn, and per
+        /// more started while it ran and run once more, a step that waited for each turn, per
         /// kind a window opened, closed and reopened, and a close that waited, where a target
-        /// does it (`window_targets`).
+        /// does it (`window_targets`), and each view an operation asks with asked, answered and
+        /// cancelled (`questions`).
         pub const points: [layout.len]Point = blk: {
             @setEvalBranchQuota(1_000_000);
             var out: [layout.len]Point = undefined;
@@ -846,6 +887,11 @@ pub fn Simulation(comptime M: type) type {
                 if (wt.closed.at[i]) |k| out[layout.window_closed + k] = .{ .window_closed = kind };
                 if (wt.reopened.at[i]) |k| out[layout.window_reopened + k] = .{ .window_reopened = kind };
                 if (wt.closing.at[i]) |k| out[layout.closing + k] = .{ .closing = kind };
+            }
+            for (questions, 0..) |q, k| {
+                out[layout.question + k] = .{ .question = q };
+                out[layout.answered + k] = .{ .answered = q };
+                out[layout.question_cancelled + k] = .{ .question_cancelled = q };
             }
             break :blk out;
         };
@@ -1157,6 +1203,9 @@ pub fn Simulation(comptime M: type) type {
                 .window_reopened => |k| return layout.window_reopened +
                     (window_targets.reopened.at[@backingInt(k)] orelse return null),
                 .closing => |k| return layout.closing + (window_targets.closing.at[@backingInt(k)] orelse return null),
+                .question => |x| return layout.question + (questionPlace(x) orelse return null),
+                .answered => |x| return layout.answered + (questionPlace(x) orelse return null),
+                .question_cancelled => |x| return layout.question_cancelled + (questionPlace(x) orelse return null),
             }
         }
 
@@ -1201,6 +1250,9 @@ pub fn Simulation(comptime M: type) type {
                 .once_more => |t| .{ .once_more = t },
                 .quitting => .quitting,
                 .turn_waited => |t| .{ .turn_waited = t },
+                .question => |x| .{ .question = x },
+                .answered => |x| .{ .answered = x },
+                .question_cancelled => |x| .{ .question_cancelled = x },
             };
         }
 
@@ -3516,10 +3568,23 @@ pub fn Simulation(comptime M: type) type {
                     const do = info.def.do;
                     acts = acts or (do != .quit and do != .close and !info.app);
                     const to_main = do == .view and tables.views[do.view].kind == .main;
-                    leaves = leaves or do == .back or do == .home or to_main;
+                    // The view a call asks with is left by an answer or a cancel.
+                    leaves = leaves or do == .back or do == .home or to_main or info.def.question != null;
                 }
+                // A call that asks shows the view it asks with on top and waits for no effect; a
+                // view an operation asks with is open only while a call of its window asks with it.
+                var asked_with = false;
+                for (shown.running) |r| if (r.window == w.id) if (r.asking) |asked| {
+                    asked_with = asked_with or asked == view;
+                    if (asked != view) try problems.add("{t} asks with {t}, but {t} is on top", .{ r.op, asked, view });
+                    if (r.effect) |e| try problems.add("{t} asks with {t} and waits for {t}", .{ r.op, asked, e });
+                };
+                if (askedWith(view) and !asked_with) try problems.add("{t} is open, and no call asks with it", .{view});
+                for (w.stack[0 .. w.stack.len - 1]) |*under| if (askedWith(under.view))
+                    try problems.add("{t} is open under {t}: nothing opens over a question", .{ under.view, view });
                 if (!sim.rt.quitting() and !w.closing) {
                     try sim.offerHolds(shown, w, problems);
+                    // A blocking call that asks lets the actions of the view it asks with through.
                     if (shown.blocking(w.id)) |request| {
                         const waits = "actions are available while the machine waits for {t}";
                         if (acts) try problems.add(waits, .{request.op});
@@ -3634,12 +3699,17 @@ pub fn Simulation(comptime M: type) type {
             /// Does a call in flight keep the action `info` of the top view of the window `window`
             /// out? A call of the window keeps out the window's own and global actions, and one
             /// of the app's slot the app's: a blocking one all but the action that quits and the
-            /// one that closes, a detached one an action that could start another of either or
-            /// reopen the window.
+            /// one that closes, a detached one, and a blocking one that asks, an action that could
+            /// start another of either or reopen the window.
             fn keptOut(shown: *const Shown, window: u64, info: *const m.Accepted) bool {
                 const of: ?u64 = if (info.app) null else window;
                 for (shown.running) |r| {
                     if (r.window != of) continue;
+                    // A blocking call that asks keeps out what a detached one does.
+                    if (r.mode == .blocking and r.asking != null) {
+                        if (info.exclusive) return true;
+                        continue;
+                    }
                     switch (r.mode) {
                         .blocking => return info.def.do != .quit and info.def.do != .close,
                         .detached => if (info.exclusive) return true,
@@ -3651,6 +3721,12 @@ pub fn Simulation(comptime M: type) type {
 
             fn reasonName(reason: M.Reason) []const u8 {
                 return M.reason_names[M.reasonId(reason)];
+            }
+
+            /// Does an operation ask with `view` (`asks`)?
+            fn askedWith(view: M.View) bool {
+                for (tables.operations) |op| for (op.asks) |v| if (v == @backingInt(view)) return true;
+                return false;
             }
 
             /// The writers of one subject run one at a time, in the order

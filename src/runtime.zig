@@ -252,6 +252,8 @@ pub fn Runtime(comptime M: type) type {
         /// what the call keeps between its steps (`M.KeptOf(op)`), which only
         /// `step` writes, through `StepCall(op)`: null in `prepare` and
         /// `subject`, and in `applyError` for a call that was not prepared.
+        /// `asking` is the view the call asks the person with while it asks
+        /// (`asks`), which `doing` reads; then `step` and `effect` are null.
         /// A function that `step` and another hook of a call both use takes
         /// a `Call(op)`, and `step` hands it `call.read()`.
         pub fn Call(comptime op: M.Operation) type {
@@ -270,6 +272,7 @@ pub fn Runtime(comptime M: type) type {
                 step: ?M.StepOf(op),
                 effect: ?M.Effect,
                 kept: ?*const M.KeptOf(op),
+                asking: ?M.View = null,
             };
         }
 
@@ -306,6 +309,8 @@ pub fn Runtime(comptime M: type) type {
                 kept: *M.KeptOf(op),
                 keep: Allocator,
                 stopping: bool = false,
+                /// Null: a call is handed a step only once its question ended.
+                asking: ?M.View = null,
 
                 /// The call as the other hooks of a call get it: the same
                 /// values, with `kept` as a `*const` to the same value and
@@ -381,11 +386,30 @@ pub fn Runtime(comptime M: type) type {
             outcome: Outcome,
         };
 
-        /// What the `step` hook answered, on the runtime's unions.
+        /// What the `step` hook answered, on the runtime's unions: an effect, `done`, an
+        /// error, or a question, one of the views the operation asks with and its params.
         pub const Asked = union(enum) {
             effect: M.Request,
             done,
             fail: OpError,
+            ask: M.ViewParams,
+        };
+
+        /// What `step` is handed after its first step: how the effect it waited for ended,
+        /// or how the question it asked ended.
+        pub const Handed = union(enum) {
+            ended: Ending,
+            asked: Reply,
+        };
+
+        /// How a question ended, on the runtime's unions: `M.Asked(op)` of the call's
+        /// operation.
+        pub const Reply = union(enum) {
+            /// An action of the view that answers (`.answer`), with its payload.
+            answered: struct { view: M.View, action: M.Action, payload: M.Payload },
+            /// `Cancelled`: by the view's `.cancel`, the driver's `cancel`, the close of the
+            /// window or a quit.
+            cancelled: OpError,
         };
 
         /// A call in flight, as the reading hooks `state`, `viewModel` and
@@ -411,6 +435,10 @@ pub fn Runtime(comptime M: type) type {
             /// The data of the latest progress report of that effect: its case.
             /// Null for a call whose effect reported nothing.
             progress: ?M.Progress,
+            /// The view the call asks the person with, open over its window; null while it
+            /// asks nothing. A call that asks waits for no effect, and one that blocks lets
+            /// the actions of that view through.
+            asking: ?M.View = null,
             /// The runtime's record of the call, which `call` reads.
             made: *const Box,
 
@@ -462,6 +490,7 @@ pub fn Runtime(comptime M: type) type {
             subject: ?M.Subject,
             effect: ?M.Effect,
             progress: ?M.Progress,
+            asking: ?M.View = null,
             /// What the app core's `doing` hook says of the call, asked once
             /// when the event is built, and empty for an app core without one.
             doing: []const u8 = "",
@@ -699,9 +728,10 @@ pub fn Runtime(comptime M: type) type {
 
             /// The blocking call the window `id` waits for, or the app for
             /// null, if any: the entry of `running` of that window whose mode
-            /// is blocking.
+            /// is blocking and that asks nothing. While it asks, the window
+            /// waits for the person.
             pub fn blocking(shown: *const Shown, id: ?u64) ?*const Entry {
-                for (shown.running) |*r| if (r.mode == .blocking and r.window == id) return r;
+                for (shown.running) |*r| if (r.mode == .blocking and r.asking == null and r.window == id) return r;
                 return null;
             }
         };
@@ -765,9 +795,9 @@ pub fn Runtime(comptime M: type) type {
                 }
 
                 /// The blocking call the machine waits for, if any: the entry
-                /// of `running` whose mode is blocking.
+                /// of `running` whose mode is blocking and that asks nothing.
                 pub fn blocking(shown: *const One.Shown) ?*const Entry {
-                    for (shown.running) |*r| if (r.mode == .blocking) return r;
+                    for (shown.running) |*r| if (r.mode == .blocking and r.asking == null) return r;
                     return null;
                 }
             };
@@ -865,7 +895,7 @@ pub fn Runtime(comptime M: type) type {
                 reopens: *const fn (Allocator, *const anyopaque, *const Box) M.Window,
                 prepare: *const fn (Allocator, *const anyopaque, *const OpCall) Made,
                 subject: *const fn (Allocator, *const anyopaque, *const OpCall, M.OpRequest) M.Subject,
-                step: *const fn (Allocator, *anyopaque, *Box, ?Ending) Asked,
+                step: *const fn (Allocator, *anyopaque, *Box, ?Handed) Asked,
                 applyError: *const fn (*anyopaque, *const OpCall, ?*const Box, OpError) void,
                 onProgress: *const fn (*anyopaque, *const Box, M.Progress) void,
                 viewModel: *const fn (Allocator, *const anyopaque, M.WindowRef, Frame, []const Running) M.ViewModel,
@@ -935,6 +965,14 @@ pub fn Runtime(comptime M: type) type {
             ///   after that it is the effect that ended, with its result or its error, which
             ///   includes `Cancelled`. It folds that into the model and answers with the request
             ///   of the next effect, with `done`, or with the error that fails the operation.
+            ///   An operation that names `asks` may answer, after an effect, with `ask`: one of
+            ///   those views with its params, which the runtime opens over the call's window;
+            ///   the call then waits with no effect handed out, and `last` of its next step is
+            ///   `asked` (`M.Asked(op)`): the answer, by view and action with the action's
+            ///   payload, or `Cancelled`. A question fails the call with `Internal` where it is
+            ///   of a call of a task or of no window, of a call that stops, at the first step,
+            ///   after an effect that ends its call, right after a question that was cancelled,
+            ///   or in a window that shows no view.
             ///   It reads `call.request`, which `prepare` made. What it found on the way it keeps
             ///   in `call.kept`, allocated with `call.keep`, for the steps after; `call.read()` is
             ///   the call as the other hooks get it, for a function they share. It may be left out
@@ -1107,7 +1145,7 @@ pub fn Runtime(comptime M: type) type {
                             },
                         }
                     }
-                    fn step(a: Allocator, p: *anyopaque, made: *Box, last: ?Ending) Asked {
+                    fn step(a: Allocator, p: *anyopaque, made: *Box, last: ?Handed) Asked {
                         if (comptime !has_operations) unreachable;
                         if (comptime !@hasDecl(T, "step")) return .done;
                         // The step types of every operation are built in this one function.
@@ -1116,10 +1154,11 @@ pub fn Runtime(comptime M: type) type {
                             inline else => |op| {
                                 const of_op: ?M.Last(op) = if (last) |l| lastOf(op, l) else null;
                                 const call = stepCallOf(op, made);
-                                // The first step is handed no step and no effect, each step after the
-                                // one that ended.
-                                assert((call.step == null) == (last == null));
-                                assert((call.effect == null) == (last == null));
+                                // The first step is handed no step and no effect, a step after an
+                                // effect the one that ended, and one after a question none.
+                                const after_effect = last != null and last.? == .ended;
+                                assert((call.step != null) == after_effect);
+                                assert((call.effect != null) == after_effect);
                                 assert(call.stopping == made.stopping);
                                 const next: M.Next(op) = self(p).step(a, op, call, of_op);
                                 return askedOf(op, next);
@@ -1346,6 +1385,7 @@ pub fn Runtime(comptime M: type) type {
                 .step = if (made_request) |r| if (r.effect) |e| stepOf(op, e) else null else null,
                 .effect = if (made_request) |r| r.waitsFor() else null,
                 .kept = if (made) |b| keptOf(op, b) else null,
+                .asking = if (made) |b| b.asking else null,
             };
         }
 
@@ -1384,9 +1424,21 @@ pub fn Runtime(comptime M: type) type {
 
         /// `ending` as the case of `M.Last(op)` it is. The runtime hands `op`
         /// only an effect it asked for, which is one `op` lists.
-        fn lastOf(comptime op: M.Operation, ending: Ending) M.Last(op) {
+        fn lastOf(comptime op: M.Operation, handed: Handed) M.Last(op) {
+            const ending = switch (handed) {
+                .ended => |e| e,
+                .asked => |how| {
+                    if (comptime !M.asks(op)) std.debug.panic("{t} was handed a question it can't ask", .{op});
+                    const asked: M.Asked(op) = switch (how) {
+                        .answered => |x| .{ .result = M.answeredOf(op, x.view, x.action, x.payload) },
+                        .cancelled => |e| .{ .failure = e },
+                    };
+                    return @unionInit(M.Last(op), "asked", asked);
+                },
+            };
             const names = comptime @typeInfo(M.Last(op)).@"union".field_names;
             inline for (names) |name| {
+                if (comptime std.mem.eql(u8, name, "asked")) continue;
                 const effect = @field(M.Effect, name);
                 if (ending.effect == effect) {
                     const how: M.Ended(effect) = switch (ending.outcome) {
@@ -1416,6 +1468,11 @@ pub fn Runtime(comptime M: type) type {
                     const name = @tagName(tag);
                     if (comptime std.mem.eql(u8, name, "done")) return .done;
                     if (comptime std.mem.eql(u8, name, "fail")) return .{ .fail = value };
+                    if (comptime std.mem.eql(u8, name, "ask")) switch (value) {
+                        inline else => |params, view| {
+                            return .{ .ask = @unionInit(M.ViewParams, @tagName(view), params) };
+                        },
+                    };
                     return .{ .effect = @unionInit(M.Request, name, value) };
                 },
             }
@@ -1477,6 +1534,10 @@ pub fn Runtime(comptime M: type) type {
             window: ?u64 = null,
             /// Its window closes, or the app quits: `StepCall(op).stopping`.
             stopping: bool = false,
+            /// The view it asks with, open over its window, while it asks.
+            asking: ?M.View = null,
+            /// The question `step` answered with, in `step_arena`, until its view is shown.
+            ask_params: ?M.ViewParams = null,
         };
 
         const FrameBox = struct {
@@ -1573,6 +1634,15 @@ pub fn Runtime(comptime M: type) type {
             window_reopened: M.WindowKind,
             /// A close of a window of the kind was reached while calls of it ran: it waits for them.
             closing: M.WindowKind,
+            /// A call of the operation asked the person with the view (`asks`).
+            question: Asking,
+            /// A question of a call of the operation was answered in the view.
+            answered: Asking,
+            /// A question of a call of the operation was cancelled: by its view, the driver,
+            /// the close of its window or a quit.
+            question_cancelled: Asking,
+
+            pub const Asking = struct { op: M.Operation, view: M.View };
         };
 
         /// What the runtime tells of the ways it goes: a simulator counts
@@ -1774,11 +1844,13 @@ pub fn Runtime(comptime M: type) type {
 
             /// Does the call that holds the slot keep the action out? Only the
             /// action that quits and the one that closes get through a blocking
-            /// one; beside a detached one, an action that could start a
-            /// blocking or detached operation, or reopen the window, doesn't.
+            /// one; beside a detached one, or a blocking one that asks, an
+            /// action that could start a blocking or detached operation, or
+            /// reopen the window, doesn't.
             fn busy(s: *const Slot, info: ?*const m.Accepted) bool {
-                if (s.pending == null) return false;
-                if (s.waiting() != null) return info == null or (info.?.def.do != .quit and info.?.def.do != .close);
+                const p = s.pending orelse return false;
+                if (s.waiting() != null and p.asking == null)
+                    return info == null or (info.?.def.do != .quit and info.?.def.do != .close);
                 return info != null and info.?.exclusive;
             }
 
@@ -2089,7 +2161,7 @@ pub fn Runtime(comptime M: type) type {
             if (!rt.inSession()) return false;
             if (rt.draining.contains(request_id)) return true;
             const box = rt.findBox(request_id) orelse return false;
-            return box.turn == .begun and box.in_effect_turn != .waits;
+            return box.turn == .begun and box.in_effect_turn != .waits and box.asking == null;
         }
 
         /// Is the id that of a call the runtime made and no longer waits
@@ -2430,6 +2502,12 @@ pub fn Runtime(comptime M: type) type {
                     return reject(message, .not_cancellable, "the operation can't be cancelled");
                 // A close waits for the call to end, as its entry in `running` says.
                 if (rt.closingCall(box)) return reject(message, .not_cancellable, "its window is closing");
+                // A call that asks has no effect in flight: its question ends now, and its view closes.
+                if (box.asking) |view| {
+                    const a = rt.scratch.allocator();
+                    const cause = print(a, "the call was cancelled while it asked with {t}", .{view});
+                    return rt.guard(rt.askEnded(box, .{ .cancelled = .{ .name = .Cancelled, .cause = cause } }));
+                }
                 // A step that waits for the turn of its effect ends now, its effect never handed.
                 if (box.in_effect_turn == .waits) {
                     // It asked for the effect, so it has begun and is at that step.
@@ -2940,7 +3018,28 @@ pub fn Runtime(comptime M: type) type {
                 if (viewDef(frame.?.view).form) |index| toEnum(M.Form, index) else null
             else
                 null;
+            // The form of an answer that needs a valid one is the view's, which `step` reads.
+            if (info.def.question) |end| return rt.questionEnded(w, end, action, payload);
             return rt.resolveTarget(w, info.def.do, action, payload, context, info.def.then, form, null);
+        }
+
+        /// An action of the view a call asks with, the top view of `w`, answers the question or
+        /// cancels it: the call that holds the slot of `w` is handed it.
+        fn questionEnded(rt: *Self, w: *Window, end: m.QuestionEnd, action: M.Action, payload: M.Payload) Broken!Event {
+            // Only the call in the slot opens the view, and the view stays while it asks.
+            const box = w.slot.pending orelse return rt.broken("an answer while no call asks");
+            const view = box.asking orelse return rt.broken("an answer while no call asks");
+            assert(w.top().?.view == view);
+            switch (end) {
+                .cancel => {
+                    const cause = print(rt.scratch.allocator(), "the question {t} was cancelled", .{view});
+                    return rt.askEnded(box, .{ .cancelled = .{ .name = .Cancelled, .cause = cause } });
+                },
+                .answer => {
+                    const answered: Reply = .{ .answered = .{ .view = view, .action = action, .payload = payload } };
+                    return rt.askEnded(box, answered);
+                },
+            }
         }
 
         /// The action a window with no view open takes: the one that closes and the app's.
@@ -3151,11 +3250,18 @@ pub fn Runtime(comptime M: type) type {
                     rt.freeBox(box);
                     continue;
                 }
-                if (box.in_effect_turn == .waits) must(at_turn.append(a, box.request.call.id));
+                if (box.in_effect_turn == .waits or box.asking != null) must(at_turn.append(a, box.request.call.id));
             }
             rt.changed();
             for (at_turn.items) |id| {
                 const box = rt.findBox(id) orelse continue;
+                // A call that asks has no effect in flight: its question ends now, and its view closes.
+                if (box.asking) |view| {
+                    const cause = print(a, "the call was stopped while it asked with {t}", .{view});
+                    const ev = try rt.askEnded(box, .{ .cancelled = .{ .name = .Cancelled, .cause = cause } });
+                    if (ev == .failed or ev == .finished) return ev;
+                    continue;
+                }
                 if (box.in_effect_turn != .waits) continue;
                 assert(box.turn == .begun and box.stopping);
                 box.in_effect_turn = .none;
@@ -3270,8 +3376,38 @@ pub fn Runtime(comptime M: type) type {
             };
             const cancelled = checked == .failure and checked.failure.name == .Cancelled;
             if (cancelled) _ = rt.cancelling.remove(request_id);
-            const went = rt.advance(box, .{ .effect = effect, .outcome = checked });
-            if (went == .going) return rt.snapshot();
+            const went = rt.advance(box, .{ .ended = .{ .effect = effect, .outcome = checked } });
+            return rt.afterStep(box, went, cancelled);
+        }
+
+        /// The question `box`'s call asks ended, `how`: answered, or cancelled, its window
+        /// closing or the app quitting. `step` is handed it, and the view it asked with closes
+        /// after `step` read what it submitted; the call goes on as `step` answered.
+        fn askEnded(rt: *Self, box: *Box, how: Reply) Broken!Event {
+            const view = box.asking.?;
+            const w = rt.windowOfCall(box).?;
+            // It asks at a step it reached, with no effect handed out, from the slot of its window.
+            assert(box.turn == .begun and box.request.effect == null and box.in_effect_turn == .none);
+            assert(w.slot.pending == box and w.top().?.view == view);
+            box.asking = null;
+            const cancelled = how == .cancelled;
+            const asking: Way.Asking = .{ .op = box.request.call.op, .view = view };
+            rt.probed(if (cancelled) .{ .question_cancelled = asking } else .{ .answered = asking });
+            _ = rt.cancelling.remove(box.request.call.id);
+            const went = rt.advance(box, .{ .asked = how });
+            // Nothing opens over the view a call asks with while it asks.
+            assert(w.top().?.view == view);
+            rt.pop(w);
+            return rt.afterStep(box, went, cancelled);
+        }
+
+        /// Where `box`'s call goes after `step` answered: on, with the view of a question it
+        /// asked shown, or to its end.
+        fn afterStep(rt: *Self, box: *Box, went: Went, cancelled: bool) Broken!Event {
+            if (went == .going) {
+                try rt.showAsked(box);
+                return rt.snapshot();
+            }
             // The call ended: a marked task starts again and the calls that waited for it begin,
             // then its outcome goes where its mode says.
             rt.unlist(box);
@@ -3298,13 +3434,16 @@ pub fn Runtime(comptime M: type) type {
         /// waits for it: the driver takes it with `takeStarted`, marked as
         /// `stopping` where the call stops. After an effect that ends its
         /// call, one it asks for is not: the call fails with `Internal`.
-        fn advance(rt: *Self, box: *Box, last: ?Ending) Went {
+        fn advance(rt: *Self, box: *Box, last: ?Handed) Went {
             const a = rt.scratch.allocator();
             const at = box.request.step;
-            if (last) |before| {
-                // It has begun, and is handed the effect it waited for.
+            if (last) |handed| {
+                // It has begun, and is handed the effect it waited for, or the end of its question.
                 assert(box.turn == .begun and at != 0);
-                assert(box.request.waitsFor().? == before.effect);
+                switch (handed) {
+                    .ended => |before| assert(box.request.waitsFor().? == before.effect),
+                    .asked => assert(box.request.effect == null and box.asking == null),
+                }
             } else {
                 // The first step: no effect was asked for, and a call that stops never begins.
                 assert(box.turn == .waiting and at == 0 and box.request.effect == null);
@@ -3314,8 +3453,42 @@ pub fn Runtime(comptime M: type) type {
             const asked = rt.app.vtable.step(a, rt.app.ptr, box, last);
             rt.changed();
             switch (asked) {
+                .ask => |question| {
+                    const view = std.meta.activeTag(question);
+                    const why: ?[]const u8 = if (box.request.call.task != null)
+                        "a call of a task asks nothing"
+                    else if (box.window == null)
+                        "a call of no window has no window to ask in"
+                    else if (box.stopping)
+                        "a call that stops asks nothing"
+                    else if (last == null)
+                        "a call asks where it is handed how an effect ended"
+                    else if (last.? == .ended and endsCall(last.?.ended.effect))
+                        "its effect ended its call"
+                    else if (last.? == .asked and last.?.asked == .cancelled)
+                        "its question before was cancelled"
+                    else if (rt.windowOfCall(box).?.stack.len == 0)
+                        "no view is open in its window to ask over"
+                    else
+                        null;
+                    if (why) |reason| {
+                        const cause = print(a, "{t} asked with {t}: {s}", .{ box.request.call.op, view, reason });
+                        return .{ .fail = .{ .name = .Internal, .cause = cause } };
+                    }
+                    // It is at its step with no effect handed out until its question ends.
+                    const copy = typed.clone(a, question);
+                    _ = box.step_arena.reset(.retain_capacity);
+                    box.request.effect = null;
+                    box.ask_params = typed.clone(box.step_arena.allocator(), copy);
+                    box.asking = view;
+                    box.progress = null;
+                    _ = box.progress_arena.reset(.retain_capacity);
+                    rt.probed(.{ .question = .{ .op = box.request.call.op, .view = view } });
+                    return .going;
+                },
                 .effect => |request_of| {
-                    if (last) |before| if (endsCall(before.effect)) {
+                    if (last) |handed| if (handed == .ended and endsCall(handed.ended.effect)) {
+                        const before = handed.ended;
                         const cause = print(a, "{t} asked for {t} after {t}, which ends its call", .{
                             box.request.call.op,
                             std.meta.activeTag(request_of),
@@ -3981,6 +4154,25 @@ pub fn Runtime(comptime M: type) type {
             const params = typed.pickCase(M.ViewParams, view, context) orelse return rt.broken(
                 print(rt.scratch.allocator(), "{t} is opened without a param it requires", .{view}),
             );
+            return rt.place(w, view, params);
+        }
+
+        /// Opens the view a call asked with over its window, on top of whatever is shown, as its
+        /// kind opens, with the params `step` gave: once, after the step that asked.
+        fn showAsked(rt: *Self, box: *Box) Broken!void {
+            const params = box.ask_params orelse return;
+            box.ask_params = null;
+            const w = rt.windowOfCall(box).?;
+            // A call asks from the slot of its window, over a view.
+            assert(w.slot.pending == box and w.stack.len != 0);
+            const view = std.meta.activeTag(params);
+            assert(box.asking.? == view);
+            try rt.place(w, view, params);
+            assert(w.top().?.view == view);
+        }
+
+        /// Opens `view` in `w` with `params`, as its kind opens.
+        fn place(rt: *Self, w: *Window, view: M.View, params: M.ViewParams) Broken!void {
             const kind = viewDef(view).kind;
             switch (kind) {
                 .main => while (w.stack.len != 0) rt.pop(w),
@@ -4339,6 +4531,12 @@ pub fn Runtime(comptime M: type) type {
                 "the effect of step {d} waits for its turn: it was not handed out",
                 .{step},
             ));
+            // The effect of the step it is at ended with a question: the call has left it.
+            if (box.asking) |view| return reject(message, .stale, print(
+                rt.scratch.allocator(),
+                "the effect of step {d} ended, and the call asks with {t}",
+                .{ step, view },
+            ));
             return null;
         }
 
@@ -4477,6 +4675,7 @@ pub fn Runtime(comptime M: type) type {
                 // A step that waits for the turn of its effect has none handed out.
                 .effect = if (box.in_effect_turn == .waits) null else r.waitsFor(),
                 .progress = box.progress,
+                .asking = box.asking,
                 .made = box,
             };
         }

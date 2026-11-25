@@ -13,7 +13,8 @@
 //! - A call a task started is told by its `task`, and opens no dialog.
 //! - The dialog opens only where the view on top requires that nothing is asked: over another
 //!   dialog with no such `requires` it waits until that one closes. No view opens over whatever is
-//!   on top from a fact that is no action, and no action cancels a call.
+//!   on top from a fact that is no action, and no action cancels a call, but for a question of a
+//!   call: that is `asks` (ADR 0251, asks_test.zig), which this machine doesn't use.
 //! - The session records and replays, its log holding no part of the secret.
 
 const std = @import("std");

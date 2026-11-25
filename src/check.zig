@@ -23,6 +23,12 @@
 //!    some operation lists every effect, and a source posts kinds the machine
 //!    declares and starts tasks it has, none of them another source's too,
 //!    and has many runs only with a type of request.
+//!    The questions fit (`asking`, ADR 0251): an operation that asks names views the
+//!    machine has, once each, is blocking or detached and cancellable, and lists no
+//!    effect called `ask` or `asked`; a view it asks with is a dialog without `requires`
+//!    or global actions, with an action that answers and one that cancels, whose other
+//!    actions stay, quit or close; no target opens it; `.answer` and `.cancel` are the
+//!    `do` of an action of such a view alone.
 //! 2. Every view, route and operation can be reached from `start`, an app
 //!    action or a task, and some target opens each kind of window. The
 //!    windows fit: what runs in no window goes on to no view and closes or
@@ -244,6 +250,7 @@ pub fn problem(comptime types: Types, comptime d: def.Machine, comptime tables: 
     const c: Checker(types) = .{ .d = d, .t = tables };
     if (c.declarations()) |p| return p;
     if (c.parts()) |p| return p;
+    if (c.asking()) |p| return p;
     if (c.reachability()) |p| return p;
     if (c.windows()) |p| return p;
     if (c.detached()) |p| return p;
@@ -877,6 +884,133 @@ fn Checker(comptime compiled: Types) type {
             if (n < views) return "views." ++ c.t.views[n].name;
             if (n < views + routes) return "routes." ++ c.t.routes[n - views].name;
             return "operations." ++ c.t.operations[n - views - routes].name;
+        }
+
+        // ---- 1a. the questions ----
+
+        /// Is the view `v` named in the `asks` of an operation?
+        fn asked(comptime c: Self, comptime v: usize) bool {
+            for (c.t.operations) |op| for (op.asks) |a| if (a == v) return true;
+            return false;
+        }
+
+        /// An operation's `asks` names views the machine has, each once; an operation that
+        /// asks is blocking or detached, and cancellable, and lists no effect called `ask` or
+        /// `asked`, the names of its question in `step`. A view it asks with is a dialog with
+        /// no `requires` and no global actions, has an action that answers and one that
+        /// cancels, and its other actions stay, quit or close the window. No target opens it,
+        /// so its params are those `step` gives with `ask` alone. `.answer` and `.cancel` are
+        /// the `do` of an action of such a view, and nothing else.
+        fn asking(comptime c: Self) ?[]const u8 {
+            const d = c.d;
+            const t = c.t;
+            for (d.operations, t.operations) |o, op| {
+                const at = "operations." ++ @tagName(o.name) ++ ".asks";
+                var named: []const []const u8 = &.{};
+                for (o.asks) |v| {
+                    const here = at ++ "." ++ @tagName(v);
+                    if (indexOfName(namesOf(d.views), @tagName(v)) == null)
+                        return say(here, "the machine has no such view", .{});
+                    if (contains(named, @tagName(v))) return say(here, "the view is already listed", .{});
+                    named = named ++ .{@tagName(v)};
+                }
+                if (op.asks.len == 0) continue;
+                if (op.mode == .concurrent) return say(at, "a concurrent operation never navigates, so it asks " ++
+                    "nothing: a call that asks is blocking or detached", .{});
+                if (!op.cancellable)
+                    return say(at, "a question can be cancelled, so an operation that asks is cancellable", .{});
+                for (o.effects) |e| if (contains(&.{ "ask", "asked" }, @tagName(e))) return say(
+                    "operations." ++ @tagName(o.name) ++ ".effects." ++ @tagName(e),
+                    "an operation that asks lists no effect called \"{s}\": its question is called so in `step`",
+                    .{@tagName(e)},
+                );
+            }
+            for (d.views, 0..) |v, vi| {
+                const at = "views." ++ @tagName(v.name);
+                if (!c.asked(vi)) {
+                    for (v.actions) |a| if (endsQuestion(a.do)) return say(
+                        at ++ ".actions." ++ @tagName(a.name),
+                        "it answers or cancels a question, but no operation asks with the view",
+                        .{},
+                    );
+                    continue;
+                }
+                if (v.kind != .dialog) return say(at, "a view an operation asks with is a dialog", .{});
+                if (v.requires != null) return say(at, "a view an operation asks with has no requires: it " ++
+                    "stays while its call asks", .{});
+                if (v.global) return say(at, "a view an operation asks with takes no global actions but the " ++
+                    "ones that quit and close", .{});
+                var answers = false;
+                var cancels = false;
+                for (v.actions) |a| {
+                    answers = answers or a.do.where == .answer;
+                    cancels = cancels or a.do.where == .cancel;
+                    switch (a.do.where) {
+                        .answer, .cancel, .stay, .quit, .close => {},
+                        else => return say(at ++ ".actions." ++ @tagName(a.name), "an action of a view an " ++
+                            "operation asks with answers, cancels, stays, quits or closes the window: it is " ++
+                            "left by the end of its question alone", .{}),
+                    }
+                }
+                if (!answers) return say(at, "a view an operation asks with needs an action that answers", .{});
+                if (!cancels) return say(at, "a view an operation asks with needs an action that cancels", .{});
+            }
+            // Anywhere but the `do` of an action of a view, `.answer` and `.cancel` compile to `.stay`.
+            for (definedTargets(d)) |x| if (endsQuestion(x.target)) return say(
+                x.at,
+                ".answer and .cancel are the do of an action of a view an operation asks with",
+                .{},
+            );
+            for (c.allTargets()) |x| switch (x.target) {
+                .view => |v| if (c.asked(v)) return say(x.at, "it opens {s}, which an operation asks with: " ++
+                    "only its call opens it", .{t.views[v].name}),
+                else => {},
+            };
+            return null;
+        }
+
+        fn endsQuestion(comptime target: def.Target) bool {
+            return target.where == .answer or target.where == .cancel;
+        }
+
+        /// A target as the author wrote it, with where it stands.
+        const Defined = struct { at: []const u8, target: def.Target };
+
+        /// Every target of `d` but the `do` of an action of a view, and the targets they hold.
+        fn definedTargets(comptime d: def.Machine) []const Defined {
+            var out: []const Defined = &.{.{ .at = "start", .target = d.start }};
+            for (d.windows) |k| out = out ++ .{Defined{ .at = "windows." ++ @tagName(k.name), .target = k.start }};
+            for (.{ "global", "app" }, .{ d.global, d.app }) |place, list| for (list) |a| {
+                const at = place ++ ".actions." ++ @tagName(a.name);
+                out = out ++ .{Defined{ .at = at, .target = a.do }};
+                if (a.then) |then| out = out ++ .{Defined{ .at = at, .target = then }};
+            };
+            for (d.views) |v| {
+                for (v.actions) |a| if (a.then) |then| {
+                    const at = "views." ++ @tagName(v.name) ++ ".actions." ++ @tagName(a.name);
+                    out = out ++ .{Defined{ .at = at, .target = then }};
+                };
+                const at = "views." ++ @tagName(v.name) ++ ".requires";
+                if (v.requires) |r| out = out ++ .{Defined{ .at = at, .target = r.otherwise }};
+            }
+            for (d.routes) |r| {
+                const at = "routes." ++ @tagName(r.name);
+                for (r.cases) |case| out = out ++ .{Defined{ .at = at, .target = case.do }};
+                out = out ++ .{Defined{ .at = at, .target = r.otherwise }};
+            }
+            for (d.operations) |o| {
+                const at = "operations." ++ @tagName(o.name);
+                out = out ++ .{Defined{ .at = at, .target = o.then }};
+                for (o.errors) |e| {
+                    out = out ++ .{Defined{ .at = at ++ ".errors." ++ @tagName(e.name), .target = e.do }};
+                }
+            }
+            for (d.errors) |e| out = out ++ .{Defined{ .at = "errors." ++ @tagName(e.name), .target = e.do }};
+            var i = 0;
+            while (i < out.len) : (i += 1) if (out[i].target.at) |inner| {
+                out = out ++ .{Defined{ .at = out[i].at, .target = inner.* }};
+            };
+            return out;
         }
 
         // ---- 2. reachability ----
@@ -1636,6 +1770,10 @@ pub fn places(comptime t: *const m.Tables) []const Places {
                     p.none = true;
                 }
                 for (successorsOf(t, n)) |to| todo = todo ++ .{Hop{ .target = to, .kind = hop.kind }};
+                // A call asks in its window: in no window, its question fails it.
+                if (hop.target == .operation) if (hop.kind) |k| for (t.operations[hop.target.operation].asks) |v| {
+                    todo = todo ++ .{Hop{ .target = .{ .view = v }, .kind = k }};
+                };
             },
         }
     }

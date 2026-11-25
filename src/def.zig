@@ -140,9 +140,10 @@ pub const Window = struct {
 /// Where to go next: `.to(.Name)` for a view, a route or an operation,
 /// `.back`, `.home`, `.stay`, `.quit`, `.replace(.Name)`, or a target of the
 /// windows: `.open(.Kind)`, `.openAt(.Kind, target)`, `.openEach(.Kind)`,
-/// `.reopen(.Kind)`, `.reopenWith(.Kind)` and `.close`.
+/// `.reopen(.Kind)`, `.reopenWith(.Kind)` and `.close`; and, as the `do` of
+/// an action of a view an operation asks with, `.answer` and `.cancel`.
 pub const Target = struct {
-    where: enum { name, back, home, stay, quit, open, open_at, open_each, reopen, reopen_with, close },
+    where: enum { name, back, home, stay, quit, open, open_at, open_each, reopen, reopen_with, close, answer, cancel },
     /// The view, route or operation, or the kind of window.
     name: ?Name = null,
     /// Close the top view unless it is a main view, then continue with `name`.
@@ -160,6 +161,13 @@ pub const Target = struct {
     pub const quit: Target = .{ .where = .quit };
     /// Close the window it is reached in, once its calls have ended.
     pub const close: Target = .{ .where = .close };
+    /// In a view an operation asks with (`Operation.asks`): hand the call that
+    /// asked the answer, the view and the action with its payload, and close
+    /// the view after `step` read it and its form.
+    pub const answer: Target = .{ .where = .answer };
+    /// In a view an operation asks with: cancel the call that asked, as the
+    /// driver's `cancel` does, and close the view.
+    pub const cancel: Target = .{ .where = .cancel };
 
     /// The view, route or operation called `name`.
     pub fn to(name: Name) Target {
@@ -405,6 +413,13 @@ pub const Operation = struct {
     reads: bool = false,
     /// The effects the app core's `step` may ask for in a call of it.
     effects: []const Name = &.{},
+    /// The dialogs a call of it may ask the person with: where `step` is
+    /// handed how an effect ended, it may answer `ask` with one of them and
+    /// its params. The runtime opens it over the call's window, and the call
+    /// waits, with no effect handed out, until an action of it answers
+    /// (`.answer`) or cancels (`.cancel`). Only a blocking or a detached,
+    /// cancellable operation names any.
+    asks: []const Name = &.{},
 };
 
 /// One piece of IO, such as one command: what the app core's `step` asks
