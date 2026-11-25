@@ -783,7 +783,12 @@ seed gives (**On a scheduler**, below):
   ([ADR 0200](../../docs/adr/index.md#0200)),
   so the session needs no clock. A call that never ends hangs the test on real threads; on a
   scheduler it ends the session as the violation "every task waits". With nothing to
-  send and no call held, it quits; a machine where no action quits ends there.
+  send and no call held, it quits; a machine where no action quits ends there, once the runtime
+  holds no call. A call that asks the person holds on until its question ends
+  ([ADR 0251](../../docs/adr/0251-a-call-asks-the-person-and-waits-for-the-answer.md)), and a
+  quit or the close of its window ends it: where no action quits, the session dismisses each
+  question still open once its budget is sent, or once it has nothing else to send, as a person
+  who is done does, by the action of its view that cancels it (`.cancel`), one window at a time.
 - **One lock.** The session holds one lock around every hook of the world: `execute` on an
   executor's thread, and `candidates`, `disturb`, `post`, `ended`, `fail`, `left`, `calls` and `check` on
   the core thread. A world needs no lock of its own, and one `execute` runs at a time: a session

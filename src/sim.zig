@@ -5465,23 +5465,68 @@ pub fn Simulation(comptime M: type) type {
             }
 
             /// The budget is sent: the session sends a quit of its own, and ends at `finished`.
-            /// Where no action quits, it ends once the runtime holds no call.
+            /// Where no action quits, it ends once the runtime holds no call: a question still open
+            /// is dismissed first, as a person who is done dismisses it (`dismissal`).
             fn budgetSent(s: *Session) Err!void {
                 const sim = s.sim;
                 _ = try s.answerHeld();
                 if (s.quit_sent or sim.rt.quitting()) return;
                 if (s.quitAction()) |action| return s.sendQuit(action);
+                if (s.dismissal()) |cancel| return s.dismiss(cancel);
                 if (sim.rt.calls(sim.scratch.allocator()).len == 0) s.finish();
             }
 
             /// There is nothing to send now. While a call runs, its end leads to the next event;
-            /// with none, nothing comes, and the session quits, or ends where no action quits.
+            /// with none, nothing comes, and the session quits, or ends where no action quits. A
+            /// call that asks ends only with its question, which nothing else ends: the session
+            /// dismisses it, though the features it chooses by leave out the action.
             fn idle(s: *Session) Err!void {
                 const sim = s.sim;
                 if (try s.answerHeld()) return;
+                if (!sim.rt.quitting()) if (s.dismissal()) |cancel| return s.dismiss(cancel);
                 if (sim.rt.quitting() or sim.rt.calls(sim.scratch.allocator()).len != 0) return;
                 if (!s.quit_sent) if (s.quitAction()) |action| return s.sendQuit(action);
                 s.finish();
+            }
+
+            /// The action that cancels a question still open, where the last shown event offers
+            /// it: that of the view a call asks with, on top of the first window in the event's
+            /// order that offers one (ADR 0251). The session ends the questions of several windows
+            /// one at a time, an event apart. A window that closes, and a quit, offer no action:
+            /// they end the question themselves, handing its call `Cancelled`.
+            fn dismissal(s: *const Session) ?Simulator.Aimed {
+                const last = s.last orelse return null;
+                for (last.windows) |*w| for (w.actions) |action| {
+                    const def = defOf(w, action) orelse continue;
+                    if (def.question) |end| if (end == .cancel) return .{ .window = w, .action = action };
+                };
+                return null;
+            }
+
+            /// Sends `cancel`, the action of a view a call asks with that cancels its question, as a
+            /// person does: the view's own action, not the driver's `cancel(id)`, so the session
+            /// goes where the person goes, the call's quiet route among it.
+            fn dismiss(s: *Session, cancel: Simulator.Aimed) Err!void {
+                const a = s.sim.scratch.allocator();
+                const w = cancel.window.?;
+                // An action that takes a payload of no value can't be sent: the session waits on.
+                const payload = s.sim.payloadOf(cancel.action, defOf(w, cancel.action).?, w) catch |e| switch (e) {
+                    error.NoValue => return,
+                    else => |other| return other,
+                };
+                _ = try s.queue(.{ .send = .{
+                    .window = w.id,
+                    .action = cancel.action,
+                    .payload = payload,
+                    .revision = w.revision,
+                } }, .{
+                    .expect = .taken,
+                    .says = try a.print("{t} was available in {s} but rejected", .{
+                        cancel.action,
+                        try Simulator.placeOf(a, w),
+                    }),
+                    .what = try a.print("send {t}, dismissing the question", .{cancel.action}),
+                });
             }
 
             /// The action that quits, where the last shown event offers it: in a window, or by
