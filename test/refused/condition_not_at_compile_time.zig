@@ -1,6 +1,6 @@
 //! Refused by Zig's compiler: a condition tried at compile time whose function reads a global
 //! `var`, which compile time can't read. Zig gives no way to tell before its own error, so the
-//! error is Zig's, at the line of the function (docs/gaps.md).
+//! error is Zig's, at the line of the function (issue e610940).
 
 const uim = @import("uim");
 
