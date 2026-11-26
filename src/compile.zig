@@ -1954,6 +1954,7 @@ pub fn Compiled(comptime d: def.Machine) type {
         const payload_cases: []const type = &[_]type{void} ++ payload_types;
 
         const payload_names: []const []const u8 = blk: {
+            @setEvalBranchQuota(quota);
             var out: []const []const u8 = &.{"none"};
             for (payload_types) |P| {
                 const name = shortName(P);
