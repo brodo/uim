@@ -121,10 +121,15 @@ The API of each part is described at the top of its file and on its declarations
   effect themselves as the shell, by a coin of their seed, and count the points of the machine
   they reach, as the replay of their history does: on the host's threads (`simulateHosted`), or
   on a scheduler where the seed gives the course (`simulateScheduled`), and where a session turns
-  to another seed at each place a list of turns names (`courseTurns`). Each session leaves out
+  to another seed at each place a list of turns names (`courseTurns`). A script names the steps
+  of a session by what they are, an action sent, an edit, an effect ended as aimed or with an
+  error, a change from outside and a wait until the calls have ended, which the world answers
+  and the invariants hold along; a step that can't be taken fails the session, naming the step
+  and what was shown (`Script`, `courseScript`). Each session leaves out
   kinds of message, holding effects in flight and actions of its own, as swarm testing does, and
   one in three keeps them all (`Swarm`). An exploration of such sessions (`exploreScheduled`)
-  goes on from the places where a session reached something new, prefers what no round had
+  goes on from the places where a session reached something new, and from the end of each
+  script its maker declares (`scripts`), prefers what no round had
   reached as its turn's round began, aims an effect at an end its world names (`Aim`) that no
   call of its operation ended as, runs its seeds at once, each on a thread of its own with
   cores its maker makes there, and returns the points every seed missed, how many seeds reached

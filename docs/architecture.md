@@ -904,6 +904,33 @@ seed gives (**On a scheduler**, below):
   `courseTurns(gpa, &maker, turns, budget, options)` runs one: the same turns take the same
   course, and up to a turn's place the course of the turns before it
   (`test/hosted_exploration_test.zig`).
+- **Scripts.** A place a session comes to only by a rare conjunction of choices is named by
+  seeds, which any change of the machine or the world sends another way. A script
+  (`Simulation(M).Script`) names the steps of a session by what they are, with the machine's
+  enums and types: an action sent where the top view of a window offers it, with its payload or
+  one of the simulator's maker of values (`send`); an edit of an open form with its fields
+  (`edit`), or with a value of the maker for each (`fill`); an effect a call asked for, ended
+  with what the world's `execute` gives, aimed at a case of the world's `Aim`, which the world
+  must give, or failed with an error an executor fails with (`effect`, `Finish`); a change from
+  outside, as the world's `disturb` makes it with the step's seed (`change`); and going on
+  until nothing comes by itself, no executor's outcome to come and every message answered,
+  while a call that asks the person waits on (`settle`). A session on a scheduler takes the
+  steps in order from its start, before it chooses anything, each once its last message was
+  answered, and the world answers them as it answers any session, through the host, with every
+  invariant checked after every event and each message held to what it must lead to. It plays
+  the shell for each effect a step ends, from its start, and holds one a call asks for while
+  the step that ends it is the next; any other effect of the shell's it answers at once. The
+  script's `seed` is that of the session's first turn: of the world's seed, the effects it
+  plays the shell for, the order of the scheduler and the values the maker makes, so the same
+  script takes the same course. A step that can't be taken waits while an executor's outcome is
+  to come, and otherwise ends the session as a violation that names the script, the step, why,
+  and what the last event showed: each window's top view with the actions it offers and those
+  it withholds, the app's actions and the calls that run. So a script that a change of the
+  machine left behind fails, as a journey does. After the last step, once it is answered, the
+  session chooses as a session of its seed does, and its turns count their places from there.
+  `courseScript(gpa, &maker, &script, budget, options)` runs one with `budget` messages after
+  it, and `courseScriptTurns` with turns (`test/scripts_test.zig`). A script needs nothing more
+  of a world than a session does.
 
 An **exploration** (`exploreScheduled(gpa, io, &maker, seeds, budget)`) runs sessions through a
 host on a scheduler, round after round, each going on from where an earlier session reached
@@ -932,6 +959,17 @@ something new, and says what no session reached
   ([ADR 0196](../../docs/adr/index.md#0196)). What is available and what an input holds is read
   from the runtime as the session comes to the place, with the actions of the top view of each
   window, which a round that goes on from there chooses among.
+- **The end of a script.** The maker may declare scripts, `pub const scripts = [_]S.Script{ …
+  }`, which `exploreScheduled` reads at compile time. Before its other rounds, an exploration
+  runs each script as a round of its own that sends no message after it, and keeps the place of
+  its end as a prefix (`Prefix.script`, its place in `scripts`, and the script's seed as the
+  first turn), whatever that place is kept for: it weighs as rare as the rarest of the points
+  the script's session reached, so its rounds come as a rare place's do, and its actions count
+  as any prefix's. A prefix that a round going on from a script kept names the script too, its
+  places counted from the script's end. A round from such a prefix is the script, the turns of
+  the prefix and one more turn; the script's messages count among those it replays, in its
+  weight and in `budget.total_messages`. Its history is that of any session, each message and
+  each hook of the world, and replays as any does.
 - **Rounds.** Each round is a session with a fresh core, world, host and scheduler: from nothing,
   with a seed of its own, or from a prefix chosen by weight, with one more turn at the prefix's
   place, of a seed of the round's. It chooses `budget.messages` messages after its last turn and
@@ -955,9 +993,10 @@ something new, and says what no session reached
   values, and the points that share a prefix share that record; one after which no window shows
   a view and the app offers no action weighs nothing. One round in eight of those that go on
   from a prefix chooses it among all that can go on, each as likely, so no prefix starves. The
-  first round starts from nothing, and so does one in `budget.starts`, with a new
-  seed for the world: a prefix carries the seed of the round it comes from, so the corpus holds
-  worlds of several seeds. `budget.rounds` bounds the rounds, and `budget.total_messages`, where
+  first round after the scripts' starts from nothing, and so does one in `budget.starts`, with a
+  new seed for the world: a prefix carries the seed of the round it comes from, so the corpus
+  holds worlds of several seeds. The scripts' rounds run whatever the budget; then
+  `budget.rounds` bounds the rounds, theirs among them, and `budget.total_messages`, where
   it is set, the messages their sessions choose in all, those a round replays up to its last
   turn too: a round begins while fewer were chosen, so the last may go past it. A message costs
   about as much in a prefix as after it, so the messages bound the time an exploration takes,
@@ -1014,9 +1053,10 @@ something new, and says what no session reached
   counts as reached, so an action that leads to a way named is not first for it. A session that
   reaches one is a violation.
 - **A violation** is not made shorter. `HostedViolation.round` names the exploration's seed, the
-  round's number, the turns of its session and its budget of messages and options:
-  `courseTurns` with them takes the same course to it, and its history replays to it
-  (`replayHosted`). A round does not check that it comes to its prefix's place as the session of
+  round's number, the turns of its session and its budget of messages and options, and the
+  script it took first where it took one (`InRound.script`): `courseTurns` with them, or
+  `courseScriptTurns` with the maker's script, takes the same course to it, and its history
+  replays to it (`replayHosted`). A round does not check that it comes to its prefix's place as the session of
   the prefix did: an app core or a world that takes another course for the same turns explores
   what it explores, and a test that runs a seed twice finds it.
 - **Replayed through its log**
@@ -1058,7 +1098,8 @@ something new, and says what no session reached
   found one, whichever ended first, so two runs say the same. A project's test holds a point
   every seed missed as reached where its own tests reached it, as a counter counts them
   (**A counter**, above), and fails on any other missed. `writeThin(w, n)` writes the points
-  fewer than `n` seeds reached, as a list of points with the count of each, so a test shows on
+  fewer than `n` seeds reached, as a list of points with the count of each and the script its
+  prefix takes, where it takes one, so a test shows on
   request a point few seeds reach, without failing on it.
 
 A **process that ends in a session** names it on its standard error (`src/sessions.zig`,

@@ -1,0 +1,359 @@
+//! Scripts (`Simulation(M).Script`, architecture.md section 5.1): the steps of a session named by
+//! what they are, which the world answers as it answers any session, and whose end an exploration
+//! goes on from.
+//!
+//! The machine is a vault behind a dial. Each `dial` turns it to the digit of its payload, an
+//! effect `Turn` whose world clicks or slips by a coin of its own, or as it is aimed (`Aim`);
+//! four clicks on the digits of the code, in a row, open the vault. In the vault, `count` asks
+//! for `Count`, which jams now and then (`Count.Jammed`, a view of its own), `sign` needs its note
+//! to say the word no maker of values makes, and `smash` breaks the vault, which a planted world
+//! takes for a violation. A random session of a small budget never comes to the vault, nor an
+//! exploration of a small budget without the script.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const uim = @import("uim");
+const expect = std.testing.expect;
+const expectEqual = std.testing.expectEqual;
+const expectEqualStrings = std.testing.expectEqualStrings;
+const gpa = std.testing.allocator;
+const io = std.testing.io;
+const Scheduled = uim.sim.Scheduled;
+
+pub const Digit = struct { digit: u8 };
+pub const Turned = struct { opened: bool };
+pub const NoteFields = struct { text: ?[]const u8 = null };
+pub const State = struct { open: bool };
+
+pub const conditions = struct {
+    pub fn isOpen(open: bool) bool {
+        return open;
+    }
+};
+
+pub const machine: uim.Machine = .{
+    .start = .to(.Door),
+    .state = State,
+    .conditions = &.{.{ .name = .isOpen, .reads = &.{.state(.open)} }},
+    .holds = conditions,
+    .forms = &.{.{ .name = .Note, .type = NoteFields }},
+    .global = &.{.{ .name = .quit, .do = .quit }},
+    .other_errors = &.{.@"Count.Jammed"},
+    .errors = &.{.{ .name = .any, .do = .stay }},
+    .routes = &.{.{ .name = .Opened, .cases = &.{.{ .when = .isOpen, .do = .to(.Vault) }}, .otherwise = .stay }},
+    .views = &.{
+        .{ .name = .Door, .kind = .main, .global = true, .actions = &.{
+            .{ .name = .dial, .do = .to(.@"Op.Dial"), .payload = Digit },
+            .{ .name = .knock, .do = .stay },
+        } },
+        .{ .name = .Vault, .kind = .dialog, .form = .Note, .actions = &.{
+            .{ .name = .count, .do = .to(.@"Op.Count") },
+            .{ .name = .sign, .do = .stay, .valid_form = true },
+            .{ .name = .smash, .do = .to(.@"Op.Smash") },
+            .{ .name = .leave, .do = .back },
+        } },
+        .{ .name = .Jammed, .kind = .dialog, .actions = &.{.{ .name = .close, .do = .back }} },
+    },
+    .operations = &.{
+        .{ .name = .@"Op.Dial", .then = .to(.Opened), .request = Digit, .effects = &.{.Turn} },
+        .{
+            .name = .@"Op.Count",
+            .then = .stay,
+            .effects = &.{.Count},
+            .errors = &.{.{ .name = .@"Count.Jammed", .do = .to(.Jammed) }},
+        },
+        .{ .name = .@"Op.Smash", .then = .stay, .effects = &.{.Break} },
+    },
+    .effects = &.{
+        .{ .name = .Turn, .request = Digit, .result = Turned },
+        .{ .name = .Count },
+        .{ .name = .Break },
+    },
+};
+
+pub const M = uim.Compiled(machine);
+const S = uim.sim.Simulation(M);
+const Rt = S.Rt;
+
+/// The digits that open the vault, in order.
+const code = [_]u8{ 3, 1, 4, 1 };
+
+/// The app core and the world of the vault.
+const Vault = struct {
+    gpa: Allocator,
+    runtime: *Rt,
+    world: S.World,
+    forms: uim.FormStore(M),
+    planted: bool,
+    /// The app core: the vault opened.
+    open: bool = false,
+    /// The world: how many digits of the code clicked in a row, whether it broke, how often it
+    /// changed from outside, and its coin.
+    clicked: usize = 0,
+    broken: bool = false,
+    changes: usize = 0,
+    prng: std.Random.DefaultPrng = .init(0),
+
+    /// The ends of a turn of the dial a session may aim it at.
+    pub const Aim = enum { click, slip };
+
+    pub fn aims(comptime effect: M.Effect) []const Aim {
+        return if (effect == .Turn) &.{ .click, .slip } else &.{};
+    }
+
+    pub fn destroy(v: *Vault) void {
+        v.forms.deinit();
+        v.runtime.destroy();
+        v.gpa.destroy(v);
+    }
+
+    pub fn state(v: *const Vault, _: Allocator, _: []const Rt.Running) State {
+        return .{ .open = v.open };
+    }
+
+    pub fn prepare(_: *const Vault, _: Allocator, comptime op: M.Operation, call: Rt.Call(op)) Rt.Prepared(op) {
+        if (comptime op != .@"Op.Dial") return .{ .request = {} };
+        var fields: M.Context = .{};
+        uim.typed.merge(&fields, call.action);
+        return .{ .request = .{ .digit = fields.digit orelse 0 } };
+    }
+
+    pub fn step(
+        v: *Vault,
+        _: Allocator,
+        comptime op: M.Operation,
+        call: Rt.StepCall(op),
+        last: ?M.Last(op),
+    ) M.Next(op) {
+        const l = last orelse return switch (op) {
+            .@"Op.Dial" => .{ .Turn = .{ .digit = call.request.digit } },
+            .@"Op.Count" => .{ .Count = {} },
+            .@"Op.Smash" => .{ .Break = {} },
+        };
+        switch (l) {
+            inline else => |ended, effect| switch (ended) {
+                .failure => |err| return .{ .fail = err },
+                .result => |result| {
+                    if (comptime std.mem.eql(u8, @tagName(effect), "Turn")) if (result.opened) {
+                        v.open = true;
+                    };
+                    return .done;
+                },
+            },
+        }
+    }
+
+    pub fn edit(v: *Vault, comptime form: M.Form, _: M.WindowRef, fields: M.FieldsOf(form)) void {
+        v.forms.edit(form, fields);
+    }
+
+    pub fn onOpen(v: *Vault, comptime view: M.View, _: M.WindowRef, params: M.ViewParamsOf(view)) void {
+        v.forms.openFor(view, params);
+    }
+
+    pub fn onClose(v: *Vault, comptime view: M.View, _: M.WindowRef, _: M.ViewParamsOf(view)) void {
+        if (comptime M.formOf(view)) |form| v.forms.close(form);
+    }
+
+    /// The note is valid where it says the word.
+    pub fn validate(v: *const Vault, _: Allocator, comptime form: M.Form, _: M.WindowRef) Rt.Checked(form) {
+        const fields = v.forms.get(form).?;
+        const says = std.mem.eql(u8, fields.text orelse "", "open sesame");
+        return .{ .fields = fields, .errors = .{ .text = if (says) null else "Say the word" } };
+    }
+
+    pub fn begin(v: *Vault, seed: u64) !void {
+        v.prng = .init(seed);
+    }
+
+    /// A turn clicks or slips as it is aimed, or by the world's coin; a click on the next digit
+    /// of the code moves on, and any other turn starts again.
+    pub fn execute(v: *Vault, _: Allocator, comptime effect: M.Effect, job: *S.Job) !M.ResultOf(effect) {
+        switch (effect) {
+            .Turn => {
+                const aim = job.aimedAt(Aim) orelse if (v.prng.random().boolean()) Aim.click else Aim.slip;
+                job.endAs(aim);
+                const digit = job.request.effect.?.Turn.digit;
+                if (aim == .click and digit == code[v.clicked]) v.clicked += 1 else v.clicked = 0;
+                const opened = v.clicked == code.len;
+                if (opened) v.clicked = 0;
+                return .{ .opened = opened };
+            },
+            .Count => {},
+            .Break => v.broken = true,
+        }
+    }
+
+    pub fn disturb(v: *Vault, _: Allocator, _: std.Random) !S.Disturbed {
+        v.changes += 1;
+        return .changed;
+    }
+
+    pub fn check(v: *Vault, _: *const S.Simulator, _: *const Rt.Shown, problems: *uim.sim.Problems) !void {
+        if (v.planted and v.broken) try problems.add("the vault broke", .{});
+    }
+
+    fn create(a: Allocator, breaks: bool) !*Vault {
+        const v = try a.create(Vault);
+        v.* = .{ .gpa = a, .runtime = undefined, .world = .of(v), .forms = .init(a), .planted = breaks };
+        v.runtime = Rt.create(a, .of(v));
+        return v;
+    }
+};
+
+/// Into the vault: the four digits, each turn aimed at a click, and the word written in the note.
+const into: S.Script = .{
+    .name = "into the vault, the word written",
+    .seed = 7,
+    .steps = &.{
+        .{ .send = .{ .action = .dial, .payload = .{ .Digit = .{ .digit = 3 } } } },
+        .{ .effect = .{ .effect = .Turn, .end = .as(Vault.Aim.click) } },
+        .{ .send = .{ .action = .dial, .payload = .{ .Digit = .{ .digit = 1 } } } },
+        .{ .effect = .{ .effect = .Turn, .end = .as(Vault.Aim.click) } },
+        .{ .send = .{ .action = .dial, .payload = .{ .Digit = .{ .digit = 4 } } } },
+        .{ .effect = .{ .effect = .Turn, .end = .as(Vault.Aim.click) } },
+        .{ .send = .{ .action = .dial, .payload = .{ .Digit = .{ .digit = 1 } } } },
+        .{ .effect = .{ .effect = .Turn, .end = .as(Vault.Aim.click) } },
+        .settle,
+        .{ .change = 1 },
+        .{ .fill = .{ .form = .Note } },
+        .{ .edit = .{ .fields = .{ .Note = .{ .text = "open sesame" } } } },
+    },
+};
+
+/// The makers: one with the script, one with none, and one whose world takes a vault that broke
+/// for a violation.
+const Scripted = struct {
+    pub const scripts = [_]S.Script{into};
+
+    pub fn make(_: *const Scripted, a: Allocator) !*Vault {
+        return Vault.create(a, false);
+    }
+};
+
+const Plain = struct {
+    pub fn make(_: *const Plain, a: Allocator) !*Vault {
+        return Vault.create(a, false);
+    }
+};
+
+const Planted = struct {
+    pub const scripts = [_]S.Script{into};
+
+    pub fn make(_: *const Planted, a: Allocator) !*Vault {
+        return Vault.create(a, true);
+    }
+};
+
+const scripted: Scripted = .{};
+const plain: Plain = .{};
+const planted: Planted = .{};
+
+fn unexpected(problem: []const u8) error{TestUnexpectedViolation} {
+    std.debug.print("{s}\n", .{problem});
+    return error.TestUnexpectedViolation;
+}
+
+test "a script reaches the vault, which random sessions of a small budget never come to" {
+    if (!Scheduled.supported) return error.SkipZigTest;
+    for (0..64) |seed| {
+        const course = try S.courseScheduled(gpa, &plain, seed, 30);
+        defer course.deinit();
+        if (course.problem) |p| return unexpected(p);
+        try expect(!course.reached.has(.{ .view = .Vault }));
+    }
+    const course = try S.courseScript(gpa, &scripted, &into, 0, .{});
+    defer course.deinit();
+    if (course.problem) |p| return unexpected(p);
+    try expect(course.reached.has(.{ .view = .Vault }));
+    try expect(course.reached.has(.{ .valid = .Note }));
+    try expect(course.reached.has(.changed));
+    // The script takes the same course again, and goes on as a session of its seed does.
+    const again = try S.courseScript(gpa, &scripted, &into, 0, .{});
+    defer again.deinit();
+    try expect(course.eql(&again));
+    const on = try S.courseScript(gpa, &scripted, &into, 40, .{});
+    defer on.deinit();
+    if (on.problem) |p| return unexpected(p);
+    try expect(on.history.len > course.history.len);
+}
+
+test "a script whose step can't be taken fails, naming the step and what was shown" {
+    if (!Scheduled.supported) return error.SkipZigTest;
+    const unoffered: S.Script = .{ .name = "counts at the door", .steps = &.{.{ .send = .{ .action = .count } }} };
+    const course = try S.courseScript(gpa, &plain, &unoffered, 0, .{});
+    defer course.deinit();
+    const problem = course.problem orelse return error.TestExpectedViolation;
+    try expectEqualStrings(
+        "the script \"counts at the door\" can't take its step 1 of 1, send count: count is not offered; " ++
+            "shown: Door offers quit dial knock",
+        problem,
+    );
+    const unasked: S.Script = .{ .name = "turns no dial", .steps = &.{
+        .{ .send = .{ .action = .knock } },
+        .{ .effect = .{ .effect = .Turn, .end = .as(Vault.Aim.click) } },
+    } };
+    const never = try S.courseScript(gpa, &plain, &unasked, 0, .{});
+    defer never.deinit();
+    const why = never.problem orelse return error.TestExpectedViolation;
+    const named = "step 2 of 2, end Turn as case 0 of the world's Aim: no call asked for Turn";
+    try expect(std.mem.indexOf(u8, why, named) != null);
+}
+
+test "a script fails an effect with an error, and its route shows the view of the error" {
+    if (!Scheduled.supported) return error.SkipZigTest;
+    var steps: [into.steps.len + 2]S.Step = undefined;
+    @memcpy(steps[0..into.steps.len], into.steps);
+    steps[into.steps.len] = .{ .send = .{ .action = .count } };
+    steps[into.steps.len + 1] = .{ .effect = .{ .effect = .Count, .end = .{ .fail = .@"Count.Jammed" } } };
+    const jams: S.Script = .{ .name = "jams the count", .seed = into.seed, .steps = &steps };
+    const course = try S.courseScript(gpa, &plain, &jams, 0, .{});
+    defer course.deinit();
+    if (course.problem) |p| return unexpected(p);
+    try expect(course.reached.has(.{ .view = .Jammed }));
+    try expect(course.reached.has(.{ .op_error = .{ .op = .@"Op.Count", .@"error" = .@"Count.Jammed" } }));
+}
+
+const budget: S.Budget = .{ .rounds = 150, .messages = 12 };
+
+test "the exploration goes on from the end of a script, and reaches what is behind it" {
+    if (!Scheduled.supported) return error.SkipZigTest;
+    const without = try S.exploreScheduled(gpa, io, &plain, &.{1}, budget);
+    defer without.deinit();
+    if (without.violation) |v| return unexpected(v.problem);
+    try expect(!without.coverage.has(.{ .view = .Vault }));
+
+    const with = try S.exploreScheduled(gpa, io, &scripted, &.{1}, budget);
+    defer with.deinit();
+    if (with.violation) |v| return unexpected(v.problem);
+    for ([_]S.Point{
+        .{ .view = .Vault },
+        .{ .action = .{ .view = .Vault, .action = .sign } },
+        .{ .action = .{ .view = .Vault, .action = .count } },
+        .{ .view = .Jammed },
+    }) |p| {
+        const r = with.coverage.find(p) orelse {
+            std.debug.print("not reached: {f}\n", .{p});
+            return error.TestExpectedPoint;
+        };
+        // What is behind the script has a prefix that names it.
+        try expectEqual(0, r.prefix.script.?);
+    }
+}
+
+test "a violation behind a script names its script, and runs again and replays to it" {
+    if (!Scheduled.supported) return error.SkipZigTest;
+    const found = try S.exploreScheduled(gpa, io, &planted, &.{1}, budget);
+    defer found.deinit();
+    const v = found.violation orelse return error.TestExpectedViolation;
+    try expectEqualStrings("the vault broke", v.problem);
+    const round = v.round.?;
+    try expectEqual(0, round.script.?);
+    const script = &Planted.scripts[0];
+    const again = try S.courseScriptTurns(gpa, &planted, script, round.turns, round.messages, round.options);
+    defer again.deinit();
+    try expectEqualStrings("the vault broke", again.problem.?);
+    const replayed = (try S.replayHosted(gpa, &planted, v.history)) orelse return error.TestExpectedViolation;
+    defer replayed.deinit();
+    try expectEqualStrings("the vault broke", replayed.problem);
+}

@@ -57,10 +57,14 @@
 //! a session in which every task waits ends as a violation that says who waits for what. Either
 //! way the session keeps a history, which `replayHosted` replays on one thread to the same
 //! violation. A session on a scheduler takes turns (`Turn`, `courseTurns`): from where it comes to
-//! choose its next message with a number chosen, its generators are another seed's.
+//! choose its next message with a number chosen, its generators are another seed's. It may take
+//! the steps of a script first (`Script`, `courseScript`), named by what they are: an action sent,
+//! an edit, an effect ended as aimed or with an error, a change from outside, a wait until the
+//! calls have ended; one it can't take ends it as a violation that names the step.
 //!
 //! `exploreScheduled` explores with such sessions: a round goes on from the place of a session
-//! where it reached something new (`Prefix`), with a turn of its own, and prefers what no round
+//! where it reached something new (`Prefix`), or from the end of a script the maker declares,
+//! with a turn of its own, and prefers what no round
 //! reached as the round of its turn began (`Turn.known`): an action never sent in its view, or one
 //! that leads to a way of a route that no round took, an edit where an action never sent waits for
 //! a valid form, an error an effect never ended with, an end of the world's `Aim` no effect of a
@@ -1343,13 +1347,128 @@ pub fn Simulation(comptime M: type) type {
 
         /// A prefix of an exploration of sessions through a host (`exploreScheduled`): the
         /// session of `turns` up to where it comes to choose its next message with `at`
-        /// messages chosen. The session of `turns` with a budget of `at` messages reaches what
-        /// the prefix reached; a round that goes on from it is the session of `turns` and one
-        /// more turn at `at`, of a seed of the round's and what the exploration knew as it
-        /// began.
+        /// messages chosen, after the steps of the maker's script `script` where it names one
+        /// (`Script`), whose seed is then that of the first turn. The session of `turns` with a
+        /// budget of `at` messages reaches what the prefix reached; a round that goes on from it
+        /// is the session of `turns` and one more turn at `at`, of a seed of the round's and what
+        /// the exploration knew as it began.
         pub const Prefix = struct {
+            /// The place of the script in the maker's `scripts`, null for none.
+            script: ?u32 = null,
             turns: []const Turn,
             at: usize,
+        };
+
+        /// A script: the steps of a session named by what they are, not by seeds, which a
+        /// session takes in order from its start before it chooses anything (`courseScript`).
+        /// The world answers them as it answers any session, through a host on a scheduler, with
+        /// every invariant checked after every event. A step is taken once the session's last
+        /// message was answered; one that can't be taken then waits while an executor's outcome
+        /// is still to come, and fails the session otherwise, naming the step and what was shown
+        /// instead. Its session is that of the seed `seed`, of which the world's seed, the
+        /// effects it answers as the shell, the order of the scheduler and the values the
+        /// simulator makes for a step are drawn: the same script takes the same course. It plays
+        /// the shell for each effect a step names, from its start. After its last step, once
+        /// that is answered, the session chooses as a session of the seed does; an exploration
+        /// goes on from there (`exploreScheduled`, the maker's `scripts`).
+        pub const Script = struct {
+            /// What it brings a session to, as a failure and a violation name it.
+            name: []const u8,
+            seed: u64 = 0,
+            steps: []const Step,
+
+            /// How many messages its steps send at most: each but `settle`.
+            pub fn messages(script: *const Script) usize {
+                var n: usize = 0;
+                for (script.steps) |step| n += @intFromBool(step != .settle);
+                return n;
+            }
+        };
+
+        /// A step of a script (`Script`).
+        pub const Step = union(enum) {
+            /// Sends an action offered in the top view of a window, the newest of `window`'s
+            /// kind, or of any, that offers it, or by the app.
+            send: Send,
+            /// Edits the form of an open view of a window, the newest of `window`'s kind, or of
+            /// any, that has it open, with the fields given.
+            edit: Maybe(Edit, has_forms),
+            /// Edits every field of the form, each with a value of the simulator's maker: what
+            /// the world says a user could pick, or one made from the field's type.
+            fill: Maybe(Fill, has_forms),
+            /// The effect, which a call asked for, ends as `end` says: the session holds it as
+            /// the shell until this step.
+            effect: Maybe(Ending, has_effects),
+            /// The world changes from outside, as its `disturb` changes it with a generator of
+            /// this seed.
+            change: u64,
+            /// Goes on until nothing comes by itself: no executor's outcome is to come, and every
+            /// message of the session's was answered. A call that waits for the person waits on.
+            settle,
+
+            pub fn format(step: Step, w: *std.Io.Writer) std.Io.Writer.Error!void {
+                switch (step) {
+                    .send => |x| {
+                        try w.print("send {t}", .{x.action});
+                        if (x.payload != null) try w.writeAll(" with its payload");
+                    },
+                    .edit => |x| if (comptime has_forms)
+                        try w.print("edit {t}", .{std.meta.activeTag(x.fields)})
+                    else
+                        unreachable,
+                    .fill => |x| if (comptime has_forms) try w.print("fill {t}", .{x.form}) else unreachable,
+                    .effect => |x| if (comptime has_effects) {
+                        try w.print("end {t} ", .{x.effect});
+                        switch (x.end) {
+                            .result => try w.writeAll("with its result"),
+                            .aim => |aim| try w.print("as case {d} of the world's Aim", .{aim}),
+                            .fail => |err| try w.print("with {t}", .{err}),
+                        }
+                    } else unreachable,
+                    .change => |seed| try w.print("change from outside, seed {d}", .{seed}),
+                    .settle => try w.writeAll("settle"),
+                }
+            }
+        };
+
+        /// An action a script sends, and the payload it sends, or null for one of the
+        /// simulator's maker of values.
+        pub const Send = struct {
+            action: M.Action,
+            window: ?M.WindowKind = null,
+            payload: ?M.Payload = null,
+        };
+
+        /// An edit a script sends.
+        pub const Edit = struct {
+            fields: M.Fields,
+            window: ?M.WindowKind = null,
+        };
+
+        /// A form a script fills with values of the simulator's maker.
+        pub const Fill = struct {
+            form: M.Form,
+            window: ?M.WindowKind = null,
+        };
+
+        /// How a script ends an effect a call asked for.
+        pub const Ending = struct {
+            effect: M.Effect,
+            end: Finish = .result,
+        };
+
+        /// How a script ends an effect: with what the world's `execute` gives, aimed at a case of
+        /// the world's `Aim` by its number (`Finish.as`), where the world must give it, or failed
+        /// with an error an executor fails with, whose data the world's `fail` makes.
+        pub const Finish = union(enum) {
+            result,
+            aim: u16,
+            fail: M.Error,
+
+            /// Aimed at `aim`, a case of the world's `Aim`.
+            pub fn as(aim: anytype) Finish {
+                return .{ .aim = @backingInt(aim) };
+            }
         };
 
         /// What an exploration had reached as a round began (`Turn.known`): the points, but
@@ -4186,6 +4305,9 @@ pub fn Simulation(comptime M: type) type {
                     options: Options,
                     turns: []const Turn = &.{},
                     round: ?Round = null,
+                    /// The script it takes first, and its place in the maker's `scripts`.
+                    script: ?*const Script = null,
+                    script_index: ?u32 = null,
                 },
                 /// `replayHosted`, which runs the entry `at` of `entries`, counted from 1.
                 replay_hosted: struct { entries: []const HistoryEntry, at: usize = 0 },
@@ -4226,7 +4348,14 @@ pub fn Simulation(comptime M: type) type {
                             try w.writeAll(")\n");
                         }
                         try w.print("  a session through a host on a scheduler, seed {d}\n", .{n.seed});
-                        if (k.round != null) {
+                        if (k.script) |script| {
+                            try w.print("  it takes the script \"{s}\" first", .{script.name});
+                            if (k.script_index) |i| try w.print(", the maker's scripts[{d}]", .{i});
+                            try w.writeAll("; with its turns, it runs again by: courseScriptTurns(gpa, &maker, " ++
+                                "&script, ");
+                            try Turn.writeList(k.turns, w);
+                            try w.print(", {d}, ", .{k.budget});
+                        } else if (k.round != null) {
                             // Its turns hold what its round knew, which is not written out.
                             try w.writeAll("  its turns: ");
                             try Turn.writeList(k.turns, w);
@@ -4400,10 +4529,17 @@ pub fn Simulation(comptime M: type) type {
             /// reached, a line each, as Zig a list of points takes it, with how many seeds
             /// reached it and the seed of its prefix.
             pub fn writeThin(c: *const Coverage, w: *std.Io.Writer, fewer_than: usize) std.Io.Writer.Error!void {
-                for (c.reached) |r| if (r.seeds < fewer_than) try w.print(
-                    "    {f}, // {d} of {d} seeds; the prefix of seed {d}, {d} messages\n",
-                    .{ r.point, r.seeds, c.explorations.len, r.seed, r.prefix.at },
-                );
+                for (c.reached) |r| if (r.seeds < fewer_than) {
+                    try w.print("    {f}, // {d} of {d} seeds; the prefix of seed {d}, {d} messages", .{
+                        r.point,
+                        r.seeds,
+                        c.explorations.len,
+                        r.seed,
+                        r.prefix.at,
+                    });
+                    if (r.prefix.script) |i| try w.print(" after the maker's scripts[{d}]", .{i});
+                    try w.writeAll("\n");
+                };
             }
         };
 
@@ -4471,6 +4607,9 @@ pub fn Simulation(comptime M: type) type {
             /// each round's last turn.
             ran: usize = 0,
             replayed: usize = 0,
+            /// The maker's scripts, and the one the round that runs takes first, by its place.
+            scripts: []const Script = &.{},
+            round_script: ?u32 = null,
 
             /// Why a prefix is kept: its last message reached a point, or,
             /// for an action point no round reached, left the action
@@ -4516,6 +4655,15 @@ pub fn Simulation(comptime M: type) type {
                 /// asked for first after it in the round that kept it.
                 asked_before: Effects = .empty,
                 asked_after: Effects = .empty,
+                /// The script its session takes first, by its place in the maker's `scripts`.
+                script: ?u32 = null,
+                /// How many messages its round replays before its place: those of the script and
+                /// `at`.
+                replays: usize = 0,
+                /// It is the end of its script, which the exploration goes on from whatever it is
+                /// kept for, as rare as the rarest of the points its session reached, `reach`.
+                pinned: bool = false,
+                reach: []const u32 = &.{},
             };
 
             const Effects = std.bit_set.Static(effect_count);
@@ -4791,6 +4939,9 @@ pub fn Simulation(comptime M: type) type {
                         rare[e] = @min(rare[e], if (hits) |h| h[i] else 0);
                     };
                 }
+                for (ex.entries.items, rare) |e, *r| for (e.reach) |i| {
+                    r.* = @min(r.*, ex.hits[0][i]);
+                };
             }
 
             /// How many times more a prefix kept for what no round reached weighs than one
@@ -4843,8 +4994,8 @@ pub fn Simulation(comptime M: type) type {
             /// sent in every view that accepts it, whose routes took every case, is worth nothing
             /// for good, so the prefix forgets it.
             fn weight(ex: *const Explorer, e: *Entry, worth: []const u64, rare: u32) u64 {
-                if (e.kept == 0 or e.finished) return 0;
-                var w: u64 = 1024 * power(rare, e.at, ex.messages);
+                if ((e.kept == 0 and !e.pinned) or e.finished) return 0;
+                var w: u64 = 1024 * power(rare, e.replays, ex.messages);
                 var left: usize = 0;
                 for (e.available) |i| if (ex.unsent[action_of[i]] != 0 or ex.leadsOn(i)) {
                     e.available[left] = i;
@@ -4931,10 +5082,34 @@ pub fn Simulation(comptime M: type) type {
                 while (n < turns.len and turns[n].at < k - 1) n += 1;
                 entry.turns = try a.dupe(Turn, turns[0..n]);
                 entry.at = k - 1;
+                entry.script = ex.round_script;
+                entry.replays = entry.at + ex.scriptMessages(ex.round_script);
                 try ex.entries.append(ex.gpa, entry);
                 const index: u32 = @intCast(ex.entries.items.len - 1);
                 made[k - 1] = index;
                 return index;
+            }
+
+            /// How many messages the script at `script` of the maker's sends at most, 0 for none.
+            fn scriptMessages(ex: *const Explorer, script: ?u32) usize {
+                return ex.scripts[script orelse return 0].messages();
+            }
+
+            /// The round that ran took the script at `script` and no message after it: the place of
+            /// its end is a prefix, which a round goes on from by weight whatever it is kept for,
+            /// as rare as the rarest of the points `seen` that its session reached.
+            fn pin(ex: *Explorer, turns: []const Turn, script: u32, seen: *const PointSet) Allocator.Error!void {
+                const index = for (ex.entries.items, 0..) |e, i| {
+                    if (e.script == script and e.at == 0) break i;
+                } else made: {
+                    var made: [1]?u32 = .{null};
+                    break :made try ex.entryAt(turns, &made, 1, .{ .why = .reached, .point = 0 });
+                };
+                var its: std.ArrayList(u32) = .empty;
+                for (seen.at, 0..) |yes, i| if (yes) try its.append(ex.corpus.allocator(), @intCast(i));
+                const e = &ex.entries.items[index];
+                e.pinned = true;
+                e.reach = its.items;
             }
 
             /// The coverage so far, of the exploration of `seed`. It takes the corpus with it.
@@ -4952,7 +5127,7 @@ pub fn Simulation(comptime M: type) type {
                     ];
                     try reached_.append(a, .{
                         .point = p,
-                        .prefix = .{ .turns = e.turns, .at = e.at },
+                        .prefix = .{ .script = e.script, .turns = e.turns, .at = e.at },
                         .seed = seed,
                         .seeds = 1,
                     });
@@ -5231,6 +5406,9 @@ pub fn Simulation(comptime M: type) type {
                 /// How many messages its session chose before a quit of its own.
                 messages: usize,
                 options: Options,
+                /// The script its session took first, by its place in the maker's `scripts`, null
+                /// for none: `courseScriptTurns` with it runs the session again.
+                script: ?u32 = null,
             };
 
             pub fn deinit(v: HostedViolation) void {
@@ -5271,7 +5449,10 @@ pub fn Simulation(comptime M: type) type {
                         r.number,
                         r.seed,
                     });
-                    try w.print("courseTurns(gpa, &maker, violation.round.?.turns, {d}, ", .{r.messages});
+                    if (r.script) |i| {
+                        try w.print("courseScriptTurns(gpa, &maker, &Maker.scripts[{d}], " ++
+                            "violation.round.?.turns, {d}, ", .{ i, r.messages });
+                    } else try w.print("courseTurns(gpa, &maker, violation.round.?.turns, {d}, ", .{r.messages});
                     try Named.writeOptions(w, r.options);
                     try w.writeAll(")\n  with the turns the violation holds: ");
                     try Turn.writeList(r.turns, w);
@@ -5359,6 +5540,14 @@ pub fn Simulation(comptime M: type) type {
             /// The recorder the core's runtime had as the session began, as a project's log:
             /// what the runtime tells the session, the session tells it too.
             outer: ?Rt.Recorder = null,
+            /// The script the session takes first, if one (`Script`), and the place in the
+            /// maker's `scripts` it names it by, if it has one.
+            script: ?*const Script = null,
+            script_index: ?u32 = null,
+            /// The step of the script it takes next.
+            step: usize = 0,
+            /// It took every step of its script, and its last was answered.
+            scripted: bool = false,
 
             const Pending = struct {
                 number: u64,
@@ -5512,6 +5701,12 @@ pub fn Simulation(comptime M: type) type {
                 // A step of a call is handed out once.
                 std.debug.assert(!s.handed.contains(key) and !s.ran.contains(key));
                 try s.handed.put(sim.gpa, key, {});
+                // While a script runs, the effect its step ends stays for the step, and any other is
+                // answered at once.
+                if (s.scripting()) {
+                    if (s.stepEnds(request.waitsFor().?)) return;
+                    return s.runAsShell(request, request.stopping or sim.rt.isCancelling(request.call.id));
+                }
                 // In an exploration, an effect to fail stays, and one asked for after a step no
                 // report was late for yet, so that one can be; in a session that holds effects,
                 // one as likely as `Options.hold_chance`.
@@ -5538,12 +5733,21 @@ pub fn Simulation(comptime M: type) type {
             /// the host. The core thread holds the lock.
             fn runAsShell(s: *Session, request: *const Request, told: bool) Err!void {
                 if (comptime !has_effects) unreachable;
+                const caller: Caller = .{ .op = request.call.op, .task = request.call.task != null };
+                const aim = s.sim.aimFor(caller, request.waitsFor().?, request.call.id, request.step);
+                _ = try s.runAsShellAimed(request, told, aim);
+            }
+
+            /// `runAsShell`, aimed at the case `aim` of the world's `Aim`, or at none: what the
+            /// world says it gave.
+            fn runAsShellAimed(s: *Session, request: *const Request, told: bool, aim: ?u16) Err!Aiming {
+                if (comptime !has_effects) unreachable;
                 const sim = s.sim;
                 const a = sim.scratch.allocator();
                 const id = request.call.id;
                 const effect = request.waitsFor().?;
                 const caller: Caller = .{ .op = request.call.op, .task = request.call.task != null };
-                var aiming: Aiming = .{ .aim = sim.aimFor(caller, effect, id, request.step) };
+                var aiming: Aiming = .{ .aim = aim };
                 const outcome = executeHosted(sim.world, a, .{
                     .id = id,
                     .step = request.step,
@@ -5572,6 +5776,7 @@ pub fn Simulation(comptime M: type) type {
                     }),
                 };
                 try s.report(request, outcome, what);
+                return aiming;
             }
 
             /// The session reports `outcome` of the effect `request` waits for to the host, as
@@ -5754,6 +5959,11 @@ pub fn Simulation(comptime M: type) type {
             /// budget is sent or there is nothing to send now.
             fn choose(s: *Session) Err!void {
                 const sim = s.sim;
+                // A script's steps come first, each once the last was answered.
+                if (s.scripting()) {
+                    try s.takeSteps();
+                    if (s.scripting() or s.over) return;
+                }
                 // In an exploration, the outcome an executor brings of an effect in flight comes
                 // first now and then, as likely as an effect does not stay in flight, as an
                 // effect the session holds as the shell does: the session chooses at its event.
@@ -5765,6 +5975,233 @@ pub fn Simulation(comptime M: type) type {
                     if (!try sim.pickOne()) return s.idle();
                     s.sent += 1;
                     s.counted();
+                }
+            }
+
+            // ---- a script ----
+
+            /// Does the session take the steps of its script still: it has one, and not every
+            /// step was taken and answered?
+            fn scripting(s: *const Session) bool {
+                return s.script != null and !s.scripted;
+            }
+
+            /// Does the step the script takes next end an effect of `effect`?
+            fn stepEnds(s: *const Session, effect: M.Effect) bool {
+                if (comptime !has_effects) return false;
+                const script = s.script orelse return false;
+                if (s.step >= script.steps.len) return false;
+                return switch (script.steps[s.step]) {
+                    .effect => |x| x.effect == effect,
+                    else => false,
+                };
+            }
+
+            /// Takes the steps of the script, each once every message of the session's was
+            /// answered. A step that can't be taken waits while an executor's outcome is to come,
+            /// and fails the session otherwise. Once the last is answered, the script is done.
+            fn takeSteps(s: *Session) Err!void {
+                const script = s.script.?;
+                while (!s.over) {
+                    if (s.own.items.len != 0) return;
+                    if (s.step == script.steps.len) {
+                        s.scripted = true;
+                        return;
+                    }
+                    const coming = s.executorAnswers();
+                    const step = script.steps[s.step];
+                    const missing: ?[]const u8 = switch (step) {
+                        .settle => if (coming) return else null,
+                        .send => |x| try s.scriptSend(x),
+                        .edit => |x| if (comptime has_forms) try s.scriptEdit(x) else unreachable,
+                        .fill => |x| if (comptime has_forms) try s.scriptFill(x) else unreachable,
+                        .effect => |x| if (comptime has_effects) try s.scriptEffect(x) else unreachable,
+                        .change => |seed| if (try s.sim.change(seed)) null else "the world did not change",
+                    };
+                    if (s.over) return;
+                    if (missing) |why| {
+                        if (coming) return;
+                        return s.stepFailed(why);
+                    }
+                    s.step += 1;
+                }
+            }
+
+            /// The step the script takes next can't be taken, for `why`: a violation that names
+            /// the script, the step and what the last event showed.
+            fn stepFailed(s: *Session, why: []const u8) Err {
+                const sim = s.sim;
+                const a = sim.scratch.allocator();
+                const script = s.script.?;
+                const which = if (s.script_index) |i|
+                    a.print(" (the maker's scripts[{d}])", .{i}) catch return error.OutOfMemory
+                else
+                    "";
+                const shown = describe(a, s.last) catch return error.OutOfMemory;
+                return sim.violate("the script \"{s}\"{s} can't take its step {d} of {d}, {f}: {s}; shown: {s}", .{
+                    script.name,
+                    which,
+                    s.step + 1,
+                    script.steps.len,
+                    script.steps[s.step],
+                    why,
+                    shown,
+                });
+            }
+
+            /// What `shown` shows, as a failed step of a script says it: each window with its top
+            /// view, the actions it offers and those it withholds, and the app's.
+            fn describe(a: Allocator, shown: ?*const Shown) Allocator.Error![]const u8 {
+                const last = shown orelse return "nothing yet";
+                var out: std.Io.Writer.Allocating = .init(a);
+                const w = &out.writer;
+                for (last.windows, 0..) |*open, i| {
+                    if (i != 0) w.writeAll("; ") catch return error.OutOfMemory;
+                    describeWindow(w, open) catch return error.OutOfMemory;
+                }
+                if (last.app_actions.len != 0) {
+                    w.writeAll("; the app offers") catch return error.OutOfMemory;
+                    for (last.app_actions) |action| w.print(" {t}", .{action}) catch return error.OutOfMemory;
+                }
+                if (last.running.len != 0) {
+                    w.writeAll("; calls run:") catch return error.OutOfMemory;
+                    for (last.running) |r| w.print(" {t}", .{r.op}) catch return error.OutOfMemory;
+                }
+                return out.toOwnedSlice();
+            }
+
+            fn describeWindow(w: *std.Io.Writer, open: *const OpenWindow) std.Io.Writer.Error!void {
+                if (comptime M.names_windows) try w.print("{t} #{d}: ", .{ open.kind, open.id });
+                const top = open.top() orelse return w.writeAll("no view");
+                try w.print("{t} offers", .{top.view});
+                if (open.actions.len == 0) try w.writeAll(" nothing");
+                for (open.actions) |action| try w.print(" {t}", .{action});
+                if (open.withheld.len != 0) try w.writeAll(", withholds");
+                for (open.withheld) |x| try w.print(" {t} ({t})", .{ x.action, x.reason });
+            }
+
+            /// The window `kind` names, or any for null, the newest first, that `has` holds of.
+            fn newest(shown: *const Shown, kind: ?M.WindowKind, cx: anytype, comptime has: anytype) ?*const OpenWindow {
+                var i = shown.windows.len;
+                while (i > 0) {
+                    i -= 1;
+                    const w = &shown.windows[i];
+                    if (kind) |k| if (w.kind != k) continue;
+                    if (has(w, cx)) return w;
+                }
+                return null;
+            }
+
+            fn offers(w: *const OpenWindow, action: M.Action) bool {
+                return contains(w.actions, action);
+            }
+
+            fn opens(w: *const OpenWindow, form: M.Form) bool {
+                if (w.closing) return false;
+                for (w.stack) |*v| if (M.formOf(v.view) == form) return true;
+                return false;
+            }
+
+            /// Sends the action of a step where it is offered; else why not.
+            fn scriptSend(s: *Session, x: Send) Err!?[]const u8 {
+                const sim = s.sim;
+                const a = sim.scratch.allocator();
+                const shown = s.last orelse return "nothing is shown yet";
+                const w: ?*const OpenWindow = newest(shown, x.window, x.action, offers) orelse
+                    if (x.window == null and contains(shown.app_actions, x.action))
+                        null
+                    else
+                        return try a.print("{t} is not offered", .{x.action});
+                const payload = x.payload orelse sim.payloadOf(x.action, defOf(w, x.action).?, w) catch |e| switch (e) {
+                    error.NoValue => return "the world has no value for its payload now",
+                    else => |other| return other,
+                };
+                if (!try sim.send(if (w) |open| Simulator.atOf(shown, open) else null, x.action, payload))
+                    return try a.print("{t} is not offered", .{x.action});
+                return null;
+            }
+
+            /// Edits the form of a step where a window has it open; else why not.
+            fn scriptEdit(s: *Session, x: Edit) Err!?[]const u8 {
+                if (comptime !has_forms) unreachable;
+                const a = s.sim.scratch.allocator();
+                const form = std.meta.activeTag(x.fields);
+                const shown = s.last orelse return "nothing is shown yet";
+                const w = newest(shown, x.window, form, opens) orelse
+                    return try a.print("no view has {t} open", .{form});
+                if (!try s.sim.edit(Simulator.atOf(shown, w), x.fields))
+                    return try a.print("{t} takes no edit", .{form});
+                return null;
+            }
+
+            /// Fills the form of a step with values of the simulator's maker, where a window has it
+            /// open; else why not.
+            fn scriptFill(s: *Session, x: Fill) Err!?[]const u8 {
+                if (comptime !has_forms) unreachable;
+                const sim = s.sim;
+                const a = sim.scratch.allocator();
+                const shown = s.last orelse return "nothing is shown yet";
+                const w = newest(shown, x.window, x.form, opens) orelse
+                    return try a.print("no view has {t} open", .{x.form});
+                switch (x.form) {
+                    inline else => |form| {
+                        const F = @FieldType(M.Fields, @tagName(form));
+                        if (F == void) return "the form has no fields";
+                        const info = @typeInfo(F).@"struct";
+                        var fields: F = undefined;
+                        inline for (info.field_names, info.field_types) |name, Field| {
+                            const optional = @typeInfo(Field) == .optional;
+                            const Child = if (optional) @typeInfo(Field).optional.child else Field;
+                            const place: Place = .{ .form = form };
+                            @field(fields, name) = sim.typedText(Child, place, name, w) catch |e| switch (e) {
+                                error.NoValue => if (optional) null else return try a.print(
+                                    "the world has no value for {s} now",
+                                    .{name},
+                                ),
+                                else => |other| return other,
+                            };
+                        }
+                        const all = @unionInit(M.Fields, @tagName(form), fields);
+                        if (!try sim.edit(Simulator.atOf(shown, w), all))
+                            return try a.print("{t} takes no edit", .{form});
+                        return null;
+                    },
+                }
+            }
+
+            /// Ends the effect of a step that a call asked for, which the session holds as the
+            /// shell, as the step says; else why not.
+            fn scriptEffect(s: *Session, x: Ending) Err!?[]const u8 {
+                if (comptime !has_effects) unreachable;
+                const sim = s.sim;
+                const a = sim.scratch.allocator();
+                const index = for (sim.held.items, 0..) |h, i| {
+                    if (h.shell and h.request.waitsFor().? == x.effect and sim.inFlight(h.request.call.id)) break i;
+                } else return try a.print("no call asked for {t}", .{x.effect});
+                switch (x.end) {
+                    .result, .aim => {
+                        const aim: ?u16 = if (x.end == .aim) x.end.aim else null;
+                        if (aim) |n| if (n >= max_aims or sim.world.aims[@backingInt(x.effect)] &
+                            (@as(u16, 1) << @intCast(n)) == 0)
+                            return try a.print("the world names no case {d} of its Aim for {t}", .{ n, x.effect });
+                        const h = sim.held.orderedRemove(index);
+                        defer sim.freeHeld(h);
+                        const key: Key = .{ .id = h.request.call.id, .step = h.request.step };
+                        const gave = try s.runAsShellAimed(h.request, s.stopped.contains(key), aim);
+                        if (aim) |n| if (gave.ended_as != n) return s.stepFailed(
+                            try a.print("the world ended it as {s}", .{
+                                if (gave.ended_as) |as| try a.print("case {d}", .{as}) else "no case of its Aim",
+                            }),
+                        );
+                        return null;
+                    },
+                    .fail => |err| {
+                        if (!Simulator.reportable(err))
+                            return try a.print("no executor ends an effect with {t}", .{err});
+                        if (!try sim.fail(index, err, sim.leftSeed()))
+                            return try a.print("the world can't fail it with {t} now", .{err});
+                        return null;
+                    },
                 }
             }
 
@@ -6209,6 +6646,55 @@ pub fn Simulation(comptime M: type) type {
             return courseOn(gpa, maker, .{ .turns = turns, .budget = budget, .options = options });
         }
 
+        /// A session on a scheduler that takes the steps of `script` first, on its seed, and then
+        /// chooses `budget` messages as a session of that seed does, and a quit of its own
+        /// (`Script`). A step that can't be taken ends it as a violation that names the step and
+        /// what was shown. The same script takes the same course.
+        pub fn courseScript(
+            gpa: Allocator,
+            maker: anytype,
+            script: *const Script,
+            budget: usize,
+            options: Options,
+        ) !Course {
+            const turns: []const Turn = &.{.{ .at = 0, .seed = script.seed }};
+            return courseScriptTurns(gpa, maker, script, turns, budget, options);
+        }
+
+        /// `courseScript` of the session of `turns` (`courseTurns`) after the script, whose first
+        /// turn holds the script's seed: the places of the turns are counted from the script's end,
+        /// as a round of an exploration that goes on from it counts them, and its violation names
+        /// the call that runs it again.
+        pub fn courseScriptTurns(
+            gpa: Allocator,
+            maker: anytype,
+            script: *const Script,
+            turns: []const Turn,
+            budget: usize,
+            options: Options,
+        ) !Course {
+            return courseOn(gpa, maker, .{
+                .turns = turns,
+                .budget = budget,
+                .options = options,
+                .script = script,
+                .script_index = scriptIndex(@TypeOf(maker.*), script),
+            });
+        }
+
+        /// The scripts the maker of the type `Maker` declares: `pub const scripts = [_]Script{ …
+        /// }`, none where it declares none.
+        fn scriptsOf(comptime Maker: type) []const Script {
+            if (comptime !@hasDecl(Maker, "scripts")) return &.{};
+            return &Maker.scripts;
+        }
+
+        /// The place of `script` in the maker's `scripts`, null where it is none of them.
+        fn scriptIndex(comptime Maker: type, script: *const Script) ?u32 {
+            for (scriptsOf(Maker), 0..) |*each, i| if (each == script) return @intCast(i);
+            return null;
+        }
+
         /// What a session through a host is asked: its turns, the first of which holds its seed,
         /// how many messages it chooses before a quit of its own, the simulator's options, and,
         /// in a round of an exploration, the explorer it tells what it reaches and the round,
@@ -6219,6 +6705,10 @@ pub fn Simulation(comptime M: type) type {
             options: Options,
             explorer: ?*Explorer = null,
             round: ?Named.Round = null,
+            /// The script the session takes first, whose seed is that of the first turn, and its
+            /// place in the maker's `scripts`, where it has one.
+            script: ?*const Script = null,
+            script_index: ?u32 = null,
 
             fn seed(asked: *const Asked) u64 {
                 return asked.turns[0].seed;
@@ -6347,8 +6837,10 @@ pub fn Simulation(comptime M: type) type {
         /// chooses nothing as likely as an effect of the shell's is answered at once, and chooses
         /// at the event of its outcome. It keeps the round's features
         /// (`budget.swarm`) from its last turn on, drawn from its seed, and again where
-        /// `Swarm.messages` says. The first round starts
-        /// from nothing, and so does one in `budget.starts`. `budget.rounds` bounds the rounds,
+        /// `Swarm.messages` says. Each script of the maker's `scripts` runs first, as a round that
+        /// sends nothing after it, and the place of its end is a prefix whatever it is kept for,
+        /// as rare as the rarest point its session reached (`Explorer.pin`). The first round
+        /// after them starts from nothing, and so does one in `budget.starts`. `budget.rounds` bounds the rounds,
         /// and `budget.total_messages` the messages they choose, those they replay too: a round
         /// begins while fewer were chosen. The exploration ends before when every point is
         /// reached but those the maker
@@ -6425,29 +6917,47 @@ pub fn Simulation(comptime M: type) type {
             var violation: ?HostedViolation = null;
             errdefer if (violation) |v| v.deinit();
             const total = budget.total_messages orelse std.math.maxInt(usize);
-            while (rounds < budget.rounds and ex.ran < total and ex.count() + ex.named < points.len) {
+            const scripts = comptime scriptsOf(@TypeOf(maker.*));
+            ex.scripts = scripts;
+            // Each script runs first, as a round of its own that sends nothing after it: its end
+            // is a place the rounds go on from (`Explorer.pin`).
+            var scripted: usize = 0;
+            while (scripted < scripts.len or
+                (rounds < budget.rounds and ex.ran < total and ex.count() + ex.named < points.len))
+            {
                 rounds += 1;
                 const options: Options = .{
                     .swarm = budget.swarm,
                     .replay_log = if (budget.replay_every) |every| rounds % every == 0 else false,
                 };
-                const from_nothing = budget.starts != 0 and (rounds - 1) % budget.starts == 0;
-                const chosen = if (rounds == 1 or from_nothing) null else try ex.choose(r);
+                const script: ?u32 = if (scripted < scripts.len) @intCast(scripted) else null;
+                const after = rounds - scripted;
+                const from_nothing = budget.starts != 0 and (after - 1) % budget.starts == 0;
+                const chosen = if (script != null or after == 1 or from_nothing) null else try ex.choose(r);
                 ex.begin();
-                const known = try ex.knownNow(if (chosen) |i| &ex.entries.items[i] else null);
                 turns.clearRetainingCapacity();
-                if (chosen) |i| {
+                if (script) |i| {
+                    try turns.append(gpa, .{ .at = 0, .seed = scripts[i].seed });
+                } else if (chosen) |i| {
+                    const known = try ex.knownNow(&ex.entries.items[i]);
                     const entry = &ex.entries.items[i];
                     try turns.appendSlice(gpa, entry.turns);
                     try turns.append(gpa, .{ .at = entry.at, .seed = r.int(u64), .known = known });
-                } else try turns.append(gpa, .{ .at = 0, .seed = r.int(u64), .known = known });
-                const messages = turns.getLast().at + budget.messages;
+                } else {
+                    const known = try ex.knownNow(null);
+                    try turns.append(gpa, .{ .at = 0, .seed = r.int(u64), .known = known });
+                }
+                const takes: ?u32 = script orelse if (chosen) |i| ex.entries.items[i].script else null;
+                ex.round_script = takes;
+                const messages = if (script != null) 0 else turns.getLast().at + budget.messages;
                 const course = try courseOn(gpa, maker, .{
                     .turns = turns.items,
                     .budget = messages,
                     .options = options,
                     .explorer = &ex,
                     .round = .{ .seed = seed, .budget = budget, .number = rounds },
+                    .script = if (scripts.len == 0) null else if (takes) |i| &scripts[i] else null,
+                    .script_index = takes,
                 });
                 if (course.problem != null) {
                     var found = course.violation().?;
@@ -6458,16 +6968,23 @@ pub fn Simulation(comptime M: type) type {
                         .turns = typed.clone(found.arena.allocator(), turns.items),
                         .messages = messages,
                         .options = options,
+                        .script = takes,
                     };
                     violation = found;
                     break;
                 }
-                course.deinit();
-                // The session came to the place of each number of messages chosen, up to all.
+                defer course.deinit();
+                // The session came to the place of each number of messages chosen, up to all, after
+                // the messages of its script.
                 const ran = ex.ends.items.len -| 1;
-                ex.ran += ran;
-                ex.replayed += @min(ran, turns.getLast().at);
+                const before = ex.scriptMessages(takes);
+                ex.ran += ran + before;
+                ex.replayed += @min(ran, turns.getLast().at) + if (script == null) before else 0;
                 try ex.keep(turns.items, chosen);
+                if (script) |i| {
+                    try ex.pin(turns.items, i, &course.reached);
+                    scripted += 1;
+                }
             }
             return .{ .violation = violation, .coverage = try ex.coverage(seed, rounds) };
         }
@@ -6548,6 +7065,16 @@ pub fn Simulation(comptime M: type) type {
             for (asked.turns) |turn| if (turn.known) |known| {
                 for (&session.shells, 0..) |*shell, e| shell.* = shell.* or known.shells.isSet(e);
             };
+            // A script's session plays the shell for each effect a step of it ends.
+            if (asked.script) |script| {
+                std.debug.assert(script.seed == seed);
+                session.script = script;
+                session.script_index = asked.script_index;
+                if (comptime has_effects) for (script.steps) |step| switch (step) {
+                    .effect => |x| session.shells[@backingInt(x.effect)] = true,
+                    else => {},
+                };
+            }
             session.turns = asked.turns[1..];
             sim.known = asked.turns[0].known;
             session.scheduled = scheduled;
@@ -6578,6 +7105,8 @@ pub fn Simulation(comptime M: type) type {
                     .options = options,
                     .turns = asked.turns,
                     .round = asked.round,
+                    .script = asked.script,
+                    .script_index = asked.script_index,
                 } },
                 .sim = &sim,
                 .hosted = &session,
