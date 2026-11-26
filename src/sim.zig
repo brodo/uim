@@ -63,8 +63,10 @@
 //! where it reached something new (`Prefix`), with a turn of its own, and prefers what no round
 //! reached as the round of its turn began (`Turn.known`): an action never sent in its view, or one
 //! that leads to a way of a route that no round took, an edit where an action never sent waits for
-//! a valid form, an error an effect never ended with, and a report late for a step whose effect
-//! none was late for. A point the maker names in its `never` counts as reached, is not missed, and
+//! a valid form, an error an effect never ended with, an end of the world's `Aim` no effect of a
+//! call of its operation ended as, the answer and the cancel of a question no call of its
+//! operation got there, and a report late for a step whose effect none was late for. A point the
+//! maker names in its `never` counts as reached, is not missed, and
 //! a round that reaches it is a violation. It runs each seed it is given on a thread of its own,
 //! and returns the violation of the first seed in the list that found one, named by its round, and
 //! a `Coverage` of all of them: the points a seed reached, each with the shortest prefix, how many
@@ -1351,8 +1353,8 @@ pub fn Simulation(comptime M: type) type {
         };
 
         /// What an exploration had reached as a round began (`Turn.known`): the points, but
-        /// those the maker names, and for each effect and error whether the effect ended with
-        /// the error.
+        /// those the maker names, for each effect and error whether the effect ended with the
+        /// error, and for each operation the ends of the world's `Aim` its calls' effects ended as.
         pub const Known = struct {
             points: std.bit_set.Static(layout.len) = .empty,
             tried: std.bit_set.Static(effect_count * error_count) = .empty,
@@ -1367,7 +1369,23 @@ pub fn Simulation(comptime M: type) type {
             /// (`Session.shells`), as a report is late through a host only for a step the shell
             /// ran while its call waits at a later effect of the shell's.
             shells: std.bit_set.Static(effect_count) = .empty,
+            /// For each operation, of a task's call or another, and case of the world's `Aim`,
+            /// whether an effect of such a call ended as it (`aimIndex`).
+            aimed: std.bit_set.Static(aim_slots) = .empty,
         };
+
+        /// The operation of a call, and whether it is a task's: a task's call goes otherwise
+        /// than one of the person's, as it never asks, so an end of its effect counts apart.
+        pub const Caller = struct { op: M.Operation, task: bool };
+
+        /// Room for whether a call of each operation, of a task or not, ended an effect as each
+        /// case of an `Aim`.
+        const aim_slots = tables.operations.len * 2 * max_aims;
+
+        fn aimIndex(caller: Caller, aim: u16) usize {
+            if (comptime !has_operations) unreachable;
+            return (@as(usize, @backingInt(caller.op)) * 2 + @intFromBool(caller.task)) * max_aims + aim;
+        }
 
         fn ownError(op: M.Operation, route: m.Index) ?M.Error {
             if (comptime !has_operations) unreachable;
@@ -1402,6 +1420,22 @@ pub fn Simulation(comptime M: type) type {
             /// replaced it. What stopping means is the world's, as it is an executor's: it ends
             /// the effect with `Cancelled` (`job.fail(.Cancelled, cause)`), or runs it to its end.
             told_to_stop: bool = false,
+            /// The end a session aims the effect at, and the end the world says it gave: each a
+            /// case of the world's `Aim`, by its number (`aimedAt`, `endAs`).
+            aiming: Aiming = .{},
+
+            /// The case of the world's `Aim` the session aims the effect at, null for none: the
+            /// world gives that end where it can, as by its own coin.
+            pub fn aimedAt(job: *const Job, comptime Aim: type) ?Aim {
+                const n = job.aiming.aim orelse return null;
+                return @fromBackingInt(@intCast(n));
+            }
+
+            /// The effect ends as `aim`, a case of the world's `Aim`: whether a session aimed it
+            /// there or the world's own coin chose it.
+            pub fn endAs(job: *Job, aim: anytype) void {
+                job.aiming.ended_as = @backingInt(aim);
+            }
 
             /// Ends the effect with an error: `return job.fail(err, cause)`
             /// from `execute`, with the failure `OpError.of(err, cause)`. The
@@ -1412,6 +1446,13 @@ pub fn Simulation(comptime M: type) type {
                 return error.OpFailed;
             }
         };
+
+        /// What a session aims an effect's end at, and what the world says it gave: each a case of
+        /// the world's `Aim` by its number, null for none (`World.of`, `Job.aimedAt`, `Job.endAs`).
+        pub const Aiming = struct { aim: ?u16 = null, ended_as: ?u16 = null };
+
+        /// The most cases a world's `Aim` has.
+        pub const max_aims = 16;
 
         /// The errors of `error_data` an executor fails with, whose data the world's `fail`
         /// makes: those that are not among the `core_errors`, which only the app core raises.
@@ -1439,9 +1480,14 @@ pub fn Simulation(comptime M: type) type {
             takes_calls: bool = false,
             /// It has the hook `ended`: a run may end with an error that carries data.
             ends_with_data: bool = false,
+            /// For each effect, the cases of its `Aim` a session may aim it at, a bit each by
+            /// number: none where it declares no `Aim`.
+            aims: *const [effect_count]u16 = &no_aims,
+
+            const no_aims: [effect_count]u16 = @splat(0);
 
             pub const VTable = struct {
-                execute: *const fn (Allocator, *anyopaque, *const Request, bool) anyerror!Outcome,
+                execute: *const fn (Allocator, *anyopaque, *const Request, bool, *Aiming) anyerror!Outcome,
                 candidates: *const fn (
                     Allocator,
                     *anyopaque,
@@ -1543,6 +1589,15 @@ pub fn Simulation(comptime M: type) type {
             ///   error an executor fails with (`executor_data_errors`). Default: none, and the
             ///   simulator ends no run with an error that carries data. An error without data needs
             ///   nothing: the simulator ends a run with its name and the cause "simulated".
+            /// - `Aim`, an enum of at most `max_aims` cases, and `aims(comptime effect) []const
+            ///   Aim`: the ends of an effect, among those of its result, that a session of an
+            ///   exploration may aim it at, as it aims at an error the effect never ended with,
+            ///   such as a result that leads the app core to ask the person. `execute` reads the
+            ///   aim (`job.aimedAt(Aim)`) and gives that end where it can, and says by
+            ///   `job.endAs(aim)` that it gave one, aimed or by its own coin: a session aims a
+            ///   call of an operation at an end no call of that operation was seen to give. The
+            ///   aim is the session's, and a replay hands `execute` the same. Default: none, and
+            ///   no effect is aimed.
             pub fn of(impl: anytype) World {
                 const T = @typeInfo(@TypeOf(impl)).pointer.child;
                 comptime {
@@ -1559,14 +1614,21 @@ pub fn Simulation(comptime M: type) type {
                     fn self(p: *anyopaque) *T {
                         return @ptrCast(@alignCast(p));
                     }
-                    fn execute(a: Allocator, p: *anyopaque, request: *const Request, told: bool) anyerror!Outcome {
+                    fn execute(
+                        a: Allocator,
+                        p: *anyopaque,
+                        request: *const Request,
+                        told: bool,
+                        aiming: *Aiming,
+                    ) anyerror!Outcome {
                         if (comptime !has_effects) unreachable;
                         switch (request.waitsFor().?) {
                             inline else => |effect| {
                                 const name = @tagName(effect);
                                 if (comptime !@hasDecl(T, "execute"))
                                     return .{ .result = @unionInit(M.Result, name, {}) };
-                                var job: Job = .{ .request = request, .told_to_stop = told };
+                                var job: Job = .{ .request = request, .told_to_stop = told, .aiming = aiming.* };
+                                defer aiming.ended_as = job.aiming.ended_as;
                                 const result: M.ResultOf(effect) = self(p).execute(a, effect, &job) catch |e| {
                                     const reported: anyerror = e;
                                     if (reported == error.OpFailed) if (job.failure) |f| return .{ .failure = f };
@@ -1673,6 +1735,25 @@ pub fn Simulation(comptime M: type) type {
                     .leaves = @hasDecl(T, "left"),
                     .takes_calls = @hasDecl(T, "calls"),
                     .ends_with_data = @hasDecl(T, "ended"),
+                    .aims = if (@hasDecl(T, "Aim")) &AimsOf(T).table else &no_aims,
+                };
+            }
+
+            /// The aims `T` declares for each effect, a bit each (`of`).
+            fn AimsOf(comptime T: type) type {
+                return struct {
+                    const table: [effect_count]u16 = blk: {
+                        const cases = @typeInfo(T.Aim).@"enum".field_names.len;
+                        if (cases > max_aims) @compileError(@typeName(T) ++ ".Aim has more than " ++
+                            std.fmt.comptimePrint("{d}", .{max_aims}) ++ " cases");
+                        if (!@hasDecl(T, "aims")) @compileError(@typeName(T) ++ " declares `Aim` and no `aims`");
+                        var out: [effect_count]u16 = @splat(0);
+                        for (&out, 0..) |*bits, e| {
+                            const effect: M.Effect = @fromBackingInt(e);
+                            for (T.aims(effect)) |aim| bits.* |= @as(u16, 1) << @backingInt(aim);
+                        }
+                        break :blk out;
+                    };
                 };
             }
         };
@@ -1808,8 +1889,10 @@ pub fn Simulation(comptime M: type) type {
         pub const Tally = struct {
             /// The message the runtime handles last.
             message: Heard = .other,
-            /// The effect each step of a call asked for, which names the effect a report is for.
-            asked: Maybe(std.AutoHashMapUnmanaged(Key, M.Effect), has_effects) = if (has_effects) .empty else {},
+            /// The effect each step of a call asked for, which names the effect a report is for,
+            /// and the call's operation, of a task or not, which an exploration aims an effect
+            /// for (`Simulator.aimFor`).
+            asked: Maybe(std.AutoHashMapUnmanaged(Key, AskedFor), has_effects) = if (has_effects) .empty else {},
 
             pub fn deinit(t: *Tally, gpa: Allocator) void {
                 if (has_effects) t.asked.deinit(gpa);
@@ -1837,7 +1920,9 @@ pub fn Simulation(comptime M: type) type {
             ) Allocator.Error!void {
                 if (comptime has_effects) for (started) |asks| {
                     const effect = asks.waitsFor().?;
-                    try t.asked.put(gpa, .{ .id = asks.call.id, .step = asks.step }, effect);
+                    const caller: Caller = .{ .op = asks.call.op, .task = asks.call.task != null };
+                    const key: Key = .{ .id = asks.call.id, .step = asks.step };
+                    try t.asked.put(gpa, key, .{ .effect = effect, .caller = caller });
                     sink.reach(.{ .asked = effect });
                 };
                 if (ev == .shown) shownIn(ev.shown, sink);
@@ -1849,7 +1934,7 @@ pub fn Simulation(comptime M: type) type {
                     .start => |s| if (taken) sink.reach(.{ .task = s.task }),
                     .resolve => |r| {
                         if (comptime !has_effects) unreachable;
-                        const effect = t.asked.get(.{ .id = r.id, .step = r.step }) orelse return;
+                        const effect = (t.asked.get(.{ .id = r.id, .step = r.step }) orelse return).effect;
                         if (stale) {
                             sink.reach(.{ .stale = effect });
                         } else if (taken) {
@@ -1858,7 +1943,7 @@ pub fn Simulation(comptime M: type) type {
                     },
                     .progress => |key| if (stale) {
                         if (comptime !has_effects) unreachable;
-                        if (t.asked.get(key)) |effect| sink.reach(.{ .stale = effect });
+                        if (t.asked.get(key)) |asked| sink.reach(.{ .stale = asked.effect });
                     },
                     .end => |e| if (taken) if (e.source) |source| sink.reach(.{ .source_ended = source }),
                     .cancel, .other => {},
@@ -2060,6 +2145,10 @@ pub fn Simulation(comptime M: type) type {
             /// In such a session: for each source and error, and none, whether a run of the source
             /// ended by itself with it in the session (`endIndex`).
             ended_here: std.bit_set.Static(source_count * (error_count + 1)) = .empty,
+            /// In such a session: for each operation, of a task's call or another, and case of
+            /// the world's `Aim`, whether an effect of such a call ended as it in the session
+            /// (`aimIndex`).
+            aimed_here: std.bit_set.Static(aim_slots) = .empty,
 
             /// A simulator for a runtime that has not been started. `rt` and
             /// what `world` points to must outlive it. While it runs, it is the
@@ -2141,13 +2230,70 @@ pub fn Simulation(comptime M: type) type {
                 return known.tried.isSet(i) or sim.tried_here.isSet(i);
             }
 
+            /// In an exploration, the end to aim the effect `effect` of a call of `caller` at,
+            /// the call `id` at `step`: a case of the world's `Aim` that the world names for the
+            /// effect and that no effect of such a call ended as, as `reachedAt` counts. One of
+            /// them by the call and the step, so that the session's generator is not moved.
+            fn aimFor(sim: *const Simulator, caller: Caller, effect: M.Effect, id: u64, step: u32) ?u16 {
+                if (comptime !has_operations) return null;
+                const bits = sim.world.aims[@backingInt(effect)];
+                if (bits == 0) return null;
+                const known = sim.known orelse return null;
+                var open: [max_aims]u16 = undefined;
+                var n: usize = 0;
+                for (0..max_aims) |k| {
+                    if (bits & (@as(u16, 1) << @intCast(k)) == 0) continue;
+                    const i = aimIndex(caller, @intCast(k));
+                    if (known.aimed.isSet(i) or sim.aimed_here.isSet(i)) continue;
+                    open[n] = @intCast(k);
+                    n += 1;
+                }
+                if (n == 0) return null;
+                return open[@intCast((id *% 31 +% step) % n)];
+            }
+
+            /// An effect of a call of `caller` ended as the world says in `aiming`.
+            fn endedAs(sim: *Simulator, caller: Caller, aiming: Aiming) void {
+                if (comptime !has_operations) return;
+                const aim = aiming.ended_as orelse return;
+                if (aim >= max_aims) return;
+                const i = aimIndex(caller, aim);
+                sim.aimed_here.set(i);
+                if (sim.explorer) |ex| ex.aimed.set(i);
+            }
+
             /// In an exploration, is `action` in `view` one to send: never sent there, or it
-            /// leads to a case of a route that was never taken?
-            fn wants(sim: *const Simulator, view: M.View, action: M.Action) bool {
+            /// leads to a case of a route that was never taken, or, where a call of `asking`
+            /// asks with `view`, it answers or cancels the question and no call of `asking` was
+            /// answered or cancelled so there?
+            fn wants(sim: *const Simulator, view: M.View, action: M.Action, asking: ?M.Operation) bool {
                 const i = pointIndex(.{ .action = .{ .view = view, .action = action } }) orelse return false;
                 if (!sim.reachedAt(i)) return true;
                 for (leads_to[i]) |p| if (!sim.reachedAt(p)) return true;
-                return false;
+                return sim.endsQuestion(view, action, asking);
+            }
+
+            /// In an exploration, does `action` answer or cancel the question a call of `asking`
+            /// asks with `view`, where no call of `asking` was answered or cancelled so there?
+            fn endsQuestion(sim: *const Simulator, view: M.View, action: M.Action, asking: ?M.Operation) bool {
+                if (comptime !has_operations) return false;
+                const op = asking orelse return false;
+                const info = findAccepted(view, action) orelse return false;
+                const asked: Point.Asking = .{ .op = op, .view = view };
+                const p: Point = switch (info.def.question orelse return false) {
+                    .answer => .{ .answered = asked },
+                    .cancel => .{ .question_cancelled = asked },
+                };
+                return !sim.wasReached(p);
+            }
+
+            /// The operation of the call that asks with the top view of the window `w` of
+            /// `shown`, if one does.
+            fn askingIn(shown: *const Shown, w: *const OpenWindow) ?M.Operation {
+                if (comptime !has_operations) return null;
+                const view = (w.top() orelse return null).view;
+                for (shown.running) |r| if (r.window == w.id) if (r.asking) |asked| if (asked == view) return r.op;
+                return null;
             }
 
             /// In an exploration, is the effect `request` waits for one to
@@ -2193,7 +2339,8 @@ pub fn Simulation(comptime M: type) type {
             }
 
             /// In an exploration, does the top view of a window have an available action never
-            /// sent there, which the round keeps?
+            /// sent there, or one that ends a question no call of its operation ended so
+            /// (`endsQuestion`), which the round keeps?
             fn unsentAvailable(sim: *Simulator) Err!bool {
                 if (!sim.exploring()) return false;
                 for (sim.rt.windows(sim.scratch.allocator())) |ref| {
@@ -2203,31 +2350,38 @@ pub fn Simulation(comptime M: type) type {
                         if (!sim.wasReached(.{ .action = .{ .view = view, .action = action } })) return true;
                     }
                 }
+                const shown = sim.shownNow() orelse return false;
+                for (shown.windows) |*w| if (askingIn(shown, w)) |op| for (w.actions) |action| {
+                    if (sim.keepsAction(action) and sim.endsQuestion(w.top().?.view, action, op)) return true;
+                };
                 return false;
             }
 
-            /// In an exploration, the form of the top view of the window `w` if an edit is what
-            /// is missing there: the form is not valid, the view accepts an action that needs a
-            /// valid form and was never sent there, and fewer than `edit_tries` edits of this
+            /// In an exploration, the form of the top view of the window `w` of `shown` if an
+            /// edit is what is missing there: the form is not valid, the view accepts an action
+            /// that needs a valid form and was never sent there, or that answers a question no
+            /// call of its operation was answered so, and fewer than `edit_tries` edits of this
             /// round left the form invalid there. None for a window whose close waits.
-            fn formToFill(sim: *const Simulator, w: *const OpenWindow) ?M.Form {
+            fn formToFill(sim: *const Simulator, shown: *const Shown, w: *const OpenWindow) ?M.Form {
                 if (comptime !has_forms) return null;
                 if (!sim.exploring()) return null;
                 const form = w.form orelse return null;
                 const view = (w.top() orelse return null).view;
-                if (w.closing or form.valid or !sim.unsentNeedsForm(view)) return null;
+                if (w.closing or form.valid or !sim.unsentNeedsForm(view, askingIn(shown, w))) return null;
                 if (sim.invalid_edits[@backingInt(view)] >= edit_tries) return null;
                 return form.form();
             }
 
-            /// Does `view` accept an action that needs a valid form, was never sent there, and
-            /// that the round keeps?
-            fn unsentNeedsForm(sim: *const Simulator, view: M.View) bool {
+            /// Does `view` accept an action that needs a valid form, that the round keeps, and
+            /// that was never sent there, or ends a question of a call of `asking` no call of it
+            /// ended so (`endsQuestion`)?
+            fn unsentNeedsForm(sim: *const Simulator, view: M.View, asking: ?M.Operation) bool {
                 for (viewOf(view).accepts) |info| {
                     if (!info.def.valid_form) continue;
                     const action: M.Action = @fromBackingInt(@intCast(info.def.action));
                     if (!sim.keepsAction(action)) continue;
                     if (!sim.wasReached(.{ .action = .{ .view = view, .action = action } })) return true;
+                    if (sim.endsQuestion(view, action, asking)) return true;
                 }
                 return false;
             }
@@ -2237,13 +2391,13 @@ pub fn Simulation(comptime M: type) type {
             fn editMissing(sim: *Simulator) Err!bool {
                 if (comptime !has_forms) return false;
                 if (!sim.exploring()) return false;
-                const missing = for (sim.rt.windows(sim.scratch.allocator())) |ref| {
-                    const view = (sim.rt.top(ref.id) orelse continue).view;
-                    if (sim.unsentNeedsForm(view)) break true;
+                const shown = sim.shownNow() orelse return false;
+                const missing = for (shown.windows) |*w| {
+                    const view = (w.top() orelse continue).view;
+                    if (sim.unsentNeedsForm(view, askingIn(shown, w))) break true;
                 } else false;
                 if (!missing) return false;
-                const shown = sim.shownNow() orelse return false;
-                for (shown.windows) |*w| if (sim.formToFill(w) != null) return true;
+                for (shown.windows) |*w| if (sim.formToFill(shown, w) != null) return true;
                 return false;
             }
 
@@ -2741,8 +2895,8 @@ pub fn Simulation(comptime M: type) type {
                 var fresh: std.ArrayList(Aimed) = .empty;
                 var quits: std.ArrayList(Aimed) = .empty;
                 var places: std.ArrayList(Offered) = .empty;
-                for (shown.windows) |*w| try sim.sortOffered(a, w, w.actions, &fresh, &quits, &places);
-                try sim.sortOffered(a, null, shown.app_actions, &fresh, &quits, &places);
+                for (shown.windows) |*w| try sim.sortOffered(a, shown, w, w.actions, &fresh, &quits, &places);
+                try sim.sortOffered(a, shown, null, shown.app_actions, &fresh, &quits, &places);
                 sim.shuffle(Aimed, fresh.items);
                 for (fresh.items) |x| if (try sim.trySend(shown, x.window, x.action)) |sent| return sent;
                 if (quits.items.len != 0 and sim.random().uintLessThan(u32, quit_weight) == 0) {
@@ -2758,13 +2912,14 @@ pub fn Simulation(comptime M: type) type {
                 return false;
             }
 
-            /// Sorts the actions `actions` offered in the window `w`, or by the app for null, but
-            /// those the session leaves out (`Swarm`): those an exploration wants first into
-            /// `fresh`, those that quit, which a session sends whatever it leaves
+            /// Sorts the actions `actions` offered in the window `w` of `shown`, or by the app for
+            /// null, but those the session leaves out (`Swarm`): those an exploration wants first
+            /// into `fresh`, those that quit, which a session sends whatever it leaves
             /// out, into `quits`, and the others as a place of `places`, where there are some.
             fn sortOffered(
                 sim: *Simulator,
                 a: Allocator,
+                shown: *const Shown,
                 w: ?*const OpenWindow,
                 actions: []const M.Action,
                 fresh: *std.ArrayList(Aimed),
@@ -2772,12 +2927,13 @@ pub fn Simulation(comptime M: type) type {
                 places: *std.ArrayList(Offered),
             ) Allocator.Error!void {
                 const view: ?M.View = if (w) |open| if (open.top()) |top| top.view else null else null;
+                const asking: ?M.Operation = if (w) |open| askingIn(shown, open) else null;
                 var others: std.ArrayList(M.Action) = .empty;
                 for (actions) |action| {
                     // A session draws its quit apart from the features.
                     const quit = defOf(w, action).?.do == .quit;
                     if (!quit and !sim.keepsAction(action)) continue;
-                    if (sim.exploring()) if (view) |v| if (sim.wants(v, action)) {
+                    if (sim.exploring()) if (view) |v| if (sim.wants(v, action, asking)) {
                         try fresh.append(a, .{ .window = w, .action = action });
                         continue;
                     };
@@ -2812,7 +2968,7 @@ pub fn Simulation(comptime M: type) type {
                 // In an exploration, the form an action never sent waits for comes first, and
                 // an edit fills the whole form now and then, there more often than not.
                 const missing: ?Open = for (shown.windows) |*w| {
-                    if (sim.formToFill(w)) |f| break .{ .window = w, .form = f };
+                    if (sim.formToFill(shown, w)) |f| break .{ .window = w, .form = f };
                 } else null;
                 const whole = sim.exploring() and
                     sim.random().uintLessThan(u8, 4) < @as(u8, if (missing == null) 1 else 3);
@@ -3247,7 +3403,7 @@ pub fn Simulation(comptime M: type) type {
                     ex.asks(effect);
                     const before: Key = .{ .id = asks.call.id, .step = asks.step -| 1 };
                     if (asks.step != 0) if (sim.tally.asked.get(before)) |first| {
-                        ex.follows.set(@as(usize, @backingInt(first)) * effect_count + @backingInt(effect));
+                        ex.follows.set(@as(usize, @backingInt(first.effect)) * effect_count + @backingInt(effect));
                     };
                 };
                 try sim.tally.led(sim.gpa, ev, started, FromMessages{ .sim = sim });
@@ -4289,6 +4445,9 @@ pub fn Simulation(comptime M: type) type {
             /// For each source and error, and none, whether a run of the source ended by itself
             /// with it (`endIndex`).
             ended: []bool,
+            /// For each operation, of a task's call or another, and case of the world's `Aim`,
+            /// whether an effect of such a call ended as it (`aimIndex`).
+            aimed: std.bit_set.Static(aim_slots) = .empty,
             /// The number of the message that runs, counted from 1; 0 between messages.
             now: u32 = 0,
             /// For each point, whether the maker names it as one no round can reach (`namedBy`):
@@ -4444,6 +4603,7 @@ pub fn Simulation(comptime M: type) type {
                 for (0..points.len) |i| if (ex.reachedAt(i)) known.points.set(i);
                 for (ex.tried, 0..) |t, i| if (t) known.tried.set(i);
                 for (ex.ended, 0..) |e, i| if (e) known.ended.set(i);
+                known.aimed = ex.aimed;
                 const r = ex.aim.random();
                 const before: Effects = if (from) |e| e.asked_before else .empty;
                 var aims: Effects = .empty;
@@ -4939,6 +5099,10 @@ pub fn Simulation(comptime M: type) type {
         /// A step of a call: its id and the step of its effect.
         const Key = struct { id: u64, step: u32 };
 
+        /// The effect a step of a call asked for, and the call's operation, of a task or not
+        /// (`Tally.asked`).
+        pub const AskedFor = struct { effect: M.Effect, caller: Caller };
+
         /// One thing that happened in a hosted session, in the order it took the session's lock:
         /// a message the runtime received, on the core thread, and a hook of the world. A message
         /// changes the runtime and the app core, and a hook the world, so the history is the
@@ -4953,13 +5117,15 @@ pub fn Simulation(comptime M: type) type {
             /// The world is handed the calls the runtime holds (`World.calls`).
             calls,
             /// An executor ran the effect at `step` of the call `id`, with the effect's request
-            /// and the call's subject, told to stop by then or not, and it ended with `outcome`.
+            /// and the call's subject, told to stop by then or not, aimed at an end of the world's
+            /// `Aim` or none, and it ended with `outcome`.
             execute: Maybe(struct {
                 id: u64,
                 step: u32,
                 effect: M.Request,
                 subject: ?M.Subject,
                 told_to_stop: bool,
+                aim: ?u16 = null,
                 outcome: Outcome,
             }, has_effects),
             /// The session failed the effect at `step` of the call `id` with the error, which
@@ -4990,14 +5156,11 @@ pub fn Simulation(comptime M: type) type {
                     .calls => try w.writeAll("  the world is handed the calls"),
                     .execute => |x| if (comptime has_effects) {
                         const effect = std.meta.activeTag(x.effect);
+                        try w.print("  execute {t} #{d} at step {d}", .{ effect, x.id, x.step });
+                        if (x.aim) |aim| try w.print(", aimed at case {d} of the world's Aim", .{aim});
                         switch (x.outcome) {
-                            .result => try w.print("  execute {t} #{d} at step {d}", .{ effect, x.id, x.step }),
-                            .failure => |f| try w.print("  execute {t} #{d} at step {d}: {t}", .{
-                                effect,
-                                x.id,
-                                x.step,
-                                f.name,
-                            }),
+                            .result => {},
+                            .failure => |f| try w.print(": {t}", .{f.name}),
                         }
                     } else unreachable,
                     .fail => |x| try w.print("  fail #{d} at step {d} with {t}", .{ x.id, x.step, x.@"error" }),
@@ -5379,16 +5542,26 @@ pub fn Simulation(comptime M: type) type {
                 const a = sim.scratch.allocator();
                 const id = request.call.id;
                 const effect = request.waitsFor().?;
-                const outcome = executeHosted(sim.world, a, id, request.step, request.effect.?, request.subject, told);
+                const caller: Caller = .{ .op = request.call.op, .task = request.call.task != null };
+                var aiming: Aiming = .{ .aim = sim.aimFor(caller, effect, id, request.step) };
+                const outcome = executeHosted(sim.world, a, .{
+                    .id = id,
+                    .step = request.step,
+                    .effect = request.effect.?,
+                    .subject = request.subject,
+                    .told = told,
+                }, &aiming);
                 try s.record(.{ .execute = .{
                     .id = id,
                     .step = request.step,
                     .effect = request.effect.?,
                     .subject = request.subject,
                     .told_to_stop = told,
+                    .aim = aiming.aim,
                     .outcome = outcome,
                 } });
                 sim.effectEnded(effect, outcome);
+                sim.endedAs(caller, aiming);
                 const what = switch (outcome) {
                     .result => try a.print("finish {t} {t} #{d}, as the shell", .{ request.call.op, effect, id }),
                     .failure => |e| try a.print("finish {t} {t} #{d} with {t}, as the shell", .{
@@ -5816,16 +5989,29 @@ pub fn Simulation(comptime M: type) type {
                 if (s.decided.fetchRemove(key)) |decided| return .{ .failure = typed.clone(job.arena, decided.value) };
                 // Told to stop as it began, or since: a replay hands the world the same.
                 const told = job.isCancelled();
-                const outcome = executeHosted(s.sim.world, job.arena, job.id, job.step, job.payload, job.subject, told);
+                const sim = s.sim;
+                // The runtime told the session of the call as the message that asked for the
+                // effect ended, before the host handed it to its executor (`ledHosted`).
+                const caller: ?Caller = if (sim.tally.asked.get(key)) |asked| asked.caller else null;
+                var aiming: Aiming = .{ .aim = if (caller) |c| sim.aimFor(c, job.effect, job.id, job.step) else null };
+                const outcome = executeHosted(sim.world, job.arena, .{
+                    .id = job.id,
+                    .step = job.step,
+                    .effect = job.payload,
+                    .subject = job.subject,
+                    .told = told,
+                }, &aiming);
                 try s.record(.{ .execute = .{
                     .id = job.id,
                     .step = job.step,
                     .effect = job.payload,
                     .subject = job.subject,
                     .told_to_stop = told,
+                    .aim = aiming.aim,
                     .outcome = outcome,
                 } });
-                s.sim.effectEnded(job.effect, outcome);
+                sim.effectEnded(job.effect, outcome);
+                if (caller) |c| sim.endedAs(c, aiming);
                 return outcome;
             }
 
@@ -5837,30 +6023,27 @@ pub fn Simulation(comptime M: type) type {
 
         /// The world's `execute` of the effect `effect` at `step` of the call `id`, as an
         /// executor runs it: with the effect's request, the call's subject and whether it was
-        /// told to stop, and the rest of the call blank. An error is the error `Internal`.
-        fn executeHosted(
-            world: World,
-            arena: Allocator,
-            id: u64,
-            step: u32,
-            effect: M.Request,
-            subject: ?M.Subject,
-            told: bool,
-        ) Outcome {
+        /// told to stop, and the rest of the call blank, aimed as `aiming` says, where the world
+        /// says how it ended. An error is the error `Internal`.
+        fn executeHosted(world: World, arena: Allocator, x: Executed, aiming: *Aiming) Outcome {
             if (comptime !has_effects) unreachable;
             var call = typed.blank(Rt.OpCall);
-            call.id = id;
+            call.id = x.id;
             const request: Request = .{
                 .call = call,
                 .request = typed.blank(M.OpRequest),
                 .cancellable = false,
-                .subject = subject,
-                .effect = effect,
-                .step = step,
+                .subject = x.subject,
+                .effect = x.effect,
+                .step = x.step,
             };
-            return world.vtable.execute(arena, world.ptr, &request, told) catch |e|
+            return world.vtable.execute(arena, world.ptr, &request, x.told, aiming) catch |e|
                 .{ .failure = .{ .name = .Internal, .cause = @errorName(e) } };
         }
+
+        /// The effect `effect` at `step` of the call `id`, with the call's subject, told to stop
+        /// or not, as `executeHosted` runs it.
+        const Executed = struct { id: u64, step: u32, effect: M.Request, subject: ?M.Subject, told: bool };
 
         /// What a hosted session holds of the answer to a message of its own, `ev`, where no
         /// other event came between: the answer `sent.expect` says.
@@ -6524,6 +6707,7 @@ pub fn Simulation(comptime M: type) type {
                     .leaves = t.inner.leaves,
                     .takes_calls = t.inner.takes_calls,
                     .ends_with_data = t.inner.ends_with_data,
+                    .aims = t.inner.aims,
                 };
             }
 
@@ -6534,10 +6718,16 @@ pub fn Simulation(comptime M: type) type {
                 return t;
             }
 
-            fn execute(a: Allocator, p: *anyopaque, request: *const Request, told: bool) anyerror!Outcome {
+            fn execute(
+                a: Allocator,
+                p: *anyopaque,
+                request: *const Request,
+                told: bool,
+                aiming: *Aiming,
+            ) anyerror!Outcome {
                 const t = turn(p);
                 defer t.scheduled.turn();
-                return t.inner.vtable.execute(a, t.inner.ptr, request, told);
+                return t.inner.vtable.execute(a, t.inner.ptr, request, told, aiming);
             }
 
             fn candidates(
@@ -6720,7 +6910,14 @@ pub fn Simulation(comptime M: type) type {
                         var arena: ArenaAllocator = .init(sim.gpa);
                         defer arena.deinit();
                         const ran_in = arena.allocator();
-                        const outcome = executeHosted(world, ran_in, x.id, x.step, x.effect, x.subject, x.told_to_stop);
+                        var aiming: Aiming = .{ .aim = x.aim };
+                        const outcome = executeHosted(world, ran_in, .{
+                            .id = x.id,
+                            .step = x.step,
+                            .effect = x.effect,
+                            .subject = x.subject,
+                            .told = x.told_to_stop,
+                        }, &aiming);
                         const otherwise = "replayed, the effect at step {d} of #{d} ended otherwise";
                         if (!typed.eql(outcome, x.outcome)) return sim.violate(otherwise, .{ x.step, x.id });
                         sim.effectEnded(std.meta.activeTag(x.effect), outcome);

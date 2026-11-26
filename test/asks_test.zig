@@ -775,6 +775,100 @@ test "10. a simulated session asks, answers and cancels, and every invariant hol
     try expect(hosted.questions > 0);
 }
 
+/// A session whose world ends `Work` with a question only where the session aims it there: its
+/// `Aim` names the question, for `Work` alone.
+const Aimed = struct {
+    gpa: Allocator,
+    core: Core,
+    runtime: *S.Rt,
+    world: S.World,
+    /// How many times `Work` was aimed at the question.
+    aimed: *usize,
+
+    pub const Aim = enum { asks };
+
+    pub fn aims(comptime effect: M.Effect) []const Aim {
+        return if (effect == .Work) &.{.asks} else &.{};
+    }
+
+    pub fn destroy(s: *Aimed) void {
+        s.runtime.destroy();
+        s.core.deinit();
+        s.gpa.destroy(s);
+    }
+
+    pub fn execute(s: *Aimed, _: Allocator, comptime effect: M.Effect, job: *S.Job) !M.ResultOf(effect) {
+        if (comptime effect == .Drop) return {};
+        if (job.aimedAt(Aim)) |aim| {
+            s.aimed.* += 1;
+            job.endAs(aim);
+            return .{ .question = question };
+        }
+        return .{};
+    }
+
+    pub fn candidates(
+        _: *Aimed,
+        _: Allocator,
+        _: S.Place,
+        field: []const u8,
+        _: ?*const S.Rt.OpenWindow,
+    ) !?uim.sim.Candidates {
+        if (!std.mem.eql(u8, field, "secret")) return null;
+        return .{ .bytes = &.{ "", secret } };
+    }
+
+    const Make = struct {
+        seen: *Seen,
+        aimed: *usize,
+
+        pub fn make(mk: *const Make, a: Allocator) !*Aimed {
+            const s = try a.create(Aimed);
+            s.* = .{ .gpa = a, .core = .init(a, mk.seen), .runtime = undefined, .world = .of(s), .aimed = mk.aimed };
+            s.runtime = S.Rt.create(a, .of(&s.core));
+            return s;
+        }
+    };
+};
+
+test "10a. an exploration aims an effect at an end its world names, and ends each question both ways" {
+    if (!uim.sim.Scheduled.supported) return error.SkipZigTest;
+    // `Work` asks only where it is aimed, and `Give` never: each seed reaches the question of
+    // each operation that can ask, and its answer and its cancel, by aiming once per operation.
+    for ([_]u64{ 1, 2, 3, 4 }) |seed| {
+        var seen: Seen = .{};
+        var aimed: usize = 0;
+        const mk: Aimed.Make = .{ .seen = &seen, .aimed = &aimed };
+        const found = try S.exploreScheduled(gpa, std.testing.io, &mk, &.{seed}, .{ .rounds = 100, .messages = 30 });
+        defer found.deinit();
+        if (found.violation) |v| {
+            std.debug.print("{f}\n", .{v});
+            return error.TestUnexpectedViolation;
+        }
+        for ([_]M.Operation{ .@"Op.Fetch", .@"Op.Sync" }) |op| for ([_]S.Point{
+            .{ .question = .{ .op = op, .view = .Ask } },
+            .{ .answered = .{ .op = op, .view = .Ask } },
+            .{ .question_cancelled = .{ .op = op, .view = .Ask } },
+        }) |p| {
+            if (!found.coverage.has(p)) std.debug.print("seed {d} missed: {f}\n", .{ seed, p });
+            try expect(found.coverage.has(p));
+        };
+        try expect(aimed > 0);
+    }
+
+    // A session that is no round of an exploration aims nothing: its world never asks.
+    var seen: Seen = .{};
+    var aimed: usize = 0;
+    const mk: Aimed.Make = .{ .seen = &seen, .aimed = &aimed };
+    for (0..8) |seed| {
+        const course = try S.courseScheduled(gpa, &mk, seed, 80);
+        defer course.deinit();
+        try expect(course.problem == null);
+    }
+    try expectEqual(0, aimed);
+    try expectEqual(0, seen.questions);
+}
+
 test "11. the points of a question are one per view an operation asks with" {
     var count: usize = 0;
     for (S.points) |p| switch (p) {

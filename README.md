@@ -125,7 +125,8 @@ The API of each part is described at the top of its file and on its declarations
   kinds of message, holding effects in flight and actions of its own, as swarm testing does, and
   one in three keeps them all (`Swarm`). An exploration of such sessions (`exploreScheduled`)
   goes on from the places where a session reached something new, prefers what no round had
-  reached as its turn's round began, runs its seeds at once, each on a thread of its own with
+  reached as its turn's round began, aims an effect at an end its world names (`Aim`) that no
+  call of its operation ended as, runs its seeds at once, each on a thread of its own with
   cores its maker makes there, and returns the points every seed missed, how many seeds reached
   each other point, and the violation of the first seed in its list that found one, named by its
   round and the turns that take the same course to it. A way of a route has a point where some

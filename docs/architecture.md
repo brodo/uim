@@ -964,13 +964,18 @@ something new, and says what no session reached
   where the rounds don't: a seed whose prefixes are long replays more of them in each round. An
   exploration ends before either when every point is reached but those the maker names.
 - **What a session prefers.** From each turn on a session prefers what was never done: the
-  actions never sent in their view, and those that lead to a way of a route never taken, come
-  first; where the top view accepts an action that needs a valid form and was never sent there,
-  and its form is not valid, an edit of that form comes before them, until four edits of the
+  actions never sent in their view, those that lead to a way of a route never taken, and, while
+  a call asks with the top view, the answer and the cancel no call of its operation ended a
+  question with there, come first; where the top view accepts an action that needs a valid form
+  and was never sent there, or such an answer, and its form is not valid, an edit of that form
+  comes before them, until four edits of the
   session left it invalid there, and such an edit sets every field of its form more often than
   not, each from what the world says a user could pick and from its type otherwise; an effect
   that never ended with an error, or never with one an error route names, is failed with such an
   error, one of the shell's, which the session holds for that, as one no executor ran yet; an
+  effect whose world names ends it may be aimed at (its `Aim` and `aims`, below) is aimed, by
+  whoever runs it, executor or shell, at one no effect of a call of its operation ended as,
+  those of a task's calls, which never ask, counted apart from the others; an
   end of a run is likelier while a run is on of a source no run of which ended yet, and takes
   first an error, or none, that no run of its source ended with; and a
   report late for a step whose effect none was late for comes first among the late reports, for
@@ -986,7 +991,8 @@ something new, and says what no session reached
   prefix, the round will likely come to it, and aims at one of those three times in four;
   otherwise one round in two aims at one of all. Never
   is by what its turn holds (`Turn.known`): the points the exploration had reached, the errors
-  each effect had ended with and those the runs of each source had ended with, as the round that
+  each effect had ended with, the ends of the world's `Aim` the calls of each operation had ended
+  an effect as and the errors the runs of each source had ended with, as the round that
   made the turn began, and what the session
   reached itself. It reads nothing else of the exploration, so the same turns take the same
   course in any round, and a prefix runs again as it went. Its features, from each turn on, are
