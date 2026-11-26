@@ -5,6 +5,13 @@
 //! has left, which needs those effects: a host refuses a shell's report for a call whose effect
 //! an executor runs.
 //!
+//! A counter that listens to a runtime (`Simulation(M).Counter`) counts the points of the
+//! messages it is handed as the session that sent them did, but a change from outside that told
+//! the core nothing, which no message shows. An effect asked for and how it ended it counts from
+//! the messages too, where the session counts them as its world runs the effect: the two agree
+//! where each effect a call asked for was run and its outcome reported to the runtime, as in a
+//! session that ends at its quit.
+//!
 //! The machine has a point of every kind but those of the windows, of a form and of a source of
 //! many runs, which windows_sim_test.zig holds for a session through a host.
 //!
@@ -452,4 +459,154 @@ test "on real threads, a session counts its points, and its history replays to t
         try expect(in_session.count() != 0);
     }
     try expect(found != 0);
+}
+
+/// Hands `input` to `rt` through the function that received it.
+fn apply(rt: *Rt, input: Rt.Input) Rt.Event {
+    return switch (input) {
+        .start => rt.start(),
+        .send => |s| rt.sendAny(s.window, s.action, s.payload, s.revision),
+        .edit => |e| rt.edit(e.window, e.fields, e.revision),
+        .resolve => |o| rt.resolve(o.id, o.step, o.outcome),
+        .progress => |p| rt.progress(p.id, p.step, p.data),
+        .cancel => |id| rt.cancel(id),
+        .notify => |n| rt.notify(n),
+        .start_task => |t| rt.startTask(t.window, t.task),
+        .post => |p| rt.post(p.run, p.notification),
+        .post_task => |p| rt.postTask(p.run, p.task),
+        .end_run => |e| rt.endRun(e.run, e.@"error"),
+        .refresh => rt.refresh(),
+        .refuse => |o| o.to(rt),
+    };
+}
+
+test "a counter counts the points of the messages a session sent, as the session did, but a change" {
+    if (!Scheduled.supported) return error.SkipZigTest;
+    const fine: Core.Make = .{};
+    var by_counters: S.PointSet = .{};
+    var changed: usize = 0;
+    for (0..sessions) |seed| {
+        const course = try S.courseScheduled(gpa, &fine, seed, budget);
+        defer course.deinit();
+        if (course.problem) |problem| {
+            std.debug.print("seed {d}: {s}\n", .{ seed, problem });
+            return error.TestUnexpectedViolation;
+        }
+        // The messages of the session, handed to a fresh core with no world and no host, as a
+        // test that drives the runtime hands them.
+        var counter: S.Counter = .init(gpa);
+        defer counter.deinit();
+        const core = try fine.make(gpa);
+        defer core.destroy();
+        counter.listen(core.runtime);
+        for (course.history) |entry| switch (entry) {
+            .message => |message| {
+                _ = apply(core.runtime, message.input);
+                _ = core.runtime.takeStarted();
+                _ = core.runtime.takeSources();
+            },
+            else => {},
+        };
+        try expect(!counter.out_of_memory);
+        for (S.points, course.reached.at, counter.reached.at) |p, in_session, counted| {
+            if (!S.Counter.countable(p)) {
+                try expect(!counted);
+                changed += @intFromBool(in_session);
+            } else if (in_session != counted) {
+                std.debug.print("seed {d}: {f} is reached by the {s} alone\n", .{
+                    seed, p, if (in_session) "session" else "counter",
+                });
+                return error.TestExpectedEqual;
+            }
+        }
+        by_counters.add(&counter.reached);
+    }
+    // The counters count a point of every kind of the machine but a change the core was told
+    // nothing of, which the sessions reach.
+    var all: S.PointSet = .{};
+    for (S.points) |p| all.put(p);
+    for (kinds, countKinds(&all), countKinds(&by_counters)) |kind, has, counted| {
+        if (has == 0 or kind == .changed) continue;
+        if (counted == 0) {
+            std.debug.print("no counter counted a point of the kind {t}\n", .{kind});
+            return error.TestExpectedPoint;
+        }
+    }
+    try expect(changed != 0);
+}
+
+/// A recorder that counts what it is told.
+const Told = struct {
+    heard: usize = 0,
+    led: usize = 0,
+
+    fn recorder(t: *Told) Rt.Recorder {
+        return .{ .ptr = t, .heard = hears, .led = leads };
+    }
+
+    fn hears(ptr: *anyopaque, _: Rt.Input) void {
+        const t: *Told = @ptrCast(@alignCast(ptr));
+        t.heard += 1;
+    }
+
+    fn leads(ptr: *anyopaque, _: Rt.Led) void {
+        const t: *Told = @ptrCast(@alignCast(ptr));
+        t.led += 1;
+    }
+};
+
+test "a counter counts what a test that is the shell and the executors reaches, and tells the recorder on" {
+    var counter: S.Counter = .init(gpa);
+    defer counter.deinit();
+    const core = try (Core.Make{}).make(gpa);
+    defer core.destroy();
+    const rt = core.runtime;
+    var told: Told = .{};
+    rt.recorder = told.recorder();
+    counter.listen(rt);
+
+    const window = (try shownOf(rt.start())).windows[0].id;
+    _ = try shownOf(rt.send(window, .put, {}, null));
+    const put = rt.takeStarted()[0];
+    _ = try shownOf(rt.resolve(put.call.id, put.step, .{ .result = .{ .Put = .{ .n = 1 } } }));
+    // A save writes, then reads: a report for its write that comes once it reads is stale.
+    _ = try shownOf(rt.send(window, .save, {}, null));
+    const write = rt.takeStarted()[0];
+    const id = write.call.id;
+    const step = write.step;
+    _ = try shownOf(rt.resolve(id, step, .{ .result = .{ .Write = {} } }));
+    _ = rt.takeStarted();
+    const late = rt.resolve(id, step, .{ .result = .{ .Write = {} } });
+    try expectEqual(.stale, late.rejected.reason);
+
+    for ([_]S.Point{
+        .{ .view = .Home },
+        .{ .action = .{ .view = .Home, .action = .put } },
+        .{ .asked = .Put },
+        .{ .result = .Put },
+        .{ .ended = .@"Op.Put" },
+        .{ .action = .{ .view = .Home, .action = .save } },
+        .{ .asked = .Write },
+        .{ .result = .Write },
+        .{ .asked = .Read },
+        .{ .stale = .Write },
+    }) |p| {
+        if (!counter.reached.has(p)) std.debug.print("not counted: {f}\n", .{p});
+        try expect(counter.reached.has(p));
+    }
+    try expect(!counter.reached.has(.{ .result = .Read }));
+    try expect(!counter.reached.has(.{ .ended = .@"Op.Save" }));
+    // The recorder the runtime had is told each message, as before.
+    try expectEqual(6, told.heard);
+    try expectEqual(6, told.led);
+    counter.stop();
+    try expect(rt.recorder.?.ptr == @as(*anyopaque, &told));
+    try expect(rt.probe == null);
+}
+
+fn shownOf(ev: Rt.Event) !*const Rt.Shown {
+    return switch (ev) {
+        .shown => |s| s,
+        else => error.TestExpectedShown,
+    };
 }

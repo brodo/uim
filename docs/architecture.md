@@ -711,8 +711,19 @@ The machine's **points** are what a session counts and an exploration seeks
   ([ADR 0178](../../docs/adr/index.md#0178)).
   `Simulation(M).Point` names one with
   the machine's enums, and `Simulation(M).points` lists them all, built at compile time from
-  the tables. The simulator sees the views, actions, effects and forms; the runtime tells the
-  rest to its optional `probe`, which a host and the C ABI leave unset.
+  the tables. The runtime tells the ways it goes to its optional `probe`, which a host and the
+  C ABI leave unset, and each message it receives, with what the message led to, to its
+  optional `recorder`; one place tells the points from the two (`Simulation(M).Tally`), which a
+  session's simulator and a counter share.
+- **A counter.** `Simulation(M).Counter` counts the points a runtime reaches with no world and
+  no simulator: it listens to the runtime as its probe and its recorder, telling on to those
+  the runtime had (`counter.listen(rt)`, `counter.stop()`), whoever drives it, a test that is
+  the shell and the executors as well as a host, and holds them in `counter.reached`. It counts
+  every point a session counts but `changed`: a change from outside that told the core nothing
+  shows in no message, and only a session's world makes one (`Counter.countable`). An effect
+  asked for and how it ended it counts from the messages, where a session counts them as its
+  world runs the effect (**Its points**, below). A project's test that drives its core message by message counts with
+  one what its tests reach, which a coverage test holds beside what an exploration reached.
 - **The ways of a route.** The library tries the ways of each route from each place it is
   reached from: an action of a view, through the routes and the `replace`s its `do` goes
   through, an operation's `then`, its error routes, the machine's error routes, an action's
@@ -811,19 +822,27 @@ seed gives (**On a scheduler**, below):
 - **Its points.** A session counts the points it reaches (`PointSet`; `Course.reached`, and
   `simulateHostedCounting`, which adds them to a set), of every kind an exploration counts,
   each in one place, under the lock:
-  - as an event shows it: a view, a form valid, and a reason an action is withheld for;
   - as the runtime's probe tells it: a case of a route and its `otherwise`, a call ended, an
     error route, a run of a source on, off and on twice, a task started while it ran and run
     once more, a quit and a close that waited, a turn that waited, and a window opened, closed
     and reopened;
-  - as the runtime tells its recorder what a message led to: an action taken in a window whose
-    top view offered it as the message came, by the last shown event; a task started; a
-    notification taken, sent or posted by a run; a report refused as stale, for the effect its
-    step asked for; and the end of a run that was on as the message came;
+  - as the runtime tells its recorder what a message led to (`Tally`): a view, a form valid and
+    a reason an action is withheld for, of each window of a shown event; an action taken in a
+    window whose top view offered it as the message came, by the last shown event; a task
+    started; a notification taken, sent or posted by a run; a report refused as stale, for the
+    effect its step asked for; and the end of a run that was on as the message came;
   - as an effect is run: asked for, and ended with a result or an error, on the executor's
     thread, or on the core thread where the session runs it as the shell;
   - as the session decides it: an effect asked for and failed, where it fails one or gives
     one up in place of its run, and a change from outside that notified nothing.
+
+  A counter counts the same points from the same messages, but a change from outside that
+  notified nothing: an effect asked for as a call asks for it, and how it ended as the runtime
+  takes the report of it, where a session counts them first, as the effect is run or failed.
+  The two agree where each effect a call asked for was run and its outcome reported, as in a
+  session that ends at its quit
+  (`test/hosted_points_test.zig`); the session counts them there so that an exploration's
+  prefixes and preferences follow what its world did as it did it.
 
   It counts nothing once it ended, so its points are those of its history, and
   `replayHostedCounting(gpa, &maker, history, &reached)` counts the same, each where its entry
@@ -1030,10 +1049,11 @@ something new, and says what no session reached
   those the maker names. `explorations` says, per seed, how many rounds it ran, points it
   reached and messages its rounds chose, and how many of those they replayed up to their last
   turn. A violation of any seed is the exploration's: that of the first seed in the list that
-  found one, whichever ended first, so two runs say the same. A project's test lists the points
-  its budget leaves out, as values of `Point`, and fails on any other missed; a round may reach
-  one. `writeThin(w, n)` writes the points fewer than `n` seeds reached, as a list of points with
-  the count of each, so a test shows on request a point few seeds reach, without failing on it.
+  found one, whichever ended first, so two runs say the same. A project's test holds a point
+  every seed missed as reached where its own tests reached it, as a counter counts them
+  (**A counter**, above), and fails on any other missed. `writeThin(w, n)` writes the points
+  fewer than `n` seeds reached, as a list of points with the count of each, so a test shows on
+  request a point few seeds reach, without failing on it.
 
 A **process that ends in a session** names it on its standard error (`src/sessions.zig`,
 `sim.sessions`). An assertion that fails, in the runtime, the host or an app core

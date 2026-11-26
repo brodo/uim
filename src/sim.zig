@@ -42,7 +42,12 @@
 //! reason its condition can give there, a step that waited for the turn of its effect, per turn,
 //! and per kind of window one opened, closed and reopened, and a close that waited for calls. The
 //! runtime's `probe` tells it the routes, the error routes with the error each call ended with,
-//! the calls that ended, the tasks run once more and the windows.
+//! the calls that ended, the tasks run once more and the windows; what the runtime's recorder is
+//! told of each message, and what it led to, tells the rest (`Tally`), but an effect asked for and
+//! how it ended, which the session counts as its world runs the effect, and a change from outside
+//! that told the core nothing, which only the world makes. A `Counter` listens to a runtime any
+//! driver drives, a test that is the shell and the executors as well as a host, and counts the
+//! same points with no world, from the messages alone: every point but `changed`.
 //!
 //! `simulateHosted` runs a session on an `Io` of real threads, in the orders the threads take,
 //! where the same seed may take another course. `simulateScheduled` runs it on a `Scheduled` it
@@ -1713,41 +1718,35 @@ pub fn Simulation(comptime M: type) type {
         /// An open window and the revision of its views.
         const Revised = struct { id: u64, revision: u64 };
 
-        /// A message of a hosted session as far as its points and a task that runs once more
-        /// need it, as the runtime's recorder hears it, and the tasks the runtime's probe told
-        /// of: a start of which it took while a call ran, in that message, and which it ran once
-        /// more, in the messages since the marks were last held against the runtime
-        /// (`endedMarked`).
-        const Told = struct {
-            message: union(enum) {
-                /// A result or failure of the effect at `step` of the call `id`.
-                resolve: struct { id: u64, step: u32, cancelled: bool },
-                /// Progress of the effect at the step of the call.
-                progress: Key,
-                /// A cancel of the call.
-                cancel: u64,
-                /// A start of the task, by `start_task` in the window, or by a run's `post_task`.
-                start: struct { task: M.Task, window: ?u64 = null, run: ?u64 = null },
-                /// An action sent to a window: the point of it where the top view of the window
-                /// offered it as the message came, null where it did not.
-                send: ?Point,
-                /// A notification of the kind, sent or posted by a run.
-                notify: M.NotificationKind,
-                /// A run ended by itself, with the error or none: of the source, where the run
-                /// was on as the message came (`Simulator.hear`), null where it was off.
-                end: struct { source: ?M.Source = null, @"error": ?M.Error },
-                other,
-            } = .other,
-            while_running: [tables.tasks.len]bool = @splat(false),
-            once_more: [tables.tasks.len]bool = @splat(false),
+        /// A message the runtime received, as far as its points and a task that runs once more
+        /// need it, as its recorder hears it (`Tally.heard`).
+        pub const Heard = union(enum) {
+            /// A result or failure of the effect at `step` of the call `id`: the error it failed
+            /// with, null for a result.
+            resolve: struct { id: u64, step: u32, failed: ?M.Error },
+            /// Progress of the effect at the step of the call.
+            progress: Key,
+            /// A cancel of the call.
+            cancel: u64,
+            /// A start of the task, by `start_task` in the window, or by a run's `post_task`.
+            start: struct { task: M.Task, window: ?u64 = null, run: ?u64 = null },
+            /// An action sent to a window: the point of it where the top view of the window
+            /// offered it as the message came, null where it did not.
+            send: ?Point,
+            /// A notification of the kind, sent or posted by a run.
+            notify: M.NotificationKind,
+            /// A run ended by itself, with the error or none: of the source, where the run
+            /// was on as the message came, null where it was off.
+            end: struct { source: ?M.Source = null, @"error": ?M.Error },
+            other,
 
             /// `input`, which the runtime receives while it shows `last`.
-            fn of(input: Rt.Input, last: ?*const Shown) Told {
-                return .{ .message = switch (input) {
+            fn of(input: Rt.Input, last: ?*const Shown) Heard {
+                return switch (input) {
                     .resolve => |r| .{ .resolve = .{
                         .id = r.id,
                         .step = r.step,
-                        .cancelled = r.outcome == .failure and r.outcome.failure.name == .Cancelled,
+                        .failed = if (r.outcome == .failure) r.outcome.failure.name else null,
                     } },
                     .progress => |p| .{ .progress = .{ .id = p.id, .step = p.step } },
                     .send => |s| .{ .send = sentIn(last, s.window, s.action) },
@@ -1770,7 +1769,12 @@ pub fn Simulation(comptime M: type) type {
                         unreachable,
                     .end_run => |e| .{ .end = .{ .@"error" = if (e.@"error") |err| err.name else null } },
                     else => .other,
-                } };
+                };
+            }
+
+            /// Does the report end its step cancelled?
+            fn cancelled(h: Heard) bool {
+                return h == .resolve and h.resolve.failed == .Cancelled;
             }
 
             /// The point of `action` sent to the window `window` while `last` is shown: the top
@@ -1782,6 +1786,191 @@ pub fn Simulation(comptime M: type) type {
                 if (!contains(w.actions, action)) return null;
                 return .{ .action = .{ .view = top.view, .action = action } };
             }
+        };
+
+        /// The one place that tells the points a runtime reached from what it tells: the ways
+        /// its probe is told (`pointOf`), and each message its recorder hears with what the
+        /// message led to. A `Simulator` counts the points of its session with one, and a
+        /// `Counter` those of a runtime any driver drives. It tells every point but `changed`,
+        /// a change from outside that told the core nothing, which no message shows: only a
+        /// session's world makes one.
+        ///
+        /// From what a message led to it tells: a view shown, a form valid while its view is the
+        /// top one and a reason an action of the top view is withheld for, of each window of a
+        /// shown event; an action taken in a view that offered it as the message came; a
+        /// notification taken; a task started; an effect asked for, as a call asks for it; an
+        /// effect that ended with a result or an error, as the runtime takes the report of it; a
+        /// report for a step its call had left, refused as stale; and a run of a source that
+        /// was on and ended by itself. A session counts an effect asked for and how it ended
+        /// where its world runs the effect or it fails one, before the report reaches the
+        /// runtime, and takes the rest from its tally (`Simulator.effectEnded`): the two agree
+        /// where each effect a call asked for was run and its outcome reported.
+        pub const Tally = struct {
+            /// The message the runtime handles last.
+            message: Heard = .other,
+            /// The effect each step of a call asked for, which names the effect a report is for.
+            asked: Maybe(std.AutoHashMapUnmanaged(Key, M.Effect), has_effects) = if (has_effects) .empty else {},
+
+            pub fn deinit(t: *Tally, gpa: Allocator) void {
+                if (has_effects) t.asked.deinit(gpa);
+                t.* = undefined;
+            }
+
+            /// The runtime `rt` received `input` while `last` was the last event it showed, which
+            /// the runtime keeps until it makes the next. A run is read from `rt`: the runtime
+            /// hears a message before it handles it, so a run the message ends is still on.
+            pub fn heard(t: *Tally, rt: *const Rt, input: Rt.Input, last: ?*const Shown) void {
+                t.message = .of(input, last);
+                if (t.message == .end) if (rt.runOf(input.end_run.run)) |on| {
+                    t.message.end.source = on.source;
+                };
+            }
+
+            /// The message heard last led to `ev`, and `started` are the calls that asked for an
+            /// effect in it: each point it reached is handed to `sink.reach`.
+            pub fn led(
+                t: *Tally,
+                gpa: Allocator,
+                ev: Event,
+                started: []const *const Request,
+                sink: anytype,
+            ) Allocator.Error!void {
+                if (comptime has_effects) for (started) |asks| {
+                    const effect = asks.waitsFor().?;
+                    try t.asked.put(gpa, .{ .id = asks.call.id, .step = asks.step }, effect);
+                    sink.reach(.{ .asked = effect });
+                };
+                if (ev == .shown) shownIn(ev.shown, sink);
+                const taken = ev != .rejected;
+                const stale = ev == .rejected and ev.rejected.reason == .stale;
+                switch (t.message) {
+                    .send => |sent| if (taken) if (sent) |point| sink.reach(point),
+                    .notify => |kind| if (taken) sink.reach(.{ .notification = kind }),
+                    .start => |s| if (taken) sink.reach(.{ .task = s.task }),
+                    .resolve => |r| {
+                        if (comptime !has_effects) unreachable;
+                        const effect = t.asked.get(.{ .id = r.id, .step = r.step }) orelse return;
+                        if (stale) {
+                            sink.reach(.{ .stale = effect });
+                        } else if (taken) {
+                            sink.reach(if (r.failed == null) .{ .result = effect } else .{ .failed = effect });
+                        }
+                    },
+                    .progress => |key| if (stale) {
+                        if (comptime !has_effects) unreachable;
+                        if (t.asked.get(key)) |effect| sink.reach(.{ .stale = effect });
+                    },
+                    .end => |e| if (taken) if (e.source) |source| sink.reach(.{ .source_ended = source }),
+                    .cancel, .other => {},
+                }
+            }
+
+            /// What each window of `shown` shows: its views, the form of its top view valid and
+            /// the reasons its top view withholds actions for.
+            fn shownIn(shown: *const Shown, sink: anytype) void {
+                for (shown.windows) |*w| {
+                    for (w.stack) |*open| sink.reach(.{ .view = open.view });
+                    if (has_forms) if (w.form) |form| if (form.valid) sink.reach(.{ .valid = form.form() });
+                    if (M.has_reasons) if (w.top()) |top| for (w.withheld) |held| {
+                        sink.reach(.{ .reason = .{ .view = top.view, .reason = held.reason } });
+                    };
+                }
+            }
+        };
+
+        /// Counts the points a runtime reaches (`points`), with no world: it listens to the
+        /// runtime as its probe and its recorder, and tells each point with the tally a
+        /// session's simulator has (`Tally`), whoever drives the runtime: a test that is the
+        /// shell and the executors, a host. It counts every point but `changed` (`countable`).
+        /// A probe and a recorder the runtime had are told on.
+        ///
+        ///     var counter: S.Counter = .init(gpa);
+        ///     defer counter.deinit();
+        ///     counter.listen(rt);
+        ///     _ = rt.start();
+        ///     // ... counter.reached holds the points
+        pub const Counter = struct {
+            gpa: Allocator,
+            rt: ?*Rt = null,
+            /// The points reached.
+            reached: PointSet = .{},
+            tally: Tally = .{},
+            /// The last event the runtime showed, which it keeps until it makes the next.
+            last: ?*const Shown = null,
+            /// The probe and the recorder the runtime had as the counter began to listen.
+            probe: ?Rt.Probe = null,
+            recorder: ?Rt.Recorder = null,
+            /// The counter ran out of memory for what it keeps: since, a report of an effect
+            /// may count nothing, so `reached` may hold fewer points than were reached.
+            out_of_memory: bool = false,
+
+            pub fn init(gpa: Allocator) Counter {
+                return .{ .gpa = gpa };
+            }
+
+            /// Frees what the counter keeps. The runtime tells it nothing more by then: it was
+            /// destroyed, or `stop` gave it its probe and recorder back.
+            pub fn deinit(c: *Counter) void {
+                c.tally.deinit(c.gpa);
+                c.* = undefined;
+            }
+
+            /// Makes the counter the probe and the recorder of `rt`, telling on to those it had.
+            /// The counter stays where it is while it listens.
+            pub fn listen(c: *Counter, rt: *Rt) void {
+                c.rt = rt;
+                c.probe = rt.probe;
+                c.recorder = rt.recorder;
+                rt.probe = .{ .ptr = c, .took = took };
+                rt.recorder = .{ .ptr = c, .heard = heard, .led = led };
+            }
+
+            /// Gives the runtime back the probe and the recorder it had.
+            pub fn stop(c: *Counter) void {
+                const rt = c.rt orelse return;
+                rt.probe = c.probe;
+                rt.recorder = c.recorder;
+                c.rt = null;
+            }
+
+            /// Can a counter count `p`? Every point but `changed`, which only a session's world
+            /// makes, with no message.
+            pub fn countable(p: Point) bool {
+                return p != .changed;
+            }
+
+            fn reach(c: *Counter, p: Point) void {
+                c.reached.put(p);
+            }
+
+            fn took(ptr: *anyopaque, way: Rt.Way) void {
+                const c: *Counter = @ptrCast(@alignCast(ptr));
+                if (c.probe) |p| p.took(p.ptr, way);
+                if (pointOf(way)) |p| c.reach(p);
+            }
+
+            fn heard(ptr: *anyopaque, input: Rt.Input) void {
+                const c: *Counter = @ptrCast(@alignCast(ptr));
+                if (c.recorder) |r| r.heard(r.ptr, input);
+                c.tally.heard(c.rt.?, input, c.last);
+            }
+
+            fn led(ptr: *anyopaque, what: Rt.Led) void {
+                const c: *Counter = @ptrCast(@alignCast(ptr));
+                if (c.recorder) |r| r.led(r.ptr, what);
+                c.tally.led(c.gpa, what.event, what.started, c) catch {
+                    c.out_of_memory = true;
+                };
+                if (what.event == .shown) c.last = what.event.shown;
+            }
+        };
+
+        /// The tasks the runtime's probe told of: a start of which it took while a call ran, in
+        /// the message it handles last, and which it ran once more, in the messages since the
+        /// marks were last held against the runtime (`endedMarked`).
+        const Told = struct {
+            while_running: [tables.tasks.len]bool = @splat(false),
+            once_more: [tables.tasks.len]bool = @splat(false),
 
             fn note(t: *Told, way: Rt.Way) void {
                 if (comptime !has_any_tasks) return;
@@ -1837,8 +2026,10 @@ pub fn Simulation(comptime M: type) type {
             /// is in `internal_arena`.
             internal: ?OpError = null,
             internal_arena: ArenaAllocator,
-            /// In a session, or its replay: the message the runtime handles last, and what the
-            /// probe told of it.
+            /// In a session, or its replay: the message the runtime handles last, the effect each
+            /// step of a call asked for, which tell the points a message reached (`Tally`).
+            tally: Tally = .{},
+            /// In a session, or its replay: the tasks the probe told of.
             told: Told = .{},
             /// The session this simulator chooses the messages of: it sends them through its
             /// host, and holds the effects in flight that no executor has run yet. Null in a
@@ -1856,9 +2047,6 @@ pub fn Simulation(comptime M: type) type {
             /// In a session, or its replay: the points reached. A session counts them under its
             /// lock, on the core thread and on the threads of its executors.
             reached: PointSet = .{},
-            /// In a session, or its replay: the effect each step of a call asked for, as the
-            /// runtime told of it, which names the effect a late report is for.
-            asked: Maybe(std.AutoHashMapUnmanaged(Key, M.Effect), has_effects) = if (has_effects) .empty else {},
             /// In a session, or its replay: the steps the runtime took an outcome of.
             resolved: std.AutoHashMapUnmanaged(Key, void) = .empty,
             /// In a session of an exploration: what the exploration had reached as the round of
@@ -1897,7 +2085,7 @@ pub fn Simulation(comptime M: type) type {
                 if (has_effects) for (sim.passed.items) |p| sim.freePassed(p);
                 sim.passed.deinit(sim.gpa);
                 sim.marked.deinit(sim.gpa);
-                if (has_effects) sim.asked.deinit(sim.gpa);
+                sim.tally.deinit(sim.gpa);
                 sim.resolved.deinit(sim.gpa);
                 sim.record.deinit();
                 sim.scratch.deinit();
@@ -2104,8 +2292,13 @@ pub fn Simulation(comptime M: type) type {
                 return sim.violate("{f} was reached, which the maker names as a point no round can reach", .{p});
             }
 
-            /// An effect ended with `outcome`.
+            /// An effect ended with `outcome`, where the world ran it or the session failed it in
+            /// place of its run: it was asked for, ended so, and the error it ended with was tried
+            /// (`Known.tried`). The session counts these points here, where they happen first:
+            /// the report of the outcome reaches the runtime later, which an exploration's
+            /// prefixes and its preferences would follow (`Tally`, `FromMessages`).
             fn effectEnded(sim: *Simulator, effect: M.Effect, outcome: Outcome) void {
+                sim.reach(.{ .asked = effect });
                 switch (outcome) {
                     .result => sim.reach(.{ .result = effect }),
                     .failure => |e| {
@@ -2461,16 +2654,11 @@ pub fn Simulation(comptime M: type) type {
             /// `last`, what the last shown event showed. The tasks run once more are kept until
             /// the marks are held against the runtime.
             fn hear(sim: *Simulator, input: Rt.Input, last: ?*const Shown) void {
-                const ran = sim.told.once_more;
-                sim.told = .of(input, last);
-                sim.told.once_more = ran;
-                switch (sim.told.message) {
-                    .resolve => |r| sim.mayEnd(r.id, r.cancelled),
+                sim.told.while_running = @splat(false);
+                sim.tally.heard(sim.rt, input, last);
+                switch (sim.tally.message) {
+                    .resolve => |r| sim.mayEnd(r.id, sim.tally.message.cancelled()),
                     .cancel => |id| sim.mayEnd(id, true),
-                    // The runtime hears a message before it handles it: the run is still on.
-                    .end => if (sim.rt.runOf(input.end_run.run)) |on| {
-                        sim.told.message.end.source = on.source;
-                    },
                     else => {},
                 }
             }
@@ -2859,7 +3047,6 @@ pub fn Simulation(comptime M: type) type {
                 try sim.askLeft(h, err, seed);
                 const call = &h.request.call;
                 const effect = h.request.waitsFor().?;
-                sim.reach(.{ .asked = effect });
                 sim.effectEnded(effect, .{ .failure = err });
                 const what = try a.print("fail {t} {t} #{d} with {t}", .{ call.op, effect, call.id, err.name });
                 // Its executor returns the failure in place of running it, or the session reports
@@ -2965,7 +3152,6 @@ pub fn Simulation(comptime M: type) type {
                 const cause = try a.print("{t} was cancelled", .{h.request.call.op});
                 const failure: OpError = .{ .name = .Cancelled, .cause = cause };
                 try sim.askLeft(h, failure, seed);
-                sim.reach(.{ .asked = h.request.waitsFor().? });
                 sim.effectEnded(h.request.waitsFor().?, .{ .failure = failure });
                 const step = h.request.step;
                 const gave_up: HistoryEntry = .{ .cancel = .{ .id = id, .step = step, .seed = seed } };
@@ -3048,35 +3234,27 @@ pub fn Simulation(comptime M: type) type {
                 try sim.marked.append(sim.gpa, .{ .task = which, .id = id, .window = window });
             }
 
-            /// In a session, or its replay: the message `told` names led to `ev`, and `started`
-            /// are the calls that asked for an effect in it. It reads no runtime. What the
-            /// message reached is counted here: an action taken in a view that offered it, a task
-            /// started, a notification taken, a report for a step its call had left, refused
-            /// as stale, and the end of a run that was on. A host hands the shell no event of such
-            /// a report, nor of a task that can't start now, so what holds for them is held here:
-            /// a start of a task that runs
-            /// once more is never refused as `already_running`, and the runtime takes one outcome
-            /// of a step and no second.
+            /// In a session, or its replay: the message the tally heard last led to `ev`, and
+            /// `started` are the calls that asked for an effect in it. It reads no runtime. What
+            /// the message reached is counted by the tally (`Tally.led`). A host hands the shell no
+            /// event of a report refused as stale, nor of a task that can't start now, so what
+            /// holds for them is held here: a start of a task that runs once more is never
+            /// refused as `already_running`, and the runtime takes one outcome of a step and no
+            /// second.
             fn ledHosted(sim: *Simulator, ev: Event, started: []const *const Request) Err!void {
-                if (comptime has_effects) for (started) |asks| {
+                if (comptime has_effects) if (sim.explorer) |ex| for (started) |asks| {
                     const effect = asks.waitsFor().?;
+                    ex.asks(effect);
                     const before: Key = .{ .id = asks.call.id, .step = asks.step -| 1 };
-                    if (sim.explorer) |ex| {
-                        ex.asks(effect);
-                        if (asks.step != 0) if (sim.asked.get(before)) |first| {
-                            ex.follows.set(@as(usize, @backingInt(first)) * effect_count + @backingInt(effect));
-                        };
-                    }
-                    try sim.asked.put(sim.gpa, .{ .id = asks.call.id, .step = asks.step }, effect);
+                    if (asks.step != 0) if (sim.tally.asked.get(before)) |first| {
+                        ex.follows.set(@as(usize, @backingInt(first)) * effect_count + @backingInt(effect));
+                    };
                 };
+                try sim.tally.led(sim.gpa, ev, started, FromMessages{ .sim = sim });
                 const taken = ev != .rejected;
-                const stale = ev == .rejected and ev.rejected.reason == .stale;
-                switch (sim.told.message) {
-                    .send => |sent| if (taken) if (sent) |point| sim.reach(point),
-                    .notify => |kind| if (taken) sim.reach(.{ .notification = kind }),
+                switch (sim.tally.message) {
                     .start => |t| {
                         if (comptime !has_any_tasks) unreachable;
-                        if (taken) sim.reach(.{ .task = t.task });
                         if (runsOnceMore(t.task) and !taken and ev.rejected.reason == .already_running)
                             return sim.violate("{t} runs once more, but a start of it was refused as running", .{
                                 t.task,
@@ -3084,32 +3262,38 @@ pub fn Simulation(comptime M: type) type {
                     },
                     .resolve => |r| {
                         if (comptime !has_effects) unreachable;
-                        const key: Key = .{ .id = r.id, .step = r.step };
-                        if (stale) return sim.reachedLate(key);
                         if (!taken) return;
+                        const key: Key = .{ .id = r.id, .step = r.step };
                         if ((try sim.resolved.getOrPut(sim.gpa, key)).found_existing) return sim.violate(
                             "the runtime took a second outcome of step {d} of #{d}, which its call had left",
                             .{ r.step, r.id },
                         );
                     },
-                    .progress => |key| if (stale) sim.reachedLate(key),
                     .end => |e| if (taken) if (e.source) |source| sim.endedRun(source, e.@"error"),
-                    .cancel, .other => {},
+                    else => {},
                 }
             }
 
-            /// A run of `source` that was on ended by itself with `err`, or none.
+            /// What the tally tells the session: every point but an effect asked for and how it
+            /// ended, which the session counts where its world runs the effect or it fails one
+            /// (`effectEnded`).
+            const FromMessages = struct {
+                sim: *Simulator,
+
+                fn reach(f: FromMessages, p: Point) void {
+                    switch (p) {
+                        .asked, .result, .failed => {},
+                        else => f.sim.reach(p),
+                    }
+                }
+            };
+
+            /// A run of `source` that was on ended by itself with `err`, or none: the exploration
+            /// knows it ended so (`Known.ended`).
             fn endedRun(sim: *Simulator, source: M.Source, err: ?M.Error) void {
                 if (comptime !has_sources) unreachable;
-                sim.reach(.{ .source_ended = source });
                 if (sim.explorer) |ex| ex.ended[endIndex(source, err)] = true;
                 sim.ended_here.set(endIndex(source, err));
-            }
-
-            /// A report for the step `key`, which its call had left, was refused as stale.
-            fn reachedLate(sim: *Simulator, key: Key) void {
-                if (comptime !has_effects) unreachable;
-                if (sim.asked.get(key)) |effect| sim.reach(.{ .stale = effect });
             }
 
             /// In a hosted session, or its replay: the message `told` names showed `ev`, the last
@@ -3121,7 +3305,7 @@ pub fn Simulation(comptime M: type) type {
                 if (comptime !has_any_tasks) return;
                 defer sim.told.once_more = @splat(false);
                 if (ev != .shown) return;
-                switch (sim.told.message) {
+                switch (sim.tally.message) {
                     .start => |s| if (sim.told.while_running[@backingInt(s.task)]) mark: {
                         // A task of a kind starts in the window the message names, or in that of
                         // the run that posted it.
@@ -3416,18 +3600,6 @@ pub fn Simulation(comptime M: type) type {
             /// until its next event; null before the first.
             fn shownNow(sim: *Simulator) ?*const Shown {
                 return sim.session.?.last;
-            }
-
-            /// Reaches what each window of `shown` shows: its views, the form of its top view
-            /// valid and the reasons its top view withholds actions for.
-            fn remember(sim: *Simulator, shown: *const Shown) Allocator.Error!void {
-                for (shown.windows) |*w| {
-                    for (w.stack) |*open| sim.reach(.{ .view = open.view });
-                    if (has_forms) if (w.form) |form| if (form.valid) sim.reach(.{ .valid = form.form() });
-                    if (M.has_reasons) if (w.top()) |top| for (w.withheld) |held| {
-                        sim.reach(.{ .reason = .{ .view = top.view, .reason = held.reason } });
-                    };
-                }
             }
 
             fn check(sim: *Simulator, shown: ?*const Shown) Err!void {
@@ -5216,7 +5388,6 @@ pub fn Simulation(comptime M: type) type {
                     .told_to_stop = told,
                     .outcome = outcome,
                 } });
-                sim.reach(.{ .asked = effect });
                 sim.effectEnded(effect, outcome);
                 const what = switch (outcome) {
                     .result => try a.print("finish {t} {t} #{d}, as the shell", .{ request.call.op, effect, id }),
@@ -5295,7 +5466,6 @@ pub fn Simulation(comptime M: type) type {
                     const copy = try a.create(Shown);
                     copy.* = typed.clone(a, event.shown.*);
                     s.last = copy;
-                    try sim.remember(copy);
                 }
                 try s.answer(event, number);
                 if (event == .failed)
@@ -5655,8 +5825,6 @@ pub fn Simulation(comptime M: type) type {
                     .told_to_stop = told,
                     .outcome = outcome,
                 } });
-                // An effect asked for, and how it ended, are counted where its executor ran it.
-                s.sim.reach(.{ .asked = job.effect });
                 s.sim.effectEnded(job.effect, outcome);
                 return outcome;
             }
@@ -6532,7 +6700,6 @@ pub fn Simulation(comptime M: type) type {
                             const copy = try r.last_arena.allocator().create(Shown);
                             copy.* = typed.clone(r.last_arena.allocator(), ev.shown.*);
                             r.last = copy;
-                            try sim.remember(copy);
                         }
                         if (message.own) |own| if (!own.between) try judge(sim, own.sent, ev);
                         if (ev == .failed) {
@@ -6556,9 +6723,7 @@ pub fn Simulation(comptime M: type) type {
                         const outcome = executeHosted(world, ran_in, x.id, x.step, x.effect, x.subject, x.told_to_stop);
                         const otherwise = "replayed, the effect at step {d} of #{d} ended otherwise";
                         if (!typed.eql(outcome, x.outcome)) return sim.violate(otherwise, .{ x.step, x.id });
-                        const effect = std.meta.activeTag(x.effect);
-                        sim.reach(.{ .asked = effect });
-                        sim.effectEnded(effect, outcome);
+                        sim.effectEnded(std.meta.activeTag(x.effect), outcome);
                     },
                     .fail => |x| {
                         const none = "replayed, no effect waits at step {d} of #{d} to fail";
@@ -6571,7 +6736,6 @@ pub fn Simulation(comptime M: type) type {
                                 x.id,
                             });
                         try leftOf(sim, request, failure, x.seed);
-                        sim.reach(.{ .asked = request.waitsFor().? });
                         sim.effectEnded(request.waitsFor().?, .{ .failure = failure });
                     },
                     .cancel => |x| {
@@ -6583,7 +6747,6 @@ pub fn Simulation(comptime M: type) type {
                         const cause = try a.print("{t} was cancelled", .{request.call.op});
                         const failure: OpError = .{ .name = .Cancelled, .cause = cause };
                         try leftOf(sim, request, failure, x.seed);
-                        sim.reach(.{ .asked = request.waitsFor().? });
                         sim.effectEnded(request.waitsFor().?, .{ .failure = failure });
                     },
                     .change => |seed| {
