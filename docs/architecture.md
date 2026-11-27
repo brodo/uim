@@ -911,15 +911,22 @@ seed gives (**On a scheduler**, below):
   one of the simulator's maker of values (`send`); an edit of an open form with its fields
   (`edit`), or with a value of the maker for each (`fill`); an effect a call asked for, ended
   with what the world's `execute` gives, aimed at a case of the world's `Aim`, which the world
-  must give, or failed with an error an executor fails with (`effect`, `Finish`); a change from
+  must give, or failed with an error an executor fails with (`effect`, `Finish`); an effect a
+  call asked for held in flight, past the step and past the script, until the session chooses
+  to end it as it does any effect of the shell's it holds (`hold`); a change from
   outside, as the world's `disturb` makes it with the step's seed (`change`); and going on
   until nothing comes by itself, no executor's outcome to come and every message answered,
   while a call that asks the person waits on (`settle`). A session on a scheduler takes the
   steps in order from its start, before it chooses anything, each once its last message was
   answered, and the world answers them as it answers any session, through the host, with every
   invariant checked after every event and each message held to what it must lead to. It plays
-  the shell for each effect a step ends, from its start, and holds one a call asks for while
-  the step that ends it is the next; any other effect of the shell's it answers at once. The
+  the shell for each effect a step ends or holds, from its start, and holds one a call asks for
+  while the step that ends or holds it is the next; any other effect of the shell's it answers at
+  once. A script that ends a step of a call and holds the next leaves the call parked where a
+  report late for the step it left reaches the runtime, which a round from its end prefers
+  (**What a session prefers**, below) and the runtime must refuse as stale: the late report
+  comes behind the script, not by the coins that make two effects in a row the shell's
+  ([ADR 0264](../../docs/adr/0264-a-script-holds-an-effect-past-its-end.md)). The
   script's `seed` is that of the session's first turn: of the world's seed, the effects it
   plays the shell for, the order of the scheduler and the values the maker makes, so the same
   script takes the same course. A step that can't be taken waits while an executor's outcome is
@@ -969,7 +976,11 @@ something new, and says what no session reached
   places counted from the script's end. A round from such a prefix is the script, the turns of
   the prefix and one more turn; the script's messages count among those it replays, in its
   weight and in `budget.total_messages`. Its history is that of any session, each message and
-  each hook of the world, and replays as any does.
+  each hook of the world, and replays as any does. The script's own round sends nothing after
+  its end, so the effects a call asked for first after the end are learned from the rounds that
+  go on from it: each adds those of its session to the end's, which a later round from there
+  aims a late report at as it aims at those a prefix's own round asked for after its place
+  (**What a session prefers**).
 - **Rounds.** Each round is a session with a fresh core, world, host and scheduler: from nothing,
   with a seed of its own, or from a prefix chosen by weight, with one more turn at the prefix's
   place, of a seed of the round's. It chooses `budget.messages` messages after its last turn and
@@ -1027,7 +1038,8 @@ something new, and says what no session reached
   the aims of all its turns from its start; a turn aims at no effect a call of the session of its
   prefix asked for before its place, so up to there the session takes the course of the turns
   before it. Where a call asked for such an effect after the place, in the round that kept the
-  prefix, the round will likely come to it, and aims at one of those three times in four;
+  prefix or, at the end of a script, in a round that went on from it, the round will likely come
+  to it, and aims at one of those three times in four;
   otherwise one round in two aims at one of all. Never
   is by what its turn holds (`Turn.known`): the points the exploration had reached, the errors
   each effect had ended with, the ends of the world's `Aim` the calls of each operation had ended

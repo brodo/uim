@@ -6,9 +6,10 @@
 //! effect `Turn` whose world clicks or slips by a coin of its own, or as it is aimed (`Aim`);
 //! four clicks on the digits of the code, in a row, open the vault. In the vault, `count` asks
 //! for `Count`, which jams now and then (`Count.Jammed`, a view of its own), `sign` needs its note
-//! to say the word no maker of values makes, and `smash` breaks the vault, which a planted world
-//! takes for a violation. A random session of a small budget never comes to the vault, nor an
-//! exploration of a small budget without the script.
+//! to say the word no maker of values makes, `bolt` counts and then bolts the door, one call of
+//! two effects, and `smash` breaks the vault, which a planted world takes for a violation. A
+//! random session of a small budget never comes to the vault, nor an exploration of a small
+//! budget without the script.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -49,6 +50,7 @@ pub const machine: uim.Machine = .{
         .{ .name = .Vault, .kind = .dialog, .form = .Note, .actions = &.{
             .{ .name = .count, .do = .to(.@"Op.Count") },
             .{ .name = .sign, .do = .stay, .valid_form = true },
+            .{ .name = .bolt, .do = .to(.@"Op.Bolt") },
             .{ .name = .smash, .do = .to(.@"Op.Smash") },
             .{ .name = .leave, .do = .back },
         } },
@@ -62,11 +64,13 @@ pub const machine: uim.Machine = .{
             .effects = &.{.Count},
             .errors = &.{.{ .name = .@"Count.Jammed", .do = .to(.Jammed) }},
         },
+        .{ .name = .@"Op.Bolt", .then = .stay, .effects = &.{ .Count, .Bolt } },
         .{ .name = .@"Op.Smash", .then = .stay, .effects = &.{.Break} },
     },
     .effects = &.{
         .{ .name = .Turn, .request = Digit, .result = Turned },
         .{ .name = .Count },
+        .{ .name = .Bolt },
         .{ .name = .Break },
     },
 };
@@ -127,13 +131,17 @@ const Vault = struct {
     ) M.Next(op) {
         const l = last orelse return switch (op) {
             .@"Op.Dial" => .{ .Turn = .{ .digit = call.request.digit } },
-            .@"Op.Count" => .{ .Count = {} },
+            .@"Op.Count", .@"Op.Bolt" => .{ .Count = {} },
             .@"Op.Smash" => .{ .Break = {} },
         };
         switch (l) {
             inline else => |ended, effect| switch (ended) {
                 .failure => |err| return .{ .fail = err },
                 .result => |result| {
+                    // The door is bolted once it was counted.
+                    if (comptime op == .@"Op.Bolt" and std.mem.eql(u8, @tagName(effect), "Count")) {
+                        return .{ .Bolt = {} };
+                    }
                     if (comptime std.mem.eql(u8, @tagName(effect), "Turn")) if (result.opened) {
                         v.open = true;
                     };
@@ -179,7 +187,7 @@ const Vault = struct {
                 if (opened) v.clicked = 0;
                 return .{ .opened = opened };
             },
-            .Count => {},
+            .Count, .Bolt => {},
             .Break => v.broken = true,
         }
     }
@@ -221,8 +229,28 @@ const into: S.Script = .{
     },
 };
 
-/// The makers: one with the script, one with none, and one whose world takes a vault that broke
-/// for a violation.
+/// Into the vault, and bolted: the count of the bolt ended as the shell, and the bolt held, so its
+/// call waits at the bolt past the script, where a report late for the count reaches the runtime.
+const bolted: S.Script = .{
+    .name = "into the vault, the bolt held after its count",
+    .seed = into.seed,
+    .steps = into.steps ++ &[_]S.Step{
+        .{ .send = .{ .action = .bolt } },
+        .{ .effect = .{ .effect = .Count } },
+        .{ .hold = .Bolt },
+    },
+};
+
+/// The makers: one with the script, one with none, one whose world takes a vault that broke for a
+/// violation, and one with the script that holds the bolt.
+const Bolted = struct {
+    pub const scripts = [_]S.Script{bolted};
+
+    pub fn make(_: *const Bolted, a: Allocator) !*Vault {
+        return Vault.create(a, false);
+    }
+};
+
 const Scripted = struct {
     pub const scripts = [_]S.Script{into};
 
@@ -248,6 +276,7 @@ const Planted = struct {
 const scripted: Scripted = .{};
 const plain: Plain = .{};
 const planted: Planted = .{};
+const bolted_maker: Bolted = .{};
 
 fn unexpected(problem: []const u8) error{TestUnexpectedViolation} {
     std.debug.print("{s}\n", .{problem});
@@ -356,4 +385,43 @@ test "a violation behind a script names its script, and runs again and replays t
     const replayed = (try S.replayHosted(gpa, &planted, v.history)) orelse return error.TestExpectedViolation;
     defer replayed.deinit();
     try expectEqualStrings("the vault broke", replayed.problem);
+}
+
+test "a script holds an effect past its end, and a step that holds what no call asked for fails" {
+    if (!Scheduled.supported) return error.SkipZigTest;
+    const course = try S.courseScript(gpa, &plain, &bolted, 0, .{});
+    defer course.deinit();
+    if (course.problem) |p| return unexpected(p);
+    // The bolt held is answered as the session ends, and the call of the bolt ends.
+    try expect(course.reached.has(.{ .result = .Bolt }));
+    try expect(course.reached.has(.{ .ended = .@"Op.Bolt" }));
+    // The hold sends no message: the script's messages are those of `into` and two.
+    try expectEqual(into.messages() + 2, bolted.messages());
+
+    const unasked: S.Script = .{ .name = "holds no bolt", .steps = &.{
+        .{ .send = .{ .action = .knock } },
+        .{ .hold = .Bolt },
+    } };
+    const never = try S.courseScript(gpa, &plain, &unasked, 0, .{});
+    defer never.deinit();
+    const why = never.problem orelse return error.TestExpectedViolation;
+    try expect(std.mem.indexOf(u8, why, "step 2 of 2, hold Bolt: no call asked for Bolt") != null);
+}
+
+test "behind a script that holds an effect, a report late for the step its call left is refused as stale" {
+    if (!Scheduled.supported) return error.SkipZigTest;
+    // Behind the script that stops in the vault, a round sends `bolt` and comes to a late report
+    // for the count only where the count and the bolt are both the shell's by its coins: not in
+    // these rounds.
+    const few: S.Budget = .{ .rounds = 24, .messages = 12 };
+    const by_chance = try S.exploreScheduled(gpa, io, &scripted, &.{1}, few);
+    defer by_chance.deinit();
+    if (by_chance.violation) |v| return unexpected(v.problem);
+    try expect(!by_chance.coverage.has(.{ .stale = .Count }));
+    // Behind the script that holds the bolt, the count's report comes late in a round from its end.
+    const found = try S.exploreScheduled(gpa, io, &bolted_maker, &.{1}, few);
+    defer found.deinit();
+    if (found.violation) |v| return unexpected(v.problem);
+    const r = found.coverage.find(.{ .stale = .Count }) orelse return error.TestExpectedPoint;
+    try expectEqual(0, r.prefix.script.?);
 }

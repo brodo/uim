@@ -59,8 +59,9 @@
 //! violation. A session on a scheduler takes turns (`Turn`, `courseTurns`): from where it comes to
 //! choose its next message with a number chosen, its generators are another seed's. It may take
 //! the steps of a script first (`Script`, `courseScript`), named by what they are: an action sent,
-//! an edit, an effect ended as aimed or with an error, a change from outside, a wait until the
-//! calls have ended; one it can't take ends it as a violation that names the step.
+//! an edit, an effect ended as aimed or with an error, an effect held in flight past the script, a
+//! change from outside, a wait until the calls have ended; one it can't take ends it as a
+//! violation that names the step.
 //!
 //! `exploreScheduled` explores with such sessions: a round goes on from the place of a session
 //! where it reached something new (`Prefix`), or from the end of a script the maker declares,
@@ -1368,7 +1369,8 @@ pub fn Simulation(comptime M: type) type {
         /// instead. Its session is that of the seed `seed`, of which the world's seed, the
         /// effects it answers as the shell, the order of the scheduler and the values the
         /// simulator makes for a step are drawn: the same script takes the same course. It plays
-        /// the shell for each effect a step names, from its start. After its last step, once
+        /// the shell for each effect a step names, from its start, and an effect a step holds
+        /// stays in flight past the script (`Step.hold`). After its last step, once
         /// that is answered, the session chooses as a session of the seed does; an exploration
         /// goes on from there (`exploreScheduled`, the maker's `scripts`).
         pub const Script = struct {
@@ -1377,10 +1379,10 @@ pub fn Simulation(comptime M: type) type {
             seed: u64 = 0,
             steps: []const Step,
 
-            /// How many messages its steps send at most: each but `settle`.
+            /// How many messages its steps send at most: each but `settle` and `hold`.
             pub fn messages(script: *const Script) usize {
                 var n: usize = 0;
-                for (script.steps) |step| n += @intFromBool(step != .settle);
+                for (script.steps) |step| n += @intFromBool(step != .settle and step != .hold);
                 return n;
             }
         };
@@ -1399,6 +1401,12 @@ pub fn Simulation(comptime M: type) type {
             /// The effect, which a call asked for, ends as `end` says: the session holds it as
             /// the shell until this step.
             effect: Maybe(Ending, has_effects),
+            /// The effect, which a call asked for, stays in flight: the session holds it as the
+            /// shell past this step, and past the script, until it chooses to end it, as it
+            /// chooses for any effect of the shell's it holds. A script that ends a step of a
+            /// call (`effect`) and then holds the next leaves the call parked where a report late
+            /// for the step it left reaches the runtime, to be refused as stale.
+            hold: Maybe(M.Effect, has_effects),
             /// The world changes from outside, as its `disturb` changes it with a generator of
             /// this seed.
             change: u64,
@@ -1425,6 +1433,7 @@ pub fn Simulation(comptime M: type) type {
                             .fail => |err| try w.print("with {t}", .{err}),
                         }
                     } else unreachable,
+                    .hold => |effect| if (comptime has_effects) try w.print("hold {t}", .{effect}) else unreachable,
                     .change => |seed| try w.print("change from outside, seed {d}", .{seed}),
                     .settle => try w.writeAll("settle"),
                 }
@@ -4652,7 +4661,9 @@ pub fn Simulation(comptime M: type) type {
                 kept: u32 = 0,
                 fruitless: u32 = 0,
                 /// The effects a call of its session asked for before the place, and those one
-                /// asked for first after it in the round that kept it.
+                /// asked for first after it in the round that kept it; at the end of a script,
+                /// whose own round sends nothing after it, in the rounds that went on from it
+                /// (`learnAfter`).
                 asked_before: Effects = .empty,
                 asked_after: Effects = .empty,
                 /// The script its session takes first, by its place in the maker's `scripts`.
@@ -4743,8 +4754,9 @@ pub fn Simulation(comptime M: type) type {
             /// seen to ask for right after it, but those a call of the session of `from`, the
             /// prefix the round goes on from, asked for before its place, whose course another
             /// route would change. Where a call asked for such an effect after the place, in the
-            /// round that kept the prefix, the round will likely come to it: it aims at one of
-            /// those three times in four. Otherwise one round in two aims at one of all.
+            /// round that kept the prefix or, at the end of a script, in a round that went on from
+            /// it (`learnAfter`), the round will likely come to it: it aims at one of those three
+            /// times in four. Otherwise one round in two aims at one of all.
             fn knownNow(ex: *Explorer, from: ?*const Entry) Allocator.Error!*const Known {
                 const known = try ex.corpus.allocator().create(Known);
                 known.* = .{};
@@ -5088,6 +5100,18 @@ pub fn Simulation(comptime M: type) type {
                 const index: u32 = @intCast(ex.entries.items.len - 1);
                 made[k - 1] = index;
                 return index;
+            }
+
+            /// The round that ran went on from the prefix at `chosen`: where that is the end of a
+            /// script, whose own round sends nothing after it, the effects a call of this round
+            /// first asked for after the place are asked after it, as those of the round that
+            /// keeps a prefix are, so that a later round from there aims at them (`knownNow`).
+            fn learnAfter(ex: *Explorer, chosen: usize) void {
+                const e = &ex.entries.items[chosen];
+                if (!e.pinned) return;
+                for (ex.requested, 0..) |first, k| {
+                    if (first > e.at + 1 and !e.asked_before.isSet(k)) e.asked_after.set(k);
+                }
             }
 
             /// How many messages the script at `script` of the maker's sends at most, 0 for none.
@@ -5986,13 +6010,14 @@ pub fn Simulation(comptime M: type) type {
                 return s.script != null and !s.scripted;
             }
 
-            /// Does the step the script takes next end an effect of `effect`?
+            /// Does the step the script takes next end or hold an effect of `effect`?
             fn stepEnds(s: *const Session, effect: M.Effect) bool {
                 if (comptime !has_effects) return false;
                 const script = s.script orelse return false;
                 if (s.step >= script.steps.len) return false;
                 return switch (script.steps[s.step]) {
                     .effect => |x| x.effect == effect,
+                    .hold => |held| held == effect,
                     else => false,
                 };
             }
@@ -6016,6 +6041,7 @@ pub fn Simulation(comptime M: type) type {
                         .edit => |x| if (comptime has_forms) try s.scriptEdit(x) else unreachable,
                         .fill => |x| if (comptime has_forms) try s.scriptFill(x) else unreachable,
                         .effect => |x| if (comptime has_effects) try s.scriptEffect(x) else unreachable,
+                        .hold => |effect| if (comptime has_effects) try s.scriptHold(effect) else unreachable,
                         .change => |seed| if (try s.sim.change(seed)) null else "the world did not change",
                     };
                     if (s.over) return;
@@ -6203,6 +6229,17 @@ pub fn Simulation(comptime M: type) type {
                         return null;
                     },
                 }
+            }
+
+            /// Finds the effect of a step that holds it, which a call asked for and the session
+            /// holds as the shell: it stays held, past the script; else why not.
+            fn scriptHold(s: *Session, effect: M.Effect) Err!?[]const u8 {
+                if (comptime !has_effects) unreachable;
+                const sim = s.sim;
+                for (sim.held.items) |h| {
+                    if (h.shell and h.request.waitsFor().? == effect and sim.inFlight(h.request.call.id)) return null;
+                }
+                return try sim.scratch.allocator().print("no call asked for {t}", .{effect});
             }
 
             /// Does a call wait for an effect an executor of the host's runs, or ran, or returns
@@ -6980,6 +7017,7 @@ pub fn Simulation(comptime M: type) type {
                 const before = ex.scriptMessages(takes);
                 ex.ran += ran + before;
                 ex.replayed += @min(ran, turns.getLast().at) + if (script == null) before else 0;
+                if (chosen) |i| ex.learnAfter(i);
                 try ex.keep(turns.items, chosen);
                 if (script) |i| {
                     try ex.pin(turns.items, i, &course.reached);
@@ -7065,13 +7103,14 @@ pub fn Simulation(comptime M: type) type {
             for (asked.turns) |turn| if (turn.known) |known| {
                 for (&session.shells, 0..) |*shell, e| shell.* = shell.* or known.shells.isSet(e);
             };
-            // A script's session plays the shell for each effect a step of it ends.
+            // A script's session plays the shell for each effect a step of it ends or holds.
             if (asked.script) |script| {
                 std.debug.assert(script.seed == seed);
                 session.script = script;
                 session.script_index = asked.script_index;
                 if (comptime has_effects) for (script.steps) |step| switch (step) {
                     .effect => |x| session.shells[@backingInt(x.effect)] = true,
+                    .hold => |effect| session.shells[@backingInt(effect)] = true,
                     else => {},
                 };
             }
