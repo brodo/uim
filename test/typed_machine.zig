@@ -82,6 +82,19 @@ pub const Shape = union(enum) {
             .group => "A group",
         };
     }
+
+    /// A second word of each case, which takes the tag as `text` does.
+    pub fn plural(tag: std.meta.Tag(Shape)) []const u8 {
+        return switch (tag) {
+            .none => "Nothings",
+            .label => "Labels",
+            .count => "Numbers",
+            .speed => "Speeds",
+            .at => "Places",
+            .inverse => "Inverses",
+            .group => "Groups",
+        };
+    }
 };
 
 pub const Group = struct {
@@ -99,6 +112,26 @@ pub const Speed = enum {
             .slow => "Slow",
             .very_slow => "Very slow\u{2026}",
         };
+    }
+
+    /// A second word of each case: the header has `t_Speed_help` beside `t_Speed_text`.
+    pub fn help(value: Speed) []const u8 {
+        return switch (value) {
+            .fast => "Goes fast",
+            .slow => "Goes slow",
+            .very_slow => "Hardly goes",
+        };
+    }
+
+    /// No word: it takes more than the case, so the header has no `t_Speed_times`.
+    pub fn times(value: Speed, n: u32) []const u8 {
+        _ = n;
+        return @tagName(value);
+    }
+
+    /// No word: it returns no string.
+    pub fn rank(value: Speed) u8 {
+        return @backingInt(value);
     }
 };
 

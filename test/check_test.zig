@@ -983,6 +983,9 @@ test "a text is a constant of UTF-8, and the text of an enum is a function of it
             @typeName(@TypeOf(Wrong.text)),
     );
     try expectProblem(withEnum(Bytes), @typeName(Bytes) ++ ".text: of yes: the text is not UTF-8");
+    // Every word of an enum is checked as its text is.
+    try expectProblem(withEnum(Helped), @typeName(Helped) ++ ".help: of no: the text holds a zero byte, " ++
+        "which ends a C string");
 
     // The text of a tagged union is that of its case: it takes the tag.
     try expectFine(withEnum(Answer));
@@ -1037,6 +1040,19 @@ pub const Bytes = enum {
 
     pub fn text(_: Bytes) []const u8 {
         return "\xc3";
+    }
+};
+/// A word beside its text, whose word of `no` can't be a C string.
+pub const Helped = enum {
+    yes,
+    no,
+
+    pub fn text(value: Helped) []const u8 {
+        return if (value == .yes) "Yes" else "No";
+    }
+
+    pub fn help(value: Helped) []const u8 {
+        return if (value == .yes) "Say yes" else "Say\x00no";
     }
 };
 

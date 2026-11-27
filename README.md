@@ -96,8 +96,9 @@ The API of each part is described at the top of its file and on its declarations
 - `src/header.zig`, `src/gen_main.zig`: `uim-gen`, which writes the C header of a machine's ABI,
   with its typed inline functions, which find a window of a shown event by its id and the call
   it waits for, read the params of a window, and a view model of a window by its view or its
-  type wherever the view is in the stack, or of one open view, its texts as string constants, the text of each case of
-  an enum or a union that has one, the label of each field of a form that has them, an id
+  type wherever the view is in the stack, or of one open view, its texts as string constants, each word of each case
+  of an enum or a union, its `text` and every other function of the type that takes the case and returns a string,
+  the label of each field of a form that has them, an id
   for each reason of each condition, and `<prefix>_Secret`, by which a shell knows a secret field
 - `src/sim.zig`: `Simulation(M)`, the simulator, and `World.of(&impl)` for what a project
   tells it: its executor, which answers effects, typed per effect, the data of the errors an

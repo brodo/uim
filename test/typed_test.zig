@@ -581,6 +581,23 @@ test "the header has the machine's texts and the text of each case of an enum th
     try expectEqual(null, h.t_Shape_text(99));
 }
 
+test "the header has every word of an enum and of a union, and no other function of theirs" {
+    // A word is a public function that takes the case alone and returns a []const u8.
+    try expectEqualStrings("Goes fast", std.mem.span(h.t_Speed_help(h.T_Speed_fast)));
+    try expectEqualStrings(t.Speed.very_slow.help(), std.mem.span(h.t_Speed_help(h.T_Speed_very_slow)));
+    try expectEqual(null, h.t_Speed_help(99));
+    try expect(!@hasDecl(h, "t_Speed_times"));
+    try expect(!@hasDecl(h, "t_Speed_rank"));
+    // A union's words take the tag.
+    try expectEqualStrings("Groups", std.mem.span(h.t_Shape_plural(h.T_Shape_group)));
+    try expectEqual(null, h.t_Shape_plural(99));
+    // The library and the header list the same words.
+    const words = comptime uim.check.wordsOf(t.Speed);
+    try expectEqual(2, words.len);
+    try expectEqualStrings("text", words[0]);
+    try expectEqualStrings("help", words[1]);
+}
+
 test "the header has the label of each field of a form that declares labels" {
     // The same labels in Zig and in C, and NULL for a value that is no field.
     try expectEqualStrings("New name", g.labelOf(.Rename, .name).?);

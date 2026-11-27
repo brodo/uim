@@ -1506,8 +1506,8 @@ fn Checker(comptime compiled: Types) type {
     };
 }
 
-/// The first problem of the texts of `d` and of the `text` of each enum
-/// among `types` and the types they hold, or null.
+/// The first problem of the texts of `d` and of the words of each enum and
+/// union among `types` and the types they hold (`wordsOf`), or null.
 pub fn texts(comptime d: def.Machine, comptime types: []const type) ?[]const u8 {
     const T = d.texts;
     const info = switch (@typeInfo(T)) {
@@ -1526,7 +1526,32 @@ pub fn texts(comptime d: def.Machine, comptime types: []const type) ?[]const u8 
     }
     var seen: []const type = &.{};
     for (types) |E| for (enumsIn(E, &seen)) |Enum| {
-        if (!@hasDecl(Enum, "text")) continue;
+        if (wordProblem(Enum)) |p| return p;
+    };
+    return null;
+}
+
+/// The words of the enum or the tagged union `E`, by name: each public
+/// function of `E` that takes a case alone and returns a `[]const u8`,
+/// `fn (E) []const u8`, and for a union, whose words are those of its case,
+/// `fn (std.meta.Tag(E)) []const u8`. `text` is one where it is declared.
+pub fn wordsOf(comptime E: type) []const []const u8 {
+    const Tag, const decls = switch (@typeInfo(E)) {
+        .@"enum" => |info| .{ E, info.decl_names },
+        .@"union" => |info| if (info.tag_type) |Tag| .{ Tag, info.decl_names } else return &.{},
+        else => return &.{},
+    };
+    var out: []const []const u8 = &.{};
+    for (decls) |name| if (@TypeOf(@field(E, name)) == fn (Tag) []const u8) {
+        out = out ++ .{name};
+    };
+    return out;
+}
+
+/// The first problem of the words of `Enum`, or null: its `text` is a
+/// word, and every word is a text for every case.
+fn wordProblem(comptime Enum: type) ?[]const u8 {
+    if (@hasDecl(Enum, "text")) {
         const at = @typeName(Enum) ++ ".text";
         // A union's text is the text of its case, so it takes the tag, as the header's does.
         const union_ = @typeInfo(Enum) == .@"union";
@@ -1540,9 +1565,11 @@ pub fn texts(comptime d: def.Machine, comptime types: []const type) ?[]const u8 
                 "the text of an enum is `pub fn text(value: @This()) []const u8`, not a {s}",
             .{@typeName(@TypeOf(Enum.text))},
         );
-        for (@typeInfo(Tag).@"enum".field_names) |case| {
-            if (textProblem(Enum.text(@field(Tag, case)))) |p| return say(at, "of {s}: {s}", .{ case, p });
-        }
+    }
+    const Tag = if (@typeInfo(Enum) == .@"union") std.meta.Tag(Enum) else Enum;
+    for (wordsOf(Enum)) |word| for (@typeInfo(Tag).@"enum".field_names) |case| {
+        if (textProblem(@field(Enum, word)(@field(Tag, case)))) |p|
+            return say(@typeName(Enum) ++ "." ++ word, "of {s}: {s}", .{ case, p });
     };
     return null;
 }

@@ -1891,6 +1891,7 @@ static inline const app_open_view *app_top(const app_window *window);  /* the la
 static inline const app_open_view *app_find_view(const app_window *window, app_view_id view);  /* or NULL */
 #define APP_TEXT_trash "Trash"                                   /* one per text of the machine */
 static inline const char *app_SortOrder_text(app_SortOrder value);  /* NULL for a value that is no case */
+static inline const char *app_SortOrder_help(app_SortOrder value);  /* and one per other word of the enum */
 ```
 
 - **Layout.** A string is UTF-8 and ends with a zero byte. An array is a pointer `x` and a count
@@ -2080,7 +2081,11 @@ static inline const char *app_SortOrder_text(app_SortOrder value);  /* NULL for 
   `pub fn text(value: @This()) []const u8` gets `app_<Enum>_text(value)`, which returns the
   text of the case, written when the header is, and `NULL` for a value that is no case; a
   tagged union that declares `pub fn text(tag: std.meta.Tag(@This())) []const u8` gets
-  `app_<Union>_text(tag)`, which takes the tag. A form whose fields type declares
+  `app_<Union>_text(tag)`, which takes the tag. Every other public function of the enum that
+  takes the case alone and returns a `[]const u8` is a word of it too, such as `help`, and gets
+  `app_<Enum>_<word>(value)`, a union's `app_<Union>_<word>(tag)`
+  ([ADR 0261](../../docs/adr/0261-the-header-has-every-word-of-an-enum.md)). A form whose
+  fields type declares
   `pub fn label(field: std.meta.FieldEnum(@This())) []const u8` gets `app_<Form>_label(field)`,
   which returns the label of the field and `NULL` for a value that is no field
   ([ADR 0076](../../docs/adr/index.md#0076)). A

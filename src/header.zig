@@ -309,9 +309,11 @@ const intro =
     \\ * and the tasks it starts with the run's id.
     \\ *
     \\ * The app's words: $P_TEXT_<name> is a text of the machine, a string
-    \\ * constant, and $p_<Enum>_text(value) the text of a case of an enum that
-    \\ * declares one, NULL for a value that is no case; $p_<Union>_text(tag)
-    \\ * the same for a union.
+    \\ * constant, and $p_<Enum>_<word>(value) a word of a case of an enum, such
+    \\ * as $p_<Enum>_text(value) its text, NULL for a value that is no case;
+    \\ * $p_<Union>_<word>(tag) the same for a union. An enum or a union has a
+    \\ * word per public function of its type that takes a case and returns a
+    \\ * string.
     \\ *
     \\ * What the core is passed is checked: an id out of range, a string that
     \\ * is NULL or not UTF-8, an array that is NULL though its count is not 0,
@@ -454,18 +456,23 @@ fn typedFunctions(comptime M: type, h: Header) Writer.Error!void {
     }
     inline for (comptime textEnums(typesOf(M).enums ++ typesOf(M).structs)) |E| {
         const name = comptime cName(S, E);
-        // A union's text is that of its case, and the function takes the tag.
+        // A union's words are those of its case, and each function takes the tag.
         const Tag = if (@typeInfo(E) == .@"union") std.meta.Tag(E) else E;
         const arg = if (Tag == E) "value" else "tag";
         const param = if (Tag == E) "$p_" ++ name ++ " value" else "$p_" ++ name ++ "_tag tag";
-        try h.fixed("/* The text of a case of " ++ name ++ ", or NULL for a " ++ arg ++ " that is no case. */\n" ++
-            "static inline const char *$p_" ++ name ++ "_text(" ++ param ++ ") {\n    switch (" ++ arg ++ ") {\n");
-        inline for (@typeInfo(Tag).@"enum".field_names) |case| {
-            try h.fixed("    case $P_" ++ name ++ "_" ++ comptime ident(case) ++ ": return ");
-            try stringLiteral(comptime E.text(@field(Tag, case)), h.w);
-            try h.w.writeAll(";\n");
+        inline for (comptime check.wordsOf(E)) |word| {
+            try h.fixed("/* The " ++ word ++ " of a case of " ++ name ++ ", or NULL for a " ++ arg ++
+                " that is no case. */\n" ++
+                "static inline const char *$p_" ++ name ++ "_" ++ comptime ident(word) ++ "(" ++ param ++
+                ") {\n    switch (" ++
+                arg ++ ") {\n");
+            inline for (@typeInfo(Tag).@"enum".field_names) |case| {
+                try h.fixed("    case $P_" ++ name ++ "_" ++ comptime ident(case) ++ ": return ");
+                try stringLiteral(comptime @field(E, word)(@field(Tag, case)), h.w);
+                try h.w.writeAll(";\n");
+            }
+            try h.w.writeAll("    default: return NULL;\n    }\n}\n\n");
         }
-        try h.w.writeAll("    default: return NULL;\n    }\n}\n\n");
     }
     inline for (d.views) |v| {
         const name = comptime ident(@tagName(v.name));
@@ -679,10 +686,10 @@ fn postedBy(comptime d: anytype, comptime kind: anytype) ?[]const u8 {
     return null;
 }
 
-/// The enums and the unions of `types` that declare a `text`.
+/// The enums and the unions of `types` that declare a word.
 fn textEnums(comptime types: []const type) []const type {
     var out: []const type = &.{};
-    for (types) |E| if (@typeInfo(E) != .@"struct" and @hasDecl(E, "text")) {
+    for (types) |E| if (@typeInfo(E) != .@"struct" and check.wordsOf(E).len != 0) {
         out = out ++ .{E};
     };
     return out;
@@ -1028,7 +1035,8 @@ fn checkNames(comptime M: type, comptime types: Types) void {
     for (@typeInfo(d.texts).@"struct".decl_names) |name| upper.add("TEXT_" ++ ident(name), "the text " ++ name);
     for (types.enums) |T| {
         lower.add(cName(S, T), "the type " ++ @typeName(T));
-        if (@hasDecl(T, "text")) lower.add(cName(S, T) ++ "_text", "the text of " ++ @typeName(T));
+        for (check.wordsOf(T)) |word|
+            lower.add(cName(S, T) ++ "_" ++ ident(word), "the " ++ word ++ " of " ++ @typeName(T));
         for (@typeInfo(T).@"enum".field_names) |case|
             upper.add(cName(S, T) ++ "_" ++ ident(case), "the type " ++ @typeName(T));
     }
@@ -1036,7 +1044,8 @@ fn checkNames(comptime M: type, comptime types: Types) void {
         lower.add(cName(S, T), "the type " ++ @typeName(T));
         if (@typeInfo(T) == .@"union") {
             lower.add(cName(S, T) ++ "_tag", "the type " ++ @typeName(T));
-            if (@hasDecl(T, "text")) lower.add(cName(S, T) ++ "_text", "the text of " ++ @typeName(T));
+            for (check.wordsOf(T)) |word|
+                lower.add(cName(S, T) ++ "_" ++ ident(word), "the " ++ word ++ " of " ++ @typeName(T));
             for (@typeInfo(T).@"union".field_names) |case| {
                 upper.add(cName(S, T) ++ "_" ++ ident(case), "the type " ++ @typeName(T));
                 if (cabi.caseShapeOf(T, case) != .none and !isFieldName(case))

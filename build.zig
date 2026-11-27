@@ -261,6 +261,11 @@ pub fn build(b: *std.Build) void {
                 "<prefix>_Secret tells a shell that a field is secret; a type of the machine is named otherwise",
         },
         .{
+            .name = "word_one_c_name",
+            .@"error" = "error: the type word_one_c_name.Shape and the tag of word_one_c_name.Shape " ++
+                "both make the C name <prefix>_Shape_tag",
+        },
+        .{
             .name = "shown_as_one_c_name",
             .@"error" = "error: the view as_Model and the view model type shown_as_one_c_name.Model " ++
                 "both make the C name <prefix>_shown_as_Model",

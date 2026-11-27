@@ -210,6 +210,13 @@ pub const SortOrder = enum {
 - **A case of a tagged union has a text** if the union declares
   `pub fn text(tag: std.meta.Tag(@This())) []const u8`: the text of a case doesn't depend on
   its value. The header has `<p>_<Union>_text(tag)`, which takes the tag.
+- **A case has other words beside its text,** one per public function of its enum that takes
+  the case alone and returns a `[]const u8`, such as `pub fn help(value: @This()) []const u8`
+  for the help of a control, and of its union that takes the tag so. The header has
+  `<p>_<Enum>_<word>(value)` for each, as it has `<p>_<Enum>_text`: a shell picks no constant
+  text by the case. A function that takes more than the case, or returns something else, is no
+  word, and the core keeps a string of a case that is no word of the app, such as an argument
+  of a command line, off the types that cross ([ADR 0261](../../docs/adr/0261-the-header-has-every-word-of-an-enum.md)).
 - **A field of a form has a label** if the form's fields type declares
   `pub fn label(field: std.meta.FieldEnum(@This())) []const u8`, the same idiom over the
   fields of the form (section 8).
@@ -1618,7 +1625,8 @@ such as `views.Home.actions.open: reaches Item without its required params: id`:
 - `texts` is not a struct, has a field, or declares something that is not a constant text; a
   text is not UTF-8 or holds a zero byte. The `text` of an enum among the types that cross is
   not `fn (E) []const u8`, the `text` of a union is not `fn (std.meta.Tag(U)) []const u8`, or
-  a case's text is not UTF-8 or holds a zero byte (section 1.3).
+  a case's text, or another word of it, is not UTF-8 or holds a zero byte (section 1.3), such
+  as `Area.help: of stash: the text holds a zero byte, which ends a C string`.
 - The `label` of a form's fields type is not `fn (std.meta.FieldEnum(F)) []const u8`, or the
   label of a field is empty, is not UTF-8 or holds a zero byte (section 8), such as
   `forms.Note.label: of body: the label is empty; a form that declares labels labels every
