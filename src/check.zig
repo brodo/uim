@@ -47,9 +47,10 @@
 //!    is a constant `[]const u8` or string literal, and the `text` of an enum
 //!    among the types that cross is `fn (E) []const u8`; every text is UTF-8
 //!    without a zero byte.
-//! 6. The labels of a form are text (`labels`): the `label` a fields type
-//!    declares is `fn (std.meta.FieldEnum(F)) []const u8`, and it labels
-//!    every field with a text that is not empty.
+//! 6. The words of a form's fields are text (`fieldWords`): the `label` a
+//!    fields type declares is `fn (std.meta.FieldEnum(F)) []const u8`, and
+//!    it labels every field with a text that is not empty; every other word
+//!    (`fieldWordsOf`) is a text for every field.
 //!
 //! `reaching` finds, by following targets the same way, which actions can
 //! lead to each operation. `appCore` says which hook an app core lacks for
@@ -1574,25 +1575,49 @@ fn wordProblem(comptime Enum: type) ?[]const u8 {
     return null;
 }
 
-/// The first problem of the labels of the forms of `d`, or null. A form
-/// whose fields type declares `label` labels every field: each label is a
-/// text that is not empty. A form whose type declares none has no labels.
-pub fn labels(comptime d: def.Machine) ?[]const u8 {
+/// The words of a field of the form whose fields type is `F`, by name: each
+/// public function of `F` that takes a field alone and returns a
+/// `[]const u8`, `fn (std.meta.FieldEnum(F)) []const u8`, in the order `F`
+/// declares them. `label` is one where it is declared.
+pub fn fieldWordsOf(comptime F: type) []const []const u8 {
+    const info = switch (@typeInfo(F)) {
+        .@"struct" => |info| info,
+        else => return &.{},
+    };
+    const Field = std.meta.FieldEnum(F);
+    var out: []const []const u8 = &.{};
+    for (info.decl_names) |name| if (@TypeOf(@field(F, name)) == fn (Field) []const u8) {
+        out = out ++ .{name};
+    };
+    return out;
+}
+
+/// The first problem of the words of the fields of the forms of `d`
+/// (`fieldWordsOf`), or null. A form whose fields type declares `label`
+/// labels every field: each label is a text that is not empty, and a form
+/// whose type declares none has no labels. Every other word is a text for
+/// every field, which may be empty.
+pub fn fieldWords(comptime d: def.Machine) ?[]const u8 {
     for (d.forms) |f| {
         const F = f.type;
-        if (@typeInfo(F) != .@"struct" or !@hasDecl(F, "label")) continue;
-        const at = "forms." ++ @tagName(f.name) ++ ".label";
+        if (@typeInfo(F) != .@"struct") continue;
         const Field = std.meta.FieldEnum(F);
-        if (@TypeOf(F.label) != fn (Field) []const u8) return say(
-            at,
+        if (@hasDecl(F, "label") and @TypeOf(F.label) != fn (Field) []const u8) return say(
+            "forms." ++ @tagName(f.name) ++ ".label",
             "the label of a field is `pub fn label(field: std.meta.FieldEnum(@This())) []const u8`, not a {s}",
             .{@typeName(@TypeOf(F.label))},
         );
-        for (@typeInfo(F).@"struct".field_names) |field| {
-            const label = F.label(@field(Field, field));
-            if (label.len == 0)
-                return say(at, "of {s}: the label is empty; a form that declares labels labels every field", .{field});
-            if (textProblem(label)) |p| return say(at, "of {s}: {s}", .{ field, p });
+        for (fieldWordsOf(F)) |word| {
+            const at = "forms." ++ @tagName(f.name) ++ "." ++ word;
+            for (@typeInfo(F).@"struct".field_names) |field| {
+                const text = @field(F, word)(@field(Field, field));
+                if (std.mem.eql(u8, word, "label") and text.len == 0) return say(
+                    at,
+                    "of {s}: the label is empty; a form that declares labels labels every field",
+                    .{field},
+                );
+                if (textProblem(text)) |p| return say(at, "of {s}: {s}", .{ field, p });
+            }
         }
     }
     return null;

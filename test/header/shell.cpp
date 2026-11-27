@@ -25,6 +25,8 @@ static void on_event(void *ctx, const t_event *event) {
     (void)t_Rename_hint(window ? window->form : NULL, T_Rename_keep);
     /* The label of a field: a constant of the form, NULL for a value that is no field. */
     if (rename) (void)t_Rename_label(T_Rename_name)[0];
+    /* Another word of a field, by the same rule. */
+    if (rename) (void)t_Rename_placeholder(T_Rename_name)[0];
     (void)t_view_name(t_top(window) ? t_top(window)->view_id : T_VIEW_Home);
     /* The window by its id, and its kind, named for a log. */
     if (window && t_find_window(event, id) == window) (void)t_window_kind_name(window->kind);

@@ -617,6 +617,9 @@ test "the header the build writes carries the doc comments of the machine's sour
     try has("struct. */\n/* One of the cases of `tag`.");
     try has("/* A second word of each case: the header has `t_Speed_help` beside `t_Speed_text`. */\n" ++
         "/* The help of a case of Speed");
+    // A word of a form's field.
+    try has("/* A second word of each field, which the header has as `t_Rename_placeholder`. */\n" ++
+        "/* The placeholder of a field of the form Rename");
     // A comment that would end the C comment, open another or hold a trigraph, and an empty line.
     try has("    /* How many are done: a comment that holds * /, / * and ? ?= in the source,\n     *\n" ++
         "     * and an empty line, which the header writes so that the comment ends where it should. */\n" ++
@@ -636,6 +639,19 @@ test "the header has the label of each field of a form that declares labels" {
     try expectEqualStrings("New name", std.mem.span(h.t_Rename_label(h.T_Rename_name)));
     try expectEqualStrings(g.labelOf(.Rename, .keep).?, std.mem.span(h.t_Rename_label(h.T_Rename_keep)));
     try expectEqual(null, h.t_Rename_label(7));
+
+    // Every other word of a field, by the same rule: a public function that takes the field alone
+    // and returns a []const u8. A word other than the label may be empty.
+    try expectEqualStrings("A name of letters", std.mem.span(h.t_Rename_placeholder(h.T_Rename_name)));
+    try expectEqualStrings("", std.mem.span(h.t_Rename_placeholder(h.T_Rename_keep)));
+    try expectEqual(null, h.t_Rename_placeholder(7));
+    try expect(!@hasDecl(h, "t_Rename_repeated"));
+    try expect(!@hasDecl(h, "t_Rename_rank"));
+    // The library and the header list the same words, in the order the type declares them.
+    const words = comptime uim.check.fieldWordsOf(t.RenameFields);
+    try expectEqual(2, words.len);
+    try expectEqualStrings("label", words[0]);
+    try expectEqualStrings("placeholder", words[1]);
 
     // A form whose fields type declares no label has no labels, in Zig and in the header.
     const Plain = struct { name: ?[]const u8 = null };

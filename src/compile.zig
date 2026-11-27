@@ -34,7 +34,8 @@
 //!   payload, and `PayloadOf(action)`, the one payload type of an action
 //! - `Subject`, the machine's one type of what a call acts on
 //! - `FieldOf(form)`, the fields of a form as an enum, and
-//!   `labelOf(form, field)`, the label its fields type declares for a field;
+//!   `labelOf(form, field)`, the label its fields type declares for a field,
+//!   one of the words of a field (`check.fieldWordsOf`);
 //!   `NotesOf(form)`, a text per field, and `FlagsOf(form)`, a flag per field
 //! - `machine`, the tables (machine.zig), with the actions each view accepts
 //! - `digest`, a hash of the machine's names, types and tables (digest.zig)
@@ -696,7 +697,7 @@ pub fn Compiled(comptime d: def.Machine) type {
             };
             if (check.problem(types, d, &tables)) |p| break :blk p;
             if (check.texts(d, crossings.types())) |p| break :blk p;
-            if (check.labels(d)) |p| break :blk p;
+            if (check.fieldWords(d)) |p| break :blk p;
             var seen: []const type = &.{};
             for (crossings.list) |c| if (check.ownSecret(c.at, c.T, &seen)) |p| break :blk p;
             break :blk unsaid();

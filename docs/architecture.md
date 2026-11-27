@@ -1887,6 +1887,7 @@ static inline uint64_t app_edit_RenameNote_title(app_core *, app_window_id windo
 static inline const char *app_RenameNote_error(const app_form *form, app_RenameNote_field field);
 static inline const char *app_RenameNote_hint(const app_form *form, app_RenameNote_field field);
 static inline const char *app_RenameNote_label(app_RenameNote_field field);  /* NULL for a value that is no field */
+static inline const char *app_RenameNote_placeholder(app_RenameNote_field field);  /* and one per other word */
 static inline uint64_t app_report_Notes_Download(app_core *, uint64_t request_id, uint32_t step,
                                                  const app_Percent *data);
 static inline uint64_t app_resolve_Clipboard_Copy(app_core *, uint64_t request_id, uint32_t step);  /* no result */
@@ -2099,7 +2100,10 @@ static inline const char *app_SortOrder_help(app_SortOrder value);  /* and one p
   fields type declares
   `pub fn label(field: std.meta.FieldEnum(@This())) []const u8` gets `app_<Form>_label(field)`,
   which returns the label of the field and `NULL` for a value that is no field
-  ([ADR 0076](../../docs/adr/index.md#0076)). A
+  ([ADR 0076](../../docs/adr/index.md#0076)), and so every other public function of the type
+  that takes the field alone and returns a `[]const u8`, such as `placeholder`, gets
+  `app_<Form>_<word>(field)`
+  ([ADR 0263](../../docs/adr/0263-the-header-has-every-word-of-a-forms-field.md)). A
   literal holds printable ASCII as it is, escapes `"`, `\` and `?` (no trigraph), writes a
   newline as `\n` and every other byte, UTF-8 among them, as a three-digit octal escape, which
   can't run into the character after it, as a hex escape can. A text with values in it is

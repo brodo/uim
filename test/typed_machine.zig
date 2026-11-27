@@ -193,6 +193,26 @@ pub const RenameFields = struct {
             .password => "Password",
         };
     }
+
+    /// A second word of each field, which the header has as `t_Rename_placeholder`.
+    pub fn placeholder(field: std.meta.FieldEnum(RenameFields)) []const u8 {
+        return switch (field) {
+            .name => "A name of letters",
+            .keep => "",
+            .password => "At least 8 characters",
+        };
+    }
+
+    /// No word: it takes more than the field.
+    pub fn repeated(field: std.meta.FieldEnum(RenameFields), n: u32) []const u8 {
+        _ = n;
+        return @tagName(field);
+    }
+
+    /// No word: it returns no string.
+    pub fn rank(field: std.meta.FieldEnum(RenameFields)) u8 {
+        return @backingInt(field);
+    }
 };
 
 pub const Chain = struct {

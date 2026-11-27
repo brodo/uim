@@ -98,7 +98,8 @@ The API of each part is described at the top of its file and on its declarations
   it waits for, read the params of a window, and a view model of a window by its view or its
   type wherever the view is in the stack, or of one open view, its texts as string constants, each word of each case
   of an enum or a union, its `text` and every other function of the type that takes the case and returns a string,
-  the label of each field of a form that has them, an id
+  each word of each field of a form, its `label` and every other function of its fields type that takes the
+  field and returns a string, an id
   for each reason of each condition, and `<prefix>_Secret`, by which a shell knows a secret field;
   each struct, field, enum, case and word with the doc comment of its source, which
   `src/docs.zig` reads

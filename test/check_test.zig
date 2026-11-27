@@ -1071,6 +1071,14 @@ test "a form that declares labels labels every field, and one that declares none
     );
 }
 
+test "every word of a form's field is checked as a text, and one other than its label may be empty" {
+    try expectFine(withForm(Prompted));
+    try expectProblem(withForm(Broken), "forms.Note.placeholder: of body: the text is not UTF-8");
+    const words = comptime uim.check.fieldWordsOf(Prompted);
+    try std.testing.expectEqual(2, words.len);
+    try std.testing.expectEqualStrings("placeholder", words[1]);
+}
+
 /// A machine whose one view has the form `Note` of the fields type `F`.
 fn withForm(comptime F: type) Machine {
     comptime var machine = machineOf(&.{.{ .name = .Home, .kind = .main, .form = .Note }}, &.{});
@@ -1113,6 +1121,28 @@ pub const Optional = struct {
 
     pub fn label(_: std.meta.FieldEnum(Optional)) ?[]const u8 {
         return null;
+    }
+};
+
+/// Fields types with a word beside the label: an empty one, and one that is not UTF-8.
+pub const Prompted = struct {
+    title: ?[]const u8 = null,
+    body: ?[]const u8 = null,
+
+    pub fn label(field: std.meta.FieldEnum(Prompted)) []const u8 {
+        return @tagName(field);
+    }
+
+    pub fn placeholder(field: std.meta.FieldEnum(Prompted)) []const u8 {
+        return if (field == .title) "A title" else "";
+    }
+};
+pub const Broken = struct {
+    title: ?[]const u8 = null,
+    body: ?[]const u8 = null,
+
+    pub fn placeholder(field: std.meta.FieldEnum(Broken)) []const u8 {
+        return if (field == .title) "A title" else "\xc3";
     }
 };
 

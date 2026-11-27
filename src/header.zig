@@ -142,10 +142,11 @@ pub fn writeDocumented(comptime M: type, prefix: []const u8, docs: ?*const Docs,
         const form = comptime ident(@tagName(f.name));
         const fields = @typeInfo(f.type).@"struct".field_names;
         if (fields.len != 0) {
-            const takes = if (@hasDecl(f.type, "label"))
-                "_error, $p_" ++ form ++ "_hint and $p_" ++ form ++ "_label take. */\n"
-            else
-                "_error and $p_" ++ form ++ "_hint take. */\n";
+            const takes = comptime takes: {
+                var out: []const u8 = "_error, $p_" ++ form ++ "_hint";
+                for (check.fieldWordsOf(f.type)) |word| out = out ++ ", $p_" ++ form ++ "_" ++ ident(word);
+                break :takes out ++ " take. */\n";
+            };
             try h.fixed("/* The fields of the form " ++ @tagName(f.name) ++ ": what $p_" ++ form ++ takes ++
                 "typedef enum $p_" ++ form ++ "_field {\n");
             inline for (fields, 0..) |field, i|
@@ -314,8 +315,10 @@ const intro =
     \\ * step, if any, comes as an effect of its own. An outcome or progress of
     \\ * a step the call has left is dropped, as one of a call that ended is.
     \\ * $p_<Form>_error and $p_<Form>_hint read the text of a field of a form,
-    \\ * named by the enum $p_<Form>_field, and $p_<Form>_label the label of a
-    \\ * field of a form that declares labels, NULL for a value that is no field.
+    \\ * named by the enum $p_<Form>_field, and $p_<Form>_<word>(field) a word
+    \\ * of a field, such as $p_<Form>_label its label, NULL for a value that is
+    \\ * no field. A form has a word per public function of its fields type that
+    \\ * takes a field and returns a string.
     \\ *
     \\ * In a struct, a field whose type is `?T` has a `has_x` in front of it;
     \\ * with `has_x` 0 the value is absent and `x` must not be read. A `?T`
@@ -563,18 +566,20 @@ fn typedFunctions(comptime M: type, h: Header) Writer.Error!void {
                 "        ? form->" ++ note ++ "s[field] : NULL;\n}\n\n");
         };
         const Field = std.meta.FieldEnum(f.type);
-        if (@typeInfo(f.type).@"struct".field_names.len != 0 and @hasDecl(f.type, "label")) {
-            try h.fixed("/* The label of a field of the form " ++ @tagName(f.name) ++
+        if (@typeInfo(f.type).@"struct".field_names.len != 0) inline for (comptime check.fieldWordsOf(f.type)) |word| {
+            try h.doc("", @typeName(f.type) ++ "." ++ word);
+            try h.fixed("/* The " ++ word ++ " of a field of the form " ++ @tagName(f.name) ++
                 ", or NULL for a field that is none. */\n" ++
-                "static inline const char *$p_" ++ name ++ "_label($p_" ++ name ++ "_field field) {\n" ++
+                "static inline const char *$p_" ++ name ++ "_" ++ comptime ident(word) ++
+                "($p_" ++ name ++ "_field field) {\n" ++
                 "    switch (field) {\n");
             inline for (@typeInfo(f.type).@"struct".field_names) |field| {
                 try h.fixed("    case $P_" ++ name ++ "_" ++ comptime ident(field) ++ ": return ");
-                try stringLiteral(comptime f.type.label(@field(Field, field)), h.w);
+                try stringLiteral(comptime @field(f.type, word)(@field(Field, field)), h.w);
                 try h.w.writeAll(";\n");
             }
             try h.w.writeAll("    default: return NULL;\n    }\n}\n\n");
-        }
+        };
     }
     inline for (d.effects) |e| {
         const name = comptime ident(@tagName(e.name));
@@ -1141,7 +1146,8 @@ fn checkNames(comptime M: type, comptime types: Types) void {
         if (fields.len != 0) for ([_][]const u8{ "field", "error", "hint" }) |suffix| {
             lower.add(form ++ "_" ++ suffix, of);
         };
-        if (fields.len != 0 and @hasDecl(f.type, "label")) lower.add(form ++ "_label", of);
+        if (fields.len != 0) for (check.fieldWordsOf(f.type)) |word|
+            lower.add(form ++ "_" ++ ident(word), "the " ++ word ++ " of a field of " ++ of);
         for (fields) |field| {
             lower.add("edit_" ++ form ++ "_" ++ ident(field), of);
             upper.add(form ++ "_" ++ ident(field), of);

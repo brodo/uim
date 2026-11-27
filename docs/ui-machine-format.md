@@ -224,7 +224,7 @@ pub const SortOrder = enum {
   of a command line, off the types that cross ([ADR 0261](../../docs/adr/0261-the-header-has-every-word-of-an-enum.md)).
 - **A field of a form has a label** if the form's fields type declares
   `pub fn label(field: std.meta.FieldEnum(@This())) []const u8`, the same idiom over the
-  fields of the form (section 8).
+  fields of the form, and other words by the same rule, such as a `placeholder` (section 8).
 - **A text with values in it** is a function of the app core, and a view model carries its
   result: the header has no template, and a shell substitutes nothing.
 - **What a call in flight is doing** is the `doing` of its entry in the event's `running`,
@@ -1473,8 +1473,17 @@ const NoteFields = struct {
   `<p>_<Form>_field` that `_error` and `_hint` take and returns the label, `NULL` for a value
   that is no field. A label never changes, so no event carries it.
 - **Forms of one fields type** have the same labels, as they start alike.
-- A form has no placeholder per field: a text that depends on the model, such as a suggested
-  name, is a field of a view model
+- **A field has other words beside its label,** one per public function of the fields type that
+  takes the field alone and returns a `[]const u8`, such as
+  `pub fn placeholder(field: std.meta.FieldEnum(@This())) []const u8` for what an empty field
+  shows. The header has `<p>_<Form>_<word>(field)` for each, as it has `<p>_<Form>_label`, and a
+  word that no field needs is the empty text. A function that takes more than the field, or
+  returns something else, is no word, and a word whose C name the header has already, such as
+  `hint`, doesn't compile
+  ([ADR 0263](../../docs/adr/0263-the-header-has-every-word-of-a-forms-field.md)).
+  `uim.check.fieldWordsOf(F)` lists them, in the order the type declares them.
+- A word of a field never changes: a text that depends on the model, such as a suggested name,
+  is a field of a view model
   ([ADR 0076](../../docs/adr/index.md#0076)).
 
 **Secret fields** ([ADR 0249](../../docs/adr/0249-a-value-says-what-a-log-holds-of-it.md)). A
@@ -1633,9 +1642,9 @@ such as `views.Home.actions.open: reaches Item without its required params: id`:
   a case's text, or another word of it, is not UTF-8 or holds a zero byte (section 1.3), such
   as `Area.help: of stash: the text holds a zero byte, which ends a C string`.
 - The `label` of a form's fields type is not `fn (std.meta.FieldEnum(F)) []const u8`, or the
-  label of a field is empty, is not UTF-8 or holds a zero byte (section 8), such as
-  `forms.Note.label: of body: the label is empty; a form that declares labels labels every
-  field`.
+  label of a field is empty, is not UTF-8 or holds a zero byte, or another word of a field is
+  not UTF-8 or holds a zero byte (section 8), such as `forms.Note.label: of body: the label is
+  empty; a form that declares labels labels every field`.
 - A type of the machine named `Secret`, among the types that cross and the types they hold, is
   not `uim.Secret`, whose C name `<prefix>_Secret` tells a shell that a field is secret
   (section 8), such as `forms.Login: the type app.Secret is named as uim.Secret, whose C name
@@ -1649,7 +1658,7 @@ such as `views.Home.actions.open: reaches Item without its required params: id`:
 
 The declarations of the conditions are checked first. Reachability is only checked on a machine
 without the problems before it, detached operations after that, params after that, then texts,
-then labels, then the name `Secret`, and the reasons last.
+then the words of the forms' fields, then the name `Secret`, and the reasons last.
 
 The C ABI (`uim.abi.Abi`) and the header (`uim-gen`) check one thing more: every type that
 crosses has a C layout (section 1.2). A type without one is a compile error that names where it

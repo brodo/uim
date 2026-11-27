@@ -266,6 +266,11 @@ pub fn build(b: *std.Build) void {
                 "both make the C name <prefix>_Shape_tag",
         },
         .{
+            .name = "field_word_one_c_name",
+            .@"error" = "error: the form Note and the hint of a field of the form Note " ++
+                "both make the C name <prefix>_Note_hint",
+        },
+        .{
             .name = "shown_as_one_c_name",
             .@"error" = "error: the view as_Model and the view model type shown_as_one_c_name.Model " ++
                 "both make the C name <prefix>_shown_as_Model",
