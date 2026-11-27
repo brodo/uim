@@ -34,7 +34,7 @@ pub fn build(b: *std.Build) void {
         "test/waiting_after_failure_test.zig", "test/swarm_test.zig",              "test/scheduled_test.zig",
         "test/hosted_points_test.zig",         "test/hosted_exploration_test.zig", "test/secret_test.zig",
         "test/question_spike_test.zig",        "test/asks_test.zig",               "test/asks_end_test.zig",
-        "test/scripts_test.zig",               "test/type_names_spike_test.zig",
+        "test/scripts_test.zig",               "test/type_names_spike_test.zig",   "test/quit_saves_spike_test.zig",
     }) |path| {
         const tests = b.addTest(.{
             .root_module = b.createModule(.{
@@ -369,6 +369,12 @@ pub fn build(b: *std.Build) void {
             .name = "app_core_without_reopens",
             .@"error" = "app_core_without_reopens.Core has no `reopens` hook for the params of Doc " ++
                 "a call of Op.Make reopens its window with",
+        },
+        // Not a mistake of the machine: the simulator's search for the action that quits, which
+        // the proposal of a quit's operation reads from the app and global actions instead.
+        .{
+            .name = "quit_searched_in_every_view",
+            .@"error" = "error: evaluation exceeded 1000 backwards branches",
         },
     }) |case| {
         const refused = b.addTest(.{
