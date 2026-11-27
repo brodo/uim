@@ -598,6 +598,38 @@ test "the header has every word of an enum and of a union, and no other function
     try expectEqualStrings("help", words[1]);
 }
 
+test "the header the build writes carries the doc comments of the machine's source" {
+    const has = struct {
+        fn has(part: []const u8) !void {
+            if (std.mem.indexOf(u8, @embedFile("typed_h_text"), part) == null) {
+                std.debug.print("the header lacks:\n{s}\n", .{part});
+                return error.TestUnexpectedResult;
+            }
+        }
+    }.has;
+    // A struct, and a field, the comment above its flag.
+    try has("/* How far an effect has come: what it reports progress with. */\nstruct t_Gauge {\n");
+    try has("    /* A secret field: the header has it as the library's `t_Secret`. */\n" ++
+        "    uint8_t has_password;\n");
+    // A case of an enum, a word of it, and a union.
+    try has("typedef enum t_Speed {\n    /* The fastest: a case's doc comment, which the header writes above " ++
+        "its constant. */\n    T_Speed_fast = 0,\n");
+    try has("struct. */\n/* One of the cases of `tag`.");
+    try has("/* A second word of each case: the header has `t_Speed_help` beside `t_Speed_text`. */\n" ++
+        "/* The help of a case of Speed");
+    // A comment that would end the C comment, open another or hold a trigraph, and an empty line.
+    try has("    /* How many are done: a comment that holds * /, / * and ? ?= in the source,\n     *\n" ++
+        "     * and an empty line, which the header writes so that the comment ends where it should. */\n" ++
+        "    uint32_t done;\n");
+    // The library's own types, from its source.
+    try has("(ADR 0249). */\nstruct t_Secret {\n");
+    // A header written without docs has none.
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try uim.header.write(g, "t", &out.writer);
+    try expect(std.mem.indexOf(u8, out.written(), "What keeps `count`") == null);
+}
+
 test "the header has the label of each field of a form that declares labels" {
     // The same labels in Zig and in C, and NULL for a value that is no field.
     try expectEqualStrings("New name", g.labelOf(.Rename, .name).?);

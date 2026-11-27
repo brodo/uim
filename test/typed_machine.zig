@@ -102,6 +102,7 @@ pub const Group = struct {
 };
 
 pub const Speed = enum {
+    /// The fastest: a case's doc comment, which the header writes above its constant.
     fast,
     slow,
     very_slow,
@@ -203,6 +204,9 @@ pub const Oddity = enum { odd, odder };
 
 /// How far an effect has come: what it reports progress with.
 pub const Gauge = struct {
+    /// How many are done: a comment that holds */, /* and ??= in the source,
+    ///
+    /// and an empty line, which the header writes so that the comment ends where it should.
     done: u32,
     phase: ?[]const u8 = null,
 };

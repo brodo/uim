@@ -174,6 +174,11 @@ pub const Preview = union(enum) {
 - **`?T`** may be null, and has `= null` as its default so that a value can leave it out. Every
   other field must be there.
 - **What a type can't say,** such as a string that must not be empty, the app core checks.
+- **A doc comment is the header's comment too:** the `///` above a type that crosses, above a
+  field, a case and a word of a case (section 1.3) stands above the same thing in the header,
+  so a shell's author reads what the type's author wrote
+  ([ADR 0262](../../docs/adr/0262-the-header-carries-the-doc-comments-of-the-source.md)). A
+  type a function makes, such as `List(u8)`, has none.
 
 ### 1.3 Texts
 

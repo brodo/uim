@@ -27,6 +27,9 @@
 //!
 //! Two things that need the same C name, and a field called as a word C
 //! reserves, are compile errors.
+//!
+//! `writeDocumented` writes the doc comments of the machine's source above
+//! what each documents, which `uim-gen` reads from the source (docs.zig).
 
 const std = @import("std");
 const Writer = std.Io.Writer;
@@ -35,6 +38,18 @@ const cabi = @import("cabi.zig");
 const check = @import("check.zig");
 const compile = @import("compile.zig");
 const rt_mod = @import("runtime.zig");
+const Docs = @import("docs.zig").Docs;
+
+/// The names Zig gives the types the header declares, `@typeName` of each,
+/// whose doc comments `writeDocumented` writes: what `uim-gen` reads the
+/// files of.
+pub fn documented(comptime M: type) []const []const u8 {
+    @setEvalBranchQuota(100_000_000);
+    const types = typesOf(M);
+    var names: []const []const u8 = &.{};
+    for (types.enums ++ types.structs) |T| names = names ++ .{@typeName(T)};
+    return names;
+}
 
 /// Is `prefix` one a header can be written for: a C identifier?
 pub fn isPrefix(prefix: []const u8) bool {
@@ -44,8 +59,15 @@ pub fn isPrefix(prefix: []const u8) bool {
 }
 
 /// Writes the header of the compiled machine `M` for the prefix `prefix`,
-/// which `isPrefix` accepts.
+/// which `isPrefix` accepts, without the doc comments of its source.
 pub fn write(comptime M: type, prefix: []const u8, w: *Writer) Writer.Error!void {
+    return writeDocumented(M, prefix, null, w);
+}
+
+/// Writes the header as `write` does, with a comment above each struct,
+/// field, enum, case and word of a case whose doc comment `docs` holds by
+/// the name Zig gives it (docs.zig).
+pub fn writeDocumented(comptime M: type, prefix: []const u8, docs: ?*const Docs, w: *Writer) Writer.Error!void {
     const S = SettingsOf(M.definition);
     @setEvalBranchQuota(100_000_000);
     comptime cabi.requireLayouts(M.crossing);
@@ -54,7 +76,7 @@ pub fn write(comptime M: type, prefix: []const u8, w: *Writer) Writer.Error!void
     const d = M.definition;
     var upper_buffer: [64]u8 = undefined;
     const upper = std.ascii.upperString(&upper_buffer, prefix[0..@min(prefix.len, upper_buffer.len)]);
-    const h: Header = .{ .prefix = prefix, .upper = upper, .w = w };
+    const h: Header = .{ .prefix = prefix, .upper = upper, .w = w, .docs = docs };
 
     try h.fixed(intro);
     try h.fixed(
@@ -138,20 +160,26 @@ pub fn write(comptime M: type, prefix: []const u8, w: *Writer) Writer.Error!void
     inline for (types.structs) |T| try h.fixed("typedef struct $p_" ++ cName(S, T) ++ " $p_" ++ cName(S, T) ++ ";\n");
     if (types.structs.len != 0) try w.writeAll("\n");
     inline for (types.enums) |T| {
+        try h.doc("", @typeName(T));
         try h.fixed("typedef enum $p_" ++ cName(S, T) ++ " {\n");
-        inline for (@typeInfo(T).@"enum".field_names, 0..) |case, i|
+        inline for (@typeInfo(T).@"enum".field_names, 0..) |case, i| {
+            try h.doc("    ", @typeName(T) ++ "." ++ case);
             try h.fixed(std.fmt.comptimePrint("    $P_{s}_{s} = {d},\n", .{ cName(S, T), ident(case), i }));
+        }
         try h.fixed("} $p_" ++ cName(S, T) ++ ";\n\n");
     }
     inline for (types.structs) |T| if (@typeInfo(T) == .@"union") {
         const name = comptime cName(S, T);
         try h.fixed("/* The cases of " ++ name ++ ": its `tag`. */\ntypedef enum $p_" ++ name ++ "_tag {\n");
-        inline for (@typeInfo(T).@"union".field_names, 0..) |case, i|
+        inline for (@typeInfo(T).@"union".field_names, 0..) |case, i| {
+            try h.doc("    ", @typeName(T) ++ "." ++ case);
             try h.fixed(std.fmt.comptimePrint("    $P_{s}_{s} = {d},\n", .{ name, ident(case), i }));
+        }
         try h.fixed("} $p_" ++ name ++ "_tag;\n\n");
     };
     inline for (types.structs) |T| if (@typeInfo(T) == .@"union") {
         const name = comptime cName(S, T);
+        try h.doc("", @typeName(T));
         try h.fixed("/* One of the cases of `tag`. The field of the case `tag` names points to\n" ++
             " * its value; the fields of the other cases are NULL. */\nstruct $p_" ++ name ++ " {\n" ++
             "    $p_" ++ name ++ "_tag tag;\n");
@@ -168,10 +196,12 @@ pub fn write(comptime M: type, prefix: []const u8, w: *Writer) Writer.Error!void
         }
         try w.writeAll("};\n\n");
     } else {
+        try h.doc("", @typeName(T));
         try h.fixed("struct $p_" ++ cName(S, T) ++ " {\n");
         const names = @typeInfo(T).@"struct".field_names;
         if (names.len == 0) try w.writeAll("    uint8_t unused; /* C has no struct without fields */\n");
         inline for (names) |name| {
+            try h.doc("    ", @typeName(T) ++ "." ++ name);
             const shape = comptime cabi.shapeOf(T, name);
             if (shape == .optional or shape == .optional_list) try w.print("    uint8_t has_{s};\n", .{name});
             switch (shape) {
@@ -332,6 +362,23 @@ const Header = struct {
     prefix: []const u8,
     upper: []const u8,
     w: *Writer,
+    docs: ?*const Docs = null,
+
+    /// Writes the doc comment of what Zig names `name`, indented by
+    /// `indent`, as a C comment of its lines, if the docs hold one.
+    fn doc(h: Header, comptime indent: []const u8, name: []const u8) Writer.Error!void {
+        const docs = h.docs orelse return;
+        const text = docs.of(name) orelse return;
+        try h.w.writeAll(indent ++ "/* ");
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        var first = true;
+        while (lines.next()) |line| {
+            if (!first) try h.w.writeAll(if (line.len == 0) "\n" ++ indent ++ " *" else "\n" ++ indent ++ " * ");
+            first = false;
+            try commentText(line, h.w);
+        }
+        try h.w.writeAll(" */\n");
+    }
 
     /// Writes `text` with the prefix in place of `$p` and, in capitals, `$P`.
     fn fixed(h: Header, comptime text: []const u8) Writer.Error!void {
@@ -461,6 +508,7 @@ fn typedFunctions(comptime M: type, h: Header) Writer.Error!void {
         const arg = if (Tag == E) "value" else "tag";
         const param = if (Tag == E) "$p_" ++ name ++ " value" else "$p_" ++ name ++ "_tag tag";
         inline for (comptime check.wordsOf(E)) |word| {
+            try h.doc("", @typeName(E) ++ "." ++ word);
             try h.fixed("/* The " ++ word ++ " of a case of " ++ name ++ ", or NULL for a " ++ arg ++
                 " that is no case. */\n" ++
                 "static inline const char *$p_" ++ name ++ "_" ++ comptime ident(word) ++ "(" ++ param ++
@@ -712,6 +760,18 @@ fn stringLiteral(text: []const u8, w: *Writer) Writer.Error!void {
         else => try w.print("\\{o:0>3}", .{ch}),
     };
     try w.writeByte('"');
+}
+
+/// Writes a line of a doc comment as the text of a C comment: a space breaks
+/// `*/`, which would end the comment, `/*`, which a compiler warns of in a
+/// comment, and `??`, which could begin a trigraph.
+fn commentText(line: []const u8, w: *Writer) Writer.Error!void {
+    for (line, 0..) |ch, i| {
+        try w.writeByte(ch);
+        const next = if (i + 1 < line.len) line[i + 1] else continue;
+        if ((ch == '*' and next == '/') or (ch == '/' and next == '*') or (ch == '?' and next == '?'))
+            try w.writeByte(' ');
+    }
 }
 
 /// The kinds of ids, as they are called in the header.

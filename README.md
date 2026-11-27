@@ -99,7 +99,9 @@ The API of each part is described at the top of its file and on its declarations
   type wherever the view is in the stack, or of one open view, its texts as string constants, each word of each case
   of an enum or a union, its `text` and every other function of the type that takes the case and returns a string,
   the label of each field of a form that has them, an id
-  for each reason of each condition, and `<prefix>_Secret`, by which a shell knows a secret field
+  for each reason of each condition, and `<prefix>_Secret`, by which a shell knows a secret field;
+  each struct, field, enum, case and word with the doc comment of its source, which
+  `src/docs.zig` reads
 - `src/sim.zig`: `Simulation(M)`, the simulator, and `World.of(&impl)` for what a project
   tells it: its executor, which answers effects, typed per effect, the data of the errors an
   executor fails with, the values a user could pick where they go, in the window of the place,

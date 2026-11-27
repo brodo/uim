@@ -1592,6 +1592,17 @@ and its Zig types at build time. A project's build calls `addMachineHeader` with
 file and the modules it imports beside `uim`, a module of the build's options among them, which
 the generator compiles for the host
 ([ADR 0183](../../docs/adr/index.md#0183)).
+Each struct, field, enum, case and word of a case the header declares carries the doc comment
+of its Zig source as a C comment: Zig can't read a doc comment at compile time, so `uim-gen`
+reads the files of the machine's folder and of the library's `src/` that its types are
+declared in, parsed with `std.zig.Ast` (`uim.docs`), and finds each comment by the name
+`@typeName` gives what it documents: the path of its file below the folder of its module's
+root, with dots, then the declarations it is in, `types.Area.help` for `help` of `Area` in
+`types.zig` (`test/type_names_spike_test.zig` holds that naming). `*/`, `/*` and `??` in a
+comment are broken by a space. The files it read are dependencies of the step, so a change
+of a comment alone writes the header again; a type a function makes has no comment
+([ADR 0262](../../docs/adr/0262-the-header-carries-the-doc-comments-of-the-source.md)).
+`uim.header.write` writes the header without them, `writeDocumented` with them.
 The header declares the functions, the event structs, an id type for
 every kind of id, a struct for every type a value of the ABI uses, and typed `static inline`
 functions for the machine at hand. These are its parts that are the same for every machine:

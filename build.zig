@@ -34,7 +34,7 @@ pub fn build(b: *std.Build) void {
         "test/waiting_after_failure_test.zig", "test/swarm_test.zig",              "test/scheduled_test.zig",
         "test/hosted_points_test.zig",         "test/hosted_exploration_test.zig", "test/secret_test.zig",
         "test/question_spike_test.zig",        "test/asks_test.zig",               "test/asks_end_test.zig",
-        "test/scripts_test.zig",
+        "test/scripts_test.zig",               "test/type_names_spike_test.zig",
     }) |path| {
         const tests = b.addTest(.{
             .root_module = b.createModule(.{
@@ -419,6 +419,8 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "uim", .module = uim },
                 .{ .name = "typed_h", .module = typed_header.createModule() },
+                // The header as text, for its comments.
+                .{ .name = "typed_h_text", .module = b.createModule(.{ .root_source_file = typed_h }) },
             },
         }),
     });
@@ -568,5 +570,10 @@ fn headerOf(
     });
     const run = b.addRunArtifact(gen);
     run.addArg(b.fmt("--prefix={s}", .{prefix}));
+    // The doc comments, from the folder of the machine's root and from the library's own: the
+    // files read are dependencies, so a change of a comment alone writes the header again.
+    run.addDirectoryArg2(machine_file.dirname(), .{ .prefix = "--source=", .make_absolute = true });
+    run.addDirectoryArg2(src, .{ .prefix = "--source=", .make_absolute = true });
+    _ = run.addDepFileOutputArg2("uim-gen.d", .{ .prefix = "--deps=" });
     return run.addOutputFileArg(name);
 }

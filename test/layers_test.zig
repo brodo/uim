@@ -62,6 +62,7 @@ const files = [_]check.File{
     file("host.zig", .host),
     file("abi.zig", .c_abi),
     file("header.zig", .header),
+    file("docs.zig", .header),
     file("layers.zig", .testing),
     .ofModule("uim", "root.zig", .library, @embedFile("src/root.zig")),
     file("gen_main.zig", .tool),
@@ -76,7 +77,7 @@ const rules: std.enums.EnumFieldStruct(Layer, check.Rules, null) = .{
     .message_log = .{ .imports = &.{ .machine, .runtime }, .io = .none },
     .host = .{ .imports = &.{ .machine, .runtime }, .io = .threads },
     .c_abi = .{ .imports = &.{ .machine, .c_layout, .runtime, .message_log, .host }, .io = .threads },
-    .header = .{ .imports = &.{ .machine, .c_layout, .runtime, .c_abi }, .io = .none },
+    .header = .{ .imports = &.{ .machine, .c_layout, .runtime, .c_abi, .header }, .io = .none },
     .library = .{
         .imports = &.{
             .machine, .c_layout, .runtime, .simulator, .crash, .message_log, .host, .c_abi, .header,
@@ -172,5 +173,5 @@ test "the types of each layer hold no IO it may not do" {
     try check.expectTypes(rules.message_log, &.{uim.message_log});
     try check.expectTypes(rules.host, &.{uim.host});
     try check.expectTypes(rules.c_abi, &.{uim.abi});
-    try check.expectTypes(rules.header, &.{uim.header});
+    try check.expectTypes(rules.header, &.{ uim.header, uim.docs });
 }

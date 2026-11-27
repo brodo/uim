@@ -19,6 +19,8 @@ pub const message_log = @import("message_log.zig");
 pub const host = @import("host.zig");
 pub const abi = @import("abi.zig");
 pub const header = @import("header.zig");
+/// The doc comments of a machine's source, which the header carries.
+pub const docs = @import("docs.zig");
 pub const form_store = @import("form_store.zig");
 /// Checks a project's layers from its source.
 pub const layers = @import("layers.zig");
@@ -59,6 +61,7 @@ test {
     _ = host;
     _ = abi;
     _ = header;
+    _ = docs;
     _ = form_store;
     _ = layers;
 }
