@@ -823,7 +823,7 @@ last step.
   view on top at a `.stay`, one a `.back` or a `.home` uncovers, one a kind's `start` or a
   `requires` opens, and one after an operation on the way hold none. The window's error above is
   unchanged by it, so the view keeps its error after an accepted action cleared the window's.
-  The hooks of a view, `view_model`, `on_open` and `slice`, are handed the error it holds, typed
+  The hooks of a view, `viewModel`, `onOpen` and `slice`, are handed the error it holds, typed
   per view as its params are (section 10), and the conditions of its own actions and its
   `requires` read it (`.@"error"`, section 6). Which operations' errors a view holds is known at
   compile time: those whose error routes, their own and the fallbacks they take where they run,
@@ -934,7 +934,7 @@ the machine names, and an effect that touches it takes the turn
   effect runs, and no longer; the step of a call a newer one replaced holds it until its effect
   ends, as a writer holds its subject.
 - **What a call that waits so looks like.** It is at its step, with no effect handed out, as one
-  that waits for one of its subject is before its first: `take_started` hands the effect out
+  that waits for one of its subject is before its first: `takeStarted` hands the effect out
   when the turn is its, its entry in `running` has no effect, and `doing` is handed the step it
   waits to take. A result or progress for that step is `Rejected` as `unknown_request`, as for a
   step the call has not reached.
@@ -1926,9 +1926,9 @@ These are the events the runtime produces, in the reference runtime's names:
   route went on in no window, until an accepted action of the app clears it; a shell shows it
   where it shows what belongs to no window, drawn from `app_error_model`, its model, which the
   app core built for the event where the machine names one (section 3.5), and from its cause
-  where it names none. `running` lists every call in flight with its
-  window, none for one made in no window, its `mode`, `cancellable`, `cancelling`, its subject, the effect it waits for (none while it waits
-  for a call of its subject, or for the turn of the effect of its step), the data of that
+  where it names none. `running` lists every call in flight with its window, none for one
+  made in no window, its `mode`, `cancellable`, `cancelling`, its subject, the effect it waits
+  for (none while it waits for a call of its subject, or for the turn of the effect of its step), the data of that
   effect's latest progress report, `asking`, the view it asks the person with while it asks
   (section 5; it then waits for no effect), and `doing`, what it is doing in the app's words
   (empty for an app core without the `doing` hook). The entry of a window whose mode is
@@ -2100,11 +2100,11 @@ every executor to stop, and what stopping means is the executor's: it ends at on
 to the end of what it does.
 
 **Outside a session.** A message before `start` is a bug in the caller, and so is an action or
-a task after the session finished: both are `Rejected` as `not_running`. Over the C ABI a message before
-`start` never reaches the runtime: it is dropped where it is sent, and no event answers it. After the session finished, `notify`, `refresh`,
-`edit`, `progress`, `resolve`, `cancel`, `post` and `end_run` return `Finished` and call no
-hook, and `post_task` is `Rejected` as `not_running`, as `start_task` is. `slice` returns
-nothing outside a session.
+a task after the session finished: both are `Rejected` as `not_running`. Over the C ABI a
+message before `start` never reaches the runtime: it is dropped where it is sent, and no event
+answers it. After the session finished, `notify`, `refresh`, `edit`, `progress`, `resolve`,
+`cancel`, `post` and `end_run` return `Finished` and call no hook, and `post_task` is
+`Rejected` as `not_running`, as `start_task` is. `slice` returns nothing outside a session.
 
 **Stale messages.** `send`, `edit` and `slice` take the `revision` of the `Shown` event the shell
 acted on. If the view stack has changed since, the message may be meant for a view that is no
@@ -2127,7 +2127,7 @@ effect, view or list doesn't compile. A hook with a `switch` on its operation or
 compiles the branch of each one, and `step` switches over the effect that ended without a
 default.
 
-**The error a view holds** (section 5), as `view_model`, `on_open` and `slice` are handed it,
+**The error a view holds** (section 5), as `viewModel`, `onOpen` and `slice` are handed it,
 `ErrorHeld(view)`: nothing for a view no error route opens, the error (`ErrorOf(view)`) for one
 that only error routes open, and the error or none for one another way opens too, as the checks
 know of a required param. The error is the operation that failed, the error's name, its cause
@@ -2137,7 +2137,7 @@ does nowhere, as `call.action` names only the actions that can reach an operatio
 switches over them without a default, so an operation that newly opens a view doesn't compile
 until its words are written, and none is written for an operation that never opens it.
 
-**The app's error** (section 3.5), as `app_error_model` is handed it, `AppError`: the
+**The app's error** (section 3.5), as `appErrorModel` is handed it, `AppError`: the
 operation that failed, of `FailedInTheApp`, the operations whose error can stay the app's, with
 the error's name, its cause and its data. The hook switches over the operations without a
 default, as a view model does over `FailedInto(view)`.
@@ -2156,7 +2156,7 @@ Calls and steps:
 - `call.kept` is what the call keeps between its steps, of the operation's `keeps` type. `step`
   reads and writes it, and allocates what it puts there with `call.keep`, whose memory lives as
   long as the call. The other hooks read it; `prepare` and `subject` run before the first step
-  and see none, nor does `apply_error` for a call that was not prepared. `step` can hand a
+  and see none, nor does `applyError` for a call that was not prepared. `step` can hand a
   function it shares with another hook the call as that hook gets it: the same values, with
   `call.kept` to read and no `call.keep`.
 - `call.action` is the action that led to the call with its payload, one of those that can
@@ -2173,7 +2173,7 @@ Calls and steps:
   `Next(op)` has `ask` too, a question (`AskOf(op)`), and `Last(op)` has `asked`, how it ended
   (`Asked(op)`): its answer, by view and action with the action's payload (`AnsweredOf(op)`),
   or `Cancelled` (section 5). A question that can't be asked fails the call with `Internal`.
-  A call ends once, with the outcome of its last step. A call that a newer one replaced, which `apply_error` hears of as
+  A call ends once, with the outcome of its last step. A call that a newer one replaced, which `applyError` hears of as
   `Superseded`, takes no further step. `call.stopping` says the call stops, its window closing
   or the app quitting (section 5): what it asks for is told to stop, and where it ends, no route
   of it is followed.
@@ -2232,12 +2232,12 @@ Calls and steps:
   The hook switches over the actions, so a place it is not asked for is `comptime unreachable`.
   A machine with an action given something needs it.
 - The live state is built once per message, and again after a hook that can change the model
-  (`step`, `apply_error`, `on_progress`, `edit`, `on_refused`, `on_open`, `on_close`,
-  `on_external`, `on_source_ended`) or when
+  (`step`, `applyError`, `onProgress`, `edit`, `onRefused`, `onOpen`, `onClose`,
+  `onExternal`, `onSourceEnded`) or when
   the calls in flight change; so is the form of the top view, and so are the answers of the
   projections and what the actions are given.
-  The reading hooks, `state`, `prepare`, `view_model`, `app_error_model`, `validate`, `doing`,
-  `why_not`, `slice`, `subject`, `reopens`, `sources`, `project` and `given`, change nothing: the runtime calls them
+  The reading hooks, `state`, `prepare`, `viewModel`, `appErrorModel`, `validate`, `doing`,
+  `whyNot`, `slice`, `subject`, `reopens`, `sources`, `project` and `given`, change nothing: the runtime calls them
   on a read-only app
   core, and what one
   allocates comes from the arena it is handed. What is worth keeping is kept by a hook that

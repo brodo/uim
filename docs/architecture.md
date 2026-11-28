@@ -141,7 +141,7 @@ its conditions name each other too, as a condition is typed on the machine that 
    answers with the request of an **effect**, one piece of IO the operation lists, with `done`, or
    with an error that fails the operation. Some operations need no IO, such as changing a sort
    order: their first step is `done`. A call waits for one effect at a time.
-5. The host takes the effects the message asked for from the runtime (`take_started`) and passes
+5. The host takes the effects the message asked for from the runtime (`takeStarted`) and passes
    each to the executor of that effect.
 6. The host reports how the effect ended with `resolve(id, step, result=…)` or
    `resolve(id, step, error=OpError(…))`, under the id of the call and the effect's step (below).
@@ -160,7 +160,7 @@ its conditions name each other too, as a condition is typed on the machine that 
 **Each effect a call asks for has its number in the call**, its *step*: 1 for the first, one
 more for each after it
 ([ADR 0161](../../docs/adr/index.md#0161)). The
-request `take_started` hands out carries it beside the id of the call, and a result, a failure
+request `takeStarted` hands out carries it beside the id of the call, and a result, a failure
 and a progress report name both: the runtime takes one of the step the call waits at. One of a
 step the call has left, such as a second result of an effect resolved twice or the late progress
 of an effect the call asked for again, is refused as `stale` and changes nothing; one of a step
@@ -184,7 +184,7 @@ requests the app core gives for it (`App.sources`): a source is on once per requ
 **run** with an id. A source with a type of request has one run, `runs = .one`, the default,
 and the hook answers a request or none for it, or many, `.many`, and the hook answers a list
 ([ADR 0204](../../docs/adr/index.md#0204)).
-It tells its driver of each run it turned on and off (`take_sources`), as it hands out the
+It tells its driver of each run it turned on and off (`takeSources`), as it hands out the
 effects a message asked for, and the driver runs it from on to off. A run posts with its id,
 `post(run, kind, data)` and `post_task(run, task)`: the runtime refuses a
 message of a run that is off, and one of a kind or a task its source doesn't name. A kind no
@@ -765,9 +765,8 @@ The machine's **points** are what a session counts and an exploration seeks
   `.reopen` or a `.reopenWith` names it; a machine that names no windows has none of them. Per
   view an operation names in its `asks`, a call of it asked with the view (`question`), the
   question was answered (`answered`) and cancelled (`question_cancelled`), whichever way
-  (ADR 0251). A
-  view, an action and a reason are points of the view, whichever window shows it; an app action sent to no window is no point. A
-  task that runs once more was started while a
+  (ADR 0251). A view, an action and a reason are points of the view, whichever window shows
+  it; an app action sent to no window is no point. A task that runs once more was started while a
   call of it ran (`while_running`), and ran once more (`once_more`); a task refused while it
   runs has neither point. An action of a view was withheld for a reason
   while the view was the top one: a view has a point for each reason the `when` of an action it
@@ -1467,9 +1466,9 @@ and take none. Each function that queues a message returns its number, `run.post
 host's `Io`, or whatever IO mechanism the executors use, and posts its outcome back to the
 mailbox. Work that must not overlap is ordered by the runtime: the calls that write one subject
 run one at a time, and so do the effects of one turn (§7.1), so the executors hold no lock. A
-call that only reads its subject runs beside them, so its executor takes no lock a writer needs. Which runs of the sources are on is
-the runtime's, and running them the host's: a test reads the runs from the runtime and posts
-for them itself.
+call that only reads its subject runs beside them, so its executor takes no lock a writer needs.
+Which runs of the sources are on is the runtime's, and running them the host's: a test reads
+the runs from the runtime and posts for them itself.
 
 ### 6.3 Events are pushed to the shells
 
@@ -1549,7 +1548,7 @@ whichever machine it runs: one that names no windows has its one window in each.
 - **Shell effects.** An effect without a route goes to the effect callback, with its step. The
   shell reports its outcome with `resolve`, and its progress with `progress`, under the id of the
   call and that step. A
-  shell's progress takes the way an executor's does, so it reaches the app core's `on_progress`
+  shell's progress takes the way an executor's does, so it reaches the app core's `onProgress`
   and the call's entry in `running` alike. The host tells the shell to stop an effect of its own
   where it tells an executor's job to stop, through the stop callback, with the id of the call
   and the step: at a cancel of its call; in a call marked as cancelling, when the effect is handed
@@ -2136,8 +2135,9 @@ static inline const char *app_SortOrder_help(app_SortOrder value);  /* and one p
   - a field is a field of the C struct, in the order of the type; a struct is held by value
   - `[]const u8` is a `const char *`, `bool` a `uint8_t`, `f32` a `float`, `f64` a `double`
   - an int keeps its width: an `i32` is an `int32_t`, a `u64` a `uint64_t`
-  - an enum is the C enum `<prefix>_<type>`, the index of the case, with a constant
-    `<PREFIX>_<type>_<case>` for each case
+  - an exhaustive enum is the C enum `<prefix>_<type>`, the index of the case whatever value
+    Zig gives it, with a constant `<PREFIX>_<type>_<case>` for each case; a non-exhaustive one
+    doesn't cross
   - `[]const T` is a pointer `x` and a `size_t x_len`; its items are strings, numbers, bools,
     enums or structs
   - `?T` has a `uint8_t has_x` in front of it. With `has_x` 0 the value is absent, and `x` must
