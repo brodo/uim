@@ -2432,7 +2432,8 @@ It says what the machine does while its call runs, whatever steps the call takes
   So the hooks of a view, `viewModel`, `onOpen` and `slice`, are handed the error the view holds,
   `M.ErrorHeld(view)`: `void` for a view no error route opens, `M.ErrorOf(view)` for one only
   error routes open, and `?` of it for one another way opens too. Its operation is one of
-  `M.FailedInto(view)`, those whose error routes open the view where they run, so a view model
+  `M.FailedInto(view)`, those whose error routes open the view where their call follows them,
+  which a task's call does nowhere, so a view model
   words each of them in a switch without a default, and one that newly opens the view doesn't
   compile until it is worded
   ([ADR 0269](../../docs/adr/0269-a-view-an-error-opens-holds-the-error.md)).

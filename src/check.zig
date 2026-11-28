@@ -2053,9 +2053,26 @@ pub fn successorsOf(comptime t: *const m.Tables, comptime n: usize, comptime at:
 /// reached where the node is: of an operation's fallback routes, those it
 /// takes there.
 pub fn places(comptime t: *const m.Tables) []const Places {
+    return placesWalked(t, true);
+}
+
+/// The places each node of `t` is reached in as `places` finds them, but for a task's call, which
+/// follows no target: its operation's `then`, its error routes and its fallbacks lead nowhere from
+/// where only a task runs it, and the views it asks with are shown there all the same. Of an
+/// operation, the places its call follows its routes in.
+pub fn routedPlaces(comptime t: *const m.Tables) []const Places {
+    return placesWalked(t, false);
+}
+
+/// The walk of `places`, where a task's call leads to what its operation leads to for
+/// `tasks_go_on`, and to the views it asks with alone otherwise (`routedPlaces`).
+fn placesWalked(comptime t: *const m.Tables, comptime tasks_go_on: bool) []const Places {
     @setEvalBranchQuota(100_000_000);
-    const Hop = struct { target: m.Target, kind: ?usize };
+    // A hop that doesn't go on reaches its node and the views a call asks with, and nothing else.
+    const Hop = struct { target: m.Target, kind: ?usize, goes_on: bool = true };
+    // The places a node is reached in by a hop that goes on, and by any.
     var out: [t.views.len + t.routes.len + t.operations.len]Places = @splat(.{});
+    var seen: [t.views.len + t.routes.len + t.operations.len]Places = @splat(.{});
     var todo: []const Hop = &.{.{ .target = t.start, .kind = null }};
     for (t.app) |info| {
         todo = todo ++ .{Hop{ .target = info.def.do, .kind = null }};
@@ -2063,7 +2080,7 @@ pub fn places(comptime t: *const m.Tables) []const Places {
     }
     for (t.tasks) |task| {
         const kind: ?usize = if (task.window) |k| k else null;
-        todo = todo ++ .{Hop{ .target = .{ .operation = task.operation }, .kind = kind }};
+        todo = todo ++ .{Hop{ .target = .{ .operation = task.operation }, .kind = kind, .goes_on = tasks_go_on }};
     }
     // The operation a quit runs first runs where the quit is: the action that quits is taken in
     // every window, and with none where it is the app's.
@@ -2091,15 +2108,14 @@ pub fn places(comptime t: *const m.Tables) []const Places {
             .back, .home, .stay, .close => {},
             .view, .route, .operation => {
                 const n = nodeOf(t, hop.target).?;
-                const p = &out[n];
-                if (hop.kind) |k| {
-                    if (p.has(k)) continue;
-                    p.kinds |= @as(u64, 1) << @intCast(k);
-                } else {
-                    if (p.none) continue;
-                    p.none = true;
+                const first = mark(&seen[n], hop.kind);
+                if (hop.goes_on) {
+                    if (!mark(&out[n], hop.kind)) continue;
+                    for (successorsOf(t, n, .of(hop.kind))) |to| {
+                        todo = todo ++ .{Hop{ .target = to, .kind = hop.kind }};
+                    }
                 }
-                for (successorsOf(t, n, .of(hop.kind))) |to| todo = todo ++ .{Hop{ .target = to, .kind = hop.kind }};
+                if (!first) continue;
                 // A call asks in its window: in no window, its question fails it.
                 if (hop.target == .operation) if (hop.kind) |k| for (t.operations[hop.target.operation].asks) |v| {
                     todo = todo ++ .{Hop{ .target = .{ .view = v }, .kind = k }};
@@ -2109,6 +2125,18 @@ pub fn places(comptime t: *const m.Tables) []const Places {
     }
     const done = out;
     return &done;
+}
+
+/// Adds the place `kind`, or no window for null, to `p`: is it new there?
+fn mark(comptime p: *Places, comptime kind: ?usize) bool {
+    if (kind) |k| {
+        if (p.has(k)) return false;
+        p.kinds |= @as(u64, 1) << @intCast(k);
+    } else {
+        if (p.none) return false;
+        p.none = true;
+    }
+    return true;
 }
 
 /// The type of the live state of the kind `k` of `d`: none for a kind without
@@ -2383,21 +2411,23 @@ pub const ErrorsInto = struct {
 };
 
 /// How the error routes reach each view of `t` (`ErrorsInto`), in the order of the views. An
-/// operation opens a view by an error route it takes where it is reached (`places`): its own, and
-/// the fallbacks it takes there (`fallbacksOf`), each in every mode, as an error `prepare` returns
-/// follows the route of a concurrent call too. A route opens the views it shows before it reaches
-/// an operation: through the cases and the `otherwise` of a route, a `.replace` and the target of
-/// an `.openAt`.
+/// operation opens a view by an error route it takes where its call follows its routes
+/// (`routedPlaces`), which a task's call does nowhere: its own, and the fallbacks it takes there
+/// (`fallbacksOf`), each in every mode, as an error `prepare` returns follows the route of a
+/// concurrent call too. A route opens the views it shows before it reaches an operation: through
+/// the cases and the `otherwise` of a route, a `.replace` and the target of an `.openAt`.
 pub fn errorsInto(comptime t: *const m.Tables) []const ErrorsInto {
     @setEvalBranchQuota(100_000_000);
-    const reached = places(t);
+    const reached = routedPlaces(t);
     var out: [t.views.len]ErrorsInto = @splat(.{});
     for (t.operations, 0..) |o, oi| {
+        const at = reached[t.views.len + t.routes.len + oi];
+        if (at.kinds == 0 and !at.none) continue;
         var taken: []const m.Target = &.{};
         for (0..t.error_count) |e| if (m.routeIn(o.errors, e)) |p| {
             taken = taken ++ .{o.errors[p].target};
         };
-        for (reached[t.views.len + t.routes.len + oi].each()) |kind| for (fallbacksOf(t, oi, kind)) |f| {
+        for (at.each()) |kind| for (fallbacksOf(t, oi, kind)) |f| {
             taken = taken ++ .{m.routeOf(t, oi, kind, f).target};
         };
         var opens: [t.views.len]bool = @splat(false);
@@ -2429,13 +2459,14 @@ pub fn errorsInto(comptime t: *const m.Tables) []const ErrorsInto {
 }
 
 /// The indices of the operations of `t` whose error can stay the app's, each once, in their
-/// order: reached in no window (`places`), with a route they take there, their own or the
-/// machine's, in every mode, as an error `prepare` returns follows the route of a concurrent call
-/// too, that is not quiet and goes on in no window (`goesOnInNoWindow`). The one a quit runs first
-/// takes none. Their error is the one an event holds beside the app's actions.
+/// order: their call follows its routes in no window (`routedPlaces`), which a task's call does
+/// nowhere, with a route they take there, their own or the machine's, in every mode, as an error
+/// `prepare` returns follows the route of a concurrent call too, that is not quiet and goes on in
+/// no window (`goesOnInNoWindow`). The one a quit runs first takes none. Their error is the one an
+/// event holds beside the app's actions.
 pub fn failedInTheApp(comptime t: *const m.Tables) []const m.Index {
     @setEvalBranchQuota(100_000_000);
-    const reached = places(t);
+    const reached = routedPlaces(t);
     var out: []const m.Index = &.{};
     for (t.operations, 0..) |_, oi| {
         if (!reached[t.views.len + t.routes.len + oi].none) continue;

@@ -272,8 +272,9 @@ pub fn Compiled(comptime d: def.Machine) type {
             data: ?Failure = null,
         };
 
-        /// The operations whose error routes open `view` where they run (`check.errorsInto`), in
-        /// their order: as `ActionOf(op)` names the actions that reach an operation.
+        /// The operations whose error routes open `view` where their call follows them
+        /// (`check.errorsInto`), which a task's call does nowhere, in their order: as
+        /// `ActionOf(op)` names the actions that reach an operation.
         pub fn FailedInto(comptime view: View) type {
             @setEvalBranchQuota(quota);
             const ops = errors_into[@backingInt(view)].ops;
@@ -341,8 +342,9 @@ pub fn Compiled(comptime d: def.Machine) type {
         };
 
         /// The operations whose error can stay the app's (`check.failedInTheApp`), in their order:
-        /// reached in no window, with a route they take there, not quiet, that goes on in no
-        /// window. The app core's `appErrorModel` words each.
+        /// their call follows its routes in no window, which a task's call does nowhere, with a
+        /// route they take there, not quiet, that goes on in no window. The app core's
+        /// `appErrorModel` words each.
         pub const FailedInTheApp = blk: {
             @setEvalBranchQuota(quota);
             const ops = check.failedInTheApp(&tables);

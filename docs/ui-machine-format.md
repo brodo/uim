@@ -643,7 +643,8 @@ document and many at once
   reached in no window, in any mode, with a route they take there, their own or the machine's,
   that is not quiet and goes on in no window: to `.stay`, `.quit`, an operation, an `.openEach`,
   which may open none, or a route with such a way. The start's error that opens a window is not
-  among them, nor is the operation a quit runs first, which takes no route. A machine that names
+  among them, nor is the operation a quit runs first, which takes no route, nor one reached only
+  by a task, whose call follows no route: its error is the app core's. A machine that names
   `app_error_model` has its app core's `appErrorModel(arena, err: M.AppError)` build the model,
   asked once for each event that carries the error; `M.AppError` is the operation, of
   `M.FailedInTheApp`, with the error's name, its cause and its data, as a view an error route
@@ -2127,10 +2128,10 @@ default.
 that only error routes open, and the error or none for one another way opens too, as the checks
 know of a required param. The error is the operation that failed, the error's name, its cause
 and its data where `error_data` declares some. Its operation is one of `FailedInto(view)`, the
-operations whose error routes open the view where they run, as `call.action` names only the
-actions that can reach an operation: a view model switches over them without a default, so an
-operation that newly opens a view doesn't compile until its words are written, and none is
-written for an operation that never opens it.
+operations whose error routes open the view where their call follows them, which a task's call
+does nowhere, as `call.action` names only the actions that can reach an operation: a view model
+switches over them without a default, so an operation that newly opens a view doesn't compile
+until its words are written, and none is written for an operation that never opens it.
 
 **The app's error** (section 3.5), as `app_error_model` is handed it, `AppError`: the
 operation that failed, of `FailedInTheApp`, the operations whose error can stay the app's, with
