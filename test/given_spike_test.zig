@@ -1,5 +1,5 @@
 //! The spike of what an action is given by the app core, the proposal
-//! docs/adr/proposed/an-action-takes-what-the-app-core-gives-it.md: what the design relies on in
+//! docs/adr/0267-an-action-takes-what-the-app-core-gives-it.md: what the design relies on in
 //! the compiler, tried on today's library from outside it, with a table of the places that are
 //! given something beside the machine, where the format would hold it.
 //!
