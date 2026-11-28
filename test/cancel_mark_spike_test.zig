@@ -1,5 +1,5 @@
 //! A cancel pressed while the effect of a call that asks is in flight, and the effect ends with a
-//! question all the same (spike for docs/adr/proposed/a-question-of-a-call-that-is-cancelling-is-cancelled.md).
+//! question all the same (spike for docs/adr/0266-a-question-of-a-call-that-is-cancelling-is-cancelled.md).
 //! The operations `Op.Sync`, detached, and `Op.Fetch`, blocking, ask with `Ask` (ADR 0251); the
 //! effect `Work` ends with a result that may carry a question, and `Drop` gives up what it left
 //! waiting.
