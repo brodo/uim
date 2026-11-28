@@ -179,7 +179,9 @@ const Explorer = struct {
     /// Takes the effects the message handed out, lets go of those the runtime no longer
     /// waits for, and checks the turns.
     fn after(e: *Explorer) !void {
-        for (e.rt.takeStarted()) |r| must(e.held.append(gpa, .{ .id = r.call.id, .step = r.step, .effect = r.waitsFor().? }));
+        for (e.rt.takeStarted()) |r| {
+            must(e.held.append(gpa, .{ .id = r.call.id, .step = r.step, .effect = r.waitsFor().? }));
+        }
         var kept: usize = 0;
         for (e.held.items) |h| {
             if (!e.rt.awaits(h.id) or e.rt.stepAt(h.id) != h.step) continue;
@@ -204,7 +206,9 @@ const Explorer = struct {
                 holder = c;
             }
         }
-        if (flying != @intFromBool(holder != null)) return e.fail("the effects of the turn in flight are not its holder's");
+        if (flying != @intFromBool(holder != null)) {
+            return e.fail("the effects of the turn in flight are not its holder's");
+        }
         // A call that waits for its subject waits behind one of its subject that holds it or
         // was made before it.
         for (calls, 0..) |c, i| {
