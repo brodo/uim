@@ -1,5 +1,5 @@
 //! The spike of error routes that fall back by where a call runs
-//! (docs/adr/proposed/an-error-falls-back-to-the-routes-of-where-its-call-runs.md): an error an
+//! (docs/adr/0268-an-error-falls-back-to-the-routes-of-where-its-call-runs.md): an error an
 //! operation routes itself takes its own route, and only an error it leaves to others takes the
 //! routes of its window's kind, then the machine's. Followed so, the places a view is reached in,
 //! the check that what runs in no window opens no view, and the points of the fallback routes are
