@@ -377,7 +377,7 @@ test "a log holds the messages refused, and the data of each, as JSON" {
             "\"cause\":\"timed out\",\"data\":{\"E.Slow\":{\"why\":\"slow\",\"again\":{\"why\":\"still\",\"again\":null}}}}}}}"),
         message("{\"refuse\":{\"window\":1,\"message\":{\"edit\":\"F\"},\"reason\":\"unreadable\"," ++
             "\"detail\":\"F.title is NULL\"}}"),
-        message("{\"edit\":{\"window\":1,\"fields\":{\"F\":{\"title\":\"x\",\"amend\":null}},\"revision\":2}}"),
+        message("{\"edit\":{\"window\":1,\"fields\":{\"F\":{\"title\":\"x\",\"draft\":null}},\"revision\":2}}"),
         message("{\"send\":{\"window\":1,\"action\":\"submit\",\"payload\":{\"none\":{}},\"revision\":1}}"),
         message("{\"resolve\":{\"id\":2,\"step\":1,\"outcome\":{\"result\":{\"Run\":{}}}}}"),
         message("{\"send\":{\"window\":1,\"action\":\"pick\"," ++

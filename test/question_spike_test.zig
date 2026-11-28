@@ -1,5 +1,5 @@
 //! A question in the progress of a call that runs, answered in a dialog while the call goes on
-//! (spike for docs/adr/proposed/git-asks-for-credentials-in-a-dialog.md). The effect `Work` of a
+//! (the spike of ADR 0252). The effect `Work` of a
 //! detached, cancellable operation reports progress that carries a question; the app core keeps
 //! it from `onProgress`, and a view that requires that nothing is asked leaves to the dialog `Ask`,
 //! whose form has a secret field. The dialog's submit asks, from a concurrent operation, for the

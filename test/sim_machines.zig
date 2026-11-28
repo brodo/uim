@@ -9,7 +9,7 @@ pub const State = struct {
 
 pub const FFields = struct {
     title: ?[]const u8 = null,
-    amend: ?bool = null,
+    draft: ?bool = null,
 };
 
 pub const Watched = struct {};

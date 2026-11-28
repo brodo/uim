@@ -152,7 +152,7 @@ const Core = struct {
     }
 
     pub fn prepare(c: *const Core, _: Allocator, comptime op: M.Operation, _: Rt.Call(op)) Rt.Prepared(op) {
-        if (op == .@"Op.Peek" and c.peek_fails) return .{ .fail = .{ .name = .Internal, .cause = "no remote" } };
+        if (op == .@"Op.Peek" and c.peek_fails) return .{ .fail = .{ .name = .Internal, .cause = "no server" } };
         return .{ .request = {} };
     }
 
@@ -175,7 +175,7 @@ const Core = struct {
         return .{ .message = message, .title = switch (err.op) {
             .@"Op.OpenPage" => "Couldn't Open the Page",
             .@"Op.CheckUpdates" => "Couldn't Check for Updates",
-            .@"Op.Peek" => "Couldn't Look at the Remote",
+            .@"Op.Peek" => "Couldn't Look at the Server",
             .@"Op.Restore" => "Couldn't Restore the Documents",
         } };
     }
@@ -253,10 +253,10 @@ test "an error a route takes to a window is the window's, and one it keeps in no
     var core: Core = .{};
     const rt, const doc = try begin(&core);
     defer rt.destroy();
-    const fetched = try failApp(rt, .fetch, .@"Op.Fetch", .{ .name = .Internal, .cause = "the remote hung up" });
+    const fetched = try failApp(rt, .fetch, .@"Op.Fetch", .{ .name = .Internal, .cause = "the server hung up" });
     try expectEqual(null, fetched.@"error");
     try expectEqual(null, fetched.app_error_model);
-    try expectEqualStrings("the remote hung up", fetched.window(doc).?.@"error".?.cause);
+    try expectEqualStrings("the server hung up", fetched.window(doc).?.@"error".?.cause);
     // Through the restore's route: its case stays in no window, its otherwise opens the window.
     const stayed = try failApp(rt, .restore, .@"Op.Restore", .{ .name = .Offline, .cause = "no network" });
     try expectEqualStrings("Couldn't Restore the Documents", stayed.app_error_model.?.title);
@@ -271,8 +271,8 @@ test "a concurrent call whose prepare fails leaves its error to the app" {
     const rt, _ = try begin(&core);
     defer rt.destroy();
     const peeked = try shown(rt.send(null, .peek, {}, null));
-    try expectEqualStrings("Couldn't Look at the Remote", peeked.app_error_model.?.title);
-    try expectEqualStrings("no remote", peeked.app_error_model.?.message);
+    try expectEqualStrings("Couldn't Look at the Server", peeked.app_error_model.?.title);
+    try expectEqualStrings("no server", peeked.app_error_model.?.message);
 }
 
 test "the model crosses the C ABI as a view model does" {

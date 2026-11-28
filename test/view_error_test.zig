@@ -9,10 +9,10 @@
 //! and `?` of it for one other ways open too, and a condition of a view's own action reads it as
 //! `.@"error"`.
 //!
-//! The machine pushes and pulls: a rejected push opens a dialog that names the branch from the
-//! error's data, a pull that stops at conflicts one that lists the files from its data and that
-//! an action opens too, and any other error the error dialog, whose "Try Again" is offered for a
-//! push alone.
+//! The machine uploads and downloads: a rejected upload opens a dialog that names the server's
+//! newer version from the error's data, a download that stops at conflicts one that lists the
+//! files from its data and that an action opens too, and any other error the error dialog, whose
+//! "Try Again" is offered for an upload alone.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -22,13 +22,13 @@ const expectEqual = std.testing.expectEqual;
 const expectEqualStrings = std.testing.expectEqualStrings;
 const gpa = std.testing.allocator;
 
-/// The data of a rejected push: the remote's branch that is ahead.
-pub const Rejected = struct { branch: []const u8 };
-/// The data of a pull that stopped at conflicts: the files in conflict.
+/// The data of a rejected upload: the server's version that is newer.
+pub const Rejected = struct { version: []const u8 };
+/// The data of a download that stopped at conflicts: the files in conflict.
 pub const Conflict = struct { files: []const []const u8 };
 
 pub const ErrorModel = struct { title: []const u8, cause: []const u8 };
-pub const RejectedModel = struct { branch: []const u8 };
+pub const RejectedModel = struct { version: []const u8 };
 pub const ConflictsModel = struct { title: []const u8 };
 pub const File = struct { path: []const u8 };
 
@@ -37,17 +37,17 @@ pub const machine: uim.Machine = .{
     .state = struct {},
     .views = &.{
         .{ .name = .Home, .kind = .main, .actions = &.{
-            .{ .name = .push, .do = .to(.@"Op.Push") },
-            .{ .name = .pull, .do = .to(.@"Op.Pull") },
+            .{ .name = .upload, .do = .to(.@"Op.Upload") },
+            .{ .name = .download, .do = .to(.@"Op.Download") },
             .{ .name = .peek, .do = .to(.@"Op.Peek") },
-            .{ .name = .stash, .do = .to(.@"Op.Stash") },
+            .{ .name = .archive, .do = .to(.@"Op.Archive") },
             .{ .name = .conflicts, .do = .to(.ConflictsDialog) },
             .{ .name = .about, .do = .to(.AboutDialog) },
             .{ .name = .quit, .do = .quit },
         } },
         .{ .name = .ErrorDialog, .kind = .dialog, .view_model = ErrorModel, .actions = &.{
             .{ .name = .ok, .do = .back },
-            .{ .name = .again, .do = .to(.@"Op.Push"), .when = .pushFailed },
+            .{ .name = .again, .do = .to(.@"Op.Upload"), .when = .uploadFailed },
             .{ .name = .look, .do = .stay },
         } },
         .{ .name = .RejectedDialog, .kind = .dialog, .view_model = RejectedModel, .actions = &.{
@@ -62,7 +62,7 @@ pub const machine: uim.Machine = .{
         },
         .{ .name = .AboutDialog, .kind = .dialog, .actions = &.{
             .{ .name = .ok, .do = .back },
-            .{ .name = .again, .do = .to(.@"Op.Push"), .when = .pushFailed },
+            .{ .name = .again, .do = .to(.@"Op.Upload"), .when = .uploadFailed },
         } },
     },
     .routes = &.{.{
@@ -72,32 +72,37 @@ pub const machine: uim.Machine = .{
     }},
     .conditions = &.{
         .{ .name = .isRejected, .reads = &.{.@"error"} },
-        .{ .name = .pushFailed, .reads = &.{.@"error"} },
+        .{ .name = .uploadFailed, .reads = &.{.@"error"} },
     },
     .holds = conditions,
     .operations = &.{
         .{
-            .name = .@"Op.Push",
+            .name = .@"Op.Upload",
             .then = .stay,
-            .errors = &.{.{ .name = .@"Push.Rejected", .do = .to(.@"Rejected.Route") }},
-            .effects = &.{.Push},
+            .errors = &.{.{ .name = .@"Upload.Rejected", .do = .to(.@"Rejected.Route") }},
+            .effects = &.{.Upload},
         },
         .{
-            .name = .@"Op.Pull",
+            .name = .@"Op.Download",
             .then = .stay,
             .mode = .detached,
-            .errors = &.{.{ .name = .@"Pull.Conflict", .do = .to(.ConflictsDialog) }},
-            .effects = &.{.Pull},
+            .errors = &.{.{ .name = .@"Download.Conflict", .do = .to(.ConflictsDialog) }},
+            .effects = &.{.Download},
         },
         // Its error at once follows the machine's routes; one of a later step reaches `step` alone.
-        .{ .name = .@"Op.Peek", .then = .stay, .mode = .concurrent, .effects = &.{.Pull} },
+        .{ .name = .@"Op.Peek", .then = .stay, .mode = .concurrent, .effects = &.{.Download} },
         // Its own `.any` stays: the error dialog is no way on from it.
-        .{ .name = .@"Op.Stash", .then = .stay, .errors = &.{.{ .name = .any, .do = .stay }}, .effects = &.{.Push} },
+        .{
+            .name = .@"Op.Archive",
+            .then = .stay,
+            .errors = &.{.{ .name = .any, .do = .stay }},
+            .effects = &.{.Upload},
+        },
     },
-    .effects = &.{ .{ .name = .Push }, .{ .name = .Pull } },
+    .effects = &.{ .{ .name = .Upload }, .{ .name = .Download } },
     .error_data = &.{
-        .{ .name = .@"Push.Rejected", .type = Rejected },
-        .{ .name = .@"Pull.Conflict", .type = Conflict },
+        .{ .name = .@"Upload.Rejected", .type = Rejected },
+        .{ .name = .@"Download.Conflict", .type = Conflict },
     },
     .errors = &.{
         .{ .name = .Cancelled, .do = .stay, .quiet = true },
@@ -107,12 +112,12 @@ pub const machine: uim.Machine = .{
 
 pub const conditions = struct {
     pub fn isRejected(err: ?M.ErrorInfo) bool {
-        return if (err) |e| e.name == .@"Push.Rejected" else false;
+        return if (err) |e| e.name == .@"Upload.Rejected" else false;
     }
 
     /// Read in a view's own action: the error the view holds, whatever the window's is now.
-    pub fn pushFailed(err: ?M.ErrorInfo) bool {
-        return if (err) |e| std.mem.startsWith(u8, e.cause, "push:") else false;
+    pub fn uploadFailed(err: ?M.ErrorInfo) bool {
+        return if (err) |e| std.mem.startsWith(u8, e.cause, "upload:") else false;
     }
 };
 
@@ -126,16 +131,18 @@ fn names(comptime E: type) []const []const u8 {
 }
 
 test "the error of a view names the operations whose error routes open it where they run" {
-    // The concurrent call's error at once follows the machine's routes; the stash's own `.any`
+    // The concurrent call's error at once follows the machine's routes; the archive's own `.any`
     // leaves none to them.
     const into_dialog = comptime names(M.FailedInto(.ErrorDialog));
     try expectEqual(3, into_dialog.len);
-    inline for (.{ "Op.Push", "Op.Pull", "Op.Peek" }, into_dialog) |want, have| try expectEqualStrings(want, have);
+    inline for (.{ "Op.Upload", "Op.Download", "Op.Peek" }, into_dialog) |want, have| {
+        try expectEqualStrings(want, have);
+    }
     // Through a route, by its case that replaces and its otherwise.
     try expectEqual(1, comptime names(M.FailedInto(.RejectedDialog)).len);
     try expectEqual(1, comptime names(M.FailedInto(.ConflictsDialog)).len);
     try expectEqual(0, comptime names(M.FailedInto(.AboutDialog)).len);
-    try expectEqual(null, M.failedInto(.ErrorDialog, .@"Op.Stash"));
+    try expectEqual(null, M.failedInto(.ErrorDialog, .@"Op.Archive"));
     try expectEqual(.@"Op.Peek", M.failedInto(.ErrorDialog, .@"Op.Peek").?);
 }
 
@@ -167,18 +174,18 @@ const Core = struct {
         c.gpa.destroy(c);
     }
 
-    /// The data of a rejected push and of a pull that stopped, as an executor reports them.
+    /// The data of a rejected upload and of a download that stopped, as an executor reports them.
     pub fn fail(_: *Core, _: Allocator, comptime err: M.DataError, _: *const Rt.Request) !?M.DataOf(err) {
         return switch (err) {
-            .@"Push.Rejected" => .{ .branch = "origin/main" },
-            .@"Pull.Conflict" => .{ .files = &.{"a.txt"} },
+            .@"Upload.Rejected" => .{ .version = "version 7" },
+            .@"Download.Conflict" => .{ .files = &.{"a.txt"} },
         };
     }
 
     const Make = struct {
         /// Each call asks for one effect, so none is late for a step a call has left; and the
         /// world never changes.
-        pub const never = [_]S.Point{ .{ .stale = .Push }, .{ .stale = .Pull }, .changed };
+        pub const never = [_]S.Point{ .{ .stale = .Upload }, .{ .stale = .Download }, .changed };
 
         pub fn make(_: *const Make, a: Allocator) !*Core {
             const c = try a.create(Core);
@@ -194,7 +201,7 @@ const Core = struct {
     }
 
     pub fn prepare(c: *const Core, _: Allocator, comptime op: M.Operation, _: Rt.Call(op)) Rt.Prepared(op) {
-        if (op == .@"Op.Peek" and c.peek_fails) return .{ .fail = .{ .name = .Internal, .cause = "no remote" } };
+        if (op == .@"Op.Peek" and c.peek_fails) return .{ .fail = .{ .name = .Internal, .cause = "no server" } };
         return .{ .request = {} };
     }
 
@@ -203,8 +210,8 @@ const Core = struct {
             inline else => |how| return if (how == .failure) .{ .fail = how.failure } else .done,
         };
         return switch (op) {
-            .@"Op.Push", .@"Op.Stash" => .{ .Push = {} },
-            .@"Op.Pull", .@"Op.Peek" => .{ .Pull = {} },
+            .@"Op.Upload", .@"Op.Archive" => .{ .Upload = {} },
+            .@"Op.Download", .@"Op.Peek" => .{ .Download = {} },
         };
     }
 
@@ -220,15 +227,15 @@ const Core = struct {
     ) M.ViewModelOf(view) {
         return switch (view) {
             .ErrorDialog => .{ .cause = held.cause, .title = switch (held.op) {
-                .@"Op.Push" => "Couldn't Push",
-                .@"Op.Pull" => "Couldn't Pull",
-                .@"Op.Peek" => "Couldn't Look at the Remote",
+                .@"Op.Upload" => "Couldn't Upload",
+                .@"Op.Download" => "Couldn't Download",
+                .@"Op.Peek" => "Couldn't Look at the Server",
             } },
-            .RejectedDialog => .{ .branch = switch (held.op) {
-                .@"Op.Push" => if (held.data) |d| d.@"Push.Rejected".branch else "",
+            .RejectedDialog => .{ .version = switch (held.op) {
+                .@"Op.Upload" => if (held.data) |d| d.@"Upload.Rejected".version else "",
             } },
             .ConflictsDialog => .{ .title = if (held) |e| switch (e.op) {
-                .@"Op.Pull" => "The Pull Stopped at Conflicts",
+                .@"Op.Download" => "The Download Stopped at Conflicts",
             } else "Conflicts" },
             .Home, .AboutDialog => {},
         };
@@ -244,7 +251,7 @@ const Core = struct {
         if (view == .ConflictsDialog) c.opened_with = if (held) |e| e.cause else "";
     }
 
-    /// The files of a pull's conflicts, from the data of the error the dialog holds.
+    /// The files of a download's conflicts, from the data of the error the dialog holds.
     pub fn slice(
         _: *const Core,
         a: Allocator,
@@ -258,7 +265,7 @@ const Core = struct {
     ) ?[]const M.ItemOf(list) {
         if (view != .ConflictsDialog) return null;
         const data = (held orelse return null).data orelse return null;
-        const files = data.@"Pull.Conflict".files;
+        const files = data.@"Download.Conflict".files;
         const from = @min(offset, files.len);
         const to = @min(from +| limit, files.len);
         const out = uim.must(a.alloc(File, to - from));
@@ -284,18 +291,18 @@ test "the error dialog is worded from the error it holds, which outlives the win
     const rt = One.create(gpa, .of(&core));
     defer rt.destroy();
     _ = rt.start();
-    _ = rt.send(.push, {}, null);
-    const failed = failWith(rt, .{ .name = .Internal, .cause = "push: the remote hung up" });
+    _ = rt.send(.upload, {}, null);
+    const failed = failWith(rt, .{ .name = .Internal, .cause = "upload: the server hung up" });
     const model = failed.shown.modelOf(.ErrorDialog).?;
-    try expectEqualStrings("Couldn't Push", model.title);
-    try expectEqualStrings("push: the remote hung up", model.cause);
+    try expectEqualStrings("Couldn't Upload", model.title);
+    try expectEqualStrings("upload: the server hung up", model.cause);
     // An accepted action clears the window's error; the dialog keeps its own, and so its words
     // and the action its condition offers.
     const looked = rt.send(.look, {}, failed.shown.revision);
     try expectEqual(null, looked.shown.@"error");
-    try expectEqualStrings("push: the remote hung up", looked.shown.modelOf(.ErrorDialog).?.cause);
+    try expectEqualStrings("upload: the server hung up", looked.shown.modelOf(.ErrorDialog).?.cause);
     try expect(std.mem.indexOfScalar(M.Action, looked.shown.actions, .again) != null);
-    try expectEqual(.@"Op.Push", rt.top().?.@"error".?.op);
+    try expectEqual(.@"Op.Upload", rt.top().?.@"error".?.op);
 }
 
 test "a dialog on top that an error route shows again takes the newer error" {
@@ -303,26 +310,26 @@ test "a dialog on top that an error route shows again takes the newer error" {
     const rt = One.create(gpa, .of(&core));
     defer rt.destroy();
     _ = rt.start();
-    _ = rt.send(.pull, {}, null);
-    const pulled = failWith(rt, .{ .name = .Internal, .cause = "pull: no network" });
-    try expectEqualStrings("Couldn't Pull", pulled.shown.modelOf(.ErrorDialog).?.title);
-    // A pull's error offers no Try Again, which pushes.
-    try expect(std.mem.indexOfScalar(M.Action, pulled.shown.actions, .again) == null);
+    _ = rt.send(.download, {}, null);
+    const downloaded = failWith(rt, .{ .name = .Internal, .cause = "download: no network" });
+    try expectEqualStrings("Couldn't Download", downloaded.shown.modelOf(.ErrorDialog).?.title);
+    // A download's error offers no Try Again, which uploads.
+    try expect(std.mem.indexOfScalar(M.Action, downloaded.shown.actions, .again) == null);
     // A peek whose `prepare` fails: its error at once follows the machine's routes, to the
     // dialog on top, which stays and holds it.
     core.peek_fails = true;
-    _ = rt.send(.ok, {}, pulled.shown.revision);
-    _ = rt.send(.push, {}, null);
-    const again = failWith(rt, .{ .name = .Internal, .cause = "push: refused" });
+    _ = rt.send(.ok, {}, downloaded.shown.revision);
+    _ = rt.send(.upload, {}, null);
+    const again = failWith(rt, .{ .name = .Internal, .cause = "upload: refused" });
     try expectEqual(2, rt.depth());
     _ = rt.send(.again, {}, again.shown.revision);
-    const twice = failWith(rt, .{ .name = .Internal, .cause = "push: refused again" });
+    const twice = failWith(rt, .{ .name = .Internal, .cause = "upload: refused again" });
     try expectEqual(2, rt.depth());
-    try expectEqualStrings("push: refused again", twice.shown.modelOf(.ErrorDialog).?.cause);
+    try expectEqualStrings("upload: refused again", twice.shown.modelOf(.ErrorDialog).?.cause);
     _ = rt.send(.ok, {}, twice.shown.revision);
     const peeked = rt.send(.peek, {}, null);
     try expectEqual(.ErrorDialog, rt.top().?.view);
-    try expectEqualStrings("Couldn't Look at the Remote", peeked.shown.modelOf(.ErrorDialog).?.title);
+    try expectEqualStrings("Couldn't Look at the Server", peeked.shown.modelOf(.ErrorDialog).?.title);
 }
 
 test "a route's case that replaces opens its view with the error and its data" {
@@ -330,10 +337,10 @@ test "a route's case that replaces opens its view with the error and its data" {
     const rt = One.create(gpa, .of(&core));
     defer rt.destroy();
     _ = rt.start();
-    _ = rt.send(.push, {}, null);
-    const rejected = failWith(rt, .of(M.Failure{ .@"Push.Rejected" = .{ .branch = "origin/main" } }, "ahead"));
+    _ = rt.send(.upload, {}, null);
+    const rejected = failWith(rt, .of(M.Failure{ .@"Upload.Rejected" = .{ .version = "version 7" } }, "newer"));
     try expectEqual(.RejectedDialog, rt.top().?.view);
-    try expectEqualStrings("origin/main", rejected.shown.modelOf(.RejectedDialog).?.branch);
+    try expectEqualStrings("version 7", rejected.shown.modelOf(.RejectedDialog).?.version);
 }
 
 test "a view opened otherwise too holds the error only where an error route opened it" {
@@ -347,12 +354,12 @@ test "a view opened otherwise too holds the error only where an error route open
     try expectEqualStrings("", core.opened_with);
     try expectEqual(null, rt.slice(gpa, .files, 0, 10, null));
     _ = rt.send(.ok, {}, opened.shown.revision);
-    // Opened by the pull's conflicts: the error, and the files of its data.
-    _ = rt.send(.pull, {}, null);
+    // Opened by the download's conflicts: the error, and the files of its data.
+    _ = rt.send(.download, {}, null);
     const files: []const []const u8 = &.{ "a.txt", "b.txt" };
-    const stopped = failWith(rt, .of(M.Failure{ .@"Pull.Conflict" = .{ .files = files } }, "conflicts"));
+    const stopped = failWith(rt, .of(M.Failure{ .@"Download.Conflict" = .{ .files = files } }, "conflicts"));
     const title = stopped.shown.modelOf(.ConflictsDialog).?.title;
-    try expectEqualStrings("The Pull Stopped at Conflicts", title);
+    try expectEqualStrings("The Download Stopped at Conflicts", title);
     try expectEqualStrings("conflicts", core.opened_with);
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
@@ -366,8 +373,8 @@ test "a view an error route stays on holds none" {
     const rt = One.create(gpa, .of(&core));
     defer rt.destroy();
     _ = rt.start();
-    _ = rt.send(.stash, {}, null);
-    const stayed = failWith(rt, .{ .name = .Internal, .cause = "stash: nothing to stash" });
+    _ = rt.send(.archive, {}, null);
+    const stayed = failWith(rt, .{ .name = .Internal, .cause = "archive: nothing to archive" });
     try expectEqual(.Home, rt.top().?.view);
     try expectEqual(null, rt.top().?.@"error");
     try expectEqual(.Internal, stayed.shown.@"error".?.name);

@@ -169,7 +169,7 @@ test "a cancel pressed as the effect ends with a question: no dialog opens, and 
         _ = rt.send(action, {}, null);
         const work, _ = try handed(rt, .Work);
 
-        // Cancel: the call is marked, and its hooks see it; git had asked already.
+        // Cancel: the call is marked, and its hooks see it; the effect had asked already.
         const cancelled = rt.cancel(work.id);
         try expectEqual(1, cancelled.shown.running.len);
         try expect(cancelled.shown.running[0].cancelling);
