@@ -107,6 +107,13 @@ hands the core thread its messages in the order of their numbers. A build with s
 asserted: a message of a shell, an outcome of an executor and what a runner posts are refused
 with `rejected` or dropped as a race (§6.4), and a machine that is wrong does not compile.
 
+**The files of `src/` depend on each other one way:** no two need each other, in a map of what
+depends on what. Within a file, what names each other is accepted where it is the shape of the
+thing: a type that holds itself through another, as a figure holds a group of figures, a function
+that writes a value and the one that writes a list of them, a type worked out from the type of its
+fields (`cabi.zig`), and a pass over a file with the table it fills (`docs.zig`). A machine and
+its conditions name each other too, as a condition is typed on the machine that names it.
+
 ## 2. The message cycle
 
 1. The shell sends a user action: `send(window, action, payload)`, to the window it acts in, or
