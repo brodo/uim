@@ -1,7 +1,7 @@
 // The simulator of a machine that asks for an effect, and whose views accept 1240 actions none of
 // which quits, searches every view's actions for one that quits, without a limit of branches of its
 // own, and exceeds the compiler's default (spike for
-// docs/adr/proposed/a-quit-runs-the-machines-quit-operation-whatever-blocks.md; the machine is
+// docs/adr/0265-a-quit-runs-the-machines-quit-operation-whatever-blocks.md; the machine is
 // `Bulk` of test/quit_saves_spike_test.zig).
 
 const uim = @import("uim");

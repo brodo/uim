@@ -1,5 +1,5 @@
 //! What an app that saves at its quit meets (spike for
-//! docs/adr/proposed/a-quit-runs-the-machines-quit-operation-whatever-blocks.md). The machine
+//! docs/adr/0265-a-quit-runs-the-machines-quit-operation-whatever-blocks.md). The machine
 //! `Saves` quits two ways: `save.quit`, whose `do` is an operation that saves and then quits, as
 //! an app that saves at its quit writes it today, and `quit`, whose `do` is `.quit`. Its start is a
 //! blocking call in no window, and `Op.Work` a blocking call of a window.
