@@ -1,5 +1,5 @@
 //! The spike of the error a view an error route opens holds
-//! (docs/adr/proposed/a-view-an-error-opens-holds-the-error.md): the type of that error is worked
+//! (docs/adr/0269-a-view-an-error-opens-holds-the-error.md): the type of that error is worked
 //! out per view from the compiled tables, as `call.action` is per operation. It names only the
 //! operations whose error routes lead to the view, through routes and a `.replace`, before another
 //! operation is reached: a concurrent operation follows no error route, so it is none of them. It is
