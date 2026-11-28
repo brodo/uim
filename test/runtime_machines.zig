@@ -562,6 +562,8 @@ pub const navigation = struct {
                     .{ .name = .menu, .do = .to(.Menu) },
                     .{ .name = .fold, .do = .to(.Fold) },
                     .{ .name = .other, .do = .to(.Other) },
+                    // Its then goes back from the main view.
+                    .{ .name = .done, .do = .to(.@"Op.Done") },
                 },
             },
             .{

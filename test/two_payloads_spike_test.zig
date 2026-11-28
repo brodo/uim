@@ -164,7 +164,7 @@ test "a dialog a route leads to holds the params of whichever payload reached it
     try expectCall(rt, .@"Op.Open", .{ .name = "notes" });
 }
 
-test "the route is reached by both payloads, and the machine's context holds the owner as optional" {
+test "the machine's payload has a case for each, and its context holds the owner as optional" {
     try expectEqual(?[]const u8, @FieldType(M.Context, "owner"));
     try expect(@hasField(M.Payload, "Doc") and @hasField(M.Payload, "SharedDoc"));
 }

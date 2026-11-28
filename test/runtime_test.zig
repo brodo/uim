@@ -544,6 +544,10 @@ test "back never pops the main view" {
     _ = s.hsend(.open, {});
     _ = s.hsend(.run, {});
     try s.stackIs(&.{.Home});
+    // The same back, from the main view alone: it stays open.
+    _ = s.hsend(.done, {});
+    try s.stackIs(&.{.Home});
+    try expectEqual(0, count(s.world.closed.items, .Home));
 }
 
 test "error routes, and the error is cleared on the next action" {
