@@ -254,8 +254,11 @@ pub fn Runtime(comptime M: type) type {
         /// `subject`, and in `applyError` for a call that was not prepared.
         /// `asking` is the view the call asks the person with while it asks
         /// (`asks`), which `doing` reads; then `step` and `effect` are null.
-        /// A function that `step` and another hook of a call both use takes
-        /// a `Call(op)`, and `step` hands it `call.read()`.
+        /// `cancelling` is true while the call is marked as cancelling, as
+        /// `Running.cancelling` is: from `cancel` until a step ends with
+        /// `Cancelled` or a question ends. A function that `step` and another
+        /// hook of a call both use takes a `Call(op)`, and `step` hands it
+        /// `call.read()`.
         pub fn Call(comptime op: M.Operation) type {
             return struct {
                 action: M.CallAction(op),
@@ -273,6 +276,7 @@ pub fn Runtime(comptime M: type) type {
                 effect: ?M.Effect,
                 kept: ?*const M.KeptOf(op),
                 asking: ?M.View = null,
+                cancelling: bool = false,
             };
         }
 
@@ -290,7 +294,8 @@ pub fn Runtime(comptime M: type) type {
         /// effect it asks for is told to stop as it is handed out, and where
         /// it ends, no target, `then` or error route of it is followed. What
         /// is left to do then, such as recording what a command that wrote
-        /// did, is the app core's.
+        /// did, is the app core's. `cancelling` is the mark of `Call(op)`: a
+        /// step handed a result that came too late for a cancel sees it held.
         pub fn StepCall(comptime op: M.Operation) type {
             return struct {
                 action: M.CallAction(op),
@@ -311,6 +316,7 @@ pub fn Runtime(comptime M: type) type {
                 stopping: bool = false,
                 /// Null: a call is handed a step only once its question ended.
                 asking: ?M.View = null,
+                cancelling: bool = false,
 
                 /// The call as the other hooks of a call get it: the same
                 /// values, with `kept` as a `*const` to the same value and
@@ -972,7 +978,8 @@ pub fn Runtime(comptime M: type) type {
             ///   payload, or `Cancelled`. A question fails the call with `Internal` where it is
             ///   of a call of a task or of no window, of a call that stops, at the first step,
             ///   after an effect that ends its call, right after a question that was cancelled,
-            ///   or in a window that shows no view.
+            ///   or in a window that shows no view. One asked while the call is marked as
+            ///   cancelling is cancelled at once: no view opens, and `step` is handed `Cancelled`.
             ///   It reads `call.request`, which `prepare` made. What it found on the way it keeps
             ///   in `call.kept`, allocated with `call.keep`, for the steps after; `call.read()` is
             ///   the call as the other hooks get it, for a function they share. It may be left out
@@ -1386,6 +1393,7 @@ pub fn Runtime(comptime M: type) type {
                 .effect = if (made_request) |r| r.waitsFor() else null,
                 .kept = if (made) |b| keptOf(op, b) else null,
                 .asking = if (made) |b| b.asking else null,
+                .cancelling = if (made) |b| b.cancelling else false,
             };
         }
 
@@ -1534,6 +1542,9 @@ pub fn Runtime(comptime M: type) type {
             window: ?u64 = null,
             /// Its window closes, or the app quits: `StepCall(op).stopping`.
             stopping: bool = false,
+            /// It is marked as cancelling (`cancel`), until a step of its ends with `Cancelled`,
+            /// a question of its ends, or it ends: `Running.cancelling` and `Call(op).cancelling`.
+            cancelling: bool = false,
             /// The view it asks with, open over its window, while it asks.
             asking: ?M.View = null,
             /// The question `step` answered with, in `step_arena`, until its view is shown.
@@ -1747,9 +1758,6 @@ pub fn Runtime(comptime M: type) type {
         background: std.AutoArrayHashMapUnmanaged(u64, *Box) = .empty,
         /// The calls a newer one replaced while an effect of theirs was in flight.
         draining: std.AutoArrayHashMapUnmanaged(u64, *Box) = .empty,
-        /// The calls marked as cancelling, until a step of theirs ends with
-        /// `Cancelled` or they end.
-        cancelling: std.AutoHashMapUnmanaged(u64, void) = .empty,
         started: std.ArrayList(u64) = .empty,
         next_id: u64 = 1,
         /// Counts the steps that asked for an effect, in the order they did:
@@ -1983,7 +1991,6 @@ pub fn Runtime(comptime M: type) type {
             rt.background.deinit(rt.gpa);
             for (rt.draining.values()) |b| rt.freeBox(b);
             rt.draining.deinit(rt.gpa);
-            rt.cancelling.deinit(rt.gpa);
             rt.started.deinit(rt.gpa);
             rt.arena.deinit();
             rt.shown_arena.deinit();
@@ -2185,7 +2192,8 @@ pub fn Runtime(comptime M: type) type {
         /// Is the call marked as cancelling? An effect asked for in a call
         /// so marked is cancelled at once: the driver tells its executor.
         pub fn isCancelling(rt: *const Self, request_id: u64) bool {
-            return rt.cancelling.contains(request_id);
+            const box = rt.findBox(request_id) orelse return false;
+            return box.cancelling;
         }
 
         /// Does the call stop, its window closing or the app quitting, one a newer call
@@ -2483,8 +2491,9 @@ pub fn Runtime(comptime M: type) type {
         /// the top view is shown again. The driver tells the executor of the
         /// effect in flight, which then ends it with the error `Cancelled`
         /// (or a result, if it was too late), and `step` is handed that.
-        /// The mark holds until a step ends with `Cancelled`: an effect asked
-        /// for while it holds is cancelled at once. A call that is no longer
+        /// The mark holds until a step ends with `Cancelled` or a question
+        /// ends: an effect asked for while it holds is cancelled at once, and
+        /// so is a question, whose view never opens. A call that is no longer
         /// in flight is left alone. A call of a closing window is not
         /// cancelled: the close waits for it to end.
         pub fn cancel(rt: *Self, request_id: u64) Event {
@@ -2520,7 +2529,7 @@ pub fn Runtime(comptime M: type) type {
                 }
                 // Only a call in flight is marked: one a newer call replaced is not among them.
                 assert(box.turn != .draining and box.request.call.id == request_id);
-                must(rt.cancelling.put(rt.gpa, request_id, {}));
+                box.cancelling = true;
                 rt.changed();
             }
             return rt.guard(rt.snapshot());
@@ -3365,7 +3374,6 @@ pub fn Runtime(comptime M: type) type {
         /// that asks for an effect goes on, and a call that ends goes where its mode says; one
         /// that stops goes nowhere: its window closes, or the app quits.
         fn stepEnded(rt: *Self, box: *Box, outcome: Outcome) Broken!Event {
-            const request_id = box.request.call.id;
             // At a step it reached, the call waits for an effect, which holds no turn any more.
             assert(box.turn == .begun and box.request.step != 0);
             assert(box.in_effect_turn == .none);
@@ -3375,7 +3383,7 @@ pub fn Runtime(comptime M: type) type {
                 .result => |result| if (rt.resultError(effect, result)) |e| .{ .failure = e } else outcome,
             };
             const cancelled = checked == .failure and checked.failure.name == .Cancelled;
-            if (cancelled) _ = rt.cancelling.remove(request_id);
+            if (cancelled) box.cancelling = false;
             const went = rt.advance(box, .{ .ended = .{ .effect = effect, .outcome = checked } });
             return rt.afterStep(box, went, cancelled);
         }
@@ -3393,7 +3401,7 @@ pub fn Runtime(comptime M: type) type {
             const cancelled = how == .cancelled;
             const asking: Way.Asking = .{ .op = box.request.call.op, .view = view };
             rt.probed(if (cancelled) .{ .question_cancelled = asking } else .{ .answered = asking });
-            _ = rt.cancelling.remove(box.request.call.id);
+            box.cancelling = false;
             const went = rt.advance(box, .{ .asked = how });
             // Nothing opens over the view a call asks with while it asks.
             assert(w.top().?.view == view);
@@ -3479,11 +3487,19 @@ pub fn Runtime(comptime M: type) type {
                     const copy = typed.clone(a, question);
                     _ = box.step_arena.reset(.retain_capacity);
                     box.request.effect = null;
-                    box.ask_params = typed.clone(box.step_arena.allocator(), copy);
-                    box.asking = view;
                     box.progress = null;
                     _ = box.progress_arena.reset(.retain_capacity);
-                    rt.probed(.{ .question = .{ .op = box.request.call.op, .view = view } });
+                    const asking: Way.Asking = .{ .op = box.request.call.op, .view = view };
+                    rt.probed(.{ .question = asking });
+                    // Asked while its call is being cancelled, it is cancelled at once: no view opens.
+                    if (box.cancelling) {
+                        rt.probed(.{ .question_cancelled = asking });
+                        box.cancelling = false;
+                        const cause = print(a, "the call was cancelled before it asked with {t}", .{view});
+                        return rt.advance(box, .{ .asked = .{ .cancelled = .{ .name = .Cancelled, .cause = cause } } });
+                    }
+                    box.ask_params = typed.clone(box.step_arena.allocator(), copy);
+                    box.asking = view;
                     return .going;
                 },
                 .effect => |request_of| {
@@ -3670,7 +3686,7 @@ pub fn Runtime(comptime M: type) type {
         /// Takes the call of `box` out of the table: it ended.
         fn unlist(rt: *Self, box: *Box) void {
             const id = box.request.call.id;
-            _ = rt.cancelling.remove(id);
+            box.cancelling = false;
             const slot = rt.slotOf(rt.windowOfCall(box));
             // It is in flight until now: in its slot, or among the calls of the background.
             assert(box.turn != .draining);
@@ -4126,7 +4142,7 @@ pub fn Runtime(comptime M: type) type {
                 assert(old.request.call.id < newer and old.turn != .draining);
                 assert(old.request.background());
                 rt.background.orderedRemoveAt(i);
-                _ = rt.cancelling.remove(old.request.call.id);
+                old.cancelling = false;
                 const cause = print(a, "call {d} replaced it", .{newer});
                 const superseded: OpError = .{ .name = .Superseded, .cause = cause };
                 rt.app.vtable.applyError(rt.app.ptr, &old.request.call, old, superseded);
@@ -4670,7 +4686,7 @@ pub fn Runtime(comptime M: type) type {
                 // While quitting, or a close of its window waits, every executor of it is told to
                 // stop, and nothing is left to cancel.
                 .cancellable = r.cancellable and rt.status != .quitting and !rt.closingCall(box),
-                .cancelling = rt.cancelling.contains(r.call.id),
+                .cancelling = box.cancelling,
                 .subject = r.subject,
                 // A step that waits for the turn of its effect has none handed out.
                 .effect = if (box.in_effect_turn == .waits) null else r.waitsFor(),

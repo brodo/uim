@@ -921,7 +921,12 @@ ask with in `asks` (section 3):
   effect before left waiting, before it ends the call with `Cancelled`. The driver's
   `cancel(id)`, the close of the window and a quit reach a call that asks as they reach one that
   waits for a turn: `step` is handed `Cancelled`, `stopping` at a close or a quit, and the view
-  closes with it.
+  closes with it. A question asked while its call is marked as cancelling, the cancel pressed
+  while the effect before ran, is cancelled at once, as an effect asked for so starts cancelled
+  ([ADR 0266](../../docs/adr/0266-a-question-of-a-call-that-is-cancelling-is-cancelled.md)): no
+  view opens, neither `onOpen` nor `onClose` of it is called, and `step` is handed `asked` with
+  `Cancelled` in the same message. Every hook of a call reads the mark, `call.cancelling`, from
+  `cancel(id)` until a step ends with `Cancelled` or a question ends.
 - **A question that can't be asked fails the call with `Internal`:** one of a call of a task or
   of no window, of a call that stops, one at the first step, one after an effect that ends its
   call, one right after a question that was cancelled, and one in a window that shows no view
@@ -1880,6 +1885,9 @@ of a notification an interval posts (section 7.3).
   whose step waits for the turn of its effect is not marked: its step ends with `Cancelled`,
   which `step` is handed, as from an executor (section 5). Nor is a call that asks: its
   question ends with `Cancelled`, which `step` is handed, and the view it asked with closes.
+  The mark holds until a step ends with `Cancelled` or a question ends: an effect asked for
+  while it holds starts cancelled, and a question asked while it holds is cancelled at once,
+  with no view opened (section 5).
 - `slice(window, list, offset, limit, revision)` returns the items of a range of a long list in
   the view model of the open view of the window nearest the top that declares it (section 3.4),
   or nothing if it is stale. A list no open view declares, or

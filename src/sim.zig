@@ -3905,7 +3905,7 @@ pub fn Simulation(comptime M: type) type {
             /// are its top view's, its global ones and the app's, a blocking call that keeps out
             /// the actions of its window only, and a closing window, which takes none and closes
             /// when its calls end. No two windows of a kind have equal params, and no call
-            /// outlives its window.
+            /// outlives its window, and none asks while it is being cancelled.
             fn generic(sim: *Simulator, shown: *const Shown, problems: *Problems) Err!void {
                 const a = problems.arena;
                 if (sim.internal) |e| {
@@ -3965,6 +3965,9 @@ pub fn Simulation(comptime M: type) type {
                     });
                 for (shown.running) |r| if (r.window) |id| if (shown.window(id) == null)
                     try problems.add("{t} #{d} runs in the window #{d}, which is not open", .{ r.op, r.id, id });
+                // A question asked while its call is being cancelled is cancelled at once.
+                for (shown.running) |r| if (r.asking) |view| if (r.cancelling)
+                    try problems.add("{t} #{d} asks with {t} while it is being cancelled", .{ r.op, r.id, view });
                 if (has_operations) try sim.turns(problems);
             }
 

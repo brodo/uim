@@ -1,19 +1,17 @@
-//! A cancel pressed while the effect of a call that asks is in flight, and the effect ends with a
-//! question all the same (spike for docs/adr/0266-a-question-of-a-call-that-is-cancelling-is-cancelled.md).
+//! A question asked while its call is being cancelled is cancelled at once, and every hook of a
+//! call says whether it is being cancelled (docs/adr/0266-a-question-of-a-call-that-is-cancelling-is-cancelled.md).
 //! The operations `Op.Sync`, detached, and `Op.Fetch`, blocking, ask with `Ask` (ADR 0251); the
 //! effect `Work` ends with a result that may carry a question, and `Drop` gives up what it left
 //! waiting.
 //!
-//! - The call is marked as cancelling, and the effect ends with a question: `step` is handed the
-//!   result with no word of the mark, asks, and the dialog opens over the window while the call's
-//!   entry says both `asking` and `cancelling`. Cancel has to be pressed a second time.
-//! - Neither `StepCall(op)` nor `Call(op)` has the mark; `Running` has it.
+//! - A cancel pressed while the effect is in flight, and the effect ends with a question all the
+//!   same: no dialog opens, `step` is handed the question cancelled in the same message, asks for
+//!   `Drop`, unmarked, and the call ends by its quiet route, the views as they were.
+//! - `StepCall(op)` and `Call(op)` carry the mark, as `Running` does: `step` handed the result
+//!   that came too late sees it, and `doing` says so.
 //! - An effect asked for while the mark holds is asked for with the mark held, which a host starts
-//!   cancelled: the rule a question asked while it holds would follow.
-//! - The runtime's `cancel` of a call that asks, sent at once after the question, ends it as the
-//!   one Cancel the person pressed should: `step` is handed `Cancelled`, asks for `Drop`, and the
-//!   call ends by its quiet route, the views as they were. Only the dialog opened and closed
-//!   between, which a question cancelled in the message that asked it never would.
+//!   cancelled, and the mark holds until a step ends with `Cancelled`.
+//! - A question asked after the question cancelled at once fails the call with `Internal`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -71,18 +69,17 @@ pub const M = uim.Compiled(machine);
 const Rt = uim.Runtime(M);
 const One = @import("one_window.zig").OneWindow(M);
 
-comptime {
-    // What `step` and the other hooks of a call are handed says nothing of a cancel; the entry of
-    // a call in flight does.
-    std.debug.assert(!@hasField(Rt.StepCall(.@"Op.Sync"), "cancelling"));
-    std.debug.assert(!@hasField(Rt.Call(.@"Op.Sync"), "cancelling"));
-    std.debug.assert(@hasField(Rt.Running, "cancelling"));
-}
-
 const Core = struct {
-    /// Questions asked, and dialogs opened.
+    /// Questions asked, and dialogs opened and closed.
     questions: usize = 0,
     opened: usize = 0,
+    closed: usize = 0,
+    /// Whether the call was marked as cancelling at the step handed the result of `Work`, and at
+    /// the step handed the end of its question.
+    marked_at_result: ?bool = null,
+    marked_at_asked: ?bool = null,
+    /// Asks again where its question was cancelled, in place of giving up.
+    ask_again: bool = false,
     /// How the last call ended: "done" or the error's name.
     ended: []const u8 = "",
 
@@ -90,12 +87,18 @@ const Core = struct {
         return .{};
     }
 
-    pub fn step(c: *Core, _: Allocator, comptime op: M.Operation, _: Rt.StepCall(op), last: ?M.Last(op)) M.Next(op) {
+    pub fn doing(_: *const Core, _: Allocator, comptime op: M.Operation, call: Rt.Call(op)) []const u8 {
+        return if (call.cancelling) "Cancelling" else "Working";
+    }
+
+    pub fn step(c: *Core, _: Allocator, comptime op: M.Operation, call: Rt.StepCall(op), last: ?M.Last(op)) M.Next(op) {
         const l = last orelse return .{ .Work = {} };
         switch (l) {
             .Work => |how| switch (how) {
                 .result => |done| {
-                    // The result carries a question: nothing here says that Cancel was pressed.
+                    c.marked_at_result = call.cancelling;
+                    // `read()` copies the mark.
+                    std.debug.assert(call.read().cancelling == call.cancelling);
                     const text = done.question orelse {
                         if (done.more) return .{ .Work = {} };
                         c.ended = "done";
@@ -109,13 +112,22 @@ const Core = struct {
                     return .{ .fail = e };
                 },
             },
-            .asked => |how| switch (how) {
-                .result => {
-                    c.ended = "done";
-                    return .done;
-                },
-                // Cancelled: what `Work` left waiting is given up.
-                .failure => return .{ .Drop = {} },
+            .asked => |how| {
+                c.marked_at_asked = call.cancelling;
+                // A step handed the end of its question waits for no effect.
+                std.debug.assert(call.step == null and call.effect == null and call.asking == null);
+                switch (how) {
+                    .result => {
+                        c.ended = "done";
+                        return .done;
+                    },
+                    // Cancelled: what `Work` left waiting is given up.
+                    .failure => |e| {
+                        std.debug.assert(e.name == .Cancelled);
+                        if (c.ask_again) return .{ .ask = .{ .Ask = .{ .text = question } } };
+                        return .{ .Drop = {} };
+                    },
+                }
             },
             .Drop => {
                 c.ended = "Cancelled";
@@ -126,6 +138,10 @@ const Core = struct {
 
     pub fn onOpen(c: *Core, comptime view: M.View, _: M.WindowRef, _: M.ViewParamsOf(view)) void {
         if (view == .Ask) c.opened += 1;
+    }
+
+    pub fn onClose(c: *Core, comptime view: M.View, _: M.WindowRef, _: M.ViewParamsOf(view)) void {
+        if (view == .Ask) c.closed += 1;
     }
 };
 
@@ -144,14 +160,7 @@ fn handed(rt: One, effect: M.Effect) !struct { Held, bool } {
     return .{ .{ .id = id, .step = started[0].step }, rt.isCancelling(id) };
 }
 
-/// The one call in flight.
-fn entry(rt: One) !Rt.Running {
-    const running = rt.running(rt.inner.scratch.allocator());
-    try expectEqual(1, running.len);
-    return running[0];
-}
-
-test "a cancel pressed as the effect ends with a question: the dialog opens, and Cancel is pressed again" {
+test "a cancel pressed as the effect ends with a question: no dialog opens, and one Cancel ends the call" {
     inline for (.{ .sync, .fetch }) |action| {
         var core: Core = .{};
         const rt = One.create(gpa, .of(&core));
@@ -160,20 +169,25 @@ test "a cancel pressed as the effect ends with a question: the dialog opens, and
         _ = rt.send(action, {}, null);
         const work, _ = try handed(rt, .Work);
 
-        // Cancel: the call is marked, and the executor is told; git had asked already.
-        try expect(rt.cancel(work.id) == .shown);
-        try expect((try entry(rt)).cancelling);
-        _ = rt.resolve(work.id, work.step, .{ .result = .{ .Work = .{ .question = question } } });
+        // Cancel: the call is marked, and its hooks see it; git had asked already.
+        const cancelled = rt.cancel(work.id);
+        try expectEqual(1, cancelled.shown.running.len);
+        try expect(cancelled.shown.running[0].cancelling);
+        try expectEqualStrings("Cancelling", cancelled.shown.running[0].doing);
+        const asked = rt.resolve(work.id, work.step, .{ .result = .{ .Work = .{ .question = question } } });
 
-        // The question is asked: the dialog is over the window, and the call is still marked.
+        // The question is asked and cancelled at once: no dialog, and `step` gives up.
         try expectEqual(1, core.questions);
-        try expectEqual(.Ask, rt.top().?.view);
-        const asking = try entry(rt);
-        try expectEqual(.Ask, asking.asking.?);
-        try expect(asking.cancelling);
+        try expectEqual(true, core.marked_at_result.?);
+        try expectEqual(false, core.marked_at_asked.?);
+        try expectEqual(0, core.opened);
+        try expectEqual(0, core.closed);
+        try expectEqual(.Home, rt.top().?.view);
+        try expectEqual(1, asked.shown.running.len);
+        try expectEqual(null, asked.shown.running[0].asking);
+        try expect(!asked.shown.running[0].cancelling);
 
-        // The second Cancel ends it, as the first should have.
-        _ = rt.send(.refuse, {}, null);
+        // What `Work` left waiting is given up, unmarked, and the call ends by its quiet route.
         const drop, const drop_cancelled = try handed(rt, .Drop);
         try expect(!drop_cancelled);
         const ended = rt.resolve(drop.id, drop.step, .{ .result = .Drop });
@@ -182,6 +196,19 @@ test "a cancel pressed as the effect ends with a question: the dialog opens, and
         try expectEqual(null, ended.shown.@"error");
         try expectEqual(0, ended.shown.running.len);
     }
+}
+
+test "a question of a call not being cancelled opens its dialog" {
+    var core: Core = .{};
+    const rt = One.create(gpa, .of(&core));
+    defer rt.destroy();
+    _ = rt.start();
+    _ = rt.send(.fetch, {}, null);
+    const work, _ = try handed(rt, .Work);
+    _ = rt.resolve(work.id, work.step, .{ .result = .{ .Work = .{ .question = question } } });
+    try expectEqual(false, core.marked_at_result.?);
+    try expectEqual(.Ask, rt.top().?.view);
+    try expectEqual(1, core.opened);
 }
 
 test "an effect asked for while the mark holds is asked for cancelled" {
@@ -192,9 +219,10 @@ test "an effect asked for while the mark holds is asked for cancelled" {
     _ = rt.send(.sync, {}, null);
     const work, _ = try handed(rt, .Work);
     _ = rt.cancel(work.id);
-    // Too late: the effect ended with a result, and `step` asks for the next, which is handed out
-    // with the mark held, for the host to start it cancelled.
+    // Too late: the effect ended with a result, which `step` sees marked, and it asks for the
+    // next, which is handed out with the mark held, for the host to start it cancelled.
     _ = rt.resolve(work.id, work.step, .{ .result = .{ .Work = .{ .more = true } } });
+    try expectEqual(true, core.marked_at_result.?);
     const next, const next_cancelled = try handed(rt, .Work);
     try expect(next_cancelled);
     // The mark holds until a step ends with `Cancelled`.
@@ -204,28 +232,17 @@ test "an effect asked for while the mark holds is asked for cancelled" {
     try expectEqual(null, ended.shown.@"error");
 }
 
-test "the driver's cancel at once after the question ends it as one Cancel should" {
-    inline for (.{ .sync, .fetch }) |action| {
-        var core: Core = .{};
-        const rt = One.create(gpa, .of(&core));
-        defer rt.destroy();
-        _ = rt.start();
-        _ = rt.send(action, {}, null);
-        const work, _ = try handed(rt, .Work);
-        _ = rt.cancel(work.id);
-        _ = rt.resolve(work.id, work.step, .{ .result = .{ .Work = .{ .question = question } } });
-
-        // What the runtime would do in the message that asked, done in the next by the driver.
-        try expect(rt.isCancelling(work.id));
-        _ = rt.cancel(work.id);
-        try expectEqual(.Home, rt.top().?.view);
-        const drop, const drop_cancelled = try handed(rt, .Drop);
-        try expect(!drop_cancelled);
-        const ended = rt.resolve(drop.id, drop.step, .{ .result = .Drop });
-        try expectEqualStrings("Cancelled", core.ended);
-        try expectEqual(null, ended.shown.@"error");
-        try expectEqual(0, ended.shown.running.len);
-        // The dialog opened and closed between the two messages.
-        try expectEqual(1, core.opened);
-    }
+test "a question asked after one cancelled at once fails the call with Internal" {
+    var core: Core = .{ .ask_again = true };
+    const rt = One.create(gpa, .of(&core));
+    defer rt.destroy();
+    _ = rt.start();
+    _ = rt.send(.fetch, {}, null);
+    const work, _ = try handed(rt, .Work);
+    _ = rt.cancel(work.id);
+    const ended = rt.resolve(work.id, work.step, .{ .result = .{ .Work = .{ .question = question } } });
+    try expectEqual(0, core.opened);
+    try expectEqual(.Home, rt.top().?.view);
+    try expectEqual(0, ended.shown.running.len);
+    try expectEqual(.Internal, ended.shown.@"error".?.name);
 }

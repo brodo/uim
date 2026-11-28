@@ -2313,9 +2313,12 @@ It says what the machine does while its call runs, whatever steps the call takes
   3. The executor stops and fails the effect with the error `Cancelled`, or resolves it normally
      if it was too late.
   4. `step` is handed the step that ended, so the app core says what is left to do before the
-     operation ends. The mark holds until a step ends with `Cancelled`: an effect asked for while
-     it holds starts cancelled. While a quit waits, or a close of the call's window, a cancel
-     is refused: every executor of the call has been told to stop, and the call stops (§2).
+     operation ends. The mark holds until a step ends with `Cancelled` or a question ends: an
+     effect asked for while it holds starts cancelled, and a question asked while it holds is
+     cancelled at once, with no view opened, so `step` is handed `Cancelled` in the same message
+     ([ADR 0266](../../docs/adr/0266-a-question-of-a-call-that-is-cancelling-is-cancelled.md)).
+     Every hook of a call reads the mark, `call.cancelling`. While a quit waits, or a close of
+     the call's window, a cancel is refused: every executor of the call has been told to stop, and the call stops (§2).
   5. The operation's error, `Cancelled` or another, is routed like any other error. Routed to
      `stay`, a cancelled operation leaves its dialog open with its input. A route marked `quiet`
      shows no error: the event carries none, and the one shown before is cleared, while `step`
