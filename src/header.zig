@@ -549,6 +549,12 @@ fn typedFunctions(comptime M: type, h: Header) Writer.Error!void {
         );
     }
     inline for (comptime viewModelTypes(S, d)) |T| try h.fixed(comptime shownAs(S, d, T));
+    if (comptime pointer(S, d.app_error_model)) |P| try h.fixed(
+        "/* The model of the app's error that no window shows, of a shown event, or NULL where\n" ++
+            " * there is no app's error and for NULL. */\n" ++
+            "static inline const " ++ P ++ " *$p_app_error_model(const $p_shown *shown) {\n" ++
+            "    return shown ? (const " ++ P ++ " *)shown->error_model : NULL;\n}\n\n",
+    );
     inline for (d.forms) |f| {
         const name = comptime ident(@tagName(f.name));
         if (comptime pointer(S, f.type)) |P| try h.fixed(
@@ -1138,6 +1144,7 @@ fn checkNames(comptime M: type, comptime types: Types) void {
         lower.add("shown_as_" ++ cName(S, T), "the view model type " ++ @typeName(T));
         lower.add("model_as_" ++ cName(S, T), "the view model type " ++ @typeName(T));
     }
+    if (pointer(S, d.app_error_model) != null) lower.add("app_error_model", "the model of the app's error");
     for (d.forms) |f| {
         const of = "the form " ++ @tagName(f.name);
         const form = ident(@tagName(f.name));
@@ -1341,8 +1348,10 @@ const fixed_types =
     \\ * window, in the order they opened, none at all a normal state. Make the
     \\ * windows it lists that are not drawn, draw each, and close those drawn
     \\ * that it doesn't list. `app_actions` are the app's actions offered with
-    \\ * no window, which an item of the menu bar sends with no window open, and
-    \\ * `error` the app's error that no window shows. `quit` is $P_QUIT_DECIDING
+    \\ * no window, which an item of the menu bar sends with no window open,
+    \\ * `error` the app's error that no window shows, and `error_model` its model,
+    \\ * which the core built for the event where the machine names one: draw the
+    \\ * app's error from it. `quit` is $P_QUIT_DECIDING
     \\ * while the call a quit runs first runs, when no action is offered but
     \\ * those of the view it asks with, and $P_QUIT_WAITING while the quit waits
     \\ * for the calls of `running` to end, and for a replaced one whose effect is
@@ -1356,6 +1365,7 @@ const fixed_types =
     \\    const $p_action_id *app_actions;
     \\    size_t app_actions_len;
     \\    const $p_error_info *error; /* the app's error that no window shows, or NULL */
+    \\    const void *error_model; /* its model, which $p_app_error_model reads, or NULL */
     \\    const $p_running *running; /* the calls in flight; $p_blocking finds the one a window waits for */
     \\    size_t running_len;
     \\    $p_quit quit; /* the part of a quit the app is in */

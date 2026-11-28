@@ -734,7 +734,10 @@ pub fn Runtime(comptime M: type) type {
         /// `app_actions` are the app's actions offered with no window, and
         /// `error` the app's error that no window shows: that of a call made
         /// in no window whose error route went on to no window, until an
-        /// accepted action of the app clears it. `running` lists the calls in flight, each with its window, its
+        /// accepted action of the app clears it, and `app_error_model` its
+        /// model, which the app core's `appErrorModel` built for this event:
+        /// null where there is no app's error, and where the machine names no
+        /// `app_error_model`. `running` lists the calls in flight, each with its window, its
         /// progress and what it is doing; `blocking` finds the one a window
         /// waits for. `quit` says which part of a quit the app is in:
         /// `deciding` while the call of the operation a quit runs first runs,
@@ -748,6 +751,7 @@ pub fn Runtime(comptime M: type) type {
             windows: []const OpenWindow,
             app_actions: []const M.Action,
             @"error": ?ErrorInfo,
+            app_error_model: ?M.AppErrorModel = null,
             running: []const Entry,
             quit: Quit,
             withdrawn: u32,
@@ -933,6 +937,7 @@ pub fn Runtime(comptime M: type) type {
                 applyError: *const fn (*anyopaque, *const OpCall, ?*const Box, OpError) void,
                 onProgress: *const fn (*anyopaque, *const Box, M.Progress) void,
                 viewModel: *const fn (Allocator, *const anyopaque, M.WindowRef, Frame, []const Running) M.ViewModel,
+                appErrorModel: *const fn (Allocator, *const anyopaque, M.AppError) M.AppErrorModel,
                 doing: *const fn (Allocator, *const anyopaque, *const Box) []const u8,
                 whyNot: *const fn (Allocator, *const anyopaque, M.WindowRef, M.Reason, M.Action) []const u8,
                 slice: *const fn (
@@ -980,7 +985,8 @@ pub fn Runtime(comptime M: type) type {
             /// event's. A hook is handed the window it is about, `window: M.WindowRef`, its id
             /// and its params, or none: a call has `call.window`, null for one made in no
             /// window. The app core keeps what is a window's by its id. The reading hooks,
-            /// `state`, `windowState`, `opens`, `reopens`, `prepare`, `viewModel`, `validate`, `doing`,
+            /// `state`, `windowState`, `opens`, `reopens`, `prepare`, `viewModel`, `appErrorModel`,
+            /// `validate`, `doing`,
             /// `whyNot`, `slice`, `subject`, `sources`, `project` and `given`, are called on a `*const`
             /// implementation and take `*const T` or `T`: `of` refuses one that takes a pointer it
             /// can write through. What one allocates comes from its arena. The other hooks take
@@ -1032,6 +1038,13 @@ pub fn Runtime(comptime M: type) type {
             ///   way opens too: the operation that failed, of those whose error routes open the
             ///   view (`M.FailedInto(view)`), with the error's name, its cause and its data. It may
             ///   be left out if no view has a view model type.
+            /// - `appErrorModel(arena, err: M.AppError) M.AppErrorModel`: what the shell shows of
+            ///   the app's error, which no window shows, asked once whenever a `Shown` event that
+            ///   carries it is built: the operation that failed, of those whose error can stay the
+            ///   app's (`M.FailedInTheApp`), with the error's name, its cause and its data. It
+            ///   switches over the operations, so one whose error newly can stay the app's doesn't
+            ///   compile until it is worded. It may be left out if the machine names no
+            ///   `app_error_model`.
             /// - `validate(arena, comptime form, window) Checked(form)`: the fields of the form of
             ///   the window as the app core holds them, with an error and a hint per field and the
             ///   fields that are quiet, not valid with nothing to show yet. It may be left out if
@@ -1256,6 +1269,10 @@ pub fn Runtime(comptime M: type) type {
                             },
                         }
                     }
+                    fn appErrorModel(a: Allocator, p: *const anyopaque, err: M.AppError) M.AppErrorModel {
+                        if (comptime M.AppErrorModel == void) unreachable;
+                        return reader(p).appErrorModel(a, err);
+                    }
                     fn doing(a: Allocator, p: *const anyopaque, made: *const Box) []const u8 {
                         if (comptime !has_operations or !@hasDecl(T, "doing")) return "";
                         switch (made.request.call.op) {
@@ -1439,6 +1456,7 @@ pub fn Runtime(comptime M: type) type {
                         .applyError = applyError,
                         .onProgress = onProgress,
                         .viewModel = viewModel,
+                        .appErrorModel = appErrorModel,
                         .doing = doing,
                         .whyNot = whyNot,
                         .slice = sliceHook,
@@ -1970,9 +1988,10 @@ pub fn Runtime(comptime M: type) type {
         const Slot = struct {
             /// The blocking or detached call, which holds the slot.
             pending: ?*Box = null,
-            /// The error of the last failed call, until an accepted action clears it. A route reads
-            /// it, and an event carries it unless `err_quiet`: the call followed a quiet route.
-            err: ?ErrorInfo = null,
+            /// The error of the last failed call, with its operation and its data, until an
+            /// accepted action clears it. A route reads it, and an event carries it unless
+            /// `err_quiet`: the call followed a quiet route.
+            err: ?M.ViewError = null,
             err_quiet: bool = false,
             err_arena: ArenaAllocator,
 
@@ -1998,12 +2017,24 @@ pub fn Runtime(comptime M: type) type {
                 return info != null and info.?.exclusive;
             }
 
-            /// Sets the error of the slot to `err`, with its cause copied.
-            fn setError(s: *Slot, err: ErrorInfo, quiet: bool) void {
+            /// Sets the error of the slot to `err`, with its cause and its data copied.
+            fn setError(s: *Slot, err: M.ViewError, quiet: bool) void {
                 s.err = null; // it points into the arena
                 _ = s.err_arena.reset(.retain_capacity);
-                s.err = .{ .name = err.name, .cause = must(s.err_arena.allocator().dupe(u8, err.cause)) };
+                s.err = typed.clone(s.err_arena.allocator(), err);
                 s.err_quiet = quiet;
+            }
+
+            /// The error an event carries, as a route reads it: none after a quiet route.
+            fn shown(s: *const Slot) ?ErrorInfo {
+                if (s.err_quiet) return null;
+                return s.errorInfo();
+            }
+
+            /// The error as a route reads it: its name and its cause.
+            fn errorInfo(s: *const Slot) ?ErrorInfo {
+                const e = s.err orelse return null;
+                return .{ .name = e.name, .cause = e.cause };
             }
 
             fn clearError(s: *Slot) void {
@@ -2190,6 +2221,13 @@ pub fn Runtime(comptime M: type) type {
         /// bottom of its stack.
         pub fn frameAt(rt: *const Self, window: u64, index: usize) Frame {
             return rt.openWindow(window).?.stack.held[index].frame;
+        }
+
+        /// The app's error an event carries, with the operation whose call failed and its data:
+        /// none after a quiet route.
+        pub fn appError(rt: *const Self) ?M.ViewError {
+            if (rt.app_slot.err_quiet) return null;
+            return rt.app_slot.err;
         }
 
         /// The revision of the view stack of the window `id`, as its last event says it, null
@@ -4113,7 +4151,7 @@ pub fn Runtime(comptime M: type) type {
             context: M.Context,
         ) Broken!Event {
             const slot = rt.slotOf(in);
-            slot.setError(.{ .name = err.name, .cause = err.cause }, false);
+            slot.setError(.{ .op = op, .name = err.name, .cause = err.cause, .data = err.data }, false);
             if (tell) |t| {
                 rt.app.vtable.applyError(rt.app.ptr, t.call, t.made, err);
                 rt.changed();
@@ -4249,7 +4287,7 @@ pub fn Runtime(comptime M: type) type {
                             .view = if (in) |w| if (w.top()) |f| f.view else null else null,
                             .context = context,
                             .payload = payload,
-                            .@"error" = rt.slotOf(in).err,
+                            .@"error" = rt.slotOf(in).errorInfo(),
                             .answers = .{ .rt = rt, .w = in },
                             .window = if (in) |w| .{ .rt = rt, .w = w } else null,
                         };
@@ -4730,7 +4768,7 @@ pub fn Runtime(comptime M: type) type {
                     .kind = w.kind(),
                     .params = w.window,
                     .stack = stack,
-                    .@"error" = if (w.slot.err_quiet) null else w.slot.err,
+                    .@"error" = w.slot.shown(),
                     .form = if (rt.topForm(w)) |f| typed.clone(a, f.*) else null,
                     .actions = offered.actions,
                     .withheld = offered.withheld,
@@ -4739,11 +4777,17 @@ pub fn Runtime(comptime M: type) type {
                     .front = w.front,
                 };
             }
+            // The model of the app's error is built where the event carries the error.
+            var app_error_model: ?M.AppErrorModel = null;
+            if (comptime M.AppErrorModel != void) if (rt.appError()) |e| {
+                app_error_model = rt.app.vtable.appErrorModel(a, rt.app.ptr, M.appError(e));
+            };
             const shown = must(a.create(Shown));
             shown.* = .{
                 .windows = windows_shown,
                 .app_actions = rt.offerApp(a),
-                .@"error" = if (rt.app_slot.err_quiet) null else rt.app_slot.err,
+                .@"error" = rt.app_slot.shown(),
+                .app_error_model = app_error_model,
                 .running = rt.entriesOf(a, in_flight),
                 .quit = rt.quitPhase(),
                 .withdrawn = rt.withdrawn,

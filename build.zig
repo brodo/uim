@@ -36,7 +36,7 @@ pub fn build(b: *std.Build) void {
         "test/question_spike_test.zig",        "test/asks_test.zig",               "test/asks_end_test.zig",
         "test/scripts_test.zig",               "test/type_names_spike_test.zig",   "test/at_quit_test.zig",
         "test/given_test.zig",                 "test/asks_cancelling_test.zig",    "test/fallbacks_test.zig",
-        "test/view_error_test.zig",            "test/app_error_spike_test.zig",    "test/many_reasons_test.zig",
+        "test/view_error_test.zig",            "test/app_error_test.zig",          "test/many_reasons_test.zig",
     }) |path| {
         const tests = b.addTest(.{
             .root_module = b.createModule(.{
@@ -409,6 +409,15 @@ pub fn build(b: *std.Build) void {
         .{
             .name = "app_core_without_given",
             .@"error" = "app_core_without_given.Core has no `given` hook for what the machine's actions are given",
+        },
+        .{
+            .name = "app_core_without_app_error_model",
+            .@"error" = "error: app_core_without_app_error_model.Core has no `appErrorModel` hook for the " ++
+                "machine's app_error_model",
+        },
+        .{
+            .name = "app_error_model_never_built",
+            .@"error" = "error: app_error_model: no operation's error stays the app's",
         },
     }) |case| {
         const refused = b.addTest(.{

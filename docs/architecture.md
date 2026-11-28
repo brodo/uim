@@ -1258,7 +1258,10 @@ The invariants live in two places:
     and a view an operation asks with is open only on top, while a call of its window asks with
     it (ADR 0251); and a closing window takes none, and has
     a call of its own to wait for, but while a quit waits, which leaves it open once its last
-    call ended. No two windows of a kind have equal params, and no call outlives its window
+    call ended. No two windows of a kind have equal params, and no call outlives its window.
+    The app's error is of an operation whose error can stay the app's, and its model is built
+    for every event that carries it and for no other
+    ([ADR 0270](../../docs/adr/0270-the-apps-error-has-a-model-the-app-core-builds.md))
 - The project's own
   - Where: The project's simulation code (the `check` hook of its `World`), which is handed the
     shown event with every window and an entry for every open view, so it holds a view under a
@@ -1748,6 +1751,7 @@ typedef struct app_shown {
     const app_action_id *app_actions;  // the app's actions offered with no window
     size_t app_actions_len;
     const app_error_info *error;   // the app's error that no window shows, or NULL
+    const void *error_model;       // its model, which app_app_error_model reads, or NULL
     const app_running *running;    // {id, window, op, has_task, task, has_effect, effect, mode,
                                    // cancellable, cancelling, doing, has_progress, progress,
                                    // has_asking, asking} each, a call in flight, the window it was
@@ -1950,6 +1954,8 @@ static inline const app_NoteId *app_params_NoteContextMenu(const app_window *win
 static inline const app_Menu *app_model_NoteContextMenu(const app_open_view *open);
 static inline const app_Menu *app_model_as_Menu(const app_open_view *open);  /* NULL for another model */
 static inline const app_NoteId *app_view_params_NoteContextMenu(const app_open_view *open);
+/* Of a shown event: the model of the app's error, NULL where there is none */
+static inline const app_AppErrorModel *app_app_error_model(const app_shown *shown);
 static inline const app_RenameFields *app_form_RenameNote(const app_window *window);
 static inline const app_ClipboardText *app_effect_Clipboard_Copy(const app_effect *effect);
 static inline const app_Percent *app_progress_Notes_Download(const app_running *running);  /* NULL for another effect */
@@ -2019,7 +2025,7 @@ static inline const char *app_SortOrder_help(app_SortOrder value);  /* and one p
   `app_shown_as_<Type>`, `app_params_<View>`, `app_model_<View>`, `app_model_as_<Type>`,
   `app_view_params_<View>`, `app_form_<Form>`, `app_effect_<Effect>`,
   `app_effect_subject`, `app_progress_<Effect>`, `app_progress_as_<Type>`,
-  `app_items_<list>` and `app_run_<Source>`, the request of a run.
+  `app_items_<list>`, `app_run_<Source>`, the request of a run, and `app_app_error_model`.
 - **The windows.** The `windows` of a shown event are every open window, in the order they
   opened, each an `app_window` with its id, its kind, its params, its stack of views, the error
   and the form of its top view, its actions and those withheld, its `revision`, its `front` and
@@ -2029,7 +2035,11 @@ static inline const char *app_SortOrder_help(app_SortOrder value);  /* and one p
   params of a window of a kind that has them, and `app_blocking(event, window)` the call the
   window waits for, or the app for 0. The event holds `app_actions`, the app's actions offered
   with no window, and `error`, the app's error that no window shows
-  ([ADR 0224](../../docs/adr/index.md#0224)).
+  ([ADR 0224](../../docs/adr/index.md#0224)), with `error_model`, its model, where the machine
+  names an `app_error_model`: `app_app_error_model(shown)` reads it as its struct, which the app
+  core's `appErrorModel` built for the event from the operation that failed and the error, and
+  `NULL` where there is no app's error, so a shell draws the app's error from the core's words
+  ([ADR 0270](../../docs/adr/0270-the-apps-error-has-a-model-the-app-core-builds.md)).
   A message of the user's names its window by its id, an `app_window_id`, 0 for the app: the
   core gives a window its id as it opens and never gives it again. A call in flight, a shell
   effect and a run say the window they are of, 0 for none. A machine that names no windows has

@@ -34,6 +34,9 @@
 //!   the runtime holds it, `FailedInto(view)`, the operations whose error
 //!   routes open a view, `ErrorOf(view)`, the error with one of them, and
 //!   `ErrorHeld(view)`, what the hooks of a view are handed of it
+//! - the app's error, which no window shows: `FailedInTheApp`, the operations
+//!   whose error can stay the app's, `AppError`, the error with one of them,
+//!   and `AppErrorModel`, the type of its model
 //! - `ActionOf(op)`, the actions that can reach an operation, each with its
 //!   payload, and `PayloadOf(action)`, the one payload type of an action
 //! - `Subject`, the machine's one type of what a call acts on
@@ -336,6 +339,51 @@ pub fn Compiled(comptime d: def.Machine) type {
             @setEvalBranchQuota(quota);
             break :blk check.errorsInto(&tables);
         };
+
+        /// The operations whose error can stay the app's (`check.failedInTheApp`), in their order:
+        /// reached in no window, with a route they take there, not quiet, that goes on in no
+        /// window. The app core's `appErrorModel` words each.
+        pub const FailedInTheApp = blk: {
+            @setEvalBranchQuota(quota);
+            const ops = check.failedInTheApp(&tables);
+            var names: [ops.len][]const u8 = undefined;
+            for (ops, &names) |o, *name| name.* = machine.operations[o].name;
+            const done = names;
+            break :blk EnumOf(&done);
+        };
+
+        /// `op` as one of the operations whose error can stay the app's, null for another.
+        pub fn failedInTheApp(op: Operation) ?FailedInTheApp {
+            @setEvalBranchQuota(quota);
+            switch (op) {
+                inline else => |o| {
+                    if (comptime !@hasField(FailedInTheApp, @tagName(o))) return null;
+                    return @field(FailedInTheApp, @tagName(o));
+                },
+            }
+        }
+
+        /// The app's error as the app core's `appErrorModel` is handed it: the operation whose
+        /// call failed, of those whose error can stay the app's (`FailedInTheApp`), and the
+        /// error's name, its cause and its data, as a view an error route opens holds them.
+        pub const AppError = struct {
+            op: FailedInTheApp,
+            name: Error,
+            cause: []const u8,
+            data: ?Failure = null,
+        };
+
+        /// `held`, the app's error the runtime holds, as `AppError`. The runtime holds no error of
+        /// an operation whose error can't stay the app's where an event carries it.
+        pub fn appError(held: ViewError) AppError {
+            const op = failedInTheApp(held.op) orelse
+                std.debug.panic("the app holds the error of {t}, whose error can't stay the app's", .{held.op});
+            return .{ .op = op, .name = held.name, .cause = held.cause, .data = held.data };
+        }
+
+        /// The type of the model of the app's error, which the app core's `appErrorModel` builds:
+        /// `void` where the machine names none.
+        pub const AppErrorModel = d.app_error_model orelse void;
 
         /// Can an effect end with the error `err`? Not with `Busy` or
         /// `Superseded`, which only the runtime raises, nor with one of the
@@ -886,7 +934,8 @@ pub fn Compiled(comptime d: def.Machine) type {
         /// params and the view model of a view, the items of its lists, the
         /// payload of an action, the request, the result and the progress
         /// data of an effect, the subject, the data of an error and of a notification, the
-        /// fields of a form, the request of a source and the settings. The C ABI and the header ask each
+        /// fields of a form, the request of a source, the settings and the model of the app's
+        /// error. The C ABI and the header ask each
         /// for a C layout (`cabi.requireLayouts`); the runtime and the
         /// simulator don't. The request of an operation stays in the core.
         ///
@@ -896,7 +945,7 @@ pub fn Compiled(comptime d: def.Machine) type {
         /// `views.Home.actions.pick.payload`, `global.actions.pick.payload`,
         /// `effects.Load.request`, `.result` and `.progress`, `subject`,
         /// `error_data.Failed`, `notifications.Saved`, `forms.Note`,
-        /// `sources.Tick.request` and `settings`. The errors of
+        /// `sources.Tick.request`, `settings` and `app_error_model`. The errors of
         /// `cabi.requireLayouts` start with it.
         pub const crossing: []const Crossing = crossings.list;
 
@@ -933,6 +982,7 @@ pub fn Compiled(comptime d: def.Machine) type {
             for (d.forms) |f| c = c.with(f.type, "forms." ++ @tagName(f.name));
             for (d.sources) |s| c = c.with(s.request, "sources." ++ @tagName(s.name) ++ ".request");
             c = c.with(d.settings, "settings");
+            c = c.with(d.app_error_model, "app_error_model");
             break :blk c;
         };
 

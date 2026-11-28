@@ -58,6 +58,10 @@ const Core = struct {
         return windows.copyOf(call.params.doc);
     }
 
+    pub fn appErrorModel(_: *const Core, _: Allocator, err: M.AppError) windows.AppErrorModel {
+        return windows.appErrorModel(err);
+    }
+
     pub fn step(c: *Core, _: Allocator, comptime op: M.Operation, call: Rt.StepCall(op), last: ?M.Last(op)) M.Next(op) {
         if (last) |l| switch (l) {
             inline else => |how| {
@@ -319,6 +323,29 @@ test "the C header reads every window of an event, and a message names its windo
     // The quit, sent with no window.
     _ = h.w_send_quit(core, 0, 0);
     try expectEqualStrings("finished", try log.next("finished"));
+}
+
+test "the C header reads the model of the app's error, which no window shows" {
+    const gpa = std.testing.allocator;
+    var log: Log = .{ .gpa = gpa, .io = std.testing.io };
+    defer log.deinit();
+    const core = h.w_create(null).?;
+    defer h.w_destroy(core);
+    _ = h.w_start(core, Log.onEvent, Log.onEffect, null, null, &log);
+    _ = try log.next("shown app+");
+    try expectEqual(null, h.w_app_error_model(log.current.?.*.shown));
+    // The start fails in no window, and its route stays there: the error is the app's.
+    const restore = try log.effect(0);
+    _ = h.w_fail(core, restore.request, restore.step, h.W_ERROR_Internal, "the shelf is gone");
+    try expectEqualStrings("shown", try log.next("shown"));
+    const event = log.current.?;
+    try expectEqual(@as(c_uint, h.W_ERROR_Internal), event.*.shown.*.@"error".*.error_id);
+    const model: *const h.w_AppErrorModel = h.w_app_error_model(event.*.shown);
+    try expectEqualStrings("Couldn't Restore the Documents", std.mem.span(model.title));
+    try expectEqualStrings("the shelf is gone", std.mem.span(model.message));
+    try expectEqual(null, h.w_app_error_model(null));
+    _ = h.w_send_quit(core, 0, 0);
+    _ = try log.next("finished");
 }
 
 /// The edits of the form of the window `id` in the event `next` returned last.

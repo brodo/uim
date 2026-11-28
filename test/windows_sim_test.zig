@@ -85,6 +85,10 @@ const Core = struct {
         return windows.copyOf(call.params.doc);
     }
 
+    pub fn appErrorModel(_: *const Core, _: Allocator, err: M.AppError) windows.AppErrorModel {
+        return windows.appErrorModel(err);
+    }
+
     pub fn step(c: *Core, _: Allocator, comptime op: M.Operation, call: Rt.StepCall(op), last: ?M.Last(op)) M.Next(op) {
         if (last) |l| switch (l) {
             inline else => |how| {

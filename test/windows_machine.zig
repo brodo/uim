@@ -5,7 +5,8 @@
 //! document's `rename` takes new params with `.reopen`, and its `copy` those
 //! of the document after it, which the call found, with `.reopenWith`; every
 //! window closes, a close while a save or a scan runs waiting for it. A document's
-//! view has a form, its note, so two windows show a form at once.
+//! view has a form, its note, so two windows show a form at once. A start that fails leaves its
+//! error to the app, which has a model.
 
 const uim = @import("uim");
 
@@ -18,6 +19,16 @@ pub const Shelf = struct { shelf: u8 };
 pub const DocState = struct { dirty: bool };
 /// The form of a document's view: a note on it.
 pub const Note = struct { text: ?[]const u8 = null };
+/// What a shell shows of the app's error, the start's that restores no document: a title and the
+/// cause under it.
+pub const AppErrorModel = struct { title: []const u8, message: []const u8 };
+
+/// The model of the app's error, as both app cores word it.
+pub fn appErrorModel(err: M.AppError) AppErrorModel {
+    return .{ .message = err.cause, .title = switch (err.op) {
+        .@"Op.Restore" => "Couldn't Restore the Documents",
+    } };
+}
 
 const holds = struct {
     pub fn clean(dirty: bool) bool {
@@ -83,6 +94,7 @@ pub const machine: uim.Machine = .{
     },
     .effects = &.{ .{ .name = .Read }, .{ .name = .Write } },
     .errors = &.{.{ .name = .any, .do = .stay }},
+    .app_error_model = AppErrorModel,
 };
 
 pub const M = uim.Compiled(machine);

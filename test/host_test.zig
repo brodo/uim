@@ -1922,11 +1922,12 @@ test "the event structs are laid out as C lays them out" {
     try expectEqual(2 * word, @offsetOf(abi.Shown, "app_actions"));
     try expectEqual(3 * word, @offsetOf(abi.Shown, "app_actions_len"));
     try expectEqual(4 * word, @offsetOf(abi.Shown, "error"));
-    try expectEqual(5 * word, @offsetOf(abi.Shown, "running"));
-    try expectEqual(6 * word, @offsetOf(abi.Shown, "running_len"));
-    try expectEqual(7 * word, @offsetOf(abi.Shown, "quit"));
-    try expectEqual(7 * word + 4, @offsetOf(abi.Shown, "withdrawn"));
-    try expectEqual(8 * word, @sizeOf(abi.Shown));
+    try expectEqual(5 * word, @offsetOf(abi.Shown, "error_model"));
+    try expectEqual(6 * word, @offsetOf(abi.Shown, "running"));
+    try expectEqual(7 * word, @offsetOf(abi.Shown, "running_len"));
+    try expectEqual(8 * word, @offsetOf(abi.Shown, "quit"));
+    try expectEqual(8 * word + 4, @offsetOf(abi.Shown, "withdrawn"));
+    try expectEqual(9 * word, @sizeOf(abi.Shown));
 
     try expectEqual(.{ 0, 8 }, .{ @offsetOf(abi.Window, "id"), @offsetOf(abi.Window, "kind") });
     const params = std.mem.alignForward(usize, 12, word);

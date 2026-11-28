@@ -45,6 +45,7 @@ pub const machine: uim.Machine = .{
     .tasks = &.{ … },
     .sources = &.{ … },
     .at_quit = .@"Op.SaveNotebooks", // the operation a quit runs first
+    .app_error_model = AppErrorModel, // what a shell shows of the app's error
 };
 
 /// The machine as the core runs it.
@@ -88,6 +89,11 @@ pub const M = uim.Compiled(machine);
 - `errors` (optional): The error routes every operation but the one a quit runs first falls back
   to last, after its own and those of the kind of the window its call is made in; a call made in
   no window falls back to them alone (section 5)
+- `app_error_model` (optional): The type of the model of the app's error, a struct: what a shell
+  shows of the error of a call made in no window that no window shows, which the app core's
+  `appErrorModel` builds from the operation that failed and the error. Without it a shell shows
+  the error's cause (section 3.5,
+  [ADR 0270](../../docs/adr/0270-the-apps-error-has-a-model-the-app-core-builds.md))
 - `at_quit` (optional): The operation a quit runs first, which saves or asks before the app ends:
   every quit makes a call of it, beside every call, and its `then` is `.quit`. Where it ends
   `Cancelled` the quit is withdrawn, and where it ends otherwise the quit waits for the calls
@@ -632,6 +638,18 @@ document and many at once
   An error of one routed to a target that opens a window or brings one forward is shown in that
   window, with `.openEach` in the last; routed to `.stay` or `.quit`, it is the app's error,
   which the event holds beside the app's actions until an accepted action of the app clears it.
+- **The app's error.** It keeps the operation whose call failed beside the error's name, its
+  cause and its data. `M.FailedInTheApp` names the operations whose error can stay the app's:
+  reached in no window, in any mode, with a route they take there, their own or the machine's,
+  that is not quiet and goes on in no window: to `.stay`, `.quit`, an operation, an `.openEach`,
+  which may open none, or a route with such a way. The start's error that opens a window is not
+  among them, nor is the operation a quit runs first, which takes no route. A machine that names
+  `app_error_model` has its app core's `appErrorModel(arena, err: M.AppError)` build the model,
+  asked once for each event that carries the error; `M.AppError` is the operation, of
+  `M.FailedInTheApp`, with the error's name, its cause and its data, as a view an error route
+  opens holds them. The hook switches over the operations without a default, so one whose error
+  newly can stay the app's doesn't compile until it is worded
+  ([ADR 0270](../../docs/adr/0270-the-apps-error-has-a-model-the-app-core-builds.md)).
   A source of a kind may start a task of the app; a source of the app starts no task of a kind.
   Every view
   accepts the app's actions beside its own; sent to a window, an app action whose name no action
@@ -668,8 +686,8 @@ document and many at once
   its id, kind, params, stack, error, form, actions, withheld, revision, whether it is `closing`
   and `front`, the count of the windows opened or brought to the front at its last time: a shell
   brings forward, in the order of their numbers, the windows whose number grew since it drew them.
-  It also holds the app's actions offered with no window, the app's error that no window shows,
-  every call in flight with its window, `quit` and `withdrawn` (section 10).
+  It also holds the app's actions offered with no window, the app's error that no window shows
+  with its model, every call in flight with its window, `quit` and `withdrawn` (section 10).
 
 ## 4. Routes
 
@@ -1671,6 +1689,9 @@ such as `views.Home.actions.open: reaches Item without its required params: id`:
   have the same name.
 - The state, a view's `params` or `view_model`, a payload, an operation's `params` or the
   fields of a form are not a struct.
+- `app_error_model` is not a struct, or is named where no operation's error can stay the app's
+  (section 3.5), so no model would be built: `app_error_model: no operation's error stays the
+  app's`.
 - A view's `requires.otherwise` isn't `.back`, `.home` or a view; it is `.back` or `.home` on a
   main view.
 - `valid_form` is used on a view without a form or on a global action, or a field of a form is
@@ -1868,7 +1889,8 @@ too, for a machine small enough to afford it: `comptime uim.stacks.problemAtComp
 machine needs, such as `step` for a machine with effects, `prepare` for one whose operations
 have a request type, `sources` for one with a source with a type of request, `whyNot` for
 one with a condition that names its reasons, `project` for one that declares projections,
-`given` for one with an action given something,
+`given` for one with an action given something, `appErrorModel` for one that names
+`app_error_model`,
 `windowState` for one with a kind of window with a state, `opens` for one with an
 `.openEach` and `reopens` for one with a `.reopenWith`. One without is
 a compile error that names the hook, such as
@@ -1881,7 +1903,7 @@ compile error that names the hook and what it must take, such as
 
 These are the events the runtime produces, in the reference runtime's names:
 
-- `Shown(windows, app_actions, error, running, quit, withdrawn)`:
+- `Shown(windows, app_actions, error, app_error_model, running, quit, withdrawn)`:
   A window opened, closed or came to the front, a view opened or closed, was shown again, or the
   data of an open view changed. `windows` has an entry for each open window, in the order they
   opened, none at all a normal state (section 3.5): its id, its kind, its params, its stack,
@@ -1897,7 +1919,9 @@ These are the events the runtime produces, in the reference runtime's names:
   the window's view stack changes. `app_actions` are the app's actions offered with no window,
   and `error` the app's error that no window shows: that of a call made in no window whose error
   route went on in no window, until an accepted action of the app clears it; a shell shows it
-  where it shows what belongs to no window. `running` lists every call in flight with its
+  where it shows what belongs to no window, drawn from `app_error_model`, its model, which the
+  app core built for the event where the machine names one (section 3.5), and from its cause
+  where it names none. `running` lists every call in flight with its
   window, none for one made in no window, its `mode`, `cancellable`, `cancelling`, its subject, the effect it waits for (none while it waits
   for a call of its subject, or for the turn of the effect of its step), the data of that
   effect's latest progress report, `asking`, the view it asks the person with while it asks
@@ -2108,6 +2132,11 @@ actions that can reach an operation: a view model switches over them without a d
 operation that newly opens a view doesn't compile until its words are written, and none is
 written for an operation that never opens it.
 
+**The app's error** (section 3.5), as `app_error_model` is handed it, `AppError`: the
+operation that failed, of `FailedInTheApp`, the operations whose error can stay the app's, with
+the error's name, its cause and its data. The hook switches over the operations without a
+default, as a view model does over `FailedInto(view)`.
+
 Calls and steps:
 - A call carries its id (`call.id`), under which each of its effects is resolved, the form its
   action submitted (`call.form`: the form of the view the action was sent in, for an action
@@ -2202,8 +2231,8 @@ Calls and steps:
   `on_external`, `on_source_ended`) or when
   the calls in flight change; so is the form of the top view, and so are the answers of the
   projections and what the actions are given.
-  The reading hooks, `state`, `prepare`, `view_model`, `validate`, `doing`, `why_not`, `slice`,
-  `subject`, `reopens`, `sources`, `project` and `given`, change nothing: the runtime calls them
+  The reading hooks, `state`, `prepare`, `view_model`, `app_error_model`, `validate`, `doing`,
+  `why_not`, `slice`, `subject`, `reopens`, `sources`, `project` and `given`, change nothing: the runtime calls them
   on a read-only app
   core, and what one
   allocates comes from the arena it is handed. What is worth keeping is kept by a hook that
@@ -2228,6 +2257,8 @@ The hooks:
 - `on_refused(form)`
 - `apply_error(op, call, error)`
 - `view_model(view, params, error, running)`: asked for each open view with each `Shown` event
+- `app_error_model(error)`: asked with each `Shown` event that carries the app's error, for a
+  machine that names `app_error_model`
 - `on_open(view, params, error)`
 - `on_close(view, params)`
 - `on_external(kind, data)`: a notification, with `notify` or from a run
@@ -2248,7 +2279,8 @@ value with a type is the C struct of its type: the params of a kind of window, t
 the view model of a view, the
 items of its lists, the payload of an action, the `request`, `result` and `progress` of an
 effect and the `subject` of its call, the data of an error that `error_data` declares, the data of a
-notification, the fields of a form and the request of a run of a source, and the C header has a
+notification, the fields of a form, the request of a run of a source and the model of the app's
+error, and the C header has a
 typed function for each. An
 enum crosses as the number of its case, and a tagged union as its tag and a pointer per case.
 [architecture.md](architecture.md), section 6.5, says how each type is laid out.

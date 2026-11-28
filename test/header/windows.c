@@ -31,6 +31,8 @@ static void on_event(void *ctx, const w_event *event) {
     }
     if (w_blocking(event, 0)) (void)w_blocking(event, 0)->doing[0];
     if (event->shown->error) (void)w_error_name(event->shown->error->error_id);
+    /* The app's error is drawn from its model, its title over its message. */
+    if (w_app_error_model(event->shown)) (void)w_app_error_model(event->shown)->title[0];
     if (w_find_window(event, 1)) (void)w_find_window(event, 1)->kind;
     w_release_event(event);
 }

@@ -4101,6 +4101,17 @@ pub fn Simulation(comptime M: type) type {
                 const app_offered = sim.rt.availableActions(null);
                 if (!std.mem.eql(M.Action, app_offered, shown.app_actions))
                     try problems.add("Shown.app_actions differs from availableActions(null)", .{});
+                // The app's error is of an operation whose error can stay the app's, and its model
+                // is built whenever the event carries it, and only then.
+                if (sim.rt.appError()) |e| if (M.failedInTheApp(e.op) == null)
+                    try problems.add("the app holds the error of {t}, whose error can't stay the app's", .{e.op});
+                if (comptime M.AppErrorModel != void) {
+                    if (shown.@"error" != null and shown.app_error_model == null)
+                        try problems.add("Shown.error is set, and Shown.app_error_model is null", .{});
+                    if (shown.@"error" == null and shown.app_error_model != null)
+                        try problems.add("Shown.app_error_model is set, and Shown.error is null", .{});
+                } else if (shown.app_error_model != null)
+                    try problems.add("Shown.app_error_model is set, and the machine names no app_error_model", .{});
                 if (shown.blocking(null)) |request| for (shown.app_actions) |action| {
                     if (appAction(action).?.do != .quit)
                         try problems.add("{t} is offered while the app waits for {t}", .{ action, request.op });

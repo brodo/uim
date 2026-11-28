@@ -62,7 +62,8 @@
 //!
 //! `reaching` finds, by following targets the same way, which actions can
 //! lead to each operation, and `errorsInto` which operations' error routes open
-//! each view, and whether another way opens it too. `appCore` says which hook an app core lacks for
+//! each view, and whether another way opens it too, and `failedInTheApp` which operations' error
+//! can stay the app's. `appCore` says which hook an app core lacks for
 //! a machine, such as `step` for a machine with effects, and which reading
 //! hook takes a pointer it can write through. `everySource` says what keeps
 //! `uim.host.every` from running a source.
@@ -98,6 +99,8 @@ pub fn appCore(comptime T: type, comptime M: type) ?[]const u8 {
         return name ++ " has no `step` hook for the machine's effects";
     if (!@hasDecl(T, "viewModel") and !allVoid(M.ViewModel))
         return name ++ " has no `viewModel` hook for the machine's view models";
+    if (!@hasDecl(T, "appErrorModel") and M.AppErrorModel != void)
+        return name ++ " has no `appErrorModel` hook for the machine's app_error_model";
     if (!@hasDecl(T, "validate") and @typeInfo(M.Fields).@"union".field_names.len != 0)
         return name ++ " has no `validate` hook for the machine's forms";
     if (!@hasDecl(T, "subject")) for (M.definition.operations) |o| {
@@ -138,7 +141,7 @@ pub fn appCore(comptime T: type, comptime M: type) ?[]const u8 {
 /// The hooks that only read the model. The runtime calls them on a
 /// `*const` app core, so they take `*const T` or `T` by value.
 const reading_hooks = [_][]const u8{
-    "state", "windowState", "opens",   "reopens", "prepare", "viewModel", "validate",
+    "state", "windowState", "opens",   "reopens", "prepare", "viewModel", "appErrorModel", "validate",
     "doing", "slice",       "subject", "sources", "whyNot",  "project",   "given",
 };
 
@@ -273,6 +276,7 @@ pub fn problem(comptime types: Types, comptime d: def.Machine, comptime tables: 
     if (c.quits()) |p| return p;
     if (c.reachability()) |p| return p;
     if (c.windows()) |p| return p;
+    if (c.appError()) |p| return p;
     if (c.detached()) |p| return p;
     return c.params();
 }
@@ -1459,6 +1463,18 @@ fn Checker(comptime compiled: Types) type {
             return null;
         }
 
+        // ---- 2b. the app's error ----
+
+        /// The model of the app's error is a struct, and of a machine where an operation's error
+        /// can stay the app's (`failedInTheApp`): elsewhere no model would be built.
+        fn appError(comptime c: Self) ?[]const u8 {
+            const T = c.d.app_error_model orelse return null;
+            if (@typeInfo(T) != .@"struct")
+                return say("app_error_model", "the model of the app's error is a struct, not {s}", .{@typeName(T)});
+            if (failedInTheApp(c.t).len == 0) return "app_error_model: no operation's error stays the app's";
+            return null;
+        }
+
         // ---- 3. detached operations ----
 
         fn closes(comptime target: m.Target) bool {
@@ -2410,6 +2426,44 @@ pub fn errorsInto(comptime t: *const m.Tables) []const ErrorsInto {
     };
     const done = out;
     return &done;
+}
+
+/// The indices of the operations of `t` whose error can stay the app's, each once, in their
+/// order: reached in no window (`places`), with a route they take there, their own or the
+/// machine's, in every mode, as an error `prepare` returns follows the route of a concurrent call
+/// too, that is not quiet and goes on in no window (`goesOnInNoWindow`). The one a quit runs first
+/// takes none. Their error is the one an event holds beside the app's actions.
+pub fn failedInTheApp(comptime t: *const m.Tables) []const m.Index {
+    @setEvalBranchQuota(100_000_000);
+    const reached = places(t);
+    var out: []const m.Index = &.{};
+    for (t.operations, 0..) |_, oi| {
+        if (!reached[t.views.len + t.routes.len + oi].none) continue;
+        for (0..t.error_count) |e| {
+            const taken = m.routeTaken(t, oi, null, e) orelse continue;
+            const route = m.routeOf(t, oi, null, taken);
+            if (route.quiet or !goesOnInNoWindow(t, route.target, &.{})) continue;
+            out = out ++ .{@as(m.Index, oi)};
+            break;
+        }
+    }
+    return out;
+}
+
+/// Can `target` of `t`, followed in no window, leave an error routed there to no window: a
+/// `.stay` or a `.quit`, an operation, whose call the app waits for or whose `then` goes on, an
+/// `.openEach`, which may open none, and a route with a way that can. A target that opens a
+/// window or brings one forward takes the error there. `seen` are the routes on the way.
+fn goesOnInNoWindow(comptime t: *const m.Tables, comptime target: m.Target, comptime seen: []const m.Index) bool {
+    return switch (target) {
+        .stay, .quit, .operation, .open_each => true,
+        .route => |r| for (seen) |s| {
+            if (s == r) break false;
+        } else for (t.routes[r].cases ++ .{t.routes[r].otherwise}) |to| {
+            if (goesOnInNoWindow(t, to, seen ++ .{r})) break true;
+        } else false,
+        else => false,
+    };
 }
 
 /// The views `target` of `t` shows before it reaches an operation: a view, the views of each case

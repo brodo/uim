@@ -258,6 +258,9 @@ pub const Shown = extern struct {
     /// The app's error that no window shows, or null: that of a call made
     /// in no window whose error route went on to no window.
     @"error": ?*const ErrorInfo,
+    /// The model of the app's error, the machine's `app_error_model`, which the app core built
+    /// for this event; null where there is no app's error, and for a machine that names none.
+    error_model: Shaped = null,
     /// The calls in flight, each with its window. The one of a window whose
     /// mode is blocking, if any, is the one the window waits for.
     running: [*]const Running,
@@ -549,6 +552,7 @@ pub fn writeEvent(
                 .app_actions = app_actions.ptr,
                 .app_actions_len = app_actions.len,
                 .@"error" = if (shown.@"error" != null) &b.error_info else null,
+                .error_model = if (shown.app_error_model) |model| try cabi.writeValue(a, model) else null,
                 .running = running.ptr,
                 .running_len = running.len,
                 .quit = shown.quit,

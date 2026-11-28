@@ -83,6 +83,11 @@ pub const Machine = struct {
     /// window its call is made in: the last fallback everywhere, and the one alone of a call
     /// made in no window. In a machine that names no windows, those of its one window.
     errors: []const ErrorRoute = &.{},
+    /// The type of the model of the app's error, a struct: what a shell shows of the error of a
+    /// call made in no window that no window shows, which the app core's `appErrorModel` builds
+    /// from the operation that failed and the error. Null: the app's error has no model, and a
+    /// shell shows its cause.
+    app_error_model: ?type = null,
     /// The operation a quit runs first, whose `then` is `.quit`: a call of it is made at every
     /// quit, beside every call, and saves or asks before the app ends. Ended `Cancelled`, the
     /// quit is withdrawn; ended otherwise, the quit waits for the calls that run. No action,

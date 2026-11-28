@@ -801,6 +801,10 @@ const Windowed = struct {
         return windows.copyOf(call.params.doc);
     }
 
+    pub fn appErrorModel(_: *const Windowed, _: Allocator, err: M.AppError) windows.AppErrorModel {
+        return windows.appErrorModel(err);
+    }
+
     /// A call asks for one effect, a write or a read, and is done when it ends.
     pub fn step(
         _: *Windowed,
