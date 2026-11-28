@@ -24,7 +24,8 @@
 //! - A condition holds or doesn't: every case of a route and its `otherwise`
 //!   are taken, and the `requires` of the top view fails.
 //! - An operation fails where it is reached, `prepare` refusing it, with each
-//!   of its error routes and each of the machine's, and so does a blocking or
+//!   of its error routes and each route of the window's kind and of the
+//!   machine's it leaves an error to, and so does a blocking or
 //!   detached one reached while the slot is taken (`Busy`). Otherwise a
 //!   concurrent one goes on with `then`; a detached one takes the slot and
 //!   goes on with `then`; a blocking one takes the slot, and the window waits.
@@ -223,7 +224,10 @@ pub fn Listing(comptime max_depth: usize, comptime sizes: Sizes) type {
         pub fn run(e: *Self) void {
             const t = e.t;
             e.note(t.start);
-            for (t.windows) |kind| e.note(kind.start);
+            for (t.windows) |kind| {
+                e.note(kind.start);
+                for (kind.errors) |route| e.note(route.target);
+            }
             for (t.errors) |route| e.note(route.target);
             for (t.global) |action| e.noteAction(action);
             for (t.app) |info| e.noteAction(info.def.*);
@@ -471,10 +475,24 @@ pub fn Listing(comptime max_depth: usize, comptime sizes: Sizes) type {
             e.go(at, if (call.then != none) e.thens[call.then] else op.then, none, call.op);
         }
 
-        /// The operation `op` fails at `at`: each of its error routes and of the machine's.
+        /// The operation `op` fails at `at`: each of its error routes, and each route of the kind
+        /// of the window and of the machine's it leaves an error to (`m.routeTaken`).
         fn failed(e: *Self, at: At, op: u16) void {
-            for (e.t.operations[op].errors) |route| e.go(at, route.target, none, op);
-            for (e.t.errors) |route| e.go(at, route.target, none, op);
+            const t = e.t;
+            for (t.operations[op].errors) |route| e.go(at, route.target, none, op);
+            // Each fallback once: a bit per place among the kind's routes and the machine's.
+            var gone: [2]u64 = @splat(0);
+            for (0..t.error_count) |err| {
+                const taken = m.routeTaken(t, op, at.kind, @intCast(err)) orelse continue;
+                if (taken.of == .operation) continue;
+                const list = &gone[@intFromBool(taken.of == .machine)];
+                if (taken.place < 64) {
+                    const bit = @as(u64, 1) << @intCast(taken.place);
+                    if (list.* & bit != 0) continue;
+                    list.* |= bit;
+                }
+                e.go(at, m.routeOf(t, op, at.kind, taken).target, none, op);
+            }
         }
 
         /// Was the route or operation `node` followed from the state at hand, at `at`, with

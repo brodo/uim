@@ -1637,13 +1637,16 @@ pub fn Compiled(comptime d: def.Machine) type {
             /// For each route, the ways some place takes (`waysOf`), as `waysOf` gives them: from
             /// an action of a view whose condition can hold there, through its `do`
             /// (`actionArrival`); and with the view any or none and no param fixed, from the
-            /// `then` of an action and of an operation, the error routes of an operation and of
-            /// the machine, and the start.
+            /// `then` of an action and of an operation, the error routes of an operation, of a
+            /// kind of window and of the machine, and the start.
             pub const ways_taken: [d.routes.len][]const bool = blk: {
                 @setEvalBranchQuota(quota);
                 var flags: [way_count]bool = @splat(false);
                 var general: []const m.Target = &.{tables.start};
-                for (tables.windows) |kind| general = general ++ .{kind.start};
+                for (tables.windows) |kind| {
+                    general = general ++ .{kind.start};
+                    for (kind.errors) |e| general = general ++ .{e.target};
+                }
                 for (tables.operations) |o| {
                     general = general ++ .{o.then};
                     for (o.errors) |e| general = general ++ .{e.target};
@@ -1874,6 +1877,7 @@ pub fn Compiled(comptime d: def.Machine) type {
                 if (indexOf(out, @tagName(e.name)) == null) out = out ++ .{@tagName(e.name)};
             }
             var lists: []const []const def.ErrorRoute = &.{d.errors};
+            for (d.windows) |k| lists = lists ++ .{k.errors};
             for (d.operations) |o| lists = lists ++ .{o.errors};
             for (lists) |list| for (list) |e| {
                 if (e.name != .any and indexOf(out, @tagName(e.name)) == null) out = out ++ .{@tagName(e.name)};
@@ -2099,8 +2103,12 @@ pub fn Compiled(comptime d: def.Machine) type {
             if (d.windows.len == 0) {
                 kinds[0] = .{ .name = "main", .start = target(d.start, "start") };
             } else for (&kinds, d.windows) |*out, k| {
-                const at = "windows." ++ @tagName(k.name) ++ ".start";
-                out.* = .{ .name = @tagName(k.name), .start = target(k.start, at) };
+                const at = "windows." ++ @tagName(k.name);
+                out.* = .{
+                    .name = @tagName(k.name),
+                    .start = target(k.start, at ++ ".start"),
+                    .errors = errorRoutes(k.errors, at),
+                };
             }
             const done_routes = routes;
             const done_operations = operations;
@@ -2114,6 +2122,7 @@ pub fn Compiled(comptime d: def.Machine) type {
                 .start = if (d.windows.len == 0) .{ .open = 0 } else target(d.start, "start"),
                 .windows = &done_kinds,
                 .errors = errorRoutes(d.errors, "errors"),
+                .error_count = error_names.len,
                 .views = &base_views,
                 .routes = &done_routes,
                 .operations = &done_operations,

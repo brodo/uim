@@ -85,7 +85,9 @@ pub const M = uim.Compiled(machine);
   (section 7.3)
 - `global` (optional): Actions offered by every view marked `.global = true`: the menu bar,
   toolbar and shortcuts
-- `errors` (optional): Default error routing for all operations, but the one a quit runs first
+- `errors` (optional): The error routes every operation but the one a quit runs first falls back
+  to last, after its own and those of the kind of the window its call is made in; a call made in
+  no window falls back to them alone (section 5)
 - `at_quit` (optional): The operation a quit runs first, which saves or asks before the app ends:
   every quit makes a call of it, beside every call, and its `then` is `.quit`. Where it ends
   `Cancelled` the quit is withdrawn, and where it ends otherwise the quit waits for the calls
@@ -526,7 +528,16 @@ document and many at once
 
 ```zig
 .windows = &.{
-    .{ .name = .Notebook, .params = NotebookRef, .state = NotebookState, .start = .to(.@"Op.OpenNotebook") },
+    .{
+        .name = .Notebook,
+        .params = NotebookRef,
+        .state = NotebookState,
+        .start = .to(.@"Op.OpenNotebook"),
+        .errors = &.{
+            .{ .name = .Cancelled, .do = .stay, .quiet = true },
+            .{ .name = .any, .do = .to(.ErrorDialog) },
+        },
+    },
     .{ .name = .Settings, .start = .to(.SettingsView) },
 },
 .app = &.{
@@ -541,11 +552,14 @@ document and many at once
   `params`, a struct (none for a kind with one window at most), the type of its live `state`
   (none for a kind with no state of its own) and its `start`, where a new window of it begins,
   with its params as its context and nothing else. Two windows of one kind never have equal
-  params: opening one that is open brings that one to the front. The runtime gives each window an
+  params: opening one that is open brings that one to the front. A kind may name its `errors`,
+  error routes as an operation's, which a call made in a window of it falls back to (section 5).
+  The runtime gives each window an
   id, which grows and is never given again; `M.Window` is the union of the kinds, each holding its
   params, and `M.WindowRef` a window with its id. A machine without `windows` has one kind,
   `main`, whose one window opens at the start at the machine's `start` and never closes: its
-  runtime, events and log are those of one window. Its sources and tasks are of the kind `main`.
+  runtime, events and log are those of one window. Its sources and tasks are of the kind `main`,
+  which has no error routes of its own: the machine's `errors` are its one window's.
 - **What a window has.** Its stack of views and its revision, its error, the form of its top
   view with the edits and refusals of each form, and its slot of blocking and detached calls. A
   blocking call keeps out the actions of its window and of no other. The calls of one subject
@@ -592,7 +606,8 @@ document and many at once
   offered whatever window is in front and with none, with an empty context and a condition that
   reads the live state of the app alone, and the app's tasks and sources. A call made in no window
   holds the app's slot, which keeps out the app's actions but the quit and no action of a window;
-  an error of one routed to a target that opens a window or brings one forward is shown in that
+  an error of one that its operation routes none of falls back to the machine's `errors` alone.
+  An error of one routed to a target that opens a window or brings one forward is shown in that
   window, with `.openEach` in the last; routed to `.stay` or `.quit`, it is the app's error,
   which the event holds beside the app's actions until an accepted action of the app clears it.
   A source of a kind may start a task of the app; a source of the app starts no task of a kind.
@@ -734,10 +749,19 @@ last step.
   the first target it finds, in this order:
   1. the operation's entry for that error name
   2. the operation's `.any` entry
-  3. the top-level `errors` entry for that error name
-  4. the top-level `.any` entry
+  3. the entry for that error name of the kind of the window the call was made in (section 3.5)
+  4. that kind's `.any` entry
+  5. the top-level `errors` entry for that error name
+  6. the top-level `.any` entry
 
-  An `.any` entry is for every error without an entry of its own, so no error is called `any`.
+  An `.any` entry is for every error without an entry of its own, so no error is called `any`. A
+  call made in no window has no kind: it falls back to the top-level `errors` alone. So an
+  operation an app action and a view both reach, such as one that opens a page in the browser,
+  shows its error where its call runs: in a window by that kind's routes, such as its error
+  dialog, and in no window by the machine's, such as the app's error
+  ([ADR 0268](../../docs/adr/0268-an-error-falls-back-to-the-routes-of-where-its-call-runs.md)).
+  A route of a kind or of the machine is a way on only from an operation that leaves an error to
+  it where it runs: none from one whose own `.any` takes every error.
 
   If none exists, the session fails with `Failed` and the reason `no_error_route`, because that's
   a bug in the machine. `Failed` has a reason and a cause; the other reasons are `internal`
@@ -1039,8 +1063,9 @@ An operation's `mode` says what the machine does while its call runs, whatever s
   so it stays available beside a detached operation.
 
 A detached operation's origin view may be gone when it ends, so it is restricted (section 9):
-its `then` can't lead to another blocking or detached operation, and its error routes,
-including the top-level `errors`, can't be `.back`, `.home` or `.replace(…)`.
+its `then` can't lead to another blocking or detached operation, and its error routes, with
+the routes of a kind and the top-level `errors` it leaves an error to where it is reached,
+can't be `.back`, `.home` or `.replace(…)`.
 
 ### 5.3 Error data
 
@@ -1629,8 +1654,11 @@ such as `views.Home.actions.open: reaches Item without its required params: id`:
 - `error_data` declares an error the runtime raises itself (section 5.3).
 - `core_errors` names an error the runtime raises itself, one twice, or one of `other_errors`
   (section 5.4).
-- A view, route or operation can't be reached from `start`, an app action or a task; no target
-  opens a kind of window.
+- A view, route or operation can't be reached from `start`, an app action or a task; a route of
+  a kind's `errors` or of the machine's is one no operation leaves an error to, where it is
+  reached (section 5), such as `windows.Panel.errors.any: no operation of a window of Panel
+  leaves an error to it` or `errors.any: no operation leaves an error to it`; no target opens a
+  kind of window.
 - Of the windows (section 3.5): a kind is named twice, or its params or state are not a struct;
   a task or a source names a kind the machine doesn't; a source of the app starts a task of a
   kind, or one of a kind a task of another; a machine that names no windows closes one; two
@@ -1643,14 +1671,19 @@ such as `views.Home.actions.open: reaches Item without its required params: id`:
   another kind than another of it; what runs in no
   window goes on to a view, `.back`, `.home`, `.replace`, `.reopen`, `.reopenWith` or `.close`, such as
   `app.actions.home: it goes on to the view Home where it runs in no window: from the start, an
-  app action or an app task`; a condition of an app action, task or source reads the view, a
+  app action or an app task`, a route of the machine's that an operation reached there leaves an
+  error to among them, named with the operation, such as `errors.any (from operations.Op.Page):
+  it goes on to the view ErrorDialog where it runs in no window: …`; a condition of an app
+  action, task or source reads the view, a
   param, the params, a projection or the window's state, or one of a route reached in no window
   the window's state; a variable `.window` is read in a kind whose state lacks it, or has two
   types in the kinds it is read in. A projection is read wherever its param is in the context, in
   a route reached in no window too, and one of a param only a window's params give is refused
   there as any read of that param is.
 - A detached operation's `then` leads to a blocking or detached operation, or one of its error
-  routes closes a view (section 5.2).
+  routes closes a view, or a route of a kind or of the machine it leaves an error to where it is
+  reached does (section 5.2), such as `windows.Doc.errors.Cancelled: the detached operation
+  Op.Sync leaves an error to it, so it can't close a view`.
 - An action, a case of a route or its `otherwise` has a constant that is null.
 - A view or operation can be reached without one of its required params. A param counts as
   supplied if the view the action is sent in requires it, if the action sets it in `params`,
@@ -1730,7 +1763,8 @@ every way what the tables don't say:
 - **Conditions.** A condition holds or doesn't: every case of a route and its `otherwise` are
   taken, and the `requires` of the top view fails.
 - **Operations.** An operation fails where it is reached, with each of its error routes and
-  each of the machine's, and so does a blocking or detached one reached while the slot is taken.
+  each route of the window's kind and of the machine's it leaves an error to (section 5), and so
+  does a blocking or detached one reached while the slot is taken.
   Otherwise a concurrent one goes on with its `then`, a detached one takes the slot and goes on
   with its `then`, and a blocking one takes the slot.
 - **The call in the slot ends,** from every stack reached while it holds the slot: a blocking

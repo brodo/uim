@@ -361,7 +361,12 @@ pub fn Simulation(comptime M: type) type {
             ended: M.Operation,
             /// The operation took its own error route of the error, null for its route of any error.
             op_error: struct { op: M.Operation, @"error": ?M.Error },
-            /// An operation took the machine's error route of the error, null for its route of any error.
+            /// A call made in a window of the kind took the kind's error route of the error, null
+            /// for its route of any error. The checks hold that some operation reached in a window
+            /// of the kind leaves an error to each.
+            kind_error: struct { kind: M.WindowKind, @"error": ?M.Error },
+            /// An operation took the machine's error route of the error, null for its route of any
+            /// error. The checks hold that some operation leaves an error to each, where it runs.
             machine_error: ?M.Error,
             /// The task was started.
             task: M.Task,
@@ -448,6 +453,10 @@ pub fn Simulation(comptime M: type) type {
                         try w.print(".{{ .op_error = .{{ .op = .{f}, .@\"error\" = .{f} }} }}", .{ id(x.op), id(e) })
                     else
                         try w.print(".{{ .op_error = .{{ .op = .{f}, .@\"error\" = null }} }}", .{id(x.op)}),
+                    .kind_error => |x| if (x.@"error") |e| try w.print(
+                        ".{{ .kind_error = .{{ .kind = .{f}, .@\"error\" = .{f} }} }}",
+                        .{ id(x.kind), id(e) },
+                    ) else try w.print(".{{ .kind_error = .{{ .kind = .{f}, .@\"error\" = null }} }}", .{id(x.kind)}),
                     .machine_error => |x| if (x) |e|
                         try w.print(".{{ .machine_error = .{f} }}", .{id(e)})
                     else
@@ -499,6 +508,7 @@ pub fn Simulation(comptime M: type) type {
             stale: usize,
             ended: usize,
             op_error: [tables.operations.len]usize,
+            kind_error: [kind_count]usize,
             machine_error: usize,
             task: usize,
             notification: usize,
@@ -551,6 +561,9 @@ pub fn Simulation(comptime M: type) type {
             var out: []const m.Target = flatten(tables.start);
             for (tables.windows) |k| out = out ++ flatten(k.start);
             for (tables.errors) |e| out = out ++ flatten(e.target);
+            for (tables.windows) |k| for (k.errors) |e| {
+                out = out ++ flatten(e.target);
+            };
             for (tables.views) |v| {
                 if (v.requires) |r| out = out ++ flatten(r);
                 for (v.actions) |action| out = out ++ actionTargets(action);
@@ -760,6 +773,12 @@ pub fn Simulation(comptime M: type) type {
             for (tables.operations, 0..) |op, i| out[i] = routedErrors(op.errors);
             break :blk out;
         };
+        /// The errors each kind of window routes.
+        const kind_routed: [kind_count][]const ?m.Index = blk: {
+            var out: [kind_count][]const ?m.Index = undefined;
+            for (tables.windows, 0..) |k, i| out[i] = routedErrors(k.errors);
+            break :blk out;
+        };
         const machine_routed = routedErrors(tables.errors);
 
         /// For each view, the places among the actions it accepts of those
@@ -806,6 +825,10 @@ pub fn Simulation(comptime M: type) type {
             at += tables.operations.len;
             for (op_routed, 0..) |routed, i| {
                 l.op_error[i] = at;
+                at += routed.len;
+            }
+            for (kind_routed, 0..) |routed, i| {
+                l.kind_error[i] = at;
                 at += routed.len;
             }
             l.machine_error = at;
@@ -866,7 +889,9 @@ pub fn Simulation(comptime M: type) type {
         /// takes (`case_places`, `otherwise_places`), each
         /// effect asked for and ended either way, each that doesn't end its
         /// call reported for after its call left its step, each operation ended and
-        /// each error route it can take, each of the machine's error routes,
+        /// each error route of its own it can take, each route of each kind of
+        /// window and each of the machine's, once each, which the checks hold
+        /// some operation leaves an error to,
         /// the tasks, the kinds of notification, a change from outside that
         /// notified nothing, each form valid, each source turned on and off,
         /// each of many runs on twice, each whose run ends by itself ended (`ends`), each task that runs once
@@ -905,6 +930,10 @@ pub fn Simulation(comptime M: type) type {
                 for (routed, 0..) |e, k|
                     out[layout.op_error[i] + k] = .{ .op_error = .{ .op = op, .@"error" = errorOf(e) } };
             }
+            for (kind_routed, 0..) |routed, i| for (routed, 0..) |e, k| {
+                const kind: M.WindowKind = @fromBackingInt(i);
+                out[layout.kind_error[i] + k] = .{ .kind_error = .{ .kind = kind, .@"error" = errorOf(e) } };
+            };
             for (machine_routed, 0..) |e, k| out[layout.machine_error + k] = .{ .machine_error = errorOf(e) };
             for (0..tables.tasks.len) |i| out[layout.task + i] = .{ .task = @fromBackingInt(i) };
             for (0..notification_count) |i| out[layout.notification + i] = .{ .notification = @fromBackingInt(i) };
@@ -1221,6 +1250,11 @@ pub fn Simulation(comptime M: type) type {
                     for (op_routed[o], 0..) |e, k| if (errorOf(e) == x.@"error") return layout.op_error[o] + k;
                     return null;
                 },
+                .kind_error => |x| {
+                    const i = @backingInt(x.kind);
+                    for (kind_routed[i], 0..) |e, k| if (errorOf(e) == x.@"error") return layout.kind_error[i] + k;
+                    return null;
+                },
                 .machine_error => |x| {
                     for (machine_routed, 0..) |e, k| if (errorOf(e) == x) return layout.machine_error + k;
                     return null;
@@ -1300,6 +1334,7 @@ pub fn Simulation(comptime M: type) type {
                 .case => |x| .{ .case = .{ .route = x.route, .case = x.case } },
                 .otherwise => |r| .{ .otherwise = r },
                 .op_error => |x| .{ .op_error = .{ .op = x.op, .@"error" = ownError(x.op, x.route) } },
+                .kind_error => |x| .{ .kind_error = .{ .kind = x.kind, .@"error" = kindError(x.kind, x.route) } },
                 .machine_error => |x| .{ .machine_error = machineError(x.route) },
                 .ended => |o| .{ .ended = o },
                 .source_on => |s| .{ .source_on = s },
@@ -1552,6 +1587,10 @@ pub fn Simulation(comptime M: type) type {
         fn ownError(op: M.Operation, route: m.Index) ?M.Error {
             if (comptime !has_operations) unreachable;
             return errorOf(tables.operations[@backingInt(op)].errors[route].@"error");
+        }
+
+        fn kindError(kind: M.WindowKind, route: m.Index) ?M.Error {
+            return errorOf(tables.windows[@backingInt(kind)].errors[route].@"error");
         }
 
         fn machineError(route: m.Index) ?M.Error {
@@ -2478,16 +2517,16 @@ pub fn Simulation(comptime M: type) type {
 
             /// In an exploration, is the effect `request` waits for one to
             /// fail: it never ended with an error, or never with one that an
-            /// error route of its operation or of the machine names, or never
-            /// with one that a route of any error takes?
+            /// error route its call takes where it was made names (`routeLists`),
+            /// or never with one that a route of any error takes?
             fn unfailed(sim: *const Simulator, request: *const Request) bool {
                 if (comptime !has_operations) return false;
                 if (!sim.exploring()) return false;
                 const effect = request.waitsFor().?;
                 if (!sim.wasReached(.{ .failed = effect })) return true;
-                const own = tables.operations[@backingInt(request.call.op)].errors;
+                const lists = routeLists(&request.call);
                 var any = false;
-                for ([_][]const m.ErrorRoute{ own, tables.errors }) |routes| for (routes) |route| {
+                for (lists) |routes| for (routes) |route| {
                     const index = route.@"error" orelse {
                         any = true;
                         continue;
@@ -2499,11 +2538,30 @@ pub fn Simulation(comptime M: type) type {
                 var others = false;
                 for (std.enums.values(M.Error)) |name| {
                     if (!reportable(name) or name == .Internal) continue;
-                    if (named(own, name) or named(tables.errors, name)) continue;
+                    if (named(lists[0], name) or named(lists[1], name) or named(lists[2], name)) continue;
                     if (sim.tried(effect, name)) return false;
                     others = true;
                 }
                 return others;
+            }
+
+            /// The error routes a call takes where it was made, in their order: its operation's
+            /// own, those of the kind of its window, none for no window, and the machine's; a
+            /// list after one with an `.any` is empty, and the call a quit runs first takes its
+            /// own alone (`m.routeTaken`).
+            fn routeLists(call: *const Rt.OpCall) [3][]const m.ErrorRoute {
+                const own = tables.operations[@backingInt(call.op)].errors;
+                var out: [3][]const m.ErrorRoute = .{ own, &.{}, &.{} };
+                if (M.at_quit) |q| if (q == call.op) return out;
+                if (hasAny(own)) return out;
+                if (call.window) |w| out[1] = tables.windows[@backingInt(w.kind())].errors;
+                if (!hasAny(out[1])) out[2] = tables.errors;
+                return out;
+            }
+
+            fn hasAny(routes: []const m.ErrorRoute) bool {
+                for (routes) |route| if (route.@"error" == null) return true;
+                return false;
             }
 
             fn named(routes: []const m.ErrorRoute, name: M.Error) bool {
@@ -2606,6 +2664,7 @@ pub fn Simulation(comptime M: type) type {
                 if (sim.session) |s| if (s.over) return;
                 switch (way) {
                     .op_error => |x| sim.endedWith(x.@"error"),
+                    .kind_error => |x| sim.endedWith(x.@"error"),
                     .machine_error => |x| sim.endedWith(x.@"error"),
                     else => {},
                 }
@@ -3245,10 +3304,9 @@ pub fn Simulation(comptime M: type) type {
 
             fn pickFail(sim: *Simulator, index: usize) Err!bool {
                 const a = sim.scratch.allocator();
-                const op = sim.held.items[index].request.call.op;
-                // The errors with a route of their own here, then one of the others.
+                // The errors with a route of their own where the call was made, then one of the others.
                 var names: std.ArrayList(M.Error) = .empty;
-                for ([_][]const m.ErrorRoute{ tables.operations[@backingInt(op)].errors, tables.errors }) |routes| {
+                for (routeLists(&sim.held.items[index].request.call)) |routes| {
                     for (routes) |route| {
                         const name: M.Error = @fromBackingInt(@intCast(route.@"error" orelse continue));
                         if (!reportable(name)) continue;

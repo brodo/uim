@@ -717,7 +717,11 @@ The machine's **points** are what a session counts and an exploration seeks
   has no such point, as no call leaves its step for a later one,
   [ADR 0204](../../docs/adr/index.md#0204)),
   a call of an operation
-  ended, an operation took one of its error routes or one of the machine's, a task was started,
+  ended, an operation took one of its error routes (`op_error`), a call took a route of the
+  kind of its window (`kind_error`, one per route of a kind) or one of the machine's
+  (`machine_error`, one per route), each a point once whatever operation leaves an error to it
+  ([ADR 0268](../../docs/adr/0268-an-error-falls-back-to-the-routes-of-where-its-call-runs.md)),
+  a task was started,
   a notification of a kind was sent, the world changed from outside and notified nothing
   (`changed`, one for the machine), a form was valid while its view was the top one: that is
   where an action that needs a valid form is available. A run of a source was turned on, one
@@ -761,7 +765,7 @@ The machine's **points** are what a session counts and an exploration seeks
   one what its tests reach, which a coverage test holds beside what an exploration reached.
 - **The ways of a route.** The library tries the ways of each route from each place it is
   reached from: an action of a view, through the routes and the `replace`s its `do` goes
-  through, an operation's `then`, its error routes, the machine's error routes, an action's
+  through, an operation's `then`, its error routes, those of the kinds and the machine's, an action's
   `then` and the start. The variables the conditions of its cases read are tried over every
   combination of their values, as an action's condition is: the view is that of the action
   where no `replace` popped it, and any otherwise, and the params the constants of the action

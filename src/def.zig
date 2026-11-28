@@ -78,7 +78,9 @@ pub const Machine = struct {
     /// starts. A host runs a source by a route of the project, the shell
     /// one without.
     sources: []const Source = &.{},
-    /// Error routes that apply to every operation, after its own.
+    /// Error routes that apply to every operation, after its own and those of the kind of the
+    /// window its call is made in: the last fallback everywhere, and the one alone of a call
+    /// made in no window. In a machine that names no windows, those of its one window.
     errors: []const ErrorRoute = &.{},
     /// The operation a quit runs first, whose `then` is `.quit`: a call of it is made at every
     /// quit, beside every call, and saves or asks before the app ends. Ended `Cancelled`, the
@@ -131,8 +133,9 @@ pub const Typed = struct {
 
 /// A kind of window: its name, the type of its params, which tell two
 /// windows of it apart (none for a kind with one window at most), the type
-/// of its live state (none for a kind with no state of its own), and the
-/// target a new window of it begins at, with its params as the context.
+/// of its live state (none for a kind with no state of its own), the
+/// target a new window of it begins at, with its params as the context, and
+/// the error routes of the calls made in its windows.
 pub const Window = struct {
     name: Name,
     /// The type of the params, a struct.
@@ -141,6 +144,9 @@ pub const Window = struct {
     /// app core's `windowState` gives and `Read.window` reads.
     state: ?type = null,
     start: Target,
+    /// The error routes of a call made in a window of it, as an operation's: taken for an error
+    /// the operation routes none of, before the machine's `errors`.
+    errors: []const ErrorRoute = &.{},
 };
 
 /// Where to go next: `.to(.Name)` for a view, a route or an operation,

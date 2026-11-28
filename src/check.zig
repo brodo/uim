@@ -33,7 +33,9 @@
 //!    goes on to `.quit`, has no error routes, takes no params, names no mode, and no
 //!    action, route, `then`, error route or task reaches it.
 //! 2. Every view, route and operation can be reached from `start`, an app
-//!    action or a task, and some target opens each kind of window. The
+//!    action or a task, some operation leaves an error to each fallback route,
+//!    a kind's or the machine's, where it is reached (`fallbacksOf`), and some
+//!    target opens each kind of window. The
 //!    windows fit: what runs in no window goes on to no view and closes or
 //!    reopens none, a `.reopen` follows an action or an operation, a
 //!    `.reopenWith` is the `then` of a blocking operation alone, and names
@@ -42,7 +44,8 @@
 //!    global action closes a window at most, and a condition reads of a
 //!    window what its place has (`places`, `windowReadsOf`).
 //! 3. A detached operation doesn't continue with a blocking or detached one,
-//!    and its error routes don't close a view.
+//!    and its error routes, and the fallbacks it takes where it is reached,
+//!    don't close a view.
 //! 4. Every required param is supplied on every way to a view or operation:
 //!    by the sender, or by a constant of a case or the `otherwise` of a route
 //!    on the way.
@@ -156,7 +159,10 @@ pub fn reopenWithKinds(comptime t: *const m.Tables) []const ?m.Index {
 fn allTargetsOf(comptime t: *const m.Tables) []const m.Target {
     @setEvalBranchQuota(100_000_000);
     var out: []const m.Target = &.{t.start};
-    for (t.windows) |k| out = out ++ .{k.start};
+    for (t.windows) |k| {
+        out = out ++ .{k.start};
+        for (k.errors) |e| out = out ++ .{e.target};
+    }
     var actions: []const m.Action = t.global;
     for (t.app) |info| actions = actions ++ .{info.def.*};
     for (t.views) |v| {
@@ -1042,6 +1048,10 @@ fn Checker(comptime compiled: Types) type {
                     out = out ++ .{Defined{ .at = at ++ ".errors." ++ @tagName(e.name), .target = e.do }};
                 }
             }
+            for (d.windows) |k| for (k.errors) |e| {
+                const at = "windows." ++ @tagName(k.name) ++ ".errors." ++ @tagName(e.name);
+                out = out ++ .{Defined{ .at = at, .target = e.do }};
+            };
             for (d.errors) |e| out = out ++ .{Defined{ .at = "errors." ++ @tagName(e.name), .target = e.do }};
             var i = 0;
             while (i < out.len) : (i += 1) if (out[i].target.at) |inner| {
@@ -1056,6 +1066,7 @@ fn Checker(comptime compiled: Types) type {
             const reached = places(c.t);
             for (reached, 0..) |p, n| if (p.kinds == 0 and !p.none)
                 return say(c.nodeName(n), "can't be reached from \"start\", an app action or a task", .{});
+            if (c.unusedFallback(reached)) |p| return p;
             var opened: [c.t.windows.len]bool = @splat(false);
             for (c.allTargets()) |x| if (kindOpened(x.target)) |k| {
                 opened[k] = true;
@@ -1063,6 +1074,41 @@ fn Checker(comptime compiled: Types) type {
             for (opened, c.t.windows) |yes, k| if (!yes)
                 return say("windows." ++ k.name, "no target opens a window of the kind", .{});
             return null;
+        }
+
+        /// A fallback route is a way on only from an operation that leaves an error to it, in a
+        /// place it is reached in (`fallbacksOf`): one of a kind from an operation reached in a
+        /// window of the kind, one of the machine's from one reached anywhere. One that none
+        /// leaves an error to is reached by nothing, as a view is that nothing reaches.
+        fn unusedFallback(comptime c: Self, comptime reached: []const Places) ?[]const u8 {
+            const t = c.t;
+            const before = t.views.len + t.routes.len;
+            for (c.d.windows, 0..) |k, ki| for (k.errors, 0..) |e, i| {
+                const used = for (0..t.operations.len) |oi| {
+                    if (reached[before + oi].has(ki) and takes(fallbacksOf(t, oi, ki), .kind, i)) break true;
+                } else false;
+                if (!used) return say(
+                    "windows." ++ @tagName(k.name) ++ ".errors." ++ @tagName(e.name),
+                    "no operation of a window of {s} leaves an error to it",
+                    .{@tagName(k.name)},
+                );
+            };
+            for (c.d.errors, 0..) |e, i| {
+                const used = for (0..t.operations.len) |oi| {
+                    const in = for (reached[before + oi].each()) |kind| {
+                        if (takes(fallbacksOf(t, oi, kind), .machine, i)) break true;
+                    } else false;
+                    if (in) break true;
+                } else false;
+                if (!used) return say("errors." ++ @tagName(e.name), "no operation leaves an error to it", .{});
+            }
+            return null;
+        }
+
+        /// Is the route at `place` of the list `of` among `taken`?
+        fn takes(comptime taken: []const m.RouteTaken, comptime of: m.RouteOf, comptime place: usize) bool {
+            for (taken) |x| if (x.of == of and x.place == place) return true;
+            return false;
         }
 
         // ---- 2a. the windows ----
@@ -1088,7 +1134,7 @@ fn Checker(comptime compiled: Types) type {
                 out = out ++ found("routes." ++ r.name, to);
             };
             for (d.operations, t.operations) |o, op| out = out ++ operationTargets(o, op);
-            for (d.errors, t.errors) |e, route| out = out ++ found("errors." ++ @tagName(e.name), route.target);
+            out = out ++ c.fallbackTargets();
             var i = 0;
             while (i < out.len) : (i += 1) switch (out[i].target) {
                 .replace => |inner| out = out ++ .{Found{ .at = out[i].at, .target = inner.* }},
@@ -1100,6 +1146,17 @@ fn Checker(comptime compiled: Types) type {
 
         fn found(comptime at: []const u8, comptime target: m.Target) []const Found {
             return &.{.{ .at = at, .target = target }};
+        }
+
+        /// Every fallback route, each kind's and the machine's, with where it stands.
+        fn fallbackTargets(comptime c: Self) []const Found {
+            var out: []const Found = &.{};
+            // A machine that names no windows has the kind `main`, with no routes of its own.
+            for (c.d.windows, 0..) |k, ki| for (k.errors, c.t.windows[ki].errors) |e, route| {
+                out = out ++ found("windows." ++ @tagName(k.name) ++ ".errors." ++ @tagName(e.name), route.target);
+            };
+            for (c.d.errors, c.t.errors) |e, route| out = out ++ found("errors." ++ @tagName(e.name), route.target);
+            return out;
         }
 
         /// The `then` of the operation `op` and its own error routes, each with where it stands.
@@ -1174,9 +1231,11 @@ fn Checker(comptime compiled: Types) type {
             };
             for (d.operations, t.operations, 0..) |o, op, oi| if (reached[t.views.len + t.routes.len + oi].none) {
                 none = none ++ operationTargets(o, op);
-                if (!isAtQuit(t, oi)) for (d.errors, t.errors) |e, route| {
-                    none = none ++ found("errors." ++ @tagName(e.name), route.target);
-                };
+                // Of the machine's routes, those it leaves an error to.
+                for (fallbacksOf(t, oi, null)) |f| none = none ++ found(
+                    c.fallbackName(null, f) ++ " (from operations." ++ op.name ++ ")",
+                    t.errors[f.place].target,
+                );
             };
             for (none) |x| {
                 const needs: ?[]const u8 = switch (x.target) {
@@ -1233,7 +1292,7 @@ fn Checker(comptime compiled: Types) type {
                     others = others ++ found("operations." ++ op.name ++ ".errors." ++ @tagName(e.name), route.target);
                 }
             }
-            for (d.errors, t.errors) |e, route| others = others ++ found("errors." ++ @tagName(e.name), route.target);
+            others = others ++ c.fallbackTargets();
             // What a `.replace` and an `.openAt` go on to is no `then`.
             for (thens) |x| switch (x.target) {
                 .replace => |inner| others = others ++ found(x.at, inner.*),
@@ -1333,7 +1392,8 @@ fn Checker(comptime compiled: Types) type {
         /// may be gone when it ends.
         fn detached(comptime c: Self) ?[]const u8 {
             var any = false;
-            for (c.d.operations, c.t.operations) |o, op| {
+            const reached = places(c.t);
+            for (c.d.operations, c.t.operations, 0..) |o, op, oi| {
                 if (op.mode != .detached) continue;
                 any = true;
                 if (startsExclusive(c.t, op.then, null)) return say("operations." ++ op.name, exclusive, .{});
@@ -1342,13 +1402,17 @@ fn Checker(comptime compiled: Types) type {
                     "the error route of a detached operation can't close a view",
                     .{},
                 );
+                // The fallback routes it takes where it is reached.
+                const at = reached[c.t.views.len + c.t.routes.len + oi];
+                for (at.each()) |kind| for (fallbacksOf(c.t, oi, kind)) |f| {
+                    if (closes(m.routeOf(c.t, oi, kind, f).target)) return say(
+                        c.fallbackName(kind, f),
+                        "the detached operation {s} leaves an error to it, so it can't close a view",
+                        .{op.name},
+                    );
+                };
             }
             if (!any) return null;
-            for (c.d.errors, c.t.errors) |e, route| if (closes(route.target)) return say(
-                "errors." ++ @tagName(e.name),
-                "detached operations use this route, so it can't close a view",
-                .{},
-            );
             for (c.d.global, c.t.global) |a, action| {
                 if (c.detachedThen("global.actions." ++ @tagName(a.name), action)) |p| return p;
             }
@@ -1359,6 +1423,16 @@ fn Checker(comptime compiled: Types) type {
                 if (c.detachedThen("views." ++ view.name ++ ".actions." ++ @tagName(a.name), action)) |p| return p;
             };
             return null;
+        }
+
+        /// Where the fallback route `f` of a call in a window of `kind`, or in none, stands.
+        fn fallbackName(comptime c: Self, comptime kind: ?usize, comptime f: m.RouteTaken) []const u8 {
+            return switch (f.of) {
+                .kind => "windows." ++ @tagName(c.d.windows[kind.?].name) ++ ".errors." ++
+                    @tagName(c.d.windows[kind.?].errors[f.place].name),
+                .machine => "errors." ++ @tagName(c.d.errors[f.place].name),
+                .operation => unreachable, // not a fallback
+            };
         }
 
         fn detachedThen(comptime c: Self, comptime at: []const u8, comptime a: m.Action) ?[]const u8 {
@@ -1520,7 +1594,8 @@ fn Checker(comptime compiled: Types) type {
                     todo = todo ++ .{Way{ .target = t.otherwise, .given = given | constantNames(r.otherwise_params) }};
                     continue;
                 }
-                for (successorsOf(c.t, n)) |to| todo = todo ++ .{Way{ .target = to, .given = given }};
+                // An operation's fallback routes, those it takes in a place it is reached in.
+                for (successorsOf(c.t, n, places(c.t)[n])) |to| todo = todo ++ .{Way{ .target = to, .given = given }};
             }
             return null;
         }
@@ -1772,7 +1847,46 @@ pub const Places = struct {
     pub fn has(p: Places, kind: usize) bool {
         return p.kinds >> @intCast(kind) & 1 != 0;
     }
+
+    /// The one place of a window of `kind`, or no window for null.
+    pub fn of(kind: ?usize) Places {
+        return if (kind) |k| .{ .kinds = @as(u64, 1) << @intCast(k) } else .{ .none = true };
+    }
+
+    /// Each place of `p`, a kind or null for no window, no window first.
+    pub fn each(comptime p: Places) []const ?usize {
+        var out: []const ?usize = if (p.none) &.{null} else &.{};
+        for (0..max_kinds) |k| if (p.has(k)) {
+            out = out ++ .{@as(?usize, k)};
+        };
+        return out;
+    }
 };
+
+/// The fallback routes a call of the operation `op` of `t` takes in a window of the kind `kind`,
+/// or in no window for null: the routes of the kind and of the machine that an error of the
+/// machine, a closed set, reaches past the operation's own (`m.routeTaken`), each once, the
+/// kind's first and each list in its order. None for an operation that routes every error itself,
+/// and none for the one a quit runs first.
+pub fn fallbacksOf(comptime t: *const m.Tables, comptime op: usize, comptime kind: ?usize) []const m.RouteTaken {
+    @setEvalBranchQuota(100_000_000);
+    const of_kind_len = if (kind) |k| t.windows[k].errors.len else 0;
+    var of_kind: [of_kind_len]bool = @splat(false);
+    var of_machine: [t.errors.len]bool = @splat(false);
+    for (0..t.error_count) |e| if (m.routeTaken(t, op, kind, e)) |taken| switch (taken.of) {
+        .operation => {},
+        .kind => of_kind[taken.place] = true,
+        .machine => of_machine[taken.place] = true,
+    };
+    var out: []const m.RouteTaken = &.{};
+    for (of_kind, 0..) |yes, i| if (yes) {
+        out = out ++ .{m.RouteTaken{ .of = .kind, .place = i }};
+    };
+    for (of_machine, 0..) |yes, i| if (yes) {
+        out = out ++ .{m.RouteTaken{ .of = .machine, .place = i }};
+    };
+    return out;
+}
 
 /// The most kinds of windows a machine names.
 pub const max_kinds = 64;
@@ -1785,12 +1899,13 @@ pub fn inherits(comptime view: m.View, comptime g: m.Action) bool {
     return true;
 }
 
-/// Where the node `n` of `t` leads to, in the place it is reached in: a
+/// Where the node `n` of `t` leads to, in the places `at` it is reached in: a
 /// view's own actions and the global ones it takes, with their `then`, and
 /// its `requires`; a route's cases and its `otherwise`; an operation's
-/// `then`, its error routes and the machine's. The app's actions a view
-/// takes act in no window: they are not among them.
-pub fn successorsOf(comptime t: *const m.Tables, comptime n: usize) []const m.Target {
+/// `then`, its error routes and the fallback routes it takes in each place
+/// (`fallbacksOf`). The app's actions a view takes act in no window: they are
+/// not among them.
+pub fn successorsOf(comptime t: *const m.Tables, comptime n: usize, comptime at: Places) []const m.Target {
     const views = t.views.len;
     const routes = t.routes.len;
     var out: []const m.Target = &.{};
@@ -1809,20 +1924,15 @@ pub fn successorsOf(comptime t: *const m.Tables, comptime n: usize) []const m.Ta
         const r = t.routes[n - views];
         out = out ++ r.cases ++ .{r.otherwise};
     } else {
-        const op = t.operations[n - views - routes];
+        const oi = n - views - routes;
+        const op = t.operations[oi];
         out = out ++ .{op.then};
         for (op.errors) |e| out = out ++ .{e.target};
-        if (!isAtQuit(t, n - views - routes)) for (t.errors) |e| {
-            out = out ++ .{e.target};
+        for (at.each()) |kind| for (fallbacksOf(t, oi, kind)) |f| {
+            out = out ++ .{m.routeOf(t, oi, kind, f).target};
         };
     }
     return out;
-}
-
-/// Is the operation `op` of `t` the one a quit runs first? The machine's error routes are not
-/// its: however its call ends, the quit goes on or is withdrawn.
-pub fn isAtQuit(comptime t: *const m.Tables, comptime op: usize) bool {
-    return if (t.at_quit) |q| q == op else false;
 }
 
 /// The places each node of `t` is reached in, the views first, then the
@@ -1830,7 +1940,8 @@ pub fn isAtQuit(comptime t: *const m.Tables, comptime op: usize) bool {
 /// `start`, the app's actions and the app's tasks in no window, from each
 /// kind's `start` and the target of an `.openAt` in the window they open,
 /// and from a task of a kind in a window of it. What a node leads to is
-/// reached where the node is.
+/// reached where the node is: of an operation's fallback routes, those it
+/// takes there.
 pub fn places(comptime t: *const m.Tables) []const Places {
     @setEvalBranchQuota(100_000_000);
     const Hop = struct { target: m.Target, kind: ?usize };
@@ -1878,7 +1989,7 @@ pub fn places(comptime t: *const m.Tables) []const Places {
                     if (p.none) continue;
                     p.none = true;
                 }
-                for (successorsOf(t, n)) |to| todo = todo ++ .{Hop{ .target = to, .kind = hop.kind }};
+                for (successorsOf(t, n, .of(hop.kind))) |to| todo = todo ++ .{Hop{ .target = to, .kind = hop.kind }};
                 // A call asks in its window: in no window, its question fails it.
                 if (hop.target == .operation) if (hop.kind) |k| for (t.operations[hop.target.operation].asks) |v| {
                     todo = todo ++ .{Hop{ .target = .{ .view = v }, .kind = k }};
@@ -2048,7 +2159,9 @@ pub const Reach = struct {
 /// action behind them: from an action's `do`, with its `then` in place of
 /// the `then` of the first operation on the way; through every case of a
 /// route; from an operation to its `then` and its error routes, its own and
-/// the machine's; through the target of an `.openAt`; up to a view or a
+/// the fallbacks it takes where it runs (`fallbacksOf`): an app action in no
+/// window, another in each kind its view is shown in; through the target of
+/// an `.openAt`, in the window it opens; up to a view or a
 /// window opened. A kind's `start` begins with no action, as the machine's
 /// does, and a task runs its operation and goes no further.
 pub fn reaching(comptime t: *const m.Tables) []const Reach {
@@ -2062,17 +2175,26 @@ pub fn reaching(comptime t: *const m.Tables) []const Reach {
     };
     var by: [ops][actions]bool = @splat(@splat(false));
     var without: [ops]bool = @splat(false);
-    var sent: []const m.Accepted = t.app;
-    for (t.views) |v| sent = sent ++ v.accepts;
-    for (sent) |info| {
-        const reached = operationsReached(t, info.def.do, info.def.then);
-        for (reached, 0..) |yes, op| if (yes) {
-            by[op][info.def.action] = true;
-        };
+    // An action with where it is sent: an app action in no window, another in each kind its
+    // view is shown in.
+    const Sent = struct { info: m.Accepted, at: Places };
+    var sent: []const Sent = &.{};
+    for (t.app) |info| sent = sent ++ .{Sent{ .info = info, .at = .of(null) }};
+    for (t.views) |v| {
+        var shown: Places = .{};
+        for (v.kinds) |k| shown.kinds |= @as(u64, 1) << @intCast(k);
+        for (v.accepts) |info| sent = sent ++ .{Sent{ .info = info, .at = if (info.app) .of(null) else shown }};
     }
-    var starts: []const m.Target = &.{t.start};
-    for (t.windows) |k| starts = starts ++ .{k.start};
-    for (starts) |start| for (operationsReached(t, start, null), 0..) |yes, op| if (yes) {
+    for (sent) |s| for (s.at.each()) |kind| {
+        const reached = operationsReached(t, s.info.def.do, s.info.def.then, kind);
+        for (reached, 0..) |yes, op| if (yes) {
+            by[op][s.info.def.action] = true;
+        };
+    };
+    const Start = struct { target: m.Target, kind: ?usize };
+    var starts: []const Start = &.{.{ .target = t.start, .kind = null }};
+    for (t.windows, 0..) |k, ki| starts = starts ++ .{Start{ .target = k.start, .kind = ki }};
+    for (starts) |start| for (operationsReached(t, start.target, null, start.kind), 0..) |yes, op| if (yes) {
         without[op] = true;
     };
     for (t.tasks) |task| without[task.operation] = true;
@@ -2090,46 +2212,52 @@ pub fn reaching(comptime t: *const m.Tables) []const Reach {
     return &done;
 }
 
-/// The operations resolving `first` can run, with `then` in place of the
-/// `then` of the first one.
+/// The operations resolving `first` in a window of `kind`, or in no window for null, can run,
+/// with `then` in place of the `then` of the first one.
 fn operationsReached(
     comptime t: *const m.Tables,
     comptime first: m.Target,
     comptime then: ?m.Target,
+    comptime kind: ?usize,
 ) [t.operations.len]bool {
     const views = t.views.len;
     const routes = t.routes.len;
-    const Step = struct { target: m.Target, then: ?m.Target };
+    const Step = struct { target: m.Target, then: ?m.Target, kind: ?usize };
     var out: [t.operations.len]bool = @splat(false);
-    // A node is seen once with the action's `then` still to replace one, and once without.
-    var seen: [2][views + routes + t.operations.len]bool = @splat(@splat(false));
-    var todo: []const Step = &.{.{ .target = first, .then = then }};
+    // A node is seen once per place with the action's `then` still to replace one, and once
+    // without; the last place is no window.
+    var seen: [2][t.windows.len + 1][views + routes + t.operations.len]bool = @splat(@splat(@splat(false)));
+    var todo: []const Step = &.{.{ .target = first, .then = then, .kind = kind }};
     while (todo.len != 0) {
         const step = todo[todo.len - 1];
         todo = todo[0 .. todo.len - 1];
-        // The target of an `.openAt` goes on with the action; a kind's `start` begins without it.
+        // The target of an `.openAt` goes on with the action, in the window it opens; a kind's
+        // `start` begins without it.
         if (step.target == .open_at) {
-            todo = todo ++ .{Step{ .target = step.target.open_at.target.*, .then = step.then }};
+            const o = step.target.open_at;
+            todo = todo ++ .{Step{ .target = o.target.*, .then = step.then, .kind = o.kind }};
             continue;
         }
         const n = nodeOf(t, step.target) orelse continue;
         const replacing = @intFromBool(step.then != null);
-        if (seen[replacing][n]) continue;
-        seen[replacing][n] = true;
+        const place = step.kind orelse t.windows.len;
+        if (seen[replacing][place][n]) continue;
+        seen[replacing][place][n] = true;
         if (n < views) continue;
         if (n < views + routes) {
             const r = t.routes[n - views];
-            for (r.cases) |case| todo = todo ++ .{Step{ .target = case, .then = step.then }};
-            todo = todo ++ .{Step{ .target = r.otherwise, .then = step.then }};
+            for (r.cases) |case| todo = todo ++ .{Step{ .target = case, .then = step.then, .kind = step.kind }};
+            todo = todo ++ .{Step{ .target = r.otherwise, .then = step.then, .kind = step.kind }};
             continue;
         }
-        const op = t.operations[n - views - routes];
-        out[n - views - routes] = true;
-        todo = todo ++ .{Step{ .target = step.then orelse op.then, .then = null }};
-        for (op.errors) |e| todo = todo ++ .{Step{ .target = e.target, .then = null }};
-        if (!isAtQuit(t, n - views - routes)) for (t.errors) |e| {
-            todo = todo ++ .{Step{ .target = e.target, .then = null }};
-        };
+        const oi = n - views - routes;
+        const op = t.operations[oi];
+        out[oi] = true;
+        todo = todo ++ .{Step{ .target = step.then orelse op.then, .then = null, .kind = step.kind }};
+        for (op.errors) |e| todo = todo ++ .{Step{ .target = e.target, .then = null, .kind = step.kind }};
+        for (fallbacksOf(t, oi, step.kind)) |f| {
+            todo = todo ++ .{Step{ .target = m.routeOf(t, oi, step.kind, f).target, .then = null, .kind = step.kind }};
+        }
     }
     return out;
 }

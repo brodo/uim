@@ -83,7 +83,7 @@ const t = M.machine;
 const error_count = @typeInfo(M.Error).@"enum".field_names.len;
 
 /// The error routes `op` takes, each once: its own, then the machine's, where some error of the
-/// machine reaches them (the fallbacks of uim/test/fallbacks_spike_test.zig, in no window).
+/// machine reaches them (as `uim.check.fallbacksOf` reads them, in no window).
 fn takenRoutes(comptime op: usize) []const m.ErrorRoute {
     comptime {
         const lists = [2][]const m.ErrorRoute{ t.operations[op].errors, t.errors };

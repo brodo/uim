@@ -22,8 +22,12 @@ pub const Tables = struct {
     start: Target,
     /// The kinds of windows, in the order of the `WindowKind` enum.
     windows: []const WindowKind,
-    /// Error routes that apply to every operation, after its own.
+    /// Error routes that apply to every operation, after its own and those of the kind of the
+    /// window its call is made in: the last fallback, and the one of a call made in no window.
     errors: []const ErrorRoute,
+    /// How many errors the machine has, the values of its `Error` enum: the closed set of the
+    /// errors a call may end with.
+    error_count: Index,
     views: []const View,
     routes: []const Route,
     operations: []const Operation,
@@ -49,7 +53,45 @@ pub const WindowKind = struct {
     name: []const u8,
     /// Where a new window of it begins, with its params as the context.
     start: Target,
+    /// The error routes of a call made in a window of it, after the operation's own and before
+    /// the machine's.
+    errors: []const ErrorRoute = &.{},
 };
+
+/// Where an error route a call takes stands: among its operation's own, those of the kind of the
+/// window the call was made in, or the machine's.
+pub const RouteOf = enum { operation, kind, machine };
+
+/// An error route a call takes: where it stands, and its place there.
+pub const RouteTaken = struct { of: RouteOf, place: Index };
+
+/// The error route a call of the operation `op` of `t`, made in a window of the kind `kind` or in
+/// no window for null, takes for the error `e`, a value of the `Error` enum: of the operation's own
+/// routes the one that names it, else its `.any`; then so of the kind's; then of the machine's.
+/// Null where none does. The operation a quit runs first takes its own alone.
+pub fn routeTaken(t: *const Tables, op: usize, kind: ?usize, e: Index) ?RouteTaken {
+    if (routeIn(t.operations[op].errors, e)) |p| return .{ .of = .operation, .place = p };
+    if (t.at_quit) |q| if (q == op) return null;
+    if (kind) |k| if (routeIn(t.windows[k].errors, e)) |p| return .{ .of = .kind, .place = p };
+    if (routeIn(t.errors, e)) |p| return .{ .of = .machine, .place = p };
+    return null;
+}
+
+/// The route `taken` names, of a call of `op` made in a window of `kind`, or in none for null.
+pub fn routeOf(t: *const Tables, op: usize, kind: ?usize, taken: RouteTaken) ErrorRoute {
+    return switch (taken.of) {
+        .operation => t.operations[op].errors[taken.place],
+        .kind => t.windows[kind.?].errors[taken.place],
+        .machine => t.errors[taken.place],
+    };
+}
+
+/// The place in `routes` of the route of the error `e`: the one that names it, else its `.any`.
+pub fn routeIn(routes: []const ErrorRoute, e: Index) ?Index {
+    for (routes, 0..) |r, i| if (r.@"error") |named| if (named == e) return @intCast(i);
+    for (routes, 0..) |r, i| if (r.@"error" == null) return @intCast(i);
+    return null;
+}
 
 pub const Kind = enum {
     main,

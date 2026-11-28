@@ -772,7 +772,10 @@ test "a detached operation doesn't continue with a blocking one, and its error r
     );
     comptime var global_route = machineOf(&.{go}, &.{.{ .name = .@"Op.Sync", .mode = .detached, .then = .stay }});
     global_route.errors = comptime &.{.{ .name = .any, .do = .home }};
-    try expectProblem(global_route, "errors.any: detached operations use this route, so it can't close a view");
+    try expectProblem(
+        global_route,
+        "errors.any: the detached operation Op.Sync leaves an error to it, so it can't close a view",
+    );
     try expectProblem(
         machineOf(&.{home(&.{.{ .name = .go, .do = .to(.@"Op.Sync"), .then = .to(.@"Op.Save") }})}, &.{
             .{ .name = .@"Op.Sync", .mode = .detached, .then = .stay },

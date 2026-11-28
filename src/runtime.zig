@@ -1636,6 +1636,10 @@ pub fn Runtime(comptime M: type) type {
             /// An error route of the operation's own, by its place among them, and the error the
             /// call ended with, whose cause is valid while the probe is told.
             op_error: struct { op: M.Operation, route: m.Index, @"error": OpError },
+            /// An error route of the kind of the window the call was made in, by its place among
+            /// the kind's, for the error a call of `op` ended with, whose cause is valid while the
+            /// probe is told.
+            kind_error: struct { op: M.Operation, kind: M.WindowKind, route: m.Index, @"error": OpError },
             /// An error route of the machine's, by its place among them, for the error a call of
             /// `op` ended with, whose cause is valid while the probe is told.
             machine_error: struct { op: M.Operation, route: m.Index, @"error": OpError },
@@ -3917,7 +3921,8 @@ pub fn Runtime(comptime M: type) type {
         const Tell = struct { call: *const OpCall, made: ?*const Box = null };
 
         /// Follows the error route of `err` in `in`, or in no window for null,
-        /// whose error it is, with its name and cause copied there, once. The
+        /// whose error it is, with its name and cause copied there, once: the
+        /// operation's, then those of the kind of `in`, then the machine's. The
         /// app core hears of it if `tell` is set: for `Busy`, which no hook of
         /// the call saw, and for the error `prepare` failed the call with,
         /// which a hook that only reads could not keep.
@@ -3939,8 +3944,13 @@ pub fn Runtime(comptime M: type) type {
             }
             const id = indexOf(err.name);
             const kept: OpError = .{ .name = err.name, .cause = slot.err.?.cause, .data = err.data };
+            const kind: ?M.WindowKind = if (in) |w| w.kind() else null;
+            const kind_errors: []const m.ErrorRoute = if (kind) |k| tables.windows[indexOf(k)].errors else &.{};
             const next = if (errorRoute(opDef(op).errors, id)) |found| blk: {
                 rt.probed(.{ .op_error = .{ .op = op, .route = found.place, .@"error" = kept } });
+                break :blk found;
+            } else if (errorRoute(kind_errors, id)) |found| blk: {
+                rt.probed(.{ .kind_error = .{ .op = op, .kind = kind.?, .route = found.place, .@"error" = kept } });
                 break :blk found;
             } else if (errorRoute(tables.errors, id)) |found| blk: {
                 rt.probed(.{ .machine_error = .{ .op = op, .route = found.place, .@"error" = kept } });
