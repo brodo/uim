@@ -61,7 +61,8 @@
 //!    (`fieldWordsOf`) is a text for every field.
 //!
 //! `reaching` finds, by following targets the same way, which actions can
-//! lead to each operation. `appCore` says which hook an app core lacks for
+//! lead to each operation, and `errorsInto` which operations' error routes open
+//! each view, and whether another way opens it too. `appCore` says which hook an app core lacks for
 //! a machine, such as `step` for a machine with effects, and which reading
 //! hook takes a pointer it can write through. `everySource` says what keeps
 //! `uim.host.every` from running a source.
@@ -827,8 +828,14 @@ fn Checker(comptime compiled: Types) type {
                 const what = describe(r);
                 const given = if (c.paramRead(r)) |param| G != void and @hasField(G, param) else false;
                 switch (r.of) {
-                    .context, .payload, .@"error" => if (place != .route)
+                    .context, .payload => if (place != .route)
                         return say(at, "the condition \"{s}\" reads {s}, which only a route has", .{ n, what }),
+                    .@"error" => if (place != .route and place != .own and place != .requires) return say(
+                        at,
+                        "the condition \"{s}\" reads {s}, which only a route, a view's own action and its " ++
+                            "`requires` have",
+                        .{ n, what },
+                    ),
                     .param, .params, .projection => if (place == .task or place == .source or
                         (place == .app and !given)) return say(
                         at,
@@ -2347,6 +2354,80 @@ fn operationsReached(
         }
     }
     return out;
+}
+
+/// How the error routes reach a view: the operations whose error routes open it where they run,
+/// and whether a way that is no error route opens it too.
+pub const ErrorsInto = struct {
+    /// The indices of the operations, each once, in their order.
+    ops: []const m.Index = &.{},
+    /// The start, a kind's `start`, an action, its `then`, an operation's `then` or a `requires`
+    /// opens it.
+    otherwise: bool = false,
+};
+
+/// How the error routes reach each view of `t` (`ErrorsInto`), in the order of the views. An
+/// operation opens a view by an error route it takes where it is reached (`places`): its own, and
+/// the fallbacks it takes there (`fallbacksOf`), each in every mode, as an error `prepare` returns
+/// follows the route of a concurrent call too. A route opens the views it shows before it reaches
+/// an operation: through the cases and the `otherwise` of a route, a `.replace` and the target of
+/// an `.openAt`.
+pub fn errorsInto(comptime t: *const m.Tables) []const ErrorsInto {
+    @setEvalBranchQuota(100_000_000);
+    const reached = places(t);
+    var out: [t.views.len]ErrorsInto = @splat(.{});
+    for (t.operations, 0..) |o, oi| {
+        var taken: []const m.Target = &.{};
+        for (0..t.error_count) |e| if (m.routeIn(o.errors, e)) |p| {
+            taken = taken ++ .{o.errors[p].target};
+        };
+        for (reached[t.views.len + t.routes.len + oi].each()) |kind| for (fallbacksOf(t, oi, kind)) |f| {
+            taken = taken ++ .{m.routeOf(t, oi, kind, f).target};
+        };
+        var opens: [t.views.len]bool = @splat(false);
+        for (taken) |target| for (viewsOpened(t, target, &.{})) |v| {
+            opens[v] = true;
+        };
+        for (&out, opens) |*into, yes| if (yes) {
+            into.ops = into.ops ++ .{@as(m.Index, oi)};
+        };
+    }
+    var actions: []const m.Action = t.global;
+    for (t.app) |info| actions = actions ++ .{info.def.*};
+    for (t.views) |v| actions = actions ++ v.actions;
+    var ways: []const m.Target = &.{t.start};
+    for (t.windows) |k| ways = ways ++ .{k.start};
+    for (actions) |a| {
+        ways = ways ++ .{a.do};
+        if (a.then) |then| ways = ways ++ .{then};
+    }
+    for (t.views) |v| if (v.requires) |r| {
+        ways = ways ++ .{r};
+    };
+    for (t.operations) |o| ways = ways ++ .{o.then};
+    for (ways) |way| for (viewsOpened(t, way, &.{})) |v| {
+        out[v].otherwise = true;
+    };
+    const done = out;
+    return &done;
+}
+
+/// The views `target` of `t` shows before it reaches an operation: a view, the views of each case
+/// and the `otherwise` of a route, of what a `.replace` shows and of the target of an `.openAt`.
+/// `seen` are the routes on the way.
+fn viewsOpened(comptime t: *const m.Tables, comptime target: m.Target, comptime seen: []const m.Index) []const usize {
+    return switch (target) {
+        .view => |v| &.{v},
+        .replace => |inner| viewsOpened(t, inner.*, seen),
+        .open_at => |o| viewsOpened(t, o.target.*, seen),
+        .route => |r| blk: {
+            for (seen) |s| if (s == r) break :blk &.{};
+            var out: []const usize = &.{};
+            for (t.routes[r].cases ++ .{t.routes[r].otherwise}) |to| out = out ++ viewsOpened(t, to, seen ++ .{r});
+            break :blk out;
+        },
+        else => &.{},
+    };
 }
 
 /// The type of the field at the dotted `path` through the structs from `S`,

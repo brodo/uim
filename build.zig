@@ -36,7 +36,7 @@ pub fn build(b: *std.Build) void {
         "test/question_spike_test.zig",        "test/asks_test.zig",               "test/asks_end_test.zig",
         "test/scripts_test.zig",               "test/type_names_spike_test.zig",   "test/at_quit_test.zig",
         "test/given_test.zig",                 "test/asks_cancelling_test.zig",    "test/fallbacks_test.zig",
-        "test/view_error_spike_test.zig",      "test/app_error_spike_test.zig",    "test/many_reasons_test.zig",
+        "test/view_error_test.zig",            "test/app_error_spike_test.zig",    "test/many_reasons_test.zig",
     }) |path| {
         const tests = b.addTest(.{
             .root_module = b.createModule(.{

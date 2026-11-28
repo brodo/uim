@@ -134,6 +134,7 @@ const Core = struct {
         comptime view: g.View,
         _: g.WindowRef,
         _: g.ViewParamsOf(view),
+        _: g.ErrorHeld(view),
         _: []const Rt.Running,
     ) g.ViewModelOf(view) {
         const items = c.applied.items;
@@ -152,6 +153,7 @@ const Core = struct {
         comptime list: g.List,
         _: g.WindowRef,
         _: g.ViewParamsOf(view),
+        _: g.ErrorHeld(view),
         offset: usize,
         limit: usize,
     ) ?[]const g.ItemOf(list) {

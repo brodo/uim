@@ -136,7 +136,7 @@ const Core = struct {
         }
     }
 
-    pub fn onOpen(c: *Core, comptime view: M.View, _: M.WindowRef, _: M.ViewParamsOf(view)) void {
+    pub fn onOpen(c: *Core, comptime view: M.View, _: M.WindowRef, _: M.ViewParamsOf(view), _: M.ErrorHeld(view)) void {
         if (view == .Ask) c.opened += 1;
     }
 

@@ -165,6 +165,7 @@ const Core = struct {
         comptime view: g.View,
         _: g.WindowRef,
         _: g.ViewParamsOf(view),
+        _: g.ErrorHeld(view),
         _: []const Rt.Running,
     ) g.ViewModelOf(view) {
         return .{};

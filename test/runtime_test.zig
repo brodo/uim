@@ -211,6 +211,7 @@ fn World(comptime M: type) type {
             comptime view: M.View,
             _: M.WindowRef,
             _: M.ViewParamsOf(view),
+            _: M.ErrorHeld(view),
             running: []const R.Running,
         ) M.ViewModelOf(view) {
             w.seen.view_model_running = w.runningText(running);
@@ -229,6 +230,7 @@ fn World(comptime M: type) type {
             comptime list: M.List,
             _: M.WindowRef,
             _: M.ViewParamsOf(view),
+            _: M.ErrorHeld(view),
             _: usize,
             _: usize,
         ) ?[]const M.ItemOf(list) {
@@ -259,7 +261,13 @@ fn World(comptime M: type) type {
             must(w.refused.append(w.a, form));
         }
 
-        pub fn onOpen(w: *Self, comptime view: M.View, _: M.WindowRef, params: M.ViewParamsOf(view)) void {
+        pub fn onOpen(
+            w: *Self,
+            comptime view: M.View,
+            _: M.WindowRef,
+            params: M.ViewParamsOf(view),
+            _: M.ErrorHeld(view),
+        ) void {
             must(w.opened.append(w.a, view));
             w.forms.openFor(view, params);
         }

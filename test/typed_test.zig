@@ -863,6 +863,7 @@ const Core = struct {
         comptime view: g.View,
         _: g.WindowRef,
         _: g.ViewParamsOf(view),
+        _: g.ErrorHeld(view),
         _: []const Rt.Running,
     ) g.ViewModelOf(view) {
         return .{ .last = c.last };
@@ -876,6 +877,7 @@ const Core = struct {
         comptime list: g.List,
         _: g.WindowRef,
         _: g.ViewParamsOf(view),
+        _: g.ErrorHeld(view),
         offset: usize,
         limit: usize,
     ) ?[]const g.ItemOf(list) {
@@ -920,7 +922,13 @@ const Core = struct {
         c.forms.edit(form, fields);
     }
 
-    pub fn onOpen(c: *Core, comptime view: g.View, _: g.WindowRef, params: g.ViewParamsOf(view)) void {
+    pub fn onOpen(
+        c: *Core,
+        comptime view: g.View,
+        _: g.WindowRef,
+        params: g.ViewParamsOf(view),
+        _: g.ErrorHeld(view),
+    ) void {
         c.forms.openFor(view, params);
     }
 

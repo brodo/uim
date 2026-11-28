@@ -83,7 +83,13 @@ const Core = struct {
         c.forms.edit(form, fields);
     }
 
-    pub fn onOpen(c: *Core, comptime view: M.View, _: M.WindowRef, params: M.ViewParamsOf(view)) void {
+    pub fn onOpen(
+        c: *Core,
+        comptime view: M.View,
+        _: M.WindowRef,
+        params: M.ViewParamsOf(view),
+        _: M.ErrorHeld(view),
+    ) void {
         c.forms.openFor(view, params);
     }
 

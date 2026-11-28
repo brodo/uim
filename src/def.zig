@@ -277,8 +277,8 @@ pub fn Holds(comptime Why: type) type {
 /// A variable a condition reads: `.state(.@"sync.status")`, `.view`,
 /// `.param(.path)`, `.projection(.movable)`, `.window(.@"store.busy")`, ….
 /// What a condition reads, its place must have: a task has no params and no
-/// projections, only a route has the context, the payload and the error,
-/// and what stands in no window, an `app` action, a task or a source of the
+/// projections, only a route has the context and the payload, a route and a
+/// view's own action and `requires` the error, and what stands in no window, an `app` action, a task or a source of the
 /// app, reads nothing of a window.
 pub const Read = struct {
     of: Of,
@@ -299,7 +299,8 @@ pub const Read = struct {
     pub const context: Read = .{ .of = .context };
     /// In a route, the action's payload: `Payload`.
     pub const payload: Read = .{ .of = .payload };
-    /// In a route, the error that led there: `?ErrorInfo`.
+    /// In a route, the error that led there; in a view's own action and its
+    /// `requires`, the error the view holds: `?ErrorInfo`.
     pub const @"error": Read = .{ .of = .@"error" };
 
     /// A value of the live state, by its path through the state's structs:

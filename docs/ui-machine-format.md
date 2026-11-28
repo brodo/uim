@@ -355,7 +355,8 @@ window can hold are a list:
   one no session reaches.
 
 Each window has a stack of its own (section 3.5). For each view opened or closed the runtime
-calls the app core's `on_open(view, window, params)` and `on_close(view, window, params)`. The
+calls the app core's `on_open(view, window, params, error)` and `on_close(view, window, params)`,
+`error` the one the view holds (section 5). The
 core uses these to set up and discard per-view state, such as a dialog's form, which opens with
 the params of its view (section 7).
 
@@ -516,15 +517,15 @@ another device.
 },
 ```
 
-The app core builds a view model for each open view, `view_model(view, params, running)`, with
-the view's own params, and the shell renders it. The runtime asks for every open view with each
-`Shown` event, so a view under a dialog, a popover or a menu, which stays on screen, shows what
-the model says now
+The app core builds a view model for each open view, `view_model(view, params, error, running)`,
+with the view's own params and the error it holds (section 5), and the shell renders it. The
+runtime asks for every open view with each `Shown` event, so a view under a dialog, a popover or
+a menu, which stays on screen, shows what the model says now
 ([ADR 0169](../../docs/adr/index.md#0169)).
 `view_model` is its type, a struct like `params`; `NotesModel` is in the example of section
 1.2. A view model carries only the first part of a long list; the shell reads the rest with
 `slice(window, list, offset, limit)`, which returns the items in that range of the window's
-views. `lists` names those lists
+views; the app core builds them with the params of the view and the error it holds. `lists` names those lists
 and gives the type of their items.
 
 - **Checking.** The view model and the items are typed, and the app core builds them in a hook
@@ -792,6 +793,21 @@ last step.
 - **The error itself**, `{name, cause}`, is attached to every `Shown` event until the user's
   next accepted action clears it. A dialog that a failure leads to, such as `ErrorDialog`,
   therefore receives the error, and a handled error never leaks into later views.
+- **A view an error route opens holds the error**
+  ([ADR 0269](../../docs/adr/0269-a-view-an-error-opens-holds-the-error.md)), as it holds its
+  params, until it closes: the operation whose call failed, the error's name, its cause and its
+  data. The views the routing of an error shows before it reaches an operation hold it: those of
+  its route, of the cases and the `otherwise` of a route it leads to, of a `.replace` and of the
+  target of an `.openAt`. A dialog on top that the routing shows again takes the newer error. A
+  view on top at a `.stay`, one a `.back` or a `.home` uncovers, one a kind's `start` or a
+  `requires` opens, and one after an operation on the way hold none. The window's error above is
+  unchanged by it, so the view keeps its error after an accepted action cleared the window's.
+  The hooks of a view, `view_model`, `on_open` and `slice`, are handed the error it holds, typed
+  per view as its params are (section 10), and the conditions of its own actions and its
+  `requires` read it (`.@"error"`, section 6). Which operations' errors a view holds is known at
+  compile time: those whose error routes, their own and the fallbacks they take where they run,
+  open the view, in every mode, as an error at once follows the route of a concurrent call too
+  (section 5.2).
 - **A quiet route** (`quiet = true`, `false` by default) leads where it says, and its error is
   not shown: the event it leads to carries no error, nor do those after it, and the error
   attached before it is cleared, as an accepted action clears one. `step` and the hooks of the
@@ -1176,7 +1192,7 @@ The variables:
 | `.params` | the params of the top view, whole: the view's params type in its own action and its `requires`, `void` for a view without one; `ViewParams` in a global action | not in a route, a task or a source |
 | `.context` | the action's context: `Context` | a route |
 | `.payload` | the action's payload: `Payload` | a route |
-| `.@"error"` | the error that led there: `?ErrorInfo` | a route |
+| `.@"error"` | in a route, the error that led there; in a view's own action and its `requires`, the error the view holds (section 5): `?ErrorInfo` | a route, a view's own action and its `requires` |
 | `.window(.@"a.b")` | the value of the live state of the window at the path through the structs of its kind's `state`, of one type in every kind it is read in (section 3.5) | where a window is: not in an app action, task or source, nor in a route reached in no window |
 
 What stands in no window, an app action and a task or a source of the app, reads the live state
@@ -1227,6 +1243,8 @@ function of `M`'s types would be a value made of itself.
   one that reads a global `var`, calls an `extern` function or calls through a function pointer
   fails with Zig's error, `unable to resolve comptime value` at the line of the function,
   called at comptime from the library's `compile.zig`, and none of the library's (section 9).
+- **The error a view holds** is null in a view no error route opens, so a condition that reads
+  `.@"error"` there can't hold, as one that reads a param the view doesn't hold.
 - **An action whose condition can't hold in a view,** by the rules above, is never
   available there, and the simulator has no point for it there.
 - A global action's condition reads the params of whichever view is on top as `.params`, the
@@ -2073,12 +2091,22 @@ returns nothing for a list the app core has no items for.
 kind or a source is called for one of them, known at compile time, with the types the machine
 names for it, the request of a source among them: the params and the request of that
 operation and, in `step`, the effects it lists, each with its request, result and progress
-data; the params and the view model of that view, the
+data; the params, the error and the view model of that view, the
 items of that list, the fields and the errors and hints of that form. The app core never names
 a case of a union, so a request, a result, a view model or an item of another operation,
 effect, view or list doesn't compile. A hook with a `switch` on its operation or view only
 compiles the branch of each one, and `step` switches over the effect that ended without a
 default.
+
+**The error a view holds** (section 5), as `view_model`, `on_open` and `slice` are handed it,
+`ErrorHeld(view)`: nothing for a view no error route opens, the error (`ErrorOf(view)`) for one
+that only error routes open, and the error or none for one another way opens too, as the checks
+know of a required param. The error is the operation that failed, the error's name, its cause
+and its data where `error_data` declares some. Its operation is one of `FailedInto(view)`, the
+operations whose error routes open the view where they run, as `call.action` names only the
+actions that can reach an operation: a view model switches over them without a default, so an
+operation that newly opens a view doesn't compile until its words are written, and none is
+written for an operation that never opens it.
 
 Calls and steps:
 - A call carries its id (`call.id`), under which each of its effects is resolved, the form its
@@ -2199,8 +2227,8 @@ The hooks:
   that are quiet
 - `on_refused(form)`
 - `apply_error(op, call, error)`
-- `view_model(view, params, running)`: asked for each open view with each `Shown` event
-- `on_open(view, params)`
+- `view_model(view, params, error, running)`: asked for each open view with each `Shown` event
+- `on_open(view, params, error)`
 - `on_close(view, params)`
 - `on_external(kind, data)`: a notification, with `notify` or from a run
 - `sources(source)`: the requests of a source whose condition holds, each a run (section 7.3):
@@ -2211,7 +2239,7 @@ The hooks:
 - `doing(op, call)`: a text
 - `project(projection, argument, running)`: the answer of a projection for an argument
 - `given(view, action, window, params, running)`: what an action is given where a view takes it
-- `slice(view, list, params, offset, limit)`: the items of the range, as a list, or nothing
+- `slice(view, list, params, error, offset, limit)`: the items of the range, as a list, or nothing
   if the app core has none
 
 The [Zig library](../README.md) implements this contract in Zig names. Over its C ABI a message

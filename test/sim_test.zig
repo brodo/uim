@@ -207,6 +207,7 @@ fn Core(comptime M: type) type {
             comptime view: M.View,
             _: M.WindowRef,
             _: M.ViewParamsOf(view),
+            _: M.ErrorHeld(view),
             _: []const Rt.Running,
         ) M.ViewModelOf(view) {
             if (comptime M.ViewModelOf(view) == void) return {};
@@ -217,7 +218,13 @@ fn Core(comptime M: type) type {
             c.forms.edit(form, fields);
         }
 
-        pub fn onOpen(c: *Self, comptime view: M.View, _: M.WindowRef, params: M.ViewParamsOf(view)) void {
+        pub fn onOpen(
+            c: *Self,
+            comptime view: M.View,
+            _: M.WindowRef,
+            params: M.ViewParamsOf(view),
+            _: M.ErrorHeld(view),
+        ) void {
             c.forms.openFor(view, params);
         }
 
@@ -1041,6 +1048,7 @@ const Tallies = struct {
         _: Allocator,
         comptime _: U.M.View,
         _: U.M.WindowRef,
+        _: void,
         _: void,
         _: []const Rt.Running,
     ) U.Tally {
@@ -2115,7 +2123,13 @@ const Signup = struct {
         };
     }
 
-    pub fn onOpen(c: *Signup, comptime view: U.View, _: U.WindowRef, params: U.ViewParamsOf(view)) void {
+    pub fn onOpen(
+        c: *Signup,
+        comptime view: U.View,
+        _: U.WindowRef,
+        params: U.ViewParamsOf(view),
+        _: U.ErrorHeld(view),
+    ) void {
         c.forms.openFor(view, params);
         if (view == .Sign) if (c.visits) |v| {
             v.count += 1;

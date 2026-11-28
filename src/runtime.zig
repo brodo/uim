@@ -224,10 +224,18 @@ pub fn Runtime(comptime M: type) type {
         /// error route, e.g. `Sync.Conflict`.
         pub const OpError = M.OpError;
 
-        /// An open view and the params it holds.
+        /// An open view, the params it holds, and the error it holds: that of the call whose
+        /// error route opened it, or showed it again on top, null for a view another way opened.
         pub const Frame = struct {
             view: M.View,
             params: M.ViewParams,
+            @"error": ?M.ViewError = null,
+
+            /// The error it holds as a condition reads it.
+            pub fn errorInfo(f: Frame) ?ErrorInfo {
+                const e = f.@"error" orelse return null;
+                return .{ .name = e.name, .cause = e.cause };
+            }
         };
 
         /// The context of an operation: which one, the user action behind it,
@@ -965,7 +973,7 @@ pub fn Runtime(comptime M: type) type {
             /// `Call(op)` and `StepCall(op)`,
             /// `M.OpRequestOf(op)` in `Prepared(op)`, `M.Last(op)` and
             /// `M.Next(op)`, built from the effects `op` lists,
-            /// `M.StepProgress(op)`, `M.ViewParamsOf(view)`, `M.ViewModelOf(view)`,
+            /// `M.StepProgress(op)`, `M.ViewParamsOf(view)`, `M.ErrorHeld(view)`, `M.ViewModelOf(view)`,
             /// `M.ItemOf(list)`, `M.FieldsOf(form)` and `M.NotificationOf(kind)`,
             /// each `void` for one without a type. `running` are the calls
             /// in flight, as data with the latest progress of each; what each is doing is the
@@ -1016,10 +1024,14 @@ pub fn Runtime(comptime M: type) type {
             /// - `subject(arena, comptime op, call: Call(op)) M.Subject`: what the call acts on,
             ///   asked for an operation with a subject once `call.request` is made. It may be
             ///   left out if there is none.
-            /// - `viewModel(arena, comptime view, window, params, running) M.ViewModelOf(view)`:
-            ///   what the shell renders of an open view, asked for each open view of each window,
-            ///   with its own params, whenever a `Shown` event is built. It may be left out if no
-            ///   view has a view model type.
+            /// - `viewModel(arena, comptime view, window, params, err: M.ErrorHeld(view), running)
+            ///   M.ViewModelOf(view)`: what the shell renders of an open view, asked for each open
+            ///   view of each window, with its own params and the error it holds, whenever a
+            ///   `Shown` event is built. `err` is `void` for a view no error route opens, the error
+            ///   (`M.ErrorOf(view)`) for one only error routes open, and `?` of it for one another
+            ///   way opens too: the operation that failed, of those whose error routes open the
+            ///   view (`M.FailedInto(view)`), with the error's name, its cause and its data. It may
+            ///   be left out if no view has a view model type.
             /// - `validate(arena, comptime form, window) Checked(form)`: the fields of the form of
             ///   the window as the app core holds them, with an error and a hint per field and the
             ///   fields that are quiet, not valid with nothing to show yet. It may be left out if
@@ -1076,11 +1088,12 @@ pub fn Runtime(comptime M: type) type {
             /// - `onSourceEnded(comptime source, window: ?M.WindowRef, request:
             ///   M.SourceRequestOf(source), err: ?OpError) void`: a run of the source ended by
             ///   itself, with the error it ended with or none.
-            /// - `slice(arena, comptime view, comptime list, window, params, offset, limit)
-            ///   ?[]const M.ItemOf(list)`: a range of a long list of the view, or null if the app
-            ///   core has none. Default: null.
-            /// - `onOpen(comptime view, window, params) void`, `onClose(comptime view, window,
-            ///   params) void`: set up and discard per-view state.
+            /// - `slice(arena, comptime view, comptime list, window, params, err: M.ErrorHeld(view),
+            ///   offset, limit) ?[]const M.ItemOf(list)`: a range of a long list of the view, or
+            ///   null if the app core has none. Default: null.
+            /// - `onOpen(comptime view, window, params, err: M.ErrorHeld(view)) void`,
+            ///   `onClose(comptime view, window, params) void`: set up and discard per-view state;
+            ///   a view opens with the error it holds.
             /// - `onOpenWindow(window) void`, before the first view of a window opens, and
             ///   `onCloseWindow(window) void`, after its last view closed: set up and discard
             ///   what is a window's. A `.reopen` is a close and an open of the same id.
@@ -1236,8 +1249,9 @@ pub fn Runtime(comptime M: type) type {
                             inline else => |params, view| {
                                 const name = @tagName(view);
                                 if (comptime !@hasDecl(T, "viewModel")) return @unionInit(M.ViewModel, name, {});
+                                const held = M.errorHeld(view, frame.@"error");
                                 const model: M.ViewModelOf(view) =
-                                    reader(p).viewModel(a, view, window, params, in_flight);
+                                    reader(p).viewModel(a, view, window, params, held, in_flight);
                                 return @unionInit(M.ViewModel, name, model);
                             },
                         }
@@ -1279,9 +1293,17 @@ pub fn Runtime(comptime M: type) type {
                                 inline for (comptime tables.views[@backingInt(view)].lists) |index| {
                                     const of_view = comptime toEnum(M.List, index);
                                     if (list == of_view) {
-                                        const items: []const M.ItemOf(of_view) =
-                                            reader(p).slice(a, view, of_view, window, params, offset, limit) orelse
-                                            return null;
+                                        const held = M.errorHeld(view, frame.@"error");
+                                        const items: []const M.ItemOf(of_view) = reader(p).slice(
+                                            a,
+                                            view,
+                                            of_view,
+                                            window,
+                                            params,
+                                            held,
+                                            offset,
+                                            limit,
+                                        ) orelse return null;
                                         const out = must(a.alloc(M.Item, items.len));
                                         for (out, items) |*item, from|
                                             item.* = @unionInit(M.Item, @tagName(of_view), from);
@@ -1316,7 +1338,9 @@ pub fn Runtime(comptime M: type) type {
                     fn onOpen(p: *anyopaque, window: M.WindowRef, frame: Frame) void {
                         if (comptime !@hasDecl(T, "onOpen")) return;
                         switch (frame.params) {
-                            inline else => |params, view| self(p).onOpen(view, window, params),
+                            inline else => |params, view| {
+                                self(p).onOpen(view, window, params, M.errorHeld(view, frame.@"error"));
+                            },
                         }
                     }
                     fn onClose(p: *anyopaque, window: M.WindowRef, frame: Frame) void {
@@ -1622,11 +1646,13 @@ pub fn Runtime(comptime M: type) type {
         /// What a `when` and a `requires` read. The projections are answered
         /// by the runtime in the window, `answers.answer(p, argument)`, what an
         /// action is given by `given.of(view, action)`, and the window's state
-        /// is built when a condition reads it.
+        /// is built when a condition reads it. `error` is the one the top
+        /// view holds.
         const ViewCx = struct {
             state: *const State,
             view: ?M.View,
             params: M.ViewParams,
+            @"error": ?ErrorInfo,
             answers: Answers,
             window: ?WindowCx,
             given: GivenCx,
@@ -1882,6 +1908,9 @@ pub fn Runtime(comptime M: type) type {
         steps: usize = 0,
         /// How many error routes the current message is following, one inside another.
         routing: u32 = 0,
+        /// The error whose route the current message follows, which a view it shows before it
+        /// reaches an operation holds; null where none is followed, and past an operation.
+        routed: ?M.ViewError = null,
         /// Told each case of a route and each error route the machine
         /// takes, each call that ends without an error, and each run of a
         /// source turned on and off. A host and the C ABI set none.
@@ -4110,6 +4139,9 @@ pub fn Runtime(comptime M: type) type {
             slot.err_quiet = next.quiet;
             rt.routing += 1;
             defer rt.routing -= 1;
+            const outer = rt.routed;
+            defer rt.routed = outer;
+            rt.routed = .{ .op = op, .name = err.name, .cause = kept.cause, .data = err.data };
             return rt.resolveTarget(in, next.target, action, payload, context, null, null, op);
         }
 
@@ -4238,6 +4270,8 @@ pub fn Runtime(comptime M: type) type {
                     },
                     .operation => |o| {
                         const op = toEnum(M.Operation, o);
+                        // What follows an operation shows no error routed before it.
+                        rt.routed = null;
                         if (try rt.runOperation(in, op, action, payload, context, then_override, form)) |event|
                             return event;
                         target = then_override orelse opDef(op).then;
@@ -4316,6 +4350,10 @@ pub fn Runtime(comptime M: type) type {
             assert(w.stack.len == 0 and w.slot.pending == null);
             assert(w.id >= main_window and w.id < rt.next_window);
             const start_of = tables.windows[indexOf(w.kind())].start;
+            // A kind's `start` shows no error routed before it.
+            const routed = rt.routed;
+            defer rt.routed = routed;
+            rt.routed = null;
             return rt.resolveTarget(w, start_of, null, .none, windowContext(w), null, null, null);
         }
 
@@ -4554,7 +4592,8 @@ pub fn Runtime(comptime M: type) type {
             assert(w.top().?.view == view);
         }
 
-        /// Opens `view` in `w` with `params`, as its kind opens.
+        /// Opens `view` in `w` with `params`, as its kind opens, holding the error whose route is
+        /// followed, if any. A dialog on top that is shown again stays, and takes that error.
         fn place(rt: *Self, w: *Window, view: M.View, params: M.ViewParams) Broken!void {
             const kind = viewDef(view).kind;
             switch (kind) {
@@ -4564,7 +4603,11 @@ pub fn Runtime(comptime M: type) type {
                         if (viewDef(f.view).kind.rank() == 0) break;
                         rt.pop(w);
                     }
-                    if (w.top()) |f| if (f.view == view) return;
+                    if (w.top()) |f| if (f.view == view) {
+                        const fb = w.stack.held[w.stack.len - 1];
+                        if (rt.routed) |e| fb.frame.@"error" = typed.clone(fb.arena.allocator(), e);
+                        return;
+                    };
                 },
                 .foldout, .popover, .menu => while (w.top()) |f| {
                     if (viewDef(f.view).kind.rank() < kind.rank()) break;
@@ -4602,7 +4645,11 @@ pub fn Runtime(comptime M: type) type {
             }
             const fb = must(rt.gpa.create(FrameBox));
             fb.arena = .init(rt.gpa);
-            fb.frame = .{ .view = view, .params = typed.clone(fb.arena.allocator(), params) };
+            fb.frame = .{
+                .view = view,
+                .params = typed.clone(fb.arena.allocator(), params),
+                .@"error" = if (rt.routed) |e| typed.clone(fb.arena.allocator(), e) else null,
+            };
             w.stack.held[w.stack.len] = fb;
             w.stack.len += 1;
             w.revision += 1;
@@ -4627,6 +4674,10 @@ pub fn Runtime(comptime M: type) type {
         /// and not while it waits for a blocking call or a close waits.
         fn leaveViewsThatLostTheirGround(rt: *Self, w: *Window) Broken!void {
             const a = rt.scratch.allocator();
+            // A view a `requires` leads to holds no error routed before it.
+            const routed = rt.routed;
+            defer rt.routed = routed;
+            rt.routed = null;
             for (0..max_steps) |_| {
                 const frame = w.top() orelse return;
                 const otherwise = viewDef(frame.view).requires orelse return;
@@ -4635,6 +4686,7 @@ pub fn Runtime(comptime M: type) type {
                     .state = rt.liveState(),
                     .view = frame.view,
                     .params = frame.params,
+                    .@"error" = frame.errorInfo(),
                     .answers = .{ .rt = rt, .w = w },
                     .window = .{ .rt = rt, .w = w },
                     .given = .{ .rt = rt, .w = w },
@@ -4832,6 +4884,7 @@ pub fn Runtime(comptime M: type) type {
                 .state = live,
                 .view = frame.view,
                 .params = frame.params,
+                .@"error" = frame.errorInfo(),
                 .answers = .{ .rt = rt, .w = w },
                 .window = .{ .rt = rt, .w = w },
                 .given = .{ .rt = rt, .w = w },

@@ -134,7 +134,13 @@ const Busy = struct {
         c.note("{t}", .{kind});
     }
 
-    pub fn onOpen(c: *Busy, comptime view: M.View, _: M.WindowRef, params: M.ViewParamsOf(view)) void {
+    pub fn onOpen(
+        c: *Busy,
+        comptime view: M.View,
+        _: M.WindowRef,
+        params: M.ViewParamsOf(view),
+        _: M.ErrorHeld(view),
+    ) void {
         c.forms.openFor(view, params);
     }
 
@@ -610,7 +616,13 @@ test "a log of a machine without operations, notifications or tasks" {
         pub fn edit(c: *@This(), comptime form: M.Form, _: M.WindowRef, fields: M.FieldsOf(form)) void {
             c.forms.edit(form, fields);
         }
-        pub fn onOpen(c: *@This(), comptime view: M.View, _: M.WindowRef, params: M.ViewParamsOf(view)) void {
+        pub fn onOpen(
+            c: *@This(),
+            comptime view: M.View,
+            _: M.WindowRef,
+            params: M.ViewParamsOf(view),
+            _: M.ErrorHeld(view),
+        ) void {
             c.forms.openFor(view, params);
         }
         pub fn onClose(c: *@This(), comptime view: M.View, _: M.WindowRef, _: M.ViewParamsOf(view)) void {

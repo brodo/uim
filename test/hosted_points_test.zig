@@ -213,6 +213,7 @@ const Core = struct {
         comptime view: M.View,
         _: M.WindowRef,
         _: M.ViewParamsOf(view),
+        _: M.ErrorHeld(view),
         _: []const Rt.Running,
     ) M.ViewModelOf(view) {
         if (comptime M.ViewModelOf(view) == void) return {};

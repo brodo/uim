@@ -22,6 +22,7 @@ const ViewCx = struct {
     state: *const t.State,
     view: ?g.View,
     params: g.ViewParams,
+    @"error": ?g.ErrorInfo = null,
     answers: void = {},
     window: ?void = null,
 };
@@ -236,6 +237,7 @@ test "a condition that reads a param the top view doesn't hold doesn't hold, nor
         state: *const R.State,
         view: ?R.View,
         params: R.ViewParams,
+        @"error": ?R.ErrorInfo = null,
         answers: void = {},
         window: ?void = null,
     };

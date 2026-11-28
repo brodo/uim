@@ -155,7 +155,13 @@ const Vault = struct {
         v.forms.edit(form, fields);
     }
 
-    pub fn onOpen(v: *Vault, comptime view: M.View, _: M.WindowRef, params: M.ViewParamsOf(view)) void {
+    pub fn onOpen(
+        v: *Vault,
+        comptime view: M.View,
+        _: M.WindowRef,
+        params: M.ViewParamsOf(view),
+        _: M.ErrorHeld(view),
+    ) void {
         v.forms.openFor(view, params);
     }
 

@@ -30,6 +30,10 @@
 //!   the `Effect` it is; `requestOf(op, step)`, a `StepOf(op)` as the
 //!   `Request` it is; and `KeptOf(op)`, what a call keeps between its steps
 //! - `OpError`, a failed operation or effect
+//! - the error a view an error route opens holds: `ViewError`, as a frame of
+//!   the runtime holds it, `FailedInto(view)`, the operations whose error
+//!   routes open a view, `ErrorOf(view)`, the error with one of them, and
+//!   `ErrorHeld(view)`, what the hooks of a view are handed of it
 //! - `ActionOf(op)`, the actions that can reach an operation, each with its
 //!   payload, and `PayloadOf(action)`, the one payload type of an action
 //! - `Subject`, the machine's one type of what a call acts on
@@ -254,6 +258,83 @@ pub fn Compiled(comptime d: def.Machine) type {
                 };
                 return .{ .name = name, .cause = cause, .data = failure };
             }
+        };
+
+        /// The error a view an error route opens holds, of any operation: the operation whose call
+        /// failed, and the error's name, its cause and its data. A runtime's frame holds it.
+        pub const ViewError = struct {
+            op: Operation,
+            name: Error,
+            cause: []const u8,
+            data: ?Failure = null,
+        };
+
+        /// The operations whose error routes open `view` where they run (`check.errorsInto`), in
+        /// their order: as `ActionOf(op)` names the actions that reach an operation.
+        pub fn FailedInto(comptime view: View) type {
+            @setEvalBranchQuota(quota);
+            const ops = errors_into[@backingInt(view)].ops;
+            var names: [ops.len][]const u8 = undefined;
+            for (ops, &names) |o, *name| name.* = machine.operations[o].name;
+            const done = names;
+            return EnumOf(&done);
+        }
+
+        /// `op` as one of the operations whose error routes open `view`, null for another.
+        pub fn failedInto(comptime view: View, op: Operation) ?FailedInto(view) {
+            @setEvalBranchQuota(quota);
+            switch (op) {
+                inline else => |o| {
+                    if (comptime !@hasField(FailedInto(view), @tagName(o))) return null;
+                    return @field(FailedInto(view), @tagName(o));
+                },
+            }
+        }
+
+        /// The error `view` holds, as the app core's hooks of the view are handed it: the
+        /// operation that failed, of those whose error routes open it (`FailedInto(view)`), and
+        /// the error's name, its cause and its data.
+        pub fn ErrorOf(comptime view: View) type {
+            return struct {
+                op: FailedInto(view),
+                name: Error,
+                cause: []const u8,
+                data: ?Failure = null,
+            };
+        }
+
+        /// What the hooks of `view` are handed of the error it holds: `void` for a view no error
+        /// route opens, `ErrorOf(view)` for one that only error routes open, and `?ErrorOf(view)`
+        /// for one that another way opens too.
+        pub fn ErrorHeld(comptime view: View) type {
+            const into = errors_into[@backingInt(view)];
+            if (into.ops.len == 0) return void;
+            return if (into.otherwise) ?ErrorOf(view) else ErrorOf(view);
+        }
+
+        /// `held`, the error the frame of `view` holds, as `ErrorHeld(view)`. The runtime gives a
+        /// view only the error of an operation whose error routes open it, and gives one each view
+        /// that only error routes open.
+        pub fn errorHeld(comptime view: View, held: ?ViewError) ErrorHeld(view) {
+            const H = ErrorHeld(view);
+            if (comptime H == void) {
+                if (held) |e|
+                    std.debug.panic("{t} holds the error of {t}, and no error route opens it", .{ view, e.op });
+                return {};
+            }
+            const e = held orelse {
+                if (comptime @typeInfo(H) == .optional) return null;
+                std.debug.panic("{t} holds no error, and only error routes open it", .{view});
+            };
+            const op = failedInto(view, e.op) orelse
+                std.debug.panic("{t} holds the error of {t}, whose error routes don't open it", .{ view, e.op });
+            return ErrorOf(view){ .op = op, .name = e.name, .cause = e.cause, .data = e.data };
+        }
+
+        /// How the error routes reach each view (check.zig).
+        const errors_into = blk: {
+            @setEvalBranchQuota(quota);
+            break :blk check.errorsInto(&tables);
         };
 
         /// Can an effect end with the error `err`? Not with `Busy` or
@@ -1097,7 +1178,9 @@ pub fn Compiled(comptime d: def.Machine) type {
         /// action gives, with its reason, from `cx`, which has the fields the
         /// place may read: `state` (a `*const State`) and `view` (a `?View`)
         /// always; `params` (`ViewParams`) in a `when` and a `requires`;
-        /// `context`, `payload` and `error` in a route; and `answers` in a
+        /// `context`, `payload` and `error` in a route, and `error` in a
+        /// `when` of a view's own action and a `requires`, the one the top
+        /// view holds (`?ErrorInfo`); and `answers` in a
         /// `when`, a `requires` and a route, whose `answer(p, argument)`
         /// gives the app core's answer to the projection `p`. A place
         /// without a condition holds. A condition that reads a param the top
@@ -1140,6 +1223,7 @@ pub fn Compiled(comptime d: def.Machine) type {
                             if (ai == action) return holds(name, .own, view, actionNamed(a.name), .{
                                 .state = cx.state,
                                 .params = paramsOf(@tagName(dv.name), cx.params),
+                                .@"error" = cx.@"error",
                                 .answers = cx.answers,
                                 .window = cx.window,
                                 .given = givenOf(cx),
@@ -1208,6 +1292,7 @@ pub fn Compiled(comptime d: def.Machine) type {
                     if (@backingInt(view) == vi) return holds(r.holds, .requires, at, null, .{
                         .state = cx.state,
                         .params = paramsOf(@tagName(dv.name), cx.params),
+                        .@"error" = cx.@"error",
                         .answers = cx.answers,
                         .window = cx.window,
                     }) == .yes;
@@ -1521,6 +1606,10 @@ pub fn Compiled(comptime d: def.Machine) type {
                 const top = view orelse return untried;
                 for (c.reads) |r| if (paramOfRead(r)) |param| {
                     if (has(G, param) or has(ViewParamsOf(top), param)) continue;
+                    return .{ .can_hold = false, .given = &none };
+                };
+                // A view no error route opens never holds an error.
+                for (c.reads) |r| if (r.of == .@"error" and ErrorHeld(top) == void) {
                     return .{ .can_hold = false, .given = &none };
                 };
                 const types = @typeInfo(@TypeOf(function(name))).@"fn".param_types;

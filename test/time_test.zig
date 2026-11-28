@@ -136,6 +136,7 @@ const Timed = struct {
         comptime view: M.View,
         _: M.WindowRef,
         _: M.ViewParamsOf(view),
+        _: M.ErrorHeld(view),
         _: []const Rt.Running,
     ) M.ViewModelOf(view) {
         const worded = if (t.now == 0) "no time yet" else uim.must(std.fmt.allocPrint(a, "minute {d}", .{

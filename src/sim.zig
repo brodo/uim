@@ -4131,14 +4131,15 @@ pub fn Simulation(comptime M: type) type {
             }
 
             /// The invariants of the open window `w` of `shown`: its stack is one main view with
-            /// others on top, each with its params, and no deeper than the machine's `max_depth`,
-            /// which the runtime fails the machine at; it offers what the runtime offers there, its
-            /// top view's actions, global ones and the app's, or with no view the action that
-            /// closes and the app's; `withheld` is right (`offerHolds`); a blocking call of its
-            /// own keeps out every action but the one that quits, the one that closes and the
-            /// app's; a view other than a main view can be left; the form is the top view's; and a
-            /// close that waits takes no action, and has calls of its window to wait for but while
-            /// a quit waits, which leaves the windows as they are.
+            /// others on top, each with its params and the error it holds (`errorHolds`), and no
+            /// deeper than the machine's `max_depth`, which the runtime fails the machine at; it
+            /// offers what the runtime offers there, its top view's actions, global ones and the
+            /// app's, or with no view the action that closes and the app's; `withheld` is right
+            /// (`offerHolds`); a blocking call of its own keeps out every action but the one that
+            /// quits, the one that closes and the app's; a view other than a main view can be
+            /// left; the form is the top view's; and a close that waits takes no action, and has
+            /// calls of its window to wait for but while a quit waits, which leaves the windows as
+            /// they are.
             fn windowHolds(sim: *Simulator, shown: *const Shown, w: *const OpenWindow, problems: *Problems) Err!void {
                 const depth = sim.rt.depth(w.id);
                 var entries = w.stack.len == depth;
@@ -4148,6 +4149,9 @@ pub fn Simulation(comptime M: type) type {
                         std.meta.activeTag(open.view_model) == frame.view and typed.eql(open.params, frame.params);
                 };
                 if (!entries) try problems.add("Shown.stack is not the open views, each with its params", .{});
+                // A view holds the error of an operation whose error routes open it, and one only
+                // they open holds one whenever it is shown.
+                if (entries) for (0..depth) |i| try errorHolds(sim.rt.frameAt(w.id, i), problems);
                 // The bound the machine declares, which the stacks listed for it are within (stacks.zig).
                 if (w.stack.len > M.max_depth) {
                     var views: []const u8 = "";
@@ -4247,6 +4251,26 @@ pub fn Simulation(comptime M: type) type {
                 }
             }
 
+            /// The error the open view of `frame` holds is one its hooks are handed
+            /// (`M.ErrorHeld`): of an operation whose error routes open it, and there in a view
+            /// only error routes open.
+            fn errorHolds(frame: Rt.Frame, problems: *Problems) Err!void {
+                switch (frame.view) {
+                    inline else => |view| {
+                        const H = M.ErrorHeld(view);
+                        if (frame.@"error") |e| {
+                            if (H == void or M.failedInto(view, e.op) == null)
+                                try problems.add("{t} holds the error of {t}, whose error routes don't open it", .{
+                                    view,
+                                    e.op,
+                                });
+                        } else if (H != void and @typeInfo(H) != .optional) {
+                            try problems.add("{t} holds no error, and only error routes open it", .{view});
+                        }
+                    },
+                }
+            }
+
             /// Does a call of the window `id` run, or wait for an effect a newer call replaced?
             fn windowHasCalls(sim: *Simulator, id: u64) bool {
                 for (sim.rt.calls(sim.scratch.allocator())) |c| {
@@ -4269,6 +4293,7 @@ pub fn Simulation(comptime M: type) type {
                     .state = sim.rt.state(),
                     .view = @as(?M.View, frame.view),
                     .params = frame.params,
+                    .@"error" = frame.errorInfo(),
                     .answers = Answers{ .rt = sim.rt, .window = w.id },
                     .window = @as(?WindowCx, .{ .rt = sim.rt, .window = w.id }),
                     .given = Given{ .rt = sim.rt, .window = w.id },
