@@ -279,10 +279,10 @@ test "the subject's turn holds across windows, and a close that waits hands the 
     const both = try shownOf(rt.send(ids[1], .save, {}, null));
     try expectEqual(0, rt.takeStarted().len);
     try expect(both.blocking(ids[0]) != null and both.blocking(ids[1]) != null);
-    // The first window closes while its writer runs: it waits, closing.
+    // The first window closes while its writer runs: it waits, closing, and takes the quit alone.
     const closing = try shownOf(rt.send(ids[0], .close, {}, null));
     try expect(closing.window(ids[0]).?.closing);
-    try expectEqual(0, closing.window(ids[0]).?.actions.len);
+    try std.testing.expectEqualSlices(M.Action, &.{.quit}, closing.window(ids[0]).?.actions);
     try expect(rt.isClosing(first.call.id) and rt.isStopping(first.call.id));
     // Its `step` hears how the write ended, stopping, and ends it: the window closes.
     const closed = try shownOf(done(rt, first));

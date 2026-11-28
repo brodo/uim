@@ -1256,7 +1256,7 @@ The invariants live in two places:
     one that quits, the one that closes and the app's, and while it asks only what a detached
     call keeps out; a call that asks shows the view it asks with on top and waits for no effect,
     and a view an operation asks with is open only on top, while a call of its window asks with
-    it (ADR 0251); and a closing window takes none, and has
+    it (ADR 0251); and a closing window takes none but the one that quits, and has
     a call of its own to wait for, but while a quit waits, which leaves it open once its last
     call ended. No two windows of a kind have equal params, and no call outlives its window.
     The app's error is of an operation whose error can stay the app's, and its model is built
@@ -1742,7 +1742,7 @@ typedef struct app_window {
     size_t withheld_len;
     uint64_t revision;             // passed back with each message to the window
     uint64_t front;                // the windows opened or brought to the front up to its last time
-    uint8_t closing;               // 1 while a close waits for its calls: it offers no action
+    uint8_t closing;               // 1 while a close waits for its calls: it offers the quit alone
 } app_window;
 
 typedef struct app_shown {

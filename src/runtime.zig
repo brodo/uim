@@ -679,7 +679,7 @@ pub fn Runtime(comptime M: type) type {
         /// changes; the shell passes it back with `send`, `edit` and `slice`.
         /// `error` is the runtime's, not a copy. `form` is the form of the top
         /// view, if it has one. `closing` says that a close waits for its
-        /// calls to end: it offers no action. `front` counts the windows the
+        /// calls to end: it offers no action but the one that quits. `front` counts the windows the
         /// app opened or brought to the front up to its last time: a shell
         /// brings forward, in the order of their numbers, the windows whose
         /// number grew since it drew them.
@@ -3287,7 +3287,7 @@ pub fn Runtime(comptime M: type) type {
         fn sendInner(rt: *Self, w: *Window, action: M.Action, payload: M.Payload, revision: ?u64) Broken!Event {
             const a = rt.scratch.allocator();
             const message: Message = .{ .send = action };
-            if (w.closing) return reject(message, .busy, "the window is closing");
+            if (w.closing) return rt.sendClosing(w, action, payload, revision);
             const frame = w.top();
             const found = if (frame) |f| findAction(f.view, action) else findWithNoView(action);
             if (found) |info| if (info.app) return rt.sendAppInner(w, info, payload);
@@ -3332,6 +3332,37 @@ pub fn Runtime(comptime M: type) type {
             // The form of an answer that needs a valid one is the view's, which `step` reads.
             if (info.def.question) |end| return rt.questionEnded(w, end, action, payload);
             return rt.resolveTarget(w, info.def.do, action, payload, context, info.def.then, form, null);
+        }
+
+        /// An action sent to the window `w`, which is closing: it takes the action that quits
+        /// alone, whatever blocks (ADR 0265), and the quit is reached in no window, as an app
+        /// action sent to the app reaches it, since `w` takes no call more: the call a quit runs
+        /// first is made in no window, and a question it asks there fails it.
+        fn sendClosing(rt: *Self, w: *Window, action: M.Action, payload: M.Payload, revision: ?u64) Broken!Event {
+            const a = rt.scratch.allocator();
+            const message: Message = .{ .send = action };
+            const info = quitIn(w, action) orelse return reject(message, .busy, "the window is closing");
+            if (info.app) return rt.sendAppInner(null, info, payload);
+            if (rt.stale(w, message, revision)) |ev| return ev;
+            // No call of the window keeps the quit out: its condition alone does.
+            if (rt.refusal(w, info, rt.liveState())) |why| switch (why) {
+                .not_available => |reason| return reject(message, .not_available, withheldFor(a, reason)),
+                .busy, .form => return reject(message, .busy, "the window is closing"),
+            };
+            if (indexOf(std.meta.activeTag(payload)) != info.def.payload) return reject(message, .wrong_payload, print(
+                a,
+                "{t} takes {t}, not {t}",
+                .{ action, toEnum(std.meta.Tag(M.Payload), info.def.payload), std.meta.activeTag(payload) },
+            ));
+            return rt.quit(null);
+        }
+
+        /// The action that quits as the window `w` takes it, `action` where it is that one: of its
+        /// top view, or with no view open of the app's; null for another.
+        fn quitIn(w: *const Window, action: M.Action) ?*const m.Accepted {
+            const info = if (w.top()) |f| findAction(f.view, action) else findWithNoView(action);
+            const found = info orelse return null;
+            return if (found.def.do == .quit) found else null;
         }
 
         /// An action of the view a call asks with, the top view of `w`, answers the question or
@@ -4830,9 +4861,9 @@ pub fn Runtime(comptime M: type) type {
 
         /// What the window `w` offers now, in `a`: the actions of its top view,
         /// global and the app's among them, or with no view the action that
-        /// closes and the app's; nothing while a close waits. The actions
-        /// withheld only `with_withheld`, since each asks the app core for its
-        /// words.
+        /// closes and the app's; while a close waits, the action that quits
+        /// alone, where its condition holds. The actions withheld only
+        /// `with_withheld`, since each asks the app core for its words.
         fn offer(rt: *Self, w: *Window, a: Allocator, with_withheld: bool) Offer {
             var actions: std.ArrayList(M.Action) = .empty;
             // While the app decides to quit, the view the call a quit runs first asks with offers
@@ -4845,8 +4876,14 @@ pub fn Runtime(comptime M: type) type {
                 }
                 return .{ .actions = actions.items, .withheld = &.{} };
             }
-            if (rt.status != .running or w.closing) return .{ .actions = &.{}, .withheld = &.{} };
+            if (rt.status != .running) return .{ .actions = &.{}, .withheld = &.{} };
             const live = rt.liveState();
+            if (w.closing) {
+                if (comptime M.quit_action) |action| if (quitIn(w, action)) |info| {
+                    if (rt.refusal(w, info, live) == null) must(actions.append(a, action));
+                };
+                return .{ .actions = actions.items, .withheld = &.{} };
+            }
             const frame = w.top() orelse {
                 for (closer_accepted) |*info| must(actions.append(a, toEnum(M.Action, info.def.action)));
                 for (tables.app) |*info| if (rt.appRefusal(info, live) == null) {

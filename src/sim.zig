@@ -4051,8 +4051,8 @@ pub fn Simulation(comptime M: type) type {
             /// the error or not. Those of a window hold per window, and a problem of one names its
             /// window where the machine names windows: its views, the actions it offers, which
             /// are its top view's, its global ones and the app's, a blocking call that keeps out
-            /// the actions of its window only, and a closing window, which takes none and closes
-            /// when its calls end. No two windows of a kind have equal params, and no call
+            /// the actions of its window only, and a closing window, which takes none but the one
+            /// that quits and closes when its calls end. No two windows of a kind have equal params, and no call
             /// outlives its window, and none asks while it is being cancelled.
             fn generic(sim: *Simulator, shown: *const Shown, problems: *Problems) Err!void {
                 const a = problems.arena;
@@ -4148,9 +4148,9 @@ pub fn Simulation(comptime M: type) type {
             /// app's, or with no view the action that closes and the app's; `withheld` is right
             /// (`offerHolds`); a blocking call of its own keeps out every action but the one that
             /// quits, the one that closes and the app's; a view other than a main view can be
-            /// left; the form is the top view's; and a close that waits takes no action, and has
-            /// calls of its window to wait for but while a quit waits, which leaves the windows as
-            /// they are.
+            /// left; the form is the top view's; and a close that waits takes no action but the one
+            /// that quits, and has calls of its window to wait for but while a quit waits, which
+            /// leaves the windows as they are.
             fn windowHolds(sim: *Simulator, shown: *const Shown, w: *const OpenWindow, problems: *Problems) Err!void {
                 const depth = sim.rt.depth(w.id);
                 var entries = w.stack.len == depth;
@@ -4183,8 +4183,10 @@ pub fn Simulation(comptime M: type) type {
                     try problems.add("Shown.actions differs from availableActions()", .{});
 
                 if (w.closing) {
-                    if (w.actions.len != 0 or w.withheld.len != 0)
-                        try problems.add("actions are offered or withheld while a close waits", .{});
+                    // It takes the action that quits alone.
+                    for (w.actions) |action| if (action != M.quit_action)
+                        try problems.add("{t} is offered while a close waits", .{action});
+                    if (w.withheld.len != 0) try problems.add("actions are withheld while a close waits", .{});
                     // While a quit waits, the windows stay as the quit left them: one whose close
                     // waited stays, closing, once its last call ended, until the session finishes.
                     if (sim.rt.quitPhase() != .waiting and !sim.windowHasCalls(w.id))

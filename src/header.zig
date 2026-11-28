@@ -1324,7 +1324,8 @@ const fixed_types =
     \\ * windows the app opened or brought to the front up to this one's last
     \\ * time: bring forward, in the order of their numbers, the windows whose
     \\ * number grew since they were drawn. `closing` is 1 while a close waits
-    \\ * for the window's calls to end: it offers no action, and leaves the event
+    \\ * for the window's calls to end: it offers no action but the one that
+    \\ * quits, and leaves the event
     \\ * once the last ends. */
     \\typedef struct $p_window {
     \\    $p_window_id id;

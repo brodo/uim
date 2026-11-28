@@ -659,7 +659,9 @@ document and many at once
 - **The close.** The one global action whose `do` is `.close` is taken by every view, whatever is
   on top and whatever blocks; a window with no view offers it and the app's actions. With no call
   of its window running, the window closes at the message. With some, it is `closing`: it takes no
-  action, and each call of it stops (section 5): it takes its steps, every effect it asks for
+  action but the one that quits, whatever blocks, which reaches the quit in no window, as the
+  window takes no call more (section 10); and each call of it stops (section 5): it takes its
+  steps, every effect it asks for
   told to stop, and ends where `step` says so, following no target, `then` or error route; one a
   newer call replaced is waited for until its effect ends. The window closes when the last has
   ended. Its runs of sources are off at the close, and a cancel of one of its calls is refused
@@ -1102,7 +1104,9 @@ An operation's `mode` says what the machine does while its call runs, whatever s
   the view.
 - **The call a quit runs first holds no slot.** Its operation (`at_quit`) names no mode: its
   call is made as a task's call is made, with the mode `concurrent`, beside whatever blocks, the
-  start among it, in the window the quit was sent to, or in none. It follows no target; while it
+  start among it, in the window the quit was sent to, or in none: for a quit sent to the app,
+  and to a window that is closing, whose question would open in a window that goes. It follows
+  no target; while it
   runs the app decides to quit (section 10), and its question opens over the window, a call that
   blocks it among it, as the question of a blocking call that asks does.
 - **Latest wins.** Starting a concurrent operation again replaces its call in flight, which
@@ -1932,7 +1936,7 @@ These are the events the runtime produces, in the reference runtime's names:
   (`blocking(window)`); then its `actions` hold at most the action that quits, the one that
   closes and the app's. While a blocking call asks, the window waits for the person: its
   `actions` are those of the view asked with, as beside a detached call, and a shell draws no
-  blocking call over the view. A `closing` window offers no action,
+  blocking call over the view. A `closing` window offers no action but the one that quits,
   and none of its calls is `cancellable`: a cancel of one is refused as `not_cancellable`.
   `quit` says which part of a quit the app is in (below): `none`; `deciding`, while the call
   of the operation a quit runs first runs, when no window offers an action but the one that call

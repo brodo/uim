@@ -7,7 +7,8 @@
 //!
 //! - The quit is taken while the start runs, and while a blocking call of the window runs: the
 //!   call of `Op.Save` is made beside it, holding no slot, in the window the quit was sent to, or
-//!   in none for one sent to the app. While it runs the app decides: every action is busy, a
+//!   in none for one sent to the app or to a window that is closing, which takes the quit and no
+//!   other action. While it runs the app decides: every action is busy, a
 //!   second quit and a close among them, and so are a cancel of another call and a start of a
 //!   task; a call that ends follows no target, and no job is told to stop.
 //! - Its question opens over a window whose blocking call runs, and takes its answer; the quit
@@ -354,6 +355,29 @@ test "a question of the save of no window fails it with Internal, and the quit g
     const waiting = try shown(done(rt, try started(rt, .@"Op.Save")));
     try expectEqual(.waiting, waiting.quit);
     try expect(done(rt, load) == .finished);
+}
+
+test "a closing window takes the quit alone, and the save runs in no window" {
+    var d: Driven = .{ .rt = undefined, .doc = 0 };
+    try d.init(false);
+    defer d.deinit();
+    _ = try shown(d.send(.work));
+    const work = try started(d.rt, .@"Op.Work");
+    // The close waits for the work, and the window offers the quit alone meanwhile.
+    const closing = (try shown(d.send(.close))).window(d.doc).?;
+    try expect(closing.closing);
+    try expectEqualSlices(M.Action, &.{.quit}, closing.actions);
+    try expectEqual(.busy, try rejected(d.send(.work)));
+
+    const deciding = try shown(d.send(.quit));
+    try expectEqual(.deciding, deciding.quit);
+    const save = try started(d.rt, .@"Op.Save");
+    try expect(save.call.window == null);
+    try expectEqual(0, deciding.window(d.doc).?.actions.len);
+    try expectEqual(.busy, try rejected(d.send(.quit)));
+    try expectEqual(.waiting, (try shown(done(d.rt, save))).quit);
+    try expect(done(d.rt, work) == .finished);
+    try expectEqualSlices(u8, "Op.Save saved;", d.core.steps.items);
 }
 
 test "a log of a session that decided, withdrew and quit replays with every check holding" {
