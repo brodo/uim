@@ -11,6 +11,7 @@
 //!    with a value, and takes a parameter per variable it reads, of the
 //!    variable's type or `?` of it, and each variable is one the machine has.
 //! 1. The parts fit: names are defined once, an action has one payload type,
+//!    what an action is given is a struct of params beside its payload and constants,
 //!    the conditions the machine names exist and read only what their place
 //!    has, as their functions take it there, one that names its reasons takes
 //!    as a `?T` a param the view of its action holds as one, and as a `?A`
@@ -47,8 +48,9 @@
 //!    and its error routes, and the fallbacks it takes where it is reached,
 //!    don't close a view.
 //! 4. Every required param is supplied on every way to a view or operation:
-//!    by the sender, or by a constant of a case or the `otherwise` of a route
-//!    on the way.
+//!    by the sender, by what the action is given, by a `?T` that its `when`
+//!    proves there (`conditions.proven`), or by a constant of a case or the
+//!    `otherwise` of a route on the way.
 //! 5. The texts are text (`texts`): each declaration of the machine's `texts`
 //!    is a constant `[]const u8` or string literal, and the `text` of an enum
 //!    among the types that cross is `fn (E) []const u8`; every text is UTF-8
@@ -80,7 +82,8 @@ const step_answers = [_][]const u8{ "done", "fail" };
 /// `viewModel` if a view has a view model type; `validate` if it has forms;
 /// `subject` if an operation has a subject; `sources` if a source has a
 /// type of request; `whyNot` if a condition names its reasons; `project`
-/// if the machine declares projections; `opens` if a target is an
+/// if the machine declares projections; `given` if an action is given
+/// something; `opens` if a target is an
 /// `.openEach`; and `reopens` if a `then` is a `.reopenWith`. A reading hook
 /// (`reading_hooks`) whose first parameter is a pointer it can write through
 /// is refused too.
@@ -107,6 +110,8 @@ pub fn appCore(comptime T: type, comptime M: type) ?[]const u8 {
     };
     if (!@hasDecl(T, "project") and M.definition.projections.len != 0)
         return name ++ " has no `project` hook for the machine's projections";
+    if (!@hasDecl(T, "given") and M.has_given)
+        return name ++ " has no `given` hook for what the machine's actions are given";
     if (!@hasDecl(T, "windowState")) for (M.definition.windows) |k| {
         if (k.state != null) return name ++ " has no `windowState` hook for the state of " ++ @tagName(k.name);
     };
@@ -133,7 +138,7 @@ pub fn appCore(comptime T: type, comptime M: type) ?[]const u8 {
 /// `*const` app core, so they take `*const T` or `T` by value.
 const reading_hooks = [_][]const u8{
     "state", "windowState", "opens",   "reopens", "prepare", "viewModel", "validate",
-    "doing", "slice",       "subject", "sources", "whyNot",  "project",
+    "doing", "slice",       "subject", "sources", "whyNot",  "project",   "given",
 };
 
 /// The kind the `.reopenWith` of each operation of `t` names, in its own
@@ -252,6 +257,9 @@ pub const Types = struct {
     Context: type,
     Payload: type,
     ErrorInfo: type,
+    /// The compiled machine's `conditions`, whose `proven` says which params an action's
+    /// `when` proves where it stands.
+    conditions: type,
 };
 
 /// The first problem of the machine `d`, whose tables are `tables` and whose
@@ -476,7 +484,7 @@ fn Checker(comptime compiled: Types) type {
                     return say("tasks." ++ @tagName(task.name), "the name is already defined", .{});
                 tasks = tasks ++ .{@tagName(task.name)};
                 if (c.kindNamed("tasks." ++ @tagName(task.name) ++ ".window", task.window)) |p| return p;
-                if (c.condition("tasks." ++ @tagName(task.name), task.when, .task, null)) |p| return p;
+                if (c.condition("tasks." ++ @tagName(task.name), task.when, .task, null, void)) |p| return p;
             }
             if (unique("error_data", d.error_data)) |p| return p;
             if (unique("notifications", d.notifications)) |p| return p;
@@ -526,10 +534,10 @@ fn Checker(comptime compiled: Types) type {
                         if (std.mem.eql(u8, @tagName(cond.name), @tagName(name))) break cond;
                     } else continue;
                     const here = "global.actions." ++ @tagName(a.name) ++ " in " ++ at;
-                    if (c.nullParam(here, cond, view_params.?)) |p| return p;
+                    if (c.nullParam(here, cond, view_params.?, a.given orelse void)) |p| return p;
                 }
                 if (v.requires) |r| {
-                    if (c.condition(at ++ ".requires", r.holds, .requires, view_params)) |p| return p;
+                    if (c.condition(at ++ ".requires", r.holds, .requires, view_params, void)) |p| return p;
                     const leads_to_view = r.otherwise.where == .name and !r.otherwise.replaces and
                         contains(namesOf(d.views), @tagName(r.otherwise.name.?));
                     const leaves = r.otherwise.where == .back or r.otherwise.where == .home;
@@ -543,7 +551,7 @@ fn Checker(comptime compiled: Types) type {
             for (d.routes) |r| {
                 for (r.cases, 0..) |case, i| {
                     const at = std.fmt.comptimePrint("routes.{s}.cases[{d}]", .{ @tagName(r.name), i });
-                    if (c.condition(at, case.when, .route, null)) |p| return p;
+                    if (c.condition(at, case.when, .route, null, void)) |p| return p;
                     if (case.params) |constants| if (nullConstant(at, constants)) |p| return p;
                 }
                 const at = "routes." ++ @tagName(r.name) ++ ".otherwise";
@@ -596,7 +604,7 @@ fn Checker(comptime compiled: Types) type {
                 if (contains(names, name)) return say(at, "the name is already defined", .{});
                 names = names ++ .{name};
                 if (c.kindNamed(at ++ ".window", s.window)) |p| return p;
-                if (c.condition(at, s.when, .source, null)) |p| return p;
+                if (c.condition(at, s.when, .source, null, void)) |p| return p;
                 if (s.runs == .many and s.request == null) return say(
                     at,
                     "it has many runs, but no type of request: set \"request\", or leave out \"runs\"",
@@ -700,7 +708,8 @@ fn Checker(comptime compiled: Types) type {
                 const here = at ++ ".actions." ++ @tagName(a.name);
                 if (names.get(@tagName(a.name)) != null) return say(here, "the action is already defined", .{});
                 names.put(@tagName(a.name), {});
-                if (c.condition(here, a.when, place, Params)) |p| return p;
+                if (a.given) |G| if (givenProblem(here, a, G)) |p| return p;
+                if (c.condition(here, a.when, place, Params, a.given orelse void)) |p| return p;
                 if (place == .app and a.do.where == .close) return say(
                     here,
                     "an app action acts in no window, so it closes none: the action that closes is a global one",
@@ -714,6 +723,42 @@ fn Checker(comptime compiled: Types) type {
                 const runs_operation = a.do.where == .name and contains(namesOf(c.d.operations), @tagName(a.do.name.?));
                 if (a.then != null and !runs_operation)
                     return say(here, "\"then\" needs a \"do\" that is an operation", .{});
+            }
+            return null;
+        }
+
+        /// What is wrong with `G`, what the action `a` at `here` is given, or null: it is a
+        /// struct, each field a param some view, operation or payload declares, of its type
+        /// up to `?`, and none has the name of a field of the action's payload or of one of
+        /// its constants, which fill the same context.
+        fn givenProblem(comptime here: []const u8, comptime a: def.Action, comptime G: type) ?[]const u8 {
+            const at = here ++ ".given";
+            if (@typeInfo(G) != .@"struct") return say(at, "what an action is given is a struct", .{});
+            const s = @typeInfo(G).@"struct";
+            for (s.field_names, s.field_types) |name, F| {
+                const field = at ++ "." ++ name;
+                if (!@hasField(Context, name)) return say(
+                    field,
+                    "no view, operation or payload declares the param; what an action is given fills " ++
+                        "the params of its context",
+                    .{},
+                );
+                const V = Bare(@FieldType(Context, name));
+                if (F != V and F != ?V) return say(
+                    field,
+                    "it is a {s}, but the param of its name is a {s}; a param has one type up to ?",
+                    .{ nameOf(F), nameOf(V) },
+                );
+                if (a.payload) |P| if (@hasField(P, name)) return say(
+                    field,
+                    "the payload has a field of its name too; a send has one value of a name",
+                    .{},
+                );
+                if (a.params) |k| if (@hasField(k.Literal, name)) return say(
+                    field,
+                    "a constant of the action sets it too; a send has one value of a name",
+                    .{},
+                );
             }
             return null;
         }
@@ -761,14 +806,17 @@ fn Checker(comptime compiled: Types) type {
 
         /// The problem of the condition `name` at `place`, where the params
         /// of the top view are `Params` for a view's own action and its
-        /// `requires`: a condition the machine declares, which reads only
-        /// what the place has, each as its function takes it there.
+        /// `requires`, and the action is given `G` (`void` for nothing): a
+        /// condition the machine declares, which reads only what the place
+        /// has, each as its function takes it there. An app action reads
+        /// the params it is given, and the projections of them.
         fn condition(
             comptime c: Self,
             comptime at: []const u8,
             comptime name: ?def.Name,
             comptime place: Place,
             comptime Params: ?type,
+            comptime G: type,
         ) ?[]const u8 {
             const n = @tagName(name orelse return null);
             const cond = for (c.d.conditions) |cond| {
@@ -777,10 +825,12 @@ fn Checker(comptime compiled: Types) type {
             const types_of = @typeInfo(@TypeOf(@field(c.d.holds, n))).@"fn".param_types;
             for (cond.reads, types_of) |r, P| {
                 const what = describe(r);
+                const given = if (c.paramRead(r)) |param| G != void and @hasField(G, param) else false;
                 switch (r.of) {
                     .context, .payload, .@"error" => if (place != .route)
                         return say(at, "the condition \"{s}\" reads {s}, which only a route has", .{ n, what }),
-                    .param, .params, .projection => if (place == .task or place == .source or place == .app) return say(
+                    .param, .params, .projection => if (place == .task or place == .source or
+                        (place == .app and !given)) return say(
                         at,
                         "the condition \"{s}\" reads {s}, which {s} doesn't have",
                         .{ n, what, placeName(place) },
@@ -813,8 +863,19 @@ fn Checker(comptime compiled: Types) type {
                     .{ n, nameOf(T) },
                 );
             }
-            if (place == .own) return c.nullParam(at, cond, Params.?);
+            if (place == .own) return c.nullParam(at, cond, Params.?, G);
+            if (place == .app) return c.nullParam(at, cond, void, G);
             return null;
+        }
+
+        /// The param whose value `r` reads: a param's own, a projection's argument; null for
+        /// the other variables and for a projection the machine doesn't declare.
+        fn paramRead(comptime c: Self, comptime r: def.Read) ?[]const u8 {
+            return switch (r.of) {
+                .param => @tagName(r.name.?),
+                .projection => if (c.projectionNamed(r.name.?)) |p| @tagName(p.of.name.?) else null,
+                else => null,
+            };
         }
 
         fn placeName(comptime place: Place) []const u8 {
@@ -825,24 +886,26 @@ fn Checker(comptime compiled: Types) type {
         }
 
         /// The problem of the condition `cond`, which stands at `at` in an
-        /// action of a view whose params are `Params`, if it names its
-        /// reasons and takes as a `T` a param the view holds as a `?T`: the
-        /// function is not called for a null one, so no reason would say
+        /// action of a view whose params are `Params`, given `G` (`void` for
+        /// none of either), if it names its reasons and takes as a `T` a
+        /// param the action is given as a `?T`, or the view holds as one:
+        /// the function is not called for a null one, so no reason would say
         /// why the action is not offered.
         fn nullParam(
             comptime c: Self,
             comptime at: []const u8,
             comptime cond: def.Condition,
             comptime Params: type,
+            comptime G: type,
         ) ?[]const u8 {
-            if (cond.why == null or Params == void) return null;
+            if (cond.why == null or (Params == void and G == void)) return null;
             const types_of = @typeInfo(@TypeOf(@field(c.d.holds, @tagName(cond.name)))).@"fn".param_types;
             for (cond.reads, types_of) |r, P| {
                 const T = P orelse continue;
                 switch (r.of) {
                     .param => {
-                        if (!@hasField(Params, @tagName(r.name.?))) continue;
-                        const V = @FieldType(Params, @tagName(r.name.?));
+                        const Held = heldBy(G, Params, @tagName(r.name.?)) orelse continue;
+                        const V = @FieldType(Held, @tagName(r.name.?));
                         if (@typeInfo(V) != .optional or @typeInfo(T) == .optional) continue;
                         return say(
                             at,
@@ -854,8 +917,8 @@ fn Checker(comptime compiled: Types) type {
                     .projection => {
                         const p = c.projectionNamed(r.name.?).?;
                         const param = @tagName(p.of.name.?);
-                        if (!@hasField(Params, param)) continue;
-                        if (@typeInfo(@FieldType(Params, param)) != .optional or T == ?p.type) continue;
+                        const Held = heldBy(G, Params, param) orelse continue;
+                        if (@typeInfo(@FieldType(Held, param)) != .optional or T == ?p.type) continue;
                         return say(
                             at,
                             "the condition \"{s}\" names its reasons, but its function takes the projection {s} " ++
@@ -866,6 +929,15 @@ fn Checker(comptime compiled: Types) type {
                     else => {},
                 }
             }
+            return null;
+        }
+
+        /// The struct a condition reads the param `name` from, in an action given `G` of a
+        /// view whose params are `Params`: `G` where it has it, `Params` where it has it, and
+        /// null for neither.
+        fn heldBy(comptime G: type, comptime Params: type, comptime name: []const u8) ?type {
+            if (G != void and @hasField(G, name)) return G;
+            if (Params != void and @hasField(Params, name)) return Params;
             return null;
         }
 
@@ -1483,11 +1555,13 @@ fn Checker(comptime compiled: Types) type {
                 const own = view_required[vi] | window;
                 for (d.global, c.t.global) |a, ta| if (inherits(tv, ta)) {
                     const at = "global.actions." ++ @tagName(a.name) ++ " (sent in " ++ @tagName(v.name) ++ ")";
-                    if (c.walk(at, ta, supplied(a, own), &required, &kind_required)) |p| return p;
+                    const sent = supplied(a, own) | proven(vi, .global, a);
+                    if (c.walk(at, ta, sent, &required, &kind_required)) |p| return p;
                 };
                 for (v.actions, tv.actions) |a, ta| {
                     const at = "views." ++ @tagName(v.name) ++ ".actions." ++ @tagName(a.name);
-                    if (c.walk(at, ta, supplied(a, own), &required, &kind_required)) |p| return p;
+                    const sent = supplied(a, own) | proven(vi, .own, a);
+                    if (c.walk(at, ta, sent, &required, &kind_required)) |p| return p;
                 }
                 if (tv.requires) |otherwise| {
                     const at = "views." ++ @tagName(v.name) ++ ".requires";
@@ -1496,7 +1570,8 @@ fn Checker(comptime compiled: Types) type {
             }
             for (d.app, c.t.app) |a, info| {
                 const at = "app.actions." ++ @tagName(a.name);
-                if (c.walk(at, info.def.*, supplied(a, 0), &required, &kind_required)) |p| return p;
+                const sent = supplied(a, 0) | proven(null, .app, a);
+                if (c.walk(at, info.def.*, sent, &required, &kind_required)) |p| return p;
             }
             if (c.follow("start", &.{c.t.start}, 0, &required, &kind_required)) |p| return p;
             for (c.t.windows, kind_required) |k, r| {
@@ -1511,10 +1586,22 @@ fn Checker(comptime compiled: Types) type {
         }
 
         /// What the action `a` supplies when it is sent in a view that
-        /// requires `view_required`: those, its constants, and the fields its
-        /// payload always has.
+        /// requires `view_required`: those, its constants, the fields its
+        /// payload always has, and those it is always given.
         fn supplied(comptime a: def.Action, comptime view_required: Names) Names {
-            return view_required | constantNames(a.params) | fields(a.payload, .required);
+            return view_required | constantNames(a.params) | fields(a.payload, .required) | fields(a.given, .required);
+        }
+
+        /// The params the `when` of `a` proves where the view at `view` takes it, null for
+        /// an app action, at `place`: each it is given, or the view holds, as a `?T`, that its
+        /// condition holds for no value with null (`conditions.proven`).
+        fn proven(comptime view: ?usize, comptime place: Place, comptime a: def.Action) Names {
+            if (a.when == null) return 0;
+            const at: ?compiled.View = if (view) |i| @fromBackingInt(i) else null;
+            var out: Names = 0;
+            const of = @field(compiled.conditions.Place, @tagName(place));
+            for (compiled.conditions.proven(at, of, a)) |name| out |= bit(name);
+            return out;
         }
 
         fn walk(

@@ -290,6 +290,16 @@ one message after another may read the event of its one window (`Runtime(M).One`
     once for the app, as long as the live state stands
     ([ADR 0196](../../docs/adr/index.md#0196),
     [ADR 0224](../../docs/adr/index.md#0224)).
+    What is selected, and what a form holds, are values of the model too: an action that acts on
+    one names the type of what the app core **gives** it (`given`), which the app core answers
+    with its `given` hook from the model, typed by the view and the action, and which fills the
+    action's context by its names as a payload does. The action's `when` reads a param from it,
+    and every projection of that param, so a command of the menu bar acts on the item selected
+    with the condition and the dialog of the item's context menu. The runtime keeps the answer
+    beside the answers of the projections, as long as the live state stands, and the context of
+    a send takes the answer its availability read; the checks prove a required param there where
+    the condition holds for no value with it null
+    ([ADR 0267](../../docs/adr/0267-an-action-takes-what-the-app-core-gives-it.md)).
     Each view gets its own **view model**
     (`App.view_model`), so shells render data without computing anything. The machine names a
     type for each view model, so the compiler checks what the app core builds. A `Shown` event
@@ -385,7 +395,11 @@ one message after another may read the event of its one window (`Runtime(M).One`
     and one whose `whyNot` has no words for a reason, two reasons of one C name, a projection a
     condition reads that the machine doesn't declare, one whose answer has many values, one
     that takes no param, one read in a task, an app core without `project` for a machine with
-    projections, a simulator's
+    projections, what an action is given that names no param, has another type than the param or
+    the name of a field of its payload, a condition with reasons that takes as a `T` a param
+    given as a `?T`, a required param given as a `?T` whose condition proves nothing, or that
+    is not tried, an app core without `given` for a machine whose actions are given something,
+    a simulator's
     world without `fail` where an executor fails with an error that carries data, an
     exploration handed a maker that is not a `*const`, an app action, which acts in no window,
     that goes on to a view
@@ -399,7 +413,11 @@ one message after another may read the event of its one window (`Runtime(M).One`
     sources, turned on and off by request and condition, and the messages of a run; the
     actions withheld for a reason of their condition, with their words; the conditions that
     read a projection of the model that takes a param, and the answers kept while the live
-    state stands; a quit taken on every view, which waits for the calls that run; one route
+    state stands; actions given the item selected by the app core, whose condition is that of
+    the item's menu with its reasons, whose send opens a dialog with it, the hook asked once per
+    action while the live state stands, the trial that proves a param where a condition holds
+    for no value with it null, a view of 1098 places given a value, and an exploration of them
+    that replays its log; a quit taken on every view, which waits for the calls that run; one route
     reached by two actions whose payloads differ, whose dialog and operations take the params
     each payload fills; the windows: a
     machine of three kinds and some sixty views, windows opened, brought to the front, reopened
@@ -423,7 +441,7 @@ one message after another may read the event of its one window (`Runtime(M).One`
   - Uses: A toy `App`; the test acts as the host. A machine that names no windows is driven
     through its one window, whose event the test reads (`test/one_window.zig`)
   - Zig: `test/runtime_test.zig`, `test/steps_test.zig`, `test/sources_test.zig`,
-    `test/reasons_test.zig`, `test/projections_test.zig`, `test/quit_test.zig`,
+    `test/reasons_test.zig`, `test/projections_test.zig`, `test/given_test.zig`, `test/quit_test.zig`,
     `test/turns_test.zig`, `test/turns_spike_test.zig`, `test/two_payloads_spike_test.zig`,
     `test/windows_spike_test.zig`, `test/stopping_spike_test.zig`, `test/reopen_with_spike_test.zig`,
     `test/question_spike_test.zig`, `test/at_quit_test.zig`

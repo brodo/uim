@@ -379,6 +379,14 @@ the params of its view (section 7).
 - `params`: Constants added to the action's context (section 3.2), e.g.
   `.of(.{ .format = .pdf })`. Lets two actions share a dialog. A constant sets its param to a
   value; it is never null
+- `given`: The type of what the app core gives the action, a struct, such as the note selected
+  for a menu bar's Delete or the file typed into a dialog for a command that opens another
+  ([ADR 0267](../../docs/adr/0267-an-action-takes-what-the-app-core-gives-it.md)). The app core
+  answers it by its `given` hook (section 10) from its model; the shell sends nothing for it. Its
+  fields fill the action's context by their names (section 3.2), and its `when` reads them as
+  params (section 6). An action of a view, a global one and an app's may have one; the type is
+  that of the action where a view takes it, `M.GivenOf(view, action)`, `void` for nothing, and
+  `M.GivenOf(null, action)` for an app's action
 - `then`: Only allowed when `do` is an operation. Replaces that operation's `then` for this
   action, e.g. a link in Settings that opens a browser but keeps Settings open
 
@@ -427,9 +435,19 @@ Params carry context from one view to the next, such as the note a context menu 
 ```
 
 - **Context.** Each action has a context: the params of its window (section 3.5), plus the top
-  view's params, plus the action's `params`, plus its payload, plus the `params` of each way of
-  a route it takes (section 4). Later ones win. An app action's context starts empty. The context stays with the action while it is resolved, through routes, operations and
-  their error routes, and only a way of a route adds to it.
+  view's params, plus what the app core gives the action (`given`, section 3.1), plus the
+  action's `params`, plus its payload, plus the `params` of each way of a route it takes
+  (section 4). Later ones win. What the action is given, its constants and its payload name no
+  field in common: one value of one name per send. A field it is given as null is null in the
+  context, as its `when` read it. An app action's context starts with what it is given. The
+  context stays with the action while it is resolved, through routes, operations and their error
+  routes, and only a way of a route adds to it.
+- **Given.** What the app core gives an action is a value of its model at the send, as fresh as
+  a payload: the answer its `when` read where it reads it, asked once per message and kept while
+  the live state stands (section 10). So a command of a menu bar, a toolbar or a key acts on what
+  is selected, with the condition and the dialog of the item's context menu, and a dialog hands
+  what was typed into it to the dialog that takes its place. A log holds none of it: a replay
+  asks the app core again.
 - **Declaring.** A view or an operation declares the params it holds with `params`, a struct
   like `payload`, here `const NoteTitle = struct { id: []const u8, title: ?[]const u8 = null };`.
 - **Scoping.** A view that opens takes only its declared fields from the context, and an
@@ -446,7 +464,9 @@ Params carry context from one view to the next, such as the note a context menu 
   a name and a type.
 - **Required params.** Every param that isn't `?T` is supplied on every way that leads to the
   view or operation (section 9). An action that only makes sense with an optional param says so
-  in its `when`.
+  in its `when`: a param the action is given as a `?T`, or the top view holds as one, is
+  supplied where the `when` holds for no value with the param null, which the checks try at
+  compile time (section 9).
 - **One type per name.** A param or payload field has the same type wherever its name appears
   in the machine, up to `?`, the params of the kinds of windows among them: `id: []const u8` in
   one view and `id: ?[]const u8` in another is fine, `id: u32` is not. They are fields of one
@@ -603,8 +623,9 @@ document and many at once
   replay gives the window those of the session without asking `reopens`
   ([architecture.md](architecture.md), section 5.2).
 - **The start and the app.** The machine's `start` runs in no window. So do the app's actions,
-  offered whatever window is in front and with none, with an empty context and a condition that
-  reads the live state of the app alone, and the app's tasks and sources. A call made in no window
+  offered whatever window is in front and with none, with a context of what each is given alone
+  (section 3.1) and a condition that reads the live state of the app and what the action is
+  given, and the app's tasks and sources. A call made in no window
   holds the app's slot, which keeps out the app's actions but the quit and no action of a window;
   an error of one that its operation routes none of falls back to the machine's `errors` alone.
   An error of one routed to a target that opens a window or brings one forward is shown in that
@@ -1150,7 +1171,7 @@ The variables:
 | `.state(.@"a.b")` | the value of the live state at the path through its structs, of the field's type | everywhere |
 | `.live` | the live state, whole: `State` or `*const State` | everywhere |
 | `.view` | the top view: `View`; `?View` in a route, where no view may be open yet | everywhere |
-| `.param(.name)` | a param of the top view, of its type `T` or `?T`; in a route, the field of the context, `?T` | not in a task or a source |
+| `.param(.name)` | a param of the top view, of its type `T` or `?T`, or of what the action is given (below); in a route, the field of the context, `?T` | not in a task or a source |
 | `.projection(.name)` | the app core's answer to a projection for its param, as `.param` reads it: `A`, or `?A` where the param may be null (section 6.1) | not in a task or a source |
 | `.params` | the params of the top view, whole: the view's params type in its own action and its `requires`, `void` for a view without one; `ViewParams` in a global action | not in a route, a task or a source |
 | `.context` | the action's context: `Context` | a route |
@@ -1159,8 +1180,16 @@ The variables:
 | `.window(.@"a.b")` | the value of the live state of the window at the path through the structs of its kind's `state`, of one type in every kind it is read in (section 3.5) | where a window is: not in an app action, task or source, nor in a route reached in no window |
 
 What stands in no window, an app action and a task or a source of the app, reads the live state
-of the app alone: no `.view`, param, params, projection or `.window`. A route reached in no
-window reads no projection and no `.window`.
+of the app alone: no `.view`, param, params, projection or `.window`, but for what an app action
+is given. A route reached in no window reads no projection and no `.window`.
+
+**In the `when` of an action given something** (`given`, section 3.1), `.param(.name)` reads the
+field of that name of what the action is given, where its type has one, of its type `T` or
+`?T`, in place of the top view's; and so does every projection of that param. So the condition
+of a context menu's item, which reads the param of the menu, says the same item of the menu bar,
+whose action is given the item selected: one condition, with its reasons, for both. A field
+given as null, nothing selected, gives the reason of the function that takes it as a `?T`; one
+that takes a `T` is not called for it, as for a param the top view holds null.
 
 `View`, `ViewParams`, `Context`, `Payload` and `ErrorInfo` are those of the compiled machine,
 `M = uim.Compiled(machine)`. A function can name them because the machine names its namespace,
@@ -1170,11 +1199,11 @@ function of `M`'s types would be a value made of itself.
 - **A parameter has the type of its variable, or `?` of it.** A `?T` parameter gets the value,
   or null where the variable may be null. A function that takes `anytype` gets the value as it
   is.
-- **A param the top view doesn't hold:** the condition doesn't hold there, and its function is
-  not called. A param that is null doesn't hold for a function that takes a `T`; one that takes
-  a `?T` gets the null. So for a projection of the param: neither the function nor the app core
-  is asked where the view doesn't hold it, and where it is null an answer's type `A` doesn't
-  hold and `?A` gets null.
+- **A param the top view doesn't hold,** and the action isn't given: the condition doesn't hold
+  there, and its function is not called. A param that is null doesn't hold for a function that
+  takes a `T`; one that takes a `?T` gets the null. So for a projection of the param: neither
+  the function nor the app core is asked where the view doesn't hold it, and where it is null an
+  answer's type `A` doesn't hold and `?A` gets null.
 - **A condition that reads nothing but the top view** is worked out at compile time wherever
   the view is known then: for the actions of a view, global ones among them, and its `requires`.
 - **A condition that holds for no values of what it reads beside the view** can't hold there.
@@ -1184,6 +1213,14 @@ function of `M`'s types would be a value made of itself.
   each value of its answer, of `?A` where the view holds the param as a `?T` and the function
   takes a `?A`. A condition with another variable, or more combinations, is taken as able to
   hold.
+- **A condition that holds for no values with a param null proves the param there.** In the
+  `when` of an action, a param the action is given as a `?T`, or the top view holds as one, is
+  tried null, with each projection of it, beside every combination of the values of the other
+  variables, tried as above; where the condition holds for none, the param is there wherever it
+  holds, and counts as supplied on the ways from the action (section 9,
+  `M.conditions.proven(view, place, action)`). A function that takes the param as a `T`, or a
+  projection of it as an `A`, holds for none, as it is not called for a null one; one with a
+  variable of many values beside it, or more combinations, proves nothing.
 - **A condition that is tried runs at compile time,** and so does one of a case of a route,
   tried for the ways a place takes (`M.conditions.waysOf`). Its function reads only its
   parameters and what compile time can:
@@ -1231,9 +1268,9 @@ pub fn canSync(signed: bool, status: SyncStatus) uim.Holds(SyncWithheld) {
   (`M.conditions.reasonsIn`). One that is not tried, as one that reads a string or the live
   state, can give each reason in the view. A reason it gives in no view where an action's
   `when` names it, and a condition with reasons that no action's `when` names, are compile
-  errors; so is a param a view holds as a `?T` that its function takes as a `T`, or a
-  projection of it whose answer it takes as an `A`, since the function is not called for a null
-  one and no reason would say why.
+  errors; so is a param a view holds, or an action is given, as a `?T` that its function takes
+  as a `T`, or a projection of it whose answer it takes as an `A`, since the function is not
+  called for a null one and no reason would say why.
 - **The compiled machine types them:** `M.Reason` is a union with a case for each condition
   that names its reasons, holding its enum, `M.ReasonOf(condition)`, and `M.reasonOf(condition,
   why)` makes one. Each reason also has a flat id, its place among every reason of every
@@ -1249,8 +1286,13 @@ an action of the app, which no view accepts, `requiresOf(view)`,
 stands where; `canHold(view,
 source, place)` says whether the `when` of an action can hold in a view, and `reasonsIn(view,
 source, place)` which reasons it can give there; `verdict(view, action, cx)` says what the
-`when` of an action gives, `.yes` or `.no` with its reason, null for none; and
-`valueOf(variable, state)` reads a variable of the state from a live state.
+`when` of an action gives, `.yes` or `.no` with its reason, null for none, where `cx.given`
+answers `of(view, action)` for an action given something; `proven(view, place, action)` names
+the params its `when` proves there; and `valueOf(variable, state)` reads a variable of the state
+from a live state. `M.GivenOf(view, action)` is the type of what an action is given where a view
+takes it, `void` for nothing and a null view for an app's action, looked up in a table by view
+and action made once per machine; `M.given_places` lists the places given something, and
+`M.GivenParamsOf(view)` is what the `given` hook is handed of the top view.
 
 ### 6.1 Projections
 
@@ -1685,12 +1727,20 @@ such as `views.Home.actions.open: reaches Item without its required params: id`:
   reached does (section 5.2), such as `windows.Doc.errors.Cancelled: the detached operation
   Op.Sync leaves an error to it, so it can't close a view`.
 - An action, a case of a route or its `otherwise` has a constant that is null.
+- What an action is given (`given`, section 3.1) is not a struct, or has a field that is no param
+  some view, operation or payload declares, is of another type than the param up to `?`, or has
+  the name of a field of the action's payload or of one of its constants, such as
+  `views.Home.actions.open.given.id: the payload has a field of its name too; a send has one
+  value of a name`.
 - A view or operation can be reached without one of its required params. A param counts as
   supplied if the view the action is sent in requires it, if the action sets it in `params`,
-  if the action's payload requires it, if the window it is in requires it, or if a way of a route
-  on the way to it sets it. Each way is followed with what it supplies. A window opened or
-  reopened needs the required params of its kind the same way. `start`, a task of the app and a
-  `requires` supply none but the window's.
+  if the action's payload requires it, if the action is given it as a `T`, if the window it is
+  in requires it, or if a way of a route on the way to it sets it. A param the action is given
+  as a `?T`, or the view holds as one, counts where the action's `when` proves it: where the
+  condition holds for no value of what it reads with the param null, tried at compile time
+  (section 6). Each way is followed with what it supplies. A window opened or reopened needs the
+  required params of its kind the same way. `start`, a task of the app and a `requires` supply
+  none but the window's.
 - `texts` is not a struct, has a field, or declares something that is not a constant text; a
   text is not UTF-8 or holds a zero byte. The `text` of an enum among the types that cross is
   not `fn (E) []const u8`, the `text` of a union is not `fn (std.meta.Tag(U)) []const u8`, or
@@ -1706,6 +1756,10 @@ such as `views.Home.actions.open: reaches Item without its required params: id`:
   <prefix>_Secret tells a shell that a field is secret; a type of the machine is named
   otherwise`.
 
+- A condition with reasons in the `when` of an action takes as a `T` a param the action is
+  given as a `?T`, or a projection of it as an `A`, as for a param the view holds as a `?T`
+  (section 6). The trial and `canHold` take the fields of what an action is given as params the
+  place holds, and an app action's condition reads them, with the projections of them.
 - A condition with reasons gives one of them for no value of what it reads in any view where
   an action's `when` names it and can hold, or no action's `when` names it (section 6), such as
   `conditions.canSync: it gives the reason syncing for no value of what it reads, in any view
@@ -1796,6 +1850,7 @@ too, for a machine small enough to afford it: `comptime uim.stacks.problemAtComp
 machine needs, such as `step` for a machine with effects, `prepare` for one whose operations
 have a request type, `sources` for one with a source with a type of request, `whyNot` for
 one with a condition that names its reasons, `project` for one that declares projections,
+`given` for one with an action given something,
 `windowState` for one with a kind of window with a state, `opens` for one with an
 `.openEach` and `reopens` for one with a `.reopenWith`. One without is
 a compile error that names the hook, such as
@@ -2104,13 +2159,24 @@ Calls and steps:
   The runtime asks it when a condition first reads a projection of an argument there, and keeps
   the answer, per window and once for the app, as long as the live state. A machine that
   declares projections needs it.
+- `given(view, action, window, params, running)` answers what the app core gives an action
+  (section 3.1) where `view`, the top view of the window, takes it, with the view's params, or
+  gives an action of the app, with no view, no window and no params: a value of
+  `M.GivenOf(view, action)` from the model, such as the item selected or what a form holds. It
+  is no message and no payload: the shell sends nothing for it, and a log holds none of it. The
+  runtime asks it where the action's `when` first reads a param of it, or the action is sent,
+  and keeps the answer, per window and once for the app, beside the answers of the projections
+  and as long as the live state; the context of a send takes the answer its availability read.
+  The hook switches over the actions, so a place it is not asked for is `comptime unreachable`.
+  A machine with an action given something needs it.
 - The live state is built once per message, and again after a hook that can change the model
   (`step`, `apply_error`, `on_progress`, `edit`, `on_refused`, `on_open`, `on_close`,
   `on_external`, `on_source_ended`) or when
   the calls in flight change; so is the form of the top view, and so are the answers of the
-  projections.
+  projections and what the actions are given.
   The reading hooks, `state`, `prepare`, `view_model`, `validate`, `doing`, `why_not`, `slice`,
-  `subject`, `reopens`, `sources` and `project`, change nothing: the runtime calls them on a read-only app
+  `subject`, `reopens`, `sources`, `project` and `given`, change nothing: the runtime calls them
+  on a read-only app
   core, and what one
   allocates comes from the arena it is handed. What is worth keeping is kept by a hook that
   changes the model ([ADR 0062](../../docs/adr/index.md#0062)).
@@ -2144,6 +2210,7 @@ The hooks:
 - `on_progress(op, call, data)`
 - `doing(op, call)`: a text
 - `project(projection, argument, running)`: the answer of a projection for an argument
+- `given(view, action, window, params, running)`: what an action is given where a view takes it
 - `slice(view, list, params, offset, limit)`: the items of the range, as a list, or nothing
   if the app core has none
 

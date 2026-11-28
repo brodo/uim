@@ -45,7 +45,8 @@ pub const Machine = struct {
     max_depth: usize = 8,
     /// The app's actions, offered whatever window is in front and with
     /// none: sent with no window, or to a window where no action of its
-    /// own has the name, they act in no window, with an empty context.
+    /// own has the name, they act in no window, with a context of what each
+    /// is given alone.
     app: []const Action = &.{},
     /// The conditions the machine names, each with the variables it reads.
     conditions: []const Condition = &.{},
@@ -361,6 +362,13 @@ pub const Action = struct {
     /// Constants added to the action's context: `.of(.{ .format = .pdf })`.
     /// Each sets its param to a value; none is null.
     params: ?Constants = null,
+    /// The type of what the app core gives the action, a struct: its `given` hook answers it
+    /// from the model, such as the item selected, and its fields fill the action's context by
+    /// their names after the top view's params. The action's `when` reads a param of its name
+    /// from it, and every projection of that param. Each field is a param some view, operation
+    /// or payload declares, of its type up to `?`, and none has the name of a field of the
+    /// payload or of a constant.
+    given: ?type = null,
 };
 
 /// The constant params of an action, or of a case or the `otherwise` of a route: a struct

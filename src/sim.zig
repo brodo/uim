@@ -1206,7 +1206,8 @@ pub fn Simulation(comptime M: type) type {
                         .view => top.view,
                         .projection => answer: {
                             const p = comptime M.conditions.projectionRead(v);
-                            const argument = M.conditions.argumentOf(p, top.params) orelse break :answer null;
+                            const argument = M.conditions.argumentOf(p, top.params) orelse
+                                givenArgument(rt, window, top.view, p) orelse break :answer null;
                             break :answer rt.answer(window, p, argument);
                         },
                         else => M.conditions.valueOf(v, state),
@@ -1216,6 +1217,18 @@ pub fn Simulation(comptime M: type) type {
                 }
                 out[k] = @intCast(in.at + combination);
             }
+        }
+
+        /// The argument of the projection `p` that an action of `view`, the top view of the
+        /// open window `window`, is given where the view holds none: the param of the first
+        /// place there whose type has it, null where none has it or it is given as null.
+        fn givenArgument(rt: *Rt, window: u64, view: M.View, comptime p: M.Projection) ?M.ArgumentOf(p) {
+            if (comptime !M.has_given) return null;
+            const param = comptime @tagName(M.definition.projections[@backingInt(p)].of.name.?);
+            inline for (M.given_places) |place| if (comptime place.view != null and @hasField(place.type, param)) {
+                if (view == place.view.?) return @field(rt.givenOf(window, place.view, place.action), param);
+            };
+            return null;
         }
 
         /// The place of `p` in `points`, or null if the machine has no such point.
@@ -1310,6 +1323,17 @@ pub fn Simulation(comptime M: type) type {
 
             pub fn answer(x: Answers, comptime p: M.Projection, argument: M.ArgumentOf(p)) M.AnswerOf(p) {
                 return x.rt.answer(x.window, p, argument);
+            }
+        };
+
+        /// What the app core gives the actions of the top view of an open window, which a
+        /// condition the simulator tries reads.
+        const Given = struct {
+            rt: *Rt,
+            window: u64,
+
+            pub fn of(x: Given, comptime view: ?M.View, comptime action: M.Action) M.GivenOf(view, action) {
+                return x.rt.givenOf(x.window, view, action);
             }
         };
 
@@ -4247,6 +4271,7 @@ pub fn Simulation(comptime M: type) type {
                     .params = frame.params,
                     .answers = Answers{ .rt = sim.rt, .window = w.id },
                     .window = @as(?WindowCx, .{ .rt = sim.rt, .window = w.id }),
+                    .given = Given{ .rt = sim.rt, .window = w.id },
                 };
                 var matched: usize = 0;
                 for (viewOf(frame.view).accepts) |*info| {

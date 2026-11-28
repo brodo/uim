@@ -677,6 +677,58 @@ pub fn Compiled(comptime d: def.Machine) type {
             break :blk &done;
         };
 
+        /// A place an action is given something by the app core: the view that accepts it,
+        /// null for an app action, which acts in no window, the action, and the type of what
+        /// it is given there, the `given` of the action that view takes (`def.Action.given`).
+        pub const GivenPlace = struct { view: ?View, action: Action, type: type };
+
+        /// Every place an action is given something: the actions each view takes, its own and
+        /// the global ones, in the order of the views and of what each accepts, then the app's.
+        /// The app core's `given` hook answers for each.
+        pub const given_places: []const GivenPlace = blk: {
+            @setEvalBranchQuota(quota);
+            var out: []const GivenPlace = &.{};
+            for (tables.views, 0..) |v, vi| for (v.accepts) |*info| {
+                if (info.app) continue;
+                const G = actionDef(Owner.of(info), info.place).given orelse continue;
+                const view: View = @fromBackingInt(vi);
+                out = out ++ .{GivenPlace{ .view = view, .action = @fromBackingInt(info.def.action), .type = G }};
+            };
+            for (tables.app) |*info| if (d.app[info.place].given) |G| {
+                out = out ++ .{GivenPlace{ .view = null, .action = @fromBackingInt(info.def.action), .type = G }};
+            };
+            break :blk out;
+        };
+
+        /// Is an action given something somewhere?
+        pub const has_given = given_places.len != 0;
+
+        /// The type of what the app core gives `action` where `view` accepts it, or the app's
+        /// action for a null view; `void` where it is given nothing. A lookup in a table by view
+        /// and action, made once per machine.
+        pub fn GivenOf(comptime view: ?View, comptime action: Action) type {
+            const row: usize = if (view) |v| @backingInt(v) else d.views.len;
+            return given_types[row * action_names.len + @backingInt(action)];
+        }
+
+        /// What the app core's `given` hook is handed of the top view: its params where `view`
+        /// accepts the action, nothing for an app action.
+        pub fn GivenParamsOf(comptime view: ?View) type {
+            return if (view) |v| ViewParamsOf(v) else void;
+        }
+
+        /// The type of what each place is given, by `view * actions + action`, the app's
+        /// actions in the row after the views'.
+        const given_types: [(d.views.len + 1) * action_names.len]type = blk: {
+            @setEvalBranchQuota(quota);
+            var out: [(d.views.len + 1) * action_names.len]type = @splat(void);
+            for (given_places) |p| {
+                const row: usize = if (p.view) |v| @backingInt(v) else d.views.len;
+                out[row * action_names.len + @backingInt(p.action)] = p.type;
+            }
+            break :blk out;
+        };
+
         /// What can lead to each operation (check.zig).
         const reach: []const check.Reach = blk: {
             @setEvalBranchQuota(quota);
@@ -699,6 +751,7 @@ pub fn Compiled(comptime d: def.Machine) type {
                 .Context = Context,
                 .Payload = Payload,
                 .ErrorInfo = ErrorInfo,
+                .conditions = conditions,
             };
             if (check.problem(types, d, &tables)) |p| break :blk p;
             if (check.texts(d, crossings.types())) |p| break :blk p;
@@ -724,14 +777,15 @@ pub fn Compiled(comptime d: def.Machine) type {
                     if (@backingInt(conditions.conditionOf(name)) != ci) continue;
                     stands = true;
                     const view: ?View = if (owner == .app) null else @fromBackingInt(vi);
-                    const tried = conditions.trial(name, conditions.placeOf(owner), view);
+                    const G = actionDef(owner, info.place).given orelse void;
+                    const tried = conditions.trial(name, conditions.placeOf(owner), view, G);
                     for (&given, tried.given) |*all, here| all.* = all.* or here;
                 };
                 for (tables.app) |*info| {
                     const name = d.app[info.place].when orelse continue;
                     if (@backingInt(conditions.conditionOf(name)) != ci) continue;
                     stands = true;
-                    const tried = conditions.trial(name, .app, null);
+                    const tried = conditions.trial(name, .app, null, d.app[info.place].given orelse void);
                     for (&given, tried.given) |*all, here| all.* = all.* or here;
                 }
                 if (!stands) return at ++ ": it names its reasons, but no action's `when` names it, " ++
@@ -1082,22 +1136,25 @@ pub fn Compiled(comptime d: def.Machine) type {
                 switch (owner) {
                     .view => |v| inline for (d.views, 0..) |dv, vi| if (@backingInt(v) == vi) {
                         inline for (dv.actions, 0..) |a, ai| if (a.when) |name| {
-                            if (ai == action) return holds(name, .own, @as(View, @fromBackingInt(vi)), .{
+                            const view: View = @fromBackingInt(vi);
+                            if (ai == action) return holds(name, .own, view, actionNamed(a.name), .{
                                 .state = cx.state,
                                 .params = paramsOf(@tagName(dv.name), cx.params),
                                 .answers = cx.answers,
                                 .window = cx.window,
+                                .given = givenOf(cx),
                             });
                         };
                     },
                     .global => inline for (d.global, 0..) |a, ai| if (a.when) |name| {
                         if (ai == action) switch (cx.view.?) {
-                            inline else => |top| return holds(name, .global, top, .{
+                            inline else => |top| return holds(name, .global, top, actionNamed(a.name), .{
                                 .state = cx.state,
                                 .params = paramsOf(@tagName(top), cx.params),
                                 .all = cx.params,
                                 .answers = cx.answers,
                                 .window = cx.window,
+                                .given = givenOf(cx),
                             }),
                         };
                     },
@@ -1107,13 +1164,39 @@ pub fn Compiled(comptime d: def.Machine) type {
             }
 
             /// What the `when` of the app's action at `action` says, from
-            /// `cx.state`, the live state of the app, which is all it reads.
+            /// `cx.state`, the live state of the app, and what the action is
+            /// given, `cx.given`, with the answers of the projections of it in
+            /// no window, `cx.answers`, for an action given something.
             pub fn appVerdict(action: usize, cx: anytype) Verdict {
                 @setEvalBranchQuota(quota);
                 inline for (d.app, 0..) |a, ai| if (a.when) |name| {
-                    if (ai == action) return holds(name, .app, null, .{ .state = cx.state });
+                    if (ai == action) return holds(name, .app, null, actionNamed(a.name), .{
+                        .state = cx.state,
+                        .given = givenOf(cx),
+                        .answers = answersOf(cx),
+                    });
                 };
                 return .yes;
+            }
+
+            /// What the app core gives the action whose `when` is asked, `cx.given`, where `cx`
+            /// has it: its `of(view, action)` answers `GivenOf(view, action)`, asked where the
+            /// condition reads a param of it.
+            fn givenOf(cx: anytype) FieldOr(@TypeOf(cx), "given") {
+                return if (comptime @hasField(@TypeOf(cx), "given")) cx.given else {};
+            }
+
+            /// The answers of the projections `cx` has, where it has them.
+            fn answersOf(cx: anytype) FieldOr(@TypeOf(cx), "answers") {
+                return if (comptime @hasField(@TypeOf(cx), "answers")) cx.answers else {};
+            }
+
+            fn FieldOr(comptime Cx: type, comptime name: []const u8) type {
+                return if (@hasField(Cx, name)) @FieldType(Cx, name) else void;
+            }
+
+            fn actionNamed(comptime name: def.Name) Action {
+                return @field(Action, @tagName(name));
             }
 
             /// The `requires` of `view`, which is on top. A condition that
@@ -1121,7 +1204,8 @@ pub fn Compiled(comptime d: def.Machine) type {
             pub fn requires(view: View, cx: anytype) bool {
                 @setEvalBranchQuota(quota);
                 inline for (d.views, 0..) |dv, vi| if (dv.requires) |r| {
-                    if (@backingInt(view) == vi) return holds(r.holds, .requires, @as(View, @fromBackingInt(vi)), .{
+                    const at: View = @fromBackingInt(vi);
+                    if (@backingInt(view) == vi) return holds(r.holds, .requires, at, null, .{
                         .state = cx.state,
                         .params = paramsOf(@tagName(dv.name), cx.params),
                         .answers = cx.answers,
@@ -1139,7 +1223,7 @@ pub fn Compiled(comptime d: def.Machine) type {
                 } else {
                     inline for (d.routes, 0..) |r, ri| if (@backingInt(route) == ri) {
                         inline for (r.cases, 0..) |c, ci| {
-                            if (ci == case) return holds(c.when, .route, null, cx) == .yes;
+                            if (ci == case) return holds(c.when, .route, null, null, cx) == .yes;
                         }
                     };
                     return true;
@@ -1153,7 +1237,7 @@ pub fn Compiled(comptime d: def.Machine) type {
                     return true;
                 } else {
                     inline for (d.tasks, 0..) |t, ti| if (t.when) |name| {
-                        if (@backingInt(task) == ti) return holds(name, .task, null, cx) == .yes;
+                        if (@backingInt(task) == ti) return holds(name, .task, null, null, cx) == .yes;
                     };
                     return true;
                 }
@@ -1166,7 +1250,7 @@ pub fn Compiled(comptime d: def.Machine) type {
                     return true;
                 } else {
                     inline for (d.sources, 0..) |s, si| if (s.when) |name| {
-                        if (@backingInt(source) == si) return holds(name, .source, null, cx) == .yes;
+                        if (@backingInt(source) == si) return holds(name, .source, null, null, cx) == .yes;
                     };
                     return true;
                 }
@@ -1174,20 +1258,21 @@ pub fn Compiled(comptime d: def.Machine) type {
 
             /// Can the `when` of the action at `place` among the actions of
             /// `owner` hold where `view` accepts the action? Not if it reads a
-            /// param `view` doesn't hold, nor if it holds in `view` for no
-            /// values of what it reads beside the view, where those have few
-            /// values each (`valueCount`) and at most `tried_values`
-            /// combinations. The runtime never makes such an action available
-            /// there, and the simulator has no point for it.
+            /// param neither `view` holds nor the action is given, nor if it
+            /// holds in `view` for no values of what it reads beside the view,
+            /// where those have few values each (`valueCount`) and at most
+            /// `tried_values` combinations. The runtime never makes such an
+            /// action available there, and the simulator has no point for it.
             pub fn canHold(comptime view: View, comptime owner: Owner, comptime place: usize) bool {
-                const name = actionDef(owner, place).when orelse return true;
-                return comptime possible(name, placeOf(owner), if (owner == .app) null else view);
+                const a = actionDef(owner, place);
+                const name = a.when orelse return true;
+                return comptime possible(name, placeOf(owner), if (owner == .app) null else view, a.given orelse void);
             }
 
             /// Can the `when` of the app's action at `place` hold, offered with no window?
             pub fn canHoldApp(comptime place: usize) bool {
                 const name = d.app[place].when orelse return true;
-                return comptime possible(name, .app, null);
+                return comptime possible(name, .app, null, d.app[place].given orelse void);
             }
 
             /// The reasons the `when` of the action at `place` among the
@@ -1198,9 +1283,11 @@ pub fn Compiled(comptime d: def.Machine) type {
             /// where it reads a variable of many values.
             pub fn reasonsIn(comptime view: View, comptime owner: Owner, comptime place: usize) []const Reason {
                 comptime {
-                    const name = actionDef(owner, place).when orelse return &.{};
+                    const a = actionDef(owner, place);
+                    const name = a.when orelse return &.{};
                     const W = declOf(name).why orelse return &.{};
-                    const given = trial(name, placeOf(owner), if (owner == .app) null else view).given;
+                    const view_at: ?View = if (owner == .app) null else view;
+                    const given = trial(name, placeOf(owner), view_at, a.given orelse void).given;
                     var out: []const Reason = &.{};
                     for (given, 0..) |g, i| if (g) {
                         out = out ++ .{@unionInit(Reason, @tagName(name), valueAt(W, i))};
@@ -1309,7 +1396,7 @@ pub fn Compiled(comptime d: def.Machine) type {
             /// Where a condition stands: the `when` of a view's own action, of
             /// a global one or of an app action, a `requires`, a case of a
             /// route, the `when` of a task or of a source.
-            const Place = enum { own, global, app, requires, route, task, source };
+            pub const Place = enum { own, global, app, requires, route, task, source };
 
             fn placeOf(comptime owner: Owner) Place {
                 return switch (owner) {
@@ -1331,13 +1418,17 @@ pub fn Compiled(comptime d: def.Machine) type {
                 return @field(d.holds, @tagName(name));
             }
 
-            /// The type of the value of `r` at `place`, in `view` where it is known.
-            fn Value(comptime r: def.Read, comptime place: Place, comptime view: ?View) type {
+            /// The type of the value of `r` at `place`, in `view` where it is known, for an
+            /// action given `G` (`void` for nothing): a param of `G` from it, another from
+            /// the view's params.
+            fn Value(comptime r: def.Read, comptime place: Place, comptime view: ?View, comptime G: type) type {
                 return switch (r.of) {
                     .live => *const State,
                     .state => check.fieldAt(State, @tagName(r.name.?)).?,
                     .view => if (place == .route) ?View else View,
-                    .param => if (view) |v|
+                    .param => if (has(G, @tagName(r.name.?)))
+                        @FieldType(G, @tagName(r.name.?))
+                    else if (view) |v|
                         @FieldType(ViewParamsOf(v), @tagName(r.name.?))
                     else
                         @FieldType(Context, @tagName(r.name.?)),
@@ -1345,19 +1436,24 @@ pub fn Compiled(comptime d: def.Machine) type {
                     .context => Context,
                     .payload => Payload,
                     .@"error" => ?ErrorInfo,
-                    // The answer where the view holds the param as a `T`; `?` of it
-                    // where it may be null, as in a route.
+                    // The answer where the view holds the param as a `T`, or the action is
+                    // given it as one; `?` of it where it may be null, as in a route.
                     .projection => blk: {
                         const p = projectionOf(r.name.?);
                         const A = AnswerOf(p);
-                        const held = if (view) |v| ViewParamsOf(v) else void;
                         const param = argumentName(p);
-                        if (held != void and @hasField(held, param) and
-                            @typeInfo(@FieldType(held, param)) != .optional) break :blk A;
+                        const held = if (has(G, param)) G else if (view) |v| ViewParamsOf(v) else void;
+                        if (has(held, param) and @typeInfo(@FieldType(held, param)) != .optional) break :blk A;
                         break :blk ?A;
                     },
                     .window => WindowValue(@tagName(r.name.?)),
                 };
+            }
+
+            /// Does `c` read a param of `G`, what its action is given, or a projection of one?
+            fn readsGiven(comptime c: def.Condition, comptime G: type) bool {
+                for (c.reads) |r| if (paramOfRead(r)) |param| if (has(G, param)) return true;
+                return false;
             }
 
             /// The param whose value the variable `r` takes from the top
@@ -1385,11 +1481,11 @@ pub fn Compiled(comptime d: def.Machine) type {
             /// The arguments of the function of `name` at `place`: the type
             /// of each parameter, or that of the value of its variable for
             /// one of `anytype`.
-            fn Args(comptime name: def.Name, comptime place: Place, comptime view: ?View) type {
+            fn Args(comptime name: def.Name, comptime place: Place, comptime view: ?View, comptime G: type) type {
                 const c = declOf(name);
                 const types = @typeInfo(@TypeOf(function(name))).@"fn".param_types;
                 var out: [c.reads.len]type = undefined;
-                for (&out, c.reads, types) |*T, r, P| T.* = P orelse Value(r, place, view);
+                for (&out, c.reads, types) |*T, r, P| T.* = P orelse Value(r, place, view, G);
                 return @Tuple(&out);
             }
 
@@ -1399,24 +1495,23 @@ pub fn Compiled(comptime d: def.Machine) type {
                 return true;
             }
 
-            /// Can the condition `name` hold at `place` in `view`, by what
-            /// it reads? Not if it reads a param the view doesn't hold; nor
-            /// if it holds for no values of what it reads beside the view,
-            /// where each of them has few (`valueCount`) and they have at
-            /// most `tried_values` combinations, each tried. One that reads
-            /// nothing but the view holds or not for good.
-            fn possible(comptime name: def.Name, comptime place: Place, comptime view: ?View) bool {
-                return trial(name, place, view).can_hold;
+            /// Can the condition `name` hold at `place` in `view`, for an action given `G`, by
+            /// what it reads? Not if it reads a param neither the view holds nor the action is
+            /// given; nor if it holds for no values of what it reads beside the view, where
+            /// each of them has few (`valueCount`) and they have at most `tried_values`
+            /// combinations, each tried. One that reads nothing but the view holds or not for
+            /// good.
+            fn possible(comptime name: def.Name, comptime place: Place, comptime view: ?View, comptime G: type) bool {
+                return trial(name, place, view, G).can_hold;
             }
 
-            /// What trying the condition `name` at `place` in `view` says:
-            /// whether it can hold there (`possible`), and the reasons it
-            /// can give there, a flag for each value of the enum of a
-            /// condition that names its reasons, in its order. Where it
-            /// can't hold it gives none, and where it is not tried, every
-            /// one. A condition without reasons is tried until a value holds;
-            /// one with reasons with every value, to gather its reasons.
-            fn trial(comptime name: def.Name, comptime place: Place, comptime view: ?View) Trial {
+            /// What trying the condition `name` at `place` in `view`, for an action given `G`,
+            /// says: whether it can hold there (`possible`), and the reasons it can give there,
+            /// a flag for each value of the enum of a condition that names its reasons, in its
+            /// order. Where it can't hold it gives none, and where it is not tried, every one.
+            /// A condition without reasons is tried until a value holds; one with reasons with
+            /// every value, to gather its reasons.
+            fn trial(comptime name: def.Name, comptime place: Place, comptime view: ?View, comptime G: type) Trial {
                 @setEvalBranchQuota(quota);
                 const c = declOf(name);
                 const count = if (c.why) |W| @typeInfo(W).@"enum".field_names.len else 0;
@@ -1425,24 +1520,24 @@ pub fn Compiled(comptime d: def.Machine) type {
                 const untried: Trial = .{ .can_hold = true, .given = &all };
                 const top = view orelse return untried;
                 for (c.reads) |r| if (paramOfRead(r)) |param| {
-                    const P = ViewParamsOf(top);
-                    if (P == void or !@hasField(P, param)) return .{ .can_hold = false, .given = &none };
+                    if (has(G, param) or has(ViewParamsOf(top), param)) continue;
+                    return .{ .can_hold = false, .given = &none };
                 };
                 const types = @typeInfo(@TypeOf(function(name))).@"fn".param_types;
                 var counts: [c.reads.len]usize = undefined;
                 var total: usize = 1;
                 for (c.reads, types, &counts) |r, P, *n| {
-                    n.* = if (r.of == .view) 1 else valueCount(Tried(r, P, place, top)) orelse return untried;
+                    n.* = if (r.of == .view) 1 else valueCount(Tried(r, P, place, top, G)) orelse return untried;
                     total *= n.*;
                     if (total > tried_values) return untried;
                 }
                 var can_hold = false;
                 var given = none;
                 for (0..total) |combination| {
-                    var args: Args(name, place, view) = undefined;
+                    var args: Args(name, place, view, G) = undefined;
                     var rest = combination;
                     for (c.reads, types, counts, 0..) |r, P, n, i| {
-                        args[i] = if (r.of == .view) top else valueAt(Tried(r, P, place, top), rest % n);
+                        args[i] = if (r.of == .view) top else valueAt(Tried(r, P, place, top, G), rest % n);
                         rest /= n;
                     }
                     const said = @call(.auto, function(name), args);
@@ -1455,18 +1550,110 @@ pub fn Compiled(comptime d: def.Machine) type {
                 return .{ .can_hold = can_hold, .given = &done };
             }
 
-            /// The value of the param `param` where a condition stands at
-            /// `place`: the top view's in `cx.params`, the context's in a route.
-            fn paramValue(comptime param: []const u8, comptime place: Place, cx: anytype) ParamValue(
-                param,
-                place,
-                @TypeOf(cx),
-            ) {
-                return if (place == .route) @field(cx.context, param) else @field(cx.params, param);
+            /// The params the `when` of `a`, an action at `place` where `view` takes it, null
+            /// for an app action, proves there: each param it reads, by itself or by a
+            /// projection, that the action is given as a `?T`, or the view holds as one where
+            /// the action is not given it, and that the condition holds for no value of what it
+            /// reads with the param null (`proves`). On a way from the action, a required param
+            /// of a view or an operation it proves is supplied. `place` is `.own`, `.global`
+            /// or `.app`.
+            pub fn proven(comptime view: ?View, comptime place: Place, comptime a: def.Action) []const []const u8 {
+                comptime {
+                    @setEvalBranchQuota(quota);
+                    const name = a.when orelse return &.{};
+                    const G = a.given orelse void;
+                    const P = if (view) |v| ViewParamsOf(v) else void;
+                    var tried: []const []const u8 = &.{};
+                    var out: []const []const u8 = &.{};
+                    for (declOf(name).reads) |r| {
+                        const param = paramOfRead(r) orelse continue;
+                        if (indexOf(tried, param) != null) continue;
+                        tried = tried ++ .{param};
+                        const Held = if (has(G, param)) G else if (has(P, param)) P else continue;
+                        if (@typeInfo(@FieldType(Held, param)) != .optional) continue;
+                        if (proves(name, place, view, G, param)) out = out ++ .{param};
+                    }
+                    return out;
+                }
             }
 
-            fn ParamValue(comptime param: []const u8, comptime place: Place, comptime Cx: type) type {
-                return @FieldType(@FieldType(Cx, if (place == .route) "context" else "params"), param);
+            /// Does the condition `name` at `place` in `view`, for an action given `G`, hold
+            /// for no value of what it reads with the param `param` null? Then the param is
+            /// there wherever it holds. It is tried as `trial` tries a condition: the param and
+            /// each projection of it null, the view at its value, and every other variable at
+            /// each of its values, each of few (`valueCount`), in at most `tried_values`
+            /// combinations; one with another variable, or more combinations, proves nothing.
+            /// One whose function takes the param or a projection of it as a `T` or an `A`
+            /// holds for none, as it is not called for a null one, and one that can't hold
+            /// there proves it for good.
+            fn proves(
+                comptime name: def.Name,
+                comptime place: Place,
+                comptime view: ?View,
+                comptime G: type,
+                comptime param: []const u8,
+            ) bool {
+                @setEvalBranchQuota(quota);
+                if (!possible(name, place, view, G)) return true;
+                const c = declOf(name);
+                const types = @typeInfo(@TypeOf(function(name))).@"fn".param_types;
+                for (c.reads, types) |r, P| if (tiedTo(r, param) and !takesNull(r, P)) return true;
+                var counts: [c.reads.len]usize = undefined;
+                var total: usize = 1;
+                for (c.reads, types, &counts) |r, P, *n| {
+                    n.* = if (tiedTo(r, param))
+                        1
+                    else if (r.of == .view)
+                        (if (view == null) return false else 1)
+                    else
+                        valueCount(Tried(r, P, place, view, G)) orelse return false;
+                    total *= n.*;
+                    if (total > tried_values) return false;
+                }
+                for (0..total) |combination| {
+                    var args: Args(name, place, view, G) = undefined;
+                    var rest = combination;
+                    for (c.reads, types, counts, 0..) |r, P, n, i| {
+                        if (tiedTo(r, param)) {
+                            args[i] = null;
+                        } else if (r.of == .view) {
+                            args[i] = view.?;
+                        } else args[i] = valueAt(Tried(r, P, place, view, G), rest % n);
+                        rest /= n;
+                    }
+                    const said = @call(.auto, function(name), args);
+                    if (if (c.why == null) said else said == .yes) return false;
+                }
+                return true;
+            }
+
+            /// Does `r` read the param `param`, by itself or by a projection of it?
+            fn tiedTo(comptime r: def.Read, comptime param: []const u8) bool {
+                const read = paramOfRead(r) orelse return false;
+                return std.mem.eql(u8, read, param);
+            }
+
+            /// The value of the param `param` where a condition stands at `place`, for an
+            /// action given `G`: the context's in a route, what the action is given, `given`,
+            /// where `G` has it, and the top view's in `cx.params` otherwise.
+            fn paramValue(
+                comptime param: []const u8,
+                comptime place: Place,
+                comptime G: type,
+                cx: anytype,
+                given: G,
+            ) ParamValue(param, place, G, @TypeOf(cx)) {
+                if (comptime place == .route) {
+                    return @field(cx.context, param);
+                } else if (comptime has(G, param)) {
+                    return @field(given, param);
+                } else return @field(cx.params, param);
+            }
+
+            fn ParamValue(comptime param: []const u8, comptime place: Place, comptime G: type, comptime Cx: type) type {
+                if (place == .route) return @FieldType(@FieldType(Cx, "context"), param);
+                if (has(G, param)) return @FieldType(G, param);
+                return @FieldType(@FieldType(Cx, "params"), param);
             }
 
             /// What trying a condition in a view says (`trial`).
@@ -1478,8 +1665,14 @@ pub fn Compiled(comptime d: def.Machine) type {
             /// and the function takes a `T`, which doesn't hold for null: the
             /// answer `A` of a projection where it may be null and the
             /// function takes an `A`.
-            fn Tried(comptime r: def.Read, comptime P: ?type, comptime place: Place, comptime view: View) type {
-                const V = Value(r, place, view);
+            fn Tried(
+                comptime r: def.Read,
+                comptime P: ?type,
+                comptime place: Place,
+                comptime view: ?View,
+                comptime G: type,
+            ) type {
+                const V = Value(r, place, view, G);
                 if (r.of == .projection) {
                     const A = AnswerOf(projectionOf(r.name.?));
                     return if (V == ?A and !takesNull(r, P)) A else V;
@@ -1495,22 +1688,33 @@ pub fn Compiled(comptime d: def.Machine) type {
             /// it says, with its reason if it names its reasons. Where it
             /// can't hold, or a param it takes as a `T` is null, or the param
             /// of a projection whose answer it takes as an `A`, it doesn't,
-            /// for no reason, and the app core is asked for no answer.
-            fn holds(comptime name: def.Name, comptime place: Place, comptime view: ?View, cx: anytype) Verdict {
+            /// for no reason, and the app core is asked for no answer. In the
+            /// `when` of `action`, a param the action is given is read from what
+            /// the app core gives it, `cx.given.of(view, action)`, asked only
+            /// where the condition reads one.
+            fn holds(
+                comptime name: def.Name,
+                comptime place: Place,
+                comptime view: ?View,
+                comptime action: ?Action,
+                cx: anytype,
+            ) Verdict {
                 if (problem) |p| @compileError(p);
-                if (comptime !possible(name, place, view)) return .{ .no = null };
+                const G = if (action) |act| GivenOf(view, act) else void;
+                if (comptime !possible(name, place, view, G)) return .{ .no = null };
                 const c = comptime declOf(name);
                 if (comptime view != null and onlyView(c)) return .yes;
                 const types = @typeInfo(@TypeOf(function(name))).@"fn".param_types;
+                const given: G = if (comptime readsGiven(c, G)) cx.given.of(view, action.?) else undefined;
                 // A param that is null where the function can't take its null: no
                 // projection is asked for.
                 inline for (c.reads, types) |r, P| if (comptime paramOfRead(r) != null and !takesNull(r, P)) {
-                    const value = paramValue(comptime paramOfRead(r).?, place, cx);
+                    const value = paramValue(comptime paramOfRead(r).?, place, G, cx, given);
                     if (comptime @typeInfo(@TypeOf(value)) == .optional) {
                         if (value == null) return .{ .no = null };
                     }
                 };
-                var args: Args(name, place, view) = undefined;
+                var args: Args(name, place, view, G) = undefined;
                 inline for (c.reads, types, 0..) |r, P, i| switch (r.of) {
                     .live => args[i] = if ((P orelse void) == State) cx.state.* else cx.state,
                     .state => args[i] = stateValue(@tagName(r.name.?), cx.state),
@@ -1519,7 +1723,7 @@ pub fn Compiled(comptime d: def.Machine) type {
                     else
                         cx.view,
                     .param => {
-                        const value = paramValue(@tagName(r.name.?), place, cx);
+                        const value = paramValue(@tagName(r.name.?), place, G, cx, given);
                         if (comptime @typeInfo(@TypeOf(value)) == .optional and !takesNull(r, P)) {
                             args[i] = value.?;
                         } else args[i] = value;
@@ -1527,7 +1731,7 @@ pub fn Compiled(comptime d: def.Machine) type {
                     // The app core's answer for the argument; none asked for a null one.
                     .projection => {
                         const p = comptime projectionOf(r.name.?);
-                        const value = paramValue(argumentName(p), place, cx);
+                        const value = paramValue(argumentName(p), place, G, cx, given);
                         if (comptime @typeInfo(@TypeOf(value)) != .optional) {
                             args[i] = cx.answers.answer(p, value);
                         } else if (value) |argument| {
@@ -1780,7 +1984,7 @@ pub fn Compiled(comptime d: def.Machine) type {
                 return switch (r.of) {
                     .live => State,
                     .params => ViewParams,
-                    else => Value(r, .route, null),
+                    else => Value(r, .route, null, void),
                 };
             }
 
@@ -1838,7 +2042,7 @@ pub fn Compiled(comptime d: def.Machine) type {
             ) bool {
                 const c = declOf(name);
                 const types = @typeInfo(@TypeOf(function(name))).@"fn".param_types;
-                var args: Args(name, .route, null) = undefined;
+                var args: Args(name, .route, null, void) = undefined;
                 for (c.reads, types, 0..) |r, P, i| {
                     const value = routeValue(r, from, digits[indexOfRead(vars, r).?]);
                     if (paramOfRead(r) != null and !takesNull(r, P)) {
@@ -2428,6 +2632,11 @@ pub fn valueIndex(comptime T: type, value: T) usize {
 /// `F` without its `?`.
 pub fn Bare(comptime F: type) type {
     return if (@typeInfo(F) == .optional) @typeInfo(F).optional.child else F;
+}
+
+/// Does `T`, a struct or `void` for none, have a field `name`?
+fn has(comptime T: type, comptime name: []const u8) bool {
+    return T != void and @hasField(T, name);
 }
 
 /// The name of `T` without its namespace.

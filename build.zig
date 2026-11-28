@@ -35,7 +35,7 @@ pub fn build(b: *std.Build) void {
         "test/hosted_points_test.zig",         "test/hosted_exploration_test.zig", "test/secret_test.zig",
         "test/question_spike_test.zig",        "test/asks_test.zig",               "test/asks_end_test.zig",
         "test/scripts_test.zig",               "test/type_names_spike_test.zig",   "test/at_quit_test.zig",
-        "test/given_spike_test.zig",           "test/asks_cancelling_test.zig",    "test/fallbacks_test.zig",
+        "test/given_test.zig",                 "test/asks_cancelling_test.zig",    "test/fallbacks_test.zig",
         "test/view_error_spike_test.zig",      "test/app_error_spike_test.zig",    "test/many_reasons_test.zig",
     }) |path| {
         const tests = b.addTest(.{
@@ -376,6 +376,39 @@ pub fn build(b: *std.Build) void {
             .name = "app_core_without_reopens",
             .@"error" = "app_core_without_reopens.Core has no `reopens` hook for the params of Doc " ++
                 "a call of Op.Make reopens its window with",
+        },
+        .{
+            .name = "given_proves_nothing",
+            .@"error" = "error: views.Home.actions.delete: reaches Confirm without its required params: id",
+        },
+        .{
+            .name = "given_not_tried",
+            .@"error" = "error: views.Home.actions.delete: reaches Confirm without its required params: id",
+        },
+        .{
+            .name = "given_unknown_param",
+            .@"error" = "error: views.Home.actions.go.given.nope: no view, operation or payload declares the " ++
+                "param; what an action is given fills the params of its context",
+        },
+        .{
+            .name = "given_of_another_type",
+            .@"error" = "error: views.Home.actions.open.given.id: it is a u32, but the param of its name is a " ++
+                "[]const u8; a param has one type up to ?",
+        },
+        .{
+            .name = "given_beside_payload",
+            .@"error" = "error: views.Home.actions.open.given.id: the payload has a field of its name too; " ++
+                "a send has one value of a name",
+        },
+        .{
+            .name = "given_null_without_reason",
+            .@"error" = "error: views.Home.actions.delete: the condition \"idle\" names its reasons, but its " ++
+                "function takes the param id as a []const u8, which is not called while the param is null here: " ++
+                "it takes a ?[]const u8",
+        },
+        .{
+            .name = "app_core_without_given",
+            .@"error" = "app_core_without_given.Core has no `given` hook for what the machine's actions are given",
         },
     }) |case| {
         const refused = b.addTest(.{

@@ -28,7 +28,9 @@ The API of each part is described at the top of its file and on its declarations
   a flat id (`M.reasonId(reason)`), and those the `when` of an action can give in a view
   (`M.conditions.reasonsIn`), the projections of the model that take a param, with the type of
   each one's argument and answer (`M.Projection`, `M.ArgumentOf(p)`, `M.AnswerOf(p)`), and the
-  argument the params of a view hold (`M.conditions.argumentOf`), the request of a source
+  argument the params of a view hold (`M.conditions.argumentOf`), what the app core gives an
+  action where a view takes it, looked up by the view and the action (`M.GivenOf(view, action)`,
+  `M.given_places`), and the params its `when` proves there (`M.conditions.proven`), the request of a source
   (`M.SourceRequestOf(source)`), what the app core gives for a source of one run or of many
   (`M.SourceRequestsOf(source)`) and the source of a kind or a task
   (`M.sourceOfKind(kind)`, `M.sourceOfTask(task)`), the kinds of windows, a window with its
@@ -68,8 +70,8 @@ The API of each part is described at the top of its file and on its declarations
   with an entry for each open view (`OpenView`), each
   with the view model the app core built for it with that event, and the actions withheld for
   a reason of their condition (`Withheld`), each with the words of the app core's `whyNot`, and
-  the answers of the app core's `project` to the projections the conditions read, kept while
-  the live state stands (`answer`)
+  the answers of the app core's `project` to the projections the conditions read, and what its
+  `given` gives the actions, kept while the live state stands (`answer`, `givenOf`)
 - `src/typed.zig`: Copying, comparing, hashing and picking values of a machine's types, and a
   value as a log holds it (`typed.logged`), where its type declares `logged`
 - `src/form_store.zig`: `FormStore(M)`, the values of a machine's forms as an app core holds
@@ -120,7 +122,8 @@ The API of each part is described at the top of its file and on its declarations
   the source. It reports now and
   then for a step a call has left, which must be refused as stale. It holds the actions a shown
   event withholds to their conditions, and counts each reason a view can give as a point. It
-  reads the answer of a projection for the top view's param as an input of the conditions. It
+  reads the answer of a projection for the top view's param, or for the one an action of it is
+  given, as an input of the conditions. It
   runs sessions through a host, which run the world as the executor of an effect, or answer the
   effect themselves as the shell, by a coin of their seed, and count the points of the machine
   they reach, as the replay of their history does: on the host's threads (`simulateHosted`), or

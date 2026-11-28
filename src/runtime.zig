@@ -947,6 +947,15 @@ pub fn Runtime(comptime M: type) type {
                 sources: *const fn (Allocator, *const anyopaque, ?M.WindowRef, M.Source) []const M.SourceRequest,
                 onSourceEnded: *const fn (*anyopaque, ?M.WindowRef, M.SourceRequest, ?OpError) void,
                 project: *const fn (Allocator, *const anyopaque, ?M.WindowRef, M.Argument, []const Running) M.Answer,
+                given: *const fn (
+                    Allocator,
+                    *const anyopaque,
+                    ?M.WindowRef,
+                    ?M.View,
+                    M.Action,
+                    ?M.ViewParams,
+                    []const Running,
+                ) M.Context,
             };
 
             /// Wraps a pointer to an implementation. Each hook that is about
@@ -964,7 +973,7 @@ pub fn Runtime(comptime M: type) type {
             /// and its params, or none: a call has `call.window`, null for one made in no
             /// window. The app core keeps what is a window's by its id. The reading hooks,
             /// `state`, `windowState`, `opens`, `reopens`, `prepare`, `viewModel`, `validate`, `doing`,
-            /// `whyNot`, `slice`, `subject`, `sources` and `project`, are called on a `*const`
+            /// `whyNot`, `slice`, `subject`, `sources`, `project` and `given`, are called on a `*const`
             /// implementation and take `*const T` or `T`: `of` refuses one that takes a pointer it
             /// can write through. What one allocates comes from its arena. The other hooks take
             /// `*T` and change the model.
@@ -1034,6 +1043,15 @@ pub fn Runtime(comptime M: type) type {
             ///   and kept, per window and once for the app, as long as the live state is. It
             ///   switches over the projections, so one without an answer doesn't compile. It may
             ///   be left out if the machine declares none.
+            /// - `given(arena, comptime view: ?M.View, comptime action, window: ?M.WindowRef,
+            ///   params: M.GivenParamsOf(view), running) M.GivenOf(view, action)`: what the app
+            ///   core gives `action` where `view`, the top view of the window, takes it, with the
+            ///   view's params, or gives the app's `action`, with a null view, window and nothing
+            ///   for params: a value of the model, such as the item selected. It is asked where
+            ///   the action's `when` first reads it while the live state stands, or the action is
+            ///   sent, and kept as long as the live state is; the context of a send takes the
+            ///   answer its `when` read. It switches over the actions, so a place given nothing
+            ///   is `comptime unreachable`. It may be left out if no action is given anything.
             /// And any of:
             /// - `applyError(comptime op, call: Call(op), err) void`: an error of a call that no
             ///   `step` saw: `Busy`, when the slot is taken and the call is not prepared, the
@@ -1360,6 +1378,30 @@ pub fn Runtime(comptime M: type) type {
                             },
                         }
                     }
+                    /// The hook typed by the place, found among the places alone.
+                    fn givenHook(
+                        a: Allocator,
+                        p: *const anyopaque,
+                        window: ?M.WindowRef,
+                        view: ?M.View,
+                        action: M.Action,
+                        params: ?M.ViewParams,
+                        in_flight: []const Running,
+                    ) M.Context {
+                        @setEvalBranchQuota(1_000_000);
+                        inline for (M.given_places) |at| if (sameView(view, at.view) and action == at.action) {
+                            const of_view: M.GivenParamsOf(at.view) =
+                                if (at.view) |v| @field(params.?, @tagName(v)) else {};
+                            const value: M.GivenOf(at.view, at.action) =
+                                reader(p).given(a, at.view, at.action, window, of_view, in_flight);
+                            var out: M.Context = .{};
+                            inline for (@typeInfo(at.type).@"struct".field_names) |name| {
+                                @field(out, name) = @field(value, name);
+                            }
+                            return out;
+                        };
+                        unreachable; // only a place an action is given something asks
+                    }
                     const vtable: VTable = .{
                         .state = stateHook,
                         .windowState = windowState,
@@ -1385,6 +1427,7 @@ pub fn Runtime(comptime M: type) type {
                         .sources = sourcesHook,
                         .onSourceEnded = onSourceEnded,
                         .project = project,
+                        .given = givenHook,
                     };
                 };
                 return .{ .ptr = impl, .vtable = &Wrap.vtable };
@@ -1577,14 +1620,16 @@ pub fn Runtime(comptime M: type) type {
         };
 
         /// What a `when` and a `requires` read. The projections are answered
-        /// by the runtime in the window, `answers.answer(p, argument)`, and
-        /// the window's state is built when a condition reads it.
+        /// by the runtime in the window, `answers.answer(p, argument)`, what an
+        /// action is given by `given.of(view, action)`, and the window's state
+        /// is built when a condition reads it.
         const ViewCx = struct {
             state: *const State,
             view: ?M.View,
             params: M.ViewParams,
             answers: Answers,
             window: ?WindowCx,
+            given: GivenCx,
         };
 
         /// What a route's case reads.
@@ -1613,6 +1658,18 @@ pub fn Runtime(comptime M: type) type {
 
             pub fn answer(x: Answers, comptime p: M.Projection, argument: M.ArgumentOf(p)) M.AnswerOf(p) {
                 return x.rt.answerIn(x.w, p, argument);
+            }
+        };
+
+        /// What the app core gives the actions of the top view of a window, or the app's
+        /// actions in none, which a `when` reads.
+        const GivenCx = struct {
+            rt: *Self,
+            /// Null where no window is: what the app's actions are given.
+            w: ?*Window,
+
+            pub fn of(x: GivenCx, comptime view: ?M.View, comptime action: M.Action) M.GivenOf(view, action) {
+                return x.rt.givenIn(x.w, view, action);
             }
         };
 
@@ -1817,6 +1874,9 @@ pub fn Runtime(comptime M: type) type {
         /// `app_answered_arena`. Forgotten with the live state.
         app_answered: std.ArrayList(Answered) = .empty,
         app_answered_arena: ArenaAllocator,
+        /// What the app core gave the app's actions while the live state stands, in
+        /// `app_answered_arena`. Forgotten with the live state.
+        app_given: std.ArrayList(Given) = .empty,
         broken_cause: []const u8 = "",
         /// Steps the current message has taken in `resolveTarget`.
         steps: usize = 0,
@@ -1859,6 +1919,15 @@ pub fn Runtime(comptime M: type) type {
         const Answered = struct {
             argument: M.Argument,
             answer: M.Answer,
+        };
+
+        /// What the app core gives an action where a view takes it, null for an app action,
+        /// as the fields of a context: those of `M.GivenOf(view, action)`, null where it gives
+        /// a null.
+        const Given = struct {
+            view: ?M.View,
+            action: M.Action,
+            context: M.Context,
         };
 
         /// A run, with the memory of its request.
@@ -1961,6 +2030,9 @@ pub fn Runtime(comptime M: type) type {
             /// `answered_arena`. Forgotten with the live state.
             answered: std.ArrayList(Answered) = .empty,
             answered_arena: ArenaAllocator,
+            /// What the app core gave the actions of its top view while the live state
+            /// stands, in `answered_arena`. Forgotten with the live state.
+            given: std.ArrayList(Given) = .empty,
 
             /// The window as a hook is handed it.
             fn ref(w: *const Window) M.WindowRef {
@@ -2166,6 +2238,75 @@ pub fn Runtime(comptime M: type) type {
             const given = rt.app.vtable.project(a, rt.app.ptr, window, asked, rt.running(a));
             must(kept_answers.append(a, .{ .argument = asked, .answer = given }));
             return @field(given, name);
+        }
+
+        /// What the app core gives `action` where `view`, the top view of the open window
+        /// `window`, takes it, or gives the app's `action` for a null `view`, which acts in no
+        /// window: the answer kept while the live state stands, or asked of its `given` hook
+        /// and kept until the live state is forgotten. What the conditions read, what the
+        /// context of a send takes, and a driver's query.
+        pub fn givenOf(
+            rt: *Self,
+            window: ?u64,
+            comptime view: ?M.View,
+            comptime action: M.Action,
+        ) M.GivenOf(view, action) {
+            const w: ?*Window = if (view == null) null else rt.openWindow(window.?).?;
+            return rt.givenIn(w, view, action);
+        }
+
+        fn givenIn(rt: *Self, in: ?*Window, comptime view: ?M.View, comptime action: M.Action) M.GivenOf(view, action) {
+            const G = M.GivenOf(view, action);
+            const context = rt.givenContext(in, view, action);
+            var out: G = undefined;
+            inline for (@typeInfo(G).@"struct".field_names, @typeInfo(G).@"struct".field_types) |name, F| {
+                // A field it gives as a `T` is never null.
+                @field(out, name) = if (@typeInfo(F) == .optional) @field(context, name) else @field(context, name).?;
+            }
+            return out;
+        }
+
+        /// What the app core gives `action` where `view` takes it in `in`, or the app's action
+        /// in none for a null `view`, as the fields of a context: kept, or asked and kept.
+        fn givenContext(rt: *Self, in: ?*Window, view: ?M.View, action: M.Action) M.Context {
+            const kept = if (in) |w| &w.given else &rt.app_given;
+            for (kept.items) |g| if (sameView(g.view, view) and g.action == action) return g.context;
+            const arena = if (in) |w| &w.answered_arena else &rt.app_answered_arena;
+            const a = arena.allocator();
+            // Only the top view of a window asks for what its actions are given.
+            const params: ?M.ViewParams = if (view) |v| blk: {
+                const frame = in.?.top().?;
+                assert(frame.view == v);
+                break :blk frame.params;
+            } else null;
+            const window: ?M.WindowRef = if (in) |w| w.ref() else null;
+            const context = rt.app.vtable.given(a, rt.app.ptr, window, view, action, params, rt.running(a));
+            must(kept.append(a, .{ .view = view, .action = action, .context = context }));
+            return context;
+        }
+
+        /// The fields of what the app core gives the action `info` of `view`, the top view of
+        /// `in`, or the app's in none, set in `context`, each copied to the message's scratch
+        /// memory: a field it gives as null too, as the action's `when` read it. The answer is
+        /// the one its availability read, while the live state stands.
+        fn mergeGiven(rt: *Self, context: *M.Context, in: ?*Window, view: ?M.View, info: *const m.Accepted) void {
+            if (comptime !M.has_given) return;
+            @setEvalBranchQuota(1_000_000);
+            const action = toEnum(M.Action, info.def.action);
+            const at: ?M.View = if (info.app) null else view;
+            inline for (M.given_places) |p| if (sameView(at, p.view) and action == p.action) {
+                const given_context = rt.givenContext(if (info.app) null else in, p.view, p.action);
+                const a = rt.scratch.allocator();
+                inline for (@typeInfo(p.type).@"struct".field_names) |name| {
+                    @field(context, name) = typed.clone(a, @field(given_context, name));
+                }
+                return;
+            };
+        }
+
+        fn sameView(a: ?M.View, b: ?M.View) bool {
+            if (a == null or b == null) return a == null and b == null;
+            return a.? == b.?;
         }
 
         /// The calls in flight as the reading hooks get them, each with the
@@ -3106,11 +3247,15 @@ pub fn Runtime(comptime M: type) type {
             assert(!info.app and (!w.slot.busy(info) or rt.quitAsksIn(w)));
             if (frame == null) assert(info.def.do == .close);
             w.slot.clearError();
-            // The window's params, then the top view's, then the action's
-            // constants, then the payload. It points into the params, which
-            // outlive this message even if the view or the window closes.
+            // The window's params, then the top view's, then what the action is
+            // given, its constants and the payload. It points into the params,
+            // which outlive this message even if the view or the window closes,
+            // and into the message's copy of what the action is given.
             var context = windowContext(w);
-            if (frame) |f| typed.merge(&context, f.params);
+            if (frame) |f| {
+                typed.merge(&context, f.params);
+                rt.mergeGiven(&context, w, f.view, info);
+            }
             typed.merge(&context, M.actionConstants(.of(info), info.place));
             typed.merge(&context, payload);
             const form: ?M.Form = if (info.def.valid_form)
@@ -3177,7 +3322,8 @@ pub fn Runtime(comptime M: type) type {
 
         /// The app's action `info`, sent to `to`, null for the app, which acts in no window: no
         /// call of a window keeps it out, the app's slot does, its condition reads the app's
-        /// state, and its context starts empty. It is checked against no revision. The one that
+        /// state and what it is given, and its context starts with what it is given. It is
+        /// checked against no revision. The one that
         /// quits quits in `to`, where the call a quit runs first is made.
         fn sendAppInner(rt: *Self, to: ?*Window, info: *const m.Accepted, payload: M.Payload) Broken!Event {
             const a = rt.scratch.allocator();
@@ -3194,6 +3340,7 @@ pub fn Runtime(comptime M: type) type {
             ));
             rt.app_slot.clearError();
             var context: M.Context = .{};
+            rt.mergeGiven(&context, null, null, info);
             typed.merge(&context, M.actionConstants(.app, info.place));
             typed.merge(&context, payload);
             if (info.def.do == .quit) return rt.quit(to);
@@ -4490,6 +4637,7 @@ pub fn Runtime(comptime M: type) type {
                     .params = frame.params,
                     .answers = .{ .rt = rt, .w = w },
                     .window = .{ .rt = rt, .w = w },
+                    .given = .{ .rt = rt, .w = w },
                 };
                 if (M.conditions.requires(frame.view, cx)) return;
                 if (otherwise != .view and w.stack.len == 1) return rt.broken(print(
@@ -4646,7 +4794,12 @@ pub fn Runtime(comptime M: type) type {
         /// for one kept out.
         fn appRefusal(rt: *Self, info: *const m.Accepted, live: *const State) ?(?M.Reason) {
             if (rt.app_slot.busy(info)) return @as(?M.Reason, null);
-            return switch (M.conditions.appVerdict(info.place, .{ .state = live })) {
+            const cx = .{
+                .state = live,
+                .given = GivenCx{ .rt = rt, .w = null },
+                .answers = Answers{ .rt = rt, .w = null },
+            };
+            return switch (M.conditions.appVerdict(info.place, cx)) {
                 .yes => null,
                 .no => |why| why,
             };
@@ -4681,6 +4834,7 @@ pub fn Runtime(comptime M: type) type {
                 .params = frame.params,
                 .answers = .{ .rt = rt, .w = w },
                 .window = .{ .rt = rt, .w = w },
+                .given = .{ .rt = rt, .w = w },
             };
             switch (M.conditions.verdict(.of(info), info.place, cx)) {
                 .yes => {},
@@ -4829,15 +4983,18 @@ pub fn Runtime(comptime M: type) type {
 
         /// A hook that can change the model was called, or the requests in
         /// flight changed: the live state is no longer the one held, nor are
-        /// those of the windows, the forms or the answers of the projections.
+        /// those of the windows, the forms, the answers of the projections or what
+        /// the actions are given.
         fn changed(rt: *Self) void {
             rt.live = null;
             rt.app_answered = .empty;
+            rt.app_given = .empty;
             _ = rt.app_answered_arena.reset(.retain_capacity);
             for (rt.opened.items) |w| {
                 w.form = null;
                 w.state = null;
                 w.answered = .empty;
+                w.given = .empty;
                 _ = w.answered_arena.reset(.retain_capacity);
             }
         }

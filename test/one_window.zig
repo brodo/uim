@@ -99,6 +99,9 @@ pub fn OneWindow(comptime M: type) type {
         pub fn answer(s: Self, comptime p: M.Projection, argument: M.ArgumentOf(p)) M.AnswerOf(p) {
             return s.inner.answer(window, p, argument);
         }
+        pub fn givenOf(s: Self, comptime view: ?M.View, comptime action: M.Action) M.GivenOf(view, action) {
+            return s.inner.givenOf(window, view, action);
+        }
         pub fn running(s: Self, a: Allocator) []const R.Running {
             return s.inner.running(a);
         }

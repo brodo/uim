@@ -6,7 +6,8 @@
 //!
 //! What is hashed: the tables (`M.machine`), with the kinds of windows, the
 //! app's actions and the targets of the windows, each enum of the machine's names
-//! with its names in their order, the param each projection takes, and each
+//! with its names in their order, the param each projection takes, each place
+//! an action is given something with the type it is given there, and each
 //! type of its values, the arguments and the answers of the projections
 //! among them, all the way down: the kind of each type, the names of its
 //! fields and cases in their order and the type of each, the width of a
@@ -29,6 +30,12 @@ pub fn of(comptime M: type) u64 {
         for (typesOf(M)) |T| d.typeOf(T);
         // The param each projection takes, whose type `Argument` holds.
         for (M.definition.projections) |p| d.bytes(@tagName(p.of.name.?));
+        // What each place is given, by its view, none for an app action, and its action.
+        for (M.given_places) |p| {
+            d.value(@as(?u64, if (p.view) |v| @backingInt(v) else null));
+            d.int(@backingInt(p.action));
+            d.typeOf(p.type);
+        }
         return d.h;
     }
 }
