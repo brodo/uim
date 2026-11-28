@@ -1315,11 +1315,11 @@ pub fn Simulation(comptime M: type) type {
             }
         }
 
-        /// The answers of the projections in an open window, which a condition the simulator
-        /// tries reads.
+        /// The answers of the projections in an open window, or in none for null, which a
+        /// condition the simulator tries reads.
         const Answers = struct {
             rt: *Rt,
-            window: u64,
+            window: ?u64,
 
             pub fn answer(x: Answers, comptime p: M.Projection, argument: M.ArgumentOf(p)) M.AnswerOf(p) {
                 return x.rt.answer(x.window, p, argument);
@@ -4297,7 +4297,8 @@ pub fn Simulation(comptime M: type) type {
             /// window's calls are. `withheld` is exactly the actions whose condition gives `.no`
             /// with a reason, each with that reason, but those a call keeps out; none of them is
             /// offered, and each reason is one the condition can give in the view
-            /// (`M.conditions.reasonsIn`).
+            /// (`M.conditions.reasonsIn`). An action of the app acts in no window: its condition
+            /// reads the answers of no window, as the runtime's does.
             fn offerHolds(sim: *Simulator, shown: *const Shown, w: *const OpenWindow, problems: *Problems) Err!void {
                 const frame = sim.rt.top(w.id).?;
                 const cx = .{
@@ -4309,11 +4310,19 @@ pub fn Simulation(comptime M: type) type {
                     .window = @as(?WindowCx, .{ .rt = sim.rt, .window = w.id }),
                     .given = Given{ .rt = sim.rt, .window = w.id },
                 };
+                const app_cx = .{
+                    .state = sim.rt.state(),
+                    .answers = Answers{ .rt = sim.rt, .window = null },
+                    .given = Given{ .rt = sim.rt, .window = w.id },
+                };
                 var matched: usize = 0;
                 for (viewOf(frame.view).accepts) |*info| {
                     const action: M.Action = @fromBackingInt(@intCast(info.def.action));
                     const kept_out = keptOut(shown, w.id, info);
-                    const verdict = M.conditions.verdict(.of(info), info.place, cx);
+                    const verdict = if (info.app)
+                        M.conditions.appVerdict(info.place, app_cx)
+                    else
+                        M.conditions.verdict(.of(info), info.place, cx);
                     const invalid = info.def.valid_form and !(w.form orelse continue).valid;
                     if (!kept_out and verdict == .yes and !invalid and !contains(w.actions, action))
                         try problems.add("{t} is not offered, and no call of its window keeps it out", .{action});

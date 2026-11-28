@@ -2160,8 +2160,8 @@ pub const WindowRead = struct {
 /// shown in; in a case of a route, in the kinds it is reached in, and in no
 /// window; in a task or a source of a kind, in that kind. What stands in no
 /// window reads no `.window`, and what is the app's, an app action, task or
-/// source, no `.view`, param or params either. A projection is read wherever
-/// its param is in the context.
+/// source, no `.view`, param or params either, but for a param an app action
+/// is given. A projection is read wherever its param is in the context.
 pub fn windowReadsOf(
     comptime d: def.Machine,
     comptime t: *const m.Tables,
@@ -2182,7 +2182,8 @@ pub fn windowReadsOf(
         if (v.requires) |r| stands = stands ++ .{Stand{ .at = at ++ ".requires", .name = r.holds, .kinds = kinds }};
     }
     for (d.app) |a| if (a.when) |w| {
-        stands = stands ++ .{Stand{ .at = "app.actions." ++ @tagName(a.name), .name = w, .none = true, .app = true }};
+        const at = "app.actions." ++ @tagName(a.name);
+        stands = stands ++ .{Stand{ .at = at, .name = w, .none = true, .app = true, .given = a.given orelse void }};
     };
     for (d.routes, 0..) |r, ri| {
         const p = reached[t.views.len + ri];
@@ -2206,7 +2207,9 @@ pub fn windowReadsOf(
         } else continue; // `condition` refuses one the machine doesn't declare
         for (cond.reads) |r| {
             const of_window = switch (r.of) {
-                .view, .param, .params => s.app,
+                .view, .params => s.app,
+                // An app action reads the params it is given.
+                .param => s.app and !(s.given != void and @hasField(s.given, @tagName(r.name.?))),
                 .window => s.none,
                 else => false,
             };
@@ -2225,9 +2228,16 @@ pub fn windowReadsOf(
     return out;
 }
 
-/// Where a condition stands: the kinds of windows, no window, and whether it
-/// is the app's.
-const Stand = struct { at: []const u8, name: def.Name, kinds: u64 = 0, none: bool = false, app: bool = false };
+/// Where a condition stands: the kinds of windows, no window, whether it is
+/// the app's, and what an app action is given there, `void` for nothing.
+const Stand = struct {
+    at: []const u8,
+    name: def.Name,
+    kinds: u64 = 0,
+    none: bool = false,
+    app: bool = false,
+    given: type = void,
+};
 
 /// Where a condition of a task or a source of the kind `window` stands, the
 /// app's for none.
