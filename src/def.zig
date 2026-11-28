@@ -80,6 +80,12 @@ pub const Machine = struct {
     sources: []const Source = &.{},
     /// Error routes that apply to every operation, after its own.
     errors: []const ErrorRoute = &.{},
+    /// The operation a quit runs first, whose `then` is `.quit`: a call of it is made at every
+    /// quit, beside every call, and saves or asks before the app ends. Ended `Cancelled`, the
+    /// quit is withdrawn; ended otherwise, the quit waits for the calls that run. No action,
+    /// route, `then`, error route or task reaches it, and it has no error routes. Null: a quit
+    /// waits for the calls that run at once.
+    at_quit: ?Name = null,
     /// The type of the data of each error name that carries data.
     error_data: []const Typed = &.{},
     /// The errors the app raises that have no data and no route of their

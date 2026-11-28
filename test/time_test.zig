@@ -33,12 +33,9 @@ pub const machine: uim.Machine = .{
         .{ .name = .tick, .type = uim.Instant },
         .{ .name = .beat, .type = Nothing },
     },
-    .views = &.{.{
-        .name = .Home,
-        .kind = .main,
-        .view_model = Model,
-        .actions = &.{.{ .name = .quit, .do = .quit }},
-    }},
+    // The action that quits is a global one, which a session ends with.
+    .global = &.{.{ .name = .quit, .do = .quit }},
+    .views = &.{.{ .name = .Home, .kind = .main, .view_model = Model }},
     .operations = &.{.{ .name = .@"Op.Count", .then = .stay, .mode = .concurrent }},
     .tasks = &.{.{ .name = .Count, .op = .@"Op.Count" }},
     .sources = &.{

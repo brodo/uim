@@ -40,7 +40,8 @@
 //! ended by itself, a task that
 //! runs once more started while it ran and run once more, an action of a view withheld for a
 //! reason its condition can give there, a step that waited for the turn of its effect, per turn,
-//! and per kind of window one opened, closed and reopened, and a close that waited for calls. The
+//! and per kind of window one opened, closed and reopened, a close that waited for calls, and the
+//! call of the operation a quit runs first made and a quit withdrawn. The
 //! runtime's `probe` tells it the routes, the error routes with the error each call ended with,
 //! the calls that ended, the tasks run once more and the windows; what the runtime's recorder is
 //! told of each message, and what it led to, tells the rest (`Tally`), but an effect asked for and
@@ -271,11 +272,13 @@ pub fn Simulation(comptime M: type) type {
         const has_forms = @typeInfo(M.Form).@"enum".field_names.len != 0;
         const has_sources = tables.sources.len != 0;
         /// Can a quit wait for calls: an action quits, and calls of operations run? Such a
-        /// machine has the point `quitting`.
-        const can_wait_to_quit = has_effects and blk: {
-            for (tables.views) |v| for (v.accepts) |info| if (info.def.do == .quit) break :blk true;
-            break :blk false;
-        };
+        /// machine has the point `quitting`. The action that quits is an app or a global action
+        /// (`M.quit_action`), which the tables name, so no view's actions are searched.
+        const can_wait_to_quit = has_effects and M.quit_action != null;
+        /// Does a quit make the call of an operation it runs first? Such a machine has the point
+        /// `quit_called`, and `quit_withdrawn` where that operation asks.
+        const can_decide = M.at_quit != null and M.quit_action != null;
+        const can_withdraw = can_decide and tables.operations[tables.at_quit.?].asks.len != 0;
 
         /// The tasks no source starts: those a `start_task` starts.
         const free_tasks: []const M.Task = blk: {
@@ -391,6 +394,13 @@ pub fn Simulation(comptime M: type) type {
             /// A quit was reached while calls ran, and waited for them. A machine where no
             /// action quits, or that asks for no effect, has no such point.
             quitting,
+            /// A quit made the call of the operation it runs first (`at_quit`). A machine
+            /// without one, or where no action quits, has no such point.
+            quit_called,
+            /// The call of the operation a quit runs first ended `Cancelled`, and the quit was
+            /// withdrawn. A machine whose operation a quit runs first asks nothing has no such
+            /// point.
+            quit_withdrawn,
             /// A step asked for an effect of the turn while an effect of it asked for before was
             /// in flight, and waited for its turn.
             turn_waited: M.Turn,
@@ -459,6 +469,8 @@ pub fn Simulation(comptime M: type) type {
                         ),
                     },
                     .quitting => try w.writeAll(".quitting"),
+                    .quit_called => try w.writeAll(".quit_called"),
+                    .quit_withdrawn => try w.writeAll(".quit_withdrawn"),
                     .turn_waited => |t| try w.print(".{{ .turn_waited = .{f} }}", .{id(t)}),
                     .window_opened => |k| try w.print(".{{ .window_opened = .{f} }}", .{id(k)}),
                     .window_closed => |k| try w.print(".{{ .window_closed = .{f} }}", .{id(k)}),
@@ -500,6 +512,8 @@ pub fn Simulation(comptime M: type) type {
             once_more: usize,
             reason: [tables.views.len]usize,
             quitting: usize,
+            quit_called: usize,
+            quit_withdrawn: usize,
             turn_waited: usize,
             window_opened: usize,
             window_closed: usize,
@@ -822,6 +836,10 @@ pub fn Simulation(comptime M: type) type {
             }
             l.quitting = at;
             at += @intFromBool(can_wait_to_quit);
+            l.quit_called = at;
+            at += @intFromBool(can_decide);
+            l.quit_withdrawn = at;
+            at += @intFromBool(can_withdraw);
             l.turn_waited = at;
             at += turn_count;
             l.window_opened = at;
@@ -906,6 +924,8 @@ pub fn Simulation(comptime M: type) type {
                 out[layout.reason[i] + k] = .{ .reason = .{ .view = @fromBackingInt(i), .reason = M.reasons[id] } };
             };
             if (can_wait_to_quit) out[layout.quitting] = .quitting;
+            if (can_decide) out[layout.quit_called] = .quit_called;
+            if (can_withdraw) out[layout.quit_withdrawn] = .quit_withdrawn;
             for (0..turn_count) |i| out[layout.turn_waited + i] = .{ .turn_waited = @fromBackingInt(i) };
             for (0..kind_count) |i| {
                 const kind: M.WindowKind = @fromBackingInt(i);
@@ -1232,6 +1252,8 @@ pub fn Simulation(comptime M: type) type {
                     return layout.reason[@backingInt(x.view)] + (reasonPlace(x.view, x.reason) orelse return null);
                 },
                 .quitting => return if (can_wait_to_quit) layout.quitting else null,
+                .quit_called => return if (can_decide) layout.quit_called else null,
+                .quit_withdrawn => return if (can_withdraw) layout.quit_withdrawn else null,
                 .turn_waited => |t| return layout.turn_waited + @backingInt(t),
                 .window_opened => |k| return layout.window_opened +
                     (window_targets.opened.at[@backingInt(k)] orelse return null),
@@ -1286,6 +1308,8 @@ pub fn Simulation(comptime M: type) type {
                 .while_running => |t| .{ .while_running = t },
                 .once_more => |t| .{ .once_more = t },
                 .quitting => .quitting,
+                .quit_called => .quit_called,
+                .quit_withdrawn => .quit_withdrawn,
                 .turn_waited => |t| .{ .turn_waited = t },
                 .question => |x| .{ .question = x },
                 .answered => |x| .{ .answered = x },
@@ -1937,6 +1961,9 @@ pub fn Simulation(comptime M: type) type {
         /// An open window and the revision of its views.
         const Revised = struct { id: u64, revision: u64 };
 
+        /// A window by its id, with the views of its stack, the bottom one first.
+        const Stacked = struct { id: u64, views: []const M.View };
+
         /// A message the runtime received, as far as its points and a task that runs once more
         /// need it, as its recorder hears it (`Tally.heard`).
         pub const Heard = union(enum) {
@@ -2226,6 +2253,11 @@ pub fn Simulation(comptime M: type) type {
             /// The revision of each window while a quit waits, as it was first shown, in the
             /// record's arena.
             quit_revisions: ?[]const Revised = null,
+            /// The views of each window while the app decides to quit, as they were first shown
+            /// then, in the record's arena; null at any other time.
+            deciding_stacks: ?[]Stacked = null,
+            /// How many quits the runtime withdrew, as its probe told.
+            withdrawals: u32 = 0,
             problem: []const u8 = "",
             /// The exploration whose round this simulator chooses for, which it tells the points
             /// it reaches and the places of the session.
@@ -2434,6 +2466,16 @@ pub fn Simulation(comptime M: type) type {
                 return null;
             }
 
+            /// Does the call a quit runs first ask with the top view of the window `w` of `shown`?
+            /// While the app decides to quit, that view takes its actions and its edits, and no
+            /// other view does.
+            fn quitAsksIn(shown: *const Shown, w: *const OpenWindow) bool {
+                const op = M.at_quit orelse return false;
+                const view = (w.top() orelse return false).view;
+                for (shown.running) |r| if (r.op == op and r.window == w.id and r.asking == view) return true;
+                return false;
+            }
+
             /// In an exploration, is the effect `request` waits for one to
             /// fail: it never ended with an error, or never with one that an
             /// error route of its operation or of the machine names, or never
@@ -2559,6 +2601,8 @@ pub fn Simulation(comptime M: type) type {
                 const locks = if (sim.session) |s| !s.holding else false;
                 if (locks) sim.session.?.lock();
                 defer if (locks) sim.session.?.unlock();
+                // A quit withdrawn counts, which `Shown.withdrawn` is held to.
+                if (way == .quit_withdrawn) sim.withdrawals += 1;
                 if (sim.session) |s| if (s.over) return;
                 switch (way) {
                     .op_error => |x| sim.endedWith(x.@"error"),
@@ -2972,7 +3016,8 @@ pub fn Simulation(comptime M: type) type {
                         continue;
                     }
                     if (mark.cancelled) continue;
-                    if (ev == .finished or ev == .failed or sim.rt.quitting()) continue;
+                    // No task starts again while a quit is on its way.
+                    if (ev == .finished or ev == .failed or sim.rt.quitPhase() != .none) continue;
                     const top: ?Rt.Frame = if (mark.window) |w| sim.rt.top(w) orelse continue else null;
                     if (mark.window) |w| if (ev == .shown) if (ev.shown.window(w)) |open| if (open.closing) continue;
                     if (begun[@backingInt(mark.task)] or sim.callOfTask(mark.task, mark.window) != null) continue;
@@ -3276,7 +3321,13 @@ pub fn Simulation(comptime M: type) type {
                     if (M.formOf(v.view) == form) break true;
                 } else false;
                 if (!open or w.closing) return false;
-                const quitting = sim.rt.quitting();
+                // While the app decides to quit, it takes the edits of the form of the view the call
+                // a quit runs first asks with alone.
+                const quitting = switch (sim.rt.quitPhase()) {
+                    .none => false,
+                    .deciding => !(quitAsksIn(shown, w) and M.formOf(w.top().?.view) == form),
+                    .waiting => true,
+                };
                 const text = switch (fields) {
                     inline else => |x| try show(a, x),
                 };
@@ -3436,8 +3487,13 @@ pub fn Simulation(comptime M: type) type {
                 if (!sim.inFlight(id) or !sim.held.items[index].request.cancellable) return false;
                 // While a quit waits, or a close of the call's window, the executors of the calls
                 // it waits for were told to stop, and the runtime takes no cancel of one: the
-                // executor of a call that can be cancelled gives up at once.
-                const quitting = sim.rt.quitting() or sim.rt.isClosing(id);
+                // executor of a call that can be cancelled gives up at once. While the app decides
+                // to quit, the runtime takes a cancel of the call a quit runs first alone.
+                const quitting = switch (sim.rt.quitPhase()) {
+                    .none => false,
+                    .deciding => id != sim.rt.quit_call,
+                    .waiting => true,
+                } or sim.rt.isClosing(id);
                 // The executor gives up in place of running the effect, and the cancel goes to
                 // the host.
                 const s = sim.session.?;
@@ -3637,7 +3693,7 @@ pub fn Simulation(comptime M: type) type {
                     .notified => |notification| {
                         const kind = std.meta.activeTag(notification);
                         return s.queue(.{ .notify = notification }, .{
-                            .expect = if (sim.rt.quitting()) .busy else .taken,
+                            .expect = if (sim.rt.quitPhase() != .none) .busy else .taken,
                             .says = try a.print("the notification {t} was rejected", .{kind}),
                             .what = try a.print("change, notify {t}", .{kind}),
                         });
@@ -3927,10 +3983,14 @@ pub fn Simulation(comptime M: type) type {
                     "{t} was started while it ran, and didn't run once more after its call ended, its condition held",
                     .{unrun},
                 );
-                if (shown.quitting != sim.rt.quitting())
-                    try problems.add("Shown.quitting is {}, but the runtime is {s}quitting", .{
-                        shown.quitting,
-                        if (sim.rt.quitting()) "" else "not ",
+                const phase = sim.rt.quitPhase();
+                if (shown.quit != phase)
+                    try problems.add("Shown.quit is {t}, but the runtime's quit is {t}", .{ shown.quit, phase });
+                // Each quit withdrawn counts once, and the count never goes back.
+                if (shown.withdrawn != sim.withdrawals)
+                    try problems.add("Shown.withdrawn is {d}, but {d} quits were withdrawn", .{
+                        shown.withdrawn,
+                        sim.withdrawals,
                     });
 
                 const open = sim.rt.windows(a);
@@ -3963,7 +4023,14 @@ pub fn Simulation(comptime M: type) type {
                     if (appAction(action).?.do != .quit)
                         try problems.add("{t} is offered while the app waits for {t}", .{ action, request.op });
                 };
-                if (sim.rt.quitting()) try sim.quittingHolds(shown, problems);
+                switch (sim.rt.quitPhase()) {
+                    .none => sim.deciding_stacks = null,
+                    .deciding => try sim.decidingHolds(shown, problems),
+                    .waiting => {
+                        sim.deciding_stacks = null;
+                        try sim.quittingHolds(shown, problems);
+                    },
+                }
 
                 // No call outlives its window: a call in flight, or one a newer one replaced, is of
                 // a window that is open, or of none.
@@ -4023,7 +4090,7 @@ pub fn Simulation(comptime M: type) type {
                         try problems.add("actions are offered or withheld while a close waits", .{});
                     // While a quit waits, the windows stay as the quit left them: one whose close
                     // waited stays, closing, once its last call ended, until the session finishes.
-                    if (!sim.rt.quitting() and !sim.windowHasCalls(w.id))
+                    if (sim.rt.quitPhase() != .waiting and !sim.windowHasCalls(w.id))
                         try problems.add("a close waits, and no call of the window runs", .{});
                 }
 
@@ -4031,7 +4098,7 @@ pub fn Simulation(comptime M: type) type {
                     // With no view open, it offers the action that closes and the app's.
                     for (w.actions) |action| if (!closes(action) and appAction(action) == null)
                         try problems.add("{t} is offered with no view open", .{action});
-                    if (!w.closing and !sim.rt.quitting()) for (shown.app_actions) |action| {
+                    if (!w.closing and sim.rt.quitPhase() == .none) for (shown.app_actions) |action| {
                         if (!contains(w.actions, action))
                             try problems.add("{t}, the app's, is not offered with no view open", .{action});
                     };
@@ -4057,16 +4124,23 @@ pub fn Simulation(comptime M: type) type {
                 }
                 // A call that asks shows the view it asks with on top and waits for no effect; a
                 // view an operation asks with is open only while a call of its window asks with it.
+                // While the app decides to quit, the question of another call waits to open, and
+                // the call a quit runs first asks over whatever is shown, a question among it.
+                const deciding = sim.rt.quitPhase() == .deciding;
                 var asked_with = false;
                 for (shown.running) |r| if (r.window == w.id) if (r.asking) |asked| {
                     asked_with = asked_with or asked == view;
-                    if (asked != view) try problems.add("{t} asks with {t}, but {t} is on top", .{ r.op, asked, view });
+                    const waits = deciding and r.op != M.at_quit;
+                    if (asked != view and !waits)
+                        try problems.add("{t} asks with {t}, but {t} is on top", .{ r.op, asked, view });
                     if (r.effect) |e| try problems.add("{t} asks with {t} and waits for {t}", .{ r.op, asked, e });
                 };
                 if (askedWith(view) and !asked_with) try problems.add("{t} is open, and no call asks with it", .{view});
-                for (w.stack[0 .. w.stack.len - 1]) |*under| if (askedWith(under.view))
-                    try problems.add("{t} is open under {t}: nothing opens over a question", .{ under.view, view });
-                if (!sim.rt.quitting() and !w.closing) {
+                if (!(deciding and quitAsksIn(shown, w))) for (w.stack[0 .. w.stack.len - 1]) |*under| {
+                    if (askedWith(under.view))
+                        try problems.add("{t} is open under {t}: nothing opens over a question", .{ under.view, view });
+                };
+                if (sim.rt.quitPhase() == .none and !w.closing) {
                     try sim.offerHolds(shown, w, problems);
                     // A blocking call that asks lets the actions of the view it asks with through.
                     if (shown.blocking(w.id)) |request| {
@@ -4178,6 +4252,79 @@ pub fn Simulation(comptime M: type) type {
                 };
                 if (!std.mem.eql(u8, std.mem.sliceAsBytes(at), std.mem.sliceAsBytes(now)))
                     try problems.add("the views changed while a quit waited", .{});
+            }
+
+            /// While the app decides to quit, a call of the operation a quit runs first runs, and
+            /// the runtime takes the actions of the view it asks with alone: the app offers none,
+            /// a window offers none but where that call asks, where it offers its view's own
+            /// actions but the one that quits and the one that closes, and nothing is withheld.
+            /// No other call can be cancelled, and none is told to stop but one of a window whose
+            /// close waits. No call that ends follows a target: no window opens, and the views of
+            /// each are those the first event of the decision showed, but the question of that
+            /// call over them, which may have closed transient views as a dialog does.
+            fn decidingHolds(sim: *Simulator, shown: *const Shown, problems: *Problems) Err!void {
+                const a = problems.arena;
+                const op = M.at_quit orelse return problems.add("the app decides to quit, and no " ++
+                    "operation runs first at a quit", .{});
+                const decides = "while the app decides to quit";
+                if (shown.app_actions.len != 0) try problems.add("the app offers actions " ++ decides, .{});
+                var calls: usize = 0;
+                for (shown.running) |r| {
+                    if (r.op == op) {
+                        calls += 1;
+                    } else if (r.cancellable) try problems.add("{t} can be cancelled " ++ decides, .{r.op});
+                }
+                if (calls != 1) try problems.add("the app decides to quit, and {d} calls of {t} run", .{ calls, op });
+                for (sim.rt.calls(a)) |c| if (c.request.stopping and !sim.rt.isClosing(c.request.call.id))
+                    try problems.add("{t} #{d} is told to stop " ++ decides, .{
+                        c.request.call.op,
+                        c.request.call.id,
+                    });
+                for (shown.windows) |*w| {
+                    if (w.withheld.len != 0)
+                        try problems.add("actions are withheld in #{d} " ++ decides, .{w.id});
+                    const asks = quitAsksIn(shown, w);
+                    for (w.actions) |action| {
+                        const info = findAccepted(w.top().?.view, action);
+                        const own = if (info) |i| !i.app and i.def.do != .quit and i.def.do != .close else false;
+                        if (!asks or !own) try problems.add("{t} is offered in #{d} " ++ decides, .{
+                            action,
+                            w.id,
+                        });
+                    }
+                }
+                const now = try a.alloc(Stacked, shown.windows.len);
+                for (now, shown.windows) |*s, *w| {
+                    const views = try a.alloc(M.View, w.stack.len);
+                    for (views, w.stack) |*v, *open| v.* = open.view;
+                    s.* = .{ .id = w.id, .views = views };
+                }
+                const at = sim.deciding_stacks orelse {
+                    const ra = sim.record.allocator();
+                    const kept = try ra.alloc(Stacked, now.len);
+                    for (kept, now) |*k, s| k.* = .{ .id = s.id, .views = try ra.dupe(M.View, s.views) };
+                    sim.deciding_stacks = kept;
+                    return;
+                };
+                for (now, shown.windows) |s, *w| {
+                    const before = for (at) |*b| {
+                        if (b.id == s.id) break b;
+                    } else {
+                        try problems.add("the window #{d} opened " ++ decides, .{s.id});
+                        continue;
+                    };
+                    if (!quitAsksIn(shown, w)) {
+                        if (!std.mem.eql(M.View, s.views, before.views))
+                            try problems.add("the views of #{d} changed " ++ decides, .{s.id});
+                        continue;
+                    }
+                    // The question opened over what is shown, closing transient views: what is under
+                    // it is what the window shows once it ends.
+                    const under = s.views[0 .. s.views.len - 1];
+                    if (!std.mem.startsWith(M.View, before.views, under))
+                        try problems.add("the views of #{d} changed " ++ decides, .{s.id});
+                    before.views = try sim.record.allocator().dupe(M.View, under);
+                }
             }
 
             /// Does a call in flight keep the action `info` of the top view of the window `window`
@@ -6327,7 +6474,14 @@ pub fn Simulation(comptime M: type) type {
             fn budgetSent(s: *Session) Err!void {
                 const sim = s.sim;
                 _ = try s.answerHeld();
-                if (s.quit_sent or sim.rt.quitting()) return;
+                if (s.quit_sent) return;
+                switch (sim.rt.quitPhase()) {
+                    .none => {},
+                    // The question of the call a quit runs first is answered, as a person who is
+                    // done answers it; withdrawn, the quit is sent again.
+                    .deciding => if (s.answering()) |aimed| return s.dismiss(aimed) else return,
+                    .waiting => return,
+                }
                 if (s.quitAction()) |action| return s.sendQuit(action);
                 if (s.dismissal()) |cancel| return s.dismiss(cancel);
                 if (sim.rt.calls(sim.scratch.allocator()).len == 0) s.finish();
@@ -6340,8 +6494,8 @@ pub fn Simulation(comptime M: type) type {
             fn idle(s: *Session) Err!void {
                 const sim = s.sim;
                 if (try s.answerHeld()) return;
-                if (!sim.rt.quitting()) if (s.dismissal()) |cancel| return s.dismiss(cancel);
-                if (sim.rt.quitting() or sim.rt.calls(sim.scratch.allocator()).len != 0) return;
+                if (sim.rt.quitPhase() != .waiting) if (s.dismissal()) |cancel| return s.dismiss(cancel);
+                if (sim.rt.quitPhase() != .none or sim.rt.calls(sim.scratch.allocator()).len != 0) return;
                 if (!s.quit_sent) if (s.quitAction()) |action| return s.sendQuit(action);
                 s.finish();
             }
@@ -6360,9 +6514,21 @@ pub fn Simulation(comptime M: type) type {
                 return null;
             }
 
+            /// The action that answers the question of the call a quit runs first, where the last
+            /// shown event offers it; else the one that cancels it, which withdraws the quit.
+            fn answering(s: *const Session) ?Simulator.Aimed {
+                const last = s.last orelse return null;
+                for (last.windows) |*w| if (Simulator.quitAsksIn(last, w)) for (w.actions) |action| {
+                    const def = defOf(w, action) orelse continue;
+                    if (def.question) |end| if (end == .answer) return .{ .window = w, .action = action };
+                };
+                return s.dismissal();
+            }
+
             /// Sends `cancel`, the action of a view a call asks with that cancels its question, as a
             /// person does: the view's own action, not the driver's `cancel(id)`, so the session
-            /// goes where the person goes, the call's quiet route among it.
+            /// goes where the person goes, the call's quiet route among it. The session sends the
+            /// answer of the question of the call a quit runs first so too.
             fn dismiss(s: *Session, cancel: Simulator.Aimed) Err!void {
                 const a = s.sim.scratch.allocator();
                 const w = cancel.window.?;
@@ -6386,16 +6552,13 @@ pub fn Simulation(comptime M: type) type {
                 });
             }
 
-            /// The action that quits, where the last shown event offers it: in a window, or by
-            /// the app.
+            /// The action that quits (`M.quit_action`), where the last shown event offers it: in a
+            /// window, or by the app.
             fn quitAction(s: *const Session) ?Simulator.Aimed {
+                const quit = M.quit_action orelse return null;
                 const last = s.last orelse return null;
-                for (last.windows) |*w| for (w.actions) |action| {
-                    if (defOf(w, action).?.do == .quit) return .{ .window = w, .action = action };
-                };
-                for (last.app_actions) |action| {
-                    if (defOf(null, action).?.do == .quit) return .{ .window = null, .action = action };
-                }
+                for (last.windows) |*w| if (contains(w.actions, quit)) return .{ .window = w, .action = quit };
+                if (contains(last.app_actions, quit)) return .{ .window = null, .action = quit };
                 return null;
             }
 

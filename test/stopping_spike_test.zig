@@ -162,7 +162,7 @@ const Core = struct {
                     if (call.stopping) " stopping" else "",
                 }));
                 if (call.stopping) Seen.count(&c.seen.heard_stopping);
-                if (call.stopping and c.runtime.quitting()) Seen.count(&c.seen.quit_stopping);
+                if (call.stopping and c.runtime.quitPhase() == .waiting) Seen.count(&c.seen.quit_stopping);
                 if (how == .failure) {
                     const record = comptime std.mem.eql(u8, @tagName(effect), "Record");
                     const stopped_turn = call.stopping and how.failure.name == .Cancelled and record;
@@ -325,18 +325,18 @@ test "a quit stops every call: one that waited for its subject hears `Cancelled`
     try expect(!d.rt.isInFlight(first_read.id) and d.rt.awaits(first_read.id));
 
     const quitting = d.rt.send(null, .quit, {}, null);
-    try expect(quitting == .shown and quitting.shown.quitting);
+    try expect(quitting == .shown and quitting.shown.quit == .waiting);
     try expectEqualStrings("Op.Read Superseded;Op.Store Cancelled;", d.c.heard.items);
     try expectEqual(1, d.seen.waited_stopped.load(.monotonic));
     try expect(d.rt.isStopping(first_read.id));
 
     // The write asks for its record, marked, and its failure follows no route: no window changes.
-    try expect(d.done(write_a).shown.quitting);
+    try expect(d.done(write_a).shown.quit == .waiting);
     const record_a = Held.of(d.rt.takeStarted()[0]);
     try expect(record_a.stopping);
-    try expect(d.done(read_b).shown.quitting);
+    try expect(d.done(read_b).shown.quit == .waiting);
     const failed = d.done(record_a);
-    try expect(failed == .shown and failed.shown.quitting);
+    try expect(failed == .shown and failed.shown.quit == .waiting);
     for (failed.shown.windows) |*w| {
         try expect(w.@"error" == null and w.stack.len == 1 and w.stack[0].view == .DocView);
     }

@@ -146,6 +146,9 @@ pub const Kind = enum(u32) { main = 0, dialog = 1, foldout = 2, popover = 3, men
 /// How an operation runs.
 pub const Mode = enum(u32) { blocking = 0, detached = 1, concurrent = 2 };
 
+/// Which part of a quit the app is in (ADR 0265): none, deciding, or waiting for the calls that run.
+pub const Quit = rt_mod.Quit;
+
 /// An event. `type` says which of the pointers is set; the others are null,
 /// and `finished` sets none. `answers` is the message it answers.
 pub const Event = extern struct {
@@ -259,11 +262,18 @@ pub const Shown = extern struct {
     /// mode is blocking, if any, is the one the window waits for.
     running: [*]const Running,
     running_len: usize,
-    /// 1 while a quit waits for the calls of `running` to end, and for a
-    /// replaced one whose effect is in flight: no action is offered and none
-    /// of them can be cancelled; `finished` follows the last. A shell draws
-    /// it as a blocking call, with nothing to cancel.
-    quitting: u8,
+    /// Which part of a quit the app is in: `deciding` while the call of
+    /// the operation a quit runs first runs, when no action is offered but
+    /// those of the view it asks with, and `waiting` while the quit waits
+    /// for the calls of `running` to end, and for a replaced one whose
+    /// effect is in flight: no action is offered and none of them can be
+    /// cancelled; `finished` follows the last. A shell draws the waiting as
+    /// a blocking call, with nothing to cancel.
+    quit: Quit,
+    /// How many quits were withdrawn in the session, a number that grows: a
+    /// shell that asked the platform to wait for a quit answers no where it
+    /// grew since it asked.
+    withdrawn: u32,
 
     /// The open window `id`, if it is open.
     pub fn window(shown: *const Shown, id: u64) ?*const Window {
@@ -541,7 +551,8 @@ pub fn writeEvent(
                 .@"error" = if (shown.@"error" != null) &b.error_info else null,
                 .running = running.ptr,
                 .running_len = running.len,
-                .quitting = @intFromBool(shown.quitting),
+                .quit = shown.quit,
+                .withdrawn = shown.withdrawn,
             };
             b.event = .{ .type = .shown, .answers = answered, .shown = &b.shown };
         },

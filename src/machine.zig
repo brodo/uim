@@ -37,6 +37,11 @@ pub const Tables = struct {
     /// The app's actions, offered in every window and with none, each as
     /// it is accepted with no window.
     app: []const Accepted,
+    /// The operation a quit runs first (`def.Machine.at_quit`), null for none.
+    at_quit: ?Index = null,
+    /// The action that quits: the first of the app's actions whose `do` is `.quit`, else the
+    /// first global one; a value of the `Action` enum, null where none quits.
+    quit_action: ?Index = null,
 };
 
 /// A kind of window.

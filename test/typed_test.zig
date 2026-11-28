@@ -191,7 +191,14 @@ fn windowWith(stack: *[2]Rt.OpenView, path: []const u8) Rt.OpenWindow {
 
 /// A shown event of `windows`, with nothing running.
 fn shownOf(windows: []const Rt.OpenWindow) Rt.Shown {
-    return .{ .windows = windows, .app_actions = &.{}, .@"error" = null, .running = &.{}, .quitting = false };
+    return .{
+        .windows = windows,
+        .app_actions = &.{},
+        .@"error" = null,
+        .running = &.{},
+        .quit = .none,
+        .withdrawn = 0,
+    };
 }
 
 test "an event holds copies of its params and its form, and the typed functions read them" {
@@ -269,7 +276,8 @@ test "the typed functions read the view model of a window by its type, whichever
     const windows = [_][1]Rt.OpenWindow{ .{first}, .{failed}, .{counted} };
     var views: [windows.len]Rt.Shown = undefined;
     for (&views, &windows) |*view, *of| view.* = shownOf(of);
-    views[2].quitting = true;
+    views[2].quit = .waiting;
+    views[2].withdrawn = 3;
     var events: [views.len]*const h.t_event = undefined;
     var shown: [views.len]*const h.t_window = undefined;
     for (&events, &shown, &views) |*event, *window, *of| {
@@ -295,9 +303,11 @@ test "the typed functions read the view model of a window by its type, whichever
     try expectEqual(7, tally.count);
     try expectEqualStrings("counted", std.mem.span(tally.last));
     try expect(h.t_shown_as_Tally(shown[0]) == null and h.t_shown_as_Tally(shown[1]) == null);
-    // An event that says a quit waits.
-    try expectEqual(0, events[1].shown.*.quitting);
-    try expectEqual(1, events[2].shown.*.quitting);
+    // An event that says a quit waits, after three were withdrawn.
+    try expect(events[1].shown.*.quit == h.T_QUIT_NONE);
+    try expect(events[2].shown.*.quit == h.T_QUIT_WAITING);
+    try expectEqual(0, events[1].shown.*.withdrawn);
+    try expectEqual(3, events[2].shown.*.withdrawn);
     // Another event, which has no window, and none.
     const rejected = try abi.writeEvent(g, std.testing.allocator, .{ .rejected = .{
         .message = .{ .send = .pick },

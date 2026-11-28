@@ -4,7 +4,7 @@
 //! every action, and every call stops (ADR 0237): one that waits for its turn ends at once, one a
 //! newer one replaced is waited for until its effect ends, and `step` hears each report with
 //! `stopping`, where a core that stops asks for no read; each end shows the views again,
-//! `quitting`, and `finished` follows the last. A host tells every job to stop at the quit, and an
+//! `quit` `waiting`, and `finished` follows the last. A host tells every job to stop at the quit, and an
 //! executor ends at once or goes on. A log of such a session replays, and an exploration reaches
 //! the point of a quit that waited.
 
@@ -185,7 +185,7 @@ test "the action that quits is taken on every view, one that takes no global act
     try expectEqual(1, c.one().takeStarted().len);
     try std.testing.expectEqualSlices(M.Action, &.{.quit}, c.one().availableActions());
     const quitting = try shown(c.one().send(.quit, {}, null));
-    try expect(quitting.quitting);
+    try expect(quitting.quit == .waiting);
     try expectEqual(.Dialog, quitting.top().view);
 }
 
@@ -207,7 +207,7 @@ test "a quit waits for the calls that run, takes nothing but their reports, and 
     _ = try shown(c.one().send(.save, {}, null));
     const save = (try c.started(1))[0];
     const quitting = try shown(c.one().send(.quit, {}, null));
-    try expect(quitting.quitting);
+    try expect(quitting.quit == .waiting);
     try expectEqual(2, quitting.running.len);
     try expectEqual(0, quitting.actions.len);
     try expectEqual(0, quitting.withheld.len);
@@ -221,11 +221,11 @@ test "a quit waits for the calls that run, takes nothing but their reports, and 
     try expectEqual(.busy, try rejected(c.one().notify(.{ .changed = .{} })));
     try expectEqual(.busy, try rejected(c.one().cancel(load.call.id)));
     try expectEqual(.busy, try rejected(c.one().startTask(.Look)));
-    try expect((try shown(c.one().refresh())).quitting);
+    try expect((try shown(c.one().refresh())).quit == .waiting);
 
     // The save hears its write, stopping, and asks for no read.
     const after_save = try shown(c.done(save));
-    try expect(after_save.quitting);
+    try expect(after_save.quit == .waiting);
     try expectEqual(revision, after_save.revision);
     try expectEqual(1, after_save.running.len);
     try expectEqual(.@"Op.Load", after_save.running[0].op);
@@ -270,7 +270,7 @@ test "a quit ends a call that waits for its turn, waits for one a newer one repl
     _ = try shown(d.done(look));
     try expectEqual(0, d.one().takeStarted().len);
     const after_second = try shown(d.done(second));
-    try expect(after_second.quitting and after_second.running.len == 0);
+    try expect(after_second.quit == .waiting and after_second.running.len == 0);
     try expect(d.one().resolve(first_id, 1, .{ .result = .{ .Read = {} } }) == .finished);
     try expectEqualStrings(
         "Op.Load first;Op.Load first;Op.Load first;Op.Load Read stopping;Op.Load Read stopping;",
@@ -309,7 +309,7 @@ test "a host tells every job to stop at a quit, shows each end, and finishes aft
             e.mutex.lockUncancelable(io);
             defer e.mutex.unlock(io);
             const one: []const u8 = switch (event) {
-                .shown => |s| if (s.quitting) &.{ 'q', '0' + @as(u8, @intCast(s.running.len)) } else "s",
+                .shown => |s| if (s.quit == .waiting) &.{ 'q', '0' + @as(u8, @intCast(s.running.len)) } else "s",
                 .finished => "f",
                 else => "?",
             };

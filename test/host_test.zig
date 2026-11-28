@@ -312,7 +312,7 @@ fn describe(w: *Io.Writer, event: *const abi.Event) Io.Writer.Error!void {
             try s.objectField("revision");
             try s.write(one.revision);
             try s.objectField("quitting");
-            try s.write(shown.quitting == 1);
+            try s.write(shown.quit == .waiting);
         },
         .rejected => {
             try s.objectField("action");
@@ -1922,7 +1922,8 @@ test "the event structs are laid out as C lays them out" {
     try expectEqual(4 * word, @offsetOf(abi.Shown, "error"));
     try expectEqual(5 * word, @offsetOf(abi.Shown, "running"));
     try expectEqual(6 * word, @offsetOf(abi.Shown, "running_len"));
-    try expectEqual(7 * word, @offsetOf(abi.Shown, "quitting"));
+    try expectEqual(7 * word, @offsetOf(abi.Shown, "quit"));
+    try expectEqual(7 * word + 4, @offsetOf(abi.Shown, "withdrawn"));
     try expectEqual(8 * word, @sizeOf(abi.Shown));
 
     try expectEqual(.{ 0, 8 }, .{ @offsetOf(abi.Window, "id"), @offsetOf(abi.Window, "kind") });
@@ -2098,7 +2099,8 @@ test "a shown event as a struct: strings, arrays, and what can be absent" {
             inFlight(8, .@"Op.Bg", .concurrent, .Tick, true, true, "", null),
             inFlight(9, .@"Op.Push", .detached, null, true, false, "Pushing 2 of 3", .{ .Push = .{ .n = 2 } }),
         },
-        .quitting = false,
+        .quit = .none,
+        .withdrawn = 0,
     };
     const event = try abi.writeEvent(g, gpa, .{ .shown = &full }, sent_first);
     defer abi.releaseEvent(event);
@@ -2180,7 +2182,8 @@ test "a shown event as a struct: strings, arrays, and what can be absent" {
         .app_actions = &.{},
         .@"error" = null,
         .running = &.{},
-        .quitting = false,
+        .quit = .none,
+        .withdrawn = 0,
     };
     const again = try abi.writeEvent(g, gpa, .{ .shown = &bare }, sent_first);
     defer abi.releaseEvent(again);
@@ -2204,7 +2207,8 @@ test "a shown event as a struct: strings, arrays, and what can be absent" {
         .app_actions = &.{},
         .@"error" = null,
         .running = &.{in_none},
-        .quitting = false,
+        .quit = .none,
+        .withdrawn = 0,
     };
     const empty = try abi.writeEvent(g, gpa, .{ .shown = &none }, sent_first);
     defer abi.releaseEvent(empty);
@@ -2294,7 +2298,8 @@ const sample_shown: Rt.Shown = .{
     .running = &.{
         inFlight(1, .@"Op.Save", .blocking, .Tick, false, false, "Saving", null),
     },
-    .quitting = false,
+    .quit = .none,
+    .withdrawn = 0,
 };
 
 /// Gives back the events it is handed, on its own thread.

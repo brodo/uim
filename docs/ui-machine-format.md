@@ -44,6 +44,7 @@ pub const machine: uim.Machine = .{
     .turns = &.{ … }, // what effects of calls of different subjects touch one at a time
     .tasks = &.{ … },
     .sources = &.{ … },
+    .at_quit = .@"Op.SaveNotebooks", // the operation a quit runs first
 };
 
 /// The machine as the core runs it.
@@ -84,7 +85,12 @@ pub const M = uim.Compiled(machine);
   (section 7.3)
 - `global` (optional): Actions offered by every view marked `.global = true`: the menu bar,
   toolbar and shortcuts
-- `errors` (optional): Default error routing for all operations
+- `errors` (optional): Default error routing for all operations, but the one a quit runs first
+- `at_quit` (optional): The operation a quit runs first, which saves or asks before the app ends:
+  every quit makes a call of it, beside every call, and its `then` is `.quit`. Where it ends
+  `Cancelled` the quit is withdrawn, and where it ends otherwise the quit waits for the calls
+  that run (section 10). No action, route, `then`, error route or task reaches it
+  ([ADR 0265](../../docs/adr/0265-a-quit-runs-the-machines-quit-operation-whatever-blocks.md))
 - `error_data` (optional): The type of the data an error carries, by error name (section 5.3)
 - `other_errors` (optional): The errors without data and without a route of their own (section 5.4)
 - `core_errors` (optional): The errors only the app core raises, which no effect ends with
@@ -294,9 +300,10 @@ operation.
 - `global`: `true` to also accept the top-level `global` actions. If a view and `global` define
   the same action, the view's version wins. A global action whose `do` is `.quit` is accepted by
   every view, one without `global` too, so an app names the action that quits once and every
-  view takes it, whatever is on top and whatever call blocks. An app that asks before it quits
-  gives that action a route to its question, which is no action that quits
-  ([ADR 0200](../../docs/adr/index.md#0200)).
+  view takes it, whatever is on top and whatever call blocks
+  ([ADR 0200](../../docs/adr/index.md#0200)). An app that saves or asks before it quits puts
+  that in the operation a quit runs first (`at_quit`, section 10), whose call every quit makes
+  ([ADR 0265](../../docs/adr/0265-a-quit-runs-the-machines-quit-operation-whatever-blocks.md)).
   So is the global action whose `do` is `.close`, the one that closes a window, of which a machine
   has one at most (section 3.5). Every view also accepts the app's actions, where neither its own
   nor a global one it takes has the name
@@ -625,7 +632,7 @@ document and many at once
   and `front`, the count of the windows opened or brought to the front at its last time: a shell
   brings forward, in the order of their numbers, the windows whose number grew since it drew them.
   It also holds the app's actions offered with no window, the app's error that no window shows,
-  every call in flight with its window, and `quitting` (section 10).
+  every call in flight with its window, `quit` and `withdrawn` (section 10).
 
 ## 4. Routes
 
@@ -1013,6 +1020,11 @@ An operation's `mode` says what the machine does while its call runs, whatever s
   a detached call does. When the question has ended it blocks again. It is the one blocking call
   with actions taken; its entry in `running` says `asking`, so a shell draws no blocking call over
   the view.
+- **The call a quit runs first holds no slot.** Its operation (`at_quit`) names no mode: its
+  call is made as a task's call is made, with the mode `concurrent`, beside whatever blocks, the
+  start among it, in the window the quit was sent to, or in none. It follows no target; while it
+  runs the app decides to quit (section 10), and its question opens over the window, a call that
+  blocks it among it, as the question of a blocking call that asks does.
 - **Latest wins.** Starting a concurrent operation again replaces its call in flight, which
   takes no further step: the outcome of its effect in flight is not handed to `step`. Calls
   made by tasks aren't replaced.
@@ -1605,6 +1617,11 @@ such as `views.Home.actions.open: reaches Item without its required params: id`:
   it answers or cancels a question, but no operation asks with the view`), or stands anywhere
   else, such as `operations.Op.Sync.errors.any: .answer and .cancel are the do of an action of
   a view an operation asks with`.
+- The operation a quit runs first (`at_quit`, section 10) has a `then` other than `.quit`
+  (`operations.Op.Save: a quit runs it first, and quits after it: its \`then\` is .quit`), error
+  routes, params or a mode; or an action, a route, a `then`, an error route or a task reaches it
+  (`views.Home.actions.save: it reaches Op.Save, which a quit runs first, at the quit and nowhere
+  else`). Its question counts over every stack a window can hold (`uim.stacks`).
 - A turn is named twice in `turns`, or an effect takes a turn `turns` doesn't name, such as
   `effects.Save.turn: the machine names no turn Library in \`turns\``.
 - `then` is used on an action whose `do` isn't an operation.
@@ -1757,7 +1774,7 @@ compile error that names the hook and what it must take, such as
 
 These are the events the runtime produces, in the reference runtime's names:
 
-- `Shown(windows, app_actions, error, running, quitting)`:
+- `Shown(windows, app_actions, error, running, quit, withdrawn)`:
   A window opened, closed or came to the front, a view opened or closed, was shown again, or the
   data of an open view changed. `windows` has an entry for each open window, in the order they
   opened, none at all a normal state (section 3.5): its id, its kind, its params, its stack,
@@ -1785,14 +1802,21 @@ These are the events the runtime produces, in the reference runtime's names:
   `actions` are those of the view asked with, as beside a detached call, and a shell draws no
   blocking call over the view. A `closing` window offers no action,
   and none of its calls is `cancellable`: a cancel of one is refused as `not_cancellable`.
-  `quitting` says that a quit waits for the calls of `running` to end, and for a replaced one
-  whose effect is in flight (below): no window offers an action or withholds one, no entry is
-  `cancellable`, and the views stay as the quit left them. A shell draws it as it draws a
-  blocking call, with nothing to cancel. The host and the C ABI hand on this event whole, for a
+  `quit` says which part of a quit the app is in (below): `none`; `deciding`, while the call
+  of the operation a quit runs first runs, when no window offers an action but the one that call
+  asks in, which offers the actions of the view it asks with, but the one that quits and the one
+  that closes, and no entry but that call is `cancellable`; or `waiting`, while the quit waits for
+  the calls of `running` to end, and for a replaced one whose effect is in flight: no window
+  offers an action or withholds one, no entry is `cancellable`, and the views stay as the quit
+  left them. A shell draws the waiting as it draws a blocking call, with nothing to cancel.
+  `withdrawn` counts the quits withdrawn in the session, a number that grows: a shell that asked
+  its platform to wait for a quit answers it no where the count grew since it asked, and yes at
+  `Finished`. The host and the C ABI hand on this event whole, for a
   machine that names no windows too: its one window is the one the event lists. A test that
   drives such a machine one message after another may read the event of that window,
-  `Runtime(M).One`: its stack, error, form, actions, withheld and revision with `running` and
-  `quitting`, and `Waiting` where it has no view while a blocking call runs, as at `start`
+  `Runtime(M).One`: its stack, error, form, actions, withheld and revision with `running`,
+  `quit` and `withdrawn`, and `Waiting` where it has no view while a blocking call runs, as at
+  `start`
 - `Rejected(message, reason, detail)`: The message was refused and nothing ran. It is the one
   way a message is refused. `message` says which message it was and what it was about.
   `reason` is one of the library's reasons, which a shell and a test compare; `detail` is text
@@ -1803,9 +1827,10 @@ These are the events the runtime produces, in the reference runtime's names:
   - `stale`: sent for an older view stack of its window (below), or to a window that closed, or a
     `resolve` or a `progress` of a step its call has left; a host drops the last without an event
   - `busy`: the window, or the app, waits for a call that keeps the action out (section 5.1), no
-    view is open yet in the window, the window is closing, or a quit waits: then every action is
-    refused, a second quit among them, and so are an edit, a `notify`, a `cancel` and a start of
-    a task
+    view is open yet in the window, the window is closing, or a quit is on its way: then every
+    action is refused, a second quit among them, and so are an edit, a `notify`, a `cancel` and a
+    start of a task, but, while the app decides, the actions of the view the call a quit runs
+    first asks with, the edits of its form and a `cancel` of that call
   - `no_such_action`: the top view has no such action
   - `not_available`: the `when` of the action or the task doesn't hold, and for a withheld
     action `detail` names the condition and the reason; a `start_task` with a window for a task
@@ -1825,8 +1850,8 @@ These are the events the runtime produces, in the reference runtime's names:
   - `run_off`: a message of a run of a source that is off
   - `wrong_source`: a message of a run of a kind or a task its source doesn't name, or a
     `notify` or a `start_task` of one a source names
-- `Finished`: `quit` was reached with no call in flight, or the last call a quit waited for
-  ended
+- `Finished`: `quit` was reached with no call in flight, or the call a quit runs first ended
+  without `Cancelled` with none, or the last call a quit waited for ended
 - `Failed(error, cause)`: The machine is broken: an error with no route, a view opened with a param
   of the wrong type, a view that would be one more than the machine's `max_depth` in the stack of
   its window (section 3), whose cause names the stack it would be, such as `a window's stack holds
@@ -1903,10 +1928,27 @@ of a notification an interval posts (section 7.3).
 
 Every message returns an event; none returns an error.
 
+**A quit runs the machine's quit operation first**
+([ADR 0265](../../docs/adr/0265-a-quit-runs-the-machines-quit-operation-whatever-blocks.md)).
+Every way to a quit runs it: the action that quits, and a route, a `then` or an error route that
+goes to `.quit`. In a machine with an `at_quit`, the call of that operation is made, beside
+whatever runs (section 5.2), and the app decides to quit: the event is a `Shown` whose `quit` is
+`deciding`. The runtime refuses every action as `busy`, a second quit and a close among them, but
+the actions of the view the call asks with and the edits of its form; it refuses a `notify`, a
+`cancel` of another call and a start of a task, and every run of a source is off. The other calls
+go on, and are not told to stop; a call that ends meanwhile follows no target, `then` or error
+route, its window showing its views again as at `.stay`, and a question one asks meanwhile opens
+once the quit is withdrawn. Where the call ends `Cancelled`, its question cancelled or its `step`
+ending it so, the quit is withdrawn: the runtime takes actions again, a window a call left with
+no view meanwhile begins again at its kind's `start`, the windows are shown as the model says,
+the runs of the sources are on again where they hold, and `withdrawn` grows by one. Where it ends
+any other way, `done` or an error, which no error route takes, the quit waits for the calls that
+run. A call of it made in no window asks nothing: a question there fails it with `Internal`.
+
 **A quit waits for the calls that run**
 ([ADR 0200](../../docs/adr/index.md#0200)).
 With no call in flight, `quit` finishes the session at once. With some, the runtime is
-quitting, and the event is a `Shown` with `quitting`. Every call stops (section 5,
+quitting, and the event is a `Shown` whose `quit` is `waiting`. Every call stops (section 5,
 [ADR 0237](../../docs/adr/0237-a-call-of-a-window-that-closes-hears-how-its-effect-ended.md)):
 one that waits for its subject ends at once, `applyError` handed `Cancelled`; one whose step waits
 for the turn of its effect has that step handed `Cancelled`, and one that asks its question,

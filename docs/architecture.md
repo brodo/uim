@@ -206,17 +206,27 @@ anything else. The time is a wall clock's: it jumps, and may go back, so an app 
 negative difference of two times as none. A test posts the time for the run, a replay posts
 what the log holds (§5.2), and in an exploration the world gives it (§5.1).
 
+**A quit runs the machine's quit operation first, whatever blocks**
+([ADR 0265](../../docs/adr/0265-a-quit-runs-the-machines-quit-operation-whatever-blocks.md)).
+The action that quits is named once, an app action or a global one whose `do` is `.quit`
+(`M.quit_action`), and every view takes it, one that takes no other global action too, whatever
+is on top and whatever call blocks. A machine that saves or asks before it ends names the
+operation a quit runs first (`at_quit`): every way to a quit makes its call, as a task's call is
+made, holding no slot, beside whatever runs, the start among it, in the window the quit was sent
+to or in none. While it runs the app decides (`quitPhase() == .deciding`): the runtime takes no
+action but those of the view the call asks with, no job is told to stop, and a call that ends
+follows no target. Its question cancelled, the quit is withdrawn and the app goes on, `withdrawn`
+one more; ended any other way, the quit waits for the calls that run.
+
 **A quit waits for the calls that run**
 ([ADR 0200](../../docs/adr/index.md#0200)).
-The action that quits is named once, among the machine's global actions, and every view takes
-it, one that takes no other global action too, whatever is on top and whatever call blocks.
 With no call in flight the session is finished at the quit. With some, the runtime is
 quitting: it refuses every action, a second quit among them, as `busy`, the host tells every
 job to stop, and each call stops, as the calls of a window do at its close: `step` hears how
 each effect ended with `stopping`, each effect it asks for after is told to stop as it is
 handed out, and the call ends where `step` says so, following no route
 ([ADR 0237](../../docs/adr/0237-a-call-of-a-window-that-closes-hears-how-its-effect-ended.md)).
-A `Shown` with `quitting` follows the quit and each call that ends
+A `Shown` whose `quit` is `waiting` follows the quit and each call that ends
 while others run, its `running` the calls waited for with their words, and `finished` follows
 the last ([format](ui-machine-format.md), section 10). What stopping means is the executor's: it
 ends at once, or goes on to the end of what it does. A shell draws the event as it draws a
@@ -404,14 +414,19 @@ one message after another may read the event of its one window (`Runtime(M).One`
     in the window that closes, each heard with `stopping`, the effects asked for after marked;
     a question in the progress of a detached call, kept by `onProgress` and opened as a dialog
     by the `requires` of the view on top, whose answer asks for an effect that names the call
-    while it runs, and which the call's end closes
+    while it runs, and which the call's end closes; the operation a quit runs first, made while
+    the start runs and while a blocking call of its window runs, whose question opens over that
+    call and is answered or cancelled, a cancel that withdraws the quit, a question another call
+    asks meanwhile, which opens after the withdrawal, its replay, a host that tells no job to stop
+    while the app decides, an exploration that decides and withdraws, and a simulator that
+    compiles for a machine of 1240 actions none of which quits
   - Uses: A toy `App`; the test acts as the host. A machine that names no windows is driven
     through its one window, whose event the test reads (`test/one_window.zig`)
   - Zig: `test/runtime_test.zig`, `test/steps_test.zig`, `test/sources_test.zig`,
     `test/reasons_test.zig`, `test/projections_test.zig`, `test/quit_test.zig`,
     `test/turns_test.zig`, `test/turns_spike_test.zig`, `test/two_payloads_spike_test.zig`,
     `test/windows_spike_test.zig`, `test/stopping_spike_test.zig`, `test/reopen_with_spike_test.zig`,
-    `test/question_spike_test.zig`, `test/quit_saves_spike_test.zig`
+    `test/question_spike_test.zig`, `test/at_quit_test.zig`
 - App core
   - What: **Journeys**: send an action, check each effect its call asks for, resolve it with a
     prepared result, check the view, view model and state
@@ -576,7 +591,19 @@ notebook, or a menu-bar action used while a context menu is open.
   does; it also sends what a shell may send meanwhile, an edit, a notification, which the runtime
   must refuse as `busy`. It holds that no action is offered or withheld, no call can be
   cancelled, the views stay as the quit left them, and that every call ends: the session ends at
-  the `finished` once every executor has answered.
+  the `finished` once every executor has answered. The action that quits is read from the app
+  and the global actions (`M.quit_action`), not searched for in every view, which a large machine
+  can't afford within the compiler's default limit of branches.
+- **A quit that decides.** In a machine with an operation a quit runs first, a quit makes its call
+  (`quit_called`). While the app decides, the session answers the effects as ever and the
+  question of that call as any question, and holds that only that question's actions are offered,
+  that no call but that one can be cancelled, that no job is told to stop but those of a closing
+  window, and that no call that ends follows a target: the views of each window stay as the first
+  event of the decision showed them, but the question over them. After a withdrawal
+  (`quit_withdrawn`) the actions are offered again, and `withdrawn` is the count of withdrawals
+  the probe told. A session that withdrew its own last quit sends it again, and at its end it
+  answers the question, as a person who is done does
+  ([ADR 0265](../../docs/adr/0265-a-quit-runs-the-machines-quit-operation-whatever-blocks.md)).
 - **A job told to stop.** The world's `execute` is told whether its executor was told to stop
   by the time the effect began (`job.told_to_stop`): the request came marked, as an effect a
   call asks for while it stops does, or its call stops, is cancelling or was replaced. It
@@ -698,7 +725,9 @@ The machine's **points** are what a session counts and an exploration seeks
   most once, and has no such point. A run of a source ended by itself (`source_ended`), but of
   one `uim.host.every` can run, which the simulator never ends. The kinds a source posts and the tasks it
   starts are points as every kind and task are. A quit was reached while calls ran, and waited
-  for them (`quitting`, one for a machine where an action quits and effects are asked for). A
+  for them (`quitting`, one for a machine where an action quits and effects are asked for); a
+  quit made the call of the operation it runs first (`quit_called`), and that call's cancel
+  withdrew the quit (`quit_withdrawn`, where that operation asks). A
   step that asked for an effect of a turn waited for it (`turn_waited`, one per turn). Per kind
   of window, one opened (`window_opened`), closed (`window_closed`) and took new params
   (`window_reopened`), and a close was reached while calls of the window ran, and waited for them
@@ -1190,7 +1219,8 @@ The invariants live in two places:
     turn only behind steps of the turn that asked before it, and every one is handed out once
     the turn is its. The session ends at the `finished` that follows its quit, with no call held.
     While a quit waits, no window and no app offers or withholds an action, no call can be
-    cancelled and the views don't change. The windows of a shown event are the open windows, in
+    cancelled and the views don't change; while the app decides, the same holds but of the call
+    a quit runs first, its question and what that question closed. The windows of a shown event are the open windows, in
     the order they opened, and the stack of each is its open views, each with its params and a
     view model of its view, and no deeper than the machine's `max_depth`: a stack the list of
     `uim.stacks` does not hold and a session reaches fails the machine in the runtime, which
@@ -1547,12 +1577,13 @@ whichever machine it runs: one that names no windows has its one window in each.
   the app, waits for a blocking call, the event is a `shown` whose `running` holds that call with
   its window, none for the app's, and its mode, blocking; a window that waits before its first
   view is listed with no view, and a start that waits in no window lists none.
-- **Closing and quitting.** At a close or a quit that waits, and after every message while it
+- **Closing and quitting.** While the app decides to quit, the host tells no job to stop. At a
+  close or a quit that waits, and after every message while it
   waits, the host tells every job of a call that stops to stop, and each job a stopping call
   asks for after starts cancelled; the executor ends at once or goes on to its end. It tells the
   shell to stop each effect of its own of such a call, before the event. It hands the runtime
   each report, which `step` hears, and the shell a `shown` as each call ends while others run:
-  with `quitting` and then `finished` after the last at a quit (§2), without the window once its
+  with `quit` `waiting` and then `finished` after the last at a quit (§2), without the window once its
   last call ended at a close. The shell destroys the host after `finished`.
 - **Data.** A message carries its data as values of the machine's Zig types. The host copies
   them when the message is queued. The C ABI builds them from C structs in the message's own
@@ -1702,8 +1733,12 @@ typedef struct app_shown {
                                    // progress and the view it asks the person with; app_blocking
                                    // finds the one a window, or the app, waits for
     size_t running_len;
-    uint8_t quitting;              // 1 while a quit waits for the calls of `running` to end: draw
-                                   // it as a blocking call, with nothing to cancel (§2)
+    app_quit quit;                 // APP_QUIT_DECIDING while the call a quit runs first runs,
+                                   // APP_QUIT_WAITING while a quit waits for the calls of
+                                   // `running` to end: draw that as a blocking call, with nothing
+                                   // to cancel (§2)
+    uint32_t withdrawn;            // the quits withdrawn: a quit the platform waits for is
+                                   // answered no where it grew since, yes at APP_EVENT_FINISHED
 } app_shown;
 
 // The form of the top view: app_form_<Form> reads `fields` as its struct; `errors` and `hints`

@@ -301,7 +301,7 @@ test "a window whose close waited stays while a quit waits, after its last call 
     try expect(rt.send(doc[0].id, .close, {}, null) == .shown);
     try expect(rt.send(null, .quit, {}, null) == .shown);
     const after = rt.resolve(a_id, a_step, .{ .result = .{ .Read = {} } });
-    try expect(after == .shown and after.shown.quitting);
+    try expect(after == .shown and after.shown.quit == .waiting);
     const closing = after.shown.window(doc[0].id).?;
     try expect(closing.closing and closing.stack.len == 0);
     try expectEqual(1, after.shown.running.len);

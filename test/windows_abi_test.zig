@@ -219,7 +219,7 @@ fn describe(w: *Io.Writer, event: *const h.w_event) Io.Writer.Error!void {
                 try w.print(" front={d}", .{window.front});
             }
             if (h.w_blocking(event, 0) != null) try w.writeAll(" app+");
-            if (shown.quitting != 0) try w.writeAll(" quitting");
+            if (shown.quit == h.W_QUIT_WAITING) try w.writeAll(" quitting");
         },
         h.W_EVENT_REJECTED => {
             const reason: uim.runtime.RejectedReason = @fromBackingInt(event.rejected.*.reason);

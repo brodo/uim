@@ -1541,3 +1541,90 @@ test "the params of a view an operation asks with are those step gives: no way s
     try expectFine(m);
     try std.testing.expectEqual(Id, @FieldType(uim.Compiled(m).AskOf(.@"Op.Ask"), "Ask"));
 }
+
+/// A machine whose app quits, and whose `at_quit` is `save`, with `views` beside `Home` and
+/// `tasks`; `Home` takes `home_actions`.
+fn quittingMachine(
+    comptime save: Operation,
+    comptime home_actions: []const Action,
+    comptime tasks: []const uim.def.Task,
+) Machine {
+    return .{
+        .start = .to(.Home),
+        .state = State,
+        .app = &.{.{ .name = .quit, .do = .quit }},
+        .at_quit = .@"Op.Save",
+        .views = &.{home(home_actions)},
+        .operations = &.{save},
+        .effects = &.{.{ .name = .Write }},
+        .tasks = tasks,
+    };
+}
+
+const save_op: Operation = .{ .name = .@"Op.Save", .then = .quit, .effects = &.{.Write} };
+
+test "the operation a quit runs first quits after it, has no error routes, params or mode, and nothing reaches it" {
+    try expectFine(quittingMachine(save_op, &.{}, &.{}));
+    // The tables name it, and the action that quits.
+    const tables = uim.Compiled(quittingMachine(save_op, &.{}, &.{})).machine;
+    try std.testing.expectEqual(0, tables.at_quit.?);
+    try std.testing.expect(tables.quit_action != null);
+
+    comptime var stays = save_op;
+    stays.then = .stay;
+    try expectProblem(
+        quittingMachine(stays, &.{}, &.{}),
+        "operations.Op.Save: a quit runs it first, and quits after it: its `then` is .quit",
+    );
+    comptime var routed = save_op;
+    routed.errors = &.{.{ .name = .any, .do = .quit }};
+    try expectProblem(
+        quittingMachine(routed, &.{}, &.{}),
+        "operations.Op.Save.errors: a quit runs it first: however its call ends, the quit goes on, or is " ++
+            "withdrawn where it ends Cancelled, so it has no error routes",
+    );
+    comptime var with_params = save_op;
+    with_params.params = Id;
+    try expectProblem(
+        quittingMachine(with_params, &.{}, &.{}),
+        "operations.Op.Save: a quit runs it first in the window the quit is in: it takes no params",
+    );
+    comptime var concurrent = save_op;
+    concurrent.mode = .concurrent;
+    try expectProblem(
+        quittingMachine(concurrent, &.{}, &.{}),
+        "operations.Op.Save: a quit runs it first, beside every call, holding no slot: it names no mode",
+    );
+    try expectProblem(
+        quittingMachine(save_op, &.{.{ .name = .save, .do = .to(.@"Op.Save") }}, &.{}),
+        "views.Home.actions.save: it reaches Op.Save, which a quit runs first, at the quit and nowhere else",
+    );
+    try expectProblem(
+        quittingMachine(save_op, &.{}, &.{.{ .name = .Saving, .op = .@"Op.Save" }}),
+        "tasks.Saving: it runs Op.Save, which a quit runs first, at the quit and nowhere else",
+    );
+    // With no way to a quit, it can't be reached.
+    comptime var silent = quittingMachine(save_op, &.{}, &.{});
+    silent.app = &.{};
+    try expectProblem(silent, "operations.Op.Save: can't be reached from \"start\", an app action or a task");
+}
+
+test "the question of the operation a quit runs first counts over every stack" {
+    // `Home` opens `Deep`, a dialog; the save's dialog over it makes a stack of three.
+    const deep: View = .{ .name = .Deep, .kind = .dialog, .actions = &.{close} };
+    const sure: View = .{ .name = .Sure, .kind = .dialog, .actions = &.{
+        .{ .name = .yes, .do = .answer },
+        .{ .name = .no, .do = .cancel },
+    } };
+    comptime var asks = save_op;
+    asks.cancellable = true;
+    asks.asks = &.{.Sure};
+    comptime var m = quittingMachine(asks, &.{.{ .name = .deep, .do = .to(.Deep) }}, &.{});
+    m.views = &.{ m.views[0], deep, sure };
+    m.max_depth = 2;
+    try expectFine(m);
+    try std.testing.expectEqualStrings(
+        "a window of main can hold a stack of 3 views, and the machine's max_depth is 2: Home, Deep, Sure",
+        uim.stacks.problem(uim.Compiled(m)).?,
+    );
+}

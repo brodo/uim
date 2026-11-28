@@ -29,6 +29,9 @@
 //!    or global actions, with an action that answers and one that cancels, whose other
 //!    actions stay, quit or close; no target opens it; `.answer` and `.cancel` are the
 //!    `do` of an action of such a view alone.
+//!    The quit fits (`quits`, ADR 0265): the operation a quit runs first (`at_quit`)
+//!    goes on to `.quit`, has no error routes, takes no params, names no mode, and no
+//!    action, route, `then`, error route or task reaches it.
 //! 2. Every view, route and operation can be reached from `start`, an app
 //!    action or a task, and some target opens each kind of window. The
 //!    windows fit: what runs in no window goes on to no view and closes or
@@ -252,6 +255,7 @@ pub fn problem(comptime types: Types, comptime d: def.Machine, comptime tables: 
     if (c.declarations()) |p| return p;
     if (c.parts()) |p| return p;
     if (c.asking()) |p| return p;
+    if (c.quits()) |p| return p;
     if (c.reachability()) |p| return p;
     if (c.windows()) |p| return p;
     if (c.detached()) |p| return p;
@@ -970,6 +974,38 @@ fn Checker(comptime compiled: Types) type {
             return null;
         }
 
+        // ---- 1b. the quit ----
+
+        /// The operation a quit runs first (`at_quit`) quits after it: its `then` is `.quit`. It
+        /// runs at a quit and nowhere else, so no action, route, `then`, error route or task
+        /// reaches it; it runs in the window the quit is in, beside every call, so it takes no
+        /// params and names no mode; and however its call ends, the quit goes on or is
+        /// withdrawn, so it has no error routes.
+        fn quits(comptime c: Self) ?[]const u8 {
+            const d = c.d;
+            const q = c.t.at_quit orelse return null;
+            const o = d.operations[q];
+            const at = "operations." ++ @tagName(o.name);
+            const first = "a quit runs it first";
+            if (o.then.where != .quit) return say(at, first ++ ", and quits after it: its `then` is .quit", .{});
+            if (o.errors.len != 0) return say(at ++ ".errors", first ++ ": however its call ends, the quit goes " ++
+                "on, or is withdrawn where it ends Cancelled, so it has no error routes", .{});
+            if (o.params != null) return say(at, first ++ " in the window the quit is in: it takes no params", .{});
+            if (o.mode != .blocking) return say(at, first ++ ", beside every call, holding no slot: it names " ++
+                "no mode", .{});
+            for (c.allTargets()) |x| switch (x.target) {
+                .operation => |op| if (op == q) return say(x.at, "it reaches {s}, which a quit runs first, at " ++
+                    "the quit and nowhere else", .{@tagName(o.name)}),
+                else => {},
+            };
+            for (d.tasks) |task| if (std.mem.eql(u8, @tagName(task.op), @tagName(o.name))) return say(
+                "tasks." ++ @tagName(task.name),
+                "it runs {s}, which a quit runs first, at the quit and nowhere else",
+                .{@tagName(o.name)},
+            );
+            return null;
+        }
+
         fn endsQuestion(comptime target: def.Target) bool {
             return target.where == .answer or target.where == .cancel;
         }
@@ -1138,7 +1174,9 @@ fn Checker(comptime compiled: Types) type {
             };
             for (d.operations, t.operations, 0..) |o, op, oi| if (reached[t.views.len + t.routes.len + oi].none) {
                 none = none ++ operationTargets(o, op);
-                for (d.errors, t.errors) |e, route| none = none ++ found("errors." ++ @tagName(e.name), route.target);
+                if (!isAtQuit(t, oi)) for (d.errors, t.errors) |e, route| {
+                    none = none ++ found("errors." ++ @tagName(e.name), route.target);
+                };
             };
             for (none) |x| {
                 const needs: ?[]const u8 = switch (x.target) {
@@ -1774,9 +1812,17 @@ pub fn successorsOf(comptime t: *const m.Tables, comptime n: usize) []const m.Ta
         const op = t.operations[n - views - routes];
         out = out ++ .{op.then};
         for (op.errors) |e| out = out ++ .{e.target};
-        for (t.errors) |e| out = out ++ .{e.target};
+        if (!isAtQuit(t, n - views - routes)) for (t.errors) |e| {
+            out = out ++ .{e.target};
+        };
     }
     return out;
+}
+
+/// Is the operation `op` of `t` the one a quit runs first? The machine's error routes are not
+/// its: however its call ends, the quit goes on or is withdrawn.
+pub fn isAtQuit(comptime t: *const m.Tables, comptime op: usize) bool {
+    return if (t.at_quit) |q| q == op else false;
 }
 
 /// The places each node of `t` is reached in, the views first, then the
@@ -1798,6 +1844,14 @@ pub fn places(comptime t: *const m.Tables) []const Places {
         const kind: ?usize = if (task.window) |k| k else null;
         todo = todo ++ .{Hop{ .target = .{ .operation = task.operation }, .kind = kind }};
     }
+    // The operation a quit runs first runs where the quit is: the action that quits is taken in
+    // every window, and with none where it is the app's.
+    if (t.at_quit) |q| if (t.quit_action) |action| {
+        for (0..t.windows.len) |k| todo = todo ++ .{Hop{ .target = .{ .operation = q }, .kind = k }};
+        for (t.app) |info| if (info.def.action == action) {
+            todo = todo ++ .{Hop{ .target = .{ .operation = q }, .kind = null }};
+        };
+    };
     while (todo.len != 0) {
         const hop = todo[todo.len - 1];
         todo = todo[0 .. todo.len - 1];
@@ -1810,7 +1864,10 @@ pub fn places(comptime t: *const m.Tables) []const Places {
                 Hop{ .target = t.windows[o.kind].start, .kind = o.kind },
                 Hop{ .target = o.target.*, .kind = o.kind },
             },
-            .back, .home, .stay, .quit, .close => {},
+            .quit => if (t.at_quit) |q| {
+                todo = todo ++ .{Hop{ .target = .{ .operation = q }, .kind = hop.kind }};
+            },
+            .back, .home, .stay, .close => {},
             .view, .route, .operation => {
                 const n = nodeOf(t, hop.target).?;
                 const p = &out[n];
@@ -2019,6 +2076,8 @@ pub fn reaching(comptime t: *const m.Tables) []const Reach {
         without[op] = true;
     };
     for (t.tasks) |task| without[task.operation] = true;
+    // The operation a quit runs first runs at a quit, with no action behind it.
+    if (t.at_quit) |q| without[q] = true;
     var out: [ops]Reach = undefined;
     for (&out, by, without) |*r, of_op, none| {
         var list: []const m.Index = &.{};
@@ -2068,7 +2127,9 @@ fn operationsReached(
         out[n - views - routes] = true;
         todo = todo ++ .{Step{ .target = step.then orelse op.then, .then = null }};
         for (op.errors) |e| todo = todo ++ .{Step{ .target = e.target, .then = null }};
-        for (t.errors) |e| todo = todo ++ .{Step{ .target = e.target, .then = null }};
+        if (!isAtQuit(t, n - views - routes)) for (t.errors) |e| {
+            todo = todo ++ .{Step{ .target = e.target, .then = null }};
+        };
     }
     return out;
 }

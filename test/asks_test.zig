@@ -531,7 +531,7 @@ test "5. the driver's cancel, the close of the window and a quit reach a call th
         _ = d.send(.fetch);
         _ = d.asked(try d.handed(.Work), .Work);
         try expect(d.rt.send(null, .quit, {}, null) == .shown);
-        try expect(d.rt.quitting());
+        try expect(d.rt.quitPhase() == .waiting);
         const drop = try d.handed(.Drop);
         try expect(drop.stopping);
         try expect(d.done(drop, .Drop) == .finished);

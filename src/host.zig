@@ -1183,9 +1183,9 @@ pub fn Host(comptime M: type) type {
         }
 
         /// Is the effect of the call `id` to be told to stop? Its call is no longer in flight,
-        /// it stops, or a quit waits.
+        /// it stops, or a quit waits. While the app decides to quit, no job is told to stop.
         fn toStop(rt: *const Rt, id: u64) bool {
-            return rt.quitting() or !rt.isInFlight(id) or rt.isStopping(id);
+            return rt.quitPhase() == .waiting or !rt.isInFlight(id) or rt.isStopping(id);
         }
 
         /// Refuses a shell's message about a call whose effect an executor

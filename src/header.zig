@@ -1222,6 +1222,11 @@ const fixed_types =
     \\/* How an operation runs. */
     \\typedef enum $p_mode { $P_MODE_BLOCKING = 0, $P_MODE_DETACHED = 1, $P_MODE_CONCURRENT = 2 } $p_mode;
     \\
+    \\/* Which part of a quit the app is in: none; deciding, while the call of the
+    \\ * operation a quit runs first runs; waiting, while the quit waits for the
+    \\ * calls that run to end. */
+    \\typedef enum $p_quit { $P_QUIT_NONE = 0, $P_QUIT_DECIDING = 1, $P_QUIT_WAITING = 2 } $p_quit;
+    \\
     \\typedef struct $p_error_info {
     \\    $p_error_id error_id;
     \\    const char *cause;
@@ -1337,10 +1342,14 @@ const fixed_types =
     \\ * windows it lists that are not drawn, draw each, and close those drawn
     \\ * that it doesn't list. `app_actions` are the app's actions offered with
     \\ * no window, which an item of the menu bar sends with no window open, and
-    \\ * `error` the app's error that no window shows. `quitting` is 1 while a
-    \\ * quit waits for the calls of `running` to end, and for a replaced one
-    \\ * whose effect is in flight: draw it as a blocking call, with nothing to
-    \\ * cancel; $P_EVENT_FINISHED follows the last. */
+    \\ * `error` the app's error that no window shows. `quit` is $P_QUIT_DECIDING
+    \\ * while the call a quit runs first runs, when no action is offered but
+    \\ * those of the view it asks with, and $P_QUIT_WAITING while the quit waits
+    \\ * for the calls of `running` to end, and for a replaced one whose effect is
+    \\ * in flight: draw that as a blocking call, with nothing to cancel;
+    \\ * $P_EVENT_FINISHED follows the last. `withdrawn` counts the quits
+    \\ * withdrawn in the session: where the platform waits for a quit, answer it
+    \\ * yes at $P_EVENT_FINISHED, and no where `withdrawn` grew since it asked. */
     \\typedef struct $p_shown {
     \\    const $p_window *windows; /* $p_find_window finds one by its id */
     \\    size_t windows_len;
@@ -1349,7 +1358,8 @@ const fixed_types =
     \\    const $p_error_info *error; /* the app's error that no window shows, or NULL */
     \\    const $p_running *running; /* the calls in flight; $p_blocking finds the one a window waits for */
     \\    size_t running_len;
-    \\    uint8_t quitting; /* 1 while a quit waits for the calls of `running` to end */
+    \\    $p_quit quit; /* the part of a quit the app is in */
+    \\    uint32_t withdrawn; /* how many quits were withdrawn, a number that grows */
     \\} $p_shown;
     \\
     \\/* The functions that send a message; $p_fail sends a resolve. */

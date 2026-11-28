@@ -203,6 +203,11 @@ pub fn Compiled(comptime d: def.Machine) type {
         pub const Source = EnumOf(namesOf(d.sources));
         /// Every action name used in the machine: the global ones first.
         pub const Action = EnumOf(action_names);
+        /// The action that quits, an app action or a global one, which a shell sends for every
+        /// quit (`m.Tables.quit_action`); null where none quits.
+        pub const quit_action: ?Action = if (machine.quit_action) |i| @fromBackingInt(i) else null;
+        /// The operation a quit runs first (`def.Machine.at_quit`), null for none.
+        pub const at_quit: ?Operation = if (machine.at_quit) |i| @fromBackingInt(i) else null;
         /// The forms `forms` declares.
         pub const Form = EnumOf(form_names);
         /// The kinds of `notify`.
@@ -2117,6 +2122,8 @@ pub fn Compiled(comptime d: def.Machine) type {
                 .sources = &done_sources,
                 .global = actionsOf(d.global, "global"),
                 .app = &.{},
+                .at_quit = if (d.at_quit) |name| indexOf(namesOf(d.operations), @tagName(name)) orelse
+                    @compileError("at_quit: \"" ++ @tagName(name) ++ "\" is not an operation") else null,
             };
             const app_actions = actionsOf(d.app, "app");
             var app: [app_actions.len]m.Accepted = undefined;
@@ -2157,6 +2164,12 @@ pub fn Compiled(comptime d: def.Machine) type {
             const done_app = app;
             var with_accepts = base;
             with_accepts.app = &done_app;
+            // The action that quits is the app's, else a global one, as a shell sends it.
+            with_accepts.quit_action = for (done_app) |a| {
+                if (a.def.do == .quit) break a.def.action;
+            } else for (base.global) |g| {
+                if (g.do == .quit) break g.action;
+            } else null;
             const accepting = views;
             with_accepts.views = &accepting;
             // The kinds each view is shown in, found on the tables with what each view accepts.

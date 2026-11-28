@@ -301,7 +301,7 @@ test "a quit hands a step that waits for a turn `Cancelled` at once, and the oth
     _ = c.one().start();
     const w = try saveWaits(c);
     const quitting = try shown(c.one().send(.quit, {}, null));
-    try expect(quitting.quitting);
+    try expect(quitting.quit == .waiting);
     try expectEqual(1, quitting.running.len);
     // The save's step that waited is handed `Cancelled`, and the save fails with it.
     try expect(!c.runtime.isInFlight(w.save));

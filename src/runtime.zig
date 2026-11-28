@@ -117,6 +117,19 @@ pub const main_window: u64 = 1;
 /// `Failed` by a name that `Runtime(M).Failed` doesn't hide.
 const MachineFailed = Failed;
 
+/// Which part of a quit the app is in (ADR 0265).
+pub const Quit = enum(u32) {
+    /// No quit is on its way.
+    none = 0,
+    /// The call of the operation a quit runs first (`at_quit`) runs: the app takes no action
+    /// but those of the view that call asks with, and the quit is withdrawn where the call
+    /// ends `Cancelled`.
+    deciding = 1,
+    /// The quit waits for the calls that run to end, each told to stop: `finished` follows
+    /// the last.
+    waiting = 2,
+};
+
 /// Why a message was refused.
 pub const RejectedReason = enum(u32) {
     /// The message arrived before `start`, or it is an action or a task and
@@ -715,16 +728,21 @@ pub fn Runtime(comptime M: type) type {
         /// in no window whose error route went on to no window, until an
         /// accepted action of the app clears it. `running` lists the calls in flight, each with its window, its
         /// progress and what it is doing; `blocking` finds the one a window
-        /// waits for. `quitting` says that a quit waits for the calls of
-        /// `running` to end: no action is offered, and none of them can be
-        /// cancelled. A shell draws every window from it, makes those it
-        /// doesn't have and closes those it has that it doesn't list.
+        /// waits for. `quit` says which part of a quit the app is in:
+        /// `deciding` while the call of the operation a quit runs first runs,
+        /// when no action is offered but those of the view it asks with, and
+        /// `waiting` while the quit waits for the calls of `running` to end,
+        /// when no action is offered and none of them can be cancelled.
+        /// `withdrawn` counts the quits withdrawn in the session, a number that
+        /// grows. A shell draws every window from it, makes those it doesn't
+        /// have and closes those it has that it doesn't list.
         pub const Shown = struct {
             windows: []const OpenWindow,
             app_actions: []const M.Action,
             @"error": ?ErrorInfo,
             running: []const Entry,
-            quitting: bool,
+            quit: Quit,
+            withdrawn: u32,
 
             /// The open window `id`, if it is open.
             pub fn window(shown: *const Shown, id: u64) ?*const OpenWindow {
@@ -775,7 +793,8 @@ pub fn Runtime(comptime M: type) type {
                 withheld: []const Withheld,
                 running: []const Entry,
                 revision: u64,
-                quitting: bool,
+                quit: Quit,
+                withdrawn: u32,
 
                 /// The top view: the last entry of `stack`, which takes the input.
                 pub fn top(shown: *const One.Shown) *const OpenView {
@@ -839,7 +858,8 @@ pub fn Runtime(comptime M: type) type {
                         .withheld = w.withheld,
                         .running = s.running,
                         .revision = w.revision,
-                        .quitting = s.quitting,
+                        .quit = s.quit,
+                        .withdrawn = s.withdrawn,
                     };
                     return .{ .shown = out };
                 },
@@ -1634,6 +1654,12 @@ pub fn Runtime(comptime M: type) type {
             once_more: M.Task,
             /// A quit was reached while calls ran: the runtime waits for them.
             quitting,
+            /// A quit was reached in a machine with an operation a quit runs first: its call
+            /// was made, and the app decides.
+            quit_called,
+            /// The call of the operation a quit runs first ended `Cancelled`: the quit was
+            /// withdrawn.
+            quit_withdrawn,
             /// A step asked for an effect of the turn while one asked for before it was in
             /// flight: it waits for its turn.
             turn_waited: M.Turn,
@@ -1750,9 +1776,17 @@ pub fn Runtime(comptime M: type) type {
         closed_windows: std.ArrayList(*Window) = .empty,
         /// The params of the windows the current message reopened. Freed when the next one begins.
         retired: std.ArrayList(ArenaAllocator) = .empty,
-        /// `quitting` while a quit waits for the calls that run: the session
-        /// takes their reports, and finishes when the last has ended.
-        status: enum { new, running, quitting, finished, failed } = .new,
+        /// `deciding` while the call a quit runs first runs (`quit_call`):
+        /// the session takes the reports of the calls and the end of that
+        /// call's question. `quitting` while a quit waits for the calls that
+        /// run: the session takes their reports, and finishes when the last
+        /// has ended.
+        status: enum { new, running, deciding, quitting, finished, failed } = .new,
+        /// The id of the call of the operation a quit runs first while the app decides, 0 at
+        /// any other time.
+        quit_call: u64 = 0,
+        /// How many quits were withdrawn in the session.
+        withdrawn: u32 = 0,
         failed: Self.Failed = .{ .reason = .internal, .cause = "" },
         /// The concurrent calls and those of tasks, in the order they were made.
         background: std.AutoArrayHashMapUnmanaged(u64, *Box) = .empty,
@@ -2066,16 +2100,22 @@ pub fn Runtime(comptime M: type) type {
             return w.top();
         }
 
-        /// Does a quit wait for the calls that run? The runtime then takes
-        /// nothing but their reports, and finishes when the last has ended.
-        pub fn quitting(rt: *const Self) bool {
-            return rt.status == .quitting;
+        /// Which part of a quit the app is in. While it decides, the runtime
+        /// takes the reports of the calls and the actions of the view the
+        /// call a quit runs first asks with; while the quit waits, nothing but
+        /// the reports of the calls, and it finishes when the last has ended.
+        pub fn quitPhase(rt: *const Self) Quit {
+            return switch (rt.status) {
+                .deciding => .deciding,
+                .quitting => .waiting,
+                .new, .running, .finished, .failed => .none,
+            };
         }
 
         /// Is the session on: started, and not finished or failed? It is
-        /// while a quit waits.
+        /// while the app decides to quit, and while a quit waits.
         fn inSession(rt: *const Self) bool {
-            return rt.status == .running or rt.status == .quitting;
+            return rt.status == .running or rt.status == .deciding or rt.status == .quitting;
         }
 
         /// The blocking call the window `id` waits for, or the app for null, if any.
@@ -2288,12 +2328,45 @@ pub fn Runtime(comptime M: type) type {
             const message: Message = .{ .send = action };
             if (rt.gate(message, false)) |ev| return rt.after(ev);
             rt.begin();
-            const id = window orelse return rt.after(rt.guard(rt.sendApp(action, payload)));
+            const id = window orelse {
+                if (rt.status == .deciding) return rt.after(reject(message, .busy, deciding));
+                return rt.after(rt.guard(rt.sendApp(action, payload)));
+            };
             const w = switch (rt.lookup(message, id)) {
                 .open => |w| w,
                 .refused => |ev| return rt.after(ev),
             };
+            // While the app decides to quit, it takes the actions of the view the call a quit runs
+            // first asks with, but the one that quits and the one that closes.
+            if (rt.status == .deciding) {
+                const asked = rt.quitAsksIn(w) and for (viewDef(w.top().?.view).accepts) |*info| {
+                    if (info.def.action == indexOf(action)) break !info.app and !quitsOrCloses(info);
+                } else false;
+                if (!asked) return rt.after(reject(message, .busy, deciding));
+            }
             return rt.after(rt.guard(rt.sendInner(w, action, payload, revision)));
+        }
+
+        /// The detail of a message refused while the app decides to quit.
+        const deciding = "the app is deciding to quit";
+
+        /// Does the action quit or close the window? It is taken whatever blocks.
+        fn quitsOrCloses(info: *const m.Accepted) bool {
+            return info.def.do == .quit or info.def.do == .close;
+        }
+
+        /// The call of the operation a quit runs first, while the app decides.
+        fn quitBox(rt: *const Self) ?*Box {
+            if (rt.status != .deciding) return null;
+            return rt.background.get(rt.quit_call);
+        }
+
+        /// Is the top view of `w` the one the call a quit runs first asks with?
+        fn quitAsksIn(rt: *const Self, w: *const Window) bool {
+            const box = rt.quitBox() orelse return false;
+            const view = box.asking orelse return false;
+            const top_view = w.top() orelse return false;
+            return box.window == w.id and box.ask_params == null and top_view.view == view;
         }
 
         /// The open window `id`, or what refuses `message` about it: `stale`
@@ -2506,6 +2579,8 @@ pub fn Runtime(comptime M: type) type {
             if (rt.gate(message, true)) |ev| return ev;
             if (!rt.handedOut(request_id)) return unknown(message);
             rt.begin();
+            // While the app decides to quit, only the call a quit runs first can be cancelled.
+            if (rt.status == .deciding and request_id != rt.quit_call) return reject(message, .busy, deciding);
             if (rt.findBox(request_id)) |box| {
                 if (!box.request.cancellable)
                     return reject(message, .not_cancellable, "the operation can't be cancelled");
@@ -2584,6 +2659,10 @@ pub fn Runtime(comptime M: type) type {
             rt.begin();
             if (rt.stale(w, message, revision)) |ev| return ev;
             if (w.closing) return reject(message, .busy, "the window is closing");
+            // While the app decides to quit, it takes the edits of the form of the view the call a
+            // quit runs first asks with alone.
+            if (rt.status == .deciding and !(rt.quitAsksIn(w) and M.formOf(w.top().?.view) == form))
+                return reject(message, .busy, deciding);
             const open = for (w.stack.views()) |f| {
                 if (M.formOf(f.frame.view) == form) break true;
             } else false;
@@ -2606,7 +2685,7 @@ pub fn Runtime(comptime M: type) type {
         /// written without the window holds, counts in the window in front.
         pub fn refuse(rt: *Self, window: ?u64, rejected: Rejected) Event {
             rt.heard(.{ .refuse = .of(window, rejected) });
-            if (rt.status == .running) switch (rejected.message) {
+            if (rt.status == .running or rt.status == .deciding) switch (rejected.message) {
                 .edit => |of| if (of) |form| {
                     const w = if (window) |id| rt.openWindow(id) else rt.inFront();
                     if (w) |open| open.edits[indexOf(form)] += 1;
@@ -2771,12 +2850,18 @@ pub fn Runtime(comptime M: type) type {
         /// finished, as an outcome or a notification may; an action or a
         /// task may not. While a quit waits, the reports of the calls, a
         /// refresh and what a run posts get through, and every run is off;
-        /// any other message is refused as `busy`.
+        /// any other message is refused as `busy`. While the app decides to
+        /// quit, so are actions, edits and cancels too, which are refused
+        /// after but where they end the question of the call a quit runs first.
         fn gate(rt: *const Self, message: Message, late: bool) ?Event {
             const not_running = reject(message, .not_running, "no session is running");
             return switch (rt.status) {
                 .new => not_running,
                 .running => null,
+                .deciding => switch (message) {
+                    .resolve, .progress, .start, .post, .post_task, .end_run, .send, .edit, .cancel => null,
+                    .notify, .start_task => reject(message, .busy, deciding),
+                },
                 .quitting => switch (message) {
                     // `refresh` names `start`, which `start` itself never asks the gate of.
                     .resolve, .progress, .start, .post, .post_task, .end_run => null,
@@ -2993,10 +3078,11 @@ pub fn Runtime(comptime M: type) type {
             if (w.closing) return reject(message, .busy, "the window is closing");
             const frame = w.top();
             const found = if (frame) |f| findAction(f.view, action) else findWithNoView(action);
-            if (found) |info| if (info.app) return rt.sendAppInner(info, payload);
+            if (found) |info| if (info.app) return rt.sendAppInner(w, info, payload);
             if (rt.stale(w, message, revision)) |ev| return ev;
             if (frame == null and found == null) return reject(message, .busy, "no view is open yet");
-            if (w.slot.busy(found)) return reject(message, .busy, rt.waitingFor(&w.slot));
+            // The view the call a quit runs first asks with takes its actions over any call.
+            if (w.slot.busy(found) and !rt.quitAsksIn(w)) return reject(message, .busy, rt.waitingFor(&w.slot));
             const info = found orelse
                 return reject(message, .no_such_action, print(a, "{t} has no action {t}", .{ frame.?.view, action }));
             const refused = rt.refusal(w, info, rt.liveState());
@@ -3013,7 +3099,7 @@ pub fn Runtime(comptime M: type) type {
             if (refused != null and refused.? == .form) return rt.refuseSubmit(w, frame.?.view);
 
             // The action is the window's own, and with no view open it is the one that closes.
-            assert(!info.app and !w.slot.busy(info));
+            assert(!info.app and (!w.slot.busy(info) or rt.quitAsksIn(w)));
             if (frame == null) assert(info.def.do == .close);
             w.slot.clearError();
             // The window's params, then the top view's, then the action's
@@ -3033,10 +3119,13 @@ pub fn Runtime(comptime M: type) type {
         }
 
         /// An action of the view a call asks with, the top view of `w`, answers the question or
-        /// cancels it: the call that holds the slot of `w` is handed it.
+        /// cancels it: the call that holds the slot of `w` is handed it, or the call a quit runs
+        /// first where it asks there.
         fn questionEnded(rt: *Self, w: *Window, end: m.QuestionEnd, action: M.Action, payload: M.Payload) Broken!Event {
-            // Only the call in the slot opens the view, and the view stays while it asks.
-            const box = w.slot.pending orelse return rt.broken("an answer while no call asks");
+            // Only the call in the slot, or the one a quit runs first, opens the view, and the
+            // view stays while it asks.
+            const asker = if (rt.quitAsksIn(w)) rt.quitBox() else w.slot.pending;
+            const box = asker orelse return rt.broken("an answer while no call asks");
             const view = box.asking orelse return rt.broken("an answer while no call asks");
             assert(w.top().?.view == view);
             switch (end) {
@@ -3075,15 +3164,18 @@ pub fn Runtime(comptime M: type) type {
         /// An action sent to the app, with no window.
         fn sendApp(rt: *Self, action: M.Action, payload: M.Payload) Broken!Event {
             const message: Message = .{ .send = action };
-            for (tables.app) |*info| if (info.def.action == indexOf(action)) return rt.sendAppInner(info, payload);
+            for (tables.app) |*info| {
+                if (info.def.action == indexOf(action)) return rt.sendAppInner(null, info, payload);
+            }
             const detail = print(rt.scratch.allocator(), "the app has no action {t}", .{action});
             return reject(message, .no_such_action, detail);
         }
 
-        /// The app's action `info`, which acts in no window: no call of a window keeps it out,
-        /// the app's slot does, its condition reads the app's state, and its context starts
-        /// empty. It is checked against no revision.
-        fn sendAppInner(rt: *Self, info: *const m.Accepted, payload: M.Payload) Broken!Event {
+        /// The app's action `info`, sent to `to`, null for the app, which acts in no window: no
+        /// call of a window keeps it out, the app's slot does, its condition reads the app's
+        /// state, and its context starts empty. It is checked against no revision. The one that
+        /// quits quits in `to`, where the call a quit runs first is made.
+        fn sendAppInner(rt: *Self, to: ?*Window, info: *const m.Accepted, payload: M.Payload) Broken!Event {
             const a = rt.scratch.allocator();
             assert(info.app);
             const action = toEnum(M.Action, info.def.action);
@@ -3100,6 +3192,7 @@ pub fn Runtime(comptime M: type) type {
             var context: M.Context = .{};
             typed.merge(&context, M.actionConstants(.app, info.place));
             typed.merge(&context, payload);
+            if (info.def.do == .quit) return rt.quit(to);
             return rt.resolveTarget(null, info.def.do, action, payload, context, info.def.then, null, null);
         }
 
@@ -3139,9 +3232,9 @@ pub fn Runtime(comptime M: type) type {
         /// The call of a task that ended, taken out of the table: one that was marked starts its
         /// task again, in its window or in none, unless it ended `cancelled`. Where the task's
         /// condition no longer holds, or its window shows no view or a close waits there, the
-        /// mark goes, and nothing tells of it.
+        /// mark goes, and nothing tells of it, as it does while the app decides to quit.
         fn endedTask(rt: *Self, box: *const Box, cancelled: bool) Broken!void {
-            if (!box.once_more or cancelled) return;
+            if (!box.once_more or cancelled or rt.status != .running) return;
             // Only a call of a task is marked, and one that stops is not.
             assert(box.request.background() and !box.stopping);
             const task = box.request.call.task.?;
@@ -3204,15 +3297,107 @@ pub fn Runtime(comptime M: type) type {
             }
         }
 
-        /// A quit was reached. With no call in flight, the session is
+        /// A quit was reached in `in`, or in no window for null. In a machine with an operation
+        /// a quit runs first, its call is made there, and the app decides (`decide`); in one
+        /// without, the quit waits for the calls that run (`waitForCalls`).
+        fn quit(rt: *Self, in: ?*Window) Broken!Event {
+            // A session that failed or finished reaches no quit, nor one that quits already: no
+            // call that ends then follows a target.
+            assert(rt.status == .running);
+            if (comptime M.at_quit) |op| return rt.decide(in, op);
+            return rt.waitForCalls();
+        }
+
+        /// The call of `op`, the operation a quit runs first, is made in `in`, or in no window
+        /// for null, as a task's call is made: it holds no slot, so it runs whatever blocks,
+        /// and follows no target. While it runs, the app decides to quit: it takes no action
+        /// but those of the view the call asks with, and every run of a source is off. One that
+        /// ends at its first step, or that `prepare` fails, ends the decision there.
+        fn decide(rt: *Self, in: ?*Window, comptime op: M.Operation) Broken!Event {
+            rt.status = .deciding;
+            rt.probed(.quit_called);
+            const frame: ?Frame = if (in) |w| w.top() else null;
+            const context: M.Context = if (in) |w| windowContext(w) else .{};
+            // The checks refuse params of the operation a quit runs first.
+            const params = typed.pickCase(M.OpParams, op, context).?;
+            const box = rt.newBox();
+            var keep = false;
+            defer if (!keep) rt.freeBox(box);
+            const ba = box.arena.allocator();
+            box.window = if (in) |w| w.id else null;
+            box.request.call = .{
+                .op = op,
+                .action = null,
+                .payload = .none,
+                .params = typed.clone(ba, params),
+                .view = if (frame) |f| f.view else null,
+                .stack = if (in) |w| w.stackViews(ba) else &.{},
+                .task = null,
+                .mode = .concurrent,
+                .id = rt.next_id,
+                .window = if (in) |w| typed.clone(ba, w.ref()) else null,
+            };
+            const call = &box.request.call;
+            switch (rt.prepareCall(ba, call)) {
+                .fail => |raised| return rt.decided(.{ .fail = rt.checkError(op, raised) }),
+                .request => |request_of| {
+                    rt.fillRequest(box, request_of);
+                    assert(!rt.background.contains(call.id));
+                    must(rt.background.put(rt.gpa, call.id, box));
+                    keep = true;
+                    rt.quit_call = call.id;
+                    rt.changed();
+                    const went = rt.firstStep(box);
+                    if (went == .going) return rt.snapshot();
+                    rt.unlist(box);
+                    defer rt.freeBox(box);
+                    return rt.decided(went);
+                },
+            }
+        }
+
+        /// The call a quit runs first ended as `went`, out of the table: ended `Cancelled`, the
+        /// quit is withdrawn (`withdraw`); ended any other way, the quit waits for the calls
+        /// that run (`waitForCalls`).
+        fn decided(rt: *Self, went: Went) Broken!Event {
+            assert(rt.status == .deciding and went != .going);
+            rt.quit_call = 0;
+            if (went == .fail and went.fail.name == .Cancelled) return rt.withdraw();
+            rt.status = .running;
+            return rt.waitForCalls();
+        }
+
+        /// The quit is withdrawn: the runtime takes actions again, the questions other calls
+        /// asked meanwhile open, a window that a call left with no view meanwhile begins again
+        /// at its kind's `start`, and the windows are shown as the model says, the runs of the
+        /// sources turned on again where they hold. `withdrawn` counts it.
+        fn withdraw(rt: *Self) Broken!Event {
+            rt.status = .running;
+            rt.withdrawn += 1;
+            rt.probed(.quit_withdrawn);
+            rt.changed();
+            for (rt.calls(rt.scratch.allocator())) |held| {
+                const box: *Box = @alignCast(@fieldParentPtr("request", @constCast(held.request)));
+                if (box.asking != null and box.ask_params != null) try rt.showAsked(box);
+            }
+            var i: usize = 0;
+            while (i < rt.opened.items.len) : (i += 1) {
+                const w = rt.opened.items[i];
+                if (w.stack.len != 0 or w.slot.pending != null or w.closing) continue;
+                const begun = try rt.beginWindow(w);
+                if (begun == .failed or begun == .finished) return begun;
+            }
+            return rt.snapshot();
+        }
+
+        /// The quit waits for the calls that run. With no call in flight, the session is
         /// finished. With some, the runtime is quitting, and every call stops
         /// (`stopCalls`): it takes its steps, each effect it asks for told to
         /// stop, and ends where `step` says so, following no target, `then`
         /// or error route. One a newer one replaced is waited for until its
         /// effect ends. The session is finished when the last has ended.
-        fn quit(rt: *Self) Broken!Event {
-            // A session that failed or finished reaches no quit.
-            assert(rt.status == .running or rt.status == .quitting);
+        fn waitForCalls(rt: *Self) Broken!Event {
+            assert(rt.status == .running);
             rt.status = .quitting;
             if (try rt.stopCalls(null)) |ev| return ev;
             rt.changed();
@@ -3394,9 +3579,14 @@ pub fn Runtime(comptime M: type) type {
         fn askEnded(rt: *Self, box: *Box, how: Reply) Broken!Event {
             const view = box.asking.?;
             const w = rt.windowOfCall(box).?;
-            // It asks at a step it reached, with no effect handed out, from the slot of its window.
+            // It asks at a step it reached, with no effect handed out, from the slot of its window
+            // or as the call a quit runs first. A question asked while the app decided to quit
+            // has not opened yet.
             assert(box.turn == .begun and box.request.effect == null and box.in_effect_turn == .none);
-            assert(w.slot.pending == box and w.top().?.view == view);
+            assert(w.slot.pending == box or box.request.call.id == rt.quit_call);
+            const open = box.ask_params == null;
+            box.ask_params = null;
+            if (open) assert(w.top().?.view == view);
             box.asking = null;
             const cancelled = how == .cancelled;
             const asking: Way.Asking = .{ .op = box.request.call.op, .view = view };
@@ -3404,8 +3594,10 @@ pub fn Runtime(comptime M: type) type {
             box.cancelling = false;
             const went = rt.advance(box, .{ .asked = how });
             // Nothing opens over the view a call asks with while it asks.
-            assert(w.top().?.view == view);
-            rt.pop(w);
+            if (open) {
+                assert(w.top().?.view == view);
+                rt.pop(w);
+            }
             return rt.afterStep(box, went, cancelled);
         }
 
@@ -3421,11 +3613,19 @@ pub fn Runtime(comptime M: type) type {
             rt.unlist(box);
             defer rt.freeBox(box);
             if (box.stopping) return rt.stoppedEnded(box.window);
+            if (box.request.call.id == rt.quit_call) {
+                // The calls that waited for it begin before the quit goes on.
+                const begun = try rt.beginWaiting();
+                if (over(begun)) return begun.?;
+                return rt.decided(went);
+            }
             try rt.endedTask(box, cancelled);
             const begun = try rt.beginWaiting();
             // One of them failed or finished the session: this call's outcome goes nowhere.
             if (over(begun)) return begun.?;
-            if (box.request.background()) return begun orelse rt.snapshot();
+            // While the app decides to quit, a call that ends follows no target: its window
+            // shows its views again, as at `.stay`.
+            if (box.request.background() or rt.status == .deciding) return begun orelse rt.snapshot();
             return rt.ended(box, went);
         }
 
@@ -3574,8 +3774,14 @@ pub fn Runtime(comptime M: type) type {
                     if (went == .going) continue :outer;
                     rt.unlist(box);
                     defer rt.freeBox(box);
+                    if (box.request.call.id == rt.quit_call) {
+                        event = try rt.decided(went);
+                        if (over(event)) return event;
+                        continue :outer;
+                    }
                     try rt.endedTask(box, false);
-                    if (!box.request.background()) {
+                    // While the app decides to quit, a call that ends follows no target.
+                    if (!box.request.background() and rt.status != .deciding) {
                         event = try rt.ended(box, went);
                         // The session is over: the calls that wait stay as they are.
                         if (over(event)) return event;
@@ -3784,7 +3990,7 @@ pub fn Runtime(comptime M: type) type {
                         target = inner.*;
                         continue;
                     },
-                    .quit => return rt.quit(),
+                    .quit => return rt.quit(in),
                     .stay, .back, .home => {
                         // `.stay` with no window shows the windows again.
                         const w = in orelse if (target == .stay) return rt.snapshot() else return rt.broken(
@@ -4174,13 +4380,17 @@ pub fn Runtime(comptime M: type) type {
         }
 
         /// Opens the view a call asked with over its window, on top of whatever is shown, as its
-        /// kind opens, with the params `step` gave: once, after the step that asked.
+        /// kind opens, with the params `step` gave: once, after the step that asked. While the
+        /// app decides to quit, only the question of the call a quit runs first opens; another
+        /// opens once the quit is withdrawn, and ends with the quit where it goes on.
         fn showAsked(rt: *Self, box: *Box) Broken!void {
+            const of_quit = box.request.call.id == rt.quit_call;
+            if (rt.status == .deciding and !of_quit) return;
             const params = box.ask_params orelse return;
             box.ask_params = null;
             const w = rt.windowOfCall(box).?;
-            // A call asks from the slot of its window, over a view.
-            assert(w.slot.pending == box and w.stack.len != 0);
+            // A call asks from the slot of its window, or as the call a quit runs first, over a view.
+            assert((w.slot.pending == box or of_quit) and w.stack.len != 0);
             const view = std.meta.activeTag(params);
             assert(box.asking.? == view);
             try rt.place(w, view, params);
@@ -4288,8 +4498,8 @@ pub fn Runtime(comptime M: type) type {
         }
 
         fn makeShown(rt: *Self) Broken!*const Shown {
-            // While quitting, the views stay as they are.
-            if (rt.status != .quitting) for (rt.opened.items) |w| try rt.leaveViewsThatLostTheirGround(w);
+            // While the app decides to quit, and while quitting, the views stay as they are.
+            if (!rt.quits()) for (rt.opened.items) |w| try rt.leaveViewsThatLostTheirGround(w);
             _ = rt.shown_arena.reset(.retain_capacity);
             const a = rt.shown_arena.allocator();
             const in_flight = rt.running(a);
@@ -4325,22 +4535,28 @@ pub fn Runtime(comptime M: type) type {
                 .app_actions = rt.offerApp(a),
                 .@"error" = if (rt.app_slot.err_quiet) null else rt.app_slot.err,
                 .running = rt.entriesOf(a, in_flight),
-                .quitting = rt.status == .quitting,
+                .quit = rt.quitPhase(),
+                .withdrawn = rt.withdrawn,
             };
             return shown;
+        }
+
+        /// Is a quit on its way: the app decides, or the quit waits?
+        fn quits(rt: *const Self) bool {
+            return rt.status == .deciding or rt.status == .quitting;
         }
 
         /// The event of the windows as they are, unless the machine failed
         /// or the session finished. A window with no view open and no blocking
         /// call of its own fails the machine with `no_view`, but while a quit
-        /// waits or a close of it waits for its calls.
+        /// is on its way or a close of it waits for its calls.
         fn snapshot(rt: *Self) Broken!Event {
             switch (rt.status) {
                 .failed => return .{ .failed = rt.failed },
                 .finished => return .finished,
-                .new, .running, .quitting => {},
+                .new, .running, .deciding, .quitting => {},
             }
-            if (rt.status != .quitting) for (rt.opened.items) |w| {
+            if (!rt.quits()) for (rt.opened.items) |w| {
                 // A closing window waits for its calls, and closes when the last ends.
                 if (w.stack.len != 0 or w.slot.waiting() != null or w.closing) continue;
                 return rt.fail(.no_view, print(
@@ -4364,9 +4580,19 @@ pub fn Runtime(comptime M: type) type {
         /// withheld only `with_withheld`, since each asks the app core for its
         /// words.
         fn offer(rt: *Self, w: *Window, a: Allocator, with_withheld: bool) Offer {
+            var actions: std.ArrayList(M.Action) = .empty;
+            // While the app decides to quit, the view the call a quit runs first asks with offers
+            // its own actions, but the one that quits and the one that closes.
+            if (rt.status == .deciding and rt.quitAsksIn(w)) {
+                const live = rt.liveState();
+                for (viewDef(w.top().?.view).accepts) |*info| {
+                    if (info.app or quitsOrCloses(info) or rt.refusal(w, info, live) != null) continue;
+                    must(actions.append(a, toEnum(M.Action, info.def.action)));
+                }
+                return .{ .actions = actions.items, .withheld = &.{} };
+            }
             if (rt.status != .running or w.closing) return .{ .actions = &.{}, .withheld = &.{} };
             const live = rt.liveState();
-            var actions: std.ArrayList(M.Action) = .empty;
             const frame = w.top() orelse {
                 for (closer_accepted) |*info| must(actions.append(a, toEnum(M.Action, info.def.action)));
                 for (tables.app) |*info| if (rt.appRefusal(info, live) == null) {
@@ -4436,7 +4662,7 @@ pub fn Runtime(comptime M: type) type {
                 const why = rt.appRefusal(info, live) orelse return null;
                 return .{ .not_available = why };
             }
-            if (w.slot.busy(info)) return .busy;
+            if (w.slot.busy(info) and !rt.quitAsksIn(w)) return .busy;
             // With no view open, the action that closes is taken whatever its `when`.
             const frame = w.top() orelse return null;
             const cx: ViewCx = .{
@@ -4684,8 +4910,10 @@ pub fn Runtime(comptime M: type) type {
                 .window = box.window,
                 .task = r.call.task,
                 // While quitting, or a close of its window waits, every executor of it is told to
-                // stop, and nothing is left to cancel.
-                .cancellable = r.cancellable and rt.status != .quitting and !rt.closingCall(box),
+                // stop, and nothing is left to cancel; while the app decides to quit, nothing but
+                // the call a quit runs first.
+                .cancellable = r.cancellable and rt.status != .quitting and !rt.closingCall(box) and
+                    (rt.status != .deciding or r.call.id == rt.quit_call),
                 .cancelling = box.cancelling,
                 .subject = r.subject,
                 // A step that waits for the turn of its effect has none handed out.

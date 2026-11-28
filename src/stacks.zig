@@ -37,6 +37,10 @@
 //!   a view open. While that view is on top, its actions are taken as beside
 //!   a detached call, a blocking one's too; the call doesn't end; and an
 //!   answer or a cancel closes the view, the call holding the slot still.
+//! - The call a quit runs first (`at_quit`, ADR 0265) asks with each view its
+//!   operation names over every stack with a view open: such a stack is
+//!   checked against the bound, and no state is listed from it, as nothing
+//!   happens while it asks but the end of its question.
 //! - The target of each `.openAt` of the kind, wherever it stands in the
 //!   machine, is followed from every state whose slot is free.
 //! - A `.reopen` and a `.reopenWith` begin at the `start` of the kind they
@@ -411,6 +415,10 @@ pub fn Listing(comptime max_depth: usize, comptime sizes: Sizes) type {
             if (at.len == 0 and slot.op == none and resumes == 0)
                 return e.go(at, t.windows[at.kind].start, none, none);
 
+            // The call a quit runs first may ask over whatever is shown, and nothing happens
+            // while it asks but the end of its question, which leaves the stack as it was.
+            if (t.at_quit) |q| if (at.len != 0) for (t.operations[q].asks) |v| e.fits(at, v);
+
             // The call in the slot asks with the view on top: its actions are taken though it
             // blocks, and it ends only once the view closes. Where it asks with none, it may ask
             // with each of its views, over whatever is shown.
@@ -567,8 +575,24 @@ pub fn Listing(comptime max_depth: usize, comptime sizes: Sizes) type {
         /// Shows the view `v` at `at`, as the runtime does by its kind: a state, or the stack
         /// that is one view too deep.
         fn show(e: *Self, at: At, v: u16) void {
-            const t = e.t;
             var open: [max_depth + 1]u16 = undefined;
+            const n = e.opened(at, v, &open);
+            if (n > max_depth) return e.tooDeep(at.kind, open[0..n]);
+            e.arrive(at, open[0..n], null);
+        }
+
+        /// The stack that is one view too deep where `v` opens at `at`, and no state: a view
+        /// the call a quit runs first asks with, whose end leaves `at`'s stack, or what is under
+        /// the transient views it closed, and nothing deeper.
+        fn fits(e: *Self, at: At, v: u16) void {
+            var open: [max_depth + 1]u16 = undefined;
+            const n = e.opened(at, v, &open);
+            if (n > max_depth) e.tooDeep(at.kind, open[0..n]);
+        }
+
+        /// The stack at `at` with `v` opened over it as its kind opens, in `open`: its length.
+        fn opened(e: *const Self, at: At, v: u16, open: *[max_depth + 1]u16) usize {
+            const t = e.t;
             var n = at.len;
             @memcpy(open[0..n], e.stack[0..n]);
             const kind = t.views[v].kind;
@@ -576,16 +600,14 @@ pub fn Listing(comptime max_depth: usize, comptime sizes: Sizes) type {
                 .main => n = 0,
                 .dialog => {
                     while (n > 0 and t.views[open[n - 1]].kind.rank() != 0) n -= 1;
-                    if (n > 0 and open[n - 1] == v) return e.arrive(at, open[0..n], null);
+                    if (n > 0 and open[n - 1] == v) return n;
                 },
                 .foldout, .popover, .menu => while (n > 0 and t.views[open[n - 1]].kind.rank() >= kind.rank()) {
                     n -= 1;
                 },
             }
             open[n] = v;
-            n += 1;
-            if (n > max_depth) return e.tooDeep(at.kind, open[0..n]);
-            e.arrive(at, open[0..n], null);
+            return n + 1;
         }
 
         // ---- what is wrong ----

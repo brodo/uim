@@ -90,8 +90,8 @@ pub fn OneWindow(comptime M: type) type {
         pub fn waiting(s: Self) ?*const R.Request {
             return s.inner.waiting(window);
         }
-        pub fn quitting(s: Self) bool {
-            return s.inner.quitting();
+        pub fn quitPhase(s: Self) uim.runtime.Quit {
+            return s.inner.quitPhase();
         }
         pub fn state(s: Self) *const M.State {
             return s.inner.state();
