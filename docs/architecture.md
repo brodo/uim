@@ -462,6 +462,12 @@ one message after another may read the event of its one window (`Runtime(M).One`
     replayed
   - Uses: `test/many_actions_machine.zig`
   - Zig: `test/many_actions_test.zig`
+- Many reasons
+  - What: A maker names each of the 120 reasons of a condition in its `never`, which compiles
+    with the compiler's default limit of branches in the test's code, and an exploration
+    misses none of them
+  - Uses: `test/many_reasons_machine.zig`
+  - Zig: `test/many_reasons_test.zig`
 - Concurrency and scale
   - What: Operation modes, tasks, progress, cancelling, typed checks, paging
   - Uses: `Host` + fakes that keep an effect in flight
@@ -2412,7 +2418,7 @@ It says what the machine does while its call runs, whatever steps the call takes
   the machine, the library raises the limit it needs, so a project raises none for it:
   `routesOf` goes once through its list, and a machine of 200 effects compiles and routes
   with the default limit in the project's code, as does one of 1100 actions in a view and 1100
-  cases in a route
+  cases in a route, and a maker's `never` of the 120 reasons of a condition
   ([ADR 0134](../../docs/adr/index.md#0134)).
 - **Names found by a hash.** Where the library looks a name up among many at compile time, it
   keeps the names in a table hashed on their bytes (`check.NameTable`), whose `get` gives the

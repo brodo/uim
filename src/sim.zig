@@ -945,12 +945,22 @@ pub fn Simulation(comptime M: type) type {
             break :blk out;
         };
 
+        /// For each view, the place of each reason by its flat id among the reasons of the view
+        /// (`view_reasons`), `no_point` for one the `when` of no action of the view can give there.
+        const reason_places: [tables.views.len][M.reasons.len]u32 = blk: {
+            @setEvalBranchQuota(10_000_000);
+            var out: [tables.views.len][M.reasons.len]u32 = @splat(@splat(no_point));
+            for (view_reasons, &out) |given, *places| for (given, 0..) |id, k| {
+                places[id] = k;
+            };
+            break :blk out;
+        };
+
         /// The place of the reason `reason` among the reasons of `view`, or null if the `when` of
         /// no action of the view can give it there.
         fn reasonPlace(view: M.View, reason: M.Reason) ?usize {
-            const id = M.reasonId(reason);
-            for (view_reasons[@backingInt(view)], 0..) |given, k| if (given == id) return k;
-            return null;
+            const k = reason_places[@backingInt(view)][M.reasonId(reason)];
+            return if (k == no_point) null else k;
         }
 
         fn errorOf(e: ?m.Index) ?M.Error {
@@ -5185,6 +5195,7 @@ pub fn Simulation(comptime M: type) type {
         /// machine, or a point named twice, doesn't compile.
         fn namedBy(comptime Maker: type) *const [layout.len]bool {
             comptime {
+                @setEvalBranchQuota(10_000_000);
                 var out: [layout.len]bool = @splat(false);
                 if (@hasDecl(Maker, "never")) for (Maker.never) |p| {
                     const point: Point = p;

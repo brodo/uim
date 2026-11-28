@@ -955,8 +955,7 @@ pub fn Compiled(comptime d: def.Machine) type {
         pub fn reasonId(reason: Reason) u32 {
             switch (reason) {
                 inline else => |why, tag| {
-                    const at = comptime indexOf(reasoned_names, @tagName(tag)).?;
-                    return @intCast(reason_offsets[at] + valueIndex(@TypeOf(why), why));
+                    return @intCast(reason_offsets[@backingInt(tag)] + valueIndex(@TypeOf(why), why));
                 },
             }
         }
@@ -2392,8 +2391,12 @@ pub fn valueAt(comptime T: type, k: usize) T {
 pub fn valueIndex(comptime T: type, value: T) usize {
     return switch (@typeInfo(T)) {
         .bool => @intFromBool(value),
-        .@"enum" => switch (value) {
-            inline else => |v| comptime std.mem.indexOfScalar(T, std.enums.values(T), v).?,
+        .@"enum" => |e| {
+            // One comparison per value, in their order: a search per value of all of them would
+            // grow with the square of an enum's values.
+            @setEvalBranchQuota(1000 + 10 * e.field_values.len);
+            inline for (e.field_values, 0..) |v, i| if (@backingInt(value) == v) return i;
+            unreachable;
         },
         .optional => |o| if (value) |v| 1 + valueIndex(o.child, v) else 0,
         else => @compileError(@typeName(T) ++ " has too many values to try each"),
