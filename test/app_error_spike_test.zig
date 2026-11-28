@@ -1,5 +1,5 @@
 //! The spike of the model of the app's error
-//! (docs/adr/proposed/the-apps-error-has-a-model-the-app-core-builds.md): the error of a call made in
+//! (docs/adr/0270-the-apps-error-has-a-model-the-app-core-builds.md): the error of a call made in
 //! no window whose route goes on in no window, to `.stay` or `.quit`, is the app's, which no view
 //! shows. Its type is worked out from the compiled tables: it names only the operations reached in
 //! no window whose error can stay the app's there, so the app core's hook words each without an
