@@ -299,37 +299,46 @@ test "a host tells every job to stop at a quit, shows each end, and finishes aft
     };
     const Events = struct {
         mutex: Io.Mutex = .init,
+        changed: Io.Condition = .init,
         /// Of each event: 'q' and the number of calls for one shown while quitting, 's' for any
         /// other shown, 'f' for `finished`.
         seen: [32]u8 = undefined,
         count: usize = 0,
+        /// Where `next` looks on from.
+        cursor: usize = 0,
 
         fn onEvent(ctx: ?*anyopaque, event: Host.Event, _: Host.Answers) void {
             const e: *@This() = @ptrCast(@alignCast(ctx.?));
-            e.mutex.lockUncancelable(io);
-            defer e.mutex.unlock(io);
             const one: []const u8 = switch (event) {
                 .shown => |s| if (s.quit == .waiting) &.{ 'q', '0' + @as(u8, @intCast(s.running.len)) } else "s",
                 .finished => "f",
                 else => "?",
             };
+            e.mutex.lockUncancelable(io);
             for (one) |b| if (e.count < e.seen.len) {
                 e.seen[e.count] = b;
                 e.count += 1;
             };
+            e.mutex.unlock(io);
+            e.changed.broadcast(io);
         }
 
-        /// Waits until what was seen ends with `tail`.
-        fn wait(e: *@This(), tail: []const u8) ![]const u8 {
-            for (0..20_000) |_| {
-                {
-                    e.mutex.lockUncancelable(io);
-                    defer e.mutex.unlock(io);
-                    if (std.mem.endsWith(u8, e.seen[0..e.count], tail)) return e.seen[0..e.count];
+        /// Waits for the next `part`, past what was seen before it, and returns what was seen up
+        /// to its end.
+        fn next(e: *@This(), part: []const u8) ![]const u8 {
+            const deadline = timeout.toDeadline(io);
+            e.mutex.lockUncancelable(io);
+            defer e.mutex.unlock(io);
+            while (true) {
+                if (std.mem.indexOfPos(u8, e.seen[0..e.count], e.cursor, part)) |at| {
+                    e.cursor = at + part.len;
+                    return e.seen[0..e.cursor];
                 }
-                try io.sleep(.fromMilliseconds(1), .awake);
+                e.changed.waitTimeout(io, &e.mutex, deadline) catch |err| {
+                    std.debug.print("no {s} after {s}\n", .{ part, e.seen[0..e.count] });
+                    return err;
+                };
             }
-            return error.Timeout;
         }
     };
     const c = Core.create(gpa);
@@ -345,12 +354,15 @@ test "a host tells every job to stop at a quit, shows each end, and finishes aft
     _ = host.send(main, .load, {}, null);
     _ = host.send(main, .quit, {}, null);
     // The read is told to stop and ends; the write is told and goes on.
-    const quitting = try events.wait("q2q1");
+    const quitting = try events.next("q2q1");
     try expectEqualStrings("sssq2q1", quitting);
     try expectEqual(2, x.told.load(.monotonic));
     x.go.store(true, .release);
-    try expectEqualStrings("sssq2q1f", try events.wait("f"));
+    try expectEqualStrings("sssq2q1f", try events.next("f"));
 }
+
+/// How long a test of a host waits for what its threads do before it fails.
+const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } };
 
 test "a log of a session with a quit that waited replays with every check holding" {
     const c = Core.create(gpa);

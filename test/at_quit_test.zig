@@ -422,12 +422,71 @@ test "a log of a session that decided, withdrew and quit replays with every chec
 }
 
 test "a host tells no job to stop while the app decides, and every job once the quit waits" {
+    const Events = struct {
+        mutex: Io.Mutex = .init,
+        changed: Io.Condition = .init,
+        /// Of each event: 'n' for one shown before the window opens, 'd' while the app decides,
+        /// 'w' while the quit waits, 's' for any other shown, 'f' for `finished`; and 't' where a
+        /// job was told to stop.
+        seen: [32]u8 = undefined,
+        count: usize = 0,
+        /// Where `next` looks on from.
+        cursor: usize = 0,
+
+        fn onEvent(ctx: ?*anyopaque, event: Host.Event, _: Host.Answers) void {
+            const e: *@This() = @ptrCast(@alignCast(ctx.?));
+            e.note(switch (event) {
+                .shown => |s| switch (s.quit) {
+                    .none => if (s.windows.len == 0) 'n' else 's',
+                    .deciding => 'd',
+                    .waiting => 'w',
+                },
+                .finished => 'f',
+                else => '?',
+            });
+        }
+
+        fn note(e: *@This(), one: u8) void {
+            e.mutex.lockUncancelable(io);
+            if (e.count < e.seen.len) {
+                e.seen[e.count] = one;
+                e.count += 1;
+            }
+            e.mutex.unlock(io);
+            e.changed.broadcast(io);
+        }
+
+        /// What was seen so far.
+        fn all(e: *@This()) []const u8 {
+            e.mutex.lockUncancelable(io);
+            defer e.mutex.unlock(io);
+            return e.seen[0..e.count];
+        }
+
+        /// Waits for the next of `one`, past what was seen before it, and returns what was seen
+        /// up to it.
+        fn next(e: *@This(), one: u8) ![]const u8 {
+            const deadline = timeout.toDeadline(io);
+            e.mutex.lockUncancelable(io);
+            defer e.mutex.unlock(io);
+            while (true) {
+                if (std.mem.indexOfScalarPos(u8, e.seen[0..e.count], e.cursor, one)) |at| {
+                    e.cursor = at + 1;
+                    return e.seen[0..e.cursor];
+                }
+                e.changed.waitTimeout(io, &e.mutex, deadline) catch |err| {
+                    std.debug.print("no event '{c}' after {s}\n", .{ one, e.seen[0..e.count] });
+                    return err;
+                };
+            }
+        }
+    };
     const Executor = struct {
+        events: *Events,
         /// Lets the save's write end, and the work's.
         save: std.atomic.Value(bool) = .init(false),
         work: std.atomic.Value(bool) = .init(false),
         writes: std.atomic.Value(usize) = .init(0),
-        told: std.atomic.Value(usize) = .init(0),
 
         pub fn run(x: *@This(), comptime effect: M.Effect, job: *Host.Job, _: M.RequestOf(effect)) !void {
             // The first write is the work's, the second the save's; each goes on to its end.
@@ -437,53 +496,14 @@ test "a host tells no job to stop while the app decides, and every job once the 
         }
 
         pub fn cancel(x: *@This(), _: *Host.Job) void {
-            _ = x.told.fetchAdd(1, .monotonic);
-        }
-    };
-    const Events = struct {
-        mutex: Io.Mutex = .init,
-        /// Of each event: 'd' for one shown while the app decides, 'w' while the quit waits,
-        /// 's' for any other shown, 'f' for `finished`.
-        seen: [32]u8 = undefined,
-        count: usize = 0,
-
-        fn onEvent(ctx: ?*anyopaque, event: Host.Event, _: Host.Answers) void {
-            const e: *@This() = @ptrCast(@alignCast(ctx.?));
-            e.mutex.lockUncancelable(io);
-            defer e.mutex.unlock(io);
-            const one: u8 = switch (event) {
-                .shown => |s| switch (s.quit) {
-                    .none => 's',
-                    .deciding => 'd',
-                    .waiting => 'w',
-                },
-                .finished => 'f',
-                else => '?',
-            };
-            if (e.count < e.seen.len) {
-                e.seen[e.count] = one;
-                e.count += 1;
-            }
-        }
-
-        /// Waits until what was seen ends with `tail`.
-        fn wait(e: *@This(), tail: []const u8) ![]const u8 {
-            for (0..20_000) |_| {
-                {
-                    e.mutex.lockUncancelable(io);
-                    defer e.mutex.unlock(io);
-                    if (std.mem.endsWith(u8, e.seen[0..e.count], tail)) return e.seen[0..e.count];
-                }
-                try io.sleep(.fromMilliseconds(1), .awake);
-            }
-            return error.Timeout;
+            x.events.note('t');
         }
     };
     var core: Core = .{};
     defer core.deinit();
     const rt = Rt.create(gpa, .of(&core));
-    var x: Executor = .{};
     var events: Events = .{};
+    var x: Executor = .{ .events = &events };
     const routes = Host.routesOf(&.{ .Read, .Write }, &x);
     const host = try Host.create(gpa, io, rt, .{ .routes = &routes, .ctx = &events, .onEvent = Events.onEvent });
     defer {
@@ -491,20 +511,24 @@ test "a host tells no job to stop while the app decides, and every job once the 
         rt.destroy();
     }
     _ = host.start();
-    _ = try events.wait("s");
+    // The window opens once the start's read ends, on the executor's thread: what is sent to it
+    // waits for that.
+    _ = try events.next('s');
     const doc = 1;
     _ = host.send(doc, .work, {}, null);
     _ = host.send(doc, .quit, {}, null);
-    _ = try events.wait("d");
+    _ = try events.next('d');
     try io.sleep(.fromMilliseconds(20), .awake);
-    try expectEqual(0, x.told.load(.monotonic));
-    // The save done, the quit waits, and the work is told to stop and goes on to its end.
+    try std.testing.expectEqualStrings("nssd", events.all());
+    // The save done, the quit waits, and then the work is told to stop and goes on to its end.
     x.save.store(true, .release);
-    _ = try events.wait("w");
-    try expectEqual(1, x.told.load(.monotonic));
+    try std.testing.expectEqualStrings("nssdwt", try events.next('t'));
     x.work.store(true, .release);
-    _ = try events.wait("f");
+    try std.testing.expectEqualStrings("nssdwtf", try events.next('f'));
 }
+
+/// How long a test of a host waits for what its threads do before it fails.
+const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } };
 
 /// The world of the simulator: every effect ends at once, and the save asks.
 const Simulated = struct {

@@ -426,6 +426,7 @@ test "through a host, the effects of an executor and of the shell take the turn 
     };
     const Shell = struct {
         mutex: Io.Mutex = .init,
+        changed: Io.Condition = .init,
         /// The shell's effects, handed out.
         handed: std.ArrayList(Held) = .empty,
         finished: bool = false,
@@ -433,16 +434,18 @@ test "through a host, the effects of an executor and of the shell take the turn 
         fn onEvent(ctx: ?*anyopaque, event: Host.Event, _: Host.Answers) void {
             const s: *@This() = @ptrCast(@alignCast(ctx.?));
             s.mutex.lockUncancelable(io);
-            defer s.mutex.unlock(io);
             if (event == .finished) s.finished = true;
+            s.mutex.unlock(io);
+            s.changed.broadcast(io);
         }
 
         fn onEffect(ctx: ?*anyopaque, request: *const Rt.Request) void {
             const s: *@This() = @ptrCast(@alignCast(ctx.?));
-            s.mutex.lockUncancelable(io);
-            defer s.mutex.unlock(io);
             const h: Held = .{ .id = request.call.id, .step = request.step, .effect = request.waitsFor().? };
+            s.mutex.lockUncancelable(io);
             must(s.handed.append(gpa, h));
+            s.mutex.unlock(io);
+            s.changed.broadcast(io);
         }
 
         fn count(s: *@This()) usize {
@@ -451,16 +454,20 @@ test "through a host, the effects of an executor and of the shell take the turn 
             return s.handed.items.len;
         }
 
-        fn wait(s: *@This(), comptime what: enum { handed, finished }) !void {
-            for (0..20_000) |_| {
-                {
-                    s.mutex.lockUncancelable(io);
-                    defer s.mutex.unlock(io);
-                    if (if (what == .handed) s.handed.items.len != 0 else s.finished) return;
-                }
-                try io.sleep(.fromMilliseconds(1), .awake);
-            }
-            return error.Timeout;
+        /// The first effect handed out, once it was.
+        fn first(s: *@This()) !Held {
+            const deadline = timeout.toDeadline(io);
+            s.mutex.lockUncancelable(io);
+            defer s.mutex.unlock(io);
+            while (s.handed.items.len == 0) try s.changed.waitTimeout(io, &s.mutex, deadline);
+            return s.handed.items[0];
+        }
+
+        fn waitFinished(s: *@This()) !void {
+            const deadline = timeout.toDeadline(io);
+            s.mutex.lockUncancelable(io);
+            defer s.mutex.unlock(io);
+            while (!s.finished) try s.changed.waitTimeout(io, &s.mutex, deadline);
         }
     };
     const c = Core.create(gpa);
@@ -485,16 +492,18 @@ test "through a host, the effects of an executor and of the shell take the turn 
     try expectEqual(0, shell.count());
     // Once the store ends, the shell is handed the confirm, and the note's next store waits for it.
     x.go.store(true, .release);
-    try shell.wait(.handed);
-    const confirm = shell.handed.items[0];
+    const confirm = try shell.first();
     try expectEqual(.Confirm, confirm.effect);
     _ = host.resolve(confirm.id, confirm.step, ok(.Confirm));
     _ = host.send(main, .quit, {}, null);
-    try shell.wait(.finished);
+    try shell.waitFinished();
     // The note's store ended before the shell was handed the confirm.
     try expect(std.mem.startsWith(u8, c.steps.items, "#1 Store done;"));
     try expect(std.mem.indexOf(u8, c.steps.items, "#2 Confirm done;") != null);
 }
+
+/// How long a test of a host waits for what its threads do before it fails.
+const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } };
 
 test "an exploration reaches a step that waited for its turn, every turn holding" {
     var waited: usize = 0;

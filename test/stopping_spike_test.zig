@@ -354,6 +354,7 @@ test "a quit stops every call: one that waited for its subject hears `Cancelled`
 const ShellSeen = struct {
     const Host = uim.Host(M);
     mutex: std.Io.Mutex = .init,
+    changed: std.Io.Condition = .init,
     host: ?*Host = null,
     windows: [2]u64 = .{ 0, 0 },
     seen: [8]u8 = undefined,
@@ -364,6 +365,16 @@ const ShellSeen = struct {
         return @ptrCast(@alignCast(ctx.?));
     }
 
+    fn lock(s: *ShellSeen) void {
+        s.mutex.lockUncancelable(std.testing.io);
+    }
+
+    /// Unlocks what was seen, and wakes a `wait`.
+    fn unlock(s: *ShellSeen) void {
+        s.mutex.unlock(std.testing.io);
+        s.changed.broadcast(std.testing.io);
+    }
+
     fn note(s: *ShellSeen, b: u8) void {
         if (s.count < s.seen.len) s.seen[s.count] = b;
         s.count += 1;
@@ -371,8 +382,8 @@ const ShellSeen = struct {
 
     fn onEvent(ctx: ?*anyopaque, event: Host.Event, _: Host.Answers) void {
         const s = of(ctx);
-        s.mutex.lockUncancelable(std.testing.io);
-        defer s.mutex.unlock(std.testing.io);
+        s.lock();
+        defer s.unlock();
         switch (event) {
             .shown => |shown| if (s.windows[0] == 0 and shown.windows.len == 2) {
                 s.windows = .{ shown.windows[0].id, shown.windows[1].id };
@@ -384,32 +395,26 @@ const ShellSeen = struct {
 
     fn onEffect(ctx: ?*anyopaque, _: *const Host.Request) void {
         const s = of(ctx);
-        s.mutex.lockUncancelable(std.testing.io);
-        defer s.mutex.unlock(std.testing.io);
+        s.lock();
+        defer s.unlock();
         s.note('e');
     }
 
     fn onEffectStop(ctx: ?*anyopaque, id: u64, step: u32) void {
         const s = of(ctx);
-        {
-            s.mutex.lockUncancelable(std.testing.io);
-            defer s.mutex.unlock(std.testing.io);
-            s.note('s');
-        }
+        s.lock();
+        s.note('s');
+        s.unlock();
         _ = s.host.?.resolve(id, step, .{ .failure = .{ .name = .Cancelled, .cause = "stopped" } });
     }
 
-    /// Waits until `done` holds of what was seen.
+    /// Waits until `done` holds of what was seen, for at most 20 s.
     fn wait(s: *ShellSeen, comptime done: fn (*const ShellSeen) bool) !void {
-        for (0..20_000) |_| {
-            {
-                s.mutex.lockUncancelable(std.testing.io);
-                defer s.mutex.unlock(std.testing.io);
-                if (done(s)) return;
-            }
-            try std.testing.io.sleep(.fromMilliseconds(1), .awake);
-        }
-        return error.Timeout;
+        const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } };
+        const deadline = timeout.toDeadline(std.testing.io);
+        s.mutex.lockUncancelable(std.testing.io);
+        defer s.mutex.unlock(std.testing.io);
+        while (!done(s)) try s.changed.waitTimeout(std.testing.io, &s.mutex, deadline);
     }
 
     fn opened(s: *const ShellSeen) bool {

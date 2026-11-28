@@ -170,7 +170,7 @@ const Gate = struct {
     io: Io,
     held: std.atomic.Value(bool) = .init(false),
     runs: std.atomic.Value(usize) = .init(0),
-    stopped: std.atomic.Value(usize) = .init(0),
+    stopped: Count = .{},
     told: std.atomic.Value(usize) = .init(0),
 
     pub fn run(gate: *Gate, comptime effect: g.Effect, job: *Job, request: g.RequestOf(effect)) !g.ResultOf(effect) {
@@ -178,7 +178,7 @@ const Gate = struct {
         try expect(std.mem.startsWith(u8, job.subject.?.item, "/item/"));
         while (gate.held.load(.acquire)) {
             if (job.isCancelled()) {
-                _ = gate.stopped.fetchAdd(1, .monotonic);
+                gate.stopped.add();
                 return error.Canceled;
             }
             try gate.io.sleep(.fromMilliseconds(1), .awake);
@@ -199,29 +199,48 @@ const Gate = struct {
 const Watcher = struct {
     io: Io,
     /// How many runs began, were told they are off, and returned.
-    began: std.atomic.Value(usize) = .init(0),
-    told: std.atomic.Value(usize) = .init(0),
-    returned: std.atomic.Value(usize) = .init(0),
+    began: Count = .{},
+    told: Count = .{},
+    returned: Count = .{},
 
     pub fn run(w: *Watcher, run_of: *Host.Run, folder: types.Subject) !void {
-        _ = w.began.fetchAdd(1, .monotonic);
-        defer _ = w.returned.fetchAdd(1, .monotonic);
+        w.began.add();
+        defer w.returned.add();
         if (std.mem.eql(u8, folder.item, "/gone")) return run_of.fail(.@"Store.Failed", "the folder is gone");
         _ = run_of.post(.changed, .{ .n = @intCast(folder.item.len) });
         while (!run_of.isOff()) try w.io.sleep(.fromMilliseconds(1), .awake);
     }
 
     pub fn off(w: *Watcher, _: *Host.Run) void {
-        _ = w.told.fetchAdd(1, .monotonic);
+        w.told.add();
+    }
+};
+
+/// A count kept on the host's threads, which a test waits for.
+const Count = struct {
+    mutex: Io.Mutex = .init,
+    changed: Io.Condition = .init,
+    n: usize = 0,
+
+    fn add(c: *Count) void {
+        c.mutex.lockUncancelable(std.testing.io);
+        c.n += 1;
+        c.mutex.unlock(std.testing.io);
+        c.changed.broadcast(std.testing.io);
     }
 
-    /// Waits until `counter` is `n`.
-    fn wait(w: *Watcher, counter: *const std.atomic.Value(usize), n: usize) !void {
-        for (0..20_000) |_| {
-            if (counter.load(.monotonic) == n) return;
-            try w.io.sleep(.fromMilliseconds(1), .awake);
-        }
-        return error.Timeout;
+    fn load(c: *Count) usize {
+        c.mutex.lockUncancelable(std.testing.io);
+        defer c.mutex.unlock(std.testing.io);
+        return c.n;
+    }
+
+    /// Waits until the count is `n`, for at most 20 s.
+    fn reaches(c: *Count, n: usize) !void {
+        const deadline = Recorder.timeout.toDeadline(std.testing.io);
+        c.mutex.lockUncancelable(std.testing.io);
+        defer c.mutex.unlock(std.testing.io);
+        while (c.n != n) try c.changed.waitTimeout(std.testing.io, &c.mutex, deadline);
     }
 };
 
@@ -660,15 +679,6 @@ const Fixture = struct {
         _ = try f.recorder.next("\"view\":\"Home\"");
         return f;
     }
-
-    /// Waits until the gate has seen `n` cancelled requests.
-    fn stopped(f: *Fixture, n: usize) !void {
-        for (0..20_000) |_| {
-            if (f.gate.stopped.load(.monotonic) == n) return;
-            try std.testing.io.sleep(.fromMilliseconds(1), .awake);
-        }
-        return error.Timeout;
-    }
 };
 
 /// The id of an action on the C ABI.
@@ -733,7 +743,7 @@ test "a request that a newer one replaced is told to stop, and its outcome is dr
     f.gate.held.store(true, .release);
     _ = f.host.send(main, .load, .{}, null);
     _ = f.host.send(main, .load, .{ .n = 2 }, null);
-    try f.stopped(1);
+    try f.gate.stopped.reaches(1);
     try expectEqual(1, f.gate.told.load(.monotonic));
     f.gate.held.store(false, .release);
     const done = try f.recorder.next("Op.Load ok 2");
@@ -1083,7 +1093,7 @@ test "a quit tells every job to stop and waits for its report; after it, actions
     try expectContains(quitting, "\"cancellable\":false");
     // The executor is told to stop, ends with `Cancelled`, and the session finishes with its report.
     _ = try f.recorder.next("\"type\":\"finished\"");
-    try f.stopped(1);
+    try f.gate.stopped.reaches(1);
     try expectEqual(1, f.gate.told.load(.monotonic));
     _ = f.host.send(main, .save, {}, null);
     try expectContains(try f.recorder.next("rejected"), "\"reason\":\"not_running\"");
@@ -1141,14 +1151,14 @@ test "a runner runs each run on a thread of its own, from on to off" {
     const w = &f.watcher;
     _ = f.host.notify(.{ .want = .{ .folders = &.{ .{ .item = "/a" }, .{ .item = "/bb" } } } });
     _ = try f.recorder.next("changed 2");
-    try w.wait(&w.began, 2);
+    try w.began.reaches(2);
     // A folder no longer given is off: its runner is told, and returns. The other runs on.
     _ = f.host.notify(.{ .want = .{ .folders = &.{.{ .item = "/bb" }} } });
-    try w.wait(&w.told, 1);
-    try w.wait(&w.returned, 1);
+    try w.told.reaches(1);
+    try w.returned.reaches(1);
     _ = f.host.notify(.{ .want = .{ .folders = &.{.{ .item = "/bb" }} } });
     _ = try f.recorder.next("\"external\":5");
-    try expectEqual(2, w.began.load(.monotonic));
+    try expectEqual(2, w.began.load());
 }
 
 test "a run that ends by itself is off, and on again once its request is given anew" {
@@ -1160,23 +1170,23 @@ test "a run that ends by itself is off, and on again once its request is given a
     // Given again, it stays off.
     _ = f.host.notify(.{ .want = .{ .folders = &.{.{ .item = "/gone" }} } });
     _ = try f.recorder.next("\"external\":2");
-    try expectEqual(1, w.began.load(.monotonic));
-    try expectEqual(0, w.told.load(.monotonic));
+    try expectEqual(1, w.began.load());
+    try expectEqual(0, w.told.load());
     // After a message without it, it is on again.
     _ = f.host.notify(.{ .want = .{ .folders = &.{} } });
     _ = f.host.notify(.{ .want = .{ .folders = &.{.{ .item = "/gone" }} } });
-    try w.wait(&w.began, 2);
+    try w.began.reaches(2);
 }
 
 test "destroy turns every run off and waits for its runner" {
     const f = try Fixture.started(.{});
     const w = &f.watcher;
     _ = f.host.notify(.{ .want = .{ .folders = &.{ .{ .item = "/a" }, .{ .item = "/b" } }, .pulse = 1 } });
-    try w.wait(&w.began, 2);
+    try w.began.reaches(2);
     f.host.destroy();
     defer f.free();
-    try expectEqual(2, w.returned.load(.monotonic));
-    try expectEqual(2, w.told.load(.monotonic));
+    try expectEqual(2, w.returned.load());
+    try expectEqual(2, w.told.load());
 }
 
 test "destroy passes each run of the shell's to onRun as off before it returns, after the last event" {
@@ -1213,8 +1223,8 @@ test "a run turned on by a message queued before destroy is turned on and off" {
     const last = r.answered.items[r.answered.items.len - 1].number;
     try expect(last == turned_on or last == turned_on + 1);
     // The runner's run is turned off as the shell's is, whether its runner began or not.
-    try expectEqual(1, w.told.load(.monotonic));
-    try expectEqual(w.began.load(.monotonic), w.returned.load(.monotonic));
+    try expectEqual(1, w.told.load());
+    try expectEqual(w.began.load(), w.returned.load());
 }
 
 test "destroy tells the shell of no run that a message turned off or that ended by itself" {
@@ -1228,7 +1238,7 @@ test "destroy tells the shell of no run that a message turned off or that ended 
     f.host.destroy();
     defer f.free();
     try expectEqual(2, r.runs.items.len);
-    try expectEqual(0, w.told.load(.monotonic));
+    try expectEqual(0, w.told.load());
 }
 
 test "the shell hears of a run of its source and posts for it" {
@@ -1489,7 +1499,7 @@ test "an executor runs on a test job, which records its progress" {
     try std.testing.expectError(error.OpFailed, held.run(routes[0].executor));
     try expectEqual(.Cancelled, held.job.failure.?.name);
     try expectEqual(1, gate.told.load(.monotonic));
-    try expectEqual(1, gate.stopped.load(.monotonic));
+    try expectEqual(1, gate.stopped.load());
     try expectEqual(0, held.reported.items.len);
 }
 
