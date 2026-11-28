@@ -875,7 +875,7 @@ pub fn Host(comptime M: type) type {
             };
             // A run is left until its runner's return is handled, so the runtime turned it off by a message,
             // or held it as on at the stop: either way it is off.
-            for (host.runs.values()) |work| std.debug.assert(work.turned_off.load(.acquire));
+            for (host.runs.values()) |work| assert(work.turned_off.load(.acquire));
             host.group.cancel(host.io);
             while (host.mailbox.take()) |msg| {
                 // The stop was the last the core thread took.

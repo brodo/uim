@@ -2536,7 +2536,7 @@ pub fn fieldAt(comptime S: type, comptime path: []const u8) ?type {
 }
 
 /// `F` without its `?`.
-fn Bare(comptime F: type) type {
+pub fn Bare(comptime F: type) type {
     return if (@typeInfo(F) == .optional) @typeInfo(F).optional.child else F;
 }
 
@@ -2588,8 +2588,10 @@ fn indexOfName(comptime names: []const []const u8, comptime name: []const u8) ?u
     return null;
 }
 
-fn namesOf(comptime items: anytype) []const []const u8 {
-    var out: []const []const u8 = &.{};
-    for (items) |item| out = out ++ .{@tagName(item.name)};
-    return out;
+/// The `name` of each of `items`.
+pub fn namesOf(comptime items: anytype) []const []const u8 {
+    var out: [items.len][]const u8 = undefined;
+    for (&out, items) |*name, item| name.* = @tagName(item.name);
+    const done = out;
+    return &done;
 }

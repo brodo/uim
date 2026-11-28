@@ -109,7 +109,6 @@ const host_mod = @import("host.zig");
 const Instant = @import("def.zig").Instant;
 const Secret = @import("def.zig").Secret;
 const message_log = @import("message_log.zig");
-const RejectedReason = rt_mod.RejectedReason;
 
 /// The `Io` a session through a host runs on where its seed gives its course
 /// (`Simulation(M).simulateScheduled`): see scheduled.zig.
@@ -3608,8 +3607,6 @@ pub fn Simulation(comptime M: type) type {
                 return s.queue(.{ .cancel = id }, asks);
             }
 
-            /// The world is told what the held effect `h` left, which ends with `failure`, before
-            /// the call is handed it: from a generator of the step's own `seed`.
             /// The seed of a step that fails or cancels an effect, which drives the world's `left`:
             /// drawn only for a world that has the hook, so one without it takes the course it
             /// takes without the hook.
@@ -3617,6 +3614,8 @@ pub fn Simulation(comptime M: type) type {
                 return if (sim.world.leaves) sim.random().int(u64) else 0;
             }
 
+            /// The world is told what the held effect `h` left, which ends with `failure`, before
+            /// the call is handed it: from a generator of the step's own `seed`.
             fn askLeft(sim: *Simulator, h: *Held, failure: OpError, seed: u64) Err!void {
                 var prng: std.Random.DefaultPrng = .init(seed);
                 const world = sim.world;
@@ -7757,7 +7756,7 @@ pub fn Simulation(comptime M: type) type {
                     },
                     .message => |message| {
                         sim.hear(message.input, r.last);
-                        const ev = apply(rt, message.input);
+                        const ev = message.input.to(rt);
                         try sim.ledHosted(ev, rt.takeStarted());
                         _ = rt.takeSources();
                         if (ev == .shown) {
@@ -7839,25 +7838,6 @@ pub fn Simulation(comptime M: type) type {
                         try sim.check(r.last);
                     },
                 }
-            }
-
-            /// Hands `input` to the runtime, through the function that received it.
-            fn apply(rt: *Rt, input: Rt.Input) Event {
-                return switch (input) {
-                    .start => rt.start(),
-                    .send => |s| rt.sendAny(s.window, s.action, s.payload, s.revision),
-                    .edit => |e| rt.edit(e.window, e.fields, e.revision),
-                    .resolve => |o| rt.resolve(o.id, o.step, o.outcome),
-                    .progress => |p| rt.progress(p.id, p.step, p.data),
-                    .cancel => |id| rt.cancel(id),
-                    .notify => |n| rt.notify(n),
-                    .start_task => |t| rt.startTask(t.window, t.task),
-                    .post => |p| rt.post(p.run, p.notification),
-                    .post_task => |p| rt.postTask(p.run, p.task),
-                    .end_run => |e| rt.endRun(e.run, e.@"error"),
-                    .refresh => rt.refresh(),
-                    .refuse => |o| o.to(rt),
-                };
             }
 
             /// The request of the call `id` while it waits for its effect at `step`.

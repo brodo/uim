@@ -2771,9 +2771,7 @@ pub fn valueIndex(comptime T: type, value: T) usize {
 }
 
 /// `F` without its `?`.
-pub fn Bare(comptime F: type) type {
-    return if (@typeInfo(F) == .optional) @typeInfo(F).optional.child else F;
-}
+pub const Bare = check.Bare;
 
 /// Does `T`, a struct or `void` for none, have a field `name`?
 fn has(comptime T: type, comptime name: []const u8) bool {
@@ -2820,12 +2818,7 @@ pub fn tagNames(comptime E: type) []const []const u8 {
 }
 
 /// The `name` of each of `items`.
-pub fn namesOf(comptime items: anytype) []const []const u8 {
-    var out: [items.len][]const u8 = undefined;
-    for (&out, items) |*name, item| name.* = @tagName(item.name);
-    const done = out;
-    return &done;
-}
+pub const namesOf = check.namesOf;
 
 /// The `type` of each of `items`.
 fn typesOf(comptime items: []const def.Typed) []const type {
@@ -2843,7 +2836,6 @@ fn fieldTypes(comptime field: []const u8, comptime items: anytype) []const type 
     return &done;
 }
 
-/// `list` with `T`, unless it is null or already there.
 /// A type that crosses the C ABI, and where in the machine it is first found.
 pub const Crossing = struct {
     T: type,
@@ -2875,6 +2867,7 @@ const Crossings = struct {
     }
 };
 
+/// `list` with `T`, unless it is null or already there.
 fn with(comptime list: []const type, comptime T: ?type) []const type {
     const t = T orelse return list;
     if (std.mem.indexOfScalar(type, list, t) != null) return list;

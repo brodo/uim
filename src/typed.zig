@@ -47,12 +47,15 @@ pub fn clone(arena: Allocator, x: anytype) @TypeOf(x) {
 }
 
 /// Is there no value of `T`? So it is for the enum of the operations of a
-/// machine without operations, and for a struct that holds one. A list of
-/// such a type is always empty.
-fn impossible(comptime T: type) bool {
+/// machine without operations, for a union none of whose cases has a value,
+/// and for a struct that holds one of them. A list of such a type is always
+/// empty.
+pub fn impossible(comptime T: type) bool {
     return switch (@typeInfo(T)) {
         .@"enum" => |e| e.field_names.len == 0,
-        .@"union" => |u| u.field_names.len == 0,
+        .@"union" => |u| for (u.field_types) |Case| {
+            if (!impossible(Case)) break false;
+        } else true,
         .@"struct" => |s| for (s.field_types) |Field| {
             if (impossible(Field)) break true;
         } else false,

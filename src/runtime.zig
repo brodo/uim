@@ -1813,6 +1813,26 @@ pub fn Runtime(comptime M: type) type {
             end_run: struct { run: u64, @"error": ?OpError },
             refresh,
             refuse: Unread,
+
+            /// Hands the message to `rt`, through the function that received it, as the driver
+            /// did: what a replay does with each message of a log or a history.
+            pub fn to(input: Input, rt: *Self) Event {
+                return switch (input) {
+                    .start => rt.start(),
+                    .send => |s| rt.sendAny(s.window, s.action, s.payload, s.revision),
+                    .edit => |e| rt.edit(e.window, e.fields, e.revision),
+                    .resolve => |o| rt.resolve(o.id, o.step, o.outcome),
+                    .progress => |p| rt.progress(p.id, p.step, p.data),
+                    .cancel => |id| rt.cancel(id),
+                    .notify => |n| rt.notify(n),
+                    .start_task => |t| rt.startTask(t.window, t.task),
+                    .post => |p| rt.post(p.run, p.notification),
+                    .post_task => |p| rt.postTask(p.run, p.task),
+                    .end_run => |e| rt.endRun(e.run, e.@"error"),
+                    .refresh => rt.refresh(),
+                    .refuse => |r| r.to(rt),
+                };
+            }
         };
 
         /// A message a driver could not read, as `refuse` received it: the
@@ -3303,11 +3323,7 @@ pub fn Runtime(comptime M: type) type {
                 .not_available => |reason| return reject(message, .not_available, withheldFor(a, reason)),
                 .form => {},
             };
-            if (indexOf(std.meta.activeTag(payload)) != info.def.payload) return reject(message, .wrong_payload, print(
-                a,
-                "{t} takes {t}, not {t}",
-                .{ action, toEnum(std.meta.Tag(M.Payload), info.def.payload), std.meta.activeTag(payload) },
-            ));
+            if (wrongPayload(a, info, payload)) |ev| return ev;
             if (refused != null and refused.? == .form) return rt.refuseSubmit(w, frame.?.view);
 
             // The action is the window's own, and with no view open it is the one that closes.
@@ -3349,12 +3365,19 @@ pub fn Runtime(comptime M: type) type {
                 .not_available => |reason| return reject(message, .not_available, withheldFor(a, reason)),
                 .busy, .form => return reject(message, .busy, "the window is closing"),
             };
-            if (indexOf(std.meta.activeTag(payload)) != info.def.payload) return reject(message, .wrong_payload, print(
-                a,
-                "{t} takes {t}, not {t}",
-                .{ action, toEnum(std.meta.Tag(M.Payload), info.def.payload), std.meta.activeTag(payload) },
-            ));
+            if (wrongPayload(a, info, payload)) |ev| return ev;
             return rt.quit(null);
+        }
+
+        /// The rejection of the action `info` sent with `payload` of another case than the
+        /// one it takes, in `a`; null where the payload is its case.
+        fn wrongPayload(a: Allocator, info: *const m.Accepted, payload: M.Payload) ?Event {
+            const sent = std.meta.activeTag(payload);
+            if (indexOf(sent) == info.def.payload) return null;
+            const action = toEnum(M.Action, info.def.action);
+            const takes = toEnum(std.meta.Tag(M.Payload), info.def.payload);
+            const detail = print(a, "{t} takes {t}, not {t}", .{ action, takes, sent });
+            return reject(.{ .send = action }, .wrong_payload, detail);
         }
 
         /// The action that quits as the window `w` takes it, `action` where it is that one: of its
@@ -3431,11 +3454,7 @@ pub fn Runtime(comptime M: type) type {
             if (rt.app_slot.busy(info)) return reject(message, .busy, rt.waitingFor(&rt.app_slot));
             if (rt.appRefusal(info, rt.liveState())) |reason|
                 return reject(message, .not_available, withheldFor(a, reason));
-            if (indexOf(std.meta.activeTag(payload)) != info.def.payload) return reject(message, .wrong_payload, print(
-                a,
-                "{t} takes {t}, not {t}",
-                .{ action, toEnum(std.meta.Tag(M.Payload), info.def.payload), std.meta.activeTag(payload) },
-            ));
+            if (wrongPayload(a, info, payload)) |ev| return ev;
             rt.app_slot.clearError();
             var context: M.Context = .{};
             rt.mergeGiven(&context, null, null, info);
@@ -4118,7 +4137,7 @@ pub fn Runtime(comptime M: type) type {
                 const t = h.effect_turn orelse continue;
                 if (t.turn != freed) continue;
                 // One effect of a turn is in flight at a time: the one that ended was it.
-                std.debug.assert(!t.holds);
+                assert(!t.holds);
                 const waiter: *Box = @alignCast(@fieldParentPtr("request", @constCast(h.request)));
                 if (next == null or waiter.asked < next.?.asked) next = waiter;
             }
@@ -5198,7 +5217,7 @@ pub fn Runtime(comptime M: type) type {
             for (rt.slotted(a)) |p| must(out.append(a, .of(in_flight[out.items.len], doing(a, rt.app.ptr, p))));
             for (rt.background.values()) |b|
                 must(out.append(a, .of(in_flight[out.items.len], doing(a, rt.app.ptr, b))));
-            std.debug.assert(out.items.len == in_flight.len);
+            assert(out.items.len == in_flight.len);
             return out.items;
         }
 
@@ -5369,9 +5388,8 @@ const FoundRoute = struct {
 };
 
 /// The route of the error `id` among `routes`: the first that names it,
-/// else the first for any error.
+/// else the first for any error (`m.routeIn`).
 fn errorRoute(routes: []const m.ErrorRoute, id: m.Index) ?FoundRoute {
-    for (routes, 0..) |r, i| if (r.@"error") |e| if (e == id) return .of(r, i);
-    for (routes, 0..) |r, i| if (r.@"error" == null) return .of(r, i);
-    return null;
+    const i = m.routeIn(routes, id) orelse return null;
+    return .of(routes[i], i);
 }

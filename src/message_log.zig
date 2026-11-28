@@ -137,7 +137,7 @@ pub fn writeValue(jw: *Stringify, value: anytype) Stringify.Error!void {
 pub fn valueOf(comptime T: type, a: Allocator, json: std.json.Value) std.json.ParseFromValueError!T {
     // A union of the machine has a case per view, effect or action: the cases are unrolled here.
     @setEvalBranchQuota(1_000_000);
-    if (comptime impossible(T)) return error.UnexpectedToken;
+    if (comptime typed.impossible(T)) return error.UnexpectedToken;
     switch (@typeInfo(T)) {
         .void => return switch (json) {
             .object => |object| if (object.count() == 0) {} else error.UnknownField,
@@ -230,28 +230,13 @@ pub fn valueOf(comptime T: type, a: Allocator, json: std.json.Value) std.json.Pa
             if (object.count() != 1) return error.UnexpectedToken;
             const key = object.keys()[0];
             inline for (u.field_names, u.field_types) |name, F| {
-                if (comptime impossible(F)) continue;
+                if (comptime typed.impossible(F)) continue;
                 if (std.mem.eql(u8, key, name)) return @unionInit(T, name, try valueOf(F, a, object.values()[0]));
             }
             return error.UnknownField;
         },
         else => @compileError("no log holds a " ++ @typeName(T)),
     }
-}
-
-/// Is there no value of `T`? So it is for an enum or a union without cases,
-/// and for a struct that holds one.
-fn impossible(comptime T: type) bool {
-    return switch (@typeInfo(T)) {
-        .@"enum" => |e| e.field_names.len == 0,
-        .@"union" => |u| for (u.field_types) |F| {
-            if (!impossible(F)) break false;
-        } else true,
-        .@"struct" => |s| for (s.field_types) |F| {
-            if (impossible(F)) break true;
-        } else false,
-        else => false,
-    };
 }
 
 /// The object of a line, each of whose members is one of `names`.
@@ -590,21 +575,7 @@ pub fn MessageLog(comptime M: type) type {
                 // The params the session's `.reopenWith`s gave, whatever `reopens` answers now.
                 rt.reopens_given = line.reopened;
                 defer rt.reopens_given = &.{};
-                const event = switch (line.input) {
-                    .start => rt.start(),
-                    .send => |s| rt.sendAny(s.window, s.action, s.payload, s.revision),
-                    .edit => |e| rt.edit(e.window, e.fields, e.revision),
-                    .resolve => |o| rt.resolve(o.id, o.step, o.outcome),
-                    .progress => |p| rt.progress(p.id, p.step, p.data),
-                    .cancel => |id| rt.cancel(id),
-                    .notify => |n| rt.notify(n),
-                    .start_task => |t| rt.startTask(t.window, t.task),
-                    .post => |p| rt.post(p.run, p.notification),
-                    .post_task => |p| rt.postTask(p.run, p.task),
-                    .end_run => |e| rt.endRun(e.run, e.@"error"),
-                    .refresh => rt.refresh(),
-                    .refuse => |o| o.to(rt),
-                };
+                const event = line.input.to(rt);
                 const to: Rt.Led = .{ .event = event, .started = rt.takeStarted(), .switched = rt.takeSources() };
                 const differs = Check.differs(line.check, .of(to));
                 if (differs) |part| r.differed = .{ .index = line.index, .part = part };

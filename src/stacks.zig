@@ -81,8 +81,8 @@ pub const Sizes = struct {
     resumes: usize = 4,
 };
 
-/// The most kinds of windows a machine names (check.zig).
-const max_kinds = 64;
+/// The most kinds of windows a machine names.
+const max_kinds = @import("check.zig").max_kinds;
 
 /// A state has no such operation, `then`, route or view.
 const none: u16 = 0xffff;
