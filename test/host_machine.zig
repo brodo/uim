@@ -152,7 +152,3 @@ pub const machine: uim.Machine = .{
 };
 
 pub const M = uim.Compiled(machine);
-const View = M.View;
-const ViewParams = M.ViewParams;
-const Context = M.Context;
-const Payload = M.Payload;

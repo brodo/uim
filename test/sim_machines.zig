@@ -141,10 +141,6 @@ pub const busy = struct {
     };
 
     pub const M = uim.Compiled(machine);
-    const View = M.View;
-    const ViewParams = M.ViewParams;
-    const Context = M.Context;
-    const Payload = M.Payload;
 
     pub const conditions = struct {
         pub fn isOk(ok: bool) bool {
@@ -201,10 +197,6 @@ pub const no_way_out = struct {
     };
 
     pub const M = uim.Compiled(machine);
-    const View = M.View;
-    const ViewParams = M.ViewParams;
-    const Context = M.Context;
-    const Payload = M.Payload;
 
     pub const conditions = struct {
         pub fn notOk(ok: bool) bool {
@@ -255,10 +247,6 @@ pub const plain = struct {
     };
 
     pub const M = uim.Compiled(machine);
-    const View = M.View;
-    const ViewParams = M.ViewParams;
-    const Context = M.Context;
-    const Payload = M.Payload;
 };
 
 /// `plain` with an error that carries data, which only the app core raises: no executor fails

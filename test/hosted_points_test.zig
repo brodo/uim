@@ -462,25 +462,6 @@ test "on real threads, a session counts its points, and its history replays to t
     try expect(found != 0);
 }
 
-/// Hands `input` to `rt` through the function that received it.
-fn apply(rt: *Rt, input: Rt.Input) Rt.Event {
-    return switch (input) {
-        .start => rt.start(),
-        .send => |s| rt.sendAny(s.window, s.action, s.payload, s.revision),
-        .edit => |e| rt.edit(e.window, e.fields, e.revision),
-        .resolve => |o| rt.resolve(o.id, o.step, o.outcome),
-        .progress => |p| rt.progress(p.id, p.step, p.data),
-        .cancel => |id| rt.cancel(id),
-        .notify => |n| rt.notify(n),
-        .start_task => |t| rt.startTask(t.window, t.task),
-        .post => |p| rt.post(p.run, p.notification),
-        .post_task => |p| rt.postTask(p.run, p.task),
-        .end_run => |e| rt.endRun(e.run, e.@"error"),
-        .refresh => rt.refresh(),
-        .refuse => |o| o.to(rt),
-    };
-}
-
 test "a counter counts the points of the messages a session sent, as the session did, but a change" {
     if (!Scheduled.supported) return error.SkipZigTest;
     const fine: Core.Make = .{};
@@ -502,7 +483,7 @@ test "a counter counts the points of the messages a session sent, as the session
         counter.listen(core.runtime);
         for (course.history) |entry| switch (entry) {
             .message => |message| {
-                _ = apply(core.runtime, message.input);
+                _ = message.input.to(core.runtime);
                 _ = core.runtime.takeStarted();
                 _ = core.runtime.takeSources();
             },

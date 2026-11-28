@@ -14,7 +14,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const uim = @import("uim");
-const must = uim.must;
 const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
 const expectEqualStrings = std.testing.expectEqualStrings;

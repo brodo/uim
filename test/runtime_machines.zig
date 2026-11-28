@@ -77,9 +77,6 @@ pub const Bare = struct {
     ok: ?bool = null,
 };
 
-/// A label: a key and its value.
-pub const Label = struct { key: []const u8, value: []const u8 };
-
 /// What a call of `steps` acts on.
 pub const Folder = struct { path: []const u8 };
 
@@ -265,17 +262,13 @@ pub const actions = struct {
     };
 
     pub const M = uim.Compiled(machine);
-    const View = M.View;
-    const ViewParams = M.ViewParams;
-    const Context = M.Context;
-    const Payload = M.Payload;
 
     pub const conditions = struct {
         pub fn ok(value: bool) bool {
             return value;
         }
 
-        pub fn notViewIsHome(view: View) bool {
+        pub fn notViewIsHome(view: M.View) bool {
             return !(view == .Home);
         }
 
@@ -283,14 +276,14 @@ pub const actions = struct {
             return params.x != null;
         }
 
-        pub fn payloadNAbove10(payload: Payload) bool {
+        pub fn payloadNAbove10(payload: M.Payload) bool {
             return (switch (payload) {
                 .N => |p| p.n > 10,
                 else => false,
             });
         }
 
-        pub fn hasPayloadMode(payload: Payload) bool {
+        pub fn hasPayloadMode(payload: M.Payload) bool {
             return (switch (payload) {
                 .Mode => |p| p.mode != null,
                 else => false,
@@ -323,10 +316,6 @@ pub const bare = struct {
     };
 
     pub const M = uim.Compiled(machine);
-    const View = M.View;
-    const ViewParams = M.ViewParams;
-    const Context = M.Context;
-    const Payload = M.Payload;
 };
 
 pub const error_data = struct {
@@ -377,10 +366,6 @@ pub const error_data = struct {
     };
 
     pub const M = uim.Compiled(machine);
-    const View = M.View;
-    const ViewParams = M.ViewParams;
-    const Context = M.Context;
-    const Payload = M.Payload;
 };
 
 pub const error_loop = struct {
@@ -407,10 +392,6 @@ pub const error_loop = struct {
     };
 
     pub const M = uim.Compiled(machine);
-    const View = M.View;
-    const ViewParams = M.ViewParams;
-    const Context = M.Context;
-    const Payload = M.Payload;
 };
 
 pub const form = struct {
@@ -432,10 +413,6 @@ pub const form = struct {
     };
 
     pub const M = uim.Compiled(machine);
-    const View = M.View;
-    const ViewParams = M.ViewParams;
-    const Context = M.Context;
-    const Payload = M.Payload;
 };
 
 pub const lists = struct {
@@ -465,10 +442,6 @@ pub const lists = struct {
     };
 
     pub const M = uim.Compiled(machine);
-    const View = M.View;
-    const ViewParams = M.ViewParams;
-    const Context = M.Context;
-    const Payload = M.Payload;
 };
 
 pub const loop = struct {
@@ -496,10 +469,6 @@ pub const loop = struct {
     };
 
     pub const M = uim.Compiled(machine);
-    const View = M.View;
-    const ViewParams = M.ViewParams;
-    const Context = M.Context;
-    const Payload = M.Payload;
 
     pub const conditions = struct {
         pub fn ok(value: bool) bool {
@@ -568,10 +537,6 @@ pub const modes = struct {
     };
 
     pub const M = uim.Compiled(machine);
-    const View = M.View;
-    const ViewParams = M.ViewParams;
-    const Context = M.Context;
-    const Payload = M.Payload;
 
     pub const conditions = struct {
         pub fn ok(value: bool) bool {
@@ -667,10 +632,6 @@ pub const navigation = struct {
     };
 
     pub const M = uim.Compiled(machine);
-    const View = M.View;
-    const ViewParams = M.ViewParams;
-    const Context = M.Context;
-    const Payload = M.Payload;
 };
 
 pub const no_ground = struct {
@@ -694,10 +655,6 @@ pub const no_ground = struct {
     };
 
     pub const M = uim.Compiled(machine);
-    const View = M.View;
-    const ViewParams = M.ViewParams;
-    const Context = M.Context;
-    const Payload = M.Payload;
 
     pub const conditions = struct {
         pub fn ok(value: bool) bool {
@@ -724,10 +681,6 @@ pub const quit = struct {
     };
 
     pub const M = uim.Compiled(machine);
-    const View = M.View;
-    const ViewParams = M.ViewParams;
-    const Context = M.Context;
-    const Payload = M.Payload;
 };
 
 /// What a reducer gets and does: the request of its call, a call that names
@@ -878,10 +831,6 @@ pub const requests = struct {
     };
 
     pub const M = uim.Compiled(machine);
-    const View = M.View;
-    const ViewParams = M.ViewParams;
-    const Context = M.Context;
-    const Payload = M.Payload;
 
     pub const conditions = struct {
         pub fn ok(value: bool) bool {
@@ -941,10 +890,6 @@ pub const requires = struct {
     };
 
     pub const M = uim.Compiled(machine);
-    const View = M.View;
-    const ViewParams = M.ViewParams;
-    const Context = M.Context;
-    const Payload = M.Payload;
 
     pub const conditions = struct {
         pub fn ok(value: bool) bool {
@@ -993,10 +938,6 @@ pub const revisions = struct {
     };
 
     pub const M = uim.Compiled(machine);
-    const View = M.View;
-    const ViewParams = M.ViewParams;
-    const Context = M.Context;
-    const Payload = M.Payload;
 };
 
 pub const subjects = struct {
@@ -1024,10 +965,6 @@ pub const subjects = struct {
     };
 
     pub const M = uim.Compiled(machine);
-    const View = M.View;
-    const ViewParams = M.ViewParams;
-    const Context = M.Context;
-    const Payload = M.Payload;
 };
 
 pub const tasks = struct {
@@ -1076,10 +1013,6 @@ pub const tasks = struct {
     };
 
     pub const M = uim.Compiled(machine);
-    const View = M.View;
-    const ViewParams = M.ViewParams;
-    const Context = M.Context;
-    const Payload = M.Payload;
 
     pub const conditions = struct {
         pub fn ok(value: bool) bool {
@@ -1111,10 +1044,6 @@ pub const unrouted = struct {
     };
 
     pub const M = uim.Compiled(machine);
-    const View = M.View;
-    const ViewParams = M.ViewParams;
-    const Context = M.Context;
-    const Payload = M.Payload;
 };
 
 pub const view_models = struct {
@@ -1152,8 +1081,4 @@ pub const view_models = struct {
     };
 
     pub const M = uim.Compiled(machine);
-    const View = M.View;
-    const ViewParams = M.ViewParams;
-    const Context = M.Context;
-    const Payload = M.Payload;
 };

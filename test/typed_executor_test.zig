@@ -7,7 +7,6 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const uim = @import("uim");
-const m = uim.machine;
 const types = @import("typed_machine.zig");
 const g = types.M;
 const t = types;
@@ -16,7 +15,6 @@ const Host = uim.Host(g);
 const Job = Host.Job;
 /// The one window of the machine, which names none.
 const main = uim.runtime.main_window;
-const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
 const expectEqualStrings = std.testing.expectEqualStrings;
 
