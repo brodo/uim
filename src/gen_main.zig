@@ -42,7 +42,10 @@ pub fn main(init: std.process.Init) !u8 {
         return 2;
     }
     if (!uim.header.isPrefix(prefix.?)) {
-        std.debug.print("uim-gen: the prefix \"{s}\" is not a C identifier\n", .{prefix.?});
+        std.debug.print(
+            "uim-gen: the prefix \"{s}\" is not a C identifier of at most {d} characters\n",
+            .{ prefix.?, uim.header.max_prefix_len },
+        );
         return 1;
     }
 

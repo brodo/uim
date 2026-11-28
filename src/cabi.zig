@@ -7,7 +7,8 @@
 //! - `[]const u8` is a `const char *`: UTF-8 that ends with a zero byte
 //! - an int of 8, 16, 32 or 64 bits is the C int of that width, `f32` a
 //!   `float`, `f64` a `double`, `bool` a `uint8_t`
-//! - an enum is a `uint32_t`, the number of its case
+//! - an exhaustive enum is a `uint32_t`, the number of its case, its place
+//!   among the cases, whatever value Zig gives the case
 //! - a struct is its C struct, field by field
 //! - `[]const T` is a pointer `x` and a count `x_len`
 //! - `?T` has a `has_x` in front of it; with `has_x` 0 the value is absent
@@ -135,7 +136,12 @@ fn refusal(comptime T: type) ?[]const u8 {
             32, 64 => null,
             else => "C has no type for a " ++ @typeName(T),
         },
-        .bool, .@"enum", .@"struct" => null,
+        .bool, .@"struct" => null,
+        .@"enum" => |e| if (e.mode != .exhaustive)
+            "C has no layout for the enum " ++ @typeName(T) ++
+                ": an enum that crosses is exhaustive, each of its values a case the header names"
+        else
+            null,
         .@"union" => |u| if (u.tag_type == null or u.layout != .auto)
             "C has no layout for the union " ++ @typeName(T) ++ ": a union that crosses is a union(enum)"
         else if (u.field_names.len == 0)
@@ -395,7 +401,9 @@ fn readHeld(
         .bool => return from.* != 0,
         .@"enum" => |e| {
             if (from.* >= e.field_names.len) return invalid(at ++ " is not a case of " ++ short(T), why);
-            return @fromBackingInt(@intCast(from.*));
+            if (comptime numbered(T)) return @fromBackingInt(@intCast(from.*));
+            inline for (e.field_names, 0..) |name, i| if (from.* == i) return @field(T, name);
+            unreachable;
         },
         .@"struct" => |s| {
             var out: T = undefined;
@@ -475,7 +483,11 @@ pub fn write(arena: Allocator, x: anytype) Allocator.Error!Held(@TypeOf(x)) {
     switch (@typeInfo(T)) {
         .int, .float => return x,
         .bool => return @intFromBool(x),
-        .@"enum" => return @backingInt(x),
+        .@"enum" => |e| {
+            if (comptime numbered(T)) return @intCast(@backingInt(x));
+            inline for (e.field_names, 0..) |name, i| if (x == @field(T, name)) return i;
+            unreachable; // an enum that crosses is exhaustive
+        },
         .@"struct" => |s| {
             var out: Held(T) = .{};
             inline for (s.field_names) |name| {
@@ -553,6 +565,15 @@ pub fn boxOf(
     from: *const Held(Owner),
 ) ?*const Held(Pointee(Owner, name)) {
     return @ptrCast(@alignCast(@field(from, name) orelse return null));
+}
+
+/// Is the value of each case of the enum `T` its number, its place among the cases? Then a
+/// value crosses as it is; else as the number of its case, as the header names it.
+fn numbered(comptime T: type) bool {
+    const values = @typeInfo(T).@"enum".field_values;
+    @setEvalBranchQuota(1000 + 10 * values.len);
+    for (values, 0..) |v, i| if (v != i) return false;
+    return true;
 }
 
 /// Is `T` a struct without fields? Nothing is passed for one.
@@ -841,6 +862,22 @@ test "a tag out of range and a NULL case are refused, and other cases are not re
 
 fn jsonOf(a: Allocator, x: anytype) ![]const u8 {
     return std.json.Stringify.valueAlloc(a, x, .{ .emit_null_optional_fields = false });
+}
+
+test "an enum crosses as the number of its case, whatever value Zig gives it" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const Level = enum(i8) { low = -1, high = 7 };
+    const Signed = enum(i8) { off, on };
+    var why: []const u8 = "";
+    try std.testing.expectEqual(1, try write(arena_state.allocator(), Level.high));
+    const one: u32 = 1;
+    try std.testing.expectEqual(.high, try read(Level, arena_state.allocator(), &one, &why));
+    try std.testing.expectEqual(1, try write(arena_state.allocator(), Signed.on));
+    try std.testing.expectEqual(.on, try read(Signed, arena_state.allocator(), &one, &why));
+    const two: u32 = 2;
+    try std.testing.expectError(error.Invalid, read(Level, arena_state.allocator(), &two, &why));
+    try std.testing.expectEqualStrings("Level is not a case of Level", why);
 }
 
 test "the cases of a union: a struct, an enum and nothing" {

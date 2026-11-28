@@ -51,9 +51,13 @@ pub fn documented(comptime M: type) []const []const u8 {
     return names;
 }
 
-/// Is `prefix` one a header can be written for: a C identifier?
+/// The longest prefix a header can be written for.
+pub const max_prefix_len = 64;
+
+/// Is `prefix` one a header can be written for: a C identifier of at most
+/// `max_prefix_len` characters?
 pub fn isPrefix(prefix: []const u8) bool {
-    if (!isFieldName(prefix)) return false;
+    if (prefix.len > max_prefix_len or !isFieldName(prefix)) return false;
     for (prefix) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '_') return false;
     return true;
 }
@@ -74,8 +78,9 @@ pub fn writeDocumented(comptime M: type, prefix: []const u8, docs: ?*const Docs,
     const types = comptime typesOf(M);
     comptime checkNames(M, types);
     const d = M.definition;
-    var upper_buffer: [64]u8 = undefined;
-    const upper = std.ascii.upperString(&upper_buffer, prefix[0..@min(prefix.len, upper_buffer.len)]);
+    std.debug.assert(isPrefix(prefix));
+    var upper_buffer: [max_prefix_len]u8 = undefined;
+    const upper = std.ascii.upperString(&upper_buffer, prefix);
     const h: Header = .{ .prefix = prefix, .upper = upper, .w = w, .docs = docs };
 
     try h.fixed(intro);
@@ -1658,7 +1663,7 @@ const fixed_names = [_][]const u8{
     "message",  "rejected",   "failed",         "failed_reason",   "event",      "op_error",    "outcome",
     "event_fn", "effect_fn",  "range",          "rejected_reason", "form",       "effect",      "line_fn",
     "run",      "run_fn",     "open_view",      "blocking",        "top",        "find_view",   "withheld",
-    "sender",   "answers",    "effect_stop_fn", "window",          "window_id",  "find_window",
+    "sender",   "answers",    "effect_stop_fn", "window",          "window_id",  "find_window", "quit",
 } ++ abi.function_names;
 
 const fixed_constants = [_][]const u8{
@@ -1668,7 +1673,7 @@ const fixed_constants = [_][]const u8{
     "FAILED_NO_ERROR_ROUTE", "MESSAGE_START",   "MESSAGE_SEND",    "MESSAGE_EDIT",       "MESSAGE_NOTIFY",
     "MESSAGE_PROGRESS",      "MESSAGE_RESOLVE", "MESSAGE_CANCEL",  "MESSAGE_START_TASK", "MESSAGE_POST",
     "MESSAGE_POST_TASK",     "MESSAGE_END_RUN", "SENDER_SHELL",    "SENDER_EXECUTOR",    "SENDER_RUNNER",
-    "UIM_H",                 "ZERO",
+    "UIM_H",                 "ZERO",            "QUIT_NONE",       "QUIT_DECIDING",      "QUIT_WAITING",
 } ++ rejected_constants;
 
 /// `REJECTED_<REASON>` for every reason a message is refused with.

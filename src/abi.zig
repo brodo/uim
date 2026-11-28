@@ -88,13 +88,11 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ArenaAllocator = std.heap.ArenaAllocator;
 const Io = std.Io;
-const m = @import("machine.zig");
 const cabi = @import("cabi.zig");
 const host_mod = @import("host.zig");
 const rt_mod = @import("runtime.zig");
 const message_log = @import("message_log.zig");
 const typed = @import("typed.zig");
-const nameOf = host_mod.nameOf;
 
 /// Receives every event, on the core thread. The event is the shell's until
 /// it calls `release_event`.
@@ -223,7 +221,8 @@ pub const Window = extern struct {
     /// numbers, the windows whose number grew since it drew them.
     front: u64,
     /// 1 while a close waits for the calls of the window to end: it offers
-    /// no action, and leaves the event once the last ends.
+    /// no action but the one that quits, and leaves the event once the last
+    /// ends.
     closing: u8,
 
     /// The top view: the last entry of `stack`, null while none is open.
@@ -728,8 +727,6 @@ pub fn Abi(comptime Project: type) type {
         };
         const Rt = rt_mod.Runtime(M);
         const H = host_mod.Host(M);
-        const tables: m.Tables = M.machine;
-        const has_operations = tables.operations.len != 0;
         const has_effects = count(M.Effect) != 0;
         const MessageLog = message_log.MessageLog(M);
 
