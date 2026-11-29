@@ -398,6 +398,14 @@ const Recorder = struct {
     wait_error: ?Host.WaitError = null,
     /// When set, the next event waits with the driver from inside the callback.
     drive_from_callback: ?*Host.Driver = null,
+    /// When set, the next event holds the core thread in the callback until it is let go.
+    hold: ?*Hold = null,
+
+    /// The core thread held in the callback: `entered` once it is, until `release` is set.
+    const Hold = struct {
+        entered: Io.Event = .unset,
+        release: Io.Event = .unset,
+    };
 
     /// A shell effect: the id of its call, its step, the effect's name and its payload.
     const Effect = struct { id: u64, step: u32, effect: []const u8, payload: []const u8 };
@@ -546,6 +554,11 @@ const Recorder = struct {
         if (r.drive_from_callback) |d| {
             r.drive_from_callback = null;
             if (d.notify(.{ .watcher = .{} })) |_| {} else |e| r.wait_error = e;
+        }
+        if (r.hold) |h| {
+            r.hold = null;
+            h.entered.set(r.log.io);
+            h.release.waitUncancelable(r.log.io);
         }
         const written = abi.writeEvent(g, r.gpa, event, answered) catch @panic("out of memory");
         defer abi.releaseEvent(written);
@@ -1247,6 +1260,50 @@ test "a driver waits for the end of a call, up to its timeout or its cancel; one
     // Ended, and its picture handed: at once, with nothing new; so too a call never handed out.
     try expect(try driver.waitForEnd(id) == null);
     try expect(try driver.waitForEnd(1000) == null);
+}
+
+/// Lets the core thread held by `hold` go after two seconds, unless cancelled before: whether it did.
+fn letGoLater(hold: *Recorder.Hold) bool {
+    std.testing.io.sleep(.fromSeconds(2), .awake) catch return false;
+    hold.release.set(std.testing.io);
+    return true;
+}
+
+test "a driver's wait for the end of a call keeps its timeout and its cancel while the core thread is held" {
+    const io = std.testing.io;
+    const f = try Fixture.started(.{});
+    defer f.destroy();
+    const driver = f.host.driver(recording.timeout);
+    defer driver.destroy();
+    f.gate.held.store(true, .release);
+    const id = (try driver.send(main, .load, .{ .n = 7 }, null)).?.shown.running[0].id;
+    // The core thread is held in the callback, and takes no message.
+    var hold: Recorder.Hold = .{};
+    f.recorder.hold = &hold;
+    _ = f.host.notify(.{ .watcher = .{} });
+    try hold.entered.waitTimeout(io, recording.timeout);
+    // So that a wait that doesn't keep its timeout ends too, the core thread is let go later.
+    var later = try io.concurrent(letGoLater, .{&hold});
+    errdefer _ = later.cancel(io);
+    // Each wait ends in its timeout while the core thread is still held, the second one too,
+    // whose driver's query the first left queued.
+    driver.timeout = .{ .duration = .{ .raw = .fromMilliseconds(20), .clock = .awake } };
+    try std.testing.expectError(error.Timeout, driver.waitForEnd(id));
+    try expect(!hold.release.isSet());
+    try std.testing.expectError(error.Timeout, driver.waitForEnd(id));
+    try expect(!hold.release.isSet());
+    // A wait whose task is cancelled ends with `error.Canceled`, the core thread still held.
+    driver.timeout = recording.timeout;
+    var waiting = try io.concurrent(Host.Driver.waitForEnd, .{ driver, id });
+    try std.testing.expectError(error.Canceled, waiting.cancel(io));
+    try expect(!hold.release.isSet());
+    hold.release.set(io);
+    try expect(!later.cancel(io));
+    // Let go, the core thread takes the query, and the call ends as its job does.
+    f.gate.held.store(false, .release);
+    const ended = (try driver.waitForEnd(id)).?;
+    try expectEqual(0, ended.shown.running.len);
+    try expectEqualStrings("Op.Load ok 7", modelIn(ended).last[0]);
 }
 
 test "two drivers each get the event of their own message, and none waits from a callback" {

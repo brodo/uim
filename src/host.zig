@@ -1188,11 +1188,14 @@ pub fn Host(comptime M: type) type {
             returned: ArenaAllocator,
             /// The copy of the newest picture, which the core thread makes under the lock.
             seen: ArenaAllocator,
-            /// The query of `waitForEnd`, and its answer.
+            /// The query of `waitForEnd`, which the core thread answers in the order of its
+            /// mailbox. It is the driver's again once the core thread took it (`queued`).
             query: Message = .{ .body = undefined },
-            taken: Io.Event = .unset,
 
             // Under the lock of the drivers:
+            /// `query` is in the mailbox, or being handled: a wait that ended before the core
+            /// thread took it left it there, and the next wait and `destroy` wait for it.
+            queued: bool = false,
             /// The number of the message whose event a wait waits for; 0 for none.
             awaited: u64 = 0,
             /// The message `awaited` was handled, and the event it led to, null for none.
@@ -1208,13 +1211,15 @@ pub fn Host(comptime M: type) type {
             /// The number of the newest picture a wait returned.
             handed: u64 = 0,
 
-            /// Leaves the host. Not while a wait of the driver runs.
+            /// Leaves the host, once the core thread took the query a wait that ended left
+            /// queued. Not while a wait of the driver runs.
             pub fn destroy(d: *Driver) void {
                 const host = d.host;
                 const ds = &host.drivers;
                 ds.mutex.lockUncancelable(host.io);
                 // No wait of the driver runs: it waits for nothing.
                 assert(d.awaited == 0 and d.call == 0);
+                while (d.queued) ds.changed.waitUncancelable(host.io, &ds.mutex);
                 const index = std.mem.findScalar(*Driver, ds.list.items, d).?;
                 _ = ds.list.swapRemove(index);
                 ds.count.store(ds.list.items.len, .release);
@@ -1335,18 +1340,18 @@ pub fn Host(comptime M: type) type {
                 const deadline = d.timeout.toDeadline(host.io);
                 const ds = &host.drivers;
                 ds.mutex.lockUncancelable(host.io);
+                defer ds.mutex.unlock(host.io);
                 d.begin();
+                // The query is rewritten only once the core thread took it: a wait before this
+                // one may have ended while it was queued.
+                while (d.queued) try ds.changed.waitTimeout(host.io, &ds.mutex, deadline);
                 d.call = call;
                 d.ended = false;
-                ds.mutex.unlock(host.io);
-                // The core thread takes the query at once, as it takes that of `slice`.
-                d.taken = .unset;
-                d.query = .{ .body = .{ .follow = d } };
-                _ = host.mailbox.push(host.io, &d.query);
-                d.taken.waitUncancelable(host.io);
-                ds.mutex.lockUncancelable(host.io);
-                defer ds.mutex.unlock(host.io);
                 defer d.call = 0;
+                // Queued under the lock: the core thread answers it however soon it takes it.
+                d.query = .{ .body = .{ .follow = d } };
+                d.queued = true;
+                _ = host.mailbox.push(host.io, &d.query);
                 while (!d.ended) try ds.changed.waitTimeout(host.io, &ds.mutex, deadline);
                 return d.newest();
             }
@@ -1418,16 +1423,16 @@ pub fn Host(comptime M: type) type {
         }
 
         /// On the core thread: a driver begins to wait for the end of a call, which ended if it
-        /// is not in flight now.
+        /// is not in flight now; one whose wait ended waits for none. Its query is the driver's
+        /// again: the core thread no longer holds it once it is handled.
         fn follow(host: *Self, d: *Driver) void {
-            defer d.taken.set(host.io);
             const ds = &host.drivers;
             ds.mutex.lockUncancelable(host.io);
             defer ds.mutex.unlock(host.io);
-            if (!host.runtime.isInFlight(d.call)) {
-                d.ended = true;
-                ds.changed.broadcast(host.io);
-            }
+            assert(d.queued);
+            d.queued = false;
+            if (d.call != 0 and !host.runtime.isInFlight(d.call)) d.ended = true;
+            ds.changed.broadcast(host.io);
         }
 
         // ---- the core thread ----

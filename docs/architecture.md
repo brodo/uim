@@ -1612,7 +1612,8 @@ whichever machine it runs: one that names no windows has its one window in each.
   nobody waits, it costs the core thread one atomic load each time it begins to wait.
 - **Drivers.** A thread that sends a message and waits for what it led to, as a shell in a
   terminal does, or a tool that runs a script against the app, drives the host with a
-  `Driver`, made with `host.driver(timeout)` and destroyed before the host. The event callback is
+  `Driver`, made with `host.driver(timeout)` and destroyed before the host; `destroy` waits for
+  the core thread to take what a wait that ended left in its mailbox. The event callback is
   optional, and a driver hears of every event beside it, which stays as it is.
   A driver has each message function of the host: `driver.send(window, action, payload,
   revision)` queues the message as `host.send` does, and returns the event of the message itself
