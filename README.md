@@ -91,7 +91,7 @@ The API of each part is described at the top of its file and on its declarations
   step the call has left as `stale`, and failing with `Internal` a call that asks for an effect
   after one that ends its call (`ends_call`), a call that asks the person with a dialog its
   operation names (`asks`) and waits, with no effect handed out, for the dialog's answer, typed
-  per view and action, or its cancel (`.answer`, `.cancel`, ADR 0251), the calls of one
+  per view and action, or its cancel (`.answer`, `.cancel`), the calls of one
   subject one after the other, the effects of one turn one at a time, in the order their steps
   asked for them (`turns`, `Effect.turn`), the runs of the sources, turned on and off after
   each message by their condition and the requests the app core gives (`takeSources`), whose
@@ -248,6 +248,5 @@ b.getInstallStep().dependOn(&b.addInstallHeaderFile(header, "app.h").step);
 
 A machine that imports a module of the build's options names it there, and the project's own
 module of the machine imports the same one: a module of options is of no target, and the
-generator compiles it for the host
-([ADR 0183](../docs/adr/index.md#0183)).
+generator compiles it for the host.
 The header is written again whenever the machine or one of those modules changes.
