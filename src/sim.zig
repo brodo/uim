@@ -2310,8 +2310,7 @@ pub fn Simulation(comptime M: type) type {
             internal: ?OpError = null,
             internal_arena: ArenaAllocator,
             /// A copy of the request of each call the runtime holds, by the call's id, made as the
-            /// call was made, of an operation whose request type `typed.copyable` holds and is not
-            /// `void` (`heldRequest`).
+            /// call was made, of an operation whose request is not `void` (`heldRequest`).
             requests: std.AutoHashMapUnmanaged(u64, *Copied) = .empty,
             /// The first call whose request differed from its copy since the generic invariants
             /// were last checked: they report it.
@@ -2405,9 +2404,8 @@ pub fn Simulation(comptime M: type) type {
             }
 
             /// What the runtime tells of a call's request (`Rt.Way`). As the call is made, the
-            /// simulator takes a copy of its request, where the request type of its operation is
-            /// one `typed.copyable` holds; before each step of the call, and as the runtime lets
-            /// go of it, it compares the request with the copy. A request that differs points at
+            /// simulator takes a copy of its request; before each step of the call, and as the
+            /// runtime lets go of it, it compares the request with the copy. A request that differs points at
             /// what changed while its call ran, which the generic invariants report.
             fn heldRequest(sim: *Simulator, way: Rt.Way) void {
                 if (comptime !has_operations) return;
@@ -2422,14 +2420,13 @@ pub fn Simulation(comptime M: type) type {
                 }
             }
 
-            /// Takes a copy of the request of the call `r`, which was just made, where its type
-            /// can be copied and compared. Without memory, it takes none, and the request is not
-            /// held to one.
+            /// Takes a copy of the request of the call `r`, which was just made. Without memory, it
+            /// takes none, and the request is not held to one.
             fn copyRequest(sim: *Simulator, r: *const Request) void {
                 switch (r.call.op) {
                     inline else => |op| {
                         const T = M.OpRequestOf(op);
-                        if (comptime T == void or !typed.copyable(T)) return;
+                        if (comptime T == void) return;
                         const name = @tagName(op);
                         const copy = sim.gpa.create(Copied) catch return;
                         copy.* = .{ .arena = .init(sim.gpa), .request = undefined };
@@ -2447,7 +2444,7 @@ pub fn Simulation(comptime M: type) type {
                 switch (r.call.op) {
                     inline else => |op| {
                         const T = M.OpRequestOf(op);
-                        if (comptime T == void or !typed.copyable(T)) unreachable;
+                        if (comptime T == void) unreachable;
                         const name = @tagName(op);
                         if (typed.eql(@field(r.request, name), @field(copy.request, name))) return;
                         if (sim.request_changed == null) sim.request_changed = .{ .op = op, .id = r.call.id };

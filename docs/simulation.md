@@ -390,11 +390,11 @@ unchanged, until the call ends ([hooks.md](hooks.md), `prepare`). As a call is m
 simulator takes a copy of its request; before each step of the call, and as the runtime lets go
 of the call once it ended, it compares the request with the copy, and the check after that
 message reports the first that differs. It does so in every session, a script's and an
-exploration's among them, and in the replay of a history. It checks a request whose type
-`uim.typed.copyable` holds: one made of bools, numbers, enums, tagged unions, structs, arrays,
+exploration's among them, and in the replay of a history. It checks every request: a machine the
+simulator runs has requests made of bools, numbers, enums, tagged unions, structs, arrays,
 slices, `?T` and pointers to one value, which `typed.clone` copies whole and `typed.eql`
 compares. A request of another type, such as one that holds an `std.ArrayList` or an array with
-a sentinel, which `clone` copies wrongly, is not checked. A request that points at memory the app
+a sentinel, is a compile error in the simulator. A request that points at memory the app
 core freed is compared by reading that memory, which may hold anything by then.
 
 ## 7. What the shelf's world found

@@ -7,8 +7,11 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const must = @import("must.zig").must;
 
+const no_copy = "no copy of a ";
+
 /// A deep copy of `x`, a value of the types of a machine, in `arena`. Without
-/// memory it aborts, as the runtime does.
+/// memory it aborts, as the runtime does. It takes no type it could not copy whole: a slice or an
+/// array with a sentinel, an `std.ArrayList`.
 pub fn clone(arena: Allocator, x: anytype) @TypeOf(x) {
     const T = @TypeOf(x);
     switch (@typeInfo(T)) {
@@ -16,6 +19,7 @@ pub fn clone(arena: Allocator, x: anytype) @TypeOf(x) {
         .optional => return if (x) |inner| clone(arena, inner) else null,
         .pointer => |p| switch (p.size) {
             .slice => {
+                if (p.sentinel_ptr != null) @compileError(no_copy ++ @typeName(T) ++ ", which ends in a sentinel");
                 if (p.child == u8) return must(arena.dupe(u8, x));
                 if (comptime impossible(p.child)) return &.{};
                 const items = must(arena.alloc(p.child, x.len));
@@ -30,11 +34,14 @@ pub fn clone(arena: Allocator, x: anytype) @TypeOf(x) {
             else => @compileError("no copy of a " ++ @typeName(T)),
         },
         .@"struct" => |s| {
+            // Its copy would have the capacity of the list it was copied from.
+            if (comptime isList(T)) @compileError(no_copy ++ @typeName(T) ++ ": copy its items");
             var out: T = undefined;
             inline for (s.field_names) |name| @field(out, name) = clone(arena, @field(x, name));
             return out;
         },
-        .array => {
+        .array => |a| {
+            if (a.sentinel_ptr != null) @compileError(no_copy ++ @typeName(T) ++ ", which ends in a sentinel");
             var out: T = undefined;
             for (&out, x) |*to, from| to.* = clone(arena, from);
             return out;
@@ -46,13 +53,11 @@ pub fn clone(arena: Allocator, x: anytype) @TypeOf(x) {
     }
 }
 
-/// Does `clone` copy every value of `T` whole, and `eql` compare two all the way down? So it is
-/// for what is made of bools, numbers, enums, tagged unions, structs, arrays, slices, `?T` and
-/// pointers to one value. It is not for a type `clone` does not take, such as a hash map, a union
-/// without a tag, an `std.mem.Allocator`, an `*anyopaque` or a function pointer, nor for two it
-/// takes and copies wrongly: an array with a sentinel, whose copy has none, and an
-/// `std.ArrayList`, whose copy has the capacity of the list it was copied from. Nor for a slice
-/// with a sentinel, which `clone` does not take either.
+/// Does `clone` take `T`, and `eql` compare two of it all the way down? So it is for what is made
+/// of bools, numbers, enums, tagged unions, structs, arrays, slices, `?T` and pointers to one
+/// value. It is not for a hash map, a union without a tag, an `std.mem.Allocator`, an `*anyopaque`
+/// or a function pointer, nor for a slice or an array with a sentinel, nor for an `std.ArrayList`,
+/// whose copy would have the capacity of the list it was copied from.
 pub fn copyable(comptime T: type) bool {
     return comptime copyableIn(T, &.{});
 }
@@ -339,7 +344,7 @@ test "a type is copyable where clone copies it whole and eql compares it all the
     // Plain values, and what holds them, a type that holds itself among them.
     inline for (.{ void, bool, u7, i128, f64, Kind, []const u8, []u8, ?[]const u8, *const Item, Item, Link, Shape }) |T|
         try std.testing.expect(copyable(T));
-    // What `clone` does not take, and what it takes and copies wrongly.
+    // What `clone` does not take.
     const Untagged = union { a: u8, b: []const u8 };
     inline for (.{
         std.StringHashMapUnmanaged(u8),

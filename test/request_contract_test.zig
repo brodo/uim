@@ -1,15 +1,14 @@
 //! What a call reads of the model it was made from (ui-machine-format.md, section 5). What a
 //! call's request points at lives, unchanged, until the call ends; the simulator holds the
-//! request to a copy it took as the call was made, before each step and as the call ends, where
-//! the library can copy and compare its type, and reports a request that changed. The runtime
+//! request to a copy it took as the call was made, before each step and as the call ends, and
+//! reports a request that changed. The runtime
 //! copies a call's subject into the call's arena, so two calls compare as the subjects were when
 //! each was made, whatever the model the `subject` hook read them from does after.
 //!
-//! The machine is a title in a form, and three operations on it. The app core holds the form's
+//! The machine is a title in a form, and two operations on it. The app core holds the form's
 //! title in a buffer of its own, which an edit writes over: an add's request is the title, which
-//! `prepare` copies into the call's arena or points at in the buffer; a save names its subject by
-//! a slice of the buffer; and a tally's request is a list over the count of edits, a
-//! `std.ArrayList`, which `typed.clone` copies wrongly, so it is not held to a copy.
+//! `prepare` copies into the call's arena or points at in the buffer, and a save names its
+//! subject by a slice of the buffer.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -26,8 +25,6 @@ pub const Title = struct { title: ?[]const u8 = null };
 pub const Folder = struct { name: []const u8 };
 /// What an add writes.
 pub const Adding = struct { title: []const u8 };
-/// What a tally counts: a list, which the library can't copy rightly.
-pub const Tally = struct { edits: std.ArrayList(u32) };
 
 pub const machine: uim.Machine = .{
     .start = .to(.Home),
@@ -38,12 +35,10 @@ pub const machine: uim.Machine = .{
     .views = &.{.{ .name = .Home, .kind = .main, .global = true, .form = .Title, .actions = &.{
         .{ .name = .add, .do = .to(.@"Op.Add") },
         .{ .name = .save, .do = .to(.@"Op.Save") },
-        .{ .name = .tally, .do = .to(.@"Op.Tally") },
     } }},
     .operations = &.{
         .{ .name = .@"Op.Add", .then = .stay, .mode = .concurrent, .request = Adding, .effects = &.{.Write} },
         .{ .name = .@"Op.Save", .then = .stay, .mode = .concurrent, .subject = true, .effects = &.{.Write} },
-        .{ .name = .@"Op.Tally", .then = .stay, .mode = .concurrent, .request = Tally, .effects = &.{.Write} },
     },
     .effects = &.{.{ .name = .Write }},
 };
@@ -60,8 +55,6 @@ const Core = struct {
     /// The title the form holds, written over in place by each edit.
     title: [16]u8 = undefined,
     len: usize = 0,
-    /// How many edits the form took.
-    edits: [1]u32 = .{0},
 
     fn titled(c: *const Core) []const u8 {
         return c.title[0..c.len];
@@ -76,12 +69,6 @@ const Core = struct {
             .request = switch (op) {
                 .@"Op.Add" => .{ .title = if (c.copies) must(a.dupe(u8, c.titled())) else c.titled() },
                 .@"Op.Save" => {},
-                // A list over the count, which the next edit changes.
-                .@"Op.Tally" => blk: {
-                    var edits: std.ArrayList(u32) = .initBuffer(@constCast(&c.edits));
-                    edits.items.len = 1;
-                    break :blk .{ .edits = edits };
-                },
             },
         };
     }
@@ -99,7 +86,6 @@ const Core = struct {
         const title = fields.title orelse "";
         c.len = @min(title.len, c.title.len);
         @memcpy(c.title[0..c.len], title[0..c.len]);
-        c.edits[0] += 1;
     }
 
     pub fn validate(c: *const Core, _: Allocator, comptime _: M.Form, _: M.WindowRef) Rt.Checked(.Title) {
@@ -172,16 +158,6 @@ test "random sessions and an exploration find a request that points at what chan
         any = true;
     };
     try expect(any);
-}
-
-test "a request of a type the library can't copy runs, and is not held to a copy" {
-    if (!uim.sim.Scheduled.supported) return error.SkipZigTest;
-    comptime std.debug.assert(!uim.typed.copyable(M.OpRequestOf(.@"Op.Tally")));
-    const script = comptime editedWhile(.tally);
-    const course = try S.courseScript(gpa, &pointing, &script, 0, .{});
-    defer course.deinit();
-    if (course.problem) |p| return unexpected(p);
-    try expect(course.reached.has(.{ .ended = .@"Op.Tally" }));
 }
 
 test "a call's subject is the runtime's copy, which an edit of what the hook read it from leaves as it was" {

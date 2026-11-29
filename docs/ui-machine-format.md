@@ -197,7 +197,8 @@ pub const Preview = union(enum) {
   simulator run on it. The live state and an operation's request don't cross, so they may hold
   anything the runtime runs on. The simulator and a message log copy and hash a call with its
   request, so for them a request is a type `typed.clone` and `typed.hash` take: no hash map, no
-  union without a tag, no `std.mem.Allocator`, no `*anyopaque` and no function pointer.
+  union without a tag, no `std.mem.Allocator`, no `*anyopaque` and no function pointer, no slice
+  or array with a sentinel, and no `std.ArrayList`, whose items a request holds as a slice.
 - **A tagged union** is a value that is one of several things, each with its own data, such
   as a preview that is empty, a text or an image. It stands where an enum may: as a field, as
   the item of a list, and as a whole value where the machine doesn't ask for a struct.
@@ -780,9 +781,8 @@ the action submitted, and the view stack) and hands it to the app core:
   that points into the model or a form points at memory that may change before the call ends.
   The simulator holds a request to that: it takes a copy of it as the call is made, compares the
   request with the copy before each step and as the call ends, and a request that differs is a
-  violation. It does so for a request whose type `typed.copyable` holds, one `typed.clone` copies
-  whole and `typed.eql` compares all the way down; a request of another type, such as one that
-  holds an `std.ArrayList`, is not checked.
+  violation. It does so for every request: a request the simulator runs is of a type
+  `typed.clone` copies whole and `typed.eql` compares all the way down (section 1.2).
 - **The steps.** The app core's `step` orders the steps of the call. It is asked for the first,
   and answers with the request of one of the effects the operation lists, with `done`, or with
   an error that fails the operation. Whoever drives the runtime runs the effect and reports back

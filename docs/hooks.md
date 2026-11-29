@@ -303,9 +303,8 @@ pub fn prepare(c: *const Core, arena: Allocator, comptime op: M.Operation, call:
   without a copy: what it points at lives, and is unchanged, until the call ends. So the request
   is made in `arena` whole, or points only at what does not change: one that points into the
   model or a form points at memory that may change before the call ends.
-- The simulator holds a request to that where `typed.copyable` holds its type: a request that
-  changed between `prepare` and a step, or the call's end, is a violation (simulation.md,
-  section 6).
+- The simulator holds every request to that: a request that changed between `prepare` and a
+  step, or the call's end, is a violation (simulation.md, section 6).
 
 **`subject`**
 
