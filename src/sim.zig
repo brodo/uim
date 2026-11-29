@@ -585,26 +585,29 @@ pub fn Simulation(comptime M: type) type {
             // A machine that names no windows has one, which the start opens and nothing closes:
             // it has none of these points.
             if (!M.names_windows) break :blk .{
-                .opened = placesOf(none),
-                .closed = placesOf(none),
-                .reopened = placesOf(none),
-                .closing = placesOf(none),
+                .opened = placesOf(kind_count, none),
+                .closed = placesOf(kind_count, none),
+                .reopened = placesOf(kind_count, none),
+                .closing = placesOf(kind_count, none),
             };
             break :blk .{
-                .opened = placesOf(opens),
-                .closed = placesOf(if (any_close) is_window else none),
-                .reopened = placesOf(reopens),
-                .closing = placesOf(if (any_close and has_effects) is_window else none),
+                .opened = placesOf(kind_count, opens),
+                .closed = placesOf(kind_count, if (any_close) is_window else none),
+                .reopened = placesOf(kind_count, reopens),
+                .closing = placesOf(kind_count, if (any_close and has_effects) is_window else none),
             };
         };
 
-        /// The kinds that have a point of one sort, `has`: the place of each among them, null for
-        /// one without, and how many have one.
-        const KindPlaces = struct { at: [kind_count]?usize, count: usize };
+        /// Those of `n` kinds, sources, effects or tasks that have a point of one sort: the place of
+        /// each among them, null for one without, and how many have one.
+        fn Places(comptime n: usize) type {
+            return struct { at: [n]?usize, count: usize };
+        }
 
-        fn placesOf(comptime has: [kind_count]bool) KindPlaces {
+        /// The places of those of `n` that `has` marks.
+        fn placesOf(comptime n: usize, comptime has: [n]bool) Places(n) {
             comptime {
-                var out: KindPlaces = .{ .at = @splat(null), .count = 0 };
+                var out: Places(n) = .{ .at = @splat(null), .count = 0 };
                 for (has, &out.at) |h, *place| if (h) {
                     place.* = out.count;
                     out.count += 1;
@@ -613,27 +616,13 @@ pub fn Simulation(comptime M: type) type {
             }
         }
 
-        /// The sources that can be on twice at once, those of many runs: the
-        /// place of each among them, null for one of one run or without a
-        /// type of request.
-        const twice_places: [tables.sources.len]?usize = blk: {
-            var out: [tables.sources.len]?usize = @splat(null);
-            var n: usize = 0;
-            for (tables.sources, &out) |s, *place| if (canBeTwice(s)) {
-                place.* = n;
-                n += 1;
-            };
-            break :blk out;
+        /// The sources that can be on twice at once, those of many runs: null for one of one run
+        /// or without a type of request.
+        const twice_sources = blk: {
+            var has: [source_count]bool = undefined;
+            for (tables.sources, &has) |s, *h| h.* = s.requested and s.runs == .many;
+            break :blk placesOf(source_count, has);
         };
-        const twice_count = blk: {
-            var n: usize = 0;
-            for (tables.sources) |s| n += @intFromBool(canBeTwice(s));
-            break :blk n;
-        };
-
-        fn canBeTwice(comptime s: m.Source) bool {
-            return s.requested and s.runs == .many;
-        }
 
         /// Does a run of `source` end by itself now and then? Not one `uim.host.every` can run,
         /// which the simulator takes for an interval (`intervalOf`): `every` ends a run only for
@@ -642,60 +631,33 @@ pub fn Simulation(comptime M: type) type {
             return comptime checks.everySource(M.definition, @tagName(source)) != null;
         }
 
-        /// The sources whose runs end by themselves (`ends`): the place of each among them, null
-        /// for one that `uim.host.every` can run.
-        const ended_places: [tables.sources.len]?usize = blk: {
-            var out: [tables.sources.len]?usize = @splat(null);
-            var n: usize = 0;
-            for (&out, 0..) |*place, i| if (ends(@fromBackingInt(i))) {
-                place.* = n;
-                n += 1;
-            };
-            break :blk out;
-        };
-        const ended_count = blk: {
-            var n: usize = 0;
-            for (ended_places) |place| n += @intFromBool(place != null);
-            break :blk n;
+        /// The sources whose runs end by themselves (`ends`): null for one that `uim.host.every`
+        /// can run.
+        const ended_sources = blk: {
+            var has: [source_count]bool = undefined;
+            for (&has, 0..) |*h, i| h.* = ends(@fromBackingInt(i));
+            break :blk placesOf(source_count, has);
         };
 
         /// Does `source` end by itself now and then (`ends`)?
         fn endsSource(source: M.Source) bool {
-            return ended_places[@backingInt(source)] != null;
+            return ended_sources.at[@backingInt(source)] != null;
         }
 
         /// The effects a report can be late for while their call is at a later step, those
-        /// that don't end their call: the place of each among them, null for one that does.
-        const stale_places: [tables.effects.len]?usize = blk: {
-            var out: [tables.effects.len]?usize = @splat(null);
-            var n: usize = 0;
-            for (tables.effects, &out) |e, *place| if (!e.ends_call) {
-                place.* = n;
-                n += 1;
-            };
-            break :blk out;
-        };
-        const stale_count = blk: {
-            var n: usize = 0;
-            for (tables.effects) |e| n += @intFromBool(!e.ends_call);
-            break :blk n;
+        /// that don't end their call: null for one that does.
+        const stale_effects = blk: {
+            var has: [effect_count]bool = undefined;
+            for (tables.effects, &has) |e, *h| h.* = !e.ends_call;
+            break :blk placesOf(effect_count, has);
         };
 
-        /// The tasks that run once more, a start while they run taken: the place of each among
-        /// them, null for one whose start is refused while it runs.
-        const once_more_places: [tables.tasks.len]?usize = blk: {
-            var out: [tables.tasks.len]?usize = @splat(null);
-            var n: usize = 0;
-            for (tables.tasks, &out) |t, *place| if (t.while_running == .once_more) {
-                place.* = n;
-                n += 1;
-            };
-            break :blk out;
-        };
-        const once_more_count = blk: {
-            var n: usize = 0;
-            for (tables.tasks) |t| n += @intFromBool(t.while_running == .once_more);
-            break :blk n;
+        /// The tasks that run once more, a start while they run taken: null for one whose start
+        /// is refused while it runs.
+        const once_more_tasks = blk: {
+            var has: [tables.tasks.len]bool = undefined;
+            for (tables.tasks, &has) |t, *h| h.* = t.while_running == .once_more;
+            break :blk placesOf(tables.tasks.len, has);
         };
 
         fn runsOnceMore(task: M.Task) bool {
@@ -784,7 +746,7 @@ pub fn Simulation(comptime M: type) type {
             l.failed = at;
             at += effect_count;
             l.stale = at;
-            at += stale_count;
+            at += stale_effects.count;
             l.ended = at;
             at += tables.operations.len;
             for (op_routed, 0..) |routed, i| {
@@ -810,13 +772,13 @@ pub fn Simulation(comptime M: type) type {
             l.source_off = at;
             at += tables.sources.len;
             l.source_twice = at;
-            at += twice_count;
+            at += twice_sources.count;
             l.source_ended = at;
-            at += ended_count;
+            at += ended_sources.count;
             l.while_running = at;
-            at += once_more_count;
+            at += once_more_tasks.count;
             l.once_more = at;
-            at += once_more_count;
+            at += once_more_tasks.count;
             for (view_reasons, 0..) |given, i| {
                 l.reason[i] = at;
                 at += given.len;
@@ -886,7 +848,7 @@ pub fn Simulation(comptime M: type) type {
                 out[layout.asked + i] = .{ .asked = effect };
                 out[layout.result + i] = .{ .result = effect };
                 out[layout.failed + i] = .{ .failed = effect };
-                if (stale_places[i]) |k| out[layout.stale + k] = .{ .stale = effect };
+                if (stale_effects.at[i]) |k| out[layout.stale + k] = .{ .stale = effect };
             }
             for (op_routed, 0..) |routed, i| {
                 const op: M.Operation = @fromBackingInt(i);
@@ -906,10 +868,10 @@ pub fn Simulation(comptime M: type) type {
             for (0..tables.sources.len) |i| {
                 out[layout.source_on + i] = .{ .source_on = @fromBackingInt(i) };
                 out[layout.source_off + i] = .{ .source_off = @fromBackingInt(i) };
-                if (twice_places[i]) |k| out[layout.source_twice + k] = .{ .source_twice = @fromBackingInt(i) };
-                if (ended_places[i]) |k| out[layout.source_ended + k] = .{ .source_ended = @fromBackingInt(i) };
+                if (twice_sources.at[i]) |k| out[layout.source_twice + k] = .{ .source_twice = @fromBackingInt(i) };
+                if (ended_sources.at[i]) |k| out[layout.source_ended + k] = .{ .source_ended = @fromBackingInt(i) };
             }
-            for (once_more_places, 0..) |place, i| if (place) |k| {
+            for (once_more_tasks.at, 0..) |place, i| if (place) |k| {
                 out[layout.while_running + k] = .{ .while_running = @fromBackingInt(i) };
                 out[layout.once_more + k] = .{ .once_more = @fromBackingInt(i) };
             };
@@ -1009,7 +971,7 @@ pub fn Simulation(comptime M: type) type {
                     const choice: Choice = @fromBackingInt(@intCast(i));
                     // A machine whose runs never end draws nothing for an end, and takes the
                     // course it takes without it.
-                    if (choice == .end and ended_count == 0) continue;
+                    if (choice == .end and ended_sources.count == 0) continue;
                     if (choice != .send) kept.* = r.boolean();
                 }
                 out.hold = r.boolean();
@@ -1218,7 +1180,7 @@ pub fn Simulation(comptime M: type) type {
                 .failed => |e| return layout.failed + @backingInt(e),
                 .stale => |e| {
                     if (comptime !has_effects) unreachable;
-                    return layout.stale + (stale_places[@backingInt(e)] orelse return null);
+                    return layout.stale + (stale_effects.at[@backingInt(e)] orelse return null);
                 },
                 .ended => |o| return layout.ended + @backingInt(o),
                 .op_error => |x| {
@@ -1244,19 +1206,19 @@ pub fn Simulation(comptime M: type) type {
                 .source_off => |s| return layout.source_off + @backingInt(s),
                 .source_twice => |s| {
                     if (comptime !has_sources) unreachable;
-                    return layout.source_twice + (twice_places[@backingInt(s)] orelse return null);
+                    return layout.source_twice + (twice_sources.at[@backingInt(s)] orelse return null);
                 },
                 .source_ended => |s| {
                     if (comptime !has_sources) unreachable;
-                    return layout.source_ended + (ended_places[@backingInt(s)] orelse return null);
+                    return layout.source_ended + (ended_sources.at[@backingInt(s)] orelse return null);
                 },
                 .while_running => |t| {
                     if (comptime tables.tasks.len == 0) unreachable;
-                    return layout.while_running + (once_more_places[@backingInt(t)] orelse return null);
+                    return layout.while_running + (once_more_tasks.at[@backingInt(t)] orelse return null);
                 },
                 .once_more => |t| {
                     if (comptime tables.tasks.len == 0) unreachable;
-                    return layout.once_more + (once_more_places[@backingInt(t)] orelse return null);
+                    return layout.once_more + (once_more_tasks.at[@backingInt(t)] orelse return null);
                 },
                 .reason => |x| {
                     if (comptime !M.has_reasons) unreachable;
@@ -2830,7 +2792,7 @@ pub fn Simulation(comptime M: type) type {
                 // of which ended yet.
                 var ends_on: u32 = 0;
                 var unended: u32 = 0;
-                if (comptime ended_count != 0) for (sim.rt.runs.items) |box| if (endsSource(box.run.source)) {
+                if (comptime ended_sources.count != 0) for (sim.rt.runs.items) |box| if (endsSource(box.run.source)) {
                     ends_on = 1;
                     if (sim.exploring() and !sim.wasReached(.{ .source_ended = box.run.source })) unended = 1;
                 };
@@ -2941,7 +2903,7 @@ pub fn Simulation(comptime M: type) type {
             /// (`World.ended`). In an exploration, an error, or none, that no run of the source
             /// ended with comes first.
             fn pickEnd(sim: *Simulator) Err!bool {
-                if (comptime ended_count == 0) return false;
+                if (comptime ended_sources.count == 0) return false;
                 const a = sim.scratch.allocator();
                 var endable: std.ArrayList(Rt.Run) = .empty;
                 for (sim.rt.runsOn(a)) |on| if (endsSource(on.source)) try endable.append(a, on);
