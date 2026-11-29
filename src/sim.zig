@@ -2555,12 +2555,12 @@ pub fn Simulation(comptime M: type) type {
                         continue;
                     };
                     const name: M.Error = @fromBackingInt(@intCast(index));
-                    if (reportable(name) and !sim.tried(effect, name)) return true;
+                    if (failsWith(name) and !sim.tried(effect, name)) return true;
                 };
                 if (!any) return false;
                 var others = false;
                 for (std.enums.values(M.Error)) |name| {
-                    if (!reportable(name) or name == .Internal) continue;
+                    if (!failsWith(name) or name == .Internal) continue;
                     if (named(lists[0], name) or named(lists[1], name) or named(lists[2], name)) continue;
                     if (sim.tried(effect, name)) return false;
                     others = true;
@@ -2911,7 +2911,7 @@ pub fn Simulation(comptime M: type) type {
                 var errors: std.ArrayList(?M.Error) = .empty;
                 try errors.append(a, null);
                 for (std.enums.values(M.Error)) |name| {
-                    if (!reportable(name) and name != .Internal) continue;
+                    if (!failsWith(name) and name != .Internal) continue;
                     if (!sim.world.ends_with_data and carriesData(name)) continue;
                     try errors.append(a, name);
                 }
@@ -3318,10 +3318,11 @@ pub fn Simulation(comptime M: type) type {
                 }
             }
 
-            /// Does the simulator fail an effect with the error? Not with one
-            /// no effect ends with (`M.reportable`), and not with `Cancelled`,
-            /// which an effect ends with when the simulator cancels its call.
-            fn reportable(name: M.Error) bool {
+            /// Does the simulator fail an effect, or end a run, with the error?
+            /// Not with one no effect ends with (`M.reportable`), and not with
+            /// `Cancelled`, which an effect ends with when the simulator
+            /// cancels its call.
+            fn failsWith(name: M.Error) bool {
                 return name != .Cancelled and M.reportable(name);
             }
 
@@ -3332,14 +3333,14 @@ pub fn Simulation(comptime M: type) type {
                 for (routeLists(&sim.held.items[index].request.call)) |routes| {
                     for (routes) |route| {
                         const name: M.Error = @fromBackingInt(@intCast(route.@"error" orelse continue));
-                        if (!reportable(name)) continue;
+                        if (!failsWith(name)) continue;
                         if (std.mem.indexOfScalar(M.Error, names.items, name) != null) continue;
                         try names.append(a, name);
                     }
                 }
                 var others: std.ArrayList(M.Error) = .empty;
                 for (std.enums.values(M.Error)) |name| {
-                    if (!reportable(name) or name == .Internal) continue;
+                    if (!failsWith(name) or name == .Internal) continue;
                     if (std.mem.indexOfScalar(M.Error, names.items, name) != null) continue;
                     try others.append(a, name);
                 }
@@ -6512,7 +6513,7 @@ pub fn Simulation(comptime M: type) type {
                         return null;
                     },
                     .fail => |err| {
-                        if (!Simulator.reportable(err))
+                        if (!Simulator.failsWith(err))
                             return try a.print("no executor ends an effect with {t}", .{err});
                         if (!try sim.fail(index, err, sim.leftSeed()))
                             return try a.print("the world can't fail it with {t} now", .{err});
