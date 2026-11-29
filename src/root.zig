@@ -57,6 +57,8 @@ test {
     _ = typed;
     _ = runtime;
     _ = sim;
+    // Reached through a declaration of `sim` that its tests don't analyse.
+    _ = sim.sessions;
     _ = message_log;
     _ = host;
     _ = abi;
