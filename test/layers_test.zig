@@ -33,7 +33,8 @@ const Layer = enum {
     library,
     /// `uim-gen`, a program run at build time.
     tool,
-    /// What a test checks layers with; it prints what it finds.
+    /// What a test of a project checks its layers and its machine's stacks with; it prints what
+    /// it finds.
     testing,
 };
 
@@ -64,6 +65,7 @@ const files = [_]check.File{
     file("header.zig", .header),
     file("docs.zig", .header),
     file("layers.zig", .testing),
+    file("stacks_expect.zig", .testing),
     .ofModule("uim", "root.zig", .library, @embedFile("src/root.zig")),
     file("gen_main.zig", .tool),
 };
@@ -86,7 +88,7 @@ const rules: std.enums.EnumFieldStruct(Layer, check.Rules, null) = .{
         .io = .none,
     },
     .tool = .{ .imports = &.{}, .modules = &.{ "uim", "machine" }, .io = .any, .reads_process = true },
-    .testing = .{ .imports = &.{}, .io = .any },
+    .testing = .{ .imports = &.{.machine}, .io = .any },
 };
 
 test "each layer of the library keeps to its imports and its IO" {

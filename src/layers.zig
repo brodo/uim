@@ -68,8 +68,10 @@ const Token = std.zig.Token;
 /// How much IO the files of a layer may do.
 pub const Io = enum {
     /// None: no `std.Io` but its `Writer` and `Reader`, no threads, files,
-    /// network, processes, clock or randomness of the system, no `@cImport`
-    /// and no `extern` function or variable. The runtime and an app core.
+    /// network, processes, clock or randomness of the system, no `@cImport`,
+    /// no `extern` function or variable, and nothing that writes to the
+    /// standard error by itself, as `std.log` and `std.debug.print` do. The
+    /// runtime and an app core.
     none,
     /// Threads and timers on an `Io`, but no files, network or processes. A
     /// host and the C ABI around it.
@@ -79,14 +81,22 @@ pub const Io = enum {
 };
 
 /// What `Io.none` refuses, and what it allows inside it. The clock is `std.Io.Clock`, and
-/// `std.time` holds only units and the calendar of `std.time.epoch`.
+/// `std.time` holds only units and the calendar of `std.time.epoch`. What writes to the
+/// standard error by itself is refused: `std.log` but its types, and what of `std.debug` prints,
+/// dumps or locks the standard error; a panic and an assertion are not, which end the process.
 const pure_refused = [_][]const u8{
-    "std.Io",      "std.Thread",        "std.atomic",      "std.fs",
-    "std.process", "std.os",            "std.posix",       "std.c",
-    "std.net",     "std.crypto.random", "std.debug.print", "std.testing.io",
-    "std.http",
+    "std.Io",                         "std.Thread",                      "std.atomic",
+    "std.fs",                         "std.process",                     "std.os",
+    "std.posix",                      "std.c",                           "std.net",
+    "std.crypto.random",              "std.testing.io",                  "std.http",
+    "std.log",                        "std.debug.print",                 "std.debug.lockStderr",
+    "std.debug.unlockStderr",         "std.debug.dumpHex",               "std.debug.dumpHexFallible",
+    "std.debug.dumpStackTrace",       "std.debug.dumpCurrentStackTrace", "std.debug.dumpErrorReturnTrace",
+    "std.debug.dumpStackPointerAddr", "std.debug.defaultHandleSegfault",
 };
-const pure_allowed = [_][]const u8{ "std.Io.Writer", "std.Io.Reader", "std.fs.path" };
+const pure_allowed = [_][]const u8{
+    "std.Io.Writer", "std.Io.Reader", "std.fs.path", "std.log.Level", "std.log.ScopeLevel",
+};
 
 /// What `Io.threads` refuses, and what it allows inside it.
 const threads_refused = [_][]const u8{
@@ -980,6 +990,24 @@ test "a pure file that does IO, through a name or an alias, breaks its layer" {
         "a.zig:4: a.zig uses std.Io.Dir, which its layer pure may not",
         "a.zig:4: a.zig uses std.Io.Clock.now, which its layer pure may not",
         "a.zig:5: a.zig calls foreign code, which its layer pure may not",
+    });
+}
+
+test "a pure file that logs or writes to the standard error breaks its layer" {
+    try expectViolations(&.{
+        .of("a.zig", .pure,
+            \\const std = @import("std");
+            \\const log = std.log.scoped(.a);
+            \\fn f(level: std.log.Level) void { _ = level; std.log.err("x", .{}); log.info("y", .{}); }
+            \\fn g() void { std.debug.dumpCurrentStackTrace(.{}); _ = std.debug.lockStderr; std.debug.print("z", .{}); }
+            \\fn h() void { std.debug.assert(true); std.debug.panic("w", .{}); }
+        ),
+    }, &.{
+        "a.zig:2: a.zig uses std.log.scoped, which its layer pure may not",
+        "a.zig:3: a.zig uses std.log.err, which its layer pure may not",
+        "a.zig:4: a.zig uses std.debug.dumpCurrentStackTrace, which its layer pure may not",
+        "a.zig:4: a.zig uses std.debug.lockStderr, which its layer pure may not",
+        "a.zig:4: a.zig uses std.debug.print, which its layer pure may not",
     });
 }
 

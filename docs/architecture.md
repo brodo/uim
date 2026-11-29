@@ -101,7 +101,10 @@ The examples are taken from a notes app that syncs with a server, as in the form
 
 A test checks these layers from the source and from the types (§5).
 "No IO" refuses all of `std.Io` but its `Writer` and `Reader`, its clock with it, and allows
-`std.time`, whose units and calendar read no clock.
+`std.time`, whose units and calendar read no clock. It refuses what writes to the standard error
+by itself, `std.log` and what of `std.debug` prints, dumps or locks it, and allows a panic and an
+assertion. So the check a test makes of a machine's stacks, which logs the stack too deep, is in
+a file of the testing layer (`src/stacks_expect.zig`), beside the listing, which does no IO.
 The simulator runs the seeds of an exploration on threads of the `Io` it is handed, and does no
 other IO (§5.1), but in one file of a layer of its own: what names its sessions as the process
 ends (`src/sessions.zig`) handles the signal of an abort and writes to the standard error.
@@ -378,7 +381,7 @@ window (`Runtime(M).One`).
     reports
   - Uses: `uim.stacks.expectBounded(M)` in a test of the project, on its machine; it allocates
     nothing
-  - Zig: `src/stacks.zig`, `test/stacks_test.zig`
+  - Zig: `src/stacks.zig`, `src/stacks_expect.zig`, `test/stacks_test.zig`
 - Refusals
   - What: What Zig's compiler, the C ABI, the header, the host and the store of the forms refuse
     to compile: an unknown target, each kind of type without a C layout (named by its path from

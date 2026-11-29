@@ -1,10 +1,8 @@
 //! The stacks of views a window of a machine can hold, listed from its tables
 //! alone, and the check that none is deeper than the machine's `max_depth`
-//! (uim/docs/ui-machine-format.md, section 9). A test of a project calls it:
-//!
-//!     test "the stacks a window can hold are within max_depth" {
-//!         try uim.stacks.expectBounded(M);
-//!     }
+//! (uim/docs/ui-machine-format.md, section 9). A test of a project calls it
+//! through `uim.stacks.expectBounded(M)` (stacks_expect.zig), which logs what
+//! it finds; this file does no IO.
 //!
 //! `problem` says what is wrong, naming the stack that is too deep by its
 //! views, the bottom one first; `Listing` is the listing itself, with the
@@ -131,18 +129,6 @@ fn AtComptime(comptime M: type, comptime sizes: Sizes) type {
             break :found &kept;
         };
     };
-}
-
-/// Fails the test with what `problem` finds, which it logs as an error.
-pub fn expectBounded(comptime M: type) !void {
-    return expectBoundedWith(M, .{});
-}
-
-/// `expectBounded`, with a listing of `sizes`.
-pub fn expectBoundedWith(comptime M: type, comptime sizes: Sizes) !void {
-    const found = problemWith(M, sizes) orelse return;
-    std.log.err("{s}", .{found});
-    return error.StackTooDeep;
 }
 
 /// The listing of the stacks a window can hold, of a machine whose
