@@ -312,6 +312,8 @@ pub fn subject(c: *const Core, arena: Allocator, comptime op: M.Operation, call:
 - Required where an operation has `subject = true`.
 - What the call acts on, of the machine's `subject` type: the calls of one subject that write it
   run one at a time (ui-machine-format.md, section 5). Called once `call.request` is made.
+- The runtime copies what it returns into the call's arena, as it copies the call's payload and
+  params, so a subject may point into the model.
 
 **`step`**
 

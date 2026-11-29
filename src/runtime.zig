@@ -5292,10 +5292,13 @@ pub fn Runtime(comptime M: type) type {
             box.request.cancellable = def.cancellable;
             box.request.effect = null;
             box.request.step = 0;
-            box.request.subject = if (def.subject)
-                rt.app.vtable.subject(box.arena.allocator(), rt.app.ptr, call, request_of)
-            else
-                null;
+            // The subject is copied into the call's arena, as its payload and params are: the
+            // runtime compares it with those of the other calls for as long as the call runs, and
+            // what the hook returned may point into the model.
+            box.request.subject = if (def.subject) blk: {
+                const ba = box.arena.allocator();
+                break :blk typed.clone(ba, rt.app.vtable.subject(ba, rt.app.ptr, call, request_of));
+            } else null;
             makeKept(box);
             rt.next_id = call.id + 1;
         }

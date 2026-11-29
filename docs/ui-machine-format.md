@@ -926,7 +926,8 @@ writer's effect comes between two steps of one call. The writers of a subject be
 they were made, and a call without a subject waits for none. A concurrent writer that a newer
 call replaced takes no further step, but holds the turn of its subject until its effect in flight
 ends. The runtime compares subjects by their values, so a subject is made of values that can be
-compared.
+compared, and copied: the runtime copies a call's subject into the call's arena when the call is
+made, so what the app core names it by may change after.
 
 **A call that only reads its subject takes no turn.** A call of an operation with `reads = true`
 begins when it is made, beside the writers of its subject and the other readers, and no writer
