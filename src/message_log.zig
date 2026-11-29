@@ -436,7 +436,7 @@ pub fn MessageLog(comptime M: type) type {
                 };
                 errdefer r.deinit();
                 const line = r.nextLine() orelse return error.NoFirstLine;
-                const object = try objectOf(try r.parse(r.first.allocator(), line), &.{ "machine", "settings" });
+                const object = try objectOf(try parse(r.first.allocator(), line), &.{ "machine", "settings" });
                 r.machine = try hashOf(object, "machine");
                 if (r.machine != M.digest) return r;
                 const settings = object.get("settings") orelse return error.MissingField;
@@ -477,7 +477,7 @@ pub fn MessageLog(comptime M: type) type {
                 const text = r.nextLine() orelse return null;
                 _ = r.line.reset(.retain_capacity);
                 const a = r.line.allocator();
-                const object = try objectOf(try r.parse(a, text), &.{ "message", "check", "reopened" });
+                const object = try objectOf(try parse(a, text), &.{ "message", "check", "reopened" });
                 const check = try objectOf(object.get("check") orelse return error.MissingField, &.{
                     "event", "effects", "sources",
                 });
@@ -512,7 +512,7 @@ pub fn MessageLog(comptime M: type) type {
                 return r.text[r.at..end];
             }
 
-            fn parse(_: *Reader, a: Allocator, line: []const u8) ReadError!std.json.Value {
+            fn parse(a: Allocator, line: []const u8) ReadError!std.json.Value {
                 const options: std.json.ParseOptions = .{ .allocate = .alloc_always, .parse_numbers = false };
                 return std.json.parseFromSliceLeaky(std.json.Value, a, line, options);
             }
