@@ -100,31 +100,9 @@ pub fn writeDocumented(comptime M: type, prefix: []const u8, docs: ?*const Docs,
 
     // ---- the ids ----
 
-    const actions = comptime plain(compile.tagNames(M.Action));
-    const forms = comptime noted(S, compile.tagNames(M.Form), caseTypes(M.Fields), "fields");
-    const kinds = comptime noted(S, compile.tagNames(M.NotificationKind), caseTypes(M.Notification), "data");
-    const lists = comptime noted(S, compile.tagNames(M.List), caseTypes(M.Item), "items");
-    const kinds_of_windows = comptime noted(S, compile.tagNames(M.WindowKind), caseTypes(M.Window), "params");
-    try h.ids(
-        "window_kind",
-        "The kinds of windows: `kind` of $p_window, $P_WINDOW_<Kind>. A machine that names none has main.",
-        kinds_of_windows,
-    );
-    try h.ids("view", "The views: `view_id` of $p_open_view.", comptime viewNotes(d));
-    try h.ids("op", "The operations: `op` of $p_running.", comptime opNotes(M));
-    try h.ids("effect", "The effects: `effect_id` of $p_effect, and `effect` of $p_running.", comptime effectNotes(M));
-    try h.ids("error", "The errors: `error_id` of $p_error_info and $p_op_error.", comptime errorNotes(M));
-    try h.ids("action", "The actions: `action` of $p_send, and the `actions` of $p_shown.", actions);
-    try h.ids("form", "The forms: `form` of $p_edit, and `form_id` of $p_form.", forms);
-    try h.ids("notification", "The notification kinds: `kind` of $p_notify.", kinds);
-    try h.ids("list", "The lists: `list` of $p_slice and of $p_range.", lists);
-    try h.ids("task", "The tasks: `task` of $p_running and of $p_post_task.", comptime plain(compile.namesOf(d.tasks)));
-    try h.ids("source", "The sources: `source_id` of $p_run.", comptime sourceNotes(M));
-    try h.ids(
-        "reason",
-        "The reasons an action is withheld for, each of its condition: `reason_id` of $p_withheld.",
-        comptime plain(M.reason_names),
-    );
+    inline for (comptime std.enums.values(IdKind)) |kind| {
+        try h.ids(@tagName(kind), comptime kind.title(), comptime idsOfKind(S, M, kind));
+    }
 
     // ---- the texts ----
 
@@ -764,7 +742,9 @@ fn typedFunctions(comptime M: type, h: Header) Writer.Error!void {
 
     // The names of the ids.
     try h.fixed("/* The name of an id, for logging; NULL for one the machine doesn't have. */\n");
-    inline for (id_kinds) |kind| try h.nameFunction(kind, comptime namesOfKind(M, kind));
+    inline for (comptime std.enums.values(IdKind)) |kind| {
+        try h.nameFunction(@tagName(kind), comptime namesOfKind(M, kind));
+    }
     try h.fixed("/* The name of a reason a message is refused with, for logging; NULL for a value that is none. */\n");
     try h.rejectedReasonName();
 }
@@ -818,11 +798,58 @@ fn commentText(line: []const u8, w: *Writer) Writer.Error!void {
     }
 }
 
-/// The kinds of ids, as they are called in the header.
-const id_kinds = [_][]const u8{
-    "window_kind", "view", "op", "effect", "error", "action", "form", "notification", "list", "task", "source",
-    "reason",
+/// The kinds of ids, as they are called in the header, in its order.
+const IdKind = enum {
+    window_kind,
+    view,
+    op,
+    effect,
+    @"error",
+    action,
+    form,
+    notification,
+    list,
+    task,
+    source,
+    reason,
+
+    /// The comment over the id type of the kind, with `$p` for the prefix.
+    fn title(kind: IdKind) []const u8 {
+        return switch (kind) {
+            .window_kind => "The kinds of windows: `kind` of $p_window, $P_WINDOW_<Kind>. " ++
+                "A machine that names none has main.",
+            .view => "The views: `view_id` of $p_open_view.",
+            .op => "The operations: `op` of $p_running.",
+            .effect => "The effects: `effect_id` of $p_effect, and `effect` of $p_running.",
+            .@"error" => "The errors: `error_id` of $p_error_info and $p_op_error.",
+            .action => "The actions: `action` of $p_send, and the `actions` of $p_shown.",
+            .form => "The forms: `form` of $p_edit, and `form_id` of $p_form.",
+            .notification => "The notification kinds: `kind` of $p_notify.",
+            .list => "The lists: `list` of $p_slice and of $p_range.",
+            .task => "The tasks: `task` of $p_running and of $p_post_task.",
+            .source => "The sources: `source_id` of $p_run.",
+            .reason => "The reasons an action is withheld for, each of its condition: `reason_id` of $p_withheld.",
+        };
+    }
 };
+
+/// The ids of `kind` of the machine `M`, each with its note, in the order of `namesOfKind`.
+fn idsOfKind(comptime S: type, comptime M: type, comptime kind: IdKind) []const Id {
+    return switch (kind) {
+        .window_kind => noted(S, compile.tagNames(M.WindowKind), caseTypes(M.Window), "params"),
+        .view => viewNotes(M.definition),
+        .op => opNotes(M),
+        .effect => effectNotes(M),
+        .@"error" => errorNotes(M),
+        .action => plain(compile.tagNames(M.Action)),
+        .form => noted(S, compile.tagNames(M.Form), caseTypes(M.Fields), "fields"),
+        .notification => noted(S, compile.tagNames(M.NotificationKind), caseTypes(M.Notification), "data"),
+        .list => noted(S, compile.tagNames(M.List), caseTypes(M.Item), "items"),
+        .task => plain(compile.namesOf(M.definition.tasks)),
+        .source => sourceNotes(M),
+        .reason => plain(M.reason_names),
+    };
+}
 
 /// The constant of the id `name` of `kind`, without the prefix:
 /// `<KIND>_<name>`, and `WINDOW_<Kind>` for a kind of window.
@@ -831,21 +858,23 @@ fn constantOf(comptime kind: []const u8, comptime name: []const u8) []const u8 {
     return upper ++ "_" ++ ident(name);
 }
 
-fn namesOfKind(comptime M: type, comptime kind: []const u8) []const []const u8 {
+/// The names of the ids of `kind` of the machine `M`.
+fn namesOfKind(comptime M: type, comptime kind: IdKind) []const []const u8 {
     const d = M.definition;
-    if (std.mem.eql(u8, kind, "window_kind")) return compile.tagNames(M.WindowKind);
-    if (std.mem.eql(u8, kind, "view")) return compile.namesOf(d.views);
-    if (std.mem.eql(u8, kind, "op")) return compile.namesOf(d.operations);
-    if (std.mem.eql(u8, kind, "effect")) return compile.namesOf(d.effects);
-    if (std.mem.eql(u8, kind, "error")) return compile.tagNames(M.Error);
-    if (std.mem.eql(u8, kind, "action")) return compile.tagNames(M.Action);
-    if (std.mem.eql(u8, kind, "form")) return compile.tagNames(M.Form);
-    if (std.mem.eql(u8, kind, "notification")) return compile.tagNames(M.NotificationKind);
-    if (std.mem.eql(u8, kind, "list")) return compile.tagNames(M.List);
-    if (std.mem.eql(u8, kind, "task")) return compile.namesOf(d.tasks);
-    if (std.mem.eql(u8, kind, "source")) return compile.namesOf(d.sources);
-    if (std.mem.eql(u8, kind, "reason")) return M.reason_names;
-    unreachable;
+    return switch (kind) {
+        .window_kind => compile.tagNames(M.WindowKind),
+        .view => compile.namesOf(d.views),
+        .op => compile.namesOf(d.operations),
+        .effect => compile.namesOf(d.effects),
+        .@"error" => compile.tagNames(M.Error),
+        .action => compile.tagNames(M.Action),
+        .form => compile.tagNames(M.Form),
+        .notification => compile.tagNames(M.NotificationKind),
+        .list => compile.tagNames(M.List),
+        .task => compile.namesOf(d.tasks),
+        .source => compile.namesOf(d.sources),
+        .reason => M.reason_names,
+    };
 }
 
 /// The C type a `const void *` of `T` points to, with `$p` for the prefix,
@@ -1127,10 +1156,11 @@ fn checkNames(comptime M: type, comptime types: Types) void {
     var upper: Declared = .{};
     for (fixed_names) |name| lower.add(name, "the ABI");
     for (fixed_constants) |name| upper.add(name, "the ABI");
-    for (id_kinds) |kind| {
+    for (std.enums.values(IdKind)) |of| {
+        const kind = @tagName(of);
         lower.add(kind ++ "_id", "the ABI");
         lower.add(kind ++ "_name", "the ABI");
-        for (namesOfKind(M, kind)) |name| upper.add(constantOf(kind, name), "the " ++ kind ++ " " ++ name);
+        for (namesOfKind(M, of)) |name| upper.add(constantOf(kind, name), "the " ++ kind ++ " " ++ name);
     }
     for (compile.tagNames(M.WindowKind)) |kind| {
         if (pointer(S, @FieldType(M.Window, kind)) != null)
