@@ -71,6 +71,7 @@ pub const M = uim.Compiled(machine);
 const t = M.machine;
 const S = sim.Simulation(M);
 const Rt = S.Rt;
+const Made = @import("made.zig").Made;
 
 const doc: usize = @backingInt(M.WindowKind.Doc);
 
@@ -219,15 +220,6 @@ test "a fallback route is a point once per place, not once per operation" {
 
 /// The app core: each call asks for one effect, and fails with the error it ended with.
 const Core = struct {
-    gpa: Allocator,
-    runtime: *Rt,
-    world: S.World,
-
-    pub fn destroy(c: *Core) void {
-        c.runtime.destroy();
-        c.gpa.destroy(c);
-    }
-
     pub fn state(_: *const Core, _: Allocator, _: []const Rt.Running) M.State {
         return .{};
     }
@@ -248,11 +240,8 @@ const Core = struct {
         /// world never changes.
         pub const never = [_]S.Point{ .{ .stale = .Read }, .{ .stale = .Page }, .{ .stale = .Write }, .changed };
 
-        pub fn make(_: *const Make, a: Allocator) !*Core {
-            const c = try a.create(Core);
-            c.* = .{ .gpa = a, .runtime = undefined, .world = .of(c) };
-            c.runtime = Rt.create(a, .of(c));
-            return c;
+        pub fn make(_: *const Make, a: Allocator) !*Made(M, Core) {
+            return .create(a, .{});
         }
     };
 };

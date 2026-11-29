@@ -102,6 +102,7 @@ pub const conditions = struct {
 pub const M = uim.Compiled(machine);
 const S = uim.sim.Simulation(M);
 const Rt = S.Rt;
+const Made = @import("made.zig").Made;
 
 test "the app's error names the operations whose error can stay the app's" {
     const names = @typeInfo(M.FailedInTheApp).@"enum".field_names;
@@ -120,23 +121,10 @@ test "the app's error names the operations whose error can stay the app's" {
 /// `peek_fails` fails a peek before its first step. It words the app's error by what failed.
 const Core = struct {
     peek_fails: bool = false,
-    /// In an exploration, the runtime and the world its maker made it with.
-    gpa: Allocator = undefined,
-    runtime: *Rt = undefined,
-    world: S.World = undefined,
-
-    pub fn destroy(c: *Core) void {
-        c.runtime.destroy();
-        c.gpa.destroy(c);
-    }
 
     const Make = struct {
-        pub fn make(_: *const Make, a: Allocator) !*Core {
-            const c = try a.create(Core);
-            c.* = .{ .gpa = a };
-            c.world = .of(c);
-            c.runtime = Rt.create(a, .of(c));
-            return c;
+        pub fn make(_: *const Make, a: Allocator) !*Made(M, Core) {
+            return .create(a, .{});
         }
     };
 

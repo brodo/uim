@@ -6,7 +6,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const uim = @import("uim");
-const must = uim.must;
 const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
 const expectEqualStrings = std.testing.expectEqualStrings;
@@ -31,32 +30,12 @@ pub const machine: uim.Machine = .{
 pub const M = uim.Compiled(machine);
 const S = uim.sim.Simulation(M);
 const Rt = S.Rt;
-const One = @import("one_window.zig").OneWindow(M);
+const Made = @import("made.zig").Made;
 
 /// The app core, and the world of the simulator. With `breaks`, the world's load fails with an
 /// error of its own, which the simulator makes `Internal`.
 const Core = struct {
-    gpa: Allocator,
-    runtime: *Rt,
-    world: S.World,
     breaks: bool,
-
-    fn create(a: Allocator, breaks: bool) *Core {
-        const c = must(a.create(Core));
-        c.* = .{ .gpa = a, .runtime = undefined, .world = .of(c), .breaks = breaks };
-        c.runtime = Rt.create(a, .of(c));
-        return c;
-    }
-
-    /// The runtime, driven as the host drives its one window.
-    fn one(c: *Core) One {
-        return .of(c.runtime);
-    }
-
-    pub fn destroy(c: *Core) void {
-        c.runtime.destroy();
-        c.gpa.destroy(c);
-    }
 
     pub fn state(_: *const Core, _: Allocator, _: []const Rt.Running) State {
         return .{};
@@ -79,8 +58,8 @@ const Core = struct {
     const Make = struct {
         breaks: bool,
 
-        pub fn make(mk: *const Make, a: Allocator) !*Core {
-            return create(a, mk.breaks);
+        pub fn make(mk: *const Make, a: Allocator) !*Made(M, Core) {
+            return .create(a, .{ .breaks = mk.breaks });
         }
     };
 };
@@ -100,7 +79,7 @@ test "the probe is told the error a call ended with, which a quiet route doesn't
             @memcpy(h.cause[0..h.len], err.cause);
         }
     };
-    const c = Core.create(gpa, false);
+    const c = try Made(M, Core).create(gpa, .{ .breaks = false });
     defer c.destroy();
     var heard: Heard = .{};
     c.runtime.probe = .{ .ptr = &heard, .took = Heard.took };

@@ -39,25 +39,13 @@ pub const conditions = struct {
 pub const M = uim.Compiled(machine);
 const S = uim.sim.Simulation(M);
 const Rt = S.Rt;
+const Made = @import("made.zig").Made;
 
 /// The app core and its world: the note selected is pinned where no window is asked about.
 const Core = struct {
-    gpa: Allocator = undefined,
-    runtime: *Rt = undefined,
-    world: S.World = undefined,
-
-    pub fn destroy(c: *Core) void {
-        c.runtime.destroy();
-        c.gpa.destroy(c);
-    }
-
     const Make = struct {
-        pub fn make(_: *const Make, a: Allocator) !*Core {
-            const c = try a.create(Core);
-            c.* = .{ .gpa = a };
-            c.world = .of(c);
-            c.runtime = Rt.create(a, .of(c));
-            return c;
+        pub fn make(_: *const Make, a: Allocator) !*Made(M, Core) {
+            return .create(a, .{});
         }
     };
 

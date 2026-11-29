@@ -124,6 +124,7 @@ pub const conditions = struct {
 pub const M = uim.Compiled(machine);
 const S = uim.sim.Simulation(M);
 const Rt = S.Rt;
+const Made = @import("made.zig").Made;
 const One = @import("one_window.zig").OneWindow(M);
 
 fn names(comptime E: type) []const []const u8 {
@@ -164,15 +165,6 @@ const Core = struct {
     peek_fails: bool = false,
     /// What `onOpen` was handed for the conflicts dialog, by its cause, "" for none.
     opened_with: []const u8 = "-",
-    /// In an exploration, the runtime and the world its maker made it with.
-    gpa: Allocator = undefined,
-    runtime: *Rt = undefined,
-    world: S.World = undefined,
-
-    pub fn destroy(c: *Core) void {
-        c.runtime.destroy();
-        c.gpa.destroy(c);
-    }
 
     /// The data of a rejected upload and of a download that stopped, as an executor reports them.
     pub fn fail(_: *Core, _: Allocator, comptime err: M.DataError, _: *const Rt.Request) !?M.DataOf(err) {
@@ -187,12 +179,8 @@ const Core = struct {
         /// world never changes.
         pub const never = [_]S.Point{ .{ .stale = .Upload }, .{ .stale = .Download }, .changed };
 
-        pub fn make(_: *const Make, a: Allocator) !*Core {
-            const c = try a.create(Core);
-            c.* = .{ .gpa = a };
-            c.world = .of(c);
-            c.runtime = Rt.create(a, .of(c));
-            return c;
+        pub fn make(_: *const Make, a: Allocator) !*Made(M, Core) {
+            return .create(a, .{});
         }
     };
 

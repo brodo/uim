@@ -7,7 +7,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const uim = @import("uim");
-const must = uim.must;
 const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
 const gpa = std.testing.allocator;
@@ -38,33 +37,14 @@ pub const M = uim.Compiled(machine);
 const S = uim.sim.Simulation(M);
 const Rt = S.Rt;
 const One = @import("one_window.zig").OneWindow(M);
+const Made = @import("made.zig").Made;
 /// The call of the one effect the last message asked for.
 const started = @import("queries.zig").Of(M).started;
 
 /// The app core, and the world of the simulator. With `asks_after`, a save asks for a read after
 /// its save, which it may not.
 const Core = struct {
-    gpa: Allocator,
-    runtime: *Rt,
-    world: S.World,
     asks_after: bool = false,
-
-    fn create(a: Allocator, asks_after: bool) *Core {
-        const c = must(a.create(Core));
-        c.* = .{ .gpa = a, .runtime = undefined, .world = .of(c), .asks_after = asks_after };
-        c.runtime = Rt.create(a, .of(c));
-        return c;
-    }
-
-    /// The runtime, driven as the host drives its one window.
-    fn one(c: *Core) One {
-        return .of(c.runtime);
-    }
-
-    pub fn destroy(c: *Core) void {
-        c.runtime.destroy();
-        c.gpa.destroy(c);
-    }
 
     pub fn state(_: *const Core, _: Allocator, _: []const Rt.Running) State {
         return .{};
@@ -93,19 +73,20 @@ const Core = struct {
     const Make = struct {
         asks_after: bool = false,
 
-        pub fn make(m: *const Make, a: Allocator) !*Core {
-            return create(a, m.asks_after);
+        pub fn make(m: *const Make, a: Allocator) !*Made(M, Core) {
+            return .create(a, .{ .asks_after = m.asks_after });
         }
     };
-
-    fn done(c: *Core, r: *const Rt.Request, effect: M.Effect) One.Event {
-        const result: M.Result = switch (effect) {
-            .Read => .Read,
-            .Save => .Save,
-        };
-        return c.one().resolve(r.call.id, r.step, .{ .result = result });
-    }
 };
+
+/// Ends the effect `r` waits for, `effect`, with its result.
+fn done(c: *Made(M, Core), r: *const Rt.Request, effect: M.Effect) One.Event {
+    const result: M.Result = switch (effect) {
+        .Read => .Read,
+        .Save => .Save,
+    };
+    return c.one().resolve(r.call.id, r.step, .{ .result = result });
+}
 
 test "an effect and a source say whether it ends its call and how many runs it has" {
     try expect(M.machine.effects[@backingInt(M.Effect.Save)].ends_call);
@@ -122,24 +103,24 @@ test "an effect and a source say whether it ends its call and how many runs it h
 }
 
 test "a call that ends after its last effect ends as `step` says" {
-    const c = Core.create(gpa, false);
+    const c = try Made(M, Core).create(gpa, .{});
     defer c.destroy();
     _ = c.one().start();
     _ = c.one().send(.save, {}, null);
-    _ = c.done(try started(c.runtime), .Read);
-    const ev = c.done(try started(c.runtime), .Save);
+    _ = done(c, try started(c.runtime), .Read);
+    const ev = done(c, try started(c.runtime), .Save);
     try expect(ev == .shown);
     try expectEqual(null, ev.shown.@"error");
     try expectEqual(0, c.runtime.takeStarted().len);
 }
 
 test "an effect asked for after one that ends its call is not: the call fails with Internal" {
-    const c = Core.create(gpa, true);
+    const c = try Made(M, Core).create(gpa, .{ .asks_after = true });
     defer c.destroy();
     _ = c.one().start();
     _ = c.one().send(.save, {}, null);
-    _ = c.done(try started(c.runtime), .Read);
-    const ev = c.done(try started(c.runtime), .Save);
+    _ = done(c, try started(c.runtime), .Read);
+    const ev = done(c, try started(c.runtime), .Save);
     try expect(ev == .shown);
     try expectEqual(.Internal, ev.shown.@"error".?.name);
     try expectEqual(0, c.runtime.takeStarted().len);

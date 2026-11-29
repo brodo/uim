@@ -9,15 +9,12 @@ const types = @import("many_reasons_machine.zig");
 const M = types.M;
 const S = uim.sim.Simulation(M);
 const Rt = S.Rt;
+const Made = @import("made.zig").Made;
 const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
 
 /// The app core and the world, whose condition always holds.
 const Core = struct {
-    gpa: Allocator,
-    runtime: *Rt,
-    world: S.World,
-
     pub fn state(_: *const Core, _: Allocator, _: []const Rt.Running) types.State {
         return .{};
     }
@@ -33,11 +30,6 @@ const Core = struct {
         return "withheld";
     }
 
-    pub fn destroy(c: *Core) void {
-        c.runtime.destroy();
-        c.gpa.destroy(c);
-    }
-
     /// A maker that names each of the 120 reasons in the main view as a point no round can reach.
     const Make = struct {
         pub const never = blk: {
@@ -48,11 +40,8 @@ const Core = struct {
             break :blk out;
         };
 
-        pub fn make(_: *const Make, a: Allocator) !*Core {
-            const c = try a.create(Core);
-            c.* = .{ .gpa = a, .runtime = undefined, .world = .of(c) };
-            c.runtime = Rt.create(a, .of(c));
-            return c;
+        pub fn make(_: *const Make, a: Allocator) !*Made(M, Core) {
+            return .create(a, .{});
         }
     };
 };
