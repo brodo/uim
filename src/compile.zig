@@ -1041,10 +1041,10 @@ pub fn Compiled(comptime d: def.Machine) type {
         pub fn actionConstants(owner: Owner, action: usize) Context {
             @setEvalBranchQuota(quota);
             switch (owner) {
-                .view => |v| inline for (d.views, 0..) |dv, vi| if (@backingInt(v) == vi) {
-                    inline for (dv.actions, 0..) |a, ai| if (a.params) |c| {
-                        if (ai == action) return comptime constantsOf(c);
-                    };
+                .view => |v| switch (v) {
+                    inline else => |view| inline for (d.views[@backingInt(view)].actions, 0..) |a, ai| {
+                        if (a.params) |c| if (ai == action) return comptime constantsOf(c);
+                    },
                 },
                 .global => inline for (d.global, 0..) |a, ai| if (a.params) |c| {
                     if (ai == action) return comptime constantsOf(c);
@@ -1063,13 +1063,16 @@ pub fn Compiled(comptime d: def.Machine) type {
             if (d.routes.len == 0) {
                 return .{};
             } else {
-                inline for (d.routes, 0..) |r, ri| if (@backingInt(route) == ri) {
-                    if (case) |taken| {
-                        inline for (r.cases, 0..) |c, ci| if (c.params) |p| {
-                            if (ci == taken) return comptime constantsOf(p);
-                        };
-                    } else if (r.otherwise_params) |p| return comptime constantsOf(p);
-                };
+                switch (route) {
+                    inline else => |at| {
+                        const r = comptime d.routes[@backingInt(at)];
+                        if (case) |taken| {
+                            inline for (r.cases, 0..) |c, ci| if (c.params) |p| {
+                                if (ci == taken) return comptime constantsOf(p);
+                            };
+                        } else if (r.otherwise_params) |p| return comptime constantsOf(p);
+                    },
+                }
                 return .{};
             }
         }
@@ -1293,18 +1296,20 @@ pub fn Compiled(comptime d: def.Machine) type {
             pub fn verdict(owner: Owner, action: usize, cx: anytype) Verdict {
                 @setEvalBranchQuota(quota);
                 switch (owner) {
-                    .view => |v| inline for (d.views, 0..) |dv, vi| if (@backingInt(v) == vi) {
-                        inline for (dv.actions, 0..) |a, ai| if (a.when) |name| {
-                            const view: View = @fromBackingInt(vi);
-                            if (ai == action) return holds(name, .own, view, actionNamed(a.name), .{
-                                .state = cx.state,
-                                .params = paramsOf(@tagName(dv.name), cx.params),
-                                .@"error" = cx.@"error",
-                                .answers = cx.answers,
-                                .window = cx.window,
-                                .given = givenOf(cx),
-                            });
-                        };
+                    .view => |v| switch (v) {
+                        inline else => |view| {
+                            const dv = comptime d.views[@backingInt(view)];
+                            inline for (dv.actions, 0..) |a, ai| if (a.when) |name| {
+                                if (ai == action) return holds(name, .own, view, actionNamed(a.name), .{
+                                    .state = cx.state,
+                                    .params = paramsOf(@tagName(dv.name), cx.params),
+                                    .@"error" = cx.@"error",
+                                    .answers = cx.answers,
+                                    .window = cx.window,
+                                    .given = givenOf(cx),
+                                });
+                            };
+                        },
                     },
                     .global => inline for (d.global, 0..) |a, ai| if (a.when) |name| {
                         if (ai == action) switch (cx.view.?) {
@@ -1363,17 +1368,19 @@ pub fn Compiled(comptime d: def.Machine) type {
             /// names its reasons holds where it gives `.yes`.
             pub fn requires(view: View, cx: anytype) bool {
                 @setEvalBranchQuota(quota);
-                inline for (d.views, 0..) |dv, vi| if (dv.requires) |r| {
-                    const at: View = @fromBackingInt(vi);
-                    if (@backingInt(view) == vi) return holds(r.holds, .requires, at, null, .{
-                        .state = cx.state,
-                        .params = paramsOf(@tagName(dv.name), cx.params),
-                        .@"error" = cx.@"error",
-                        .answers = cx.answers,
-                        .window = cx.window,
-                    }) == .yes;
-                };
-                return true;
+                switch (view) {
+                    inline else => |at| {
+                        const dv = comptime d.views[@backingInt(at)];
+                        const r = dv.requires orelse return true;
+                        return holds(r.holds, .requires, at, null, .{
+                            .state = cx.state,
+                            .params = paramsOf(@tagName(dv.name), cx.params),
+                            .@"error" = cx.@"error",
+                            .answers = cx.answers,
+                            .window = cx.window,
+                        }) == .yes;
+                    },
+                }
             }
 
             /// The `when` of the case at `case` in `route`.
@@ -1382,11 +1389,11 @@ pub fn Compiled(comptime d: def.Machine) type {
                 if (d.routes.len == 0) {
                     return true;
                 } else {
-                    inline for (d.routes, 0..) |r, ri| if (@backingInt(route) == ri) {
-                        inline for (r.cases, 0..) |c, ci| {
+                    switch (route) {
+                        inline else => |at| inline for (d.routes[@backingInt(at)].cases, 0..) |c, ci| {
                             if (ci == case) return holds(c.when, .route, null, null, cx) == .yes;
-                        }
-                    };
+                        },
+                    }
                     return true;
                 }
             }
@@ -1397,10 +1404,13 @@ pub fn Compiled(comptime d: def.Machine) type {
                 if (d.tasks.len == 0) {
                     return true;
                 } else {
-                    inline for (d.tasks, 0..) |t, ti| if (t.when) |name| {
-                        if (@backingInt(task) == ti) return holds(name, .task, null, null, cx) == .yes;
-                    };
-                    return true;
+                    switch (task) {
+                        inline else => |at| {
+                            const t = comptime d.tasks[@backingInt(at)];
+                            const name = t.when orelse return true;
+                            return holds(name, .task, null, null, cx) == .yes;
+                        },
+                    }
                 }
             }
 
@@ -1410,10 +1420,13 @@ pub fn Compiled(comptime d: def.Machine) type {
                 if (d.sources.len == 0) {
                     return true;
                 } else {
-                    inline for (d.sources, 0..) |s, si| if (s.when) |name| {
-                        if (@backingInt(source) == si) return holds(name, .source, null, null, cx) == .yes;
-                    };
-                    return true;
+                    switch (source) {
+                        inline else => |at| {
+                            const s = comptime d.sources[@backingInt(at)];
+                            const name = s.when orelse return true;
+                            return holds(name, .source, null, null, cx) == .yes;
+                        },
+                    }
                 }
             }
 
