@@ -3503,20 +3503,25 @@ pub fn Simulation(comptime M: type) type {
                 const outer = sim.prng;
                 sim.prng = .init(seed);
                 defer sim.prng = outer;
-                const data: M.Progress = switch (held.waitsFor().?) {
-                    inline else => |effect| blk: {
-                        const T = M.ProgressOf(effect);
-                        const made = sim.value(T, .{ .progress = effect }, "", w, 0) catch |e| switch (e) {
-                            error.NoValue => return false,
-                            else => |other| return other,
-                        };
-                        break :blk @unionInit(M.Progress, @tagName(effect), made);
-                    },
-                };
+                const data = try sim.progressData(held.waitsFor().?, w) orelse return false;
                 const what = try a.print("progress #{d}", .{call.id});
                 // The shell reports the progress of its effect.
                 const input: Rt.Input = .{ .progress = .{ .id = call.id, .step = held.step, .data = data } };
                 return sim.session.?.queue(input, .{ .expect = .any, .what = what });
+            }
+
+            /// The data of a report of progress of `effect`, made from the generator for the
+            /// window `w`, the call's: null where the project has no value for it.
+            fn progressData(sim: *Simulator, effect: M.Effect, w: ?*const OpenWindow) Err!?M.Progress {
+                switch (effect) {
+                    inline else => |e| {
+                        const made = sim.value(M.ProgressOf(e), .{ .progress = e }, "", w, 0) catch |err| switch (err) {
+                            error.NoValue => return null,
+                            else => |other| return other,
+                        };
+                        return @unionInit(M.Progress, @tagName(e), made);
+                    },
+                }
             }
 
             /// Reports for a step its call has left, the passed step at `index` in `passed`, which
@@ -3532,16 +3537,10 @@ pub fn Simulation(comptime M: type) type {
                 const outer = sim.prng;
                 sim.prng = .init(seed);
                 defer sim.prng = outer;
-                const data: ?M.Progress = if (late != .progress) null else switch (p.effect) {
-                    inline else => |effect| blk: {
-                        const T = M.ProgressOf(effect);
-                        const made = sim.value(T, .{ .progress = effect }, "", w, 0) catch |e| switch (e) {
-                            error.NoValue => return false,
-                            else => |other| return other,
-                        };
-                        break :blk @unionInit(M.Progress, @tagName(effect), made);
-                    },
-                };
+                const data: ?M.Progress = if (late != .progress)
+                    null
+                else
+                    try sim.progressData(p.effect, w) orelse return false;
                 const failure: Outcome = .{ .failure = .{ .name = .Internal, .cause = "simulated late" } };
                 const what = try a.print("late {t} of {t} {t} #{d} step {d}", .{ late, p.op, p.effect, p.id, p.step });
                 // The shell reports it, and the host hands the shell no event of a report refused
