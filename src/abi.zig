@@ -1034,10 +1034,11 @@ pub fn Abi(comptime Project: type) type {
         fn failureWithout(a: Allocator, error_id: u32, cause: ?[*:0]const u8) Allocator.Error!Rt.Outcome {
             if (error_id >= count(M.Error)) return internal("failed with an unknown error id");
             const name: M.Error = @fromBackingInt(@intCast(error_id));
-            inline for (@typeInfo(M.Failure).@"union".field_names) |with_data| {
-                if (std.mem.eql(u8, with_data, @tagName(name)))
-                    return internal("failed with " ++ with_data ++ ", which carries data: resolve it with an outcome");
-            }
+            if (M.dataError(name)) |with_data| switch (with_data) {
+                inline else => |e| return internal(
+                    "failed with " ++ @tagName(e) ++ ", which carries data: resolve it with an outcome",
+                ),
+            };
             var why: []const u8 = "";
             const text_of = if (cause) |c| cabi.readText(a, "the cause of the error", c, &why) catch |e| switch (e) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -1072,13 +1073,8 @@ pub fn Abi(comptime Project: type) type {
             if (e.error_id >= count(M.Error)) return cabi.invalid("resolved with an unknown error id", why);
             const name: M.Error = @fromBackingInt(@intCast(e.error_id));
             const cause = if (e.cause) |cause| try cabi.readText(a, "the cause of the error", cause, why) else "";
-            inline for (@typeInfo(M.Failure).@"union".field_names, 0..) |with_data, i| {
-                if (std.mem.eql(u8, with_data, @tagName(name))) {
-                    const tag: std.meta.Tag(M.Failure) = @fromBackingInt(i);
-                    return .{ .name = name, .cause = cause, .data = try cabi.readCase(M.Failure, a, tag, e.data, why) };
-                }
-            }
-            return .{ .name = name, .cause = cause };
+            const tag = M.dataError(name) orelse return .{ .name = name, .cause = cause };
+            return .{ .name = name, .cause = cause, .data = try cabi.readCase(M.Failure, a, tag, e.data, why) };
         }
 
         pub fn cancel(core: *Core, request_id: u64) callconv(.c) u64 {

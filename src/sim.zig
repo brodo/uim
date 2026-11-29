@@ -1649,10 +1649,19 @@ pub fn Simulation(comptime M: type) type {
         pub const executor_data_errors: []const M.DataError = blk: {
             var out: []const M.DataError = &.{};
             for (std.enums.values(M.DataError)) |err| {
-                if (M.reportable(@field(M.Error, @tagName(err)))) out = out ++ .{err};
+                if (isExecutorDataError(err)) out = out ++ .{err};
             }
             break :blk out;
         };
+
+        fn isExecutorDataError(err: M.DataError) bool {
+            return M.reportable(@field(M.Error, @tagName(err)));
+        }
+
+        /// The error of `executor_data_errors` that `name` is, null for none.
+        fn executorDataError(name: M.Error) ?M.DataError {
+            return if (M.reportable(name)) M.dataError(name) else null;
+        }
 
         /// What the simulator needs to know about a project: its executor,
         /// the values a user could pick, the seed of what it does at random,
@@ -1850,14 +1859,16 @@ pub fn Simulation(comptime M: type) type {
                         error_name: M.Error,
                     ) anyerror!?OpError {
                         // The simulator fails an effect only with an error an executor fails with.
-                        inline for (executor_data_errors) |err| {
-                            if (std.mem.eql(u8, @tagName(err), @tagName(error_name))) {
+                        const plain: OpError = .{ .name = error_name, .cause = "simulated" };
+                        if (comptime executor_data_errors.len == 0) return plain;
+                        switch (executorDataError(error_name) orelse return plain) {
+                            inline else => |err| {
+                                if (comptime !isExecutorDataError(err)) unreachable;
                                 const made: ?M.DataOf(err) = try self(p).fail(a, err, request);
                                 const data = @unionInit(M.Failure, @tagName(err), made orelse return null);
                                 return .{ .name = error_name, .cause = "simulated", .data = data };
-                            }
+                            },
                         }
-                        return .{ .name = error_name, .cause = "simulated" };
                     }
                     fn check(
                         p: *anyopaque,
@@ -1894,17 +1905,19 @@ pub fn Simulation(comptime M: type) type {
                     fn ended(a: Allocator, p: *anyopaque, run: Rt.Run, error_name: M.Error) anyerror!?OpError {
                         if (comptime !has_sources) unreachable;
                         // The simulator ends a run only with an error an executor fails with.
-                        inline for (executor_data_errors) |err| {
-                            if (std.mem.eql(u8, @tagName(err), @tagName(error_name))) {
+                        const plain: OpError = .{ .name = error_name, .cause = "simulated" };
+                        if (comptime executor_data_errors.len == 0) return plain;
+                        switch (executorDataError(error_name) orelse return plain) {
+                            inline else => |err| {
+                                if (comptime !isExecutorDataError(err)) unreachable;
                                 if (comptime !@hasDecl(T, "ended")) return null;
                                 const made: ?M.DataOf(err) = switch (run.request) {
                                     inline else => |request, source| try self(p).ended(a, source, request, err),
                                 };
                                 const data = @unionInit(M.Failure, @tagName(err), made orelse return null);
                                 return .{ .name = error_name, .cause = "simulated", .data = data };
-                            }
+                            },
                         }
-                        return .{ .name = error_name, .cause = "simulated" };
                     }
                     const vtable: VTable = .{
                         .execute = execute,
@@ -2938,7 +2951,7 @@ pub fn Simulation(comptime M: type) type {
                 try errors.append(a, null);
                 for (std.enums.values(M.Error)) |name| {
                     if (!failsWith(name) and name != .Internal) continue;
-                    if (!sim.world.ends_with_data and carriesData(name)) continue;
+                    if (!sim.world.ends_with_data and executorDataError(name) != null) continue;
                     try errors.append(a, name);
                 }
                 if (sim.exploring()) {
@@ -2949,12 +2962,6 @@ pub fn Simulation(comptime M: type) type {
                     if (untried.items.len != 0) return sim.end(on, sim.choose(?M.Error, untried.items));
                 }
                 return sim.end(on, sim.choose(?M.Error, errors.items));
-            }
-
-            /// Does the error `name` carry data, of an error an executor fails with?
-            fn carriesData(name: M.Error) bool {
-                for (executor_data_errors) |err| if (std.mem.eql(u8, @tagName(err), @tagName(name))) return true;
-                return false;
             }
 
             /// In an exploration, did a run of `source` end by itself with `err`, or none?

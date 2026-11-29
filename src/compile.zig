@@ -239,6 +239,16 @@ pub fn Compiled(comptime d: def.Machine) type {
         pub fn DataOf(comptime err: DataError) type {
             return @FieldType(Failure, @tagName(err));
         }
+        /// The error of `error_data` that `err` is, null for one that carries no data.
+        pub fn dataError(err: Error) ?DataError {
+            if (comptime d.error_data.len == 0) return null;
+            return data_errors[@backingInt(err)];
+        }
+        const data_errors: [m.count(Error)]?DataError = blk: {
+            var out: [m.count(Error)]?DataError = @splat(null);
+            for (std.enums.values(DataError)) |e| out[@backingInt(@field(Error, @tagName(e)))] = e;
+            break :blk out;
+        };
 
         /// A failed operation or effect. `name` selects the error route,
         /// e.g. `Sync.Conflict`. An error whose name the machine declares
