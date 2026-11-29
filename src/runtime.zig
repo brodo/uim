@@ -2252,9 +2252,12 @@ pub fn Runtime(comptime M: type) type {
         }
 
         /// The open view at `index` of the window `id`, counted from the
-        /// bottom of its stack.
+        /// bottom of its stack: one below its `depth`.
         pub fn frameAt(rt: *const Self, window: u64, index: usize) Frame {
-            return rt.openWindow(window).?.stack.held[index].frame;
+            const w = rt.openWindow(window).?;
+            // Past the stack's length its array holds no view.
+            assert(index < w.stack.len);
+            return w.stack.held[index].frame;
         }
 
         /// The app's error an event carries, with the operation whose call failed and its data:
