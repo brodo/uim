@@ -3370,21 +3370,7 @@ pub fn Simulation(comptime M: type) type {
                     inline else => |case| try show(a, case),
                 };
                 const what = try a.print("send {t} {s}{s}", .{ action, text, try whereTo(a, w) });
-                const where = try placeOf(a, w);
-                // An action of the app's is checked against no revision.
-                const id: ?u64 = if (w) |open| open.id else null;
-                const revision: ?u64 = if (w) |open| open.revision else null;
-                const input: Rt.Input = .{ .send = .{
-                    .window = id,
-                    .action = action,
-                    .payload = payload,
-                    .revision = revision,
-                } };
-                return sim.session.?.queue(input, .{
-                    .expect = .taken,
-                    .says = try a.print("{t} was available in {s} but rejected", .{ action, where }),
-                    .what = what,
-                });
+                return sim.session.?.queueSend(w, action, payload, what);
             }
 
             /// Edits the form of an open view of the window `at`, whose close doesn't wait.
@@ -6732,19 +6718,8 @@ pub fn Simulation(comptime M: type) type {
                     error.NoValue => return,
                     else => |other| return other,
                 };
-                _ = try s.queue(.{ .send = .{
-                    .window = w.id,
-                    .action = cancel.action,
-                    .payload = payload,
-                    .revision = w.revision,
-                } }, .{
-                    .expect = .taken,
-                    .says = try a.print("{t} was available in {s} but rejected", .{
-                        cancel.action,
-                        try Simulator.placeOf(a, w),
-                    }),
-                    .what = try a.print("send {t}, dismissing the question", .{cancel.action}),
-                });
+                const what = try a.print("send {t}, dismissing the question", .{cancel.action});
+                _ = try s.queueSend(w, cancel.action, payload, what);
             }
 
             /// The action that quits (`M.quit_action`), where the last shown event offers it: in a
@@ -6768,7 +6743,22 @@ pub fn Simulation(comptime M: type) type {
                 };
                 s.quit_sent = true;
                 const at = s.own.items.len;
-                _ = try s.queue(.{ .send = .{
+                _ = try s.queueSend(w, action, payload, try a.print("send {t}, the session's last", .{action}));
+                if (s.own.items.len > at) s.own.items[at].quits = true;
+            }
+
+            /// Queues `action` with `payload` for the window `w`, at its revision, or for the app
+            /// for null, which the runtime must take where it is offered: `what` says what was sent.
+            fn queueSend(
+                s: *Session,
+                w: ?*const OpenWindow,
+                action: M.Action,
+                payload: M.Payload,
+                what: []const u8,
+            ) Err!bool {
+                const a = s.sim.scratch.allocator();
+                // An action of the app's is checked against no revision.
+                return s.queue(.{ .send = .{
                     .window = if (w) |open| open.id else null,
                     .action = action,
                     .payload = payload,
@@ -6779,9 +6769,8 @@ pub fn Simulation(comptime M: type) type {
                         action,
                         try Simulator.placeOf(a, w),
                     }),
-                    .what = try a.print("send {t}, the session's last", .{action}),
+                    .what = what,
                 });
-                if (s.own.items.len > at) s.own.items[at].quits = true;
             }
 
             /// The runtime's recorder: each message it receives goes into the history, under the
