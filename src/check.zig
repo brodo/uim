@@ -158,11 +158,21 @@ pub fn reopenWithKinds(comptime t: *const m.Tables) []const ?m.Index {
     var actions: []const m.Action = t.global;
     for (t.app) |info| actions = actions ++ .{info.def.*};
     for (t.views) |v| actions = actions ++ v.actions;
-    for (actions) |a| if (a.then) |then| if (a.do == .operation and then == .reopen_with) {
-        if (out[a.do.operation] == null) out[a.do.operation] = then.reopen_with;
+    for (actions) |a| if (a.then) |then| if (operationOf(a.do)) |oi| if (then == .reopen_with) {
+        if (out[oi] == null) out[oi] = then.reopen_with;
     };
     const done = out;
     return &done;
+}
+
+/// The operation `target` runs, itself or after the `.replace` that closes the top view: the one
+/// whose `then` the `then` of an action whose `do` is `target` replaces. Null for another target.
+fn operationOf(comptime target: m.Target) ?m.Index {
+    return switch (target) {
+        .operation => |oi| oi,
+        .replace => |inner| operationOf(inner.*),
+        else => null,
+    };
 }
 
 /// What keeps `uim.host.every` from running the source `name` of the
@@ -1335,10 +1345,7 @@ fn Checker(comptime compiled: Types) type {
             for (m.targetsOf(t)) |x| {
                 const op: ?m.Index = switch (x.place) {
                     .then => |oi| oi,
-                    .action => |a| if (a.then) switch (actionAt(t, a).do) {
-                        .operation => |oi| oi,
-                        else => null,
-                    } else {
+                    .action => |a| if (a.then) operationOf(actionAt(t, a).do) else {
                         others = others ++ .{x};
                         continue;
                     },
@@ -1499,7 +1506,8 @@ fn Checker(comptime compiled: Types) type {
 
         fn detachedThen(comptime c: Self, comptime at: []const u8, comptime a: m.Action) ?[]const u8 {
             const then = a.then orelse return null;
-            if (a.do != .operation or c.t.operations[a.do.operation].mode != .detached) return null;
+            const oi = operationOf(a.do) orelse return null;
+            if (c.t.operations[oi].mode != .detached) return null;
             if (startsExclusive(c.t, then, null)) return say(at, exclusive, .{});
             return null;
         }

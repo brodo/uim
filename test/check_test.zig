@@ -1452,6 +1452,45 @@ test "a machine that names no windows closes none, and an openAt opens a kind wh
     );
 }
 
+const MaybeDoc = struct { doc: ?[]const u8 = null };
+
+/// A machine of one kind of window, `Doc`, whose dialog `Pick` takes its own place with
+/// `Op.Go` (`.replace`), its action's `then` `then`, among the operations `operations`.
+fn replacing(comptime then: uim.def.Target, comptime operations: []const Operation) Machine {
+    return .{
+        .start = .open(.Doc),
+        .state = State,
+        .windows = &.{.{ .name = .Doc, .params = MaybeDoc, .start = .to(.Home) }},
+        .views = &.{
+            .{ .name = .Home, .kind = .main, .actions = &.{.{ .name = .pick, .do = .to(.Pick) }} },
+            .{ .name = .Pick, .kind = .dialog, .actions = &.{
+                close,
+                .{ .name = .go, .do = .replace(.@"Op.Go"), .then = then },
+            } },
+        },
+        .operations = operations,
+    };
+}
+
+test "an action's then replaces that of the operation its .replace runs, and is checked as one" {
+    const blocking: Operation = .{ .name = .@"Op.Go", .then = .stay };
+    const fine = comptime replacing(.reopenWith(.Doc), &.{blocking});
+    try expectFine(fine);
+    try std.testing.expectEqual(.Doc, comptime uim.Compiled(fine).reopenKindOf(.@"Op.Go"));
+    try expectProblem(
+        replacing(.reopenWith(.Doc), &.{.{ .name = .@"Op.Go", .then = .stay, .mode = .concurrent }}),
+        "views.Pick.actions.go: a .reopenWith follows a blocking operation alone: a concurrent one follows its " ++
+            "then when its call is made, before the call found anything",
+    );
+    try expectProblem(
+        replacing(.to(.@"Op.Save"), &.{
+            .{ .name = .@"Op.Go", .then = .stay, .mode = .detached },
+            .{ .name = .@"Op.Save", .then = .stay },
+        }),
+        "views.Pick.actions.go: the \"then\" of a detached operation can't start a blocking or detached one",
+    );
+}
+
 /// A machine whose operation `op` asks with the dialog `ask`, with the views `more` and the
 /// effects `effects`.
 fn askingMachine(

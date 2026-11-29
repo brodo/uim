@@ -412,8 +412,8 @@ the params of its view (section 8).
   params (section 6). An action of a view, a global one and an app's may have one; the type is
   that of the action where a view takes it, `M.GivenOf(view, action)`, `void` for nothing, and
   `M.GivenOf(null, action)` for an app's action
-- `then`: Only allowed when `do` is an operation. Replaces that operation's `then` for this
-  action, e.g. a link in Settings that opens a browser but keeps Settings open
+- `then`: Only allowed when `do` is an operation, or a `.replace` of one. Replaces that
+  operation's `then` for this action, e.g. a link in Settings that opens a browser but keeps Settings open
 
 **Availability** depends only on the action's definition and the current state. An action is
 available if four things hold:
@@ -1770,7 +1770,7 @@ such as `views.Home.actions.open: reaches Item without its required params: id`:
   else`). Its question counts over every stack a window can hold (`uim.stacks`).
 - A turn is named twice in `turns`, or an effect takes a turn `turns` doesn't name, such as
   `effects.Save.turn: the machine names no turn Library in \`turns\``.
-- `then` is used on an action whose `do` isn't an operation.
+- `then` is used on an action whose `do` isn't an operation or a `.replace` of one.
 - A view other than a main view has no actions.
 - `error_data` declares an error the runtime raises itself (section 5.3).
 - `core_errors` names an error the runtime raises itself, one twice, or one of `other_errors`

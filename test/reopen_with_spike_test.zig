@@ -3,7 +3,8 @@
 //! what the call found. With params of its own, the window keeps its id and begins again at its
 //! kind's `start`; with params a window elsewhere has, that window comes to the front and this
 //! one stays as it is, as at a `.reopen`. A call done at its first step reopens the same way, and
-//! so does one whose action's `then` is the `.reopenWith`. A call whose window closes follows no
+//! so does one whose action's `then` is the `.reopenWith`, one a dialog takes its place with by
+//! `.replace` among them. A call whose window closes follows no
 //! target, so nothing reopens. A log of each replays to the same events on a core whose
 //! `reopens` answers otherwise: the line of the message that ended the call holds the params.
 //! In no window, a `.reopenWith` doesn't compile, as a `.reopen` there doesn't
@@ -41,12 +42,21 @@ pub const machine: uim.Machine = .{
             .{ .name = .stay, .do = .to(.@"Op.Now"), .payload = Pick },
             .{ .name = .details, .do = .to(.Details) },
         } },
-        .{ .name = .Details, .kind = .dialog, .actions = &.{.{ .name = .done, .do = .back }} },
+        .{
+            .name = .Details,
+            .kind = .dialog,
+            .actions = &.{
+                .{ .name = .done, .do = .back },
+                // The dialog takes its place with the call, which reopens the window by the action's `then`.
+                .{ .name = .later, .do = .replace(.@"Op.Later"), .payload = Pick, .then = .reopenWith(.Doc) },
+            },
+        },
     },
     .operations = &.{
         .{ .name = .@"Op.Make", .then = .reopenWith(.Doc), .request = Pick, .keeps = Made, .effects = &.{.Make} },
-        // Done at its first step: its own `then` stays, an action's is a `.reopenWith`.
+        // Done at their first step: their own `then` stays, an action's is a `.reopenWith`.
         .{ .name = .@"Op.Now", .then = .stay, .request = Pick },
+        .{ .name = .@"Op.Later", .then = .stay, .request = Pick },
     },
     .effects = &.{.{ .name = .Make, .request = Pick, .result = Doc }},
     .errors = &.{.{ .name = .any, .do = .stay }},
@@ -74,7 +84,7 @@ const Core = struct {
     }
 
     pub fn step(_: *Core, _: Allocator, comptime op: M.Operation, call: Rt.StepCall(op), last: ?M.Last(op)) M.Next(op) {
-        if (comptime op == .@"Op.Now") return .done;
+        if (comptime op != .@"Op.Make") return .done;
         const l = last orelse return .{ .Make = call.request };
         switch (l.Make) {
             .result => |doc| if (!call.stopping) {
@@ -90,7 +100,7 @@ const Core = struct {
         if (c.lies) return .{ .doc = .a };
         return switch (op) {
             .@"Op.Make" => .{ .doc = call.kept.?.made },
-            .@"Op.Now" => .{ .doc = call.request.?.pick },
+            .@"Op.Now", .@"Op.Later" => .{ .doc = call.request.?.pick },
         };
     }
 
@@ -220,6 +230,22 @@ test "a call done at its first step reopens through its action's then, and its o
     const after = try shownOf(rt.send(id, .now, .{ .pick = .a }, null));
     try expectEqual(id, after.windows[0].id);
     try expectEqual(M.Window{ .Doc = .{ .doc = .a } }, after.windows[0].params);
+    try expectEqual(1, r.core.asked);
+    try r.replays();
+}
+
+test "a call a dialog takes its place with reopens through its action's then" {
+    var r: Recorded = undefined;
+    r.init();
+    defer r.deinit();
+    const rt = r.rt;
+    const id = (try shownOf(rt.start())).windows[0].id;
+    _ = try shownOf(rt.send(id, .details, {}, null));
+    const after = try shownOf(rt.send(id, .later, .{ .pick = .b }, null));
+    try expectEqual(id, after.windows[0].id);
+    try expectEqual(M.Window{ .Doc = .{ .doc = .b } }, after.windows[0].params);
+    try expectEqual(.DocView, after.windows[0].top().?.view);
+    try expectEqual(1, after.windows[0].stack.len);
     try expectEqual(1, r.core.asked);
     try r.replays();
 }
