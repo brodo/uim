@@ -2,7 +2,7 @@
 //! enums of its names, its tables, `Context`, `Payload`, the unions of the
 //! app core's hooks, the constants of its actions, and its conditions in
 //! every place one stands; and, on a machine of windows of its own, the condition of the `when` of
-//! an app's action.
+//! an app's action, and which actions are the app's.
 
 const std = @import("std");
 const uim = @import("uim");
@@ -353,4 +353,11 @@ test "appWhenOf names the condition of the when of an app's action, and none for
     try expectEqual(null, comptime a.appWhenOf(.refresh));
     try expectEqual(null, comptime a.appWhenOf(.close));
     try expectEqual(AppActions.M.Condition.canQuit, comptime a.whenOf(.Home, .refresh).?);
+}
+
+test "isApp holds for an app's action, and not for one of a view or a global one" {
+    try expect(AppActions.M.isApp(.about));
+    try expect(AppActions.M.isApp(.quit));
+    try expect(!AppActions.M.isApp(.refresh));
+    try expect(!AppActions.M.isApp(.close));
 }
