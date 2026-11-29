@@ -65,6 +65,18 @@ pub fn build(b: *std.Build) void {
     const shelf_step = b.step("shelf-tests", "Run the tests of the example app alone, and check its doc");
     shelf_step.dependOn(&b.addRunArtifact(shelf_tests).step);
     test_step.dependOn(shelf_step);
+    // The docs show the example's code as it is: the test reads both, copied beside it.
+    const doc_dir = b.addWriteFiles();
+    _ = doc_dir.addCopyDirectory(b.path("docs"), "docs", .{ .include_extensions = &.{".md"} });
+    _ = doc_dir.addCopyDirectory(b.path("examples/shelf"), "shelf", .{});
+    const doc_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = doc_dir.addCopyFile(b.path("examples/doc_test.zig"), "doc_test.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    shelf_step.dependOn(&b.addRunArtifact(doc_tests).step);
     const shelf_exe = b.addExecutable(.{
         .name = "shelf",
         .root_module = b.createModule(.{

@@ -66,8 +66,7 @@ const Screen = struct {
     /// The window's id and its revision in the last event, which each message to it names.
     window: u64 = 0,
     revision: u64 = 0,
-    /// The top view and its form in the last event.
-    top: ?M.View = null,
+    /// The form of the top view in the last event.
     form: ?M.Form = null,
 
     // doc:begin draw
@@ -103,8 +102,7 @@ const Screen = struct {
         s.revision = window.revision;
         s.busy = shown.running.len != 0;
         if (shown.blocking(window.id)) |call| return s.print("… {s}\n", .{call.doing});
-        const top = window.top() orelse return;
-        s.top = top.view;
+        if (window.top() == null) return;
         s.form = if (window.form) |f| f.form() else null;
         if (window.modelOf(.Shelf)) |model| {
             s.print("Shelf\n", .{});

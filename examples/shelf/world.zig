@@ -16,6 +16,8 @@ const S = uim.sim.Simulation(M);
 pub const FakeStore = struct {
     arena: std.heap.ArenaAllocator,
     books: []const shelf.Book = &.{},
+    /// The number of the first book of the file that a write left out: the app removes none.
+    lost: ?usize = null,
 
     /// The session starts with a shelf of none to three books, drawn from the world's seed.
     pub fn begin(w: *FakeStore, seed: u64) !void {
@@ -28,11 +30,21 @@ pub const FakeStore = struct {
         w.keep(books[0..n]);
     }
 
-    /// Runs an effect as the store executor does, on the file in memory.
+    /// Runs an effect as the store executor does, on the file in memory, and notes a write that
+    /// leaves out a book of the file, each of which keeps its place.
     pub fn execute(w: *FakeStore, arena: Allocator, comptime effect: M.Effect, job: *S.Job) !M.ResultOf(effect) {
         switch (effect) {
             .@"Shelf.Read" => return .{ .books = uim.typed.clone(arena, w.books) },
-            .@"Shelf.Write" => w.keep(job.request.effect.?.@"Shelf.Write".books),
+            .@"Shelf.Write" => {
+                const written = job.request.effect.?.@"Shelf.Write".books;
+                for (w.books, 0..) |book, i| {
+                    if (i >= written.len or !std.mem.eql(u8, book.title, written[i].title)) {
+                        w.lost = w.lost orelse i + 1;
+                        break;
+                    }
+                }
+                w.keep(written);
+            },
         }
     }
 
@@ -60,14 +72,15 @@ pub const FakeStore = struct {
         return null;
     }
 
-    /// What must hold after every event: the file holds titles a book takes, and once nothing
-    /// is in flight, a shelf that was read shows what the file holds.
+    /// What must hold after every event: no write left out a book, the file holds titles a book
+    /// takes, and once nothing is in flight, a shelf that was read shows what the file holds.
     pub fn check(
         w: *FakeStore,
         sim: *const S.Simulator,
         shown: *const S.Rt.Shown,
         problems: *uim.sim.Problems,
     ) !void {
+        if (w.lost) |n| try problems.add("a write left out book {d} of the file", .{n});
         for (w.books) |book| {
             const title = titleOf(book.title) orelse "";
             if (!std.mem.eql(u8, title, book.title))
