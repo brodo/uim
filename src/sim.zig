@@ -86,7 +86,7 @@
 //! than a log keeps of it, as by a secret's letters, is found (ADR 0249). An exploration replays
 //! each round whose number `Budget.replay_every` divides, every round by default.
 //!
-//!     const S = uim.sim.Simulation(machine);
+//!     const S = uim.sim.Simulation(M); // M = uim.Compiled(machine)
 //!     const budget: S.Budget = .{ .rounds = 2000, .messages = 20 };
 //!     const found = try S.exploreScheduled(gpa, io, &maker, &.{ 1, 2 }, budget);
 //!     defer found.deinit();

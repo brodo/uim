@@ -7,6 +7,7 @@ const std = @import("std");
 
 const docs = [_]struct { name: []const u8, text: []const u8 }{
     .{ .name = "getting-started.md", .text = @embedFile("docs/getting-started.md") },
+    .{ .name = "simulation.md", .text = @embedFile("docs/simulation.md") },
 };
 
 const files = [_]struct { name: []const u8, text: []const u8 }{

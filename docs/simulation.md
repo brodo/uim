@@ -1,0 +1,392 @@
+# The simulator, and how to write a world
+
+A journey tests the paths someone thought of. The **simulator** runs sessions nobody wrote: it
+runs the app as an app runs, through a host, sends messages a person and a shell could send,
+answers each effect as the outside of the app could, and checks after every event what must
+always hold. It finds the orders nobody wrote a journey for: a form edited while the call it
+submitted runs, a result that arrives after the person went elsewhere, a failure halfway.
+
+What a project writes for it is a **world**: the outside of the app as its executors see it, held
+in memory, with what must hold of the app against it. This doc writes the world of the shelf of
+[getting-started.md](getting-started.md), whose code is in `examples/shelf/world.zig`; every block
+is a part of that file as it is, which `zig build test` holds it to.
+[architecture.md](architecture.md), section 5.1, is the whole of what the simulator does.
+
+- [1. A session](#1-a-session)
+- [2. A world](#2-a-world)
+- [3. The maker](#3-the-maker)
+- [4. Running it: sessions, scripts and an exploration](#4-running-it-sessions-scripts-and-an-exploration)
+- [5. Points](#5-points)
+- [6. A violation](#6-a-violation)
+- [7. What the shelf's world found](#7-what-the-shelfs-world-found)
+
+## 1. A session
+
+`uim.sim.Simulation(M)`, `S` below, is the simulator of the compiled machine `M`. A **session**
+makes a fresh core and world, starts a `Host` on them, and plays the person and the shell:
+
+- **What it sends.** Each action an event offers in a window or the app, with a payload made from
+  the action's type or picked among what the world says a person could pick; edits of each open
+  form; cancels of a call that can be cancelled; tasks; what a run of a source posts; changes
+  from outside. Now and then it sends what a correct shell would not, an action that is not
+  offered, a stale revision, a payload of another type, and holds that the runtime refuses it.
+- **How effects end.** The world's `execute` is the executor of every effect: the host runs it on
+  its threads, or the session runs it as the shell, by a coin of its seed per effect, at once or
+  later. The session fails an effect now and then, with any error of the machine an effect can
+  end with, and reports for a step a call has left, which the runtime must refuse as stale.
+- **What it holds.** After every event: the generic invariants, which hold for every machine (an
+  action offered is taken, none is both offered and withheld, the machine never fails, no call
+  ends in `Internal`, the views of an event are the open views, …), and the world's `check`.
+- **How it ends.** At the `finished` that follows a quit, its own once its budget of messages is
+  sent. A session that kept every invariant is replayed through its message log on a fresh core,
+  and a message whose check differs is a violation too: an app core that decides by more than a
+  log keeps of a value is found so.
+- **One seed.** Every choice comes from one seed. On a scheduler of the simulator's
+  (`uim.sim.Scheduled`), where every thread of the host runs on the caller's thread in an order
+  the seed gives, the same seed takes the same course every time, so a violation is reproduced by
+  its seed. The scheduler runs on aarch64 and x86_64 (`Scheduled.supported`); a session on real
+  threads (`S.simulateHosted`) runs everywhere, and its history replays to its violation.
+
+## 2. A world
+
+A world is a type of the project's whose hooks `S.World.of(&impl)` wraps, as `App.of` wraps an app
+core's. The shelf's world is the file of the shelf, in memory:
+
+<!-- shelf: world.zig world -->
+```zig
+/// The file of the shelf, as the simulator's world: what the store executor would find there.
+pub const FakeStore = struct {
+    arena: std.heap.ArenaAllocator,
+    books: []const shelf.Book = &.{},
+    /// The number of the first book of the file that a write left out: the app removes none.
+    lost: ?usize = null,
+
+    /// The session starts with a shelf of none to three books, drawn from the world's seed.
+    pub fn begin(w: *FakeStore, seed: u64) !void {
+        var prng: std.Random.DefaultPrng = .init(seed);
+        const random = prng.random();
+        const titles = [_][]const u8{ "Dune", "Emma", "Ulysses" };
+        var books: [titles.len]shelf.Book = undefined;
+        const n = random.uintAtMost(usize, titles.len);
+        for (books[0..n], titles[0..n]) |*book, title| book.* = .{ .title = title, .read = random.boolean() };
+        w.keep(books[0..n]);
+    }
+
+    /// Runs an effect as the store executor does, on the file in memory, and notes a write that
+    /// leaves out a book of the file, each of which keeps its place.
+    pub fn execute(w: *FakeStore, arena: Allocator, comptime effect: M.Effect, job: *S.Job) !M.ResultOf(effect) {
+        switch (effect) {
+            .@"Shelf.Read" => return .{ .books = uim.typed.clone(arena, w.books) },
+            .@"Shelf.Write" => {
+                const written = job.request.effect.?.@"Shelf.Write".books;
+                for (w.books, 0..) |book, i| {
+                    if (i >= written.len or !std.mem.eql(u8, book.title, written[i].title)) {
+                        w.lost = w.lost orelse i + 1;
+                        break;
+                    }
+                }
+                w.keep(written);
+            },
+        }
+    }
+
+    /// What a person could type or pick: a title of every kind the form meets, and the number of
+    /// each book shown, with one past them.
+    pub fn candidates(
+        _: *FakeStore,
+        arena: Allocator,
+        place: S.Place,
+        field: []const u8,
+        window: ?*const S.Rt.OpenWindow,
+    ) !?uim.sim.Candidates {
+        switch (place) {
+            .form => if (std.mem.eql(u8, field, "title")) {
+                return .{ .bytes = &.{ "Dune", "  Middlemarch ", "", "   ", "Two\nlines" } };
+            },
+            .payload => |action| if (action == .mark and std.mem.eql(u8, field, "index")) {
+                const shown = if (window) |w| if (w.modelOf(.Shelf)) |model| model.books.len else 0 else 0;
+                const numbers = try arena.alloc(i64, shown + 1);
+                for (numbers, 0..) |*n, i| n.* = @intCast(i);
+                return .{ .int = numbers };
+            },
+            .progress => {},
+        }
+        return null;
+    }
+
+    /// What must hold after every event: no write left out a book, the file holds titles a book
+    /// takes, and once nothing is in flight, a shelf that was read shows what the file holds.
+    pub fn check(
+        w: *FakeStore,
+        sim: *const S.Simulator,
+        shown: *const S.Rt.Shown,
+        problems: *uim.sim.Problems,
+    ) !void {
+        if (w.lost) |n| try problems.add("a write left out book {d} of the file", .{n});
+        for (w.books) |book| {
+            const title = titleOf(book.title) orelse "";
+            if (!std.mem.eql(u8, title, book.title))
+                try problems.add("the file holds the title \"{s}\"", .{book.title});
+        }
+        if (!sim.quiet() or !sim.rt.state().loaded) return;
+        const model = shown.windows[0].modelOf(.Shelf) orelse return;
+        if (!uim.typed.eql(model.books, w.books))
+            try problems.add("the shelf shows {d} books, and the file holds {d}", .{ model.books.len, w.books.len });
+    }
+
+    fn keep(w: *FakeStore, books: []const shelf.Book) void {
+        var next: std.heap.ArenaAllocator = .init(w.arena.child_allocator);
+        const copy = uim.typed.clone(next.allocator(), books);
+        w.arena.deinit();
+        w.arena = next;
+        w.books = copy;
+    }
+};
+```
+
+The hooks a world may declare, each typed per effect, error or source as an app core's hooks are:
+
+- **`execute(arena, comptime effect, job: *S.Job) !M.ResultOf(effect)`**, required where an effect
+  has a result type; without it an effect ends with no result. The executor of every effect, on
+  the world: it reads the effect's request (`job.request.effect`), the call's subject
+  (`job.request.subject`), whether the executor was told to stop (`job.told_to_stop`) and the
+  world, and nothing else, as a host's executor does: not the rest of the call, not the runtime,
+  not the app core. It fails the effect with `return job.fail(err, cause)`; any other error is the
+  error `Internal` of the effect. What it returns is allocated in `arena`.
+- **`fail(arena, comptime err: M.DataError, request) !?M.DataOf(err)`**, required where an error of
+  `error_data` is one an executor fails with: the data of that error for the effect `request`
+  waits for, or null where an executor couldn't fail with it now. An error without data needs
+  nothing.
+- **`begin(seed) !void`**: the session starts, before the runtime does. A world that starts in a
+  state drawn at random seeds its own generator with `seed` and draws from nothing else, so a
+  session replays to the same course.
+- **`candidates(arena, place, field, window) !?uim.sim.Candidates`**: what a person could pick for
+  the field `field` of a payload, a form or a progress report (`place`), in `window` as the last
+  event shows it: `.bytes` of texts or `.int` of numbers, empty where there are none now (the
+  action or the edit is then skipped), null where the simulator makes a value from the type. A
+  field of a struct inside is named by its own name, and the value of a case of a union by the
+  name of the case.
+- **`check(sim, shown, problems) !void`**: the project's invariants, after every event. `shown` is
+  the last event, with every window and the view model of every open view, a view under another
+  too. `sim.quiet()` is true while the runtime holds no call and every message the session sent
+  was handled, `sim.settled()` while every message was handled, and `sim.rt` is the runtime, whose
+  `state()` a check may read. Each problem is a line, `problems.add(fmt, args)`.
+- **`disturb(arena, random) !S.Disturbed`**: changes the world from outside, as another program
+  does, and says what the core is told: `.unchanged`, `.changed` for a change it is told nothing
+  of, or `.notified` with a notification of a kind no source posts.
+- **`post(arena, comptime source, request, random) !?S.Posted`**: what a run of a source that is on
+  posts now, a notification of a kind it names or one of its tasks, or null. An interval
+  (`uim.Every`) posts its kind or starts its task by itself; for a kind that carries a time, the
+  world says what it posts, so the time is the world's.
+- **`left(arena, comptime effect, job, failure, random) !void`**: what an effect the simulator fails,
+  or whose call it cancels, left of its work in the world, as an executor that fails halfway does.
+- **`ended(arena, comptime source, request, comptime err) !?M.DataOf(err)`**: the data of an error
+  that carries data a runner would end a run with, or null.
+- **`calls(held) !void`**: the calls the runtime holds, with where each is in the turn of its
+  subject and its effect, before each of the hooks that may go by them; the world copies what it
+  keeps.
+- **`Aim`, an enum, and `aims(comptime effect) []const Aim`**: the ends of an effect, among those of
+  its result, a session of an exploration may aim it at, as a result that leads the app core to
+  ask the person; `execute` reads `job.aimedAt(Aim)` and says what it gave with `job.endAs(aim)`.
+
+**Threads.** The session holds one lock around every hook of the world: `execute` on an executor's
+thread of the host, or on the core thread where the session runs the effect as the shell, and
+every other hook on the core thread. A world needs no lock of its own, and one hook runs at a
+time. A hook of a world may fail, unlike an app core's: an error other than `OutOfMemory` is a
+violation, but in `execute`, where it fails the effect.
+
+**What a check holds.** An invariant is a fact of the app against the world that holds whatever
+order the messages came in. The shelf's three: no write leaves out a book the file held; the file
+holds only titles a book takes; and once nothing is in flight, a shelf that was read shows what
+the file holds. The third reads the live state, and holds only at `sim.quiet()`, since a write in
+flight has changed the file and not yet the model, or the model and not yet the file.
+
+## 3. The maker
+
+A session makes a fresh core and world of the project's **maker**: `make(a)` returns a value with
+its `runtime`, not started, its `world`, and `destroy()`. An exploration makes them on the thread
+of each seed, with the allocator it hands, so the maker is a `*const`:
+
+<!-- shelf: world.zig maker -->
+```zig
+/// Makes a fresh core and world for each session: an exploration makes them on the thread of
+/// each seed, with the allocator it hands.
+pub const Maker = struct {
+    /// The points no session can reach: the file changes only by the app's writes, as the
+    /// world has no `disturb`, so it never changes from outside without a word.
+    pub const never = [_]S.Point{.changed};
+
+    /// What an exploration runs first, and goes on from: a book added and written.
+    pub const scripts = [_]S.Script{.{
+        .name = "a book added",
+        .steps = &.{
+            .{ .effect = .{ .effect = .@"Shelf.Read" } },
+            .{ .send = .{ .action = .add } },
+            .{ .edit = .{ .fields = .{ .NewBook = .{ .title = "Dune" } } } },
+            .{ .send = .{ .action = .@"dialog.submit" } },
+            .{ .effect = .{ .effect = .@"Shelf.Write" } },
+        },
+    }};
+
+    pub fn make(_: *const Maker, a: Allocator) !*Made {
+        const made = try a.create(Made);
+        made.* = .{
+            .gpa = a,
+            .core = .init(a),
+            .store = .{ .arena = .init(a) },
+            .runtime = undefined,
+            .world = undefined,
+        };
+        made.runtime = S.Rt.create(a, .of(&made.core));
+        made.world = .of(&made.store);
+        return made;
+    }
+};
+
+/// A core as the simulator takes it: its `runtime`, not started, its `world`, and `destroy`.
+pub const Made = struct {
+    gpa: Allocator,
+    core: Core,
+    store: FakeStore,
+    runtime: *S.Rt,
+    world: S.World,
+
+    pub fn destroy(made: *Made) void {
+        made.runtime.destroy();
+        made.core.deinit();
+        made.store.arena.deinit();
+        made.gpa.destroy(made);
+    }
+};
+```
+
+A maker may declare two things more, which the simulator reads at compile time:
+
+- **`never`**: the points of the machine no session can reach, which only the app core or the world
+  keeps out (section 5). An exploration takes them as reached, and a session that reaches one is
+  a violation. A value that is no point of the machine, or a point named twice, doesn't compile.
+- **`scripts`**: sessions named step by step (section 4), which an exploration runs first and goes
+  on from.
+
+## 4. Running it: sessions, scripts and an exploration
+
+Each is a test of the project's:
+
+<!-- shelf: shelf_test.zig simulation -->
+```zig
+test "random sessions keep the invariants of the world" {
+    if (!uim.sim.Scheduled.supported) return error.SkipZigTest;
+    const maker: world.Maker = .{};
+    for (0..20) |seed| if (try S.simulateScheduled(gpa, &maker, seed, 60)) |violation| {
+        defer violation.deinit();
+        std.debug.print("{f}\n", .{violation});
+        return error.TestUnexpectedResult;
+    };
+}
+
+test "the script of a book added takes its steps" {
+    if (!uim.sim.Scheduled.supported) return error.SkipZigTest;
+    const maker: world.Maker = .{};
+    const course = try S.courseScript(gpa, &maker, &world.Maker.scripts[0], 20, .{});
+    defer course.deinit();
+    if (course.problem) |problem| {
+        std.debug.print("{s}\n", .{problem});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "an exploration reaches every point of the machine" {
+    if (!uim.sim.Scheduled.supported) return error.SkipZigTest;
+    const maker: world.Maker = .{};
+    const explored = try S.exploreScheduled(gpa, io, &maker, &.{ 1, 2 }, .{ .rounds = 400, .messages = 30 });
+    defer explored.deinit();
+    if (explored.violation) |violation| {
+        std.debug.print("{f}\n", .{violation});
+        return error.TestUnexpectedResult;
+    }
+    for (explored.coverage.missed) |point| std.debug.print("missed: {f}\n", .{point});
+    try expectEqual(0, explored.coverage.missed.len);
+}
+```
+
+- **`S.simulateScheduled(gpa, &maker, seed, budget)`** runs one session of `budget` messages on a
+  scheduler and returns its violation, or null. `S.simulateHosted(gpa, io, &maker, seed, budget)`
+  runs it on the threads of `io`, where the same seed may take another course; run under
+  `-Dsanitize-thread`, it finds data races in the executors and the host.
+- **A script**, `S.Script`, names the steps of a session by what they are: an action sent
+  (`.send`), an edit of an open form with its fields (`.edit`) or with a value of the simulator's
+  for each (`.fill`), an effect a call asked for ended as the world's `execute` ends it, aimed at
+  an end of the world's `Aim` or failed with an error (`.effect`), an effect held in flight past
+  the script (`.hold`), a change from outside (`.change`), and going on until nothing comes by
+  itself (`.settle`). The world answers it as it answers any session, with every invariant held.
+  A step that can't be taken, as an action not offered, fails the session with the step and what
+  was shown, as a journey fails: a script a change of the machine left behind is found.
+  `S.courseScript(gpa, &maker, &script, budget, options)` runs one and then `budget` messages of
+  its seed; a place a session comes to only by a rare conjunction of choices is named so.
+- **An exploration**, `S.exploreScheduled(gpa, io, &maker, seeds, budget)`, runs sessions round
+  after round, each going on from a place where an earlier one reached something new, preferring
+  what no round did yet: an action never sent in its view, an error an effect never ended with,
+  a way of a route never taken. Each seed runs on a thread of its own. It returns the violation of
+  the first seed in its list that found one, and a `Coverage`: the points every seed missed
+  (`coverage.missed`), and for each point reached the shortest session that reaches it and how
+  many seeds reached it. `budget` bounds the rounds and the messages of each (`S.Budget`); it ends
+  sooner once every point is reached but those of `never`.
+
+## 5. Points
+
+A **point** is one thing of the machine's tables that happened: a view shown, an action of a view
+sent there while offered, a case of a route taken, an effect asked for and ended with a result or
+each error, a call ended, an error route taken, a form valid while its view was on top, an action
+withheld for each reason its condition can give in the view, a run of a source turned on and off,
+a window of a kind opened and closed, a question asked and answered, a report late for a step a
+call left, refused as stale. `S.points` lists them all, built at compile time from the tables, and
+`S.Point` names one. The architecture's section 5.1 lists every kind.
+
+What the machine says can't happen has no point: an action whose condition can't hold in a view,
+a way of a route no place takes, a report late for an effect that ends its call (`ends_call`).
+What only the app core or the world keeps out, the maker names in `never`. The shelf's world has
+no `disturb`, so the file never changes from outside without a word, and `.changed` is never.
+
+A project's own tests reach points too: `S.Counter` counts the points a runtime reaches whoever
+drives it, a journey among them, and a coverage test holds a point an exploration missed as
+reached where a journey reached it.
+
+## 6. A violation
+
+A violation prints as a history of the session: each message the runtime received, as a log
+holds it, with what chose it, and each hook of the world that ran, with the check where it failed:
+
+```text
+seed 2, through a host: the shelf shows 2 books, and the file holds 2
+  the history, 56 entries:
+  start, seed 2, the world's 14116099294885116970
+  start
+    check
+    fail #1 at step 1 with Store.Failed
+  failure of #1 at step 1: Store.Failed
+    check
+  send reload, revision 1 <- send reload {}
+    execute Shelf.Read #2 at step 1
+  …
+```
+
+The seed runs the session again on a scheduler (`S.simulateScheduled` with that seed), and the
+history replays it on one thread (`S.replayHosted(gpa, &maker, history)`), to the same violation,
+every time. A violation of an exploration names its round and the turns of its session, which
+`S.courseTurns` runs again. A process that ends in an assertion inside a session names the session
+and its history on the standard error as it ends (architecture.md, section 5.1).
+
+## 7. What the shelf's world found
+
+The violation above is a real one of the shelf. The core's `prepare` made the request of `Op.Add`
+with the title as the form held it, pointing into the form's memory; the session edited the form
+while the write ran, so when the write ended the core kept a title that was no longer there, and
+the shelf no longer showed what the file held. The runtime keeps a call's request as `prepare`
+returns it ([hooks.md](hooks.md)), so `prepare` makes it whole in its arena now.
+
+The world's first invariant guards the reason the machine has `loaded`. With the condition taken
+out, so that a book can be added to a shelf that could not be read, a script of a failed read, a
+book added and its write ends as `a write left out book 2 of the file` on each seed whose world
+starts with more than one book; twenty random sessions of sixty messages and an exploration that
+reaches every point pass it by, as the session must fail the one read and then add a book, which
+is what a script is for.
