@@ -231,7 +231,21 @@ pub const Types = struct {
     /// The compiled machine's `conditions`, whose `proven` says which params an action's
     /// `when` proves where it stands.
     conditions: type,
+    /// The namespace of the functions of the conditions: the machine's `holds`, or what its
+    /// `holds_of` gives for the compiled machine.
+    holds: type,
+    /// What a call of each operation keeps, in their order: its `keeps`, or what its `keeps_of`
+    /// gives for the compiled machine; null for one that keeps nothing.
+    kept: []const ?type,
 };
+
+/// The namespace of the conditions' functions of a machine that gives no `holds`.
+const no_holds = (def.Machine{ .start = .stay, .state = struct {}, .views = &.{} }).holds;
+
+/// How a check names the namespace of the conditions' functions: by the field its author wrote.
+fn holdsField(comptime d: def.Machine) []const u8 {
+    return if (d.holds_of != null) "holds_of(M)" else "holds";
+}
 
 /// The first problem of the machine `d`, whose tables are `tables` and whose
 /// compiled types are `types`; null if it has none.
@@ -265,25 +279,28 @@ fn Checker(comptime compiled: Types) type {
 
         // ---- 0. the conditions ----
 
-        /// Each condition is declared once, its function is in `holds`,
-        /// returns `bool` and takes a parameter per variable it reads, of
-        /// the variable's type or `?` of it, and each variable is one the
-        /// machine has. What depends on where it stands is checked there
-        /// (`condition`).
+        /// The machine gives `holds` or `holds_of`, not both; each condition is
+        /// declared once, its function is in that namespace, returns `bool`
+        /// and takes a parameter per variable it reads, of the variable's type
+        /// or `?` of it, and each variable is one the machine has. What depends
+        /// on where it stands is checked there (`condition`).
         fn declarations(comptime c: Self) ?[]const u8 {
             const d = c.d;
+            if (d.holds_of != null and d.holds != no_holds)
+                return say("holds_of", "the machine gives holds too: it gives one of them", .{});
             if (c.projections()) |p| return p;
+            const field = holdsField(d);
             var names: []const []const u8 = &.{};
             for (d.conditions) |cond| {
                 const name = @tagName(cond.name);
                 const at = "conditions." ++ name;
                 if (contains(names, name)) return say(at, "the name is already defined", .{});
                 names = names ++ .{name};
-                if (!@hasDecl(d.holds, name)) return say(at, "holds has no function \"{s}\"", .{name});
-                const F = @TypeOf(@field(d.holds, name));
+                if (!@hasDecl(compiled.holds, name)) return say(at, "{s} has no function \"{s}\"", .{ field, name });
+                const F = @TypeOf(@field(compiled.holds, name));
                 const info = switch (@typeInfo(F)) {
                     .@"fn" => |info| info,
-                    else => return say(at, "holds.{s} is a {s}, not a function", .{ name, @typeName(F) }),
+                    else => return say(at, "{s}.{s} is a {s}, not a function", .{ field, name, @typeName(F) }),
                 };
                 const R = info.return_type orelse void;
                 if (cond.why) |Why| {
@@ -529,7 +546,7 @@ fn Checker(comptime compiled: Types) type {
                 const at = "routes." ++ @tagName(r.name) ++ ".otherwise";
                 if (r.otherwise_params) |constants| if (nullConstant(at, constants)) |p| return p;
             }
-            for (d.operations) |o| {
+            for (d.operations, 0..) |o, oi| {
                 if (o.params) |P| if (@typeInfo(P) != .@"struct")
                     return say("operations." ++ @tagName(o.name), "{s} must be a struct", .{@typeName(P)});
                 if (o.subject and d.subject == null)
@@ -544,8 +561,13 @@ fn Checker(comptime compiled: Types) type {
                         "it reads its subject, but has none: set \"subject\", or leave out \"reads\"",
                         .{},
                     );
-                if (o.keeps) |K| {
-                    const at = "operations." ++ @tagName(o.name) ++ ".keeps";
+                if (o.keeps != null and o.keeps_of != null) return say(
+                    "operations." ++ @tagName(o.name) ++ ".keeps_of",
+                    "the operation gives keeps too: it gives one of them",
+                    .{},
+                );
+                if (compiled.kept[oi]) |K| {
+                    const at = "operations." ++ @tagName(o.name) ++ if (o.keeps_of != null) ".keeps_of" else ".keeps";
                     if (@typeInfo(K) != .@"struct") return say(at, "what a call keeps is a struct", .{});
                     const s = @typeInfo(K).@"struct";
                     for (s.field_names, s.field_attrs) |name, attr| if (attr.default_value_ptr == null) return say(
@@ -794,7 +816,7 @@ fn Checker(comptime compiled: Types) type {
             const cond = for (c.d.conditions) |cond| {
                 if (std.mem.eql(u8, @tagName(cond.name), n)) break cond;
             } else return say(at, "the conditions have no \"{s}\"", .{n});
-            const types_of = @typeInfo(@TypeOf(@field(c.d.holds, n))).@"fn".param_types;
+            const types_of = @typeInfo(@TypeOf(@field(compiled.holds, n))).@"fn".param_types;
             for (cond.reads, types_of) |r, P| {
                 const what = describe(r);
                 const given = if (c.paramRead(r)) |param| G != void and @hasField(G, param) else false;
@@ -877,7 +899,7 @@ fn Checker(comptime compiled: Types) type {
             comptime G: type,
         ) ?[]const u8 {
             if (cond.why == null or (Params == void and G == void)) return null;
-            const types_of = @typeInfo(@TypeOf(@field(c.d.holds, @tagName(cond.name)))).@"fn".param_types;
+            const types_of = @typeInfo(@TypeOf(@field(compiled.holds, @tagName(cond.name)))).@"fn".param_types;
             for (cond.reads, types_of) |r, P| {
                 const T = P orelse continue;
                 switch (r.of) {

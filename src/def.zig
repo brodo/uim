@@ -1,8 +1,11 @@
 //! A UI machine as its author writes it: Zig data of these types
 //! (uim/docs/ui-machine-format.md). The types of the values it describes are
 //! plain Zig types, and its conditions are a list, each with the variables it
-//! reads, whose functions a namespace it names declares. `Compiled`
-//! (compile.zig) checks one and builds what the runtime runs.
+//! reads, whose functions a namespace it names declares (`holds`), or one it
+//! makes of the compiled machine (`holds_of`), for functions typed on the
+//! compiled machine's types. What a call keeps is a type too (`keeps`), or one
+//! made of the compiled machine (`keeps_of`). `Compiled` (compile.zig) checks
+//! one and builds what the runtime runs.
 //!
 //!     pub const machine: uim.Machine = .{
 //!         .start = .to(.@"Op.LoadAppState"),
@@ -58,8 +61,14 @@ pub const Machine = struct {
     /// The namespace of the functions of the conditions: the public function
     /// of a condition's name, which takes the variables the condition reads,
     /// in their order, and returns `bool`, or `Holds(why)` for a condition
-    /// that names its reasons.
+    /// that names its reasons. A machine gives this or `holds_of`, not both.
     holds: type = struct {},
+    /// The namespace of the functions of the conditions as a function of the
+    /// compiled machine, which `Compiled` calls with itself: for functions
+    /// typed on its `View`, `Payload` or `ErrorInfo` in a file that names no
+    /// machine, `pub fn Of(comptime M: type) type`. What it gives is checked
+    /// as `holds` is.
+    holds_of: ?fn (comptime M: type) type = null,
     views: []const View,
     /// Actions offered by every view with `global = true`.
     global: []const Action = &.{},
@@ -430,7 +439,13 @@ pub const Operation = struct {
     /// The type of what a call keeps between its steps, a struct whose every
     /// field has a default: a call starts with `.{}`. Only the app core's
     /// `step` writes it, and it lives as long as the call. It crosses no C ABI.
+    /// An operation gives this or `keeps_of`, not both.
     keeps: ?type = null,
+    /// What a call keeps as a function of the compiled machine, which
+    /// `Compiled` calls with itself: for a type that holds one of its types,
+    /// such as `?M.OpError`, in a file that names no machine. What it gives
+    /// is checked as `keeps` is.
+    keeps_of: ?fn (comptime M: type) type = null,
     /// The call names what it acts on: a value of the machine's `subject`.
     subject: bool = false,
     /// A call of it only reads its subject: it neither waits for the turn of

@@ -486,10 +486,22 @@ pub fn Compiled(comptime d: def.Machine) type {
         }
 
         /// What a call of `op` keeps between its steps: the type it names in
-        /// `keeps`, `void` for one without.
+        /// `keeps`, or what its `keeps_of` gives for this machine; `void` for one without.
         pub fn KeptOf(comptime op: Operation) type {
-            return d.operations[@backingInt(op)].keeps orelse void;
+            return kept[@backingInt(op)] orelse void;
         }
+
+        /// What a call of each operation keeps, in their order (`KeptOf`).
+        const kept: []const ?type = blk: {
+            var out: [d.operations.len]?type = undefined;
+            for (&out, d.operations) |*k, o| k.* = if (o.keeps_of) |of| of(@This()) else o.keeps;
+            const done = out;
+            break :blk &done;
+        };
+
+        /// The namespace of the functions of the conditions: the machine's `holds`, or what its
+        /// `holds_of` gives for this machine.
+        const condition_functions = if (d.holds_of) |of| of(@This()) else d.holds;
 
         /// The kind of window a call of `op` that is done reopens its window as, by a
         /// `.reopenWith` in its `then` or in that of an action that sends to it; null for none.
@@ -883,6 +895,8 @@ pub fn Compiled(comptime d: def.Machine) type {
                 .Payload = Payload,
                 .ErrorInfo = ErrorInfo,
                 .conditions = conditions,
+                .holds = condition_functions,
+                .kept = kept,
             };
             if (check.problem(types, d, &tables)) |p| break :blk p;
             if (check.texts(d, crossings.types())) |p| break :blk p;
@@ -1551,8 +1565,8 @@ pub fn Compiled(comptime d: def.Machine) type {
                 return d.conditions[@backingInt(conditionOf(name))];
             }
 
-            fn function(comptime name: def.Name) @TypeOf(@field(d.holds, @tagName(name))) {
-                return @field(d.holds, @tagName(name));
+            fn function(comptime name: def.Name) @TypeOf(@field(condition_functions, @tagName(name))) {
+                return @field(condition_functions, @tagName(name));
             }
 
             /// The type of the value of `r` at `place`, in `view` where it is known, for an

@@ -69,6 +69,10 @@ pub const M = uim.Compiled(machine);
   and the reasons it fails for where it names them (section 6)
 - `holds` (optional): The namespace of the conditions' functions, one per condition, under its
   name (section 6)
+- `holds_of` (optional): The namespace of the conditions' functions as a function of the compiled
+  machine, `fn (comptime M: type) type`, which `uim.Compiled` calls with itself: for functions
+  typed on `M.View`, `M.Payload` or `M.ErrorInfo` in a file that imports no machine. A machine
+  gives `holds` or `holds_of`, not both (section 6)
 - `projections` (optional): The projections of the model that take a param, each with the param
   it takes and the type of its answer, which a condition reads and the app core answers
   (section 6.1)
@@ -124,8 +128,11 @@ have, a value of the wrong type and a missing required field are compile errors.
   are used: `.NotesView`. A name that isn't a Zig identifier is quoted: `.@"Op.Sync"`. A name
   that isn't defined is a compile error where it is used.
 - **Types** are named as Zig types: `.payload = NoteId` (section 1.2).
-- **Conditions** are declared in `conditions` with what they read, each a function of `holds`,
-  and named where they are used: `.when = .isOpen` (section 6).
+- **Conditions** are declared in `conditions` with what they read, each a function of `holds`
+  or of what `holds_of` gives, and named where they are used: `.when = .isOpen` (section 6).
+- **What names the compiled machine** is a function of it: `holds_of` and an operation's
+  `keeps_of` take `M`, so the file that holds the functions or the type takes the machine as a
+  parameter and imports none, and the machine's file imports it without a loop.
 - **Comments** are Zig comments.
 
 ### 1.2 Types
@@ -776,7 +783,8 @@ the action submitted, and the view stack) and hands it to the app core:
   What the machine does meanwhile depends on the operation's `mode` (section 5.2).
 - **What the call keeps.** What `step` finds on the way and needs in a later step, such as
   the error an upload failed with, it keeps on the call, in a value of the type the operation
-  names in `keeps`. A call starts with `.{}`. Only `step` writes it; the other hooks of the
+  names in `keeps`, or in `keeps_of` where that type holds one of the compiled machine's, such
+  as `?M.OpError`. A call starts with `.{}`. Only `step` writes it; the other hooks of the
   call read it. The runtime holds it from the first step to the end of the call, and frees it,
   with what `step` allocated for it, when the call ends, with `done`, with an error, or as a
   call a newer one replaced. It stays in the core: no executor and no shell sees it.
@@ -853,6 +861,20 @@ last step.
 - `keeps`: The type of what a call keeps between its steps, which the app core's `step`
   writes: a struct whose every field has a default. Without it the call keeps nothing. It
   crosses no C ABI and needs no C layout
+- `keeps_of`: What a call keeps as a function of the compiled machine,
+  `fn (comptime M: type) type`, which `uim.Compiled` calls with itself, checked as `keeps` is:
+  for a type that holds one of the machine's, in a file that imports no machine. An operation
+  gives `keeps` or `keeps_of`, not both
+
+  ```zig
+  // kept.zig: imports no machine.
+  pub fn Of(comptime M: type) type {
+      return struct { failure: ?M.OpError = null };
+  }
+
+  // machine.zig
+  .{ .name = .@"Op.Sync", .then = .back, .keeps_of = @import("kept.zig").Of, … },
+  ```
 - `subject`: `true` means the call names what it acts on (section 10): a value of the
   machine's `subject` type. Without it the call has none
 - `reads`: `true` means a call of it only reads its subject: it takes no turn of its subject
@@ -1236,7 +1258,27 @@ that takes a `T` is not called for it, as for a param the top view holds null.
 `View`, `ViewParams`, `Context`, `Payload` and `ErrorInfo` are those of the compiled machine,
 `M = uim.Compiled(machine)`. A function can name them because the machine names its namespace,
 which Zig reads when the machine is compiled, and holds no function: a machine that held a
-function of `M`'s types would be a value made of itself.
+function of `M`'s types would be a value made of itself. A namespace in the machine's own file
+names `M` there. One in a file of its own is a function of the compiled machine, which the
+machine names as `holds_of`, in place of `holds`; `uim.Compiled` calls it with itself, and the
+file imports no machine:
+
+```zig
+// conditions.zig
+pub fn Of(comptime M: type) type {
+    return struct {
+        pub fn notInTrash(view: M.View) bool {
+            return view != .TrashView;
+        }
+    };
+}
+
+// machine.zig
+.holds_of = @import("conditions.zig").Of,
+```
+
+The namespace it gives is checked as `holds` is, and the messages name `holds_of(M)`. A machine
+gives one of `holds` and `holds_of`.
 
 - **A parameter has the type of its variable, or `?` of it.** A `?T` parameter gets the value,
   or null where the variable may be null. A function that takes `anytype` gets the value as it
@@ -1278,7 +1320,8 @@ function of `M`'s types would be a value made of itself.
   don't hold it rule out.
 - A route's condition reads the payload as the union `Payload`, since a route is reached from
   actions of different payload types; it switches on the type.
-- A condition is declared once. One that `holds` has no function for, a function that returns
+- A condition is declared once. One that `holds` (or `holds_of`) has no function for, a machine
+  that gives both, a function that returns
   something else than `bool` or takes another number of parameters or a parameter of another
   type, a path the state doesn't have, a param no view, operation or payload declares, a
   projection the machine doesn't declare, and a condition that reads what its place doesn't
@@ -1660,7 +1703,10 @@ A machine is checked when the core is compiled. Zig's compiler checks what Zig c
 `uim.Compiled` checks the rest. The first problem is a compile error that says where it is,
 such as `views.Home.actions.open: reaches Item without its required params: id`:
 
-- A condition is declared twice; `holds` has no function of its name, or one that returns
+- The machine gives both `holds` and `holds_of`, such as `holds_of: the machine gives holds too:
+  it gives one of them`.
+- A condition is declared twice; `holds` (or what `holds_of` gives, `holds_of(M)` in the
+  message) has no function of its name, or one that returns
   something else than `bool`; its function takes another number of parameters than the
   variables it reads, or a parameter of another type than its variable or `?` of it; it reads a
   path the state doesn't have, a param no view, operation or payload declares, or a projection
@@ -1706,7 +1752,8 @@ such as `views.Home.actions.open: reaches Item without its required params: id`:
   not `?T`.
 - An operation has `subject = true` and the machine names no `subject` type, or has
   `reads = true` and no subject.
-- An operation's `keeps` is not a struct, or has a field without a default.
+- An operation's `keeps`, or what its `keeps_of` gives, is not a struct, or has a field without a
+  default; an operation gives both `keeps` and `keeps_of`.
 - An effect is defined twice or called `done` or `fail`; an operation lists an effect the
   machine doesn't have, or one twice; no operation lists an effect.
 - Of the questions (section 5,
@@ -2157,7 +2204,8 @@ Calls and steps:
   calls the one with the greater id is newer.
 - A call takes no step before `prepare` made its request, so in `step` `call.request` is always
   there: for an operation without a request type, the empty request every such call has.
-- `call.kept` is what the call keeps between its steps, of the operation's `keeps` type. `step`
+- `call.kept` is what the call keeps between its steps, of the operation's `keeps` type, or the
+  one its `keeps_of` gives (`M.KeptOf(op)`). `step`
   reads and writes it, and allocates what it puts there with `call.keep`, whose memory lives as
   long as the call. The other hooks read it; `prepare` and `subject` run before the first step
   and see none, nor does `applyError` for a call that was not prepared. `step` can hand a

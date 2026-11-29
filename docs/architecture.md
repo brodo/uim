@@ -458,8 +458,9 @@ one message after another may read the event of its one window (`Runtime(M).One`
     that wait for their subject once the session failed; a call that asks the person and waits
     for the answer, and a question asked while its call is cancelled; error routes that fall
     back by where a call runs, a view an error opens holding the error, the app's error and the
-    model the app core builds of it, and a task's call, which follows no route; and the time an
-    interval posts
+    model the app core builds of it, and a task's call, which follows no route; the time an
+    interval posts; and a machine whose conditions and what its call keeps are made of the
+    compiled machine in files that import none (`holds_of`, `keeps_of`)
   - Uses: A toy `App`; the test acts as the host. A machine that names no windows is driven
     through its one window, whose event the test reads (`test/one_window.zig`)
   - Zig: `test/runtime_test.zig`, `test/steps_test.zig`, `test/sources_test.zig`,
@@ -470,7 +471,8 @@ one message after another may read the event of its one window (`Runtime(M).One`
     `test/once_more_ends_test.zig`, `test/ends_call_test.zig`, `test/quiet_error_test.zig`,
     `test/internal_error_test.zig`, `test/waiting_after_failure_test.zig`, `test/asks_test.zig`,
     `test/asks_cancelling_test.zig`, `test/fallbacks_test.zig`, `test/view_error_test.zig`,
-    `test/app_error_test.zig`, `test/task_errors_test.zig`, `test/time_test.zig`
+    `test/app_error_test.zig`, `test/task_errors_test.zig`, `test/time_test.zig`,
+    `test/late_types_test.zig`
 - App core
   - What: **Journeys**: send an action, check each effect its call asks for, resolve it with a
     prepared result, check the view, view model and state
@@ -2496,9 +2498,10 @@ It says what the machine does while its call runs, whatever steps the call takes
   first `step` changes, which for a call that waits for one of its subject is when its turn
   comes ([ADR 0079](../../docs/adr/index.md#0079)).
 - **What a call keeps.** An operation may name the type of what its calls keep between their
-  steps, `keeps`, a struct whose every field has a default; `M.KeptOf(op)` is that type, `void`
-  without one. A call starts with `.{}`. `step` gets the call as `StepCall(op)`, whose `kept` is
-  a `*M.KeptOf(op)` it reads and writes and whose `keep` allocates what it puts there, in an
+  steps, `keeps`, a struct whose every field has a default, or a function of the compiled
+  machine that gives it, `keeps_of`; `M.KeptOf(op)` is that type, `void` without one. A call
+  starts with `.{}`. `step` gets the call as `StepCall(op)`, whose `kept` is a `*M.KeptOf(op)`
+  it reads and writes and whose `keep` allocates what it puts there, in an
   arena of the call's. The other hooks get `Call(op)`, whose `kept` is a `?*const
   M.KeptOf(op)`: null in `prepare` and `subject`, and for a call that was not prepared. The
   runtime frees both when the call ends, with `done`, with an error, or as a call a newer one

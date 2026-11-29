@@ -844,6 +844,87 @@ test "what a call keeps is a struct whose every field has a default" {
     );
 }
 
+/// What a call keeps, made of the compiled machine: the error a step failed with.
+fn KeptError(comptime M: type) type {
+    return struct { failure: ?M.OpError = null };
+}
+
+/// As `KeptError`, with a field that has no default.
+fn KeptBare(comptime M: type) type {
+    return struct { failure: M.OpError };
+}
+
+fn KeptNumber(comptime _: type) type {
+    return u32;
+}
+
+test "what keeps_of gives is checked as keeps is, and an operation gives one of them" {
+    const run = comptime home(&.{.{ .name = .run, .do = .to(.@"Op.Run") }});
+    const machine = comptime machineOf(&.{run}, &.{.{ .name = .@"Op.Run", .then = .stay, .keeps_of = KeptError }});
+    try expectFine(machine);
+    const M = uim.Compiled(machine);
+    try std.testing.expect(M.KeptOf(.@"Op.Run") == KeptError(M));
+    try expectProblem(
+        machineOf(&.{run}, &.{.{ .name = .@"Op.Run", .then = .stay, .keeps_of = KeptBare }}),
+        "operations.Op.Run.keeps_of.failure: a field of what a call keeps needs a default: a call starts with .{}",
+    );
+    try expectProblem(
+        machineOf(&.{run}, &.{.{ .name = .@"Op.Run", .then = .stay, .keeps_of = KeptNumber }}),
+        "operations.Op.Run.keeps_of: what a call keeps is a struct",
+    );
+    try expectProblem(
+        machineOf(&.{run}, &.{.{
+            .name = .@"Op.Run",
+            .then = .stay,
+            .keeps = struct { steps: u32 = 0 },
+            .keeps_of = KeptError,
+        }}),
+        "operations.Op.Run.keeps_of: the operation gives keeps too: it gives one of them",
+    );
+}
+
+/// The functions of the conditions, made of the compiled machine.
+fn holdsOf(comptime M: type) type {
+    return struct {
+        pub fn ok(view: M.View) bool {
+            return view == .Home;
+        }
+    };
+}
+
+fn holdsNone(comptime _: type) type {
+    return struct {};
+}
+
+fn holdsConstant(comptime _: type) type {
+    return struct {
+        pub const ok = true;
+    };
+}
+
+/// `machineOf`, its condition `ok` reading the view, with its functions made by `of`.
+fn withHoldsOf(comptime views: []const View, comptime of: fn (comptime type) type) Machine {
+    comptime var out = machineOf(views, &.{});
+    out.conditions = &.{.{ .name = .ok, .reads = &.{.view} }};
+    out.holds = (Machine{ .start = .stay, .state = State, .views = &.{} }).holds;
+    out.holds_of = of;
+    return out;
+}
+
+test "what holds_of gives is checked as holds is, and a machine gives one of them" {
+    const go: Action = comptime .{ .name = .go, .do = .stay, .when = .ok };
+    const views = comptime &[_]View{home(&.{go})};
+    try expectFine(withHoldsOf(views, holdsOf));
+    try expectProblem(withHoldsOf(views, holdsNone), "conditions.ok: holds_of(M) has no function \"ok\"");
+    try expectProblem(
+        withHoldsOf(views, holdsConstant),
+        "conditions.ok: holds_of(M).ok is a bool, not a function",
+    );
+    comptime var both = withHoldsOf(views, holdsOf);
+    both.holds = conditions;
+    try expectProblem(both, "holds_of: the machine gives holds too: it gives one of them");
+}
+
 test "an app core has the hooks its machine needs, and `step` for one with effects" {
     const Read = struct { path: []const u8 };
     const run = comptime home(&.{.{ .name = .run, .do = .to(.@"Op.Run") }});
