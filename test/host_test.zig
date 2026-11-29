@@ -1342,6 +1342,45 @@ test "a driver's wait for the end of a call keeps its timeout and its cancel whi
     try expectEqualStrings("Op.Load ok 7", modelIn(ended).last[0]);
 }
 
+/// Lets the core thread held by `hold` go once the query of `driver`'s wait is the last in the
+/// mailbox of `host`.
+fn letGoOnceQueued(host: *Host, driver: *Host.Driver, hold: *Recorder.Hold) void {
+    const io = std.testing.io;
+    const mb = &host.mailbox;
+    mb.mutex.lockUncancelable(io);
+    while (mb.tail != &driver.query) mb.filled.waitUncancelable(io, &mb.mutex);
+    mb.mutex.unlock(io);
+    hold.release.set(io);
+}
+
+test "a driver's wait for the end of a call is not answered by an event from before its query" {
+    const io = std.testing.io;
+    const f = try Fixture.started(.{});
+    defer f.destroy();
+    const driver = f.host.driver(recording.timeout);
+    defer driver.destroy();
+    f.gate.held.store(true, .release);
+    // The core thread is held in the callback of a notification's event, before the drivers hear
+    // of it, while the action that begins the first call and then the driver's query are queued.
+    var hold: Recorder.Hold = .{};
+    f.recorder.hold = &hold;
+    _ = f.host.notify(.{ .watcher = .{} });
+    try hold.entered.waitTimeout(io, recording.timeout);
+    _ = f.host.send(main, .load, .{ .n = 7 }, null);
+    const id: u64 = 1;
+    var later = try io.concurrent(letGoOnceQueued, .{ f.host, driver, &hold });
+    defer later.await(io);
+    // The notification's event came before the call began: it does not end the wait, which
+    // ends in its timeout while the job is held.
+    driver.timeout = .{ .duration = .{ .raw = .fromMilliseconds(200), .clock = .awake } };
+    try std.testing.expectError(error.Timeout, driver.waitForEnd(id));
+    driver.timeout = recording.timeout;
+    f.gate.held.store(false, .release);
+    const ended = (try driver.waitForEnd(id)).?;
+    try expectEqual(0, ended.shown.running.len);
+    try expectEqualStrings("Op.Load ok 7", modelIn(ended).last[0]);
+}
+
 test "two drivers each get the event of their own message, and none waits from a callback" {
     const f = try Fixture.started(.{});
     defer f.destroy();

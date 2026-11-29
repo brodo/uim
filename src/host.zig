@@ -1386,7 +1386,7 @@ pub fn Host(comptime M: type) type {
 
         /// On the core thread, as an event is delivered: each driver keeps it as its newest
         /// picture unless it is a refusal, gets it where it waits for its message, and hears
-        /// whether the call it waits for ended.
+        /// whether the call it waits for ended, once the core thread took its query.
         fn tellDrivers(host: *Self, event: Event, answers: Answers) void {
             const ds = &host.drivers;
             if (ds.count.load(.acquire) == 0) return;
@@ -1404,7 +1404,9 @@ pub fn Host(comptime M: type) type {
                     d.answer = typed.clone(d.returned.allocator(), event);
                     d.answered = true;
                 }
-                if (d.call != 0 and !host.runtime.isInFlight(d.call)) d.ended = true;
+                // A wait is answered in the order of the mailbox: an event before its query was
+                // taken comes of a message queued before the call it waits for may have begun.
+                if (d.call != 0 and !d.queued and !host.runtime.isInFlight(d.call)) d.ended = true;
             }
             ds.changed.broadcast(host.io);
         }
