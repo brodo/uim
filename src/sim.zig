@@ -2702,7 +2702,7 @@ pub fn Simulation(comptime M: type) type {
                     .result => sim.reach(.{ .result = effect }),
                     .failure => |e| {
                         sim.reach(.{ .failed = effect });
-                        if (sim.explorer) |ex| ex.tried[Explorer.tryIndex(effect, e.name)] = true;
+                        if (sim.explorer) |ex| ex.tried.set(Explorer.tryIndex(effect, e.name));
                         sim.tried_here.set(Explorer.tryIndex(effect, e.name));
                     },
                 }
@@ -3686,7 +3686,7 @@ pub fn Simulation(comptime M: type) type {
             /// knows it ended so (`Known.ended`).
             fn endedRun(sim: *Simulator, source: M.Source, err: ?M.Error) void {
                 if (comptime !has_sources) unreachable;
-                if (sim.explorer) |ex| ex.ended[endIndex(source, err)] = true;
+                if (sim.explorer) |ex| ex.ended.set(endIndex(source, err));
                 sim.ended_here.set(endIndex(source, err));
             }
 
@@ -4899,10 +4899,10 @@ pub fn Simulation(comptime M: type) type {
             /// Where each message of this round ended; the simulator's record holds the actions.
             ends: std.ArrayList(End) = .empty,
             /// For each effect and error, whether the effect ended with the error.
-            tried: []bool,
+            tried: std.bit_set.Static(effect_count * error_count) = .empty,
             /// For each source and error, and none, whether a run of the source ended by itself
             /// with it (`endIndex`).
-            ended: []bool,
+            ended: std.bit_set.Static(source_count * (error_count + 1)) = .empty,
             /// For each operation, of a task's call or another, and case of the world's `Aim`,
             /// whether an effect of such a call ended as it (`aimIndex`).
             aimed: std.bit_set.Static(aim_slots) = .empty,
@@ -5026,10 +5026,6 @@ pub fn Simulation(comptime M: type) type {
                 };
                 const seen = try a.alloc(u32, points.len);
                 @memset(seen, 0);
-                const tried = try a.alloc(bool, effect_count * error_count);
-                @memset(tried, false);
-                const ended = try a.alloc(bool, source_count * (error_count + 1));
-                @memset(ended, false);
                 var hits: [2][]u32 = undefined;
                 for (&hits, [_]usize{ points.len, input_values }) |*h, len| {
                     h.* = try a.alloc(u32, len);
@@ -5045,8 +5041,6 @@ pub fn Simulation(comptime M: type) type {
                     .anywhere = anywhere,
                     .unsent = unsent,
                     .seen = seen,
-                    .tried = tried,
-                    .ended = ended,
                     .never = never,
                     .named = std.mem.count(bool, never, &.{true}),
                     .messages = messages,
@@ -5077,8 +5071,8 @@ pub fn Simulation(comptime M: type) type {
                 const known = try ex.corpus.allocator().create(Known);
                 known.* = .{};
                 for (0..points.len) |i| if (ex.reachedAt(i)) known.points.set(i);
-                for (ex.tried, 0..) |t, i| if (t) known.tried.set(i);
-                for (ex.ended, 0..) |e, i| if (e) known.ended.set(i);
+                known.tried = ex.tried;
+                known.ended = ex.ended;
                 known.aimed = ex.aimed;
                 const r = ex.aim.random();
                 const before: Effects = if (from) |e| e.asked_before else .empty;
