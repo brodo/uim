@@ -1833,8 +1833,7 @@ pub fn ownSecret(comptime at: []const u8, comptime T: type, comptime seen: *[]co
         .pointer => |p| return ownSecret(at, p.child, seen),
         .@"struct", .@"union", .@"enum" => {
             const name = @typeName(T);
-            const short = name[if (std.mem.lastIndexOfScalar(u8, name, '.')) |dot| dot + 1 else 0..];
-            if (std.mem.eql(u8, short, "Secret")) return say(
+            if (std.mem.eql(u8, shortName(T), "Secret")) return say(
                 at,
                 "the type {s} is named as uim.Secret, whose C name <prefix>_Secret tells a shell that a " ++
                     "field is secret; a type of the machine is named otherwise",
@@ -2513,6 +2512,13 @@ pub fn fieldAt(comptime S: type, comptime path: []const u8) ?type {
 /// `F` without its `?`.
 pub fn Bare(comptime F: type) type {
     return if (@typeInfo(F) == .optional) @typeInfo(F).optional.child else F;
+}
+
+/// The name of `T` without its namespace.
+pub fn shortName(comptime T: type) []const u8 {
+    const name = @typeName(T);
+    const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse return name;
+    return name[dot + 1 ..];
 }
 
 /// Names with a value each, found at compile time by a hash of their bytes: a name looked up

@@ -2816,11 +2816,7 @@ fn has(comptime T: type, comptime name: []const u8) bool {
 }
 
 /// The name of `T` without its namespace.
-pub fn shortName(comptime T: type) []const u8 {
-    const name = @typeName(T);
-    const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse return name;
-    return name[dot + 1 ..];
-}
+pub const shortName = check.shortName;
 
 pub fn indexOf(comptime names: []const []const u8, comptime name: []const u8) ?m.Index {
     for (names, 0..) |n, i| if (std.mem.eql(u8, n, name)) return i;
