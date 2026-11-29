@@ -226,11 +226,13 @@ fn word(hasher: anytype, x: anytype) void {
 /// absent.
 pub fn blank(comptime T: type) T {
     if (T == void) return {};
-    if (T == []const u8) return "";
     switch (@typeInfo(T)) {
         .bool => return false,
         .int, .float => return 0,
-        .@"enum" => return @fromBackingInt(@intCast(0)),
+        .@"enum" => |e| {
+            if (e.field_names.len == 0) @compileError("no blank " ++ @typeName(T) ++ ": it has no case");
+            return @field(T, e.field_names[0]);
+        },
         .optional => return null,
         .pointer => |p| {
             if (p.size != .slice) @compileError("no blank " ++ @typeName(T));
@@ -385,6 +387,15 @@ test "values compare all the way down, and a blank one has nothing in it" {
         item: Item,
     };
     try std.testing.expect(eql(Nested{ .item = empty }, blank(Nested)));
+}
+
+test "a blank enum is its first case, whatever integers back its cases" {
+    const Level = enum(u8) { low = 1, high = 2 };
+    try std.testing.expectEqual(Level.low, blank(Level));
+    const Signed = enum(i8) { below = -1, above = 7 };
+    var level = blank(struct { signed: Signed, level: Level });
+    _ = &level;
+    try std.testing.expectEqual(Signed.below, level.signed);
 }
 
 test "values that are the same all the way down hash the same, and every NaN as one" {

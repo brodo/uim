@@ -9,7 +9,7 @@ const expect = std.testing.expect;
 const gpa = std.testing.allocator;
 
 /// Cases backed by integers other than their places.
-pub const Level = enum(i8) { low = -1, none = 0, high = 7 };
+pub const Level = enum(i8) { low = -1, high = 7 };
 pub const Pick = struct { level: Level, bit: u1, two: i2, count: u2 };
 
 pub const machine: uim.Machine = .{
