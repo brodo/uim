@@ -2696,14 +2696,14 @@ pub fn UnionOf(comptime Tag: type, comptime names: []const []const u8, comptime 
 
 /// A struct with a `?T = null` field for every field name of the structs
 /// `sources`, where `T` is the field's type without `?`. Two fields of one
-/// name have one type.
+/// name have one type. A source that is no struct adds nothing: the checks
+/// refuse it, naming where it stands.
 pub fn ContextOf(comptime sources: []const type) type {
     @setEvalBranchQuota(100_000_000);
     var names: []const []const u8 = &.{};
     var types: []const type = &.{};
     for (sources) |S| {
-        if (@typeInfo(S) != .@"struct")
-            @compileError(@typeName(S) ++ " holds params or a payload, so it must be a struct");
+        if (@typeInfo(S) != .@"struct") continue;
         const s = @typeInfo(S).@"struct";
         for (s.field_names, s.field_types) |name, F| {
             const T = ?Bare(F);

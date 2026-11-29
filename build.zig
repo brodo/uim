@@ -460,6 +460,11 @@ pub fn build(b: *std.Build) void {
             .name = "app_error_model_never_built",
             .@"error" = "error: app_error_model: no operation's error stays the app's",
         },
+        .{ .name = "payload_not_a_struct", .@"error" = "error: views.Home.actions.pick: a payload is a struct" },
+        .{
+            .name = "params_not_a_struct",
+            .@"error" = "error: operations.Op.Run: params_not_a_struct.Which must be a struct",
+        },
     }) |case| {
         const refused = b.addTest(.{
             .name = case.name,

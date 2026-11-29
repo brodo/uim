@@ -169,6 +169,31 @@ test "the parts of a machine fit" {
     try expectFine(fine);
 }
 
+test "params, a view model and a payload are structs, and where one isn't is named" {
+    comptime var params = home(&.{});
+    params.params = u8;
+    try expectProblem(machineOf(&.{params}, &.{}), "views.Home: u8 must be a struct");
+    comptime var model = home(&.{});
+    model.view_model = u8;
+    try expectProblem(machineOf(&.{model}, &.{}), "views.Home: u8 must be a struct");
+    try expectProblem(
+        machineOf(&.{home(&.{.{ .name = .pick, .do = .stay, .payload = u8 }})}, &.{}),
+        "views.Home.actions.pick: a payload is a struct",
+    );
+    try expectProblem(
+        machineOf(&.{home(&.{.{ .name = .run, .do = .to(.@"Op.X") }})}, &.{
+            .{ .name = .@"Op.X", .then = .stay, .params = u8 },
+        }),
+        "operations.Op.X: u8 must be a struct",
+    );
+    comptime var window = windowed(&.{}, &.{});
+    window.windows = comptime &.{
+        .{ .name = .Doc, .params = u8, .state = DocState, .start = .to(.Home) },
+        .{ .name = .Lib, .state = LibState, .start = .to(.Shelf) },
+    };
+    try expectProblem(window, "windows.Doc: u8 must be a struct");
+}
+
 /// `machine` with the one condition `cond`, whose function `holds` declares.
 fn withCondition(comptime machine: Machine, comptime cond: uim.def.Condition, comptime holds: type) Machine {
     comptime var out = machine;
