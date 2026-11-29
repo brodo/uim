@@ -1,4 +1,4 @@
-//! An action takes what the app core gives it (ADR 0267): the type of what each place is given,
+//! An action takes what the app core gives it: the type of what each place is given,
 //! a lookup in a table made once per machine; the main view's Delete, which reads the note
 //! selected with the condition of the note's menu and gives its reasons; the context of a send,
 //! which takes what its availability read and opens a dialog with it; the hook asked once per

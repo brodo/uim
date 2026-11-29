@@ -1,20 +1,20 @@
-//! The spike of the windows (ADR 0216, 0220, 0221): a machine of three kinds of windows and
-//! some sixty views compiles, with its reach from each kind and the check of `.window(…)`
-//! against each kind's state, within the compiler's default limit of branches in this file; a
-//! window's params are the bottom of the context, and `typed.eql` of an `M.Window` tells two
-//! apart; the subject's turn holds across windows, and a close that waits hands a waiting
-//! writer of another window its turn; a source of a kind turns a window's runs off at its close
-//! and its `.reopen`; a replay hands out the same window ids; `front` survives events a shell
-//! drops; a window whose start is concurrent, or fails to `.stay`, fails the machine with
-//! `no_view`; a close is taken while its window blocks, and in a window with no view; an
-//! `.openAt` to a window that blocks brings it to the front and follows no target; a close
-//! with a replaced call in flight and a writer waiting in another window; a message to a
-//! closed window is `stale`, to an id never handed out `unknown_request`. Of ADR 0224: a
-//! projection read in a route reached in no window, `project` handed no window and the answer
-//! kept for the app; a `Busy` of a `.reopen` met while an error is routed ends the routing; the
-//! app's error that no window shows is in the event; a cancel of a call of a closing window is
-//! refused. `Runtime.windowOf` names an open window by its kind and params, as `windows` lists
-//! it, and none once it closed or for an id never handed out.
+//! The spike of the windows: a machine of three kinds of windows and some sixty views compiles,
+//! with its reach from each kind and the check of `.window(…)` against each kind's state, within
+//! the compiler's default limit of branches in this file; a window's params are the bottom of the
+//! context, and `typed.eql` of an `M.Window` tells two apart; the subject's turn holds across
+//! windows, and a close that waits hands a waiting writer of another window its turn; a source
+//! of a kind turns a window's runs off at its close and its `.reopen`; a replay hands out the
+//! same window ids; `front` survives events a shell drops; a window whose start is concurrent, or
+//! fails to `.stay`, fails the machine with `no_view`; a close is taken while its window blocks,
+//! and in a window with no view; an `.openAt` to a window that blocks brings it to the front and
+//! follows no target; a close with a replaced call in flight and a writer waiting in another
+//! window; a message to a closed window is `stale`, to an id never handed out `unknown_request`.
+//! Of what a place with no window reads, and what a reopen leaves: a projection read in a route
+//! reached in no window, `project` handed no window and the answer kept for the app; a `Busy` of
+//! a `.reopen` met while an error is routed ends the routing; the app's error that no window
+//! shows is in the event; a cancel of a call of a closing window is refused. `Runtime.windowOf`
+//! names an open window by its kind and params, as `windows` lists it, and none once it closed or
+//! for an id never handed out.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -127,7 +127,7 @@ const Core = struct {
     dirty: bool = false,
     opened: u32 = 0,
     closed: u32 = 0,
-    /// The steps that heard their outcome while their call stopped (ADR 0237).
+    /// The steps that heard their outcome while their call stopped.
     heard_stopping: u32 = 0,
 
     pub fn state(_: *const Core, _: Allocator, _: []const Rt.Running) State {
@@ -491,7 +491,7 @@ test "a window whose start is concurrent, or fails to .stay, fails the machine w
     }
 }
 
-// ---- what a place with no window reads, and what a reopen leaves (ADR 0224) ----
+// ---- what a place with no window reads, and what a reopen leaves ----
 
 pub const Cases = struct {
     pub const holds_c = struct {

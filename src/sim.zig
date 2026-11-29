@@ -83,8 +83,8 @@
 //! (message_log.zig), and once it ended keeping every invariant, it is replayed through that log
 //! on a fresh core of its maker (`Options.replay_log`): the first message whose check differs is
 //! a violation, which names it and holds its line. So an app core that decides by more of a value
-//! than a log keeps of it, as by a secret's letters, is found (ADR 0249). An exploration replays
-//! each round whose number `Budget.replay_every` divides, every round by default.
+//! than a log keeps of it, as by a secret's letters, is found. An exploration replays each round
+//! whose number `Budget.replay_every` divides, every round by default.
 //!
 //!     const S = uim.sim.Simulation(M); // M = uim.Compiled(machine)
 //!     const budget: S.Budget = .{ .rounds = 2000, .messages = 20 };
@@ -176,11 +176,10 @@ pub const Options = struct {
     /// How likely a session through a host plays the shell for an effect: its host then has no
     /// executor of the effect and hands it to the session, which answers it as a shell does.
     shell_chance: f64 = 0.5,
-    /// Is a session that kept every invariant replayed through its message log
-    /// (docs/adr/0249-a-value-says-what-a-log-holds-of-it.md)? The session records each
-    /// message its runtime receives as a log holds it (`MessageLog`), and, once it ended, a
-    /// fresh core of its maker is handed the lines of the log, with no world, no executor and
-    /// no source: where the check of a message differs, the session ends as a violation that
+    /// Is a session that kept every invariant replayed through its message log? The session
+    /// records each message its runtime receives as a log holds it (`MessageLog`), and, once it
+    /// ended, a fresh core of its maker is handed the lines of the log, with no world, no executor
+    /// and no source: where the check of a message differs, the session ends as a violation that
     /// names the message and holds its line. So an app core that decides by more of a value
     /// than its `logged` keeps, as by a secret's letters, is found.
     replay_log: bool = true,
@@ -6581,7 +6580,7 @@ pub fn Simulation(comptime M: type) type {
 
             /// The action that cancels a question still open, where the last shown event offers
             /// it: that of the view a call asks with, on top of the first window in the event's
-            /// order that offers one (ADR 0251). The session ends the questions of several windows
+            /// order that offers one. The session ends the questions of several windows
             /// one at a time, an event apart. A window that closes, and a quit, offer no action:
             /// they end the question themselves, handing its call `Cancelled`.
             fn dismissal(s: *const Session) ?Simulator.Aimed {

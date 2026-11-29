@@ -1,8 +1,8 @@
-//! The simulator answers the condition of an app action as the runtime does
-//! (docs/adr/0267-an-action-takes-what-the-app-core-gives-it.md): an app action acts in no window,
-//! so the projections of what it is given are answered in no window, whichever window its view is
-//! shown in. The app core here answers per window: the note is pinned for the app, and not in a
-//! window, so the app's Look, offered only while its note is not pinned, is never offered.
+//! The simulator answers the condition of an app action as the runtime does: an app action acts
+//! in no window, so the projections of what it is given are answered in no window, whichever
+//! window its view is shown in. The app core here answers per window: the note is pinned for the
+//! app, and not in a window, so the app's Look, offered only while its note is not pinned, is
+//! never offered.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;

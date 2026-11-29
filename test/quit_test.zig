@@ -1,7 +1,7 @@
 //! A quit that waits for the calls that run (ui-machine-format.md, section 10): the action that
 //! quits is taken on every view, a dialog that takes no global action among them; with no call
 //! in flight the session finishes at the quit, and with some the runtime is quitting. It refuses
-//! every action, and every call stops (ADR 0237): one that waits for its turn ends at once, one a
+//! every action, and every call stops: one that waits for its turn ends at once, one a
 //! newer one replaced is waited for until its effect ends, and `step` hears each report with
 //! `stopping`, where a core that stops asks for no read; each end shows the views again,
 //! `quit` `waiting`, and `finished` follows the last. A host tells every job to stop at the quit, and an

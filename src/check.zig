@@ -24,13 +24,13 @@
 //!    some operation lists every effect, and a source posts kinds the machine
 //!    declares and starts tasks it has, none of them another source's too,
 //!    and has many runs only with a type of request.
-//!    The questions fit (`asking`, ADR 0251): an operation that asks names views the
+//!    The questions fit (`asking`): an operation that asks names views the
 //!    machine has, once each, is blocking or detached and cancellable, and lists no
 //!    effect called `ask` or `asked`; a view it asks with is a dialog without `requires`
 //!    or global actions, with an action that answers and one that cancels, whose other
 //!    actions stay, quit or close; no target opens it; `.answer` and `.cancel` are the
 //!    `do` of an action of such a view alone.
-//!    The quit fits (`quits`, ADR 0265): the operation a quit runs first (`at_quit`)
+//!    The quit fits (`quits`): the operation a quit runs first (`at_quit`)
 //!    goes on to `.quit`, has no error routes, takes no params, names no mode, and no
 //!    action, route, `then`, error route or task reaches it.
 //! 2. Every view, route and operation can be reached from `start`, an app
@@ -1816,7 +1816,7 @@ pub fn fieldWords(comptime d: def.Machine) ?[]const u8 {
 /// The first type of the machine named `Secret` among `T`, found at `at`, and the types it
 /// holds, or null; `def.Secret` is the library's own. The header names that one
 /// `<prefix>_Secret`, by which a shell knows a secret field, so no type of the machine has its
-/// name (ADR 0249).
+/// name.
 pub fn ownSecret(comptime at: []const u8, comptime T: type, comptime seen: *[]const type) ?[]const u8 {
     if (T == def.Secret or std.mem.indexOfScalar(type, seen.*, T) != null) return null;
     seen.* = seen.* ++ .{T};

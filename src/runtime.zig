@@ -119,7 +119,7 @@ pub const main_window: u64 = 1;
 /// `Failed` by a name that `Runtime(M).Failed` doesn't hide.
 const MachineFailed = Failed;
 
-/// Which part of a quit the app is in (ADR 0265).
+/// Which part of a quit the app is in.
 pub const Quit = enum(u32) {
     /// No quit is on its way.
     none = 0,
@@ -3353,7 +3353,7 @@ pub fn Runtime(comptime M: type) type {
         }
 
         /// An action sent to the window `w`, which is closing: it takes the action that quits
-        /// alone, whatever blocks (ADR 0265), and the quit is reached in no window, as an app
+        /// alone, whatever blocks, and the quit is reached in no window, as an app
         /// action sent to the app reaches it, since `w` takes no call more: the call a quit runs
         /// first is made in no window, and a question it asks there fails it.
         fn sendClosing(rt: *Self, w: *Window, action: M.Action, payload: M.Payload, revision: ?u64) Broken!Event {

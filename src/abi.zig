@@ -146,7 +146,7 @@ pub const Kind = enum(u32) { main = 0, dialog = 1, foldout = 2, popover = 3, men
 /// How an operation runs.
 pub const Mode = enum(u32) { blocking = 0, detached = 1, concurrent = 2 };
 
-/// Which part of a quit the app is in (ADR 0265): none, deciding, or waiting for the calls that run.
+/// Which part of a quit the app is in: none, deciding, or waiting for the calls that run.
 pub const Quit = rt_mod.Quit;
 
 /// An event. `type` says which of the pointers is set; the others are null,

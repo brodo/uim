@@ -1,10 +1,9 @@
-//! Error routes that fall back by where a call runs
-//! (docs/adr/0268-an-error-falls-back-to-the-routes-of-where-its-call-runs.md): an error an
-//! operation routes itself takes its own route, and only an error it leaves to others takes the
-//! routes of the kind of the window its call was made in, then the machine's; a call made in no
-//! window falls back to the machine's alone. The checks, the listing of the stacks and the
-//! simulator follow a fallback only where an operation leaves an error to it, the simulator counts
-//! a fallback once per place, and a fallback no operation leaves an error to is refused.
+//! Error routes that fall back by where a call runs: an error an operation routes itself takes
+//! its own route, and only an error it leaves to others takes the routes of the kind of the window
+//! its call was made in, then the machine's; a call made in no window falls back to the machine's
+//! alone. The checks, the listing of the stacks and the simulator follow a fallback only where an
+//! operation leaves an error to it, the simulator counts a fallback once per place, and a
+//! fallback no operation leaves an error to is refused.
 //!
 //! The machine is a document window and the app: the start and the save route an error of their
 //! own, the page routes none, so its error opens the window's error dialog where it runs in a

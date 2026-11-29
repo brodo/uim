@@ -1,9 +1,9 @@
-//! A question in the progress of a call that runs, answered in a dialog while the call goes on
-//! (the spike of ADR 0252). The effect `Work` of a
-//! detached, cancellable operation reports progress that carries a question; the app core keeps
-//! it from `onProgress`, and a view that requires that nothing is asked leaves to the dialog `Ask`,
-//! whose form has a secret field. The dialog's submit asks, from a concurrent operation, for the
-//! effect `Reply`, which names the call that asked and carries the secret, while that call runs.
+//! A question in the progress of a call that runs, answered in a dialog while the call goes on.
+//! The effect `Work` of a detached, cancellable operation reports progress that carries a
+//! question; the app core keeps it from `onProgress`, and a view that requires that nothing is
+//! asked leaves to the dialog `Ask`, whose form has a secret field. The dialog's submit asks,
+//! from a concurrent operation, for the effect `Reply`, which names the call that asked and
+//! carries the secret, while that call runs.
 //!
 //! - The dialog opens from the progress, over the window, and its answer reaches the app core
 //!   while the first call runs, as an effect that names it.
@@ -14,7 +14,7 @@
 //! - The dialog opens only where the view on top requires that nothing is asked: over another
 //!   dialog with no such `requires` it waits until that one closes. No view opens over whatever is
 //!   on top from a fact that is no action, and no action cancels a call, but for a question of a
-//!   call: that is `asks` (ADR 0251, asks_test.zig), which this machine doesn't use.
+//!   call: that is `asks` (asks_test.zig), which this machine doesn't use.
 //! - The session records and replays, its log holding no part of the secret.
 
 const std = @import("std");

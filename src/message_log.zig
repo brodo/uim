@@ -51,7 +51,7 @@
 //! declares `pub fn logged(x: T) T` is written, and hashed in the check of
 //! each line, as `logged(x)` (`typed.logged`), wherever a value of it is in a
 //! message, in `reopened` and in the settings; `uim.Secret` keeps only whether
-//! its text is empty. A replay reads `logged(x)` back as the value (ADR 0249).
+//! its text is empty. A replay reads `logged(x)` back as the value.
 //! It is written as `std.json.Stringify` writes the machine's Zig types, but
 //! for a float without a JSON number, which is the string `"NaN"`,
 //! `"Infinity"` or `"-Infinity"`, and a field of type `void`, which is `{}`. A text

@@ -1,8 +1,7 @@
 //! A question asked while its call is being cancelled is cancelled at once, and every hook of a
-//! call says whether it is being cancelled (docs/adr/0266-a-question-of-a-call-that-is-cancelling-is-cancelled.md).
-//! The operations `Op.Sync`, detached, and `Op.Fetch`, blocking, ask with `Ask` (ADR 0251); the
-//! effect `Work` ends with a result that may carry a question, and `Drop` gives up what it left
-//! waiting.
+//! call says whether it is being cancelled. The operations `Op.Sync`, detached, and `Op.Fetch`,
+//! blocking, ask with `Ask`; the effect `Work` ends with a result that may carry a question, and
+//! `Drop` gives up what it left waiting.
 //!
 //! - A cancel pressed while the effect is in flight, and the effect ends with a question all the
 //!   same: no dialog opens, `step` is handed the question cancelled in the same message, asks for

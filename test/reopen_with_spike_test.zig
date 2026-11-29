@@ -1,4 +1,4 @@
-//! The spike of `.reopenWith` (ADR 0239): a machine of two windows of a kind, where a call of
+//! The spike of `.reopenWith`: a machine of two windows of a kind, where a call of
 //! one ends at `.reopenWith` and its window takes the params the app core's `reopens` reads from
 //! what the call found. With params of its own, the window keeps its id and begins again at its
 //! kind's `start`; with params a window elsewhere has, that window comes to the front and this

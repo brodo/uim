@@ -34,11 +34,11 @@
 //!   error route; a detached one leaving the stack as it is, or with an error
 //!   route.
 //! - The call that holds the slot asks with each view its operation names in
-//!   `asks` (ADR 0251), over the stack, from every state it holds it in with
+//!   `asks`, over the stack, from every state it holds it in with
 //!   a view open. While that view is on top, its actions are taken as beside
 //!   a detached call, a blocking one's too; the call doesn't end; and an
 //!   answer or a cancel closes the view, the call holding the slot still.
-//! - The call a quit runs first (`at_quit`, ADR 0265) asks with each view its
+//! - The call a quit runs first (`at_quit`) asks with each view its
 //!   operation names over every stack with a view open: such a stack is
 //!   checked against the bound, and no state is listed from it, as nothing
 //!   happens while it asks but the end of its question.

@@ -1,4 +1,4 @@
-//! A condition reads a projection of the model that takes a param (ADR 0196):
+//! A condition reads a projection of the model that takes a param:
 //! what the compiled machine says of a projection, an action gated by the
 //! answer for the param of the top view, in a view's own action, a global
 //! one, a `requires` and a case of a route, of a param held as a `T` and as a

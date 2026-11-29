@@ -1,4 +1,4 @@
-//! A call that asks the person and waits for the answer (ADR 0251). The operations `Op.Fetch`,
+//! A call that asks the person and waits for the answer. The operations `Op.Fetch`,
 //! blocking, and `Op.Sync`, detached, name the dialog `Ask` in their `asks`; so do `Op.Solo`, the
 //! app's, and `Op.Early`, which runs before the first view `Lone` of a window of `Bare`, whose
 //! questions can't be asked. The effects `Work` and `Give` end with a result that may carry a question;

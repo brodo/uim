@@ -1,13 +1,12 @@
-//! A view an error route opens holds the error
-//! (docs/adr/0269-a-view-an-error-opens-holds-the-error.md): which operation failed, the error's
-//! name, its cause and its data, from when the routing of the error shows the view until it
-//! closes. The type of it is worked out per view from the compiled tables, as `call.action` is per
-//! operation: `M.FailedInto(view)` names the operations whose error routes open the view where they
-//! run, through routes and a `.replace`, before another operation is reached, a concurrent one
-//! among them, as an error `prepare` returns follows the route of every call. The hooks of a view
-//! are handed `void` for a view no error route opens, the error for one only error routes open,
-//! and `?` of it for one other ways open too, and a condition of a view's own action reads it as
-//! `.@"error"`.
+//! A view an error route opens holds the error: which operation failed, the error's name, its
+//! cause and its data, from when the routing of the error shows the view until it closes. The
+//! type of it is worked out per view from the compiled tables, as `call.action` is per
+//! operation: `M.FailedInto(view)` names the operations whose error routes open the view where
+//! they run, through routes and a `.replace`, before another operation is reached, a concurrent
+//! one among them, as an error `prepare` returns follows the route of every call. The hooks of a
+//! view are handed `void` for a view no error route opens, the error for one only error routes
+//! open, and `?` of it for one other ways open too, and a condition of a view's own action reads
+//! it as `.@"error"`.
 //!
 //! The machine uploads and downloads: a rejected upload opens a dialog that names the server's
 //! newer version from the error's data, a download that stops at conflicts one that lists the

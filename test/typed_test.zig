@@ -636,7 +636,7 @@ test "the header the build writes carries the doc comments of the machine's sour
         "     * and an empty line, which the header writes so that the comment ends where it should. */\n" ++
         "    uint32_t done;\n");
     // The library's own types, from its source.
-    try has("(ADR 0249). */\nstruct t_Secret {\n");
+    try has("hands it what the log holds. */\nstruct t_Secret {\n");
     // A header written without docs has none.
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();

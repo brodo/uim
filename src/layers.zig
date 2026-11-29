@@ -25,7 +25,7 @@
 //!
 //! `readFolder` lists every file of a folder under one layer, read when the
 //! test runs, so that a module of another package or a folder of a project's
-//! own needs no line per file (ADR 0128):
+//! own needs no line per file:
 //!
 //!     const lib = try check.readFolder(arena, std.testing.io, .cwd(), .{
 //!         .dir = sources ++ "/lib",
@@ -35,15 +35,14 @@
 //!     });
 //!
 //! `expectTypes` checks a layer by type besides: what the public declarations
-//! of its namespaces hold, take and return, whatever name the source gives it
-//! (ADR 0073). `expectTypesKnowing` knows the types of other modules than
-//! `std` by their path too (ADR 0129). A project names all the namespaces of
-//! a layer in one call, and the check raises the compiler's limit of branches
-//! its own work needs (ADR 0195).
+//! of its namespaces hold, take and return, whatever name the source gives it.
+//! `expectTypesKnowing` knows the types of other modules than `std` by their
+//! path too. A project names all the namespaces of a layer in one call, and
+//! the check raises the compiler's limit of branches its own work needs.
 //!
 //! Zig shows a namespace's public declarations alone, so a module checks the
-//! files its root imports privately from a test inside it (ADR 0197): a file of
-//! the module, which the root imports from a `test` declaration, imports the
+//! files its root imports privately from a test inside it: a file of the
+//! module, which the root imports from a `test` declaration, imports the
 //! module's files by path and gets the instances the module compiles. Its layer
 //! is one the module's layer names in `test_imports`, which a `test`
 //! declaration may import and no other code:
@@ -80,7 +79,7 @@ pub const Io = enum {
 };
 
 /// What `Io.none` refuses, and what it allows inside it. The clock is `std.Io.Clock`, and
-/// `std.time` holds only units and the calendar of `std.time.epoch` (ADR 0127).
+/// `std.time` holds only units and the calendar of `std.time.epoch`.
 const pure_refused = [_][]const u8{
     "std.Io",      "std.Thread",        "std.atomic",      "std.fs",
     "std.process", "std.os",            "std.posix",       "std.c",
@@ -97,7 +96,7 @@ const threads_refused = [_][]const u8{
 const threads_allowed = [_][]const u8{"std.fs.path"};
 
 /// What reads the process a core runs in: its arguments, its environment, its
-/// working directory and its user (ADR 0056).
+/// working directory and its user.
 const process_refused = [_][]const u8{
     "std.process.Init",                   "std.process.Args",                "std.process.currentPath",
     "std.process.currentPathAlloc",       "std.process.getUserInfo",         "std.process.posixGetUserInfo",
@@ -129,12 +128,12 @@ pub fn Layering(comptime Layer: type) type {
             imports: []const Layer,
             /// The layers whose files a `test` declaration of this one may import besides,
             /// anywhere in its body, such as the file of a module that checks the module's own
-            /// files by type (ADR 0197). An import anywhere else may not.
+            /// files by type. An import anywhere else may not.
             test_imports: []const Layer = &.{},
             /// The modules it may import by name, besides `std` and `builtin`.
             modules: []const []const u8 = &.{},
             io: Io,
-            /// Whether it may read the process it runs in (ADR 0056).
+            /// Whether it may read the process it runs in.
             reads_process: bool = false,
             /// More paths it may not use, such as a module's namespace.
             refused: []const []const u8 = &.{},
@@ -188,7 +187,7 @@ pub fn Layering(comptime Layer: type) type {
 
         /// The `.zig` files of `folder` with their source, read with `io` into `arena`, in the
         /// order of their paths: a project lists a module or a folder of its own under one
-        /// layer without naming each file, and still has every source to follow (ADR 0128).
+        /// layer without naming each file, and still has every source to follow.
         /// `folder.dir` is relative to `base`, such as `std.Io.Dir.cwd()`.
         /// `error.NoRootFile` if the folder has no file at the path of `folder.root`.
         pub fn readFolder(arena: Allocator, io: std.Io, base: std.Io.Dir, folder: Folder) ![]File {
@@ -294,8 +293,7 @@ pub fn Layering(comptime Layer: type) type {
         ///
         /// A project names every namespace of a layer in one call. The work grows with the
         /// types and the places the walk reaches, and the walk raises the compiler's limit of
-        /// backwards branches by that work itself, so the caller raises none for it
-        /// (ADR 0195).
+        /// backwards branches by that work itself, so the caller raises none for it.
         pub fn typeViolations(comptime rule: Rules, comptime namespaces: []const type) []const []const u8 {
             return typeViolationsKnowing(rule, &.{}, namespaces);
         }
@@ -303,7 +301,7 @@ pub fn Layering(comptime Layer: type) type {
         /// `typeViolations`, where a type of one of `modules` is known by its path too, as
         /// one of `std` is: a rule that refuses `lib.host` finds a type of `lib.host` by
         /// type. Unlike one of `std`, a type of a module that the rule doesn't refuse is
-        /// looked into (ADR 0129). Its work and its limit are those of `typeViolations`.
+        /// looked into. Its work and its limit are those of `typeViolations`.
         pub fn typeViolationsKnowing(
             comptime rule: Rules,
             comptime modules: []const Module,
@@ -347,7 +345,7 @@ pub fn Layering(comptime Layer: type) type {
             if (found.len != 0) return error.LayerViolated;
         }
 
-        /// The walk of the check by type (ADR 0195). It keeps what is left to look at on a stack
+        /// The walk of the check by type. It keeps what is left to look at on a stack
         /// of its own, and pushes what a type holds last first, so it looks at the types depth
         /// first, each in the order of its declarations, fields and parameters, and reports a
         /// type where it first reaches it. It remembers the types it has seen in a `TypeSet`. A
@@ -596,8 +594,8 @@ pub fn Layering(comptime Layer: type) type {
 /// The backwards branches the check by type allows itself for each place it reaches, besides
 /// `per_character` for each character of the type's name there, once for `std` and once for
 /// each module the walk knows types by, and `per_step` for each step of a place it makes into
-/// words (ADR 0195). About twice what a chain of 2000 types and a project's app core of 900
-/// types need, so that a walk that goes wrong still stops.
+/// words. About twice what a chain of 2000 types and a project's app core of 900 types need, so
+/// that a walk that goes wrong still stops.
 const per_place = 100;
 const per_character = 12;
 const per_step = 20;

@@ -1,8 +1,8 @@
-//! The simulator with windows (ADR 0216, its steps 5 and 6), on the machine of two kinds of
-//! windows_machine.zig. An exploration reaches the points of each kind, a session has two windows
-//! of one kind and of two kinds at once and sends the app's actions to no window, an invariant
-//! that fails names its window, a quit leaves a window whose close waited as it is, and a session
-//! through a host sends to every window and to the app.
+//! The simulator with windows, on the machine of two kinds of windows_machine.zig. An exploration
+//! reaches the points of each kind, a session has two windows of one kind and of two kinds at
+//! once and sends the app's actions to no window, an invariant that fails names its window, a
+//! quit leaves a window whose close waited as it is, and a session through a host sends to every
+//! window and to the app.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;

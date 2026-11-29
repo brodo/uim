@@ -1,4 +1,4 @@
-//! The spike of the turns of effects (ADR 0216): calls of two subjects each ask for effects of
+//! The spike of the turns of effects: calls of two subjects each ask for effects of
 //! one turn at several steps, explored at random with quits, cancels and replaced calls among
 //! them. After every message no two effects of the turn are in flight, a step waits only while
 //! one is and only behind steps that asked before it, and no call is left waiting: once every

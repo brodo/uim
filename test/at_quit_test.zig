@@ -1,5 +1,4 @@
-//! A quit runs the machine's quit operation first, whatever blocks
-//! (docs/adr/0265-a-quit-runs-the-machines-quit-operation-whatever-blocks.md). The machine `Saves`
+//! A quit runs the machine's quit operation first, whatever blocks. The machine `Saves`
 //! names `Op.Save` its `at_quit`, which writes and then, where the app core says so, asks with
 //! `SaveDialog`; its action that quits is the app's `quit`, whose `do` is `.quit`. Its start is a
 //! blocking call in no window; `Op.Work` a blocking call of a window, which goes on to a dialog;

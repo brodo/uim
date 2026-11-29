@@ -18,8 +18,8 @@
 //! Memory: the store copies what it is handed, each form into an arena of
 //! its own, and frees it when the form is closed, set again or the store is
 //! deinitialized; it overwrites the bytes of each `uim.Secret` it held before
-//! it frees them (ADR 0249). What `get` returns is valid until the form
-//! changes. When memory runs out, it aborts, as the runtime does.
+//! it frees them. What `get` returns is valid until the form changes. When
+//! memory runs out, it aborts, as the runtime does.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;

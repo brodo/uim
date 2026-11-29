@@ -1,9 +1,8 @@
-//! The app's error has a model the app core builds
-//! (docs/adr/0270-the-apps-error-has-a-model-the-app-core-builds.md): the error of a call made in
-//! no window whose route goes on in no window is the app's, which no view shows. A machine that
-//! names `app_error_model` has the app core's `appErrorModel` build it from the operation that
-//! failed and the error, once for each event that carries the error, and the event carries the
-//! model beside it. `M.FailedInTheApp` names the operations whose error can stay the app's, worked
+//! The app's error has a model the app core builds: the error of a call made in no window whose
+//! route goes on in no window is the app's, which no view shows. A machine that names
+//! `app_error_model` has the app core's `appErrorModel` build it from the operation that failed
+//! and the error, once for each event that carries the error, and the event carries the model
+//! beside it. `M.FailedInTheApp` names the operations whose error can stay the app's, worked
 //! out from the compiled tables: reached in no window, with a route they take there, not quiet,
 //! that goes on in no window, through a route too, a concurrent one among them, as an error
 //! `prepare` returns follows the route of every call. The hook words each in a `switch` with no

@@ -1,4 +1,4 @@
-//! A session of the simulator ends with a question open (ADR 0251). The machine has no action
+//! A session of the simulator ends with a question open. The machine has no action
 //! that quits, so a session whose budget is sent ends once the runtime holds no call; a call that
 //! asks holds on until its question ends. Every `Work` ends with a question, in two windows, so
 //! most sessions send their budget while one is open, or two are. The session dismisses each

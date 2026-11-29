@@ -1,7 +1,7 @@
 //! The exploration of sessions through a host on a scheduler (`Simulation(M).exploreScheduled`,
-//! architecture.md section 5.1; docs/adr/0243-the-simulation-runs-through-the-host-alone.md):
-//! a round is a session of turns (`uim.sim.Turn`, `courseTurns`), each a seed from a place on,
-//! and goes on from the place where an earlier session reached something new (`uim.sim.Prefix`).
+//! architecture.md section 5.1): a round is a session of turns (`uim.sim.Turn`, `courseTurns`),
+//! each a seed from a place on, and goes on from the place where an earlier session reached
+//! something new (`uim.sim.Prefix`).
 //!
 //! The machine is that of hosted_points_test.zig, which has a point of every kind but those of
 //! the windows, of a form and of a source of many runs, and its fault: the world's check holds

@@ -573,8 +573,7 @@ pub const Instant = struct {
 /// secret field: the header has it as the struct `<prefix>_Secret` with its
 /// text, by which a shell draws it as a field that hides what is typed. The
 /// store of the forms overwrites its bytes before it frees them. The app core
-/// sees what was typed; a replay of a log hands it what the log holds
-/// (ADR 0249).
+/// sees what was typed; a replay of a log hands it what the log holds.
 pub const Secret = struct {
     text: []const u8,
 

@@ -1,8 +1,7 @@
 //! A task's call follows no route: an error its `prepare` returns, and every error of its steps,
-//! are the app core's alone. So `M.FailedInTheApp` (docs/adr/0270-the-apps-error-has-a-model-the-
-//! app-core-builds.md) and `M.FailedInto(view)` (docs/adr/0269-a-view-an-error-opens-holds-the-
-//! error.md) name no operation that only a task runs, though the routes it would take go on in no
-//! window or open a view.
+//! are the app core's alone. So `M.FailedInTheApp`, the operations whose error can stay the
+//! app's, and `M.FailedInto(view)`, those whose error opens the view, name no operation that only
+//! a task runs, though the routes it would take go on in no window or open a view.
 //!
 //! The machine opens a page, an app action, and refreshes, a task of the app, both in no window,
 //! where the machine's route stays; a document saves, an action of its view, and polls, a task of

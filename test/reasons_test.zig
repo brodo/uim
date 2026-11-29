@@ -1,5 +1,5 @@
-//! An action that is not offered says why, by a reason of its condition
-//! (ADR 0178), on the machine in reasons_machine.zig: the reasons of the
+//! An action that is not offered says why, by a reason of its condition,
+//! on the machine in reasons_machine.zig: the reasons of the
 //! compiled machine and those each view can give, the `withheld` of a shown
 //! event and its words, what stays absent, the rest of the machine reading a
 //! reason as a condition that doesn't hold, the rejection of a withheld

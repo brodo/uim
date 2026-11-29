@@ -1,4 +1,4 @@
-//! The spike of the calls that stop (ADR 0237): a machine of two document windows, where a call
+//! The spike of the calls that stop: a machine of two document windows, where a call
 //! that writes and one that reads run in the window that closes, and a third waits for the turn
 //! of an effect behind a call of the other window. Each `step` hears its outcome with
 //! `stopping`; the effect a stopping call asks for after comes marked, to be told to stop as it

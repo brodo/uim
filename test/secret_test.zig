@@ -1,5 +1,4 @@
-//! A value that says what a log holds of it
-//! (docs/adr/0249-a-value-says-what-a-log-holds-of-it.md): a type of a machine that declares
+//! A value that says what a log holds of it: a type of a machine that declares
 //! `pub fn logged(x: T) T` is written to a log as `logged(x)` and hashed so in the check of each
 //! line. `uim.Secret`, a text whose `logged` keeps only whether it is empty, is a field of the
 //! form of a sign-in dialog, whose submit asks for an effect that carries it. The log of a

@@ -1,6 +1,5 @@
-//! What `uim-gen` relies on to find the doc comment of a type of the header
-//! (docs/adr/0262-the-header-carries-the-doc-comments-of-the-source.md): Zig
-//! names a type by the path of its file below the folder of its module's
+//! What `uim-gen` relies on to find the doc comment of a type of the header:
+//! Zig names a type by the path of its file below the folder of its module's
 //! root, its folders and its name without `.zig` joined by dots, then by the
 //! declarations it is in. The root file of the module is named by its own
 //! name, not the module's. A Zig that names otherwise fails here.
