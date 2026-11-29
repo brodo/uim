@@ -76,7 +76,8 @@
 //! a round that reaches it is a violation. It runs each seed it is given on a thread of its own,
 //! and returns the violation of the first seed in the list that found one, named by its round, and
 //! a `Coverage` of all of them: the points a seed reached, each with the shortest prefix, how many
-//! seeds reached it and the seed of its prefix, and those every seed missed. A violation is not
+//! seeds reached it and the seed of its prefix, and those every seed missed, which
+//! `Coverage.writeMissed` writes with why a stale point no call could reach is missed. A violation is not
 //! made shorter: its turns run its session again to it, and its history replays to it.
 //!
 //! A session through a host records the messages of its runtime as a message log holds them
@@ -90,7 +91,10 @@
 //!     const budget: S.Budget = .{ .rounds = 2000, .messages = 20 };
 //!     const found = try S.exploreScheduled(gpa, io, &maker, &.{ 1, 2 }, budget);
 //!     defer found.deinit();
-//!     for (found.coverage.missed) |p| std.debug.print("{f}\n", .{p});
+//!     var missed: std.Io.Writer.Allocating = .init(gpa);
+//!     defer missed.deinit();
+//!     try found.coverage.writeMissed(&missed.writer);
+//!     std.debug.print("{s}", .{missed.written()});
 //!
 //!     if (try S.simulateScheduled(gpa, &maker, 7, 400)) |found| {
 //!         defer found.deinit();
@@ -3625,6 +3629,8 @@ pub fn Simulation(comptime M: type) type {
                 if (comptime has_effects) if (sim.explorer) |ex| for (started) |asks| {
                     const effect = asks.waitsFor().?;
                     ex.asks(effect);
+                    if (tables.operations[@backingInt(asks.call.op)].asks.len != 0)
+                        ex.asked_by_asking.set(@backingInt(effect));
                     const before: Key = .{ .id = asks.call.id, .step = asks.step -| 1 };
                     if (asks.step != 0) if (sim.tally.asked.get(before)) |first| {
                         ex.follows.set(@as(usize, @backingInt(first.effect)) * effect_count + @backingInt(effect));
@@ -4729,6 +4735,27 @@ pub fn Simulation(comptime M: type) type {
             rounds: usize,
             /// The exploration of each seed, in the order of the seeds.
             explorations: []const Exploration,
+            /// What the calls of all the seeds did around the effects they asked for, which tells
+            /// a stale point no call could reach (`writeMissed`).
+            steps: Steps = .{},
+
+            /// For each two effects, at `first * effect_count + next`, whether a call asked for
+            /// `next` at the step right after one that asked for `first`; and for each effect,
+            /// whether a call of an operation that names views in its `asks` asked for it, which
+            /// may ask the person after it.
+            pub const Steps = struct {
+                follows: std.bit_set.Static(effect_count * effect_count) = .empty,
+                asked_by_asking: std.bit_set.Static(effect_count) = .empty,
+            };
+
+            /// Where an effect stands in every call that asked for it, of a stale point that no
+            /// call could reach: no call went on after it, nor could ask the person after it.
+            pub const Ends = enum {
+                /// No call asked for another effect before it either.
+                only_step,
+                /// A call asked for another effect before it.
+                last_step,
+            };
 
             /// A point and its prefix: the place of a session where it was reached first, or
             /// the shortest that reached it since; of the seeds that reached it, the shortest,
@@ -4788,6 +4815,38 @@ pub fn Simulation(comptime M: type) type {
                     try w.writeAll("\n");
                 };
             }
+
+            /// Writes the points every seed missed, a line each, as Zig a list of points takes
+            /// it. A stale point of an effect that ended every call that asked for it says so:
+            /// the effect is the only step, or the last, of each, and `ends_call` on it is what
+            /// says that an exploration has no such point.
+            pub fn writeMissed(c: *const Coverage, w: *std.Io.Writer) std.Io.Writer.Error!void {
+                for (c.missed) |p| {
+                    try w.print("    {f},", .{p});
+                    if (c.endsCalls(p)) |stands| try w.print(
+                        " // {t} is the {s} step of every call that asked for it: `.ends_call = true` on the" ++
+                            " effect says so, and an exploration has no stale point of it",
+                        .{ p.stale, if (stands == .only_step) "only" else "last" },
+                    );
+                    try w.writeAll("\n");
+                }
+            }
+
+            /// Where the effect of `p` stands in every call that asked for it, for a stale point
+            /// no call could reach: a call asked for it, and none asked for an effect after it,
+            /// nor was of an operation that may ask the person after it. Null for any other point.
+            pub fn endsCalls(c: *const Coverage, p: Point) ?Ends {
+                if (comptime effect_count == 0) return null;
+                if (p != .stale) return null;
+                const e: usize = @backingInt(p.stale);
+                if (!c.has(.{ .asked = p.stale }) or c.steps.asked_by_asking.isSet(e)) return null;
+                var after_another = false;
+                for (0..effect_count) |x| {
+                    if (c.steps.follows.isSet(e * effect_count + x)) return null;
+                    if (c.steps.follows.isSet(x * effect_count + e)) after_another = true;
+                }
+                return if (after_another) .last_step else .only_step;
+            }
         };
 
         /// An exploration: the prefixes it keeps, at most one per point and
@@ -4845,6 +4904,9 @@ pub fn Simulation(comptime M: type) type {
             /// For each two effects, at `first * effect_count + next`, whether a call asked for
             /// `next` at the step right after one that asked for `first` (`Known.shells`).
             follows: std.bit_set.Static(effect_count * effect_count) = .empty,
+            /// For each effect, whether a call of an operation that names views in its `asks`
+            /// asked for it (`Coverage.Steps`).
+            asked_by_asking: Effects = .empty,
             /// Draws the effect a round's last turn aims a late report at (`Known.shells`).
             aim: std.Random.DefaultPrng,
             /// For each effect, the number of the message of this round after which a call first
@@ -5408,6 +5470,7 @@ pub fn Simulation(comptime M: type) type {
                     .missed = missed.items,
                     .rounds = rounds,
                     .explorations = explorations,
+                    .steps = .{ .follows = ex.follows, .asked_by_asking = ex.asked_by_asking },
                 };
                 ex.corpus = .init(ex.gpa);
                 return c;
@@ -5456,9 +5519,12 @@ pub fn Simulation(comptime M: type) type {
             defer gpa.free(at);
             @memset(at, 0);
             var rounds: usize = 0;
+            var steps: C.Steps = .{};
             for (explored, explorations) |each, *e| {
                 e.* = each.coverage.explorations[0];
                 rounds += each.coverage.rounds;
+                steps.follows.setUnion(each.coverage.steps.follows);
+                steps.asked_by_asking.setUnion(each.coverage.steps.asked_by_asking);
             }
             var reached_: std.ArrayList(C.Reached) = .empty;
             var missed: std.ArrayList(Point) = .empty;
@@ -5486,6 +5552,7 @@ pub fn Simulation(comptime M: type) type {
                 .missed = missed.items,
                 .rounds = rounds,
                 .explorations = explorations,
+                .steps = steps,
             };
         }
 

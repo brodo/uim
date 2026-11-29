@@ -304,7 +304,10 @@ test "an exploration reaches every point of the machine" {
         std.debug.print("{f}\n", .{violation});
         return error.TestUnexpectedResult;
     }
-    for (explored.coverage.missed) |point| std.debug.print("missed: {f}\n", .{point});
+    var missed: std.Io.Writer.Allocating = .init(gpa);
+    defer missed.deinit();
+    try explored.coverage.writeMissed(&missed.writer);
+    std.debug.print("{s}", .{missed.written()});
     try expectEqual(0, explored.coverage.missed.len);
 }
 ```
@@ -328,9 +331,10 @@ test "an exploration reaches every point of the machine" {
   what no round did yet: an action never sent in its view, an error an effect never ended with,
   a way of a route never taken. Each seed runs on a thread of its own. It returns the violation of
   the first seed in its list that found one, and a `Coverage`: the points every seed missed
-  (`coverage.missed`), and for each point reached the shortest session that reaches it and how
-  many seeds reached it. `budget` bounds the rounds and the messages of each (`S.Budget`); it ends
-  sooner once every point is reached but those of `never`.
+  (`coverage.missed`, which `coverage.writeMissed(w)` writes a line each), and for each point
+  reached the shortest session that reaches it and how many seeds reached it. `budget` bounds
+  the rounds and the messages of each (`S.Budget`); it ends sooner once every point is reached
+  but those of `never`.
 
 ## 5. Points
 
@@ -344,7 +348,10 @@ call left, refused as stale. `S.points` lists them all, built at compile time fr
 
 What the machine says can't happen has no point: an action whose condition can't hold in a view,
 a way of a route no place takes, a report late for an effect that ends its call (`ends_call`).
-What only the app core or the world keeps out, the maker names in `never`. The shelf's world has
+What only the app core or the world keeps out, the maker names in `never`. An effect that is the
+only step of every call that asks for it, or the last, and lacks `ends_call`, has a stale point
+no call reaches: `writeMissed` says so on its line, where a call asked for the effect, none asked
+for another after it, and none was of an operation that may ask the person after it. The shelf's world has
 no `disturb`, so the file never changes from outside without a word, and `.changed` is never.
 
 A project's own tests reach points too: `S.Counter` counts the points a runtime reaches whoever

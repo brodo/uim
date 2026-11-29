@@ -1168,7 +1168,11 @@ not compile, and a test asks first and is skipped:
   (**A counter**, above), and fails on any other missed. `writeThin(w, n)` writes the points
   fewer than `n` seeds reached, as a list of points with the count of each and the script its
   prefix takes, where it takes one, so a test shows on
-  request a point few seeds reach, without failing on it.
+  request a point few seeds reach, without failing on it. `writeMissed(w)` writes the points every
+  seed missed, as such a list, and says on the line of a stale point that no call could reach
+  that its effect is the only step, or the last, of every call that asked for it, which
+  `ends_call` on the effect says (`endsCalls`): a call asked for the effect, none asked for
+  another after it, and none was of an operation with `asks`, which may ask the person after it.
 
 A **process that ends in a session** names it on its standard error (`src/sessions.zig`,
 `sim.sessions`). An assertion that fails, in the runtime, the host or an app core, ends the

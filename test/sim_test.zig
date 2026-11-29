@@ -1595,6 +1595,15 @@ test "an exploration reaches a view that random sessions of as many messages do 
     try expectEqual(S.Point{ .stale = .Open }, coverage.missed[1]);
     try expect(coverage.missed[2] == .changed);
     try expectEqual(rounds, coverage.rounds);
+    // The report of the missed points says why the stale point is: `Open` is the only step of
+    // its calls, which `ends_call` says.
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try coverage.writeMissed(&out.writer);
+    try expectEqualStrings("    .{ .otherwise = .Gate },\n" ++
+        "    .{ .stale = .Open }, // Open is the only step of every call that asked for it: " ++
+        "`.ends_call = true` on the effect says so, and an exploration has no stale point of it\n" ++
+        "    .changed,\n", out.written());
 
     // The session of a prefix's turns runs to its point.
     for (coverage.reached) |r| {
@@ -1603,6 +1612,75 @@ test "an exploration reaches a view that random sessions of as many messages do 
         course.deinit();
         if (r.point == .view and r.point.view == .Vault) try expect(seen.contains(.Vault));
     }
+}
+
+/// A machine of four effects: `Op.Two` asks for `First` and then `Last`, `Op.One` for `Only`,
+/// and `Op.Ask`, which may ask the person, for `Asked`; `Never` is asked for by none.
+const steps_machine: uim.Machine = .{
+    .start = .to(.Home),
+    .state = struct {},
+    .views = &.{
+        .{ .name = .Home, .kind = .main, .actions = &.{
+            .{ .name = .two, .do = .to(.@"Op.Two") },
+            .{ .name = .one, .do = .to(.@"Op.One") },
+            .{ .name = .ask, .do = .to(.@"Op.Ask") },
+        } },
+        .{ .name = .Ask, .kind = .dialog, .actions = &.{
+            .{ .name = .yes, .do = .answer },
+            .{ .name = .no, .do = .cancel },
+        } },
+    },
+    .operations = &.{
+        .{ .name = .@"Op.Two", .then = .stay, .effects = &.{ .First, .Last, .Never } },
+        .{ .name = .@"Op.One", .then = .stay, .effects = &.{.Only} },
+        .{ .name = .@"Op.Ask", .then = .stay, .cancellable = true, .effects = &.{.Asked}, .asks = &.{.Ask} },
+    },
+    .effects = &.{
+        .{ .name = .First }, .{ .name = .Last }, .{ .name = .Only }, .{ .name = .Asked }, .{ .name = .Never },
+    },
+    .errors = &.{.{ .name = .any, .do = .stay }},
+};
+
+test "the report of the missed points says which stale points no call could reach, and only those" {
+    const M = uim.Compiled(steps_machine);
+    const S = sim.Simulation(M);
+    const effects = @typeInfo(M.Effect).@"enum".field_names.len;
+    var steps: S.Coverage.Steps = .{};
+    steps.follows.set(@as(usize, @backingInt(M.Effect.First)) * effects + @backingInt(M.Effect.Last));
+    steps.asked_by_asking.set(@backingInt(M.Effect.Asked));
+    const at: S.Prefix = .{ .turns = &.{}, .at = 0 };
+    var reached: [4]S.Coverage.Reached = undefined;
+    for (&reached, [_]M.Effect{ .First, .Last, .Only, .Asked }) |*r, e| {
+        r.* = .{ .point = .{ .asked = e }, .prefix = at, .seed = 1, .seeds = 1 };
+    }
+    const missed = [_]S.Point{
+        .{ .stale = .First }, .{ .stale = .Last }, .{ .stale = .Only }, .{ .stale = .Asked }, .{ .stale = .Never },
+    };
+    const coverage: S.Coverage = .{
+        .arena = undefined,
+        .reached = &reached,
+        .missed = &missed,
+        .rounds = 1,
+        .explorations = &.{},
+        .steps = steps,
+    };
+    // A call went on after `First`; one may have asked the person after `Asked`; and no call
+    // asked for `Never`, whose stale point is missed with its `asked`.
+    try expectEqual(null, coverage.endsCalls(.{ .stale = .First }));
+    try expectEqual(.last_step, coverage.endsCalls(.{ .stale = .Last }).?);
+    try expectEqual(.only_step, coverage.endsCalls(.{ .stale = .Only }).?);
+    try expectEqual(null, coverage.endsCalls(.{ .stale = .Asked }));
+    try expectEqual(null, coverage.endsCalls(.{ .stale = .Never }));
+    try expectEqual(null, coverage.endsCalls(.{ .asked = .Never }));
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try coverage.writeMissed(&out.writer);
+    const says = "`.ends_call = true` on the effect says so, and an exploration has no stale point of it\n";
+    try expectEqualStrings("    .{ .stale = .First },\n" ++
+        "    .{ .stale = .Last }, // Last is the last step of every call that asked for it: " ++ says ++
+        "    .{ .stale = .Only }, // Only is the only step of every call that asked for it: " ++ says ++
+        "    .{ .stale = .Asked },\n" ++
+        "    .{ .stale = .Never },\n", out.written());
 }
 
 /// The app core and the world of `machines.dial`: `up` turns the dial a step

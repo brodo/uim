@@ -163,7 +163,10 @@ test "an exploration reaches every point of the machine" {
         std.debug.print("{f}\n", .{violation});
         return error.TestUnexpectedResult;
     }
-    for (explored.coverage.missed) |point| std.debug.print("missed: {f}\n", .{point});
+    var missed: std.Io.Writer.Allocating = .init(gpa);
+    defer missed.deinit();
+    try explored.coverage.writeMissed(&missed.writer);
+    std.debug.print("{s}", .{missed.written()});
     try expectEqual(0, explored.coverage.missed.len);
 }
 // doc:end
