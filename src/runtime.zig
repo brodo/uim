@@ -1929,6 +1929,9 @@ pub fn Runtime(comptime M: type) type {
         background: std.AutoArrayHashMapUnmanaged(u64, *Box) = .empty,
         /// The calls a newer one replaced while an effect of theirs was in flight.
         draining: std.AutoArrayHashMapUnmanaged(u64, *Box) = .empty,
+        /// Every call the runtime holds, in a slot, in the background or draining, in the order
+        /// of their ids: the order `calls` lists them in. It holds what those own.
+        held: std.ArrayList(*Box) = .empty,
         started: std.ArrayList(u64) = .empty,
         next_id: u64 = 1,
         /// Counts the steps that asked for an effect, in the order they did:
@@ -2195,6 +2198,7 @@ pub fn Runtime(comptime M: type) type {
             rt.background.deinit(rt.gpa);
             for (rt.draining.values()) |b| rt.freeBox(b);
             rt.draining.deinit(rt.gpa);
+            rt.held.deinit(rt.gpa);
             rt.started.deinit(rt.gpa);
             rt.arena.deinit();
             rt.shown_arena.deinit();
@@ -2224,6 +2228,7 @@ pub fn Runtime(comptime M: type) type {
             assert(rt.opened.items.len == 0 and rt.next_window == main_window);
             assert(rt.next_id == 1 and rt.next_run == 1 and rt.next_asked == 1);
             assert(rt.app_slot.pending == null and rt.background.count() == 0 and rt.draining.count() == 0);
+            assert(rt.held.items.len == 0);
             rt.status = .running;
             rt.begin();
             return rt.after(rt.guard(rt.resolveTarget(null, tables.start, null, .none, .{}, null, null, null)));
@@ -2507,18 +2512,31 @@ pub fn Runtime(comptime M: type) type {
         /// `a`: the order of the calls of one subject, and of the steps of
         /// one turn, as a simulation reads it.
         pub fn calls(rt: *const Self, a: Allocator) []const InTurn {
-            var out: std.ArrayList(InTurn) = .empty;
-            for (rt.slotted(a)) |p| must(out.append(a, inTurn(p)));
-            for (rt.background.values()) |b| must(out.append(a, inTurn(b)));
-            for (rt.draining.values()) |b| must(out.append(a, inTurn(b)));
-            // No two calls share an id, so an unstable sort orders them as a stable one does,
-            // without the buffer of 512 items a stable sort fills in a safe build at each call.
-            std.mem.sortUnstable(InTurn, out.items, {}, struct {
-                fn less(_: void, x: InTurn, y: InTurn) bool {
-                    return x.request.call.id < y.request.call.id;
-                }
-            }.less);
-            return out.items;
+            const out = must(a.alloc(InTurn, rt.held.items.len));
+            for (rt.held.items, out) |box, *c| c.* = inTurn(box);
+            return out;
+        }
+
+        /// Holds the call of `box`, which was just listed in a slot or in the background, among
+        /// `held`, in the order of the ids.
+        fn hold(rt: *Self, box: *Box) void {
+            const id = box.request.call.id;
+            const at = std.sort.lowerBound(*Box, rt.held.items, id, orderOfId);
+            // Its id is its own: no call the runtime holds has it.
+            assert(at == rt.held.items.len or rt.held.items[at].request.call.id != id);
+            must(rt.held.insert(rt.gpa, at, box));
+        }
+
+        /// Lets go of the call of `box`, which left its slot, the background or the calls that
+        /// drain.
+        fn unhold(rt: *Self, box: *Box) void {
+            const at = std.sort.binarySearch(*Box, rt.held.items, box.request.call.id, orderOfId).?;
+            assert(rt.held.items[at] == box);
+            _ = rt.held.orderedRemove(at);
+        }
+
+        fn orderOfId(id: u64, box: *Box) std.math.Order {
+            return std.math.order(id, box.request.call.id);
         }
 
         /// A call the runtime holds, where it is in its subject's turn, and,
@@ -2540,14 +2558,20 @@ pub fn Runtime(comptime M: type) type {
         };
 
         fn inTurn(box: *const Box) InTurn {
-            return .{ .request = &box.request, .turn = box.turn, .effect_turn = switch (box.in_effect_turn) {
-                .none => null,
-                .waits, .holds => .{
-                    .turn = M.turnOf(box.request.waitsFor().?).?,
-                    .holds = box.in_effect_turn == .holds,
-                    .asked = box.asked,
-                },
+            const taken = effectTurnOf(box) orelse return .{ .request = &box.request, .turn = box.turn };
+            return .{ .request = &box.request, .turn = box.turn, .effect_turn = .{
+                .turn = taken,
+                .holds = box.in_effect_turn == .holds,
+                .asked = box.asked,
             } };
+        }
+
+        /// The turn the step of `box` holds or waits for, null for none.
+        fn effectTurnOf(box: *const Box) ?M.Turn {
+            return switch (box.in_effect_turn) {
+                .none => null,
+                .waits, .holds => M.turnOf(box.request.waitsFor().?).?,
+            };
         }
 
         /// Delivers a user action with the payload of its type, `{}` for an
@@ -3573,6 +3597,7 @@ pub fn Runtime(comptime M: type) type {
                     rt.fillRequest(box, request_of);
                     assert(!rt.background.contains(call.id));
                     must(rt.background.put(rt.gpa, call.id, box));
+                    rt.hold(box);
                     keep = true;
                     rt.changed();
                     // Ended at its first step, it is the app core's like any other outcome of a task.
@@ -3629,6 +3654,7 @@ pub fn Runtime(comptime M: type) type {
                     rt.fillRequest(box, request_of);
                     assert(!rt.background.contains(call.id));
                     must(rt.background.put(rt.gpa, call.id, box));
+                    rt.hold(box);
                     keep = true;
                     rt.quit_call = call.id;
                     rt.changed();
@@ -3661,8 +3687,8 @@ pub fn Runtime(comptime M: type) type {
             rt.withdrawn += 1;
             rt.probed(.quit_withdrawn);
             rt.changed();
-            for (rt.calls(rt.scratch.allocator())) |held| {
-                const box: *Box = @alignCast(@fieldParentPtr("request", @constCast(held.request)));
+            // A question shown may change the calls held.
+            for (must(rt.scratch.allocator().dupe(*Box, rt.held.items))) |box| {
                 if (box.asking != null and box.ask_params != null) try rt.showAsked(box);
             }
             var i: usize = 0;
@@ -3712,13 +3738,12 @@ pub fn Runtime(comptime M: type) type {
         fn stopCalls(rt: *Self, of: ?u64) Broken!?Event {
             const a = rt.scratch.allocator();
             var at_turn: std.ArrayList(u64) = .empty;
-            for (rt.calls(a)) |held| {
-                const box: *Box = @alignCast(@fieldParentPtr("request", @constCast(held.request)));
+            // A call that waits for its subject ends on the way, and leaves the calls held.
+            for (must(a.dupe(*Box, rt.held.items))) |box| {
                 if (of) |id| if (box.window != id) continue;
                 box.once_more = false;
                 box.stopping = true;
-                assert(held.turn == box.turn);
-                if (held.turn == .waiting) {
+                if (box.turn == .waiting) {
                     // It waits for its subject: no step of it was asked for, and no effect.
                     assert(box.request.step == 0 and box.request.effect == null);
                     assert(box.in_effect_turn == .none);
@@ -3771,10 +3796,7 @@ pub fn Runtime(comptime M: type) type {
 
         /// Does a call of the window `id` run, or wait for an effect a newer call replaced?
         fn windowHasCalls(rt: *Self, id: u64) bool {
-            for (rt.calls(rt.scratch.allocator())) |held| {
-                const box: *const Box = @alignCast(@fieldParentPtr("request", held.request));
-                if (box.window == id) return true;
-            }
+            for (rt.held.items) |box| if (box.window == id) return true;
             return false;
         }
 
@@ -3826,6 +3848,7 @@ pub fn Runtime(comptime M: type) type {
                 // It was replaced with an effect in flight, which it still waited for.
                 assert(entry.value.turn == .draining and entry.value.in_effect_turn != .waits);
                 assert(entry.value.request.effect != null and entry.value.request.background());
+                rt.unhold(entry.value);
                 rt.release(entry.value);
                 rt.freeBox(entry.value);
                 rt.changed();
@@ -4051,10 +4074,9 @@ pub fn Runtime(comptime M: type) type {
         fn beginWaiting(rt: *Self) Broken!?Event {
             var event: ?Event = null;
             outer: while (true) {
-                const held = rt.calls(rt.scratch.allocator());
-                for (held) |h| {
-                    if (h.turn != .waiting) continue;
-                    const box: *Box = @alignCast(@fieldParentPtr("request", @constCast(h.request)));
+                // Each call that goes on changes the calls held: the loop begins again after it.
+                for (rt.held.items) |box| {
+                    if (box.turn != .waiting) continue;
                     if (rt.turnTaken(box)) continue;
                     const went = rt.advance(box, null);
                     if (went == .going) continue :outer;
@@ -4113,8 +4135,8 @@ pub fn Runtime(comptime M: type) type {
             const subject = box.request.subject orelse return false;
             if (reads(&box.request)) return false;
             const id = box.request.call.id;
-            for (rt.calls(rt.scratch.allocator())) |h| {
-                if (h.request.call.id == id or reads(h.request)) continue;
+            for (rt.held.items) |h| {
+                if (h.request.call.id == id or reads(&h.request)) continue;
                 const before = h.turn != .waiting or h.request.call.id < id;
                 if (before and sameSubject(subject, h.request.subject)) return true;
             }
@@ -4133,10 +4155,9 @@ pub fn Runtime(comptime M: type) type {
         /// Does another call's step hold `turn`, its effect in flight, or wait for it? Every
         /// step that waits asked before `box`'s, which asks now.
         fn effectTurnTaken(rt: *Self, taken: M.Turn, box: *const Box) bool {
-            for (rt.calls(rt.scratch.allocator())) |h| {
-                if (h.request == &box.request) continue;
-                const t = h.effect_turn orelse continue;
-                if (t.turn == taken) return true;
+            for (rt.held.items) |h| {
+                if (h == box) continue;
+                if (effectTurnOf(h) == taken) return true;
             }
             return false;
         }
@@ -4151,12 +4172,10 @@ pub fn Runtime(comptime M: type) type {
             if (held != .holds) return;
             const freed = M.turnOf(box.request.waitsFor().?).?;
             var next: ?*Box = null;
-            for (rt.calls(rt.scratch.allocator())) |h| {
-                const t = h.effect_turn orelse continue;
-                if (t.turn != freed) continue;
+            for (rt.held.items) |waiter| {
+                if (effectTurnOf(waiter) != freed) continue;
                 // One effect of a turn is in flight at a time: the one that ended was it.
-                assert(!t.holds);
-                const waiter: *Box = @alignCast(@fieldParentPtr("request", @constCast(h.request)));
+                assert(waiter.in_effect_turn == .waits);
                 if (next == null or waiter.asked < next.?.asked) next = waiter;
             }
             const handed = next orelse return;
@@ -4190,6 +4209,7 @@ pub fn Runtime(comptime M: type) type {
                 const listed = rt.background.orderedRemove(id);
                 assert(listed);
             }
+            rt.unhold(box);
             rt.changed();
         }
 
@@ -4603,6 +4623,7 @@ pub fn Runtime(comptime M: type) type {
                         box.then_override = then_override;
                         slot.pending = box;
                     }
+                    rt.hold(box);
                     keep = true;
                     rt.changed();
                     switch (rt.firstStep(box)) {
@@ -4662,6 +4683,7 @@ pub fn Runtime(comptime M: type) type {
                 } else {
                     freed_subject = freed_subject or old.turn == .begun;
                     const of_window = old.window;
+                    rt.unhold(old);
                     rt.freeBox(old);
                     // The last call of a window whose close waited may have ended here.
                     if (of_window) |id| rt.closeIfDone(id);
