@@ -1527,9 +1527,3 @@ pub fn Host(comptime M: type) type {
         }
     };
 }
-
-/// The name of a value of an enum of a compiled machine.
-pub fn nameOf(tag: anytype) [:0]const u8 {
-    if (comptime @typeInfo(@TypeOf(tag)).@"enum".field_names.len == 0) unreachable;
-    return @tagName(tag);
-}
