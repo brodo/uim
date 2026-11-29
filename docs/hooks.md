@@ -300,8 +300,12 @@ pub fn prepare(c: *const Core, arena: Allocator, comptime op: M.Operation, call:
   the slot is taken fails with `Busy` before it is prepared.
 - It changes nothing: what a call changes when it starts, its first step changes.
 - `arena` is the call's and lives until it ends. The runtime keeps the request as it is returned,
-  without a copy, so the request is made in `arena` whole: one that points into the model or a
-  form points at memory that may change before the call ends.
+  without a copy: what it points at lives, and is unchanged, until the call ends. So the request
+  is made in `arena` whole, or points only at what does not change: one that points into the
+  model or a form points at memory that may change before the call ends.
+- The simulator holds a request to that where `typed.copyable` holds its type: a request that
+  changed between `prepare` and a step, or the call's end, is a violation (simulation.md,
+  section 6).
 
 **`subject`**
 

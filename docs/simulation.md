@@ -36,7 +36,8 @@ makes a fresh core and world, starts a `Host` on them, and plays the person and 
   end with, and reports for a step a call has left, which the runtime must refuse as stale.
 - **What it holds.** After every event: the generic invariants, which hold for every machine (an
   action offered is taken, none is both offered and withheld, the machine never fails, no call
-  ends in `Internal`, the views of an event are the open views, …), and the world's `check`.
+  ends in `Internal`, no call's request changes while the call runs, the views of an event are
+  the open views, …), and the world's `check`.
 - **How it ends.** At the `finished` that follows a quit, its own once its budget of messages is
   sent. A session that kept every invariant is replayed through its message log on a fresh core,
   and a message whose check differs is a violation too: an app core that decides by more than a
@@ -383,13 +384,35 @@ every time. A violation of an exploration names its round and the turns of its s
 `S.courseTurns` runs again. A process that ends in an assertion inside a session names the session
 and its history on the standard error as it ends (architecture.md, section 5.1).
 
+**A request that changed while its call ran** is a violation of its own, which names the call:
+`the request of Op.Add #2 changed while its call ran: …`. What a call's request points at lives,
+unchanged, until the call ends ([hooks.md](hooks.md), `prepare`). As a call is made, the
+simulator takes a copy of its request; before each step of the call, and as the runtime lets go
+of the call once it ended, it compares the request with the copy, and the check after that
+message reports the first that differs. It does so in every session, a script's and an
+exploration's among them, and in the replay of a history. It checks a request whose type
+`uim.typed.copyable` holds: one made of bools, numbers, enums, tagged unions, structs, arrays,
+slices, `?T` and pointers to one value, which `typed.clone` copies whole and `typed.eql`
+compares. A request of another type, such as one that holds an `std.ArrayList` or an array with
+a sentinel, which `clone` copies wrongly, is not checked. A request that points at memory the app
+core freed is compared by reading that memory, which may hold anything by then.
+
 ## 7. What the shelf's world found
 
-The violation above is a real one of the shelf. The core's `prepare` made the request of `Op.Add`
-with the title as the form held it, pointing into the form's memory; the session edited the form
-while the write ran, so when the write ended the core kept a title that was no longer there, and
-the shelf no longer showed what the file held. The runtime keeps a call's request as `prepare`
-returns it ([hooks.md](hooks.md)), so `prepare` makes it whole in its arena now.
+The violation above is the world's check of a shelf whose `prepare` makes the request of `Op.Add`
+with the title as the form holds it, pointing into the form's memory: the form changes while the
+write runs, so when the write ends the core keeps a title that is no longer there, and the shelf
+no longer shows what the file holds. The simulator's own check of the request finds it first.
+With that `prepare`, the random sessions of the shelf's tests, its script and its exploration
+each end at
+
+```text
+the request of Op.Add #2 changed while its call ran: what a request points at lives, unchanged, until its call ends
+```
+
+at the step after the write, as the dialog closes on its submit and the store frees its form.
+The runtime keeps a call's request as `prepare` returns it ([hooks.md](hooks.md)), so the shelf's
+`prepare` makes it whole in its arena.
 
 The world's first invariant guards the reason the machine has `loaded`. With the condition taken
 out, so that a book can be added to a shelf that could not be read, a script of a failed read, a

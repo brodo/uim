@@ -1337,6 +1337,7 @@ pub fn Simulation(comptime M: type) type {
                 .question => |x| .{ .question = x },
                 .answered => |x| .{ .answered = x },
                 .question_cancelled => |x| .{ .question_cancelled = x },
+                .made, .stepping, .released => null,
             };
         }
 
@@ -2308,6 +2309,13 @@ pub fn Simulation(comptime M: type) type {
             /// is in `internal_arena`.
             internal: ?OpError = null,
             internal_arena: ArenaAllocator,
+            /// A copy of the request of each call the runtime holds, by the call's id, made as the
+            /// call was made, of an operation whose request type `typed.copyable` holds and is not
+            /// `void` (`heldRequest`).
+            requests: std.AutoHashMapUnmanaged(u64, *Copied) = .empty,
+            /// The first call whose request differed from its copy since the generic invariants
+            /// were last checked: they report it.
+            request_changed: ?struct { op: M.Operation, id: u64 } = null,
             /// In a session, or its replay: the message the runtime handles last, the effect each
             /// step of a call asked for, which tell the points a message reached (`Tally`).
             tally: Tally = .{},
@@ -2376,7 +2384,75 @@ pub fn Simulation(comptime M: type) type {
                 sim.record.deinit();
                 sim.scratch.deinit();
                 sim.internal_arena.deinit();
+                if (has_operations) {
+                    var copies = sim.requests.valueIterator();
+                    while (copies.next()) |copy| sim.freeCopied(copy.*);
+                }
+                sim.requests.deinit(sim.gpa);
                 sim.* = undefined;
+            }
+
+            /// The copy of a call's request, in an arena of its own.
+            const Copied = struct {
+                arena: ArenaAllocator,
+                request: M.OpRequest,
+            };
+
+            fn freeCopied(sim: *Simulator, copy: *Copied) void {
+                if (comptime !has_operations) unreachable;
+                copy.arena.deinit();
+                sim.gpa.destroy(copy);
+            }
+
+            /// What the runtime tells of a call's request (`Rt.Way`). As the call is made, the
+            /// simulator takes a copy of its request, where the request type of its operation is
+            /// one `typed.copyable` holds; before each step of the call, and as the runtime lets
+            /// go of it, it compares the request with the copy. A request that differs points at
+            /// what changed while its call ran, which the generic invariants report.
+            fn heldRequest(sim: *Simulator, way: Rt.Way) void {
+                if (comptime !has_operations) return;
+                switch (way) {
+                    .made => |r| sim.copyRequest(r),
+                    .stepping => |r| sim.compareRequest(r),
+                    .released => |r| {
+                        sim.compareRequest(r);
+                        if (sim.requests.fetchRemove(r.call.id)) |kept| sim.freeCopied(kept.value);
+                    },
+                    else => {},
+                }
+            }
+
+            /// Takes a copy of the request of the call `r`, which was just made, where its type
+            /// can be copied and compared. Without memory, it takes none, and the request is not
+            /// held to one.
+            fn copyRequest(sim: *Simulator, r: *const Request) void {
+                switch (r.call.op) {
+                    inline else => |op| {
+                        const T = M.OpRequestOf(op);
+                        if (comptime T == void or !typed.copyable(T)) return;
+                        const name = @tagName(op);
+                        const copy = sim.gpa.create(Copied) catch return;
+                        copy.* = .{ .arena = .init(sim.gpa), .request = undefined };
+                        const own = typed.clone(copy.arena.allocator(), @field(r.request, name));
+                        copy.request = @unionInit(M.OpRequest, name, own);
+                        sim.requests.put(sim.gpa, r.call.id, copy) catch sim.freeCopied(copy);
+                    },
+                }
+            }
+
+            /// Is the request of the call `r` what it was as the call was made? Where it is not,
+            /// the first such call is kept for the generic invariants.
+            fn compareRequest(sim: *Simulator, r: *const Request) void {
+                const copy = sim.requests.get(r.call.id) orelse return;
+                switch (r.call.op) {
+                    inline else => |op| {
+                        const T = M.OpRequestOf(op);
+                        if (comptime T == void or !typed.copyable(T)) unreachable;
+                        const name = @tagName(op);
+                        if (typed.eql(@field(r.request, name), @field(copy.request, name))) return;
+                        if (sim.request_changed == null) sim.request_changed = .{ .op = op, .id = r.call.id };
+                    },
+                }
             }
 
             /// Makes the simulator the runtime's probe, where it is in place now.
@@ -2625,8 +2701,8 @@ pub fn Simulation(comptime M: type) type {
             }
 
             /// The runtime's probe: the way it took is a point, a call that ended in `Internal`
-            /// is kept for the generic invariants, and a task taken while it ran or run once more
-            /// is told (`Told.note`).
+            /// is kept for the generic invariants, a task taken while it ran or run once more
+            /// is told (`Told.note`), and a call's request is held to its copy (`heldRequest`).
             fn took(ptr: *anyopaque, way: Rt.Way) void {
                 const sim: *Simulator = @ptrCast(@alignCast(ptr));
                 // A hosted session counts under its lock, as its executors do, and nothing
@@ -2636,6 +2712,7 @@ pub fn Simulation(comptime M: type) type {
                 defer if (locks) sim.session.?.unlock();
                 // A quit withdrawn counts, which `Shown.withdrawn` is held to.
                 if (way == .quit_withdrawn) sim.withdrawals += 1;
+                sim.heldRequest(way);
                 if (sim.session) |s| if (s.over) return;
                 switch (way) {
                     .op_error => |x| sim.endedWith(x.@"error"),
@@ -4002,7 +4079,8 @@ pub fn Simulation(comptime M: type) type {
             /// ended a call of one that a start marked, but cancelled, a call of the task began in
             /// it where a view is open and its condition holds (`endedMarked`). A call that ended
             /// in `Internal` is reported once, by what the probe was told, whether its route shows
-            /// the error or not. Those of a window hold per window, and a problem of one names its
+            /// the error or not, and so is a call whose request changed while it ran
+            /// (`heldRequest`). Those of a window hold per window, and a problem of one names its
             /// window where the machine names windows: its views, the actions it offers, which
             /// are its top view's, its global ones and the app's, a blocking call that keeps out
             /// the actions of its window only, and a closing window, which takes none but the one
@@ -4014,6 +4092,11 @@ pub fn Simulation(comptime M: type) type {
                     try problems.add("an operation ended in Internal: {s}", .{e.cause});
                     sim.internal = null;
                     _ = sim.internal_arena.reset(.retain_capacity);
+                }
+                if (sim.request_changed) |c| {
+                    try problems.add("the request of {t} #{d} changed while its call ran: what a request points " ++
+                        "at lives, unchanged, until its call ends", .{ c.op, c.id });
+                    sim.request_changed = null;
                 }
                 if (sim.not_run) |unrun| try problems.add(
                     "{t} was started while it ran, and didn't run once more after its call ended, its condition held",

@@ -1656,6 +1656,8 @@ pub fn Runtime(comptime M: type) type {
             asking: ?M.View = null,
             /// The question `step` answered with, in `step_arena`, until its view is shown.
             ask_params: ?M.ViewParams = null,
+            /// `prepare` made its request, and the call was made (`fillRequest`).
+            made: bool = false,
         };
 
         const FrameBox = struct {
@@ -1785,6 +1787,14 @@ pub fn Runtime(comptime M: type) type {
             /// A question of a call of the operation was cancelled: by its view, the driver,
             /// the close of its window or a quit.
             question_cancelled: Asking,
+            /// A call was made: `prepare` made its request, and its subject was named. The call
+            /// is valid while the probe is told, as it is for `stepping` and `released`.
+            made: *const Request,
+            /// A step of the call is to be handed the call's request.
+            stepping: *const Request,
+            /// The runtime lets go of the call, which ended: it frees what it held of it. A
+            /// runtime that is destroyed tells nothing of the calls it still holds.
+            released: *const Request,
 
             pub const Asking = struct { op: M.Operation, view: M.View };
         };
@@ -2169,6 +2179,8 @@ pub fn Runtime(comptime M: type) type {
         }
 
         pub fn destroy(rt: *Self) void {
+            // The calls it still holds did not end, and what listened may be gone.
+            rt.probe = null;
             for (rt.opened.items) |w| rt.freeWindow(w);
             rt.opened.deinit(rt.gpa);
             for (rt.closed_windows.items) |w| rt.freeWindow(w);
@@ -3928,6 +3940,7 @@ pub fn Runtime(comptime M: type) type {
                 assert(!box.stopping and !box.request.stopping);
             }
             assert(box.in_effect_turn == .none);
+            rt.probed(.{ .stepping = &box.request });
             const asked = rt.app.vtable.step(a, rt.app.ptr, box, last);
             rt.changed();
             switch (asked) {
@@ -5301,10 +5314,13 @@ pub fn Runtime(comptime M: type) type {
             } else null;
             makeKept(box);
             rt.next_id = call.id + 1;
+            box.made = true;
+            rt.probed(.{ .made = &box.request });
         }
 
         fn freeBox(rt: *Self, box: *Box) void {
             if (comptime !has_operations) unreachable;
+            if (box.made) rt.probed(.{ .released = &box.request });
             box.arena.deinit();
             box.step_arena.deinit();
             box.progress_arena.deinit();

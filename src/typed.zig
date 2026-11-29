@@ -46,6 +46,53 @@ pub fn clone(arena: Allocator, x: anytype) @TypeOf(x) {
     }
 }
 
+/// Does `clone` copy every value of `T` whole, and `eql` compare two all the way down? So it is
+/// for what is made of bools, numbers, enums, tagged unions, structs, arrays, slices, `?T` and
+/// pointers to one value. It is not for a type `clone` does not take, such as a hash map, a union
+/// without a tag, an `std.mem.Allocator`, an `*anyopaque` or a function pointer, nor for two it
+/// takes and copies wrongly: an array with a sentinel, whose copy has none, and an
+/// `std.ArrayList`, whose copy has the capacity of the list it was copied from. Nor for a slice
+/// with a sentinel, which `clone` does not take either.
+pub fn copyable(comptime T: type) bool {
+    return comptime copyableIn(T, &.{});
+}
+
+/// `copyable`, where the types of `within` are being asked of: a type that holds itself is
+/// copyable where the rest of it is.
+fn copyableIn(comptime T: type, comptime within: []const type) bool {
+    @setEvalBranchQuota(1_000_000);
+    for (within) |Asked| if (Asked == T) return true;
+    const inner: []const type = &(within[0..within.len].* ++ [_]type{T});
+    return switch (@typeInfo(T)) {
+        .void, .bool, .int, .float, .@"enum" => true,
+        .optional => |o| copyableIn(o.child, inner),
+        .pointer => |p| switch (p.size) {
+            .slice => p.sentinel_ptr == null and copyableIn(p.child, inner),
+            .one => copyableIn(p.child, inner),
+            else => false,
+        },
+        .@"struct" => |s| !isList(T) and for (s.field_types) |Field| {
+            if (!copyableIn(Field, inner)) break false;
+        } else true,
+        .array => |a| a.sentinel_ptr == null and copyableIn(a.child, inner),
+        .@"union" => |u| u.tag_type != null and for (u.field_types) |Case| {
+            if (!copyableIn(Case, inner)) break false;
+        } else true,
+        else => false,
+    };
+}
+
+/// Is `T`, a struct, an `std.ArrayList` of some alignment?
+fn isList(comptime T: type) bool {
+    if (!@hasField(T, "items") or !@hasField(T, "capacity")) return false;
+    const items = @typeInfo(@FieldType(T, "items"));
+    if (items != .pointer or items.pointer.size != .slice) return false;
+    const Of = items.pointer.child;
+    if (T == std.array_list.Aligned(Of, null)) return true;
+    const alignment = items.pointer.attrs.@"align" orelse return false;
+    return T == std.array_list.Aligned(Of, .fromByteUnits(alignment));
+}
+
 /// Is there no value of `T`? So it is for the enum of the operations of a
 /// machine without operations, for a union none of whose cases has a value,
 /// and for a struct that holds one of them. A list of such a type is always
@@ -278,6 +325,38 @@ test "a clone shares no memory with its source" {
     try std.testing.expectEqualStrings("tail", linked.link.next.?.name);
     const none: Params = .{ .none = {} };
     try std.testing.expectEqual({}, clone(arena_state.allocator(), none).none);
+}
+
+test "a type is copyable where clone copies it whole and eql compares it all the way down" {
+    const Link = struct {
+        const Self = @This();
+        name: []const u8,
+        next: ?*const Self = null,
+        rest: []const Self = &.{},
+    };
+    const Kind = enum { a, b };
+    const Shape = union(enum) { none: void, item: Item, link: Link, kinds: [2]Kind };
+    // Plain values, and what holds them, a type that holds itself among them.
+    inline for (.{ void, bool, u7, i128, f64, Kind, []const u8, []u8, ?[]const u8, *const Item, Item, Link, Shape }) |T|
+        try std.testing.expect(copyable(T));
+    // What `clone` does not take, and what it takes and copies wrongly.
+    const Untagged = union { a: u8, b: []const u8 };
+    inline for (.{
+        std.StringHashMapUnmanaged(u8),
+        std.AutoHashMapUnmanaged(u8, u8),
+        Untagged,
+        std.mem.Allocator,
+        *anyopaque,
+        *const fn () void,
+        [:0]const u8,
+        [3:0]u8,
+        [*]const u8,
+        std.ArrayList(u8),
+        std.array_list.Aligned(u32, .@"16"),
+        struct { names: std.ArrayList([]const u8) },
+        union(enum) { list: std.ArrayList(u8), none },
+        ?*const anyopaque,
+    }) |T| try std.testing.expect(!copyable(T));
 }
 
 test "values compare all the way down, and a blank one has nothing in it" {

@@ -195,7 +195,9 @@ pub const Preview = union(enum) {
   union without a tag (an `extern` or a `packed` one among them), has no C layout: the C ABI
   and the header refuse it with a compile error (section 9), while the runtime and the
   simulator run on it. The live state and an operation's request don't cross, so they may hold
-  anything.
+  anything the runtime runs on. The simulator and a message log copy and hash a call with its
+  request, so for them a request is a type `typed.clone` and `typed.hash` take: no hash map, no
+  union without a tag, no `std.mem.Allocator`, no `*anyopaque` and no function pointer.
 - **A tagged union** is a value that is one of several things, each with its own data, such
   as a preview that is empty, a text or an image. It stands where an enum may: as a field, as
   the item of a list, and as a whole value where the machine doesn't ask for a struct.
@@ -772,9 +774,15 @@ the action submitted, and the view stack) and hands it to the app core:
 - **The request.** The app core's `prepare` makes the call's request from the model once: what
   the call is to do, with every value it needs. It stays on the call, and every step reads it,
   so a step never reads a model that changed while the call ran. No executor gets it. The
-  runtime keeps it as `prepare` returns it, so `prepare` makes it whole in the arena it is
-  handed, which lives as long as the call: a request that points into the model or a form points
-  at memory that may change before the call ends.
+  runtime keeps it as `prepare` returns it, without a copy: what a request points at lives, and
+  is unchanged, until its call ends. So `prepare` makes the request whole in the arena it is
+  handed, which lives as long as the call, or points only at what does not change; a request
+  that points into the model or a form points at memory that may change before the call ends.
+  The simulator holds a request to that: it takes a copy of it as the call is made, compares the
+  request with the copy before each step and as the call ends, and a request that differs is a
+  violation. It does so for a request whose type `typed.copyable` holds, one `typed.clone` copies
+  whole and `typed.eql` compares all the way down; a request of another type, such as one that
+  holds an `std.ArrayList`, is not checked.
 - **The steps.** The app core's `step` orders the steps of the call. It is asked for the first,
   and answers with the request of one of the effects the operation lists, with `done`, or with
   an error that fails the operation. Whoever drives the runtime runs the effect and reports back

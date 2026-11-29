@@ -1236,6 +1236,11 @@ The invariants live in two places:
     ended with, by the error route it follows, and the simulator, the probe while it runs,
     reports an `Internal` once, with its cause, at the check after the message the call ended
     in, whether the route shows the error or is quiet; what the event carries is not read for it.
+    No call's request changes while the call runs: the runtime tells its probe of each call as
+    it is made, before each of its steps and as it lets go of it, and the simulator takes a copy
+    of the request as the call is made, compares the request with it at the others, and reports
+    the first call whose request differed, at the check after that message. It does so where
+    `typed.copyable` holds the request's type; a request of another type is not checked.
     Every view other than a main view can be left. No two writers of one subject hold its turn
     at once, a writer waits only behind a writer of its subject, and a call that only reads its
     subject never waits. No two effects of one turn are in flight at once, a step waits for its
