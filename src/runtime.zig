@@ -1196,7 +1196,7 @@ pub fn Runtime(comptime M: type) type {
                                     return .{ .request = @unionInit(M.OpRequest, name, {}) };
                                 const prepared: Prepared(op) = reader(p).prepare(a, op, callOf(op, call, null));
                                 return switch (prepared) {
-                                    .request => |made| .{ .request = @unionInit(M.OpRequest, name, made) },
+                                    .request => |value| .{ .request = @unionInit(M.OpRequest, name, value) },
                                     .fail => |err| .{ .fail = err },
                                 };
                             },
@@ -1656,8 +1656,9 @@ pub fn Runtime(comptime M: type) type {
             asking: ?M.View = null,
             /// The question `step` answered with, in `step_arena`, until its view is shown.
             ask_params: ?M.ViewParams = null,
-            /// `prepare` made its request, and the call was made (`fillRequest`).
-            made: bool = false,
+            /// `prepare` made its request, and the call was made (`fillRequest`): the probe was
+            /// told `made`, and is told `released` as the box is freed.
+            prepared: bool = false,
         };
 
         const FrameBox = struct {
@@ -2479,7 +2480,7 @@ pub fn Runtime(comptime M: type) type {
         /// longer holds.
         pub fn stepAt(rt: *const Self, request_id: u64) ?u32 {
             if (!rt.inSession()) return null;
-            const box = rt.draining.get(request_id) orelse rt.findBox(request_id) orelse return null;
+            const box = rt.heldBox(request_id) orelse return null;
             return box.request.step;
         }
 
@@ -2494,15 +2495,14 @@ pub fn Runtime(comptime M: type) type {
         /// replaced among them? The driver tells the executor of its effect in flight to stop,
         /// and each effect it asks for after comes marked (`Request.stopping`).
         pub fn isStopping(rt: *const Self, request_id: u64) bool {
-            const box = rt.draining.get(request_id) orelse rt.findBox(request_id) orelse return false;
+            const box = rt.heldBox(request_id) orelse return false;
             return box.stopping;
         }
 
         /// Where the call is in the turn of its subject, while the runtime
         /// holds it.
         pub fn turnOf(rt: *const Self, request_id: u64) ?Turn {
-            if (rt.draining.get(request_id)) |box| return box.turn;
-            const box = rt.findBox(request_id) orelse return null;
+            const box = rt.heldBox(request_id) orelse return null;
             return box.turn;
         }
 
@@ -2533,6 +2533,12 @@ pub fn Runtime(comptime M: type) type {
             const at = std.sort.binarySearch(*Box, rt.held.items, box.request.call.id, orderOfId).?;
             assert(rt.held.items[at] == box);
             _ = rt.held.orderedRemove(at);
+        }
+
+        /// The call with this id that the runtime holds, one a newer call replaced among them.
+        fn heldBox(rt: *const Self, request_id: u64) ?*Box {
+            const at = std.sort.binarySearch(*Box, rt.held.items, request_id, orderOfId) orelse return null;
+            return rt.held.items[at];
         }
 
         fn orderOfId(id: u64, box: *Box) std.math.Order {
@@ -3173,43 +3179,36 @@ pub fn Runtime(comptime M: type) type {
         /// whose run ended by itself stays off while it is given.
         fn updateSources(rt: *Self) void {
             if (comptime noCase(M.SourceRequest)) return;
-            if (rt.status != .running) return rt.turn(.all, &.{});
+            if (rt.status != .running) return rt.switchRuns(.all, &.{});
             const a = rt.scratch.allocator();
-            const live = rt.liveState();
             for (std.enums.values(M.Source)) |source| {
                 const kind = M.kindOfSource(source) orelse {
                     // A source of the app is on with no window open.
-                    const cx: StateCx = .{ .state = live, .view = null, .window = null };
-                    const given: []const M.SourceRequest = if (!M.conditions.sourceWhen(source, cx))
+                    const given: []const M.SourceRequest = if (!M.conditions.sourceWhen(source, rt.stateCx(null)))
                         &.{}
                     else
                         rt.app.vtable.sources(a, rt.app.ptr, null, source);
-                    rt.turn(.{ .of = .{ .source = source, .window = null } }, given);
+                    rt.switchRuns(.{ .of = .{ .source = source, .window = null } }, given);
                     continue;
                 };
                 for (rt.opened.items) |w| {
                     if (w.kind() != kind) continue;
                     const scope: Scope = .{ .of = .{ .source = source, .window = w.id } };
                     // Off in a window with no view open, and in one a close waits for.
-                    const frame = w.top() orelse {
-                        rt.turn(scope, &.{});
-                        continue;
-                    };
-                    if (w.closing) {
-                        rt.turn(scope, &.{});
+                    if (w.top() == null or w.closing) {
+                        rt.switchRuns(scope, &.{});
                         continue;
                     }
-                    const cx: StateCx = .{ .state = live, .view = frame.view, .window = .{ .rt = rt, .w = w } };
-                    const given: []const M.SourceRequest = if (!M.conditions.sourceWhen(source, cx))
+                    const given: []const M.SourceRequest = if (!M.conditions.sourceWhen(source, rt.stateCx(w)))
                         &.{}
                     else
                         rt.app.vtable.sources(a, rt.app.ptr, w.ref(), source);
-                    rt.turn(scope, given);
+                    rt.switchRuns(scope, given);
                 }
             }
         }
 
-        /// Which runs `turn` turns: all of them, those of one window, or those
+        /// Which runs `switchRuns` turns on and off: all of them, those of one window, or those
         /// of a source in a window, or of the app's for none.
         const Scope = union(enum) {
             all,
@@ -3230,7 +3229,7 @@ pub fn Runtime(comptime M: type) type {
         /// on for each request given that has no run on and didn't end, for
         /// the source and the window of `scope`. A request no longer given
         /// that ended is forgotten.
-        fn turn(rt: *Self, scope: Scope, given: []const M.SourceRequest) void {
+        fn switchRuns(rt: *Self, scope: Scope, given: []const M.SourceRequest) void {
             var i: usize = 0;
             while (i < rt.runs.items.len) {
                 const box = rt.runs.items[i];
@@ -3561,43 +3560,22 @@ pub fn Runtime(comptime M: type) type {
             // the session failed or finished.
             assert(rt.status == .running);
             if (in) |w| assert(!w.closing);
-            const frame: ?Frame = if (in) |w| w.top().? else null;
-            const cx: StateCx = .{
-                .state = rt.liveState(),
-                .view = if (frame) |f| f.view else null,
-                .window = if (in) |w| .{ .rt = rt, .w = w } else null,
-            };
-            if (!M.conditions.taskWhen(task, cx)) return .not_available;
+            // A task begins in a window with a view open.
+            if (in) |w| assert(w.top() != null);
+            if (!M.conditions.taskWhen(task, rt.stateCx(in))) return .not_available;
             const op = toEnum(M.Operation, taskDef(task).operation);
             const context: M.Context = if (in) |w| windowContext(w) else .{};
-            const params = typed.pickCase(M.OpParams, op, context) orelse
+            const box = rt.newCall(in, op, .concurrent, context) orelse
                 return rt.broken(print(a, "the task {t} supplies no params for {t}", .{ task, op }));
-            const box = rt.newBox();
             var keep = false;
             defer if (!keep) rt.freeBox(box);
-            const ba = box.arena.allocator();
-            box.window = if (in) |w| w.id else null;
-            box.request.call = .{
-                .op = op,
-                .action = null,
-                .payload = .none,
-                .params = typed.clone(ba, params),
-                .view = if (frame) |f| f.view else null,
-                .stack = if (in) |w| w.stackViews(ba) else &.{},
-                .task = task,
-                .mode = .concurrent,
-                .id = rt.next_id,
-                .window = if (in) |w| typed.clone(ba, w.ref()) else null,
-            };
-            const call = &box.request.call;
-            switch (rt.prepareCall(ba, call)) {
+            box.request.call.task = task;
+            switch (rt.prepareCall(box.arena.allocator(), &box.request.call)) {
                 // The app core knows of the error it returned, and a task never navigates.
                 .fail => return .begun,
                 .request => |request_of| {
                     rt.fillRequest(box, request_of);
-                    assert(!rt.background.contains(call.id));
-                    must(rt.background.put(rt.gpa, call.id, box));
-                    rt.hold(box);
+                    rt.holdInBackground(box);
                     keep = true;
                     rt.changed();
                     // Ended at its first step, it is the app core's like any other outcome of a task.
@@ -3626,37 +3604,18 @@ pub fn Runtime(comptime M: type) type {
         fn decide(rt: *Self, in: ?*Window, comptime op: M.Operation) Broken!Event {
             rt.status = .deciding;
             rt.probed(.quit_called);
-            const frame: ?Frame = if (in) |w| w.top() else null;
             const context: M.Context = if (in) |w| windowContext(w) else .{};
             // The checks refuse params of the operation a quit runs first.
-            const params = typed.pickCase(M.OpParams, op, context).?;
-            const box = rt.newBox();
+            const box = rt.newCall(in, op, .concurrent, context).?;
             var keep = false;
             defer if (!keep) rt.freeBox(box);
-            const ba = box.arena.allocator();
-            box.window = if (in) |w| w.id else null;
-            box.request.call = .{
-                .op = op,
-                .action = null,
-                .payload = .none,
-                .params = typed.clone(ba, params),
-                .view = if (frame) |f| f.view else null,
-                .stack = if (in) |w| w.stackViews(ba) else &.{},
-                .task = null,
-                .mode = .concurrent,
-                .id = rt.next_id,
-                .window = if (in) |w| typed.clone(ba, w.ref()) else null,
-            };
-            const call = &box.request.call;
-            switch (rt.prepareCall(ba, call)) {
+            switch (rt.prepareCall(box.arena.allocator(), &box.request.call)) {
                 .fail => |raised| return rt.decided(.{ .fail = rt.checkError(op, raised) }),
                 .request => |request_of| {
                     rt.fillRequest(box, request_of);
-                    assert(!rt.background.contains(call.id));
-                    must(rt.background.put(rt.gpa, call.id, box));
-                    rt.hold(box);
+                    rt.holdInBackground(box);
                     keep = true;
-                    rt.quit_call = call.id;
+                    rt.quit_call = box.request.call.id;
                     rt.changed();
                     const went = rt.firstStep(box);
                     if (went == .going) return rt.snapshot();
@@ -3782,7 +3741,7 @@ pub fn Runtime(comptime M: type) type {
         /// ended. Its runs of sources are turned off at the close.
         fn close(rt: *Self, w: *Window) Broken!Event {
             const id = w.id;
-            rt.turn(.{ .window = id }, &.{});
+            rt.switchRuns(.{ .window = id }, &.{});
             w.closing = true;
             if (try rt.stopCalls(id)) |ev| return ev;
             rt.changed();
@@ -3831,7 +3790,7 @@ pub fn Runtime(comptime M: type) type {
             while (w.stack.len != 0) rt.pop(w);
             assert(w.stack.len == 0);
             rt.app.vtable.onCloseWindow(rt.app.ptr, w.ref());
-            rt.turn(.{ .window = w.id }, &.{});
+            rt.switchRuns(.{ .window = w.id }, &.{});
             rt.probed(.{ .window_closed = w.kind() });
             const at = std.mem.indexOfScalar(*Window, rt.opened.items, w).?;
             _ = rt.opened.orderedRemove(at);
@@ -4152,7 +4111,7 @@ pub fn Runtime(comptime M: type) type {
             return typed.eql(a, b orelse return false);
         }
 
-        /// Does another call's step hold `turn`, its effect in flight, or wait for it? Every
+        /// Does another call's step hold `taken`, its effect in flight, or wait for it? Every
         /// step that waits asked before `box`'s, which asks now.
         fn effectTurnTaken(rt: *Self, taken: M.Turn, box: *const Box) bool {
             for (rt.held.items) |h| {
@@ -4538,7 +4497,7 @@ pub fn Runtime(comptime M: type) type {
             }
             while (w.stack.len != 0) rt.pop(w);
             rt.app.vtable.onCloseWindow(rt.app.ptr, w.ref());
-            rt.turn(.{ .window = w.id }, &.{});
+            rt.switchRuns(.{ .window = w.id }, &.{});
             // The old params stay until the next message: the context may point into them.
             const old = w.params_arena;
             w.params_arena = .init(rt.gpa);
@@ -4567,30 +4526,17 @@ pub fn Runtime(comptime M: type) type {
         ) Broken!?Event {
             const a = rt.scratch.allocator();
             const mode = opDef(op).mode;
-            const box = rt.newBox();
+            // The checker makes sure every way to an operation supplies its params.
+            const box = rt.newCall(in, op, mode, context) orelse
+                return rt.broken(print(a, "{t} is called without a param it requires", .{op}));
             var keep = false;
             defer if (!keep) rt.freeBox(box);
             const ba = box.arena.allocator();
-            // The one copy of the context and the payload: the call and the
-            // request `prepare` builds may point into it.
-            box.context = typed.clone(ba, context);
-            // The checker makes sure every way to an operation supplies its params.
-            const params = typed.pickCase(M.OpParams, op, box.context) orelse
-                return rt.broken(print(a, "{t} is called without a param it requires", .{op}));
-            box.window = if (in) |w| w.id else null;
-            box.request.call = .{
-                .op = op,
-                .action = action,
-                .payload = typed.clone(ba, payload),
-                .params = params,
-                .form = form,
-                .view = if (in) |w| if (w.top()) |f| f.view else null else null,
-                .stack = if (in) |w| w.stackViews(ba) else &.{},
-                .mode = mode,
-                .id = rt.next_id,
-                .window = if (in) |w| typed.clone(ba, w.ref()) else null,
-            };
             const call = &box.request.call;
+            // The one copy of the payload: the request `prepare` builds may point into it.
+            call.action = action;
+            call.payload = typed.clone(ba, payload);
+            call.form = form;
             const slot = rt.slotOf(in);
             // The slot is taken: the call is not prepared, and fails with `Busy`.
             if (mode != .concurrent) if (slot.pending) |p| {
@@ -4614,16 +4560,14 @@ pub fn Runtime(comptime M: type) type {
                             const begun = try rt.beginWaiting();
                             if (over(begun)) return begun;
                         }
-                        // Its id is its own: no call the runtime holds has it.
-                        assert(!rt.background.contains(call.id) and !rt.draining.contains(call.id));
-                        must(rt.background.put(rt.gpa, call.id, box));
+                        rt.holdInBackground(box);
                     } else {
                         // A slot holds one call: it was free before the call was prepared.
                         assert(slot.pending == null);
                         box.then_override = then_override;
                         slot.pending = box;
+                        rt.hold(box);
                     }
-                    rt.hold(box);
                     keep = true;
                     rt.changed();
                     switch (rt.firstStep(box)) {
@@ -4811,16 +4755,7 @@ pub fn Runtime(comptime M: type) type {
                 const frame = w.top() orelse return;
                 const otherwise = viewDef(frame.view).requires orelse return;
                 if (w.slot.waiting() != null or w.closing) return;
-                const cx: ViewCx = .{
-                    .state = rt.liveState(),
-                    .view = frame.view,
-                    .params = frame.params,
-                    .@"error" = frame.errorInfo(),
-                    .answers = .{ .rt = rt, .w = w },
-                    .window = .{ .rt = rt, .w = w },
-                    .given = .{ .rt = rt, .w = w },
-                };
-                if (M.conditions.requires(frame.view, cx)) return;
+                if (M.conditions.requires(frame.view, rt.viewCx(w, frame, rt.liveState()))) return;
                 if (otherwise != .view and w.stack.len == 1) return rt.broken(print(
                     a,
                     "the `requires` of {t} does not hold and no view is below it",
@@ -5021,16 +4956,7 @@ pub fn Runtime(comptime M: type) type {
             if (w.slot.busy(info) and !rt.quitAsksIn(w)) return .busy;
             // With no view open, the action that closes is taken whatever its `when`.
             const frame = w.top() orelse return null;
-            const cx: ViewCx = .{
-                .state = live,
-                .view = frame.view,
-                .params = frame.params,
-                .@"error" = frame.errorInfo(),
-                .answers = .{ .rt = rt, .w = w },
-                .window = .{ .rt = rt, .w = w },
-                .given = .{ .rt = rt, .w = w },
-            };
-            switch (M.conditions.verdict(.of(info), info.place, cx)) {
+            switch (M.conditions.verdict(.of(info), info.place, rt.viewCx(w, frame, live))) {
                 .yes => {},
                 .no => |why| return .{ .not_available = why },
             }
@@ -5114,7 +5040,7 @@ pub fn Runtime(comptime M: type) type {
         /// Null for a call at that step, and for one the runtime no longer
         /// holds, which ended: what comes for it is late.
         fn wrongStep(rt: *Self, message: Message, request_id: u64, step: u32) ?Event {
-            const box = rt.draining.get(request_id) orelse rt.findBox(request_id) orelse return null;
+            const box = rt.heldBox(request_id) orelse return null;
             const at = box.request.step;
             if (step != 0 and step < at) return reject(message, .stale, print(
                 rt.scratch.allocator(),
@@ -5162,6 +5088,28 @@ pub fn Runtime(comptime M: type) type {
                 rt.live = rt.app.vtable.state(a, rt.app.ptr, rt.running(a));
             }
             return &rt.live.?;
+        }
+
+        /// What the `when` of a task or a source reads in `w`, at its top view, or in no window
+        /// for null.
+        fn stateCx(rt: *Self, in: ?*Window) StateCx {
+            const w = in orelse return .{ .state = rt.liveState(), .view = null, .window = null };
+            const view = if (w.top()) |f| f.view else null;
+            return .{ .state = rt.liveState(), .view = view, .window = .{ .rt = rt, .w = w } };
+        }
+
+        /// What a `when` and a `requires` of `frame`, the top view of `w`, read, with the live
+        /// state `live`.
+        fn viewCx(rt: *Self, w: *Window, frame: Frame, live: *const State) ViewCx {
+            return .{
+                .state = live,
+                .view = frame.view,
+                .params = frame.params,
+                .@"error" = frame.errorInfo(),
+                .answers = .{ .rt = rt, .w = w },
+                .window = .{ .rt = rt, .w = w },
+                .given = .{ .rt = rt, .w = w },
+            };
         }
 
         /// The live state of `w`: built by the app core when a condition first
@@ -5237,10 +5185,8 @@ pub fn Runtime(comptime M: type) type {
         }
 
         fn findBox(rt: *const Self, request_id: u64) ?*Box {
-            if (rt.background.get(request_id)) |b| return b;
-            if (rt.app_slot.pending) |p| if (p.request.call.id == request_id) return p;
-            for (rt.opened.items) |w| if (w.slot.pending) |p| if (p.request.call.id == request_id) return p;
-            return null;
+            const box = rt.heldBox(request_id) orelse return null;
+            return if (box.turn == .draining) null else box;
         }
 
         /// Did the runtime make a call with this id?
@@ -5299,7 +5245,7 @@ pub fn Runtime(comptime M: type) type {
         /// Is the call `request_id` one of a window a close waits for? Its
         /// executor is told to stop, as at a quit.
         pub fn isClosing(rt: *const Self, request_id: u64) bool {
-            const box = rt.draining.get(request_id) orelse rt.findBox(request_id) orelse return false;
+            const box = rt.heldBox(request_id) orelse return false;
             return rt.closingCall(box);
         }
 
@@ -5313,6 +5259,43 @@ pub fn Runtime(comptime M: type) type {
                 .progress_arena = .init(rt.gpa),
             };
             return box;
+        }
+
+        /// A box for a call of `op` in `mode`, made in `in` or in no window for null, under the
+        /// next id: with the views of `in` as they are now, and the one copy of `context`,
+        /// which the params of the call point into. Null, with nothing made, where `context`
+        /// holds no params of `op`. Its action, payload, task and form are none: the caller
+        /// sets those its call has.
+        fn newCall(rt: *Self, in: ?*Window, op: M.Operation, mode: m.Mode, context: M.Context) ?*Box {
+            const box = rt.newBox();
+            const ba = box.arena.allocator();
+            box.context = typed.clone(ba, context);
+            const params = typed.pickCase(M.OpParams, op, box.context) orelse {
+                rt.freeBox(box);
+                return null;
+            };
+            box.window = if (in) |w| w.id else null;
+            box.request.call = .{
+                .op = op,
+                .action = null,
+                .payload = .none,
+                .params = params,
+                .view = if (in) |w| if (w.top()) |f| f.view else null else null,
+                .stack = if (in) |w| w.stackViews(ba) else &.{},
+                .mode = mode,
+                .id = rt.next_id,
+                .window = if (in) |w| typed.clone(ba, w.ref()) else null,
+            };
+            return box;
+        }
+
+        /// Lists the call of `box`, which was just made, among the calls of the background.
+        fn holdInBackground(rt: *Self, box: *Box) void {
+            const id = box.request.call.id;
+            // Its id is its own: no call the runtime holds has it.
+            assert(!rt.background.contains(id) and !rt.draining.contains(id));
+            must(rt.background.put(rt.gpa, id, box));
+            rt.hold(box);
         }
 
         /// Completes the call of `box`, whose `call` is set, with the
@@ -5338,13 +5321,13 @@ pub fn Runtime(comptime M: type) type {
             } else null;
             makeKept(box);
             rt.next_id = call.id + 1;
-            box.made = true;
+            box.prepared = true;
             rt.probed(.{ .made = &box.request });
         }
 
         fn freeBox(rt: *Self, box: *Box) void {
             if (comptime !has_operations) unreachable;
-            if (box.made) rt.probed(.{ .released = &box.request });
+            if (box.prepared) rt.probed(.{ .released = &box.request });
             box.arena.deinit();
             box.step_arena.deinit();
             box.progress_arena.deinit();

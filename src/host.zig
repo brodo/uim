@@ -1504,6 +1504,7 @@ pub fn Host(comptime M: type) type {
                 .cancel => |id| {
                     if (gone(rt, id)) return;
                     const event = rt.cancel(id);
+                    // Its executor is told before the event, the others after it (`stopJobs`).
                     if (event == .shown) if (host.jobs.get(id)) |work| work.cancel();
                     host.emit(msg, event);
                 },
@@ -1546,18 +1547,24 @@ pub fn Host(comptime M: type) type {
                 },
                 .follow => |d| host.follow(d),
             }
-            // Work nobody waits for any more is told to stop, and every job of a call that stops, its
-            // window closing or the app quitting: what stopping means is the executor's, which ends
-            // at once or goes on to its end.
-            if (has_effects) for (host.jobs.values()) |work| {
-                if (toStop(rt, work.job.id)) work.cancel();
-            };
+            host.stopJobs();
         }
 
-        /// Is the effect of the call `id` to be told to stop? Its call is no longer in flight,
-        /// it stops, or a quit waits. While the app decides to quit, no job is told to stop.
+        /// Is the effect of the call `id` to be told to stop, or to start told? Its call is
+        /// cancelling, no longer in flight, replaced or ended by a failure, or stops, its window
+        /// closing or the app quitting, or a quit waits. While the app decides to quit, no effect
+        /// is told to stop but where its call is cancelling.
         fn toStop(rt: *const Rt, id: u64) bool {
-            return rt.quitPhase() == .waiting or !rt.isInFlight(id) or rt.isStopping(id);
+            return rt.quitPhase() == .waiting or !rt.isInFlight(id) or rt.isStopping(id) or rt.isCancelling(id);
+        }
+
+        /// After a message and its event: tells each job to stop where `toStop` says, once.
+        /// What stopping means is the executor's, which ends at once or goes on to its end.
+        fn stopJobs(host: *Self) void {
+            if (comptime !has_effects) return;
+            for (host.jobs.values()) |work| {
+                if (toStop(host.runtime, work.job.id)) work.cancel();
+            }
         }
 
         /// Refuses a shell's message about a call whose effect an executor
@@ -1707,7 +1714,7 @@ pub fn Host(comptime M: type) type {
 
         /// Passes the effect a call asks for on: to its executor on a worker
         /// thread, or to the shell. One asked for in a call marked as
-        /// cancelling, or by a call that stops, starts cancelled.
+        /// cancelling, or by a call that stops, starts cancelled (`toStop`).
         fn dispatch(host: *Self, request: *const Request) void {
             if (comptime !has_effects) unreachable;
             const effect = request.waitsFor().?;
@@ -1723,21 +1730,15 @@ pub fn Host(comptime M: type) type {
                 must(host.shell_effects.put(host.gpa, key, false));
                 onEffect(host.options.ctx, request);
                 // Handed, then told at once, as an executor's job starts cancelled.
-                if (startsStopped(host.runtime, request)) host.stopShellEffect(host.shell_effects.getIndex(key).?);
+                if (toStop(host.runtime, key.id)) host.stopShellEffect(host.shell_effects.getIndex(key).?);
                 return;
             };
             const work = host.newWork(request, executor);
-            if (startsStopped(host.runtime, request)) work.job.cancelled.store(true, .release);
+            if (toStop(host.runtime, request.call.id)) work.job.cancelled.store(true, .release);
             host.group.concurrent(host.io, runWork, .{work}) catch {
                 work.outcome = .{ .failure = .{ .name = .Internal, .cause = "no thread to run the executor on" } };
                 _ = host.mailbox.push(host.io, &work.done);
             };
-        }
-
-        /// Is the effect `request` asks for told to stop as it is handed out? Its call is
-        /// cancelling, or asked for it while it stops (`Request.stopping`).
-        fn startsStopped(rt: *const Rt, request: *const Request) bool {
-            return request.stopping or rt.isCancelling(request.call.id);
         }
 
         /// Tells the shell to stop the effect at `index` of `shell_effects`,
@@ -1752,15 +1753,13 @@ pub fn Host(comptime M: type) type {
             if (host.options.onEffectStop) |onEffectStop| onEffectStop(host.options.ctx, key.id, key.step);
         }
 
-        /// After a message, before its event: tells the shell to stop each
-        /// effect of its own where an executor's job is told to stop: its
-        /// call is cancelling, no longer in flight or stops, or a quit waits.
-        /// Then forgets each one told that the runtime no longer waits for.
+        /// After a message, before its event: tells the shell to stop each effect of its own
+        /// where `toStop` says, then forgets each one told that the runtime no longer waits for.
         fn stopShellEffects(host: *Self) void {
             if (comptime !has_effects) return;
             const rt = host.runtime;
             for (host.shell_effects.keys(), 0..) |key, index| {
-                if (toStop(rt, key.id) or rt.isCancelling(key.id)) host.stopShellEffect(index);
+                if (toStop(rt, key.id)) host.stopShellEffect(index);
             }
             var index: usize = 0;
             while (index < host.shell_effects.count()) {
