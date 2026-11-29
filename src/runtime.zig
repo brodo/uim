@@ -5204,9 +5204,7 @@ pub fn Runtime(comptime M: type) type {
                 const cause = print(a, "{t} {t}: its data is that of {s}", .{ of, err.name, data_of });
                 return .{ .name = .Internal, .cause = cause };
             }
-            for (@typeInfo(M.Failure).@"union".field_names) |declared| {
-                if (std.mem.eql(u8, declared, @tagName(err.name))) break;
-            } else return err;
+            if (M.dataError(err.name) == null) return err;
             return .{ .name = .Internal, .cause = print(a, "{t} {t}: it has no data", .{ of, err.name }) };
         }
 
