@@ -488,7 +488,8 @@ test "through a host, the effects of an executor and of the shell take the turn 
     const main = uim.runtime.main_window;
     _ = host.send(main, .note, .{ .doc = .b }, null);
     _ = host.send(main, .ask, .{ .doc = .a }, null);
-    try io.sleep(.fromMilliseconds(20), .awake);
+    // Settled, with the store held: the ask was handled, and its confirm waits for the turn.
+    try host.waitUntil(.settled, timeout);
     try expectEqual(0, shell.count());
     // Once the store ends, the shell is handed the confirm, and the note's next store waits for it.
     x.go.store(true, .release);

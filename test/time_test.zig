@@ -288,6 +288,8 @@ test "an interval at once posts as its run is turned on, for a kind and a task; 
             .onEvent = Watch.onEvent,
         });
         _ = host.start();
+        // A pause, not a wait for the host: the runs are on, which leaves it idle, and their
+        // threads are given the time to begin, and to post nothing before the hour.
         try io.sleep(.fromMilliseconds(50), .awake);
         // Destroying the host turns every run off: none waits the hour.
         host.destroy();

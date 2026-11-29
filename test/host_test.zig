@@ -1174,12 +1174,13 @@ test "an interval starts its source's task again and again, until it is off" {
     _ = f.host.notify(.{ .want = .{ .tick = 1 } });
     _ = try f.recorder.next("\"settled\":3");
     try expect(f.gate.runs.load(.monotonic) >= 3);
-    // Off, it starts nothing more: the count stays once the calls in flight ended.
+    // Off, it starts nothing more: once idle, its runner returned and the calls in flight ended, and
+    // the count stays past a message more.
     _ = f.host.notify(.{ .want = .{ .tick = 0 } });
-    _ = try f.recorder.next("\"external\":2");
-    try std.testing.io.sleep(.fromMilliseconds(20), .awake);
+    try f.host.waitUntil(.idle, Recorder.timeout);
     const settled = f.gate.runs.load(.monotonic);
-    try std.testing.io.sleep(.fromMilliseconds(20), .awake);
+    _ = f.host.notify(.{ .watcher = .{} });
+    try f.host.waitUntil(.idle, Recorder.timeout);
     try expectEqual(settled, f.gate.runs.load(.monotonic));
 }
 

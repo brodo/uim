@@ -587,7 +587,8 @@ test "a host tells no job to stop while the app decides, and every job once the 
     _ = host.send(doc, .work, {}, null);
     _ = host.send(doc, .quit, {}, null);
     _ = try events.next('d');
-    try io.sleep(.fromMilliseconds(20), .awake);
+    // Settled, with both writes held: a job told to stop would have been told by now.
+    try host.waitUntil(.settled, timeout);
     try std.testing.expectEqualStrings("nssd", events.all());
     // The save done, the quit waits, and then the work is told to stop and goes on to its end.
     x.save.store(true, .release);
