@@ -89,11 +89,30 @@ pub const RouteTaken = struct { of: RouteOf, place: Index };
 /// routes the one that names it, else its `.any`; then so of the kind's; then of the machine's.
 /// Null where none does. The operation a quit runs first takes its own alone.
 pub fn routeTaken(t: *const Tables, op: usize, kind: ?usize, e: Index) ?RouteTaken {
-    if (routeIn(t.operations[op].errors, e)) |p| return .{ .of = .operation, .place = p };
-    if (t.at_quit) |q| if (q == op) return null;
-    if (kind) |k| if (routeIn(t.windows[k].errors, e)) |p| return .{ .of = .kind, .place = p };
-    if (routeIn(t.errors, e)) |p| return .{ .of = .machine, .place = p };
+    for (routeLists(t, op, kind), 0..) |routes, of| if (routeIn(routes, e)) |p| {
+        return .{ .of = @fromBackingInt(@intCast(of)), .place = p };
+    };
     return null;
+}
+
+/// The error routes a call of the operation `op` of `t`, made in a window of the kind `kind` or in
+/// no window for null, takes, in the order it takes them in, one list per value of `RouteOf`: the
+/// operation's own, those of the kind, none for no window, and the machine's. A list after one with
+/// an `.any` is empty, and the operation a quit runs first takes its own alone.
+pub fn routeLists(t: *const Tables, op: usize, kind: ?usize) [3][]const ErrorRoute {
+    const own = t.operations[op].errors;
+    var out: [3][]const ErrorRoute = .{ own, &.{}, &.{} };
+    if (t.at_quit) |q| if (q == op) return out;
+    if (hasAny(own)) return out;
+    if (kind) |k| out[1] = t.windows[k].errors;
+    if (!hasAny(out[1])) out[2] = t.errors;
+    return out;
+}
+
+/// Does one of `routes` take every error (`.any`)?
+fn hasAny(routes: []const ErrorRoute) bool {
+    for (routes) |r| if (r.@"error" == null) return true;
+    return false;
 }
 
 /// The route `taken` names, of a call of `op` made in a window of `kind`, or in none for null.

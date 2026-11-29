@@ -2530,23 +2530,10 @@ pub fn Simulation(comptime M: type) type {
                 return others;
             }
 
-            /// The error routes a call takes where it was made, in their order: its operation's
-            /// own, those of the kind of its window, none for no window, and the machine's; a
-            /// list after one with an `.any` is empty, and the call a quit runs first takes its
-            /// own alone (`m.routeTaken`).
+            /// The error routes a call takes where it was made, in their order (`m.routeLists`).
             fn routeLists(call: *const Rt.OpCall) [3][]const m.ErrorRoute {
-                const own = tables.operations[@backingInt(call.op)].errors;
-                var out: [3][]const m.ErrorRoute = .{ own, &.{}, &.{} };
-                if (M.at_quit) |q| if (q == call.op) return out;
-                if (hasAny(own)) return out;
-                if (call.window) |w| out[1] = tables.windows[@backingInt(w.kind())].errors;
-                if (!hasAny(out[1])) out[2] = tables.errors;
-                return out;
-            }
-
-            fn hasAny(routes: []const m.ErrorRoute) bool {
-                for (routes) |route| if (route.@"error" == null) return true;
-                return false;
+                const kind: ?usize = if (call.window) |w| @backingInt(w.kind()) else null;
+                return m.routeLists(&tables, @backingInt(call.op), kind);
             }
 
             fn named(routes: []const m.ErrorRoute, name: M.Error) bool {
