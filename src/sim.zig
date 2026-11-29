@@ -557,48 +557,10 @@ pub fn Simulation(comptime M: type) type {
         const all_targets: []const m.Target = blk: {
             @setEvalBranchQuota(10_000_000);
             if (!M.names_windows) break :blk &.{};
-            var out: []const m.Target = flatten(tables.start);
-            for (tables.windows) |k| out = out ++ flatten(k.start);
-            for (tables.errors) |e| out = out ++ flatten(e.target);
-            for (tables.windows) |k| for (k.errors) |e| {
-                out = out ++ flatten(e.target);
-            };
-            for (tables.views) |v| {
-                if (v.requires) |r| out = out ++ flatten(r);
-                for (v.actions) |action| out = out ++ actionTargets(action);
-            }
-            for (tables.global) |action| out = out ++ actionTargets(action);
-            for (tables.app) |info| out = out ++ actionTargets(info.def.*);
-            for (tables.routes) |r| {
-                for (r.cases) |c| out = out ++ flatten(c);
-                out = out ++ flatten(r.otherwise);
-            }
-            for (tables.operations) |op| {
-                out = out ++ flatten(op.then);
-                for (op.errors) |e| out = out ++ flatten(e.target);
-            }
+            var out: []const m.Target = &.{};
+            for (m.withHeld(m.targetsOf(&tables))) |x| out = out ++ .{x.target};
             break :blk out;
         };
-
-        fn actionTargets(comptime action: m.Action) []const m.Target {
-            comptime {
-                var out = flatten(action.do);
-                if (action.then) |then| out = out ++ flatten(then);
-                return out;
-            }
-        }
-
-        /// `t`, and the targets it goes on to.
-        fn flatten(comptime t: m.Target) []const m.Target {
-            comptime {
-                const one: []const m.Target = &.{t};
-                return switch (t) {
-                    .replace => |inner| one ++ flatten(inner.*),
-                    .open_at => |x| one ++ flatten(x.target.*),
-                    else => one,
-                };
-            }
-        }
 
         /// What the targets do to the windows of each kind: whether a target opens one, whether
         /// one reopens a window as one, and whether one closes a window.

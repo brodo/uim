@@ -119,8 +119,8 @@ pub fn appCore(comptime T: type, comptime M: type) ?[]const u8 {
     if (!@hasDecl(T, "windowState")) for (M.definition.windows) |k| {
         if (k.state != null) return name ++ " has no `windowState` hook for the state of " ++ @tagName(k.name);
     };
-    if (!@hasDecl(T, "opens")) for (allTargetsOf(&M.machine)) |t| if (t == .open_each)
-        return name ++ " has no `opens` hook for the windows of " ++ M.machine.windows[t.open_each].name;
+    if (!@hasDecl(T, "opens")) for (m.withHeld(m.targetsOf(&M.machine))) |x| if (x.target == .open_each)
+        return name ++ " has no `opens` hook for the windows of " ++ M.machine.windows[x.target.open_each].name;
     if (!@hasDecl(T, "reopens")) for (M.machine.operations, reopenWithKinds(&M.machine)) |o, kind| if (kind) |k|
         return name ++ " has no `reopens` hook for the params of " ++ M.machine.windows[k].name ++
             " a call of " ++ o.name ++ " reopens its window with";
@@ -162,39 +162,6 @@ pub fn reopenWithKinds(comptime t: *const m.Tables) []const ?m.Index {
     };
     const done = out;
     return &done;
-}
-
-/// Every target of the tables `t`, and the targets they hold.
-fn allTargetsOf(comptime t: *const m.Tables) []const m.Target {
-    @setEvalBranchQuota(100_000_000);
-    var out: []const m.Target = &.{t.start};
-    for (t.windows) |k| {
-        out = out ++ .{k.start};
-        for (k.errors) |e| out = out ++ .{e.target};
-    }
-    var actions: []const m.Action = t.global;
-    for (t.app) |info| actions = actions ++ .{info.def.*};
-    for (t.views) |v| {
-        actions = actions ++ v.actions;
-        if (v.requires) |r| out = out ++ .{r};
-    }
-    for (actions) |a| {
-        out = out ++ .{a.do};
-        if (a.then) |then| out = out ++ .{then};
-    }
-    for (t.routes) |r| out = out ++ r.cases ++ .{r.otherwise};
-    for (t.operations) |o| {
-        out = out ++ .{o.then};
-        for (o.errors) |e| out = out ++ .{e.target};
-    }
-    for (t.errors) |e| out = out ++ .{e.target};
-    var i = 0;
-    while (i < out.len) : (i += 1) switch (out[i]) {
-        .replace => |inner| out = out ++ .{inner.*},
-        .open_at => |o| out = out ++ .{o.target.*},
-        else => {},
-    };
-    return out;
 }
 
 /// What keeps `uim.host.every` from running the source `name` of the
@@ -1050,7 +1017,7 @@ fn Checker(comptime compiled: Types) type {
                 if (!cancels) return say(at, "a view an operation asks with needs an action that cancels", .{});
             }
             // Anywhere but the `do` of an action of a view, `.answer` and `.cancel` compile to `.stay`.
-            for (definedTargets(d)) |x| if (endsQuestion(x.target)) return say(
+            for (c.definedTargets()) |x| if (endsQuestion(x.target)) return say(
                 x.at,
                 ".answer and .cancel are the do of an action of a view an operation asks with",
                 .{},
@@ -1103,44 +1070,63 @@ fn Checker(comptime compiled: Types) type {
         const Defined = struct { at: []const u8, target: def.Target };
 
         /// Every target of `d` but the `do` of an action of a view, and the targets they hold.
-        fn definedTargets(comptime d: def.Machine) []const Defined {
-            var out: []const Defined = &.{.{ .at = "start", .target = d.start }};
-            for (d.windows) |k| out = out ++ .{Defined{ .at = "windows." ++ @tagName(k.name), .target = k.start }};
-            for (.{ "global", "app" }, .{ d.global, d.app }) |place, list| for (list) |a| {
-                const at = place ++ ".actions." ++ @tagName(a.name);
-                out = out ++ .{Defined{ .at = at, .target = a.do }};
-                if (a.then) |then| out = out ++ .{Defined{ .at = at, .target = then }};
+        fn definedTargets(comptime c: Self) []const Defined {
+            var out: []const Defined = &.{};
+            for (m.targetsOf(c.t)) |x| if (c.defined(x.place)) |target| {
+                out = out ++ .{Defined{ .at = c.targetName(x.place), .target = target }};
             };
-            for (d.views) |v| {
-                for (v.actions) |a| if (a.then) |then| {
-                    const at = "views." ++ @tagName(v.name) ++ ".actions." ++ @tagName(a.name);
-                    out = out ++ .{Defined{ .at = at, .target = then }};
-                };
-                const at = "views." ++ @tagName(v.name) ++ ".requires";
-                if (v.requires) |r| out = out ++ .{Defined{ .at = at, .target = r.otherwise }};
-            }
-            for (d.routes) |r| {
-                const at = "routes." ++ @tagName(r.name);
-                for (r.cases) |case| out = out ++ .{Defined{ .at = at, .target = case.do }};
-                out = out ++ .{Defined{ .at = at, .target = r.otherwise }};
-            }
-            for (d.operations) |o| {
-                const at = "operations." ++ @tagName(o.name);
-                out = out ++ .{Defined{ .at = at, .target = o.then }};
-                for (o.errors) |e| {
-                    out = out ++ .{Defined{ .at = at ++ ".errors." ++ @tagName(e.name), .target = e.do }};
-                }
-            }
-            for (d.windows) |k| for (k.errors) |e| {
-                const at = "windows." ++ @tagName(k.name) ++ ".errors." ++ @tagName(e.name);
-                out = out ++ .{Defined{ .at = at, .target = e.do }};
-            };
-            for (d.errors) |e| out = out ++ .{Defined{ .at = "errors." ++ @tagName(e.name), .target = e.do }};
             var i = 0;
             while (i < out.len) : (i += 1) if (out[i].target.at) |inner| {
                 out = out ++ .{Defined{ .at = out[i].at, .target = inner.* }};
             };
             return out;
+        }
+
+        /// The target at `place` as the author wrote it, null for the `do` of an action of a
+        /// view and for the start of the kind `main` of a machine that names no windows.
+        fn defined(comptime c: Self, comptime place: m.Place) ?def.Target {
+            const d = c.d;
+            return switch (place) {
+                .start => d.start,
+                .window_start => |k| if (d.windows.len == 0) null else d.windows[k].start,
+                .action => |a| {
+                    const action = switch (a.of) {
+                        .global => d.global[a.place],
+                        .app => d.app[a.place],
+                        .view => |v| if (a.then) d.views[v].actions[a.place] else return null,
+                    };
+                    return if (a.then) action.then.? else action.do;
+                },
+                .requires => |v| d.views[v].requires.?.otherwise,
+                .route => |r| if (r.case) |i| d.routes[r.route].cases[i].do else d.routes[r.route].otherwise,
+                .then => |o| d.operations[o].then,
+                .operation_error => |e| d.operations[e.of].errors[e.place].do,
+                .kind_error => |e| d.windows[e.of].errors[e.place].do,
+                .machine_error => |e| d.errors[e].do,
+            };
+        }
+
+        /// The name of `place` in a problem: the field of the machine that holds it.
+        fn targetName(comptime c: Self, comptime place: m.Place) []const u8 {
+            const d = c.d;
+            const t = c.t;
+            return switch (place) {
+                .start => "start",
+                .window_start => |k| "windows." ++ t.windows[k].name ++ ".start",
+                .action => |a| switch (a.of) {
+                    .global => "global.actions." ++ @tagName(d.global[a.place].name),
+                    .app => "app.actions." ++ @tagName(d.app[a.place].name),
+                    .view => |v| "views." ++ @tagName(d.views[v].name) ++ ".actions." ++
+                        @tagName(d.views[v].actions[a.place].name),
+                },
+                .requires => |v| "views." ++ @tagName(d.views[v].name) ++ ".requires",
+                .route => |r| "routes." ++ t.routes[r.route].name,
+                .then => |o| "operations." ++ t.operations[o].name,
+                .operation_error => |e| "operations." ++ t.operations[e.of].name ++ ".errors." ++
+                    @tagName(d.operations[e.of].errors[e.place].name),
+                .kind_error => |e| c.fallbackName(e.of, .{ .of = .kind, .place = e.place }),
+                .machine_error => |e| c.fallbackName(null, .{ .of = .machine, .place = e }),
+            };
         }
 
         // ---- 2. reachability ----
@@ -1202,28 +1188,13 @@ fn Checker(comptime compiled: Types) type {
         /// Every target of the tables, each with where it stands, and the targets it holds:
         /// the inner one of a `replace` and of an `.openAt`.
         fn allTargets(comptime c: Self) []const Found {
-            const d = c.d;
-            const t = c.t;
-            var out: []const Found = found("start", t.start);
-            for (t.windows) |k| out = out ++ found("windows." ++ k.name ++ ".start", k.start);
-            for (d.global, t.global) |a, ta| out = out ++ actionTargets("global.actions." ++ @tagName(a.name), ta);
-            for (d.app, t.app) |a, info| out = out ++ actionTargets("app.actions." ++ @tagName(a.name), info.def.*);
-            for (d.views, t.views) |v, tv| {
-                for (v.actions, tv.actions) |a, ta|
-                    out = out ++ actionTargets("views." ++ @tagName(v.name) ++ ".actions." ++ @tagName(a.name), ta);
-                if (tv.requires) |r| out = out ++ found("views." ++ @tagName(v.name) ++ ".requires", r);
-            }
-            for (t.routes) |r| for (r.cases ++ .{r.otherwise}) |to| {
-                out = out ++ found("routes." ++ r.name, to);
-            };
-            for (d.operations, t.operations) |o, op| out = out ++ operationTargets(o, op);
-            out = out ++ c.fallbackTargets();
-            var i = 0;
-            while (i < out.len) : (i += 1) switch (out[i].target) {
-                .replace => |inner| out = out ++ .{Found{ .at = out[i].at, .target = inner.* }},
-                .open_at => |o| out = out ++ .{Found{ .at = out[i].at, .target = o.target.* }},
-                else => {},
-            };
+            return c.foundAt(m.withHeld(m.targetsOf(c.t)));
+        }
+
+        /// The targets `placed`, each with the name of where it stands.
+        fn foundAt(comptime c: Self, comptime placed: []const m.Placed) []const Found {
+            var out: []const Found = &.{};
+            for (placed) |x| out = out ++ found(c.targetName(x.place), x.target);
             return out;
         }
 
@@ -1231,29 +1202,13 @@ fn Checker(comptime compiled: Types) type {
             return &.{.{ .at = at, .target = target }};
         }
 
-        /// Every fallback route, each kind's and the machine's, with where it stands.
-        fn fallbackTargets(comptime c: Self) []const Found {
-            var out: []const Found = &.{};
-            // A machine that names no windows has the kind `main`, with no routes of its own.
-            for (c.d.windows, 0..) |k, ki| for (k.errors, c.t.windows[ki].errors) |e, route| {
-                out = out ++ found("windows." ++ @tagName(k.name) ++ ".errors." ++ @tagName(e.name), route.target);
+        /// The action at `a` among the actions of the tables.
+        fn actionAt(comptime t: *const m.Tables, comptime a: m.Place.ActionPlace) m.Action {
+            return switch (a.of) {
+                .global => t.global[a.place],
+                .app => t.app[a.place].def.*,
+                .view => |v| t.views[v].actions[a.place],
             };
-            for (c.d.errors, c.t.errors) |e, route| out = out ++ found("errors." ++ @tagName(e.name), route.target);
-            return out;
-        }
-
-        /// The `then` of the operation `op` and its own error routes, each with where it stands.
-        fn operationTargets(comptime o: def.Operation, comptime op: m.Operation) []const Found {
-            var out = found("operations." ++ op.name, op.then);
-            for (o.errors, op.errors) |e, route| {
-                out = out ++ found("operations." ++ op.name ++ ".errors." ++ @tagName(e.name), route.target);
-            }
-            return out;
-        }
-
-        fn actionTargets(comptime at: []const u8, comptime a: m.Action) []const Found {
-            const first: []const Found = &.{.{ .at = at, .target = a.do }};
-            return if (a.then) |then| first ++ .{Found{ .at = at, .target = then }} else first;
         }
 
         /// The kinds, the targets of the windows and the places reached in no window: a kind
@@ -1287,8 +1242,10 @@ fn Checker(comptime compiled: Types) type {
                 .{},
             );
             // A `.reopen` needs the window an action or an operation is in.
-            var starts: []const Found = found("start", t.start);
-            for (t.windows) |k| starts = starts ++ found("windows." ++ k.name ++ ".start", k.start);
+            var starts: []const Found = &.{};
+            for (m.targetsOf(t)) |x| if (x.place == .start or x.place == .window_start) {
+                starts = starts ++ found(c.targetName(x.place), x.target);
+            };
             for (all) |x| if (x.target == .open_at) {
                 starts = starts ++ found(x.at, x.target.open_at.target.*);
             };
@@ -1307,14 +1264,20 @@ fn Checker(comptime compiled: Types) type {
             };
             // What runs in no window goes on to no target that needs one.
             const reached = places(t);
-            var none: []const Found = found("start", t.start);
-            for (d.app, t.app) |a, info| none = none ++ actionTargets("app.actions." ++ @tagName(a.name), info.def.*);
-            for (t.routes, 0..) |r, ri| if (reached[t.views.len + ri].none) for (r.cases ++ .{r.otherwise}) |to| {
-                none = none ++ found("routes." ++ r.name, to);
+            const operations = t.views.len + t.routes.len;
+            var none: []const Found = &.{};
+            for (m.targetsOf(t)) |x| if (switch (x.place) {
+                .start => true,
+                .action => |a| a.of == .app,
+                .route => |r| reached[t.views.len + r.route].none,
+                .then => |oi| reached[operations + oi].none,
+                .operation_error => |e| reached[operations + e.of].none,
+                else => false,
+            }) {
+                none = none ++ found(c.targetName(x.place), x.target);
             };
-            for (d.operations, t.operations, 0..) |o, op, oi| if (reached[t.views.len + t.routes.len + oi].none) {
-                none = none ++ operationTargets(o, op);
-                // Of the machine's routes, those it leaves an error to.
+            // Of the machine's routes, those an operation that runs in no window leaves an error to.
+            for (t.operations, 0..) |op, oi| if (reached[operations + oi].none) {
                 for (fallbacksOf(t, oi, null)) |f| none = none ++ found(
                     c.fallbackName(null, f) ++ " (from operations." ++ op.name ++ ")",
                     t.errors[f.place].target,
@@ -1341,54 +1304,35 @@ fn Checker(comptime compiled: Types) type {
         /// call that ended, which a detached or a concurrent operation has not when it follows
         /// its `then`. The `.reopenWith`s of one operation name one kind.
         fn reopensWith(comptime c: Self) ?[]const u8 {
-            const d = c.d;
             const t = c.t;
             // A `then`, with the operation it follows, null for an action's whose `do` is none.
             const Then = struct { at: []const u8, target: m.Target, op: ?m.Index };
-            var others: []const Found = found("start", t.start);
-            for (t.windows) |k| others = others ++ found("windows." ++ k.name ++ ".start", k.start);
-            // The `do` of each action, and the action, in one order.
-            var dos: []const Found = &.{};
-            for (d.global, t.global) |a, ta| dos = dos ++ found("global.actions." ++ @tagName(a.name), ta.do);
-            for (d.app, t.app) |a, info| dos = dos ++ found("app.actions." ++ @tagName(a.name), info.def.do);
-            var all_actions: []const m.Action = t.global;
-            for (t.app) |info| all_actions = all_actions ++ .{info.def.*};
-            for (d.views, t.views) |v, tv| {
-                for (v.actions, tv.actions) |a, ta| {
-                    dos = dos ++ found("views." ++ @tagName(v.name) ++ ".actions." ++ @tagName(a.name), ta.do);
-                }
-                all_actions = all_actions ++ tv.actions;
-                if (tv.requires) |r| others = others ++ found("views." ++ @tagName(v.name) ++ ".requires", r);
-            }
             var thens: []const Then = &.{};
-            for (dos, all_actions) |x, ta| if (ta.then) |then| {
-                const op: ?m.Index = if (ta.do == .operation) ta.do.operation else null;
-                thens = thens ++ .{Then{ .at = x.at, .target = then, .op = op }};
-            };
-            others = others ++ dos;
-            for (t.routes) |r| for (r.cases ++ .{r.otherwise}) |to| {
-                others = others ++ found("routes." ++ r.name, to);
-            };
-            for (d.operations, t.operations, 0..) |o, op, oi| {
-                thens = thens ++ .{Then{ .at = "operations." ++ op.name, .target = op.then, .op = oi }};
-                for (o.errors, op.errors) |e, route| {
-                    others = others ++ found("operations." ++ op.name ++ ".errors." ++ @tagName(e.name), route.target);
+            var others: []const m.Placed = &.{};
+            for (m.targetsOf(t)) |x| {
+                const op: ?m.Index = switch (x.place) {
+                    .then => |oi| oi,
+                    .action => |a| if (a.then) switch (actionAt(t, a).do) {
+                        .operation => |oi| oi,
+                        else => null,
+                    } else {
+                        others = others ++ .{x};
+                        continue;
+                    },
+                    else => {
+                        others = others ++ .{x};
+                        continue;
+                    },
+                };
+                thens = thens ++ .{Then{ .at = c.targetName(x.place), .target = x.target, .op = op }};
+                // What a `.replace` and an `.openAt` go on to is no `then`.
+                switch (x.target) {
+                    .replace => |inner| others = others ++ .{m.Placed{ .place = x.place, .target = inner.* }},
+                    .open_at => |o| others = others ++ .{m.Placed{ .place = x.place, .target = o.target.* }},
+                    else => {},
                 }
             }
-            others = others ++ c.fallbackTargets();
-            // What a `.replace` and an `.openAt` go on to is no `then`.
-            for (thens) |x| switch (x.target) {
-                .replace => |inner| others = others ++ found(x.at, inner.*),
-                .open_at => |o| others = others ++ found(x.at, o.target.*),
-                else => {},
-            };
-            var i = 0;
-            while (i < others.len) : (i += 1) switch (others[i].target) {
-                .replace => |inner| others = others ++ found(others[i].at, inner.*),
-                .open_at => |o| others = others ++ found(others[i].at, o.target.*),
-                else => {},
-            };
-            for (others) |x| if (x.target == .reopen_with) return say(
+            for (c.foundAt(m.withHeld(others))) |x| if (x.target == .reopen_with) return say(
                 x.at,
                 "a .reopenWith is the then of an operation alone: it reopens the window with what the call " ++
                     "that ended found",

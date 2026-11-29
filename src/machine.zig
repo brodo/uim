@@ -93,6 +93,104 @@ pub fn routeIn(routes: []const ErrorRoute, e: Index) ?Index {
     return null;
 }
 
+/// Where a target of the tables stands: the field that holds it, by the places of the kind,
+/// view, route, operation, action and error route it is of.
+pub const Place = union(enum) {
+    /// The machine's `start`.
+    start,
+    /// The `start` of a kind of window.
+    window_start: Index,
+    /// The `do` or the `then` of an action.
+    action: ActionPlace,
+    /// The target of a view's `requires`, by the view.
+    requires: Index,
+    /// A case of a route, by its place among the cases, or for null its `otherwise`.
+    route: struct { route: Index, case: ?Index },
+    /// The `then` of an operation.
+    then: Index,
+    /// An error route of an operation, by its place among the operation's own.
+    operation_error: ErrorPlace,
+    /// An error route of a kind of window, by its place among the kind's.
+    kind_error: ErrorPlace,
+    /// One of the machine's error routes, by its place.
+    machine_error: Index,
+
+    /// An action, among the global ones, the app's or those a view declares, and which of its
+    /// targets: its `do`, or its `then`.
+    pub const ActionPlace = struct { of: ActionsOf, place: Index, then: bool };
+
+    /// The actions an action is among: the global ones, the app's, or those of the view.
+    pub const ActionsOf = union(enum) { global, app, view: Index };
+
+    /// An error route, by the operation or the kind it is of and its place there.
+    pub const ErrorPlace = struct { of: Index, place: Index };
+};
+
+/// A target of the tables, with where it stands.
+pub const Placed = struct { place: Place, target: Target };
+
+/// Every target the tables `t` hold, each with where it stands: the machine's start, then the
+/// start of each kind, the targets of the global actions, the app's and those of each view with
+/// its `requires`, the routes, the `then` and the error routes of each operation, and the error
+/// routes of each kind and the machine's.
+pub fn targetsOf(comptime t: *const Tables) []const Placed {
+    comptime {
+        @setEvalBranchQuota(100_000_000);
+        var out: []const Placed = &.{.{ .place = .start, .target = t.start }};
+        for (t.windows, 0..) |k, ki| out = out ++ .{Placed{ .place = .{ .window_start = ki }, .target = k.start }};
+        for (t.global, 0..) |a, i| out = out ++ actionTargets(.global, i, a);
+        for (t.app, 0..) |info, i| out = out ++ actionTargets(.app, i, info.def.*);
+        for (t.views, 0..) |v, vi| {
+            for (v.actions, 0..) |a, i| out = out ++ actionTargets(.{ .view = vi }, i, a);
+            if (v.requires) |r| out = out ++ .{Placed{ .place = .{ .requires = vi }, .target = r }};
+        }
+        for (t.routes, 0..) |r, ri| {
+            for (r.cases, 0..) |to, i| {
+                out = out ++ .{Placed{ .place = .{ .route = .{ .route = ri, .case = i } }, .target = to }};
+            }
+            out = out ++ .{Placed{ .place = .{ .route = .{ .route = ri, .case = null } }, .target = r.otherwise }};
+        }
+        for (t.operations, 0..) |op, oi| {
+            out = out ++ .{Placed{ .place = .{ .then = oi }, .target = op.then }};
+            for (op.errors, 0..) |e, i| {
+                const place: Place = .{ .operation_error = .{ .of = oi, .place = i } };
+                out = out ++ .{Placed{ .place = place, .target = e.target }};
+            }
+        }
+        for (t.windows, 0..) |k, ki| for (k.errors, 0..) |e, i| {
+            out = out ++ .{Placed{ .place = .{ .kind_error = .{ .of = ki, .place = i } }, .target = e.target }};
+        };
+        for (t.errors, 0..) |e, i| out = out ++ .{Placed{ .place = .{ .machine_error = i }, .target = e.target }};
+        return out;
+    }
+}
+
+/// `placed`, and after them the targets they hold, each with the place of the one that holds it:
+/// the inner one of a `.replace` and of an `.openAt`, and those it holds.
+pub fn withHeld(comptime placed: []const Placed) []const Placed {
+    comptime {
+        @setEvalBranchQuota(100_000_000);
+        var out = placed;
+        var i = 0;
+        while (i < out.len) : (i += 1) switch (out[i].target) {
+            .replace => |inner| out = out ++ .{Placed{ .place = out[i].place, .target = inner.* }},
+            .open_at => |x| out = out ++ .{Placed{ .place = out[i].place, .target = x.target.* }},
+            else => {},
+        };
+        return out;
+    }
+}
+
+/// The `do` of the action `a`, at `place` among the actions `of`, and its `then`.
+fn actionTargets(comptime of: Place.ActionsOf, comptime place: Index, comptime a: Action) []const Placed {
+    const at: Place.ActionPlace = .{ .of = of, .place = place, .then = false };
+    const do: []const Placed = &.{.{ .place = .{ .action = at }, .target = a.do }};
+    const then = a.then orelse return do;
+    var then_at = at;
+    then_at.then = true;
+    return do ++ .{Placed{ .place = .{ .action = then_at }, .target = then }};
+}
+
 pub const Kind = enum {
     main,
     dialog,
