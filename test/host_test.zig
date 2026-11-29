@@ -1209,6 +1209,8 @@ test "a driver gets the event of its message, and what the call led to once the 
 test "a driver gets a refusal with its reason, and hands no picture for it" {
     const f = try Fixture.started(.{});
     defer f.destroy();
+    // The callback hears of the start's event before the drivers do: the driver comes after it.
+    try f.host.waitUntil(.settled, recording.timeout);
     const driver = f.host.driver(recording.timeout);
     defer driver.destroy();
     const stale = (try driver.send(main, .save, {}, 99)).?;
