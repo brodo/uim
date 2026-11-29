@@ -505,6 +505,9 @@ A view can name what it rests on. When that is gone, the machine leaves the view
   requirement doesn't hold is never shown; opening one leads straight to its `otherwise`.
 - Only the top view is checked. A view lower in the stack is checked when it is on top again.
 - Nothing moves while the machine waits for a blocking call; the check runs when it ends.
+- Nothing moves in a window that closes, nor while the app decides to quit or quits (section 10):
+  the views stay as they are, though a call that ended meanwhile took what one rests on. Once a
+  quit is withdrawn, the check runs again, and such a view is left then.
 - The stack changes, so the revision changes: what the shell sent for the view that was left is
   stale (section 10).
 
@@ -2077,9 +2080,10 @@ route, its window showing its views again as at `.stay`, and a question one asks
 once the quit is withdrawn. Where the call ends `Cancelled`, its question cancelled or its `step`
 ending it so, the quit is withdrawn: the runtime takes actions again, a window a call left with
 no view meanwhile begins again at its kind's `start`, the windows are shown as the model says,
-the runs of the sources are on again where they hold, and `withdrawn` grows by one. Where it ends
-any other way, `done` or an error, which no error route takes, the quit waits for the calls that
-run. A call of it made in no window asks nothing: a question there fails it with `Internal`.
+a view whose `requires` no longer holds left (section 3.3), the runs of the sources are on again
+where they hold, and `withdrawn` grows by one. Where it ends any other way, `done` or an error,
+which no error route takes, the quit waits for the calls that run. A call of it made in no window
+asks nothing: a question there fails it with `Internal`.
 
 **A quit waits for the calls that run**
 ([ADR 0200](../../docs/adr/index.md#0200)).

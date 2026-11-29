@@ -3,7 +3,8 @@
 //! names `Op.Save` its `at_quit`, which writes and then, where the app core says so, asks with
 //! `SaveDialog`; its action that quits is the app's `quit`, whose `do` is `.quit`. Its start is a
 //! blocking call in no window; `Op.Work` a blocking call of a window, which goes on to a dialog;
-//! `Op.Ask` a blocking call that asks with `AskDialog`.
+//! `Op.Ask` a blocking call that asks with `AskDialog`; `Draft` a dialog that requires the draft,
+//! which `Op.Discard`, a blocking call that goes back, discards.
 //!
 //! - The quit is taken while the start runs, and while a blocking call of the window runs: the
 //!   call of `Op.Save` is made beside it, holding no slot, in the window the quit was sent to, or
@@ -16,6 +17,8 @@
 //!   and `withdrawn` counts it. A question another call asks meanwhile opens once the quit is
 //!   withdrawn, and ends with the quit where it goes on. A question of the call of no window
 //!   fails it with `Internal`, and the quit goes on.
+//! - A view whose `requires` a call that ends while the app decides took away stays, as every view
+//!   does; once the quit is withdrawn it is left as its `requires` says.
 //! - A log of a session that decided and withdrew replays; a simulated session reaches the points
 //!   of the quit's call and of a quit withdrawn, and answers the question to end.
 //! - The simulator reads the action that quits from the app and global actions: it compiles for a
@@ -33,13 +36,22 @@ const expectEqualSlices = std.testing.expectEqualSlices;
 const gpa = std.testing.allocator;
 const io = std.testing.io;
 
-pub const State = struct {};
+/// `drafted` until the draft is discarded.
+pub const State = struct { drafted: bool = true };
 /// The params of the dialogs: what they ask.
 pub const Question = struct { text: []const u8 };
+
+pub const holds = struct {
+    pub fn drafted(d: bool) bool {
+        return d;
+    }
+};
 
 pub const machine: uim.Machine = .{
     .start = .to(.@"Op.Load"),
     .state = State,
+    .conditions = &.{.{ .name = .drafted, .reads = &.{.state(.drafted)} }},
+    .holds = holds,
     .windows = &.{.{ .name = .Doc, .start = .to(.DocView) }},
     .app = &.{.{ .name = .quit, .do = .quit }},
     .global = &.{.{ .name = .close, .do = .close }},
@@ -48,8 +60,18 @@ pub const machine: uim.Machine = .{
         .{ .name = .DocView, .kind = .main, .actions = &.{
             .{ .name = .work, .do = .to(.@"Op.Work") },
             .{ .name = .ask, .do = .to(.@"Op.Ask") },
+            .{ .name = .draft, .do = .to(.Draft) },
         } },
         .{ .name = .Worked, .kind = .dialog, .actions = &.{.{ .name = .ok, .do = .back }} },
+        .{
+            .name = .Draft,
+            .kind = .dialog,
+            .requires = .{ .holds = .drafted, .otherwise = .back },
+            .actions = &.{
+                .{ .name = .discard, .do = .to(.@"Op.Discard") },
+                .{ .name = .keep, .do = .back },
+            },
+        },
         .{ .name = .SaveDialog, .kind = .dialog, .params = Question, .actions = &.{
             .{ .name = .@"save.yes", .do = .answer },
             .{ .name = .@"save.cancel", .do = .cancel },
@@ -63,6 +85,7 @@ pub const machine: uim.Machine = .{
         .{ .name = .@"Op.Load", .then = .open(.Doc), .effects = &.{.Read} },
         .{ .name = .@"Op.Save", .then = .quit, .cancellable = true, .asks = &.{.SaveDialog}, .effects = &.{.Write} },
         .{ .name = .@"Op.Work", .then = .to(.Worked), .effects = &.{.Write} },
+        .{ .name = .@"Op.Discard", .then = .back, .effects = &.{.Write} },
         .{ .name = .@"Op.Ask", .then = .stay, .cancellable = true, .asks = &.{.AskDialog}, .effects = &.{.Read} },
         .{ .name = .@"Op.Peek", .mode = .concurrent, .then = .stay, .effects = &.{.Read} },
     },
@@ -79,17 +102,19 @@ const Log = uim.MessageLog(M);
 
 /// The app core: each call asks for the one effect of its operation; after its write the save
 /// asks where `asks` says so, and `Op.Ask` always asks after its read. `steps` records how each
-/// call of `Op.Save` and `Op.Ask` ended, and whether it stopped.
+/// call of `Op.Save` and `Op.Ask` ended, and whether it stopped. `Op.Discard`'s write discards the
+/// draft.
 const Core = struct {
     asks: bool = false,
+    drafted: bool = true,
     steps: std.ArrayList(u8) = .empty,
 
     fn deinit(c: *Core) void {
         c.steps.deinit(gpa);
     }
 
-    pub fn state(_: *const Core, _: Allocator, _: []const Rt.Running) State {
-        return .{};
+    pub fn state(c: *const Core, _: Allocator, _: []const Rt.Running) State {
+        return .{ .drafted = c.drafted };
     }
 
     fn note(c: *Core, comptime op: M.Operation, comptime what: []const u8, stopping: bool) void {
@@ -99,9 +124,16 @@ const Core = struct {
     pub fn step(c: *Core, _: Allocator, comptime op: M.Operation, call: Rt.StepCall(op), last: ?M.Last(op)) M.Next(op) {
         const l = last orelse return switch (op) {
             .@"Op.Load", .@"Op.Ask", .@"Op.Peek" => .{ .Read = {} },
-            .@"Op.Save", .@"Op.Work" => .{ .Write = {} },
+            .@"Op.Save", .@"Op.Work", .@"Op.Discard" => .{ .Write = {} },
         };
         switch (op) {
+            .@"Op.Discard" => switch (l) {
+                inline else => |how| {
+                    if (how == .failure) return .{ .fail = how.failure };
+                    c.drafted = false;
+                    return .done;
+                },
+            },
             .@"Op.Save" => switch (l) {
                 .Write => |how| {
                     if (how == .failure) return .{ .fail = how.failure };
@@ -306,6 +338,43 @@ test "a cancelled question withdraws the quit, and the app takes actions again" 
     try expectEqual(1, again.withdrawn);
     _ = try shown(done(d.rt, try started(d.rt, .@"Op.Save")));
     try expect(d.send(.@"save.yes") == .finished);
+}
+
+test "a view a call took the ground of while the app decided stays, and is left once the quit is withdrawn" {
+    var d: Driven = .{ .rt = undefined, .doc = 0 };
+    try d.init(true);
+    defer d.deinit();
+    _ = try shown(d.send(.draft));
+    _ = try shown(d.send(.discard));
+    const discard = try started(d.rt, .@"Op.Discard");
+    _ = try shown(d.send(.quit));
+    _ = try shown(done(d.rt, try started(d.rt, .@"Op.Save")));
+
+    // The discard ends: its `then` is not followed, and the draft stays under the question,
+    // though what it requires is gone.
+    const ended = try shown(done(d.rt, discard));
+    try expect(!d.core.drafted);
+    const stack = ended.window(d.doc).?.stack;
+    try expectEqual(3, stack.len);
+    try expectEqual(.Draft, stack[1].view);
+    try expectEqual(.SaveDialog, d.top());
+    // Withdrawn, the window is shown as the model says: the draft's `requires` leads back.
+    const withdrawn = try shown(d.send(.@"save.cancel"));
+    try expectEqual(.none, withdrawn.quit);
+    try expectEqual(.DocView, d.top());
+
+    // Where the quit goes on, the views stay as they are to its end.
+    var on: Driven = .{ .rt = undefined, .doc = 0 };
+    try on.init(false);
+    defer on.deinit();
+    _ = try shown(on.send(.draft));
+    _ = try shown(on.send(.discard));
+    const second = try started(on.rt, .@"Op.Discard");
+    _ = try shown(on.send(.quit));
+    const save = try started(on.rt, .@"Op.Save");
+    try expectEqual(.deciding, (try shown(done(on.rt, second))).quit);
+    try expectEqual(.Draft, on.top());
+    try expect(done(on.rt, save) == .finished);
 }
 
 test "a question another call asks while the app decides opens once the quit is withdrawn" {

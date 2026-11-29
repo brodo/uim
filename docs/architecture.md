@@ -448,7 +448,9 @@ one message after another may read the event of its one window (`Runtime(M).One`
     while it runs, and which the call's end closes; the operation a quit runs first, made while
     the start runs and while a blocking call of its window runs, whose question opens over that
     call and is answered or cancelled, a cancel that withdraws the quit, a question another call
-    asks meanwhile, which opens after the withdrawal, its replay, a host that tells no job to stop
+    asks meanwhile, which opens after the withdrawal, a view a call took the ground of meanwhile,
+    which stays and is left by its `requires` after the withdrawal, its replay, a host that tells
+    no job to stop
     while the app decides, an exploration that decides and withdraws, and a simulator that
     compiles for a machine of 1240 actions none of which quits; a task that runs once more, and
     a call of it that ends without a report of its effect; an effect that ends its call and a
