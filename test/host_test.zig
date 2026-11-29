@@ -412,6 +412,9 @@ const Recorder = struct {
     /// When set, the next event asks for a slice from inside the callback.
     slice_from_callback: ?*Host = null,
     slice_error: ?Host.SliceError = null,
+    /// When set, the next event waits for the host to settle from inside the callback.
+    wait_from_callback: ?*Host = null,
+    wait_error: ?Host.WaitError = null,
 
     /// A shell effect: the id of its call, its step, the effect's name and its payload.
     const Effect = struct { id: u64, step: u32, effect: []const u8, payload: []const u8 };
@@ -502,6 +505,10 @@ const Recorder = struct {
         if (r.slice_from_callback) |host| {
             r.slice_from_callback = null;
             if (host.slice(r.gpa, main, .rows, 0, 1, null)) |_| {} else |e| r.slice_error = e;
+        }
+        if (r.wait_from_callback) |host| {
+            r.wait_from_callback = null;
+            if (host.waitUntil(.settled, timeout)) |_| {} else |e| r.wait_error = e;
         }
         const written = abi.writeEvent(g, r.gpa, event, answered) catch @panic("out of memory");
         defer abi.releaseEvent(written);
@@ -598,6 +605,14 @@ const Recorder = struct {
         r.mutex.lockUncancelable(r.io);
         defer r.mutex.unlock(r.io);
         return r.events.items.len;
+    }
+
+    /// Whether an event so far contains `needle`, without waiting for one.
+    fn has(r: *Recorder, needle: []const u8) bool {
+        r.mutex.lockUncancelable(r.io);
+        defer r.mutex.unlock(r.io);
+        for (r.events.items) |event| if (std.mem.indexOf(u8, event, needle) != null) return true;
+        return false;
     }
 };
 
@@ -1118,6 +1133,37 @@ test "slice answers from the core thread, and refuses to wait for itself" {
     _ = f.host.notify(.{ .watcher = .{} });
     _ = try f.recorder.next("\"external\":1");
     try expectEqual(error.WouldDeadlock, f.recorder.slice_error.?);
+}
+
+test "a host tells a test once it settled, and once it is idle, with no job and no runner to return" {
+    const f = try Fixture.started(.{});
+    defer f.destroy();
+    const timeout = Recorder.timeout;
+    // Settled with its job held: the event of the load came, and the host is not idle.
+    f.gate.held.store(true, .release);
+    _ = f.host.send(main, .load, .{ .n = 7 }, null);
+    try f.host.waitUntil(.settled, timeout);
+    try expect(f.recorder.has("\"op\":\"Op.Load\""));
+    const briefly: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(20), .clock = .awake } };
+    try std.testing.expectError(error.Timeout, f.host.waitUntil(.idle, briefly));
+    // The job ends: idle once its outcome is handled.
+    f.gate.held.store(false, .release);
+    try f.host.waitUntil(.idle, timeout);
+    try expect(f.recorder.has("Op.Load ok 7"));
+
+    // A run that is on leaves the host idle; one turned off keeps it busy until its runner returned.
+    _ = f.host.notify(.{ .want = .{ .folders = &.{.{ .item = "/a" }} } });
+    try f.watcher.began.reaches(1);
+    try f.host.waitUntil(.idle, timeout);
+    _ = f.host.notify(.{ .want = .{ .folders = &.{} } });
+    try f.host.waitUntil(.idle, timeout);
+    try expectEqual(1, f.watcher.returned.load());
+
+    // From inside a callback, the core thread would wait for itself.
+    f.recorder.wait_from_callback = f.host;
+    _ = f.host.notify(.{ .watcher = .{} });
+    try f.host.waitUntil(.settled, timeout);
+    try expectEqual(error.WouldDeadlock, f.recorder.wait_error.?);
 }
 
 // ---- sources ----

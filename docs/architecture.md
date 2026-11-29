@@ -537,8 +537,10 @@ one message after another may read the event of its one window (`Runtime(M).One`
 - Host
   - What: The mailbox, the callbacks, executors on worker threads, shell effects, the runs of
     sources on threads of their own, the shell's runs, `uim.host.every` and the C ABI; messages
-    from many threads at once
-  - Uses: `Host` + a toy `App` and executor, on real threads
+    from many threads at once; a host that settled and one that is idle
+  - Uses: `Host` + a toy `App` and executor, on real threads. A test waits for what it waits for
+    on a condition its callbacks signal, and checks that nothing happened once the host is still
+    (`waitUntil`, §6.4), with no fixed pause
   - Zig: `test/host_test.zig`
 - C header
   - What: The C struct of every kind of field; the header declares every struct with the layout,
@@ -1633,6 +1635,20 @@ whichever machine it runs: one that names no windows has its one window in each.
   the app, waits for a blocking call, the event is a `shown` whose `running` holds that call with
   its window, none for the app's, and its mode, blocking; a window that waits before its first
   view is listed with no view, and a start that waits in no window lists none.
+- **Stillness.** `waitUntil(quiet, timeout)` waits until the host is still, for at most the
+  timeout. It is *settled* once its core thread has handled every message queued, the event of
+  each delivered, and waits for the next with none queued: what comes next comes from a job, a
+  run or the shell. It is *idle* once it is settled and none of the work of its own threads is
+  out: no job runs or has its outcome on the way, and no runner of a run turned off is yet to
+  return. A run that is on is not work the host waits for, nor is a shell's effect: a source
+  posts when its world or its time says, as the user acts, and an interval that is not due
+  keeps no host busy. Stillness is a moment: what a job, a run or the shell sends after it
+  makes the host busy again, and a message queued before the call is waited for. A test that
+  holds its jobs waits until the host settled to check that nothing happened meanwhile, and one
+  that lets them run until it is idle; neither pauses for a fixed time, which tests less under
+  load. It returns `error.WouldDeadlock` inside a callback, where the core thread would wait for
+  itself, and is not on the C ABI: a shell knows what is in flight from `running`. Where
+  nobody waits, it costs the core thread one atomic load each time it begins to wait.
 - **Closing and quitting.** While the app decides to quit, the host tells no job to stop. At a
   close or a quit that waits, and after every message while it
   waits, the host tells every job of a call that stops to stop, and each job a stopping call

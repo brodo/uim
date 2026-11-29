@@ -20,9 +20,14 @@
 //! turned on is turned off once, by the runtime or at `destroy`, unless it
 //! ended by itself.
 //!
+//! A test that checks nothing happened waits until the host is still
+//! (`waitUntil`): settled, every message queued handled, or idle, settled
+//! with no job running and no runner of a run turned off yet to return.
+//!
 //! Threads: every function of a host except `create` and `destroy` may be
-//! called from any thread, also from inside a callback; `slice` waits for the
-//! core thread, so it must not be called from inside one. The allocator must
+//! called from any thread, also from inside a callback; `slice` and
+//! `waitUntil` wait for the core thread, so they must not be called from
+//! inside one. The allocator must
 //! be thread-safe. Between `create` and `destroy` only the core thread touches
 //! the runtime and the app core.
 //!
@@ -62,11 +67,20 @@ fn Mailbox(comptime Message: type) type {
         tail: ?*Message = null,
         /// The number of the last message queued.
         numbered: u64 = 0,
+        /// The core thread waits for a message, with none queued: it handled every one.
+        core_waits: bool = false,
+        /// Work of an executor or a runner was out as the core thread began to wait: a job
+        /// whose outcome it had not handled, or a run turned off whose runner had not returned.
+        work_out: bool = false,
+        /// Signalled as the core thread begins to wait (`Host.waitUntil`).
+        quiet: Io.Condition = .init,
 
         /// Queues `msg`, and returns its number: 0 for a query and the stop.
         fn push(mb: *Self, io: Io, msg: *Message) u64 {
             msg.next = null;
             mb.mutex.lockUncancelable(io);
+            // Under the lock: once it returns, a wait for the host to settle waits for this one.
+            mb.core_waits = false;
             // Read under the lock: once it is queued, the core thread may handle and free the message.
             const number: u64 = if (msg.takesNumber()) mb.numbered + 1 else 0;
             if (number != 0) mb.numbered = number;
@@ -85,11 +99,20 @@ fn Mailbox(comptime Message: type) type {
             return number;
         }
 
-        /// Waits for a message.
-        fn pop(mb: *Self, io: Io) *Message {
+        /// Waits for a message. `work_out` says whether work of an executor or a runner is out;
+        /// it changes only as the core thread handles a message.
+        fn pop(mb: *Self, io: Io, work_out: bool) *Message {
             mb.mutex.lockUncancelable(io);
             defer mb.mutex.unlock(io);
-            while (mb.head == null) mb.filled.waitUncancelable(io, &mb.mutex);
+            if (mb.head == null) {
+                mb.core_waits = true;
+                mb.work_out = work_out;
+                // One atomic load where nobody waits for the host to settle.
+                mb.quiet.broadcast(io);
+                while (mb.head == null) mb.filled.waitUncancelable(io, &mb.mutex);
+            }
+            // A message was queued, and so the core thread no longer waits.
+            assert(!mb.core_waits);
             return mb.take().?;
         }
 
@@ -187,6 +210,9 @@ pub fn Host(comptime M: type) type {
         /// The runs a runner runs, by their id, until their runner returned.
         /// Core thread only.
         runs: std.AutoArrayHashMapUnmanaged(u64, *RunWork) = .empty,
+        /// How many of `runs` the host turned off: their runners are yet to return. Core thread
+        /// only.
+        runs_turned_off: usize = 0,
         /// The threads of the executors and of the runs.
         group: Io.Group = .init,
         core: Io.Future(void) = undefined,
@@ -314,13 +340,14 @@ pub fn Host(comptime M: type) type {
                 return @fieldParentPtr("run", run);
             }
 
-            /// Sets the run off and tells its runner, once.
-            fn turnOff(work: *RunWork) void {
-                if (work.turned_off.swap(true, .acq_rel)) return;
+            /// Sets the run off and tells its runner, once: whether it did so now.
+            fn turnOff(work: *RunWork) bool {
+                if (work.turned_off.swap(true, .acq_rel)) return false;
                 work.run.off.set(work.run.io);
                 // Off before its runner is told, so what the runner wakes finds it off.
                 assert(work.run.isOff());
                 work.runner.vtable.off(work.runner.ptr, &work.run);
+                return true;
             }
 
             /// On the thread of the runner.
@@ -1071,6 +1098,37 @@ pub fn Host(comptime M: type) type {
             return query.result;
         }
 
+        /// How still the host is to be for `waitUntil`.
+        pub const Quiet = enum {
+            /// It handled every message queued, and none is queued: what comes next comes from a
+            /// job, a run or the shell. Jobs may run.
+            settled,
+            /// Settled, and no work of the host's threads is out: no job runs or has an outcome
+            /// on its way, and no runner of a run turned off is yet to return. A run that is on
+            /// and an effect of the shell's are not the host's work: they may post at any time.
+            idle,
+        };
+
+        pub const WaitError = error{ Timeout, Canceled, WouldDeadlock };
+
+        /// Waits until the host is `quiet`, for at most `timeout`. It counts what was queued
+        /// before it was called, and while it waits: what a job or a run queues later makes the
+        /// host busy again, so it is a moment, which a test reads, as one that checks nothing
+        /// happened. `error.WouldDeadlock` inside a callback, where the core thread would wait
+        /// for itself; on the thread of an executor, its own job keeps the host from being
+        /// idle. Where nobody waits, it costs the core thread one atomic load each time it
+        /// begins to wait for a message.
+        pub fn waitUntil(host: *Self, quiet: Quiet, timeout: Io.Timeout) WaitError!void {
+            if (on_core_thread_of == host) return error.WouldDeadlock;
+            const deadline = timeout.toDeadline(host.io);
+            const mb = &host.mailbox;
+            mb.mutex.lockUncancelable(host.io);
+            defer mb.mutex.unlock(host.io);
+            while (!mb.core_waits or (quiet == .idle and mb.work_out)) {
+                try mb.quiet.waitTimeout(host.io, &mb.mutex, deadline);
+            }
+        }
+
         // ---- the core thread ----
 
         fn coreThread(host: *Self) void {
@@ -1079,7 +1137,7 @@ pub fn Host(comptime M: type) type {
             // The number of the last message handled.
             var handled: u64 = 0;
             while (true) {
-                const msg = host.mailbox.pop(host.io);
+                const msg = host.mailbox.pop(host.io, host.jobs.count() != 0 or host.runs_turned_off != 0);
                 const last = msg.body == .stop;
                 _ = host.scratch.reset(.retain_capacity);
                 // Handling a message that is part of a job or a query may free it.
@@ -1157,7 +1215,9 @@ pub fn Host(comptime M: type) type {
                     _ = host.runs.swapRemove(work.run.id);
                     defer host.freeRunWork(work);
                     // A run the host turned off is off in the runtime already.
-                    if (!work.turned_off.load(.acquire)) host.emit(msg, rt.endRun(work.run.id, work.ended));
+                    if (work.turned_off.load(.acquire)) {
+                        host.runs_turned_off -= 1;
+                    } else host.emit(msg, rt.endRun(work.run.id, work.ended));
                 },
                 .done => |work| {
                     if (comptime !has_effects) unreachable;
@@ -1253,7 +1313,9 @@ pub fn Host(comptime M: type) type {
             };
             switch (switched) {
                 .on => host.startRun(r, runner),
-                .off => if (host.runs.get(r.id)) |work| work.turnOff(),
+                .off => if (host.runs.get(r.id)) |work| {
+                    if (work.turnOff()) host.runs_turned_off += 1;
+                },
             }
         }
 
