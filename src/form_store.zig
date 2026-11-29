@@ -1,5 +1,5 @@
 //! `FormStore(M)`: the values of every form of the compiled machine `M`, as
-//! an app core holds them (uim/docs/ui-machine-format.md, section 7). The
+//! an app core holds them (uim/docs/ui-machine-format.md, section 8). The
 //! store is a field of the app core, not of the runtime: the app core's
 //! `edit`, `onOpen` and `onClose` hooks, its `validate`, its request builders
 //! and its reducers read and write it.

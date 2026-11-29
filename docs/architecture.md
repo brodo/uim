@@ -5,11 +5,31 @@ injected into it, and thin native shells that render. The design borrows from
 [Crux](https://github.com/redbadger/crux), with one big difference: Crux runs all IO in the
 shells, while this library lets the core's side run IO too, injected as **executors**.
 
+- [getting-started.md](getting-started.md): A small app built from nothing, each layer below in
+  real code; the place to start
 - [ui-machine-format.md](ui-machine-format.md): The machine, which is written in Zig, and the
   runtime's contract (section 10). This document uses that contract's names
-- [uim/](../README.md): The Zig library, which implements the contract in Zig names
+- [hooks.md](hooks.md), [simulation.md](simulation.md), [shells.md](shells.md): The hooks of an
+  app core, the simulator and its world, and what a shell on a new platform does
+- [uim/](../README.md): The Zig library, which implements the contract
 
-The examples are taken from a notes app that syncs with a server, as in the format.
+The examples are taken from a notes app that syncs with a server, as in the format. The ADRs a
+sentence cites are the decisions of the project the library was built in, kept beside the
+library in `../../docs/adr/`; each sentence says what holds without them.
+
+1. [Layers](#1-layers)
+2. [The message cycle](#2-the-message-cycle)
+3. [Executors and routing](#3-executors-and-routing)
+4. [Where state lives](#4-where-state-lives)
+5. [Testing](#5-testing): [simulation testing](#51-simulation-testing),
+   [recording and replaying a session](#52-recording-and-replaying-a-session)
+6. [Threads, the core actor and the C ABI](#6-threads-the-core-actor-and-the-c-abi):
+   [the runtime is synchronous](#61-the-runtime-is-synchronous),
+   [one core thread with a mailbox](#62-one-core-thread-with-a-mailbox),
+   [events are pushed to the shells](#63-events-are-pushed-to-the-shells), [the host](#64-the-host),
+   [C ABI](#65-c-abi)
+7. [Calls beside the user, cancelling, typed steps and long
+   lists](#7-calls-beside-the-user-cancelling-typed-steps-and-long-lists)
 
 ## 1. Layers
 
@@ -190,7 +210,7 @@ effects a message asked for, and the driver runs it from on to off. A run posts 
 message of a run that is off, and one of a kind or a task its source doesn't name. A kind no
 source posts comes with `notify(kind, data)`. The machine declares each kind and the type of
 its data; over the C ABI any other kind, and data that can't be read, is refused. The app core
-folds them in (`App.on_external`), and the runtime shows the open views again. **Background work
+folds them in (`App.onExternal`), and the runtime shows the open views again. **Background work
 that needs IO**, such as a periodic sync, is a *task* (§7.1), which a source with an interval
 starts. A run that reports a change, such as a watcher, starts its task once per change: a
 task that runs once more (`while_running = .once_more`) started while its call runs begins
@@ -308,7 +328,7 @@ one message after another may read the event of its one window (`Runtime(M).One`
     the condition holds for no value with it null
     ([ADR 0267](../../docs/adr/0267-an-action-takes-what-the-app-core-gives-it.md)).
     Each view gets its own **view model**
-    (`App.view_model`), so shells render data without computing anything. The machine names a
+    (`App.viewModel`), so shells render data without computing anything. The machine names a
     type for each view model, so the compiler checks what the app core builds. A `Shown` event
     has an entry for each open view, the bottom one first and the top one last: the view, its
     kind, its params and its view model, which the runtime asks the app core for with every
@@ -566,6 +586,14 @@ one message after another may read the event of its one window (`Runtime(M).One`
 - Executors
   - What: Real IO against temporary files or a test server
   - Uses: The project's own tests
+- The example app
+  - What: The shelf of [getting-started.md](getting-started.md): journeys of its app core, its
+    executor on a folder of its own, a shell in Zig and one in C through its header on one
+    transcript, random sessions, a script and an exploration that reaches every point; and that
+    each block the docs show of it is the part of its file it names
+  - Uses: `examples/shelf/`, a world of its own (`world.zig`), and the core as a library with a C
+    ABI (`abi.zig`); `zig build shelf-tests` runs them alone
+  - Zig: `examples/shelf/shelf_test.zig`, `examples/shelf/shell.c`, `examples/doc_test.zig`
 - Shells
   - What: Rendering a view model; sending actions
   - Uses: Few, small UI tests
@@ -2268,8 +2296,8 @@ static inline const char *app_SortOrder_help(app_SortOrder value);  /* and one p
   reason `unreadable` and a detail such as `Item.name is NULL`; an edit refused so of a form of
   the machine still counts in the `edits` of the form of the window `edit` names, where that
   window is open, and nowhere where it is not, as a readable one
-  ([ADR 0238](../../docs/adr/0238-an-edit-the-core-cant-read-counts-in-its-own-window.md)). A result or error data that fails it fails
-  the effect as `Internal`, with that detail as the cause.
+  ([ADR 0238](../../docs/adr/0238-an-edit-the-core-cant-read-counts-in-its-own-window.md)). A
+  result or error data that fails it fails the effect as `Internal`, with that detail as the cause.
 - **One copy each way.** A value is copied once on its way in and once on its way out. Inside
   the core nothing is a C struct: the runtime, the `App` hooks and the executors work on the Zig
   types the machine names (ADR 0017).
@@ -2487,9 +2515,9 @@ It says what the machine does while its call runs, whatever steps the call takes
   words each of them in a switch without a default, and one that newly opens the view doesn't
   compile until it is worded
   ([ADR 0269](../../docs/adr/0269-a-view-an-error-opens-holds-the-error.md)).
-  The reading hooks, `state`, `prepare`, `viewModel`, `validate`, `doing`, `whyNot`, `slice`,
-  `subject`, `sources` and `project`, are called on a `*const T` and take `*const T` or `T`;
-  `App.of` refuses one that
+  The reading hooks, `state`, `windowState`, `opens`, `reopens`, `prepare`, `viewModel`,
+  `appErrorModel`, `validate`, `doing`, `whyNot`, `slice`, `subject`, `sources`, `project` and
+  `given`, are called on a `*const T` and take `*const T` or `T`; `App.of` refuses one that
   takes a pointer it can write through, such as `App.viewModel must take *const App: it only
   reads`. The other hooks take `*T`. `const` is shallow: it rules out a write to the app core's
   own fields, not one through a pointer the app core holds

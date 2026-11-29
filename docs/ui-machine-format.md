@@ -8,14 +8,34 @@ shells use it to know what
 to render and which controls to enable. This document specifies the format.
 
 The examples are taken from a notes app that syncs with a server. They are illustrations; the
-format gives no name a special meaning.
+format gives no name a special meaning. [getting-started.md](getting-started.md) builds a whole
+app, a smaller one, from nothing, and is the place to start.
 
 - [architecture.md](architecture.md): How an app is built around a machine: the layers, the
   message cycle, threads, the host and the C ABI
+- [hooks.md](hooks.md): Every hook of the app core, with its Zig signature
 - [uim/](../README.md): The Zig library: `uim.Compiled` checks a machine at compile time and
   builds what `Runtime(M)` runs
 
 A machine is checked when the core is compiled (section 9): one with a mistake doesn't compile.
+
+The ADRs a sentence cites are the decisions of the project the library was built in, kept beside
+the library in `../../docs/adr/`; each sentence says what holds without them.
+
+1. [Top level](#1-top-level): [syntax](#11-syntax), [types](#12-types), [texts](#13-texts)
+2. [Names and targets](#2-names-and-targets)
+3. [Views and the view stack](#3-views-and-the-view-stack): [actions](#31-actions),
+   [params](#32-params), [requires](#33-requires), [view models and lists](#34-view-models-and-lists),
+   [windows](#35-windows)
+4. [Routes](#4-routes)
+5. [Operations and errors](#5-operations-and-errors): [tasks](#51-tasks), [modes](#52-modes),
+   [error data](#53-error-data), [the errors of the machine](#54-the-errors-of-the-machine)
+6. [Conditions](#6-conditions): [projections](#61-projections)
+7. [Live state](#7-live-state): [invariants](#71-invariants), [notifications](#72-notifications),
+   [sources](#73-sources)
+8. [Forms](#8-forms)
+9. [Checks](#9-checks)
+10. [Runtime contract](#10-runtime-contract)
 
 ## 1. Top level
 
@@ -368,10 +388,10 @@ window can hold are a list:
   one no session reaches.
 
 Each window has a stack of its own (section 3.5). For each view opened or closed the runtime
-calls the app core's `on_open(view, window, params, error)` and `on_close(view, window, params)`,
-`error` the one the view holds (section 5). The
+calls the app core's `onOpen(view, window, params, err)` and `onClose(view, window, params)`,
+`err` the error the view holds (section 5). The
 core uses these to set up and discard per-view state, such as a dialog's form, which opens with
-the params of its view (section 7).
+the params of its view (section 8).
 
 ### 3.1 Actions
 
@@ -411,8 +431,9 @@ available if four things hold:
 3. Its form is valid, if it has `valid_form`.
 4. No call in flight keeps it out (section 5.2).
 
-Availability never depends on the payload. Shells grey out unavailable actions using the same
-check, `Runtime.is_available(action)`, or read `actions` from the `Shown` event.
+Availability never depends on the payload. Shells grey out unavailable actions by the `actions`
+of the window in the `Shown` event; a test asks the runtime, `Runtime(M).isAvailable(window,
+action)`.
 
 **Withheld for a reason.** An action of the top view, its own or a global one the view accepts,
 whose `when` names a condition with reasons (section 6) that gives `.no` is *withheld*: the
@@ -474,7 +495,7 @@ Params carry context from one view to the next, such as the note a context menu 
   create in. Opened by `folder.new.open` of `MoveNoteDialog`, `CreateFolderDialog` has no
   `parent` and creates the folder at the top level, not inside the one to move into.
 - **Forms.** A param of a view with a form fills the field of its name when the form opens
-  with `uim.FormStore(M).openFor` (section 7), so a dialog's param and the field it fills share
+  with `uim.FormStore(M).openFor` (section 8), so a dialog's param and the field it fills share
   a name and a type.
 - **Required params.** Every param that isn't `?T` is supplied on every way that leads to the
   view or operation (section 9). An action that only makes sense with an optional param says so
@@ -533,8 +554,8 @@ another device.
 },
 ```
 
-The app core builds a view model for each open view, `view_model(view, params, error, running)`,
-with the view's own params and the error it holds (section 5), and the shell renders it. The
+The app core builds a view model for each open view, `viewModel(view, window, params, err,
+running)`, with the view's own params and the error it holds (section 5), and the shell renders it. The
 runtime asks for every open view with each `Shown` event, so a view under a dialog, a popover or
 a menu, which stays on screen, shows what the model says now
 ([ADR 0169](../../docs/adr/index.md#0169)).
@@ -771,7 +792,10 @@ The runtime is pure, so it doesn't run operations itself. When it reaches one, i
 the action submitted, and the view stack) and hands it to the app core:
 - **The request.** The app core's `prepare` makes the call's request from the model once: what
   the call is to do, with every value it needs. It stays on the call, and every step reads it,
-  so a step never reads a model that changed while the call ran. No executor gets it.
+  so a step never reads a model that changed while the call ran. No executor gets it. The
+  runtime keeps it as `prepare` returns it, so `prepare` makes it whole in the arena it is
+  handed, which lives as long as the call: a request that points into the model or a form points
+  at memory that may change before the call ends.
 - **The steps.** The app core's `step` orders the steps of the call. It is asked for the first,
   and answers with the request of one of the effects the operation lists, with `done`, or with
   an error that fails the operation. Whoever drives the runtime runs the effect and reports back
@@ -1530,10 +1554,10 @@ of request, and how many runs it has, `runs`
   .notifications = &.{.{ .name = .tick, .type = uim.Instant }},
   .sources = &.{.{ .name = .Clock, .posts = &.{.tick}, .when = .signedIn, .request = uim.Every }},
 
-  pub fn sources(app: *const App, _: Allocator, comptime source: M.Source) ?uim.Every {
+  pub fn sources(_: *const App, _: Allocator, comptime source: M.Source, _: ?M.WindowRef) M.SourceRequestsOf(source) {
       return uim.Every.minutes(1).atOnce();
   }
-  pub fn onExternal(app: *App, comptime kind: M.NotificationKind, data: M.NotificationOf(kind)) void {
+  pub fn onExternal(app: *App, comptime kind: M.NotificationKind, _: ?M.WindowRef, data: M.NotificationOf(kind)) void {
       switch (kind) {
           .tick => app.now = data.milliseconds,
       }
@@ -1839,7 +1863,7 @@ such as `views.Home.actions.open: reaches Item without its required params: id`:
   text is not UTF-8 or holds a zero byte. The `text` of an enum among the types that cross is
   not `fn (E) []const u8`, the `text` of a union is not `fn (std.meta.Tag(U)) []const u8`, or
   a case's text, or another word of it, is not UTF-8 or holds a zero byte (section 1.3), such
-  as `Area.help: of stash: the text holds a zero byte, which ends a C string`.
+  as `Area.help: of trash: the text holds a zero byte, which ends a C string`.
 - The `label` of a form's fields type is not `fn (std.meta.FieldEnum(F)) []const u8`, or the
   label of a field is empty, is not UTF-8 or holds a zero byte, or another word of a field is
   not UTF-8 or holds a zero byte (section 8), such as `forms.Note.label: of body: the label is
@@ -1875,7 +1899,7 @@ the simulator needs
 none.
 
 `uim.FormStore(M)` checks one thing more when it is made: a param of a view and the field of
-the view's form of that name have one type, `T` or `?T` for a field of type `?T` (section 7).
+the view's form of that name have one type, `T` or `?T` for a field of type `?T` (section 8).
 A param of another type is a compile error that names the view, the param and the form, such
 as `views.Edit.params.pinned: the param is a ?u8, but the field of its name in the form Note
 is a ?bool; …`. A machine whose app core keeps no `FormStore` isn't checked for it.
@@ -1956,7 +1980,7 @@ compile error that names the hook and what it must take, such as
 
 ## 10. Runtime contract
 
-These are the events the runtime produces, in the reference runtime's names:
+These are the events the runtime produces:
 
 - `Shown(windows, app_actions, error, app_error_model, running, quit, withdrawn)`:
   A window opened, closed or came to the front, a view opened or closed, was shown again, or the
@@ -2047,22 +2071,24 @@ These are the events the runtime produces, in the reference runtime's names:
   with no view below it to go back to, or a window with no view open, no blocking call of its own
   and no close waiting (`no_view`). Every later message returns the same event
 
-The runtime has this API. A message carries no time: the time reaches the app core as the data
-of a notification an interval posts (section 7.3).
+The runtime has this API, `uim.Runtime(M)` in Zig; the host has a function of the same name for
+each message (architecture.md, section 6.4), and the C ABI one with the prefix, `app_send`,
+`app_post_task`. A message carries no time: the time reaches the app core as the data of a
+notification an interval posts (section 7.3).
 - `start()` begins.
 - `send(window, action, payload, revision)` delivers a user action to a window, or to the app
   for none; `revision` is that of the window, and an app action is checked against none.
-- `windows()` lists the open windows, `window_of(id)` one of them, by its id with its kind and
+- `windows(a)` lists the open windows, `windowOf(id)` one of them, by its id with its kind and
   params, and nothing for one that closed or an id never handed out, and `top(window)`,
-  `depth(window)` and `revision_of(window)` read one.
+  `depth(window)` and `revisionOf(window)` read one.
 - `request(request_id)` returns a call while it is in flight, and nothing after.
-- `edit(window, form, fields, revision)` reports edited form fields of a window, counts the edit,
-  and shows the windows again.
-- `resolve(request_id, step, result=… | error=…)` reports how the effect at `step` of a call,
-  the step it waits at, ended; the call's `step` hook is handed it.
-- `step_at(request_id)` is the step a call waits at while the runtime holds it, 0 while it
+- `edit(window, fields, revision)` reports edited form fields of a window, the case of their
+  form, counts the edit, and shows the windows again.
+- `resolve(request_id, step, outcome)` reports how the effect at `step` of a call, the step it
+  waits at, ended, with its `.result` or its `.failure`; the call's `step` hook is handed it.
+- `stepAt(request_id)` is the step a call waits at while the runtime holds it, 0 while it
   waits for one of its subject, and nothing after.
-- `take_started()` returns the calls that asked for an effect since the last call and still wait
+- `takeStarted()` returns the calls that asked for an effect since the last call and still wait
   for it, in any mode: the first effect of a call, and each one after a `resolve`, and an effect
   whose step waited for its turn once the turn is its. One that a newer call already replaced
   isn't included, nor one that waits for its turn. Every effect leaves the runtime this way. The
@@ -2074,20 +2100,20 @@ of a notification an interval posts (section 7.3).
   waiting, begun, or replaced with an effect in flight. A call that only reads its subject is
   never waiting, and holds no turn. A call whose step asked for an effect of a turn says which
   turn, whether it waits for it or holds it, and when the step asked, among every step.
-- `notify(kind, data)` reports a change from outside of a kind no source posts. A kind the
-  machine doesn't declare is refused (section 7.2).
-- `take_sources()` returns the runs of the sources turned on and off since the last call, in
+- `notify(notification)` reports a change from outside, the case of its kind with its data, of a
+  kind no source posts. A kind the machine doesn't declare is refused (section 7.2).
+- `takeSources()` returns the runs of the sources turned on and off since the last call, in
   the order they were, each with its id, its source and its request (section 7.3). The driver
   calls it after every message and runs each run from on to off.
-- `post(run, kind, data)` and `post_task(run, task)` are what a run posts: a notification of a
-  kind its source names, and a task it starts. `end_run(run, error)` says that a run ended by
+- `post(run, notification)` and `postTask(run, task)` are what a run posts: a notification of a
+  kind its source names, and a task it starts. `endRun(run, error)` says that a run ended by
   itself, with its error or none.
-- `runs()` lists the runs that are on.
+- `runsOn(a)` lists the runs that are on, and `runOf(id)` one of them.
 - `refresh()` shows the open views again.
-- `available_actions(window)` and `is_available(window, action)` report what can be done in a
+- `availableActions(window)` and `isAvailable(window, action)` report what can be done in a
   window, or with none, and `withheld(window)` the actions withheld there for a reason, with
   their words, as `Shown` lists them.
-- `start_task(window, name)` starts a background task no source starts, in a window of its kind,
+- `startTask(window, task)` starts a background task no source starts, in a window of its kind,
   or with none for a task of the app.
 - `progress(request_id, step, data)` reports progress for the effect at `step` of a call, the
   step it waits at. Data of another effect is refused (section 5).
@@ -2099,7 +2125,7 @@ of a notification an interval posts (section 7.3).
   The mark holds until a step ends with `Cancelled` or a question ends: an effect asked for
   while it holds starts cancelled, and a question asked while it holds is cancelled at once,
   with no view opened (section 5).
-- `slice(window, list, offset, limit, revision)` returns the items of a range of a long list in
+- `slice(a, window, list, offset, limit, revision)` returns the items of a range of a long list in
   the view model of the open view of the window nearest the top that declares it (section 3.4),
   or nothing if it is stale. A list no open view declares, or
   the app core has no items for, returns nothing too: the shell may ask by a name that is out of
@@ -2162,7 +2188,9 @@ acted on. If the view stack has changed since, the message may be meant for a vi
 longer on top, so it is refused: `Rejected` with the reason `stale`. New data in
 the same views doesn't change the revision.
 
-The project supplies an `App` with these hooks; none of them may do IO, and none can fail. When
+The project supplies an `App` with these hooks, each of which [hooks.md](hooks.md) gives with its
+Zig signature, when it is called and in which arena it allocates; none of them may do IO, and
+none can fail. When
 memory runs out, the runtime aborts, so a hook allocates with `uim.must` and returns its value.
 `prepare` and `step` fail their operation by returning an error of the machine, and `slice`
 returns nothing for a list the app core has no items for.
@@ -2229,11 +2257,11 @@ Calls and steps:
   `Superseded`, takes no further step. `call.stopping` says the call stops, its window closing
   or the app quitting (section 5): what it asks for is told to stop, and where it ends, no route
   of it is followed.
-- `apply_error(op, call, error)` hears of an error of a call that no `step` saw: `Busy`, when
+- `applyError(op, call, err)` hears of an error of a call that no `step` saw: `Busy`, when
   the slot is taken and the call is not prepared, the error `prepare` failed the call with,
   which a hook that only reads can't keep, `Superseded`, and `Cancelled` for a call that waited
   for its subject when its window closed or the app quit.
-- `on_refused(form)` hears of a submit the form of the top view refused because it was not
+- `onRefused(form, window)` hears of a submit the form of the top view refused because it was not
   valid (section 8); the top view is shown again after it. The hook is optional.
 - `subject(op, call)` says what the call acts on, for example which notebook, for an
   operation with `subject = true`. The runtime passes it on as `request.subject` and compares it
@@ -2262,12 +2290,12 @@ Calls and steps:
   asks the person with while it asks, when it has no step. The runtime asks it once for
   each call when it builds a `Shown` event, and the call's entry in the event carries the text
   as `doing`. The hook is optional: without it the text is empty.
-- `why_not(condition, reason, action)` says why an action of the top view is withheld, in the
+- `whyNot(condition, window, reason, action)` says why an action of the top view is withheld, in the
   app's words for that action: the reason is a value of the condition's enum, which the hook
   switches over, so a reason without words doesn't compile. The runtime asks it once for each
   entry of `withheld` when it builds a `Shown` event. A machine with a condition that names its
   reasons needs it; the library holds no words.
-- `project(projection, argument, running)` answers a projection of the model for an argument,
+- `project(projection, window, argument, running)` answers a projection of the model for an argument,
   the value of its param (section 6.1), in a window, or in none for a route reached in no
   window: the hook switches over the projections, so one without an answer doesn't compile.
   The runtime asks it when a condition first reads a projection of an argument there, and keeps
@@ -2284,15 +2312,13 @@ Calls and steps:
   The hook switches over the actions, so a place it is not asked for is `comptime unreachable`.
   A machine with an action given something needs it.
 - The live state is built once per message, and again after a hook that can change the model
-  (`step`, `applyError`, `onProgress`, `edit`, `onRefused`, `onOpen`, `onClose`,
-  `onExternal`, `onSourceEnded`) or when
-  the calls in flight change; so is the form of the top view, and so are the answers of the
-  projections and what the actions are given.
-  The reading hooks, `state`, `prepare`, `viewModel`, `appErrorModel`, `validate`, `doing`,
-  `whyNot`, `slice`, `subject`, `reopens`, `sources`, `project` and `given`, change nothing: the runtime calls them
-  on a read-only app
-  core, and what one
-  allocates comes from the arena it is handed. What is worth keeping is kept by a hook that
+  (`step`, `applyError`, `onProgress`, `edit`, `onRefused`, `onOpen`, `onClose`, `onOpenWindow`,
+  `onCloseWindow`, `onExternal`, `onSourceEnded`) or when the calls in flight change; so is the
+  form of the top view, and so are the answers of the projections and what the actions are
+  given. The reading hooks, `state`, `windowState`, `opens`, `prepare`, `viewModel`,
+  `appErrorModel`, `validate`, `doing`, `whyNot`, `slice`, `subject`, `reopens`, `sources`,
+  `project` and `given`, change nothing: the runtime calls them on a read-only app core, and what
+  one allocates comes from the arena it is handed. What is worth keeping is kept by a hook that
   changes the model ([ADR 0062](../../docs/adr/index.md#0062)).
   `prepare` makes the request of a call from the model and the call alone; what a call changes
   when it starts, its first step changes, which for a call that waits for one of its subject
@@ -2301,36 +2327,41 @@ Calls and steps:
   keeps, which an interval posted (section 7.3,
   [ADR 0158](../../docs/adr/index.md#0158)).
 
-The hooks:
-- `state(running)`
+The hooks, each but `state` handed the window it is about, or none (section 3.5), and each but
+those of a change of the model handed an arena:
+- `state(running)`, and `windowState(kind, window, running)` for a kind of window with a state
 - `prepare(op, call)`: the request of the call, of the operation's type, or an error
 - `step(op, call, last)`: the request of the next effect, `done`, or an error
 - `subject(op, call)`
 - `reopens(op, call)`: the params of the kind its `.reopenWith` names, read from a call that is
   done (section 3.5)
-- `edit(form, fields)`
-- `validate(form)`: the fields of the form, with an error and a hint per field and the fields
-  that are quiet
-- `on_refused(form)`
-- `apply_error(op, call, error)`
-- `view_model(view, params, error, running)`: asked for each open view with each `Shown` event
-- `app_error_model(error)`: asked with each `Shown` event that carries the app's error, for a
+- `opens(kind)`: the params of the windows an `.openEach` opens
+- `edit(form, window, fields)`
+- `validate(form, window)`: the fields of the form, with an error and a hint per field and the
+  fields that are quiet
+- `onRefused(form, window)`
+- `applyError(op, call, err)`
+- `viewModel(view, window, params, err, running)`: asked for each open view with each `Shown`
+  event
+- `appErrorModel(err)`: asked with each `Shown` event that carries the app's error, for a
   machine that names `app_error_model`
-- `on_open(view, params, error)`
-- `on_close(view, params)`
-- `on_external(kind, data)`: a notification, with `notify` or from a run
-- `sources(source)`: the requests of a source whose condition holds, each a run (section 7.3):
-  one or none for a source of one run, a list for one of many; asked after each message for a
-  source with a type of request
-- `on_source_ended(source, request, error)`: a run ended by itself
-- `on_progress(op, call, data)`
+- `onOpen(view, window, params, err)`, `onClose(view, window, params)`
+- `onOpenWindow(window)`, `onCloseWindow(window)`: a window opened, before its first view, and
+  closed, after its last
+- `onExternal(kind, window, data)`: a notification, with `notify` or from a run
+- `sources(source, window)`: the requests of a source whose condition holds, each a run (section
+  7.3): one or none for a source of one run, a list for one of many; asked after each message for
+  a source with a type of request
+- `onSourceEnded(source, window, request, err)`: a run ended by itself
+- `onProgress(op, call, data)`
 - `doing(op, call)`: a text
-- `project(projection, argument, running)`: the answer of a projection for an argument
+- `whyNot(condition, window, reason, action)`: the words of a withheld action
+- `project(projection, window, argument, running)`: the answer of a projection for an argument
 - `given(view, action, window, params, running)`: what an action is given where a view takes it
-- `slice(view, list, params, error, offset, limit)`: the items of the range, as a list, or nothing
-  if the app core has none
+- `slice(view, list, window, params, err, offset, limit)`: the items of the range, as a list, or
+  nothing if the app core has none
 
-The [Zig library](../README.md) implements this contract in Zig names. Over its C ABI a message
+The [Zig library](../README.md) implements this contract. Over its C ABI a message
 names its window by its id, 0 for none, and every
 value with a type is the C struct of its type: the params of a kind of window, the params and
 the view model of a view, the

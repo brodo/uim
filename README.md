@@ -1,11 +1,49 @@
 # uim – UI machine library in Zig
 
-The UI machine library. It needs Zig 0.17.1 and has no dependencies.
+uim builds the user interface of an app as a **machine**: its views, the actions each view takes,
+the operations those run and the pieces of IO they ask for, written as one Zig value and checked
+when the app is compiled. One core, in Zig, runs the machine and holds every rule, word and
+decision of the app; a thin **shell** per platform draws what the core shows and reports what the
+person does. It needs Zig 0.17.1 and has no dependencies.
 
-- [docs/ui-machine-format.md](docs/ui-machine-format.md): The machine an app writes, its checks
-  and the runtime's contract
-- [docs/architecture.md](docs/architecture.md): How an app is built around a machine: the
-  layers, the message cycle, threads, the host, the C ABI and the simulator
+What it is:
+
+- **A format** for the machine (`uim.Machine`), whose mistakes are compile errors: a view no way
+  reaches, a param a view needs that no way supplies, a view model of the wrong type.
+- **A pure runtime** (`uim.Runtime`) that runs the machine on the project's **app core**, its
+  model and the hooks the runtime calls, with no IO, no clock and no threads, so a test drives it
+  one message after another.
+- **A host** (`uim.Host`), the core thread with its mailbox, which runs each piece of IO on an
+  **executor** the project injects, on threads of an `std.Io`.
+- **A C ABI and a header** (`uim.abi`, `uim-gen`) through which a shell in any language, Swift,
+  C#, C with GTK, drives the core, every value a C struct of its type.
+- **A simulator** (`uim.sim`) that runs random sessions, scripts and explorations of the machine
+  through a host against a fake of the world, and holds the invariants after every event.
+- **A message log** (`uim.MessageLog`) that records a session and replays it on a fresh core.
+
+What it is not:
+
+- **No widgets and no drawing.** A shell draws with its platform's own toolkit; the core says what
+  is shown, not how.
+- **No IO of its own.** Files, the network and the platform's services are the project's
+  executors and its shells'; the library schedules them.
+- **No async.** The runtime is synchronous: a call in flight is data, and concurrency lives in the
+  executors.
+
+Read in this order:
+
+1. [docs/getting-started.md](docs/getting-started.md): a small app, the shelf, from nothing to
+   running, with a shell in Zig and one in C, in code the build compiles and tests
+   (`examples/shelf/`)
+2. [docs/ui-machine-format.md](docs/ui-machine-format.md): the machine an app writes, its checks
+   and the runtime's contract
+3. [docs/hooks.md](docs/hooks.md): every hook of an app core, and when the runtime calls it
+4. [docs/architecture.md](docs/architecture.md): how an app is built around a machine: the
+   layers, the message cycle, threads, the host, the C ABI, the simulator and the message log
+5. [docs/simulation.md](docs/simulation.md): the simulator, and how to write a world
+6. [docs/shells.md](docs/shells.md): what a shell on a new platform does, as a checklist
+
+## The parts
 
 The API of each part is described at the top of its file and on its declarations:
 
@@ -63,8 +101,9 @@ The API of each part is described at the top of its file and on its declarations
   those a call found (`.reopenWith`, `reopens`), and closed by the targets of the
   windows, the app's actions and calls in no window, and the event of the one window of a
   machine that names none, which a test that drives it reads (`One`), and
-  `App.of(&impl)` for the hooks of an app core, each handed the window it is about, each called with the types of the operation,
-  view, list or form it is for, the hooks that only read on a `*const` app core, and what
+  `App.of(&impl)` for the hooks of an app core ([docs/hooks.md](docs/hooks.md)), each handed the
+  window it is about, each called with the types of the operation, view, list or form it is for,
+  the hooks that only read on a `*const` app core, and what
   `validate` says of a form (`Checked(form)`), whose fields are each valid, quiet or in error
   (`FieldState`), and the `Shown` event, with an entry for each open window (`OpenWindow`), each
   with an entry for each open view (`OpenView`), each
@@ -167,6 +206,9 @@ The API of each part is described at the top of its file and on its declarations
   shell in C and one in C++ on the header of a machine that names no windows, whose form has a
   secret field, and one of each on
   that of a machine of two kinds of windows, which the tests compile with every warning an error
+- `examples/shelf/`: The example app of [docs/getting-started.md](docs/getting-started.md): its
+  machine, app core, executor, a terminal shell in Zig and one in C on its header, its world for
+  the simulator and their tests; `examples/doc_test.zig` holds the docs to its code
 - `bench/`: `shown_bench.zig`, what a `Shown` event costs per message when the main view's model
   holds a long list, alone and under a menu: the hooks, the runtime around them, the C ABI's
   conversion and a log's check
@@ -178,11 +220,14 @@ cd uim; zig build test
 ```
 
 `zig build bench` runs the benchmark, in Debug; `zig build bench -Doptimize=ReleaseFast` in a
-release build.
+release build. `zig build shelf-tests` runs the tests of the example app alone and checks the
+docs that show its code; `zig build shelf` and `zig build shelf-c` run its shell in Zig and its
+shell in C in a terminal.
 
 ## Use in a project
 
-The project lists the package in its `build.zig.zon` and imports the module:
+The project lists the package in its `build.zig.zon`, as `.uim = .{ .path = "uim" }` among its
+`.dependencies` for a copy beside it, and imports the module:
 
 ```zig
 const uim_dep = b.dependency("uim", .{ .target = target, .optimize = optimize });
