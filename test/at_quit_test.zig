@@ -30,6 +30,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const uim = @import("uim");
 const must = uim.must;
+const assert = std.debug.assert;
 const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
 const expectEqualSlices = std.testing.expectEqualSlices;
@@ -501,9 +502,21 @@ test "a host tells no job to stop while the app decides, and every job once the 
         count: usize = 0,
         /// Where `next` looks on from.
         cursor: usize = 0,
+        /// The ids of the calls of the work and of the save, once an event listed them.
+        work: u64 = 0,
+        save: u64 = 0,
 
         fn onEvent(ctx: ?*anyopaque, event: Host.Event, _: Host.Answers) void {
             const e: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (event == .shown) {
+                e.mutex.lockUncancelable(io);
+                for (event.shown.running) |r| switch (r.op) {
+                    .@"Op.Work" => e.work = r.id,
+                    .@"Op.Save" => e.save = r.id,
+                    else => {},
+                };
+                e.mutex.unlock(io);
+            }
             e.note(switch (event) {
                 .shown => |s| switch (s.quit) {
                     .none => if (s.windows.len == 0) 'n' else 's',
@@ -523,6 +536,13 @@ test "a host tells no job to stop while the app decides, and every job once the 
             }
             e.mutex.unlock(io);
             e.changed.broadcast(io);
+        }
+
+        /// The id of the call of `op`, the work or the save, as an event listed it.
+        fn idOf(e: *@This(), op: M.Operation) u64 {
+            e.mutex.lockUncancelable(io);
+            defer e.mutex.unlock(io);
+            return if (op == .@"Op.Work") e.work else e.save;
         }
 
         /// What was seen so far.
@@ -552,16 +572,23 @@ test "a host tells no job to stop while the app decides, and every job once the 
     };
     const Executor = struct {
         events: *Events,
-        /// Lets the save's write end, and the work's.
-        save: std.atomic.Value(bool) = .init(false),
-        work: std.atomic.Value(bool) = .init(false),
-        writes: std.atomic.Value(usize) = .init(0),
+        /// The calls whose write may end, a bit for each by its id: the test lets each go.
+        free: std.atomic.Value(u64) = .init(0),
 
+        /// A write is told by the id of its call, whichever starts first, and goes on to its end
+        /// once the test lets its call go.
         pub fn run(x: *@This(), comptime effect: M.Effect, job: *Host.Job, _: M.RequestOf(effect)) !void {
-            // The first write is the work's, the second the save's; each goes on to its end.
-            const nth = if (effect == .Write) x.writes.fetchAdd(1, .monotonic) else return;
-            const go = if (nth == 0) &x.work else &x.save;
-            while (!go.load(.acquire)) try job.io.sleep(.fromMilliseconds(1), .awake);
+            if (effect != .Write) return;
+            while (x.free.load(.acquire) & bit(job.id) == 0) try job.io.sleep(.fromMilliseconds(1), .awake);
+        }
+
+        fn letGo(x: *@This(), id: u64) void {
+            _ = x.free.fetchOr(bit(id), .release);
+        }
+
+        fn bit(id: u64) u64 {
+            assert(id != 0 and id < 64);
+            return @as(u64, 1) << @intCast(id);
         }
 
         pub fn cancel(x: *@This(), _: *Host.Job) void {
@@ -591,9 +618,9 @@ test "a host tells no job to stop while the app decides, and every job once the 
     try host.waitUntil(.settled, timeout);
     try std.testing.expectEqualStrings("nssd", events.all());
     // The save done, the quit waits, and then the work is told to stop and goes on to its end.
-    x.save.store(true, .release);
+    x.letGo(events.idOf(.@"Op.Save"));
     try std.testing.expectEqualStrings("nssdwt", try events.next('t'));
-    x.work.store(true, .release);
+    x.letGo(events.idOf(.@"Op.Work"));
     try std.testing.expectEqualStrings("nssdwtf", try events.next('f'));
 }
 
