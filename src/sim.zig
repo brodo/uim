@@ -1729,7 +1729,7 @@ pub fn Simulation(comptime M: type) type {
             ///   window. Empty if there are none right now (the action or the edit is then
             ///   skipped, and an edit of a whole form leaves the field out); null if the field
             ///   means nothing special there (the simulator then makes a value up from the
-            ///   type). Default: null.
+            ///   type). A number the field's type can't hold is a violation. Default: null.
             /// - `begin(seed) !void`: the session starts, before the runtime does. `seed` is the
             ///   world's own: a world that behaves randomly seeds its generator with it and
             ///   draws from that for the state it starts in and in `execute`, and from nothing
@@ -3901,7 +3901,9 @@ pub fn Simulation(comptime M: type) type {
                 const picks = @field(candidates, case);
                 if (picks.len == 0) return error.NoValue;
                 if (T == []const u8) return sim.choose(T, picks);
-                return @intCast(sim.choose(i64, picks));
+                const chosen = sim.choose(i64, picks);
+                return std.math.cast(T, chosen) orelse
+                    sim.violate("the candidate {d} for {s} is not a {s}", .{ chosen, name, @typeName(T) });
             }
 
             /// The payload of an action sent to the window `window`, or to the
@@ -3942,9 +3944,9 @@ pub fn Simulation(comptime M: type) type {
                 if (T == Secret) return .{ .text = try sim.typedText([]const u8, place, name, window) };
                 switch (@typeInfo(T)) {
                     .bool => return r.boolean(),
-                    .int => return r.intRangeAtMost(T, 0, 5),
+                    .int => return r.intRangeAtMost(T, 0, @min(5, std.math.maxInt(T))),
                     .float => return @floatFromInt(r.intRangeAtMost(u8, 0, 5)),
-                    .@"enum" => |e| return @fromBackingInt(@intCast(r.uintLessThan(usize, e.field_names.len))),
+                    .@"enum" => |e| return std.enums.values(T)[r.uintLessThan(usize, e.field_names.len)],
                     .optional => |o| {
                         // A struct that holds itself ends after a few levels.
                         const boxed = @typeInfo(o.child) == .pointer and @typeInfo(o.child).pointer.size == .one;

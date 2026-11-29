@@ -165,6 +165,7 @@ The hooks a world may declare, each typed per effect, error or source as an app 
   the field `field` of a payload, a form or a progress report (`place`), in `window` as the last
   event shows it: `.bytes` of texts or `.int` of numbers, empty where there are none now (the
   action or the edit is then skipped), null where the simulator makes a value from the type. A
+  number the field's type can't hold is a violation that names the field. A
   field of a struct inside is named by its own name, and the value of a case of a union by the
   name of the case.
 - **`check(sim, shown, problems) !void`**: the project's invariants, after every event. `shown` is
