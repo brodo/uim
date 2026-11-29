@@ -518,7 +518,10 @@ test "the header numbers actions, forms, notification kinds and lists as the mac
             break :blk "T_REJECTED_" ++ upper;
         };
         try expectEqual(@backingInt(@field(uim.runtime.RejectedReason, name)), @field(h, constant));
+        // And a name for a log, the case's.
+        try expectEqualStrings(name, std.mem.span(h.t_rejected_reason_name(@field(h, constant))));
     }
+    try expect(h.t_rejected_reason_name(99) == null);
     try expectEqual(@backingInt(g.Form.Rename), h.T_FORM_Rename);
     try expectEqual(@backingInt(g.NotificationKind.moved), h.T_NOTIFICATION_moved);
     try expectEqual(@backingInt(g.NotificationKind.linked), h.T_NOTIFICATION_linked);

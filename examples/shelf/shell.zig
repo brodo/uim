@@ -75,7 +75,7 @@ const Screen = struct {
     fn draw(s: *Screen, event: Host.Event) void {
         switch (event) {
             .shown => |shown| s.drawWindow(shown),
-            .rejected => |r| s.print("refused: {s}\n", .{r.detail}),
+            .rejected => |r| s.print("refused ({t}): {s}\n", .{ r.reason, r.detail }),
             .finished => {
                 s.over = true;
                 s.print("Goodbye.\n", .{});

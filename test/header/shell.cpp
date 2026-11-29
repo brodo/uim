@@ -56,6 +56,8 @@ static void on_event(void *ctx, const t_event *event) {
         }
     }
     (void)t_reason_name(T_REASON_canCopy_locked);
+    /* A refusal, its reason named for a log. */
+    if (event->rejected) (void)t_rejected_reason_name(event->rejected->reason);
     if (t_find_view(window, T_VIEW_Detail)) (void)t_params_Detail(window);
     /* The blocking request of the window, by its id; 0 is the app's. */
     if (const t_running *blocking = t_blocking(event, id)) {

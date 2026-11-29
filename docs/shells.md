@@ -84,7 +84,8 @@ with the same steps ([getting-started.md](getting-started.md), section 4).
   the newest shown event, and release the others; it never drops an effect or a run.
 - [ ] **A refusal is mostly the shell's own bug.** Drop one whose reason is `APP_REJECTED_STALE`
   without a word: the person acted on a picture the core had moved past. Treat the others as the
-  shell sees fit, and log them with their `detail`. A submit whose form is not valid is not refused:
+  shell sees fit, and log them with the name of their reason, `app_rejected_reason_name(reason)`,
+  and their `detail`. A submit whose form is not valid is not refused:
   the form counts it in `refused`, and the shown event says what is wrong (section 8).
 - [ ] **What an event answers** is in `event->answers`: the number of the message, which message it
   was and who sent it. A shell that draws needs none of it; one that waits for what its own

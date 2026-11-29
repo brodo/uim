@@ -533,7 +533,7 @@ flight with what they are doing:
     fn draw(s: *Screen, event: Host.Event) void {
         switch (event) {
             .shown => |shown| s.drawWindow(shown),
-            .rejected => |r| s.print("refused: {s}\n", .{r.detail}),
+            .rejected => |r| s.print("refused ({t}): {s}\n", .{ r.reason, r.detail }),
             .finished => {
                 s.over = true;
                 s.print("Goodbye.\n", .{});
@@ -826,7 +826,8 @@ flight to end:
 there and releases it once it drew a newer one. Values are C structs, which the header's typed
 functions read by view, form and effect, `NULL` for another one: `shelf_shown_Shelf(window)` is
 the view model of `Shelf` wherever it is in the stack, `shelf_form_NewBook(window)` the fields of
-the form, `shelf_NewBook_label(field)` a label. An optional is a `has_x` flag before its value, and
+the form, `shelf_NewBook_label(field)` a label, `shelf_rejected_reason_name(reason)` the reason
+of a refusal. An optional is a `has_x` flag before its value, and
 a list a pointer and a count:
 
 <!-- shelf: shell.c c-draw -->
@@ -876,7 +877,9 @@ static void on_event(void *ctx, const shelf_event *event) {
     s->answered = event->answers.number;
     switch (event->type) {
     case SHELF_EVENT_SHOWN: draw(s, event); break;
-    case SHELF_EVENT_REJECTED: printf("refused: %s\n", event->rejected->detail); break;
+    case SHELF_EVENT_REJECTED:
+        printf("refused (%s): %s\n", shelf_rejected_reason_name(event->rejected->reason), event->rejected->detail);
+        break;
     case SHELF_EVENT_FINISHED:
         s->over = 1;
         printf("Goodbye.\n");

@@ -70,7 +70,9 @@ static void on_event(void *ctx, const shelf_event *event) {
     s->answered = event->answers.number;
     switch (event->type) {
     case SHELF_EVENT_SHOWN: draw(s, event); break;
-    case SHELF_EVENT_REJECTED: printf("refused: %s\n", event->rejected->detail); break;
+    case SHELF_EVENT_REJECTED:
+        printf("refused (%s): %s\n", shelf_rejected_reason_name(event->rejected->reason), event->rejected->detail);
+        break;
     case SHELF_EVENT_FINISHED:
         s->over = 1;
         printf("Goodbye.\n");

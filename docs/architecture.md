@@ -1997,6 +1997,7 @@ static inline const app_Notebook *app_run_Notebook_Watch(const app_run *run);  /
 static inline uint64_t app_post_changed(app_core *, uint64_t run_id, const app_Notebook *data);
 static inline uint64_t app_post_task_AutoSync(app_core *, uint64_t run_id);
 static inline const char *app_view_name(app_view_id id);   /* and one per kind of id, for logging */
+static inline const char *app_rejected_reason_name(app_rejected_reason id);  /* NULL for no reason */
 static inline const app_window *app_find_window(const app_event *event, app_window_id id);  /* or NULL */
 /* The call the window, or the app for 0, waits for: NULL if nothing blocks */
 static inline const app_running *app_blocking(const app_event *event, app_window_id window);
@@ -2127,7 +2128,7 @@ static inline const char *app_SortOrder_help(app_SortOrder value);  /* and one p
   range refuses the message. Events carry ids too: the view of each entry of the stack and the actions of a
   shown event, the action and the reason of each of its `withheld`, its form, and the operation,
   the effect and the task of a call in flight; and a run its source. `app_<kind>_name(id)`
-  names an id, for logging. A run's id is the runtime's,
+  names an id, for logging, and `app_rejected_reason_name(reason)` the reason of a refusal. A run's id is the runtime's,
   as a call's is, which `app_post`, `app_post_task` and `app_end_run` take, and so is a window's,
   which `app_send`, `app_edit` and `app_slice` take.
   `app_send` names its window and no view: the revision already refuses a message sent for another view stack,

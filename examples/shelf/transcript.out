@@ -4,7 +4,7 @@ Shelf
   offers: quit add
   mark: The shelf has no book yet.
 > mark 1
-refused: withheld: the condition markable gives empty
+refused (not_available): withheld: the condition markable gives empty
 > add
 Shelf
   (no book)

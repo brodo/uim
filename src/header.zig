@@ -340,7 +340,8 @@ const intro =
     \\ * action, a form, a notification kind, a list, a task and a source by its
     \\ * id, and so does
     \\ * an event, which names each reason an action is withheld for by an id
-    \\ * too. $p_<kind>_name(id) names an id, for logging.
+    \\ * too. $p_<kind>_name(id) names an id, for logging, and
+    \\ * $p_rejected_reason_name(reason) a reason a message is refused with.
     \\ *
     \\ * A source of the shell's is one the core runs no runner of: the shell
     \\ * hears of each run of it turned on and off, and posts what it notifies
@@ -424,11 +425,36 @@ const Header = struct {
     /// `<prefix>_<kind>_name`: the name of an id, for logging; NULL for an
     /// id the machine doesn't have.
     fn nameFunction(h: Header, comptime kind: []const u8, comptime names: []const []const u8) Writer.Error!void {
-        try h.fixed("static inline const char *$p_" ++ kind ++ "_name($p_" ++ kind ++ "_id id) {\n");
+        const constants = comptime blk: {
+            var out: [names.len][]const u8 = undefined;
+            for (&out, names) |*constant, name| constant.* = constantOf(kind, name);
+            const done = out;
+            break :blk &done;
+        };
+        return h.namesOf("$p_" ++ kind ++ "_name", "$p_" ++ kind ++ "_id", constants, names);
+    }
+
+    /// `<prefix>_rejected_reason_name`: the name of a reason a message is refused with, for
+    /// logging, by the rule of the names of the ids; NULL for a value that is no reason.
+    fn rejectedReasonName(h: Header) Writer.Error!void {
+        const names = @typeInfo(rt_mod.RejectedReason).@"enum".field_names;
+        return h.namesOf("$p_rejected_reason_name", "$p_rejected_reason", &rejected_constants, names);
+    }
+
+    /// `function`, which names each value of the C type `c_type`: the constant `constants[i]`
+    /// is named `names[i]`, and any other value NULL.
+    fn namesOf(
+        h: Header,
+        comptime function: []const u8,
+        comptime c_type: []const u8,
+        comptime constants: []const []const u8,
+        comptime names: []const []const u8,
+    ) Writer.Error!void {
+        try h.fixed("static inline const char *" ++ function ++ "(" ++ c_type ++ " id) {\n");
         if (names.len == 0) return h.fixed("    (void)id;\n    return NULL;\n}\n\n");
         try h.w.writeAll("    switch (id) {\n");
-        inline for (names) |name| {
-            try h.fixed("    case $P_" ++ comptime constantOf(kind, name) ++ ": return \"");
+        inline for (constants, names) |constant, name| {
+            try h.fixed("    case $P_" ++ constant ++ ": return \"");
             try std.zig.stringEscape(name, h.w);
             try h.w.writeAll("\";\n");
         }
@@ -739,6 +765,8 @@ fn typedFunctions(comptime M: type, h: Header) Writer.Error!void {
     // The names of the ids.
     try h.fixed("/* The name of an id, for logging; NULL for one the machine doesn't have. */\n");
     inline for (id_kinds) |kind| try h.nameFunction(kind, comptime namesOfKind(M, kind));
+    try h.fixed("/* The name of a reason a message is refused with, for logging; NULL for a value that is none. */\n");
+    try h.rejectedReasonName();
 }
 
 /// The name of the source of the machine `d` that posts the kind `kind`, or
@@ -1448,7 +1476,8 @@ const fixed_types =
     \\} $p_rejected_reason;
     \\
     \\/* A message was refused and nothing ran: the event's `answers` says which.
-    \\ * Compare `reason`; `detail` says more, for logs. */
+    \\ * Compare `reason`; $p_rejected_reason_name names it, and `detail` says
+    \\ * more, for logs. */
     \\typedef struct $p_rejected {
     \\    $p_rejected_reason reason;
     \\    const char *detail;
@@ -1659,11 +1688,12 @@ const fixed_functions =
 
 /// The names `fixed_types` and `fixed_functions` declare, without the prefix.
 const fixed_names = [_][]const u8{
-    "core",     "event_type", "kind",           "mode",            "error_info", "running",     "shown",
-    "message",  "rejected",   "failed",         "failed_reason",   "event",      "op_error",    "outcome",
-    "event_fn", "effect_fn",  "range",          "rejected_reason", "form",       "effect",      "line_fn",
-    "run",      "run_fn",     "open_view",      "blocking",        "top",        "find_view",   "withheld",
-    "sender",   "answers",    "effect_stop_fn", "window",          "window_id",  "find_window", "quit",
+    "core",                 "event_type", "kind",           "mode",            "error_info", "running",     "shown",
+    "message",              "rejected",   "failed",         "failed_reason",   "event",      "op_error",    "outcome",
+    "event_fn",             "effect_fn",  "range",          "rejected_reason", "form",       "effect",      "line_fn",
+    "run",                  "run_fn",     "open_view",      "blocking",        "top",        "find_view",   "withheld",
+    "sender",               "answers",    "effect_stop_fn", "window",          "window_id",  "find_window", "quit",
+    "rejected_reason_name",
 } ++ abi.function_names;
 
 const fixed_constants = [_][]const u8{
