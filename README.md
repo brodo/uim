@@ -124,7 +124,8 @@ The API of each part is described at the top of its file and on its declarations
   thread of its own from on to off and routed by source, and `every`, the library's runner of an
   interval (`uim.Every`), at once if its request says so, which is where an app core gets the
   time: a kind it posts that carries a `uim.Instant` carries the time of the clock of the
-  host's `Io` as it posts
+  host's `Io` as it posts; and `Driver`, for a thread that sends a message and waits for what
+  it led to, the event of the message, the end of a call or the host being still
 - `src/abi.zig`: `Abi(Project)` and `exportAll`, the C ABI of a core, whose shown event holds
   every window (`Window`) with the app's actions and error, and every call in flight
   (`Running`), with the view it asks the person with while it asks, whose messages name the window they

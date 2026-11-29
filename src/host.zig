@@ -23,11 +23,13 @@
 //! A test that checks nothing happened waits until the host is still
 //! (`waitUntil`): settled, every message queued handled, or idle, settled
 //! with no job running and no runner of a run turned off yet to return.
+//! A thread that sends a message and waits for what it led to, as a shell in a
+//! terminal or a script does, drives the host with a `Driver`.
 //!
 //! Threads: every function of a host except `create` and `destroy` may be
-//! called from any thread, also from inside a callback; `slice` and
-//! `waitUntil` wait for the core thread, so they must not be called from
-//! inside one. The allocator must
+//! called from any thread, also from inside a callback; `slice`,
+//! `waitUntil` and the waits of a driver wait for the core thread, so they
+//! must not be called from inside one. The allocator must
 //! be thread-safe. Between `create` and `destroy` only the core thread touches
 //! the runtime and the app core.
 //!
@@ -220,6 +222,7 @@ pub fn Host(comptime M: type) type {
         /// Holds what one message needs; reset when the next one starts.
         scratch: ArenaAllocator,
         stop: Message = .{ .body = .stop },
+        drivers: Drivers = .{},
 
         /// The host whose core thread this is.
         threadlocal var on_core_thread_of: ?*const Self = null;
@@ -735,8 +738,8 @@ pub fn Host(comptime M: type) type {
             /// the races the host drops. A `rejected` event is the runtime's, passed on as it
             /// is. A message leads to one event or none: an event that
             /// answers a later number tells that a message before it was
-            /// handled with none.
-            onEvent: *const fn (ctx: ?*anyopaque, event: Event, answers: Answers) void,
+            /// handled with none. Without it, only a driver hears of an event (`driver`).
+            onEvent: ?*const fn (ctx: ?*anyopaque, event: Event, answers: Answers) void = null,
             /// Called on the core thread with a call that asks for an effect
             /// of the shell's: its `effect`, at its `step`. The shell reports
             /// back with `resolve`, under the id of the call and that step,
@@ -781,7 +784,7 @@ pub fn Host(comptime M: type) type {
             /// Is it numbered as it is queued? A query and the stop are not messages.
             fn takesNumber(msg: *const Message) bool {
                 return switch (msg.body) {
-                    .slice, .stop => false,
+                    .slice, .follow, .stop => false,
                     else => true,
                 };
             }
@@ -807,7 +810,7 @@ pub fn Host(comptime M: type) type {
                     .run_done => |work| .{ .{ .end_run = work.run.id }, .runner },
                     .refuse => |r| .{ r.message, .shell },
                     .done => |work| .{ .{ .resolve = work.job.id }, .executor },
-                    .slice, .stop => unreachable,
+                    .slice, .follow, .stop => unreachable,
                 };
                 return .{ .number = msg.number, .message = about[0], .sender = about[1] };
             }
@@ -839,6 +842,8 @@ pub fn Host(comptime M: type) type {
                 refuse: Rt.Unread,
                 done: *Work,
                 slice: *Query,
+                /// A driver begins to wait for the end of a call (`Driver.waitForEnd`).
+                follow: *Driver,
                 stop,
             };
         };
@@ -886,15 +891,17 @@ pub fn Host(comptime M: type) type {
         /// told, and a shell's goes to `onRun`. What the shell sends then is
         /// dropped. It then stops the core thread, tells every executor to
         /// stop, and waits for the executors and the runners. No callback
-        /// runs after it returns. Not from inside a callback.
+        /// runs after it returns. Not from inside a callback, and after
+        /// every driver of the host is destroyed.
         pub fn destroy(host: *Self) void {
             host.shutDown();
             host.gpa.destroy(host);
         }
 
         fn shutDown(host: *Self) void {
-            // The stop is queued once: a host is destroyed once.
+            // The stop is queued once: a host is destroyed once, after its drivers.
             assert(host.stop.number == 0 and host.stop.next == null and host.stop.arena == null);
+            assert(host.drivers.list.items.len == 0);
             _ = host.mailbox.push(host.io, &host.stop);
             host.core.await(host.io);
             if (has_effects) for (host.jobs.values()) |work| {
@@ -910,10 +917,13 @@ pub fn Host(comptime M: type) type {
                 assert(msg != &host.stop);
                 switch (msg.body) {
                     .slice => |q| q.done.set(host.io),
+                    // A driver waits for its query, and no driver outlives its host.
+                    .follow => unreachable,
                     else => host.release(msg),
                 }
             }
             assert(host.mailbox.head == null and host.mailbox.tail == null);
+            host.drivers.list.deinit(host.gpa);
             if (has_effects) for (host.jobs.values()) |work| host.freeWork(work);
             host.jobs.deinit(host.gpa);
             host.shell_effects.deinit(host.gpa);
@@ -1130,6 +1140,296 @@ pub fn Host(comptime M: type) type {
             }
         }
 
+        // ---- drivers; they wait for the core thread ----
+
+        /// The drivers of a host, and what each waits for, under `mutex`.
+        const Drivers = struct {
+            mutex: Io.Mutex = .init,
+            /// Broadcast as the core thread hands the drivers an event.
+            changed: Io.Condition = .init,
+            list: std.ArrayList(*Driver) = .empty,
+            /// How many there are, read by the core thread before it takes the lock: a host
+            /// without a driver pays one atomic load per event.
+            count: std.atomic.Value(usize) = .init(0),
+        };
+
+        /// A thread that drives the host by its messages and waits for what each led to: a shell
+        /// that is not driven by events, as one in a terminal is, a tool that runs a script
+        /// against the app, a test. It is made with `driver`, and destroyed before its host.
+        ///
+        /// It hears of every event the host delivers, beside the event callback, which stays as
+        /// it is: the event of each message it waits for, and the newest *picture*, the latest
+        /// event that is not a refusal: a `shown`, `finished` or `failed`. It keeps a copy of
+        /// that one, so a wait that begins after an event came still sees it.
+        ///
+        /// It has each message function of the host, which queues the message as the host's does
+        /// and returns what the message led to instead of its number: the event of the message
+        /// itself. For an action that begins a call, that is the `shown` that holds the call in
+        /// `running`. What the call then leads to comes later, in the event of the message that
+        /// ends it: `waitForEnd` waits for that, and `waitUntil` for the host to be still, so for
+        /// the calls of its jobs to end. Each returns the newest picture no wait of the driver
+        /// returned yet, so a picture is handed once.
+        ///
+        /// Threads: a driver is used by one thread at a time. Each of its functions is a wait,
+        /// which waits for the core thread,
+        /// so inside a callback each returns `error.WouldDeadlock`; on the thread of an executor,
+        /// its own job keeps the host from being idle and its own call from ending, so those
+        /// waits end in their timeout. Each wait waits for at most `timeout`, and ends with
+        /// `error.Canceled` where the task that waits is cancelled; the message it sent is
+        /// handled all the same.
+        ///
+        /// Memory: what a wait returns is the driver's, valid until its next wait or `destroy`.
+        pub const Driver = struct {
+            host: *Self,
+            /// How long each wait waits at most.
+            timeout: Io.Timeout,
+            /// What a wait returns: reset as the next one begins. The core thread copies the event
+            /// a wait waits for into it, under the lock, while it waits.
+            returned: ArenaAllocator,
+            /// The copy of the newest picture, which the core thread makes under the lock.
+            seen: ArenaAllocator,
+            /// The query of `waitForEnd`, and its answer.
+            query: Message = .{ .body = undefined },
+            taken: Io.Event = .unset,
+
+            // Under the lock of the drivers:
+            /// The number of the message whose event a wait waits for; 0 for none.
+            awaited: u64 = 0,
+            /// The message `awaited` was handled, and the event it led to, null for none.
+            answered: bool = false,
+            answer: ?Event = null,
+            /// The id of the call whose end a wait waits for; 0 for none. Set once it ended.
+            call: u64 = 0,
+            ended: bool = false,
+            /// The newest picture, and the number of the message it answers; null before the
+            /// first.
+            picture: ?Event = null,
+            picture_number: u64 = 0,
+            /// The number of the newest picture a wait returned.
+            handed: u64 = 0,
+
+            /// Leaves the host. Not while a wait of the driver runs.
+            pub fn destroy(d: *Driver) void {
+                const host = d.host;
+                const ds = &host.drivers;
+                ds.mutex.lockUncancelable(host.io);
+                // No wait of the driver runs: it waits for nothing.
+                assert(d.awaited == 0 and d.call == 0);
+                const index = std.mem.findScalar(*Driver, ds.list.items, d).?;
+                _ = ds.list.swapRemove(index);
+                ds.count.store(ds.list.items.len, .release);
+                ds.mutex.unlock(host.io);
+                d.returned.deinit();
+                d.seen.deinit();
+                host.gpa.destroy(d);
+            }
+
+            // Each function queues the message that the host's function of its name queues, and
+            // waits for the event the message led to: a `rejected` one with its reason where it
+            // was refused, and null where the host handled it with none, as a race it drops or a
+            // task that can't start now.
+
+            pub fn start(d: *Driver) WaitError!?Event {
+                return d.answerOf(Self.start, .{});
+            }
+
+            pub fn send(
+                d: *Driver,
+                window: ?u64,
+                comptime action: M.Action,
+                payload: M.PayloadOf(action),
+                revision: ?u64,
+            ) WaitError!?Event {
+                return d.answerOf(Self.send, .{ window, action, payload, revision });
+            }
+
+            pub fn sendAny(
+                d: *Driver,
+                window: ?u64,
+                action: M.Action,
+                payload: M.Payload,
+                revision: ?u64,
+            ) WaitError!?Event {
+                return d.answerOf(Self.sendAny, .{ window, action, payload, revision });
+            }
+
+            pub fn edit(d: *Driver, window: u64, fields: M.Fields, revision: ?u64) WaitError!?Event {
+                return d.answerOf(Self.edit, .{ window, fields, revision });
+            }
+
+            pub fn resolve(d: *Driver, request_id: u64, step: u32, outcome: Outcome) WaitError!?Event {
+                return d.answerOf(Self.resolve, .{ request_id, step, outcome });
+            }
+
+            pub fn progress(d: *Driver, request_id: u64, step: u32, data: M.Progress) WaitError!?Event {
+                return d.answerOf(Self.progress, .{ request_id, step, data });
+            }
+
+            pub fn cancel(d: *Driver, request_id: u64) WaitError!?Event {
+                return d.answerOf(Self.cancel, .{request_id});
+            }
+
+            pub fn notify(d: *Driver, notification: M.Notification) WaitError!?Event {
+                return d.answerOf(Self.notify, .{notification});
+            }
+
+            pub fn startTask(d: *Driver, window: ?u64, task: M.Task) WaitError!?Event {
+                return d.answerOf(Self.startTask, .{ window, task });
+            }
+
+            pub fn post(d: *Driver, run_id: u64, notification: M.Notification) WaitError!?Event {
+                return d.answerOf(Self.post, .{ run_id, notification });
+            }
+
+            pub fn postTask(d: *Driver, run_id: u64, task: M.Task) WaitError!?Event {
+                return d.answerOf(Self.postTask, .{ run_id, task });
+            }
+
+            pub fn endRun(d: *Driver, run_id: u64, err: ?OpError) WaitError!?Event {
+                return d.answerOf(Self.endRun, .{ run_id, err });
+            }
+
+            /// Queues a message with the host's `message` function and `args`, and waits for its
+            /// event.
+            fn answerOf(d: *Driver, comptime message: anytype, args: anytype) WaitError!?Event {
+                const host = d.host;
+                if (on_core_thread_of == host) return error.WouldDeadlock;
+                const deadline = d.timeout.toDeadline(host.io);
+                const ds = &host.drivers;
+                ds.mutex.lockUncancelable(host.io);
+                defer ds.mutex.unlock(host.io);
+                d.begin();
+                // Queued under the lock: the core thread hands the driver the event of the message
+                // however soon it handles it.
+                const number: u64 = @call(.auto, message, .{host} ++ args);
+                assert(number != 0);
+                d.awaited = number;
+                defer d.awaited = 0;
+                while (!d.answered) try ds.changed.waitTimeout(host.io, &ds.mutex, deadline);
+                const event = d.answer orelse return null;
+                if (event != .rejected) d.handed = @max(d.handed, number);
+                return event;
+            }
+
+            /// Waits until the host is `quiet` (`Host.waitUntil`), and returns the newest picture
+            /// if no wait of the driver returned it yet, null otherwise: what the host's jobs led
+            /// to, once they ended.
+            pub fn waitUntil(d: *Driver, quiet: Quiet) WaitError!?Event {
+                const host = d.host;
+                try host.waitUntil(quiet, d.timeout);
+                const ds = &host.drivers;
+                ds.mutex.lockUncancelable(host.io);
+                defer ds.mutex.unlock(host.io);
+                d.begin();
+                return d.newest();
+            }
+
+            /// Waits until the call `call`, an id of `running`, is no longer in flight, and
+            /// returns the newest picture if no wait of the driver returned it yet, null
+            /// otherwise. A call that ended before, or that the runtime never handed out, has
+            /// ended at once: the core thread answers in the order of its mailbox, after every
+            /// message queued before.
+            pub fn waitForEnd(d: *Driver, call: u64) WaitError!?Event {
+                const host = d.host;
+                if (on_core_thread_of == host) return error.WouldDeadlock;
+                const deadline = d.timeout.toDeadline(host.io);
+                const ds = &host.drivers;
+                ds.mutex.lockUncancelable(host.io);
+                d.begin();
+                d.call = call;
+                d.ended = false;
+                ds.mutex.unlock(host.io);
+                // The core thread takes the query at once, as it takes that of `slice`.
+                d.taken = .unset;
+                d.query = .{ .body = .{ .follow = d } };
+                _ = host.mailbox.push(host.io, &d.query);
+                d.taken.waitUncancelable(host.io);
+                ds.mutex.lockUncancelable(host.io);
+                defer ds.mutex.unlock(host.io);
+                defer d.call = 0;
+                while (!d.ended) try ds.changed.waitTimeout(host.io, &ds.mutex, deadline);
+                return d.newest();
+            }
+
+            /// Begins a wait: what the last one returned is freed. The lock is held.
+            fn begin(d: *Driver) void {
+                _ = d.returned.reset(.retain_capacity);
+                d.answered = false;
+                d.answer = null;
+            }
+
+            /// The newest picture, copied for the caller, if no wait returned it. The lock is held.
+            fn newest(d: *Driver) ?Event {
+                const picture = d.picture orelse return null;
+                if (d.picture_number <= d.handed) return null;
+                d.handed = d.picture_number;
+                return typed.clone(d.returned.allocator(), picture);
+            }
+        };
+
+        /// A driver of the host, whose waits wait for at most `timeout`. From any thread.
+        pub fn driver(host: *Self, timeout: Io.Timeout) *Driver {
+            const d = must(host.gpa.create(Driver));
+            d.* = .{ .host = host, .timeout = timeout, .returned = .init(host.gpa), .seen = .init(host.gpa) };
+            const ds = &host.drivers;
+            ds.mutex.lockUncancelable(host.io);
+            defer ds.mutex.unlock(host.io);
+            must(ds.list.append(host.gpa, d));
+            ds.count.store(ds.list.items.len, .release);
+            return d;
+        }
+
+        /// On the core thread, as an event is delivered: each driver keeps it as its newest
+        /// picture unless it is a refusal, gets it where it waits for its message, and hears
+        /// whether the call it waits for ended.
+        fn tellDrivers(host: *Self, event: Event, answers: Answers) void {
+            const ds = &host.drivers;
+            if (ds.count.load(.acquire) == 0) return;
+            ds.mutex.lockUncancelable(host.io);
+            defer ds.mutex.unlock(host.io);
+            for (ds.list.items) |d| {
+                if (event != .rejected) {
+                    _ = d.seen.reset(.retain_capacity);
+                    d.picture = typed.clone(d.seen.allocator(), event);
+                    d.picture_number = answers.number;
+                }
+                if (d.awaited == answers.number) {
+                    // A message leads to one event or none.
+                    assert(!d.answered);
+                    d.answer = typed.clone(d.returned.allocator(), event);
+                    d.answered = true;
+                }
+                if (d.call != 0 and !host.runtime.isInFlight(d.call)) d.ended = true;
+            }
+            ds.changed.broadcast(host.io);
+        }
+
+        /// On the core thread, once the message `number` is handled: a driver that waits for
+        /// its event and got none learns that it led to none.
+        fn handledWithNone(host: *Self, number: u64) void {
+            const ds = &host.drivers;
+            if (ds.count.load(.acquire) == 0) return;
+            ds.mutex.lockUncancelable(host.io);
+            defer ds.mutex.unlock(host.io);
+            for (ds.list.items) |d| if (d.awaited == number and !d.answered) {
+                d.answered = true;
+                ds.changed.broadcast(host.io);
+            };
+        }
+
+        /// On the core thread: a driver begins to wait for the end of a call, which ended if it
+        /// is not in flight now.
+        fn follow(host: *Self, d: *Driver) void {
+            defer d.taken.set(host.io);
+            const ds = &host.drivers;
+            ds.mutex.lockUncancelable(host.io);
+            defer ds.mutex.unlock(host.io);
+            if (!host.runtime.isInFlight(d.call)) {
+                d.ended = true;
+                ds.changed.broadcast(host.io);
+            }
+        }
+
         // ---- the core thread ----
 
         fn coreThread(host: *Self) void {
@@ -1149,7 +1449,10 @@ pub fn Host(comptime M: type) type {
                     assert(msg.number == handled + 1);
                     handled = msg.number;
                 } else assert(msg.number == 0 and !owned);
+                // Handling a message that is part of a job or a run frees it.
+                const number = msg.number;
                 host.handle(msg);
+                if (number != 0) host.handledWithNone(number);
                 if (owned) host.release(msg);
                 if (last) return;
             }
@@ -1234,6 +1537,7 @@ pub fn Host(comptime M: type) type {
                     defer q.done.set(host.io);
                     q.result = host.answer(q);
                 },
+                .follow => |d| host.follow(d),
             }
             // Work nobody waits for any more is told to stop, and every job of a call that stops, its
             // window closing or the app quitting: what stopping means is the executor's, which ends
@@ -1253,7 +1557,7 @@ pub fn Host(comptime M: type) type {
         /// runs, or about a run a runner runs.
         fn notTheShells(host: *Self, msg: *const Message) void {
             const answers = msg.answers();
-            host.options.onEvent(host.options.ctx, .{ .rejected = .{
+            host.deliver(.{ .rejected = .{
                 .message = answers.message,
                 .reason = .not_available,
                 .detail = switch (answers.message) {
@@ -1276,7 +1580,13 @@ pub fn Host(comptime M: type) type {
             for (host.runtime.takeStarted()) |request| host.dispatch(request);
             for (host.runtime.takeSources()) |switched| host.switchRun(switched);
             host.stopShellEffects();
-            if (!dropped(event)) host.options.onEvent(host.options.ctx, event, msg.answers());
+            if (!dropped(event)) host.deliver(event, msg.answers());
+        }
+
+        /// Hands `event` to the shell's callback and to the drivers.
+        fn deliver(host: *Self, event: Event, answers: Answers) void {
+            if (host.options.onEvent) |onEvent| onEvent(host.options.ctx, event, answers);
+            host.tellDrivers(event, answers);
         }
 
         /// Is `event` one the shell doesn't hear of? A message of a run that

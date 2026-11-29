@@ -396,6 +396,8 @@ const Recorder = struct {
     /// When set, the next event waits for the host to settle from inside the callback.
     wait_from_callback: ?*Host = null,
     wait_error: ?Host.WaitError = null,
+    /// When set, the next event waits with the driver from inside the callback.
+    drive_from_callback: ?*Host.Driver = null,
 
     /// A shell effect: the id of its call, its step, the effect's name and its payload.
     const Effect = struct { id: u64, step: u32, effect: []const u8, payload: []const u8 };
@@ -540,6 +542,10 @@ const Recorder = struct {
         if (r.wait_from_callback) |host| {
             r.wait_from_callback = null;
             if (host.waitUntil(.settled, recording.timeout)) |_| {} else |e| r.wait_error = e;
+        }
+        if (r.drive_from_callback) |d| {
+            r.drive_from_callback = null;
+            if (d.notify(.{ .watcher = .{} })) |_| {} else |e| r.wait_error = e;
         }
         const written = abi.writeEvent(g, r.gpa, event, answered) catch @panic("out of memory");
         defer abi.releaseEvent(written);
@@ -1167,6 +1173,95 @@ test "a host tells a test once it settled, and once it is idle, with no job and 
     f.recorder.wait_from_callback = f.host;
     _ = f.host.notify(.{ .watcher = .{} });
     try f.host.waitUntil(.settled, timeout);
+    try expectEqual(error.WouldDeadlock, f.recorder.wait_error.?);
+}
+
+// ---- drivers ----
+
+/// The model of the Home or the Saved view of the one window of a shown event.
+fn modelIn(event: Host.Event) types.Model {
+    const window = &event.shown.windows[0];
+    return window.modelOf(.Home) orelse window.modelOf(.Saved).?;
+}
+
+test "a driver gets the event of its message, and what the call led to once the host is idle" {
+    const f = try Fixture.started(.{});
+    defer f.destroy();
+    const driver = f.host.driver(recording.timeout);
+    defer driver.destroy();
+    // The action is answered at once, with its call in flight.
+    const busy = (try driver.send(main, .save, {}, null)).?;
+    try expectEqual(1, busy.shown.running.len);
+    try expectEqual(.@"Op.Save", busy.shown.running[0].op);
+    const id = busy.shown.running[0].id;
+    // What the call led to comes once its job ended, and is handed once.
+    const saved = (try driver.waitUntil(.idle)).?;
+    try expectEqual(0, saved.shown.running.len);
+    try expectEqual(.Saved, saved.shown.windows[0].top().?.view);
+    try expect(try driver.waitUntil(.idle) == null);
+    // The callback heard of both, as it does without a driver.
+    try expect(f.recorder.has("\"blocking\":\"Op.Save\""));
+    _ = try f.recorder.next("\"view\":\"Saved\"");
+    // A report for the call that ended is a race the host drops: it led to no event.
+    try expect(try driver.resolve(id, 1, .{ .result = .{ .Save = .{} } }) == null);
+}
+
+test "a driver gets a refusal with its reason, and hands no picture for it" {
+    const f = try Fixture.started(.{});
+    defer f.destroy();
+    const driver = f.host.driver(recording.timeout);
+    defer driver.destroy();
+    const stale = (try driver.send(main, .save, {}, 99)).?;
+    try expectEqual(.stale, stale.rejected.reason);
+    const no_form = (try driver.edit(main, .{ .Rename = .{} }, null)).?;
+    try expectEqual(.no_form, no_form.rejected.reason);
+    // The driver came after the last picture, and a refusal is none.
+    try expect(try driver.waitUntil(.settled) == null);
+    // A notification is answered by its own event, which is a picture.
+    const shown = (try driver.notify(.{ .watcher = .{ .a = &.{ 1, 2 } } })).?;
+    try expectEqual(1, modelIn(shown).external);
+    try expect(try driver.waitUntil(.settled) == null);
+}
+
+test "a driver waits for the end of a call, up to its timeout or its cancel; one that ended has at once" {
+    const f = try Fixture.started(.{});
+    defer f.destroy();
+    const driver = f.host.driver(recording.timeout);
+    defer driver.destroy();
+    f.gate.held.store(true, .release);
+    const running = (try driver.send(main, .load, .{ .n = 7 }, null)).?;
+    const id = running.shown.running[0].id;
+    // While its job is held, the call does not end, and the wait ends in its timeout.
+    driver.timeout = .{ .duration = .{ .raw = .fromMilliseconds(20), .clock = .awake } };
+    try std.testing.expectError(error.Timeout, driver.waitForEnd(id));
+    driver.timeout = recording.timeout;
+    // A wait whose task is cancelled ends with `error.Canceled`.
+    var waiting = try std.testing.io.concurrent(Host.Driver.waitForEnd, .{ driver, id });
+    try std.testing.expectError(error.Canceled, waiting.cancel(std.testing.io));
+    f.gate.held.store(false, .release);
+    const ended = (try driver.waitForEnd(id)).?;
+    try expectEqual(0, ended.shown.running.len);
+    try expectEqualStrings("Op.Load ok 7", modelIn(ended).last[0]);
+    // Ended, and its picture handed: at once, with nothing new; so too a call never handed out.
+    try expect(try driver.waitForEnd(id) == null);
+    try expect(try driver.waitForEnd(1000) == null);
+}
+
+test "two drivers each get the event of their own message, and none waits from a callback" {
+    const f = try Fixture.started(.{});
+    defer f.destroy();
+    const one = f.host.driver(recording.timeout);
+    defer one.destroy();
+    const two = f.host.driver(recording.timeout);
+    defer two.destroy();
+    try expectEqual(1, modelIn((try one.notify(.{ .watcher = .{} })).?).external);
+    try expectEqual(2, modelIn((try two.notify(.{ .watcher = .{} })).?).external);
+    // The first driver did not get the second's event, which is its newest picture now.
+    try expectEqual(2, modelIn((try one.waitUntil(.settled)).?).external);
+
+    f.recorder.drive_from_callback = one;
+    _ = f.host.notify(.{ .watcher = .{} });
+    try f.host.waitUntil(.settled, recording.timeout);
     try expectEqual(error.WouldDeadlock, f.recorder.wait_error.?);
 }
 

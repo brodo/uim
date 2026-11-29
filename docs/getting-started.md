@@ -479,51 +479,60 @@ pub fn run(gpa: Allocator, io: Io, dir: Io.Dir, in: *Io.Reader, out: *Io.Writer,
     defer runtime.destroy();
     var store: Store = .{ .dir = dir };
     const routes = Host.routesOf(&.{ .@"Shelf.Read", .@"Shelf.Write" }, &store);
-    var screen: Screen = .{ .io = io, .out = out };
-    const host = try Host.create(gpa, io, runtime, .{ .routes = &routes, .ctx = &screen, .onEvent = Screen.onEvent });
+    const host = try Host.create(gpa, io, runtime, .{ .routes = &routes });
     defer host.destroy();
+    const driver = host.driver(.none);
+    defer driver.destroy();
 
-    screen.waitFor(host.start());
-    while (!screen.ended()) {
+    var screen: Screen = .{ .out = out, .driver = driver };
+    try screen.show(try driver.start());
+    while (!screen.over) {
         const line = (in.takeDelimiter('\n') catch null) orelse {
             // The input ended: the person leaves.
-            screen.waitFor(host.send(screen.windowId(), .quit, {}, null));
+            try screen.show(try driver.send(screen.window, .quit, {}, null));
             continue;
         };
-        if (options.echo) _ = screen.say("> {s}\n", .{line});
-        if (screen.command(host, line)) |number| screen.waitFor(number);
+        if (options.echo) screen.print("> {s}\n", .{line});
+        try screen.show(try screen.command(line));
     }
 }
 ```
 
 The **runtime** (`uim.Runtime(M)`) runs the machine on the app core; it is synchronous and not
 thread-safe. The **host** (`uim.Host(M)`) owns it from `create` to `destroy`: a core thread that
-handles one message at a time from a mailbox, runs each effect on its executor, and hands every
-event to `onEvent` on the core thread. A message function (`start`, `send`, `edit`, …) only queues
-the message and returns its number; the event that answers it names that number in its
-`Answers`. So the thread that reads the commands sends, and waits for the event of its message,
-and for the calls in flight to end, before it reads the next command. A GUI shell waits for
-nothing: its UI thread draws each event as it comes.
+handles one message at a time from a mailbox and runs each effect on its executor. A message
+function (`start`, `send`, `edit`, …) only queues the message and returns its number. A GUI shell
+passes an `onEvent` callback, which the core thread calls with every event, and its UI thread draws
+each as it comes.
 
-What a callback is handed lives only for the call, so the shell draws the event in the callback
-and keeps what its commands need: the window's id and revision, and the form of the top view.
-Every event is a whole picture: each open view with its view model, the actions offered, those
-withheld with their words, the form, and the calls in flight with what they are doing:
+A shell in a terminal reads a command, and draws what it led to before it reads the next: it waits.
+It does so with a **driver** of the host, `host.driver(timeout)`, which has the host's message
+functions: `driver.send(window, action, payload, revision)` queues the message as `host.send`
+does, and returns the event of the message itself instead of its number, a `rejected` one where
+the core refused it. An action that begins a call is answered at
+once, with the call in flight; what the call led to comes in a later event, so the shell then
+waits until the host is idle, every job ended, with `driver.waitUntil(.idle)`, which returns the
+newest event no wait returned yet, or null. `driver.waitForEnd(id)` waits for the end of one call.
+What a wait returns lives until the next.
+
+The shell draws each event it is handed and keeps what its commands need: the window's id and
+revision, and the form of the top view. Every event is a whole picture: each open view with its
+view model, the actions offered, those withheld with their words, the form, and the calls in
+flight with what they are doing:
 
 <!-- shelf: shell.zig draw -->
 ```zig
-    /// Called on the core thread with each event. What it is handed lives for the call, so it
-    /// draws the event here and keeps what a command needs.
-    fn onEvent(ctx: ?*anyopaque, event: Host.Event, answers: Host.Answers) void {
-        const s: *Screen = @ptrCast(@alignCast(ctx.?));
-        s.mutex.lockUncancelable(s.io);
-        defer {
-            s.mutex.unlock(s.io);
-            s.changed.broadcast(s.io);
-        }
-        s.answered = answers.number;
+    /// Draws what a message led to, then waits until the host is idle, every job ended, and
+    /// draws what the jobs led to, if anything.
+    fn show(s: *Screen, event: ?Host.Event) !void {
+        if (event) |e| s.draw(e);
+        if (try s.driver.waitUntil(.idle)) |e| s.draw(e);
+    }
+
+    /// Draws an event, and keeps what a command needs.
+    fn draw(s: *Screen, event: Host.Event) void {
         switch (event) {
-            .shown => |shown| s.draw(shown),
+            .shown => |shown| s.drawWindow(shown),
             .rejected => |r| s.print("refused: {s}\n", .{r.detail}),
             .finished => {
                 s.over = true;
@@ -538,11 +547,10 @@ withheld with their words, the form, and the calls in flight with what they are 
 
     /// Draws the one window of the machine: a call in flight, or its views, the top one last,
     /// with what it offers and what it withholds, and why.
-    fn draw(s: *Screen, shown: *const Rt.Shown) void {
+    fn drawWindow(s: *Screen, shown: *const Rt.Shown) void {
         const window = &shown.windows[0];
         s.window = window.id;
         s.revision = window.revision;
-        s.busy = shown.running.len != 0;
         if (shown.blocking(window.id)) |call| return s.print("… {s}\n", .{call.doing});
         if (window.top() == null) return;
         s.form = if (window.form) |f| f.form() else null;
@@ -585,17 +593,14 @@ between:
 
 <!-- shelf: shell.zig command -->
 ```zig
-    /// Sends what `line` says, and returns the number of its message, or null for a line that
-    /// says nothing the shell can send.
-    fn command(s: *Screen, host: *Host, line: []const u8) ?u64 {
+    /// Sends what `line` says, and returns the event it led to, or null for a line that says
+    /// nothing the shell can send.
+    fn command(s: *Screen, line: []const u8) Host.WaitError!?Host.Event {
         var words = std.mem.tokenizeScalar(u8, line, ' ');
         const word = words.next() orelse return null;
         const rest = std.mem.trim(u8, words.rest(), " ");
-        s.mutex.lockUncancelable(s.io);
-        const window, const revision, const form = .{ s.window, s.revision, s.form };
-        s.mutex.unlock(s.io);
         if (std.mem.eql(u8, word, "set")) {
-            const f = form orelse return s.say("No form is open.\n", .{});
+            const f = s.form orelse return s.say("No form is open.\n", .{});
             var parts = std.mem.tokenizeScalar(u8, rest, ' ');
             const name = parts.next() orelse return s.say("set <field> <text>\n", .{});
             const text = std.mem.trim(u8, parts.rest(), " ");
@@ -604,7 +609,7 @@ between:
                     if (std.mem.eql(u8, name, @tagName(field))) {
                         var fields: M.FieldsOf(.NewBook) = .{};
                         @field(fields, @tagName(field)) = text;
-                        return host.edit(window, .{ .NewBook = fields }, revision);
+                        return s.driver.edit(s.window, .{ .NewBook = fields }, s.revision);
                     }
                 },
             }
@@ -614,7 +619,7 @@ between:
         switch (action) {
             inline else => |a| {
                 const payload = payloadOf(M.PayloadOf(a), rest) orelse return s.say("{t} takes a number.\n", .{a});
-                return host.send(window, a, payload, revision);
+                return s.driver.send(s.window, a, payload, s.revision);
             },
         }
     }
@@ -801,7 +806,9 @@ otherwise than the shell in Zig is four things.
 
 **It creates the core with settings, then starts it with the callbacks**, whose context can be the
 object that owns the core. Every message function returns the number of its message, as the
-host's do:
+host's do. The C ABI has no driver, so this shell waits on its own: `wait_for` waits, under a lock
+of the shell's, for the event that answers that number in `event->answers`, and for the calls in
+flight to end:
 
 <!-- shelf: shell.c c-start -->
 ```c

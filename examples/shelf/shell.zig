@@ -32,35 +32,29 @@ pub fn run(gpa: Allocator, io: Io, dir: Io.Dir, in: *Io.Reader, out: *Io.Writer,
     defer runtime.destroy();
     var store: Store = .{ .dir = dir };
     const routes = Host.routesOf(&.{ .@"Shelf.Read", .@"Shelf.Write" }, &store);
-    var screen: Screen = .{ .io = io, .out = out };
-    const host = try Host.create(gpa, io, runtime, .{ .routes = &routes, .ctx = &screen, .onEvent = Screen.onEvent });
+    const host = try Host.create(gpa, io, runtime, .{ .routes = &routes });
     defer host.destroy();
+    const driver = host.driver(.none);
+    defer driver.destroy();
 
-    screen.waitFor(host.start());
-    while (!screen.ended()) {
+    var screen: Screen = .{ .out = out, .driver = driver };
+    try screen.show(try driver.start());
+    while (!screen.over) {
         const line = (in.takeDelimiter('\n') catch null) orelse {
             // The input ended: the person leaves.
-            screen.waitFor(host.send(screen.windowId(), .quit, {}, null));
+            try screen.show(try driver.send(screen.window, .quit, {}, null));
             continue;
         };
-        if (options.echo) _ = screen.say("> {s}\n", .{line});
-        if (screen.command(host, line)) |number| screen.waitFor(number);
+        if (options.echo) screen.print("> {s}\n", .{line});
+        try screen.show(try screen.command(line));
     }
 }
 // doc:end
 
-/// What the shell knows of the app: the last event it drew, as the core thread left it. The
-/// core thread draws each event in `onEvent`, under the lock, and the thread that reads the
-/// commands waits there until the event of its command came and no call is in flight.
+/// What the shell knows of the app: what it needs of the last event it drew to send a command.
 const Screen = struct {
-    io: Io,
     out: *Io.Writer,
-    mutex: Io.Mutex = .init,
-    changed: Io.Condition = .init,
-    /// The number of the newest message an event answered.
-    answered: u64 = 0,
-    /// A call is in flight: the screen waits for the event its end leads to.
-    busy: bool = false,
+    driver: *Host.Driver,
     /// The session finished or failed.
     over: bool = false,
     /// The window's id and its revision in the last event, which each message to it names.
@@ -70,18 +64,17 @@ const Screen = struct {
     form: ?M.Form = null,
 
     // doc:begin draw
-    /// Called on the core thread with each event. What it is handed lives for the call, so it
-    /// draws the event here and keeps what a command needs.
-    fn onEvent(ctx: ?*anyopaque, event: Host.Event, answers: Host.Answers) void {
-        const s: *Screen = @ptrCast(@alignCast(ctx.?));
-        s.mutex.lockUncancelable(s.io);
-        defer {
-            s.mutex.unlock(s.io);
-            s.changed.broadcast(s.io);
-        }
-        s.answered = answers.number;
+    /// Draws what a message led to, then waits until the host is idle, every job ended, and
+    /// draws what the jobs led to, if anything.
+    fn show(s: *Screen, event: ?Host.Event) !void {
+        if (event) |e| s.draw(e);
+        if (try s.driver.waitUntil(.idle)) |e| s.draw(e);
+    }
+
+    /// Draws an event, and keeps what a command needs.
+    fn draw(s: *Screen, event: Host.Event) void {
         switch (event) {
-            .shown => |shown| s.draw(shown),
+            .shown => |shown| s.drawWindow(shown),
             .rejected => |r| s.print("refused: {s}\n", .{r.detail}),
             .finished => {
                 s.over = true;
@@ -96,11 +89,10 @@ const Screen = struct {
 
     /// Draws the one window of the machine: a call in flight, or its views, the top one last,
     /// with what it offers and what it withholds, and why.
-    fn draw(s: *Screen, shown: *const Rt.Shown) void {
+    fn drawWindow(s: *Screen, shown: *const Rt.Shown) void {
         const window = &shown.windows[0];
         s.window = window.id;
         s.revision = window.revision;
-        s.busy = shown.running.len != 0;
         if (shown.blocking(window.id)) |call| return s.print("… {s}\n", .{call.doing});
         if (window.top() == null) return;
         s.form = if (window.form) |f| f.form() else null;
@@ -131,17 +123,14 @@ const Screen = struct {
     // doc:end
 
     // doc:begin command
-    /// Sends what `line` says, and returns the number of its message, or null for a line that
-    /// says nothing the shell can send.
-    fn command(s: *Screen, host: *Host, line: []const u8) ?u64 {
+    /// Sends what `line` says, and returns the event it led to, or null for a line that says
+    /// nothing the shell can send.
+    fn command(s: *Screen, line: []const u8) Host.WaitError!?Host.Event {
         var words = std.mem.tokenizeScalar(u8, line, ' ');
         const word = words.next() orelse return null;
         const rest = std.mem.trim(u8, words.rest(), " ");
-        s.mutex.lockUncancelable(s.io);
-        const window, const revision, const form = .{ s.window, s.revision, s.form };
-        s.mutex.unlock(s.io);
         if (std.mem.eql(u8, word, "set")) {
-            const f = form orelse return s.say("No form is open.\n", .{});
+            const f = s.form orelse return s.say("No form is open.\n", .{});
             var parts = std.mem.tokenizeScalar(u8, rest, ' ');
             const name = parts.next() orelse return s.say("set <field> <text>\n", .{});
             const text = std.mem.trim(u8, parts.rest(), " ");
@@ -150,7 +139,7 @@ const Screen = struct {
                     if (std.mem.eql(u8, name, @tagName(field))) {
                         var fields: M.FieldsOf(.NewBook) = .{};
                         @field(fields, @tagName(field)) = text;
-                        return host.edit(window, .{ .NewBook = fields }, revision);
+                        return s.driver.edit(s.window, .{ .NewBook = fields }, s.revision);
                     }
                 },
             }
@@ -160,7 +149,7 @@ const Screen = struct {
         switch (action) {
             inline else => |a| {
                 const payload = payloadOf(M.PayloadOf(a), rest) orelse return s.say("{t} takes a number.\n", .{a});
-                return host.send(window, a, payload, revision);
+                return s.driver.send(s.window, a, payload, s.revision);
             },
         }
     }
@@ -177,36 +166,12 @@ const Screen = struct {
     }
     // doc:end
 
-    /// Waits until the event of the message `number`, or a later one, came, and no call is in
-    /// flight: then the screen shows what the message led to.
-    fn waitFor(s: *Screen, number: u64) void {
-        s.mutex.lockUncancelable(s.io);
-        defer s.mutex.unlock(s.io);
-        while (!s.over and (s.answered < number or s.busy)) s.changed.waitUncancelable(s.io, &s.mutex);
-    }
-
-    fn ended(s: *Screen) bool {
-        s.mutex.lockUncancelable(s.io);
-        defer s.mutex.unlock(s.io);
-        return s.over;
-    }
-
-    fn windowId(s: *Screen) u64 {
-        s.mutex.lockUncancelable(s.io);
-        defer s.mutex.unlock(s.io);
-        return s.window;
-    }
-
-    /// Writes to the screen under its lock, from the thread that reads the commands; null, so
-    /// a command that says something sends nothing.
-    fn say(s: *Screen, comptime fmt: []const u8, args: anytype) ?u64 {
-        s.mutex.lockUncancelable(s.io);
-        defer s.mutex.unlock(s.io);
+    /// Writes what a command says instead of sending it; null, so it led to no event.
+    fn say(s: *Screen, comptime fmt: []const u8, args: anytype) ?Host.Event {
         s.print(fmt, args);
         return null;
     }
 
-    /// Writes to the screen; the lock is held.
     fn print(s: *Screen, comptime fmt: []const u8, args: anytype) void {
         s.out.print(fmt, args) catch {};
         s.out.flush() catch {};

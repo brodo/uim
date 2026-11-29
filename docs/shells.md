@@ -68,6 +68,11 @@ with the same steps ([getting-started.md](getting-started.md), section 4).
   callback, where it would wait for itself.
 - [ ] **Never wait on the UI thread for an event.** A shell draws each event as it comes; what a
   message led to arrives as an event like any other.
+- [ ] **A shell in Zig that is not driven by events**, as one in a terminal or a tool that runs a
+  script, waits with a driver of the host instead of a lock and a count of its own:
+  `driver.send(…)` returns the event of the message instead of its number, `driver.waitUntil(.idle)`
+  and `driver.waitForEnd(id)` the newest event once the jobs or one call ended
+  (architecture.md, section 6.4; getting-started.md, section 4). Never from a callback.
 
 ## 4. Events
 

@@ -1495,10 +1495,11 @@ return values:
   call, from an executor or the shell, says when it ended. A shell that draws may ignore it all:
   it draws each `shown` whole, and `revision` guards what the user acted on. A shell that waits
   for what its message led to, as a test does, waits for the event that answers the number it was
-  returned, and tells its own messages from a runner's or an executor's by the sender: the
-  numbers alone would not tell a shell's run's `post` from a runner's, nor a shell's `resolve`
-  from an executor's. The runtime numbers nothing: its functions return their event to their
-  caller, so a journey, a replay and the simulator have the event of each message already.
+  returned, in Zig with a driver of the host (§6.4), and tells its own messages from a runner's
+  or an executor's by the sender: the numbers alone would not tell a shell's run's `post` from a
+  runner's, nor a shell's `resolve` from an executor's. The runtime numbers nothing: its
+  functions return their event to their caller, so a journey, a replay and the simulator have
+  the event of each message already.
 - **No deadlocks.** Message calls (`app_send`, `app_edit`, …) only queue a message, so they are
   safe from anywhere, including inside the callback. Query calls like `app_slice` wait for the
   core thread, so they must be made from the UI thread, never from inside the callback. A
@@ -1581,7 +1582,7 @@ whichever machine it runs: one that names no windows has its one window in each.
   it is told once is off, by a message, at a quit or a failure, or at `destroy`, unless it ended
   by itself.
 - **Events.** Each message ends in at most one event for the callback: `shown`, `rejected`,
-  `finished` or `failed`, handed to `onEvent` with the `Answers` of its message: its number, the
+  `finished` or `failed`, handed to `onEvent`, and to the drivers, with the `Answers` of its message: its number, the
   runtime's `Message` that names its function and its id, and its `Sender`. A job's progress is
   a `progress` of its executor and its outcome a `resolve`, what a runner's run posts a `post` or
   a `post_task` of the runner, and a runner that returned an `end_run` of it. While a window, or
@@ -1602,6 +1603,30 @@ whichever machine it runs: one that names no windows has its one window in each.
   load. It returns `error.WouldDeadlock` inside a callback, where the core thread would wait for
   itself, and is not on the C ABI: a shell knows what is in flight from `running`. Where
   nobody waits, it costs the core thread one atomic load each time it begins to wait.
+- **Drivers.** A thread that sends a message and waits for what it led to, as a shell in a
+  terminal does, or a tool that runs a script against the app, drives the host with a
+  `Driver`, made with `host.driver(timeout)` and destroyed before the host. The event callback is
+  optional, and a driver hears of every event beside it, which stays as it is.
+  A driver has each message function of the host: `driver.send(window, action, payload,
+  revision)` queues the message as `host.send` does, and returns the event of the message itself
+  instead of its number: a `rejected` one with its reason where it was refused, and none where
+  the host handled it with none, as a race it drops. The message is queued under the lock of the drivers, so the
+  core thread hands the driver its event however soon it handles it, and no count of answers
+  is kept by the shell. An action that begins a call is answered at once, with the call in
+  `running`; what the call then leads to comes in the event of the message that ends it.
+  `driver.waitForEnd(id)` waits until that call is no longer in flight, and
+  `driver.waitUntil(quiet)` until the host is still; each returns the newest *picture*, the
+  latest event that is not a refusal, if no wait of the driver returned it yet, so a picture is
+  handed once. The driver keeps a copy of the newest picture as each event comes, so one that
+  came between two waits is not lost; the core thread answers `waitForEnd` in the order of its
+  mailbox, so a call that ended before has ended at once. A driver is used by one thread at a
+  time, and what a wait returns lives until its next wait. Each wait waits for at most the
+  driver's timeout, ends with `error.Canceled` where its task is cancelled, the message being
+  handled all the same, and returns `error.WouldDeadlock` inside a callback; on the thread of an
+  executor, its own job keeps the host from being idle and its call from ending. A host without
+  a driver pays one atomic load per event. The C ABI has no driver: a C shell is driven by the
+  events of its platform, and one that waits counts the answers itself (getting-started.md,
+  section 6).
 - **Closing and quitting.** While the app decides to quit, the host tells no job to stop. At a
   close or a quit that waits, and after every message while it
   waits, the host tells every job of a call that stops to stop, and each job a stopping call
