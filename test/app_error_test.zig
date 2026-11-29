@@ -181,24 +181,12 @@ const Core = struct {
     }
 };
 
-fn shown(ev: Rt.Event) !*const Rt.Shown {
-    if (ev != .shown) return error.TestExpectedShown;
-    return ev.shown;
-}
-
+const queries = @import("queries.zig");
+const q = queries.Of(M);
+const shown = queries.shown;
 /// The one effect the last message asked for, of a call of `op`.
-fn started(rt: *Rt, op: M.Operation) !*const Rt.Request {
-    const list = rt.takeStarted();
-    if (list.len != 1) return error.TestExpectedOneEffect;
-    try expectEqual(op, list[0].call.op);
-    return list[0];
-}
-
-fn done(rt: *Rt, r: *const Rt.Request) Rt.Event {
-    return rt.resolve(r.call.id, r.step, .{ .result = switch (r.waitsFor().?) {
-        inline else => |effect| @unionInit(M.Result, @tagName(effect), {}),
-    } });
-}
+const started = q.startedOf;
+const done = q.done;
 
 /// A runtime of a core, started, its window open, with nothing in flight.
 fn begin(core: *Core) !struct { *Rt, u64 } {

@@ -206,10 +206,7 @@ fn has(actions: []const M.Action, action: M.Action) bool {
     return std.mem.indexOfScalar(M.Action, actions, action) != null;
 }
 
-fn shown(ev: One.Event) !*const One.Shown {
-    if (ev != .shown) return error.NotShown;
-    return ev.shown;
-}
+const shown = @import("queries.zig").shown;
 
 fn withheldFor(sh: *const One.Shown, action: M.Action) ?Rt.Withheld {
     for (sh.withheld) |w| if (w.action == action) return w;

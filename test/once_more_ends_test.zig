@@ -75,6 +75,8 @@ pub const M = uim.Compiled(machine);
 const S = uim.sim.Simulation(M);
 const Rt = S.Rt;
 const One = @import("one_window.zig").OneWindow(M);
+/// The call of the one effect the last message handed out.
+const started = @import("queries.zig").Of(M).started;
 
 /// The app core, and the world of the simulator. A scan stores where `scans_store` says so, and
 /// ends at its first step where it doesn't. `scans` counts the scans that ended.
@@ -131,13 +133,6 @@ const Core = struct {
         }
     };
 
-    /// The call of the one effect the last message handed out.
-    fn started(c: *Core) !*const Rt.Request {
-        const list = c.runtime.takeStarted();
-        if (list.len != 1) return error.TestExpectedOneEffect;
-        return list[0];
-    }
-
     fn store(c: *Core, r: *const Rt.Request) One.Event {
         return c.one().resolve(r.call.id, r.step, .{ .result = .{ .Store = {} } });
     }
@@ -147,7 +142,7 @@ const Core = struct {
 /// the note's store.
 fn saveWaits(c: *Core) !*const Rt.Request {
     try expect(c.one().send(.note, .{ .doc = .b }, null) == .shown);
-    const note = try c.started();
+    const note = try started(c.runtime);
     try expect(c.one().send(.save, .{ .doc = .a }, null) == .shown);
     try expectEqual(0, c.runtime.takeStarted().len);
     return note;
@@ -183,7 +178,7 @@ test "a start while the call's step waits for its turn is taken, and a cancel th
     c.scans_store = true;
     _ = c.one().start();
     try expect(c.one().send(.note, .{ .doc = .b }, null) == .shown);
-    const note = try c.started();
+    const note = try started(c.runtime);
     // The scan's store waits for the library, which the note's store holds.
     try expect(c.one().startTask(.Scan) == .shown);
     try expectEqual(0, c.runtime.takeStarted().len);

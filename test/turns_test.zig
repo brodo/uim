@@ -183,21 +183,10 @@ const Core = struct {
 /// An effect handed out.
 const Held = struct { id: u64, step: u32, effect: M.Effect };
 
-fn ok(effect: M.Effect) Rt.Outcome {
-    return .{ .result = switch (effect) {
-        inline else => |e| @unionInit(M.Result, @tagName(e), {}),
-    } };
-}
-
-fn shown(ev: One.Event) !*const One.Shown {
-    if (ev != .shown) return error.TestExpectedShown;
-    return ev.shown;
-}
-
-fn rejected(ev: One.Event) !uim.runtime.RejectedReason {
-    if (ev != .rejected) return error.TestExpectedRejected;
-    return ev.rejected.reason;
-}
+const queries = @import("queries.zig");
+const ok = queries.Of(M).ok;
+const shown = queries.shown;
+const rejected = queries.rejected;
 
 fn entryOf(s: *const One.Shown, id: u64) !Rt.Entry {
     for (s.running) |r| if (r.id == id) return r;

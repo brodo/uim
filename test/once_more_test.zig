@@ -108,13 +108,6 @@ const Core = struct {
         }
     };
 
-    /// The call of the one effect the last message asked for.
-    fn started(c: *Core) !*const Rt.Request {
-        const list = c.runtime.takeStarted();
-        if (list.len != 1) return error.TestExpectedOneEffect;
-        return list[0];
-    }
-
     fn read(c: *Core, r: *const Rt.Request) One.Event {
         return c.one().resolve(r.call.id, r.step, .{ .result = .Read });
     }
@@ -127,10 +120,10 @@ fn watchRun(c: *Core) u64 {
     return c.runtime.runsOn(arena.allocator())[0].id;
 }
 
-fn rejected(ev: One.Event) !uim.runtime.RejectedReason {
-    if (ev != .rejected) return error.TestExpectedRejected;
-    return ev.rejected.reason;
-}
+const queries = @import("queries.zig");
+const rejected = queries.rejected;
+/// The call of the one effect the last message asked for.
+const started = queries.Of(M).started;
 
 test "a task says what a start while it runs does, and its digest holds it" {
     try expectEqual(.once_more, M.machine.tasks[@backingInt(M.Task.Look)].while_running);
@@ -150,7 +143,7 @@ test "a start while a task runs marks its call once, and the task begins anew in
     defer c.destroy();
     _ = c.one().start();
     try expect(c.one().startTask(.Scan) == .shown);
-    const first = try c.started();
+    const first = try started(c.runtime);
     // Taken while it runs: a fresh view, and no effect; a third start changes nothing.
     try expect(c.one().startTask(.Scan) == .shown);
     try expectEqual(0, c.runtime.takeStarted().len);
@@ -158,13 +151,13 @@ test "a start while a task runs marks its call once, and the task begins anew in
     try expectEqual(0, c.runtime.takeStarted().len);
     // A task that doesn't run once more is refused while it runs.
     try expect(c.one().startTask(.Sweep) == .shown);
-    const sweep = try c.started();
+    const sweep = try started(c.runtime);
     try expectEqual(.already_running, try rejected(c.one().startTask(.Sweep)));
     _ = c.read(sweep);
     // The call ends: a call of the task begins in that message, once.
     const first_id = first.call.id;
     try expect(c.read(first) == .shown);
-    const again = try c.started();
+    const again = try started(c.runtime);
     try expectEqual(.Scan, again.call.task.?);
     try expect(again.call.id > first_id);
     try expect(c.read(again) == .shown);
@@ -178,11 +171,11 @@ test "a start of a run while its task runs is taken, and the task runs once more
     _ = c.one().start();
     const run = watchRun(c);
     try expect(c.one().postTask(run, .Look) == .shown);
-    const first = try c.started();
+    const first = try started(c.runtime);
     try expect(c.one().postTask(run, .Look) == .shown);
     try expectEqual(0, c.runtime.takeStarted().len);
     _ = c.read(first);
-    const again = try c.started();
+    const again = try started(c.runtime);
     try expectEqual(.Look, again.call.task.?);
     _ = c.read(again);
     try expectEqualStrings("Look;Look;", c.heard.items);
@@ -193,7 +186,7 @@ test "a marked call whose task's condition no longer holds as it ends begins non
     defer c.destroy();
     _ = c.one().start();
     _ = c.one().startTask(.Scan);
-    const first = try c.started();
+    const first = try started(c.runtime);
     _ = c.one().startTask(.Scan);
     c.open = false;
     try expect(c.read(first) == .shown);
@@ -201,7 +194,7 @@ test "a marked call whose task's condition no longer holds as it ends begins non
     // Open again, nothing was kept: a start begins a call, which ends with nothing after it.
     c.open = true;
     try expect(c.one().startTask(.Scan) == .shown);
-    const next = try c.started();
+    const next = try started(c.runtime);
     _ = c.read(next);
     try expectEqual(0, c.runtime.takeStarted().len);
 }
@@ -211,7 +204,7 @@ test "a marked call that ends cancelled drops its mark" {
     defer c.destroy();
     _ = c.one().start();
     _ = c.one().startTask(.Scan);
-    const first = try c.started();
+    const first = try started(c.runtime);
     _ = c.one().startTask(.Scan);
     try expect(c.one().cancel(first.call.id) == .shown);
     const cancelled: Rt.Outcome = .{ .failure = .{ .name = .Cancelled, .cause = "cancelled" } };
@@ -239,11 +232,11 @@ test "the probe hears of a start taken while the task runs, and of the task run 
     c.runtime.probe = .{ .ptr = &ways, .took = Ways.took };
     _ = c.one().start();
     _ = c.one().startTask(.Scan);
-    const first = try c.started();
+    const first = try started(c.runtime);
     _ = c.one().startTask(.Scan);
     _ = c.one().startTask(.Scan);
     _ = c.read(first);
-    _ = c.read(try c.started());
+    _ = c.read(try started(c.runtime));
     try expectEqual(.{ 2, 1 }, .{ ways.while_running, ways.once_more });
 }
 
@@ -257,18 +250,18 @@ test "a log of a session with a task run once more replays with every check hold
     _ = c.one().start();
     const run = watchRun(c);
     _ = c.one().postTask(run, .Look);
-    const look = try c.started();
+    const look = try started(c.runtime);
     _ = c.one().postTask(run, .Look);
     _ = c.one().startTask(.Scan);
-    const scan = try c.started();
+    const scan = try started(c.runtime);
     _ = c.one().startTask(.Scan);
     _ = c.read(look);
-    const again = try c.started();
+    const again = try started(c.runtime);
     _ = c.one().postTask(run, .Look);
     _ = c.read(scan);
-    _ = c.read(try c.started());
+    _ = c.read(try started(c.runtime));
     _ = c.read(again);
-    _ = c.read(try c.started());
+    _ = c.read(try started(c.runtime));
     c.runtime.recorder = null;
     try expectEqualStrings("Look;Scan;Scan;Look;Look;", c.heard.items);
 
@@ -334,7 +327,7 @@ test "a task run once more whose call ends at its first step runs once more, and
     defer arena.deinit();
     _ = c.one().start();
     _ = c.one().startTask(.Blink);
-    const first = try c.started();
+    const first = try started(c.runtime);
     _ = c.one().startTask(.Blink);
     // The call run once more begins and ends in the message that ends the marked one.
     try expect(c.read(first) == .shown);

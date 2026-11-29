@@ -237,13 +237,7 @@ const Session = struct {
     }
 };
 
-fn shown(ev: R.One.Event) !*const R.One.Shown {
-    if (ev != .shown) {
-        std.debug.print("expected shown, got {t}\n", .{ev});
-        return error.TestUnexpectedEvent;
-    }
-    return ev.shown;
-}
+const shown = @import("queries.zig").shown;
 
 fn expectStrings(expected: []const []const u8, actual: []const []const u8) !void {
     try expectEqual(expected.len, actual.len);

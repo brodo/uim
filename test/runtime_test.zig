@@ -438,18 +438,7 @@ fn Session(comptime M: type) type {
             for (views, 0..) |v, i| try expectEqual(v, s.rt.frameAt(i).view);
         }
 
-        fn shown(ev: R.One.Event) !*const R.One.Shown {
-            if (ev != .shown) {
-                std.debug.print("expected shown, got {t}", .{ev});
-                switch (ev) {
-                    .rejected => |r| std.debug.print(": {t} ({s})\n", .{ r.reason, r.detail }),
-                    .failed => |f| std.debug.print(": {t}: {s}\n", .{ f.reason, f.cause }),
-                    else => std.debug.print("\n", .{}),
-                }
-                return error.TestUnexpectedEvent;
-            }
-            return ev.shown;
-        }
+        const shown = @import("queries.zig").shown;
 
         fn rejected(ev: R.One.Event) !R.Rejected {
             if (ev != .rejected) {

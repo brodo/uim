@@ -78,6 +78,7 @@ pub const machine: uim.Machine = .{
 
 pub const M = uim.Compiled(machine);
 const Rt = uim.runtime.Runtime(M);
+const ok = @import("queries.zig").Of(M).ok;
 const Log = uim.MessageLog(M);
 
 /// The effects each operation asks for, in their order.
@@ -293,9 +294,8 @@ const Explorer = struct {
         e.note("{s} #{d} step {d} {t}", .{ if (failure) "fail" else "end", h.id, h.step, h.effect });
         const outcome: Rt.Outcome = if (failure)
             .{ .failure = .{ .name = .@"Disk.Full", .cause = "full" } }
-        else switch (h.effect) {
-            inline else => |effect| .{ .result = @unionInit(M.Result, @tagName(effect), {}) },
-        };
+        else
+            ok(h.effect);
         _ = e.rt.resolve(h.id, h.step, outcome);
     }
 

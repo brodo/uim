@@ -232,17 +232,15 @@ const Driven = struct {
     /// Sends `action` to the window `w`, and returns the one effect it asked for.
     fn ask(d: *Driven, w: u64, comptime action: M.Action) !Held {
         try expect(d.rt.send(w, action, {}, null) == .shown);
-        const started = d.rt.takeStarted();
-        if (started.len != 1) return error.TestExpectedOneEffect;
-        return .of(started[0]);
+        return .of(try q.started(d.rt));
     }
 
     fn done(d: *Driven, h: Held) Rt.Event {
-        return d.rt.resolve(h.id, h.step, .{ .result = switch (h.effect) {
-            inline else => |effect| @unionInit(M.Result, @tagName(effect), {}),
-        } });
+        return d.rt.resolve(h.id, h.step, q.ok(h.effect));
     }
 };
+
+const q = @import("queries.zig").Of(M);
 
 /// An effect handed out, with whether it came marked.
 const Held = struct {

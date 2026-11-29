@@ -38,6 +38,8 @@ pub const M = uim.Compiled(machine);
 const S = uim.sim.Simulation(M);
 const Rt = S.Rt;
 const One = @import("one_window.zig").OneWindow(M);
+/// The call of the one effect the last message asked for.
+const started = @import("queries.zig").Of(M).started;
 
 /// The app core, and the world of the simulator. With `asks_after`, a save asks for a read after
 /// its save, which it may not.
@@ -96,13 +98,6 @@ const Core = struct {
         }
     };
 
-    /// The call of the one effect the last message asked for.
-    fn started(c: *Core) !*const Rt.Request {
-        const list = c.runtime.takeStarted();
-        if (list.len != 1) return error.TestExpectedOneEffect;
-        return list[0];
-    }
-
     fn done(c: *Core, r: *const Rt.Request, effect: M.Effect) One.Event {
         const result: M.Result = switch (effect) {
             .Read => .Read,
@@ -131,8 +126,8 @@ test "a call that ends after its last effect ends as `step` says" {
     defer c.destroy();
     _ = c.one().start();
     _ = c.one().send(.save, {}, null);
-    _ = c.done(try c.started(), .Read);
-    const ev = c.done(try c.started(), .Save);
+    _ = c.done(try started(c.runtime), .Read);
+    const ev = c.done(try started(c.runtime), .Save);
     try expect(ev == .shown);
     try expectEqual(null, ev.shown.@"error");
     try expectEqual(0, c.runtime.takeStarted().len);
@@ -143,8 +138,8 @@ test "an effect asked for after one that ends its call is not: the call fails wi
     defer c.destroy();
     _ = c.one().start();
     _ = c.one().send(.save, {}, null);
-    _ = c.done(try c.started(), .Read);
-    const ev = c.done(try c.started(), .Save);
+    _ = c.done(try started(c.runtime), .Read);
+    const ev = c.done(try started(c.runtime), .Save);
     try expect(ev == .shown);
     try expectEqual(.Internal, ev.shown.@"error".?.name);
     try expectEqual(0, c.runtime.takeStarted().len);

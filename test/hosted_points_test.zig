@@ -586,9 +586,4 @@ test "a counter counts what a test that is the shell and the executors reaches, 
     try expect(rt.probe == null);
 }
 
-fn shownOf(ev: Rt.Event) !*const Rt.Shown {
-    return switch (ev) {
-        .shown => |s| s,
-        else => error.TestExpectedShown,
-    };
-}
+const shownOf = @import("queries.zig").shown;

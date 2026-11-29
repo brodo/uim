@@ -248,10 +248,7 @@ test "a source of one run whose request changes is never on twice, and none is n
     try expectEqual(.{ 2, 0 }, .{ ways.on, ways.twice });
 }
 
-fn rejected(ev: Rt.One.Event) !uim.runtime.RejectedReason {
-    if (ev != .rejected) return error.TestExpectedRejected;
-    return ev.rejected.reason;
-}
+const rejected = @import("queries.zig").rejected;
 
 test "a source without a request or a condition is on once while a view is open, and off after quit" {
     const s = Session.create();

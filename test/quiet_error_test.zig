@@ -104,24 +104,15 @@ const Core = struct {
         }
     }
 
-    /// The call of the one effect the last message asked for.
-    fn started(c: *Core) !*const Rt.Request {
-        const list = c.runtime.takeStarted();
-        if (list.len != 1) return error.TestExpectedOneEffect;
-        return list[0];
-    }
-
     fn fail(c: *Core, r: *const Rt.Request, name: M.Error) !*const One.Shown {
-        const ev = c.runtime.resolve(r.call.id, r.step, .{ .failure = .{ .name = name, .cause = "" } });
-        if (ev != .shown) return error.TestExpectedShown;
-        return ev.shown;
+        return shown(c.runtime.resolve(r.call.id, r.step, .{ .failure = .{ .name = name, .cause = "" } }));
     }
 };
 
-fn shown(ev: One.Event) !*const One.Shown {
-    if (ev != .shown) return error.TestExpectedShown;
-    return ev.shown;
-}
+const queries = @import("queries.zig");
+const shown = queries.shown;
+/// The call of the one effect the last message asked for.
+const started = queries.Of(M).started;
 
 test "an error route says whether its error is shown, and the tables and the digest hold it" {
     try expect(M.machine.errors[0].quiet);
@@ -136,7 +127,7 @@ test "a call that fails by a quiet route shows its view with no error, and step 
     defer c.destroy();
     _ = c.runtime.send(.open, {}, null);
     _ = c.runtime.send(.save, {}, null);
-    const save = try c.started();
+    const save = try started(c.runtime);
     _ = c.runtime.cancel(save.call.id);
     const ev = try c.fail(save, .Cancelled);
     // The route read the error, and stayed.
@@ -151,7 +142,7 @@ test "a quiet route clears the error attached before it, and a route that is not
     defer c.destroy();
     _ = c.runtime.send(.open, {}, null);
     _ = c.runtime.send(.fetch, {}, null);
-    const fetch = try c.started();
+    const fetch = try started(c.runtime);
     // A route that is not quiet: the error is attached until an accepted action.
     var ev = try shown(c.runtime.send(.check, {}, null));
     try expectEqual(.Clash, ev.@"error".?.name);

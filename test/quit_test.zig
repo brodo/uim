@@ -150,21 +150,14 @@ const Core = struct {
     }
 
     fn done(c: *Core, r: *const Rt.Request) One.Event {
-        return c.one().resolve(r.call.id, r.step, .{ .result = switch (r.waitsFor().?) {
-            inline else => |effect| @unionInit(M.Result, @tagName(effect), {}),
-        } });
+        return q.done(c.one(), r);
     }
 };
 
-fn shown(ev: One.Event) !*const One.Shown {
-    if (ev != .shown) return error.TestExpectedShown;
-    return ev.shown;
-}
-
-fn rejected(ev: One.Event) !uim.runtime.RejectedReason {
-    if (ev != .rejected) return error.TestExpectedRejected;
-    return ev.rejected.reason;
-}
+const queries = @import("queries.zig");
+const q = queries.Of(M);
+const shown = queries.shown;
+const rejected = queries.rejected;
 
 test "the action that quits is taken on every view, one that takes no global action too" {
     const dialog = M.machine.views[@backingInt(M.View.Dialog)];

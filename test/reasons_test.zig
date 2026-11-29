@@ -165,13 +165,7 @@ const Session = struct {
         gpa.destroy(s);
     }
 
-    fn shown(ev: One.Event) !*const One.Shown {
-        if (ev != .shown) {
-            std.debug.print("not shown: {any}\n", .{ev});
-            return error.NotShown;
-        }
-        return ev.shown;
-    }
+    const shown = @import("queries.zig").shown;
 
     fn door(s: *Session, to: r.Door) !*const One.Shown {
         return shown(s.rt.notify(.{ .door = .{ .door = to } }));

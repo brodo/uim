@@ -103,20 +103,10 @@ const Core = struct {
     }
 };
 
-fn shownOf(ev: Rt.Event) !*const Rt.Shown {
-    if (ev != .shown) {
-        std.debug.print("expected a shown event, got {any}\n", .{ev});
-        return error.NotShown;
-    }
-    return ev.shown;
-}
-
+const queries = @import("queries.zig");
+const shownOf = queries.shown;
 /// The one effect the message handed out.
-fn handed(rt: *Rt) !*const Rt.Request {
-    const asked = rt.takeStarted();
-    try expectEqual(1, asked.len);
-    return asked[0];
-}
+const handed = queries.Of(M).started;
 
 fn made(rt: *Rt, r: *const Rt.Request, doc: Doc) Rt.Event {
     return rt.resolve(r.call.id, r.step, .{ .result = .{ .Make = doc } });

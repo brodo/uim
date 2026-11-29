@@ -192,12 +192,11 @@ fn effectOf(asked: []const *const Rt.Request, op: M.Operation) ?*const Rt.Reques
     return null;
 }
 
-fn done(rt: *Rt, r: *const Rt.Request) Rt.Event {
-    const result: M.Result = switch (r.waitsFor().?) {
-        inline else => |e| @unionInit(M.Result, @tagName(e), {}),
-    };
-    return rt.resolve(r.call.id, r.step, .{ .result = result });
-}
+const queries = @import("queries.zig");
+const q = queries.Of(M);
+const done = q.done;
+/// The shown event of a runtime of any of the machines here.
+const shownOf = queries.shown;
 
 /// Ends every effect handed out, with a result.
 fn doneAll(rt: *Rt) void {
@@ -208,20 +207,7 @@ fn doneAll(rt: *Rt) void {
         asked[n] = .{ .id = r.call.id, .step = r.step, .effect = r.waitsFor().? };
         n += 1;
     }
-    for (asked[0..n]) |x| {
-        const result: M.Result = switch (x.effect) {
-            inline else => |e| @unionInit(M.Result, @tagName(e), {}),
-        };
-        _ = rt.resolve(x.id, x.step, .{ .result = result });
-    }
-}
-
-fn shownOf(ev: Rt.Event) !*const Rt.Shown {
-    if (ev != .shown) {
-        std.debug.print("expected a shown event, got {any}\n", .{ev});
-        return error.NotShown;
-    }
-    return ev.shown;
+    for (asked[0..n]) |x| _ = rt.resolve(x.id, x.step, q.ok(x.effect));
 }
 
 /// Starts a session: the start waits in no window, then restores the documents a and b.
@@ -489,7 +475,7 @@ test "a window whose start is concurrent, or fails to .stay, fails the machine w
         var core: CoreB = .{};
         const rt = RtB.create(gpa, .of(&core));
         defer rt.destroy();
-        _ = try shownOf2(rt.start());
+        _ = try shownOf(rt.start());
         // The start's call runs beside the window, which shows no view and waits for nothing.
         try expectEqual(.no_view, rt.send(null, .quick, {}, null).failed.reason);
     }
@@ -498,16 +484,11 @@ test "a window whose start is concurrent, or fails to .stay, fails the machine w
         const rt = RtB.create(gpa, .of(&core));
         defer rt.destroy();
         _ = rt.start();
-        _ = try shownOf2(rt.send(null, .failing, {}, null));
+        _ = try shownOf(rt.send(null, .failing, {}, null));
         const call = rt.takeStarted()[0];
         const failed = rt.resolve(call.call.id, call.step, .{ .failure = .{ .name = .Broken } });
         try expectEqual(.no_view, failed.failed.reason);
     }
-}
-
-fn shownOf2(ev: RtB.Event) !*const RtB.Shown {
-    if (ev != .shown) return error.NotShown;
-    return ev.shown;
 }
 
 // ---- what a place with no window reads, and what a reopen leaves (ADR 0224) ----
@@ -604,29 +585,21 @@ const CoreC = struct {
     }
 };
 
-fn shownOf3(ev: RtC.Event) !*const RtC.Shown {
-    if (ev != .shown) {
-        std.debug.print("expected a shown event, got {any}\n", .{ev});
-        return error.NotShown;
-    }
-    return ev.shown;
-}
-
 test "a projection is read in no window, its answer kept for the app, and project is handed no window" {
     var asked: CoreC.Asked = .{};
     var core: CoreC = .{ .asked = &asked };
     const rt = RtC.create(gpa, .of(&core));
     defer rt.destroy();
-    _ = try shownOf3(rt.start());
+    _ = try shownOf(rt.start());
     // An unknown document opens no window: the route read the projection in no window.
-    const none = try shownOf3(rt.send(null, .open, .{ .doc = .b }, null));
+    const none = try shownOf(rt.send(null, .open, .{ .doc = .b }, null));
     try expectEqual(0, none.windows.len);
     try expectEqual(1, asked.count);
     try expectEqual(null, asked.in[0]);
     // The answer is kept for the app while the live state stands, and a window's is its own.
     try expect(rt.answer(null, .known, .b) == false);
     try expectEqual(1, asked.count);
-    const opened = try shownOf3(rt.send(null, .open, .{ .doc = .a }, null));
+    const opened = try shownOf(rt.send(null, .open, .{ .doc = .a }, null));
     try expectEqual(1, opened.windows.len);
     const id = opened.windows[0].id;
     try expect(rt.answer(id, .known, .a));
@@ -639,12 +612,12 @@ test "a Busy of a .reopen met while an error is routed ends the routing, the win
     const rt = RtC.create(gpa, .of(&core));
     defer rt.destroy();
     _ = rt.start();
-    const id = (try shownOf3(rt.send(null, .open, .{ .doc = .a }, null))).windows[0].id;
-    _ = try shownOf3(rt.send(id, .keep, {}, null));
+    const id = (try shownOf(rt.send(null, .open, .{ .doc = .a }, null))).windows[0].id;
+    _ = try shownOf(rt.send(id, .keep, {}, null));
     try expectEqual(1, rt.takeStarted().len);
     // The try fails at its first step while the keep takes the slot: its error route reaches the
     // .reopen, which can't begin the window again; the routing ends there.
-    const failed = try shownOf3(rt.send(id, .@"try", {}, null));
+    const failed = try shownOf(rt.send(id, .@"try", {}, null));
     const w = failed.window(id).?;
     try expectEqual(.DocView, w.top().?.view);
     try expectEqual(C.Error.Broken, w.@"error".?.name);
@@ -657,12 +630,12 @@ test "an error of the app's that no window shows is in the event, until an actio
     const rt = RtC.create(gpa, .of(&core));
     defer rt.destroy();
     _ = rt.start();
-    _ = try shownOf3(rt.send(null, .fetch, {}, null));
+    _ = try shownOf(rt.send(null, .fetch, {}, null));
     const fetch = rt.takeStarted()[0].*;
-    const failed = try shownOf3(rt.resolve(fetch.call.id, fetch.step, .{ .failure = .{ .name = .Broken } }));
+    const failed = try shownOf(rt.resolve(fetch.call.id, fetch.step, .{ .failure = .{ .name = .Broken } }));
     try expectEqual(0, failed.windows.len);
     try expectEqual(C.Error.Broken, failed.@"error".?.name);
-    const cleared = try shownOf3(rt.send(null, .about, {}, null));
+    const cleared = try shownOf(rt.send(null, .about, {}, null));
     try expectEqual(null, cleared.@"error");
 }
 
@@ -672,14 +645,14 @@ test "a cancel of a call of a closing window is refused" {
     const rt = RtC.create(gpa, .of(&core));
     defer rt.destroy();
     _ = rt.start();
-    const id = (try shownOf3(rt.send(null, .open, .{ .doc = .a }, null))).windows[0].id;
-    const holding = try shownOf3(rt.send(id, .hold, {}, null));
+    const id = (try shownOf(rt.send(null, .open, .{ .doc = .a }, null))).windows[0].id;
+    const holding = try shownOf(rt.send(id, .hold, {}, null));
     try expect(holding.blocking(id).?.cancellable);
     const hold = rt.takeStarted()[0].*;
-    const closing = try shownOf3(rt.send(id, .close, {}, null));
+    const closing = try shownOf(rt.send(id, .close, {}, null));
     try expect(!closing.blocking(id).?.cancellable);
     try expectEqual(.not_cancellable, rt.cancel(hold.call.id).rejected.reason);
-    const closed = try shownOf3(rt.resolve(hold.call.id, hold.step, .{ .result = .{ .Read = {} } }));
+    const closed = try shownOf(rt.resolve(hold.call.id, hold.step, .{ .result = .{ .Read = {} } }));
     try expectEqual(null, closed.window(id));
 }
 

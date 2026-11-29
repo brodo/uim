@@ -178,10 +178,7 @@ fn has(actions: []const M.Action, action: M.Action) bool {
     return std.mem.indexOfScalar(M.Action, actions, action) != null;
 }
 
-fn shown(ev: One.Event) !*const One.Shown {
-    if (ev != .shown) return error.NotShown;
-    return ev.shown;
-}
+const shown = @import("queries.zig").shown;
 
 // ---- what the compiled machine says of a projection ----
 
