@@ -436,7 +436,6 @@ pub fn Simulation(comptime M: type) type {
             /// The point as a Zig literal, the way a test lists it.
             pub fn format(p: Point, w: *std.Io.Writer) std.Io.Writer.Error!void {
                 switch (p) {
-                    .view => |v| try w.print(".{{ .view = .{f} }}", .{id(v)}),
                     .action => |x| try w.print(".{{ .action = .{{ .view = .{f}, .action = .{f} }} }}", .{
                         id(x.view),
                         id(x.action),
@@ -445,12 +444,6 @@ pub fn Simulation(comptime M: type) type {
                         id(x.route),
                         x.case,
                     }),
-                    .otherwise => |r| try w.print(".{{ .otherwise = .{f} }}", .{id(r)}),
-                    .asked => |e| try w.print(".{{ .asked = .{f} }}", .{id(e)}),
-                    .result => |e| try w.print(".{{ .result = .{f} }}", .{id(e)}),
-                    .failed => |e| try w.print(".{{ .failed = .{f} }}", .{id(e)}),
-                    .stale => |e| try w.print(".{{ .stale = .{f} }}", .{id(e)}),
-                    .ended => |o| try w.print(".{{ .ended = .{f} }}", .{id(o)}),
                     .op_error => |x| if (x.@"error") |e|
                         try w.print(".{{ .op_error = .{{ .op = .{f}, .@\"error\" = .{f} }} }}", .{ id(x.op), id(e) })
                     else
@@ -463,34 +456,21 @@ pub fn Simulation(comptime M: type) type {
                         try w.print(".{{ .machine_error = .{f} }}", .{id(e)})
                     else
                         try w.writeAll(".{ .machine_error = null }"),
-                    .task => |t| try w.print(".{{ .task = .{f} }}", .{id(t)}),
-                    .notification => |k| try w.print(".{{ .notification = .{f} }}", .{id(k)}),
-                    .changed => try w.writeAll(".changed"),
-                    .valid => |f| try w.print(".{{ .valid = .{f} }}", .{id(f)}),
-                    .source_on => |s| try w.print(".{{ .source_on = .{f} }}", .{id(s)}),
-                    .source_off => |s| try w.print(".{{ .source_off = .{f} }}", .{id(s)}),
-                    .source_twice => |s| try w.print(".{{ .source_twice = .{f} }}", .{id(s)}),
-                    .source_ended => |s| try w.print(".{{ .source_ended = .{f} }}", .{id(s)}),
-                    .while_running => |t| try w.print(".{{ .while_running = .{f} }}", .{id(t)}),
-                    .once_more => |t| try w.print(".{{ .once_more = .{f} }}", .{id(t)}),
                     .reason => |x| switch (x.reason) {
                         inline else => |why, condition| try w.print(
                             ".{{ .reason = .{{ .view = .{f}, .reason = .{{ .{f} = .{f} }} }} }}",
                             .{ id(x.view), id(condition), id(why) },
                         ),
                     },
-                    .quitting => try w.writeAll(".quitting"),
-                    .quit_called => try w.writeAll(".quit_called"),
-                    .quit_withdrawn => try w.writeAll(".quit_withdrawn"),
-                    .turn_waited => |t| try w.print(".{{ .turn_waited = .{f} }}", .{id(t)}),
-                    .window_opened => |k| try w.print(".{{ .window_opened = .{f} }}", .{id(k)}),
-                    .window_closed => |k| try w.print(".{{ .window_closed = .{f} }}", .{id(k)}),
-                    .window_reopened => |k| try w.print(".{{ .window_reopened = .{f} }}", .{id(k)}),
-                    .closing => |k| try w.print(".{{ .closing = .{f} }}", .{id(k)}),
                     inline .question, .answered, .question_cancelled => |x, tag| try w.print(
                         ".{{ .{t} = .{{ .op = .{f}, .view = .{f} }} }}",
                         .{ tag, id(x.op), id(x.view) },
                     ),
+                    // A point of nothing but its sort, or of one value of an enum of the machine.
+                    inline else => |x, tag| if (@TypeOf(x) == void)
+                        try w.print(".{t}", .{tag})
+                    else
+                        try w.print(".{{ .{t} = .{f} }}", .{ tag, id(x) }),
                 }
             }
 
