@@ -81,14 +81,15 @@ const step_answers = [_][]const u8{ "done", "fail" };
 /// What an app core of the type `T` lacks for the compiled machine `M`, or
 /// null: the hooks `Runtime(M).App.of` needs. `state` always; `prepare` if an
 /// operation has a request type; `step` if the machine has effects;
-/// `viewModel` if a view has a view model type; `validate` if it has forms;
+/// `viewModel` if a view has a view model type; `appErrorModel` if the
+/// machine names an `app_error_model`; `validate` if it has forms;
 /// `subject` if an operation has a subject; `sources` if a source has a
 /// type of request; `whyNot` if a condition names its reasons; `project`
 /// if the machine declares projections; `given` if an action is given
-/// something; `opens` if a target is an
-/// `.openEach`; and `reopens` if a `then` is a `.reopenWith`. A reading hook
-/// (`reading_hooks`) whose first parameter is a pointer it can write through
-/// is refused too.
+/// something; `windowState` if a kind of window has a state; `opens` if a
+/// target is an `.openEach`; and `reopens` if a `then` is a `.reopenWith`.
+/// A reading hook (`reading_hooks`) whose first parameter is a pointer it can
+/// write through is refused too.
 pub fn appCore(comptime T: type, comptime M: type) ?[]const u8 {
     @setEvalBranchQuota(100_000_000);
     const name = @typeName(T);
