@@ -1651,13 +1651,14 @@ whichever machine it runs: one that names no windows has its one window in each.
   `start`, cancelling an operation that
   isn't cancellable, a call id the runtime never handed out, a step its call has not reached. A
   message the C ABI can't read
-  is `rejected` as `unreadable`, and a shell's `resolve` or `progress` for a call whose effect
-  an executor runs as `not_available`: the host tells a shell's message from what an executor
-  reports through its job. A result, a progress report or a cancel for a call that is no longer
-  in flight is an ordinary race, and dropped without an event; the outcome of the effect of a
-  replaced call is passed on, since it ends that call's hold on its subject. A result or a
-  progress report of a step the call has left is that race too: the runtime refuses it as
-  `stale`, and the host drops the refusal without an event.
+  is `rejected` as `unreadable`, and a shell's `resolve` or `progress` of the step of a call
+  whose effect an executor runs as `not_available`: the host tells a shell's message from what
+  an executor reports through its job; one of another step of that call is judged as below. A
+  result, a progress report or a cancel for a call that is no longer in flight is an ordinary
+  race, and dropped without an event; the outcome of the effect of a replaced call is passed on,
+  since it ends that call's hold on its subject. A result or a progress report of a step the
+  call has left is that race too: the runtime refuses it as `stale`, and the host drops the
+  refusal without an event.
 - **Out of memory.** The host and the runtime abort: an app with a UI can't go on without its
   core. No message and no hook of the app core returns `OutOfMemory`; a hook allocates with
   `uim.must`.

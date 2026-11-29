@@ -2006,7 +2006,7 @@ These are the events the runtime produces:
   - `not_available`: the `when` of the action or the task doesn't hold, and for a withheld
     action `detail` names the condition and the reason; a `start_task` with a window for a task
     of the app, or with none or one of another kind for a task of a kind; from a host, also a
-    shell's `resolve` or `progress` of an effect an executor runs
+    shell's `resolve` or `progress` of the step whose effect an executor runs
   - `wrong_payload`: the payload is not a value of the action's type, or the progress data is
     not that of the effect in flight
   - `no_form`: no open view has the form of the edit

@@ -1480,7 +1480,7 @@ pub fn Host(comptime M: type) type {
                 .progress => |p| {
                     if (comptime !has_operations) unreachable;
                     if (gone(rt, p.id)) return;
-                    if (host.jobs.contains(p.id)) return host.notTheShells(msg);
+                    if (host.jobsStep(p.id, p.step)) return host.notTheShells(msg);
                     host.emit(msg, rt.progress(p.id, p.step, p.data));
                 },
                 .job_progress => |p| {
@@ -1491,7 +1491,7 @@ pub fn Host(comptime M: type) type {
                 .resolve => |r| {
                     if (comptime !has_operations) unreachable;
                     if (rt.isLate(r.id)) return;
-                    if (host.jobs.contains(r.id)) return host.notTheShells(msg);
+                    if (host.jobsStep(r.id, r.step)) return host.notTheShells(msg);
                     const event = rt.resolve(r.id, r.step, r.outcome);
                     // Its outcome is handled where the runtime no longer waits for it.
                     if (!waitsAt(rt, r.id, r.step)) {
@@ -1560,6 +1560,13 @@ pub fn Host(comptime M: type) type {
 
         /// Refuses a shell's message about a call whose effect an executor
         /// runs, or about a run a runner runs.
+        /// Does a job of an executor run the step `step` of the call `id`? A shell's report of
+        /// another step of it, one it has left or not reached, is the runtime's to judge.
+        fn jobsStep(host: *const Self, id: u64, step: u32) bool {
+            const work = host.jobs.get(id) orelse return false;
+            return work.job.step == step;
+        }
+
         fn notTheShells(host: *Self, msg: *const Message) void {
             const answers = msg.answers();
             host.deliver(.{ .rejected = .{

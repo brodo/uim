@@ -81,6 +81,17 @@ const Core = struct {
     /// The one effect of the operation, with the call's request, then done with its result, or
     /// failed with its error; asked again after `Store.Failed`.
     pub fn step(c: *Core, _: Allocator, comptime op: g.Operation, call: Rt.StepCall(op), last: ?g.Last(op)) g.Next(op) {
+        // A paste copies, the shell's effect, and then saves, an executor's.
+        if (comptime op == .@"Op.Paste") {
+            const l = last orelse return .{ .Copy = call.request };
+            return switch (l) {
+                .Copy => .{ .Save = call.request },
+                .Save => {
+                    must(c.applied.append(c.a, "Op.Paste ok"));
+                    return .done;
+                },
+            };
+        }
         const effect = comptime uim.compile.tagNames(g.EffectOf(op))[0];
         const l = last orelse return @unionInit(g.Next(op), effect, call.request);
         switch (@field(l, effect)) {
@@ -891,6 +902,31 @@ test "the shell can't resolve an effect an executor runs" {
     const rejected = try f.recorder.next("\"type\":\"rejected\"");
     try expectContains(rejected, "\"reason\":\"not_available\"");
     try expectContains(rejected, "\"detail\":\"an executor runs the effect of this call\"");
+}
+
+test "a shell's late report of its own step, once an executor runs the next, is a race the host drops" {
+    const f = try Fixture.started(.{});
+    defer f.destroy();
+    f.gate.held.store(true, .release);
+    _ = f.host.send(main, .paste, {}, null);
+    const copy = try f.recorder.effect(0);
+    try expectEqualStrings("Copy", copy.effect);
+    _ = try f.recorder.next("\"op\":\"Op.Paste\"");
+    // The shell's copy ends: the save, step 2, goes to an executor, which is held.
+    _ = f.host.resolve(copy.id, copy.step, .{ .result = .{ .Copy = .{} } });
+    try f.host.waitUntil(.settled, recording.timeout);
+    try expectEqual(1, f.gate.runs.load(.monotonic));
+    // The shell resolves its step 1 a second time: nothing is heard of it.
+    const before = f.recorder.count();
+    _ = f.host.resolve(copy.id, copy.step, .{ .result = .{ .Copy = .{} } });
+    // A step the call has not reached is a bug of the shell's; one the executor runs is not the shell's.
+    _ = f.host.resolve(copy.id, 3, .{ .result = .{ .Copy = .{} } });
+    try expectContains(try f.recorder.next("\"type\":\"rejected\""), "\"reason\":\"unknown_request\"");
+    _ = f.host.resolve(copy.id, 2, .{ .result = .{ .Save = .{} } });
+    try expectContains(try f.recorder.next("\"type\":\"rejected\""), "\"reason\":\"not_available\"");
+    try expectEqual(before + 2, f.recorder.count());
+    f.gate.held.store(false, .release);
+    _ = try f.recorder.next("\"last\":[\"Op.Paste ok\"]");
 }
 
 test "the shell reports the progress of its effect, which reaches the app core" {
@@ -1802,7 +1838,7 @@ test "the C ABI: a session through the exported functions" {
         "{\"type\":\"shown\",\"view\":\"Home\",\"kind\":\"main\",\"params\":false,\"stack\":[\"Home\"]," ++
             "\"error\":null," ++
             "\"viewModel\":{\"last\":[],\"settled\":0,\"progress\":0,\"external\":0}," ++
-            "\"actions\":[\"save\",\"load\",\"push\",\"copy\",\"quit\",\"spin\"]," ++
+            "\"actions\":[\"save\",\"load\",\"push\",\"copy\",\"paste\",\"quit\",\"spin\"]," ++
             "\"blocking\":null,\"running\":[],\"revision\":1,\"quitting\":false}",
         try recorder.next("shown"),
     );

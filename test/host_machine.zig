@@ -90,6 +90,7 @@ pub const machine: uim.Machine = .{
                 .{ .name = .load, .do = .to(.@"Op.Load"), .payload = N },
                 .{ .name = .push, .do = .to(.@"Op.Push") },
                 .{ .name = .copy, .do = .to(.@"Op.Copy") },
+                .{ .name = .paste, .do = .to(.@"Op.Paste") },
                 .{ .name = .quit, .do = .quit },
                 .{ .name = .spin, .do = .to(.Spin) },
             },
@@ -116,8 +117,10 @@ pub const machine: uim.Machine = .{
         .{ .name = .Spin, .cases = &.{.{ .when = .shellWanted, .do = .to(.Spin) }}, .otherwise = .to(.Home) },
     },
     .subject = Subject,
-    // Each operation asks for one effect of its name without `Op.`, with the call's request.
+    // Each operation asks for one effect of its name without `Op.`, with the call's request, but
+    // a paste, which reads the clipboard, the shell's, and saves what it read.
     .operations = &.{
+        .{ .name = .@"Op.Paste", .then = .stay, .request = N, .subject = true, .effects = &.{ .Copy, .Save } },
         .{ .name = .@"Op.Save", .then = .to(.Saved), .request = N, .subject = true, .effects = &.{.Save} },
         .{
             .name = .@"Op.Load",
