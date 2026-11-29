@@ -1,7 +1,8 @@
 //! A machine of two kinds of windows, a library and a document per window, for
 //! windows_sim_test.zig and windows_abi_test.zig: the start restores two
 //! documents with `.openEach`, the app's actions open a document and the
-//! library, and bring the library forward at its find dialog with `.openAt`; a
+//! library, and bring the library forward at its find dialog and at a concurrent
+//! index with `.openAt`; a
 //! document's `rename` takes new params with `.reopen`, and its `copy` those
 //! of the document after it, which the call found, with `.reopenWith`; every
 //! window closes, a close while a save or a scan runs waiting for it. A document's
@@ -56,6 +57,7 @@ pub const machine: uim.Machine = .{
         .{ .name = .new, .do = .open(.Doc), .payload = DocRef },
         .{ .name = .library, .do = .open(.Library) },
         .{ .name = .find, .do = .openAt(.Library, .to(.FindDialog)) },
+        .{ .name = .reindex, .do = .openAt(.Library, .to(.@"Op.Index")) },
         .{ .name = .quit, .do = .quit },
     },
     .global = &.{.{ .name = .close, .do = .close }},
@@ -63,6 +65,7 @@ pub const machine: uim.Machine = .{
     .views = &.{
         .{ .name = .LibraryView, .kind = .main, .global = true, .actions = &.{
             .{ .name = .scan, .do = .to(.@"Op.Scan") },
+            .{ .name = .index, .do = .to(.@"Op.Index") },
             .{ .name = .open, .do = .open(.Doc), .payload = DocRef },
         } },
         .{ .name = .DocView, .kind = .main, .global = true, .form = .Note, .actions = &.{
@@ -81,6 +84,7 @@ pub const machine: uim.Machine = .{
         .{ .name = .@"Op.Restore", .then = .openEach(.Doc), .effects = &.{.Read} },
         .{ .name = .@"Op.Load", .then = .to(.DocView), .params = DocRef, .effects = &.{.Read} },
         .{ .name = .@"Op.Scan", .then = .stay, .cancellable = true, .effects = &.{.Read} },
+        .{ .name = .@"Op.Index", .then = .stay, .mode = .concurrent, .effects = &.{.Read} },
         .{ .name = .@"Op.Copy", .then = .reopenWith(.Doc), .params = DocRef, .effects = &.{.Read} },
         .{ .name = .@"Op.Save", .then = .stay, .params = DocRef, .subject = true, .effects = &.{.Write} },
         .{

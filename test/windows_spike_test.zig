@@ -6,8 +6,8 @@
 //! of a kind turns a window's runs off at its close and its `.reopen`; a replay hands out the
 //! same window ids; `front` survives events a shell drops; a window whose start is concurrent, or
 //! fails to `.stay`, fails the machine with `no_view`; a close is taken while its window blocks,
-//! and in a window with no view; an `.openAt` to a window that blocks brings it to the front and
-//! follows no target; a close with a replaced call in flight and a writer waiting in another
+//! and in a window with no view; an `.openAt` to a window that blocks, or that is closing, brings
+//! it to the front and follows no target; a close with a replaced call in flight and a writer waiting in another
 //! window; a message to a closed window is `stale`, to an id never handed out `unknown_request`.
 //! Of what a place with no window reads, and what a reopen leaves: a projection read in a route
 //! reached in no window, `project` handed no window and the answer kept for the app; a `Busy` of
@@ -75,6 +75,7 @@ pub const machine: uim.Machine = .{
         .{ .name = .new, .do = .open(.Doc), .payload = DocRef },
         .{ .name = .library, .do = .open(.Library) },
         .{ .name = .find, .do = .openAt(.Library, .to(.FindDialog)) },
+        .{ .name = .reindex, .do = .openAt(.Library, .to(.@"Op.Index")) },
         .{ .name = .prefs, .do = .open(.Prefs) },
         .{ .name = .quit, .do = .quit },
     },
@@ -82,6 +83,7 @@ pub const machine: uim.Machine = .{
     .views = &([_]uim.def.View{
         .{ .name = .LibraryView, .kind = .main, .global = true, .actions = &.{
             .{ .name = .scan, .do = .to(.@"Op.Scan") },
+            .{ .name = .index, .do = .to(.@"Op.Index") },
             .{ .name = .open, .do = .open(.Doc), .payload = DocRef },
             .{ .name = .share, .do = .to(.Shared) },
         } },
@@ -102,6 +104,7 @@ pub const machine: uim.Machine = .{
         .{ .name = .@"Op.Restore", .then = .openEach(.Doc), .effects = &.{.Read} },
         .{ .name = .@"Op.Load", .then = .to(.DocView), .params = DocRef, .effects = &.{.Read} },
         .{ .name = .@"Op.Scan", .then = .stay, .cancellable = true, .effects = &.{.Read} },
+        .{ .name = .@"Op.Index", .then = .stay, .mode = .concurrent, .effects = &.{.Read} },
         .{ .name = .@"Op.Save", .then = .stay, .params = DocRef, .subject = true, .effects = &.{.Write} },
         .{
             .name = .@"Op.Keep",
@@ -371,6 +374,34 @@ test "an openAt to a window that blocks brings it to the front and follows no ta
     // A close is taken while the window blocks.
     const closing = try shownOf(rt.send(library, .close, {}, null));
     try expect(closing.window(library).?.closing);
+}
+
+test "an openAt to a closing window brings it to the front and follows no target, so it closes" {
+    var core: Core = .{ .restored = &.{} };
+    const rt = Rt.create(gpa, .of(&core));
+    defer rt.destroy();
+    _ = rt.start();
+    doneAll(rt);
+    const library = (try shownOf(rt.send(null, .library, {}, null))).windows[0].id;
+    // Only a concurrent call runs in the window, which keeps its slot free.
+    _ = try shownOf(rt.send(library, .index, {}, null));
+    const index = (try q.startedOf(rt, .@"Op.Index")).*;
+    const closing = try shownOf(rt.send(library, .close, {}, null));
+    try expect(closing.window(library).?.closing);
+    const before = closing.window(library).?.front;
+    // A view is not shown in it: it comes to the front, offering the quit alone.
+    const found = try shownOf(rt.send(null, .find, {}, null));
+    const w = found.window(library).?;
+    try expect(w.closing);
+    try expectEqual(.LibraryView, w.top().?.view);
+    try std.testing.expectEqualSlices(M.Action, &.{.quit}, w.actions);
+    try expect(w.front > before);
+    // No call is made in it.
+    _ = try shownOf(rt.send(null, .reindex, {}, null));
+    try expectEqual(0, rt.takeStarted().len);
+    // Its one call stops and ends, and the window closes.
+    const closed = try shownOf(rt.resolve(index.call.id, index.step, q.ok(index.waitsFor().?)));
+    try expectEqual(null, closed.window(library));
 }
 
 test "a replay hands out the same window ids, and its log holds the window of each message" {

@@ -4311,8 +4311,9 @@ pub fn Runtime(comptime M: type) type {
                             const started = try rt.beginWindow(w);
                             if (started != .shown or rt.openWindow(w.id) == null) return started;
                         }
-                        // Where a call holds the window's slot, it shows what it waits for.
-                        if (w.slot.pending != null) return rt.snapshot();
+                        // Where a call holds the window's slot, it shows what it waits for; where
+                        // a close waits for its calls, it takes no view and no call more.
+                        if (w.slot.pending != null or w.closing) return rt.snapshot();
                         var at = windowContext(w);
                         typed.merge(&at, context);
                         return rt.resolveTarget(w, o.target.*, action, payload, at, then_override, form, via);

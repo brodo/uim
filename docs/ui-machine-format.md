@@ -615,16 +615,17 @@ document and many at once.
 - **Targets.** `.open(.Kind)` brings the window of `Kind` with the params of the context to the
   front, or opens it at its kind's `start`. `.openAt(.Kind, target)` does the same, then goes on
   in that window at `target`, with the action's context over the window's params, where the
-  window's slot is free; where a call holds it, the window comes to the front and the target is
-  not followed, and the checks refuse an `.openAt` of a kind whose `start` can take the slot
-  before a view. `.openEach(.Kind)` opens a window of `Kind` for each params the app core's
-  `opens` gives, in its order, each that is not open at its kind's `start`: the windows a session
-  restores. `.reopen(.Kind)` gives the window the machine is in the params of the context, keeping
-  its id: its views close and it begins at the kind's `start`, unless another window has those
-  params, which comes to the front. It is reached from an action or an operation and nowhere else,
-  is not offered while the window's slot is taken, and reached from an operation's `then` while it
-  is, fails the operation with `Busy`; reached through an error route while it is, the routing
-  ends there, and the window stays as it is with the error that was being routed.
+  window's slot is free and no close waits there; where a call holds the slot, or the window is
+  `closing`, it comes to the front and the target is not followed, and the checks refuse an
+  `.openAt` of a kind whose `start` can take the slot before a view. `.openEach(.Kind)` opens a
+  window of `Kind` for each params the app core's `opens` gives, in its order, each that is not
+  open at its kind's `start`: the windows a session restores. `.reopen(.Kind)` gives the window
+  the machine is in the params of the context, keeping its id: its views close and it begins at
+  the kind's `start`, unless another window has those params, which comes to the front. It is
+  reached from an action or an operation and nowhere else, is not offered while the window's
+  slot is taken, and reached from an operation's `then` while it is, fails the operation with
+  `Busy`; reached through an error route while it is, the routing ends there, and the window
+  stays as it is with the error that was being routed.
   The window's concurrent calls and tasks go on over a `.reopen`, with the window they were made
   in, and its counts of edits and refusals are kept. `.close` closes the window it is reached in.
 - **What a call found.** `.reopenWith(.Kind)` gives the window of a call that is done the params
