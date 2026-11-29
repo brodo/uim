@@ -107,6 +107,8 @@ pub fn build(b: *std.Build) void {
         };
         const swarm = ".{ .hold_chance = 0.4, .swarm = .{ .full = 3 }, .shell_chance = 0.5 }";
         const Ends = struct { root: []const u8, kind: []const u8, scheduler: bool = false, names: []const []const u8 };
+        const Program = struct { root: []const u8, exe: *std.Build.Step.Compile };
+        var programs: std.ArrayList(Program) = .empty;
         for ([_]Ends{
             .{ .root = "test/ends_in_session.zig", .kind = "explored", .scheduler = true, .names = &.{
                 "panic: reached unreachable code",
@@ -152,16 +154,23 @@ pub fn build(b: *std.Build) void {
             } },
         }) |case| {
             if (case.scheduler and !has_scheduler) continue;
-            const program = b.addExecutable(.{
-                .name = "ends_in_session",
-                .root_module = b.createModule(.{
-                    .root_source_file = b.path(case.root),
-                    .target = target,
-                    .optimize = optimize,
-                    .sanitize_thread = sanitize_thread,
-                    .imports = &.{.{ .name = "uim", .module = uim }},
-                }),
-            });
+            // Each program is compiled once, whatever kinds of sessions run it.
+            const program = for (programs.items) |p| {
+                if (std.mem.eql(u8, p.root, case.root)) break p.exe;
+            } else made: {
+                const exe = b.addExecutable(.{
+                    .name = "ends_in_session",
+                    .root_module = b.createModule(.{
+                        .root_source_file = b.path(case.root),
+                        .target = target,
+                        .optimize = optimize,
+                        .sanitize_thread = sanitize_thread,
+                        .imports = &.{.{ .name = "uim", .module = uim }},
+                    }),
+                });
+                programs.append(b.allocator, .{ .root = case.root, .exe = exe }) catch @panic("OOM");
+                break :made exe;
+            };
             const run = b.addRunArtifact(program);
             run.setName(b.fmt("run ends_in_session {s}", .{case.kind}));
             run.addArgs(&.{ case.kind, "1", "60" });
