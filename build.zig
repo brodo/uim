@@ -51,6 +51,33 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&b.addRunArtifact(tests).step);
     }
 
+    // The example app of docs/getting-started.md, which a test holds the doc's code to: its
+    // tests, and `zig build shelf`, which runs it in a terminal.
+    const shelf_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/shelf/shelf_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .sanitize_thread = sanitize_thread,
+            .imports = &.{.{ .name = "uim", .module = uim }},
+        }),
+    });
+    const shelf_step = b.step("shelf-tests", "Run the tests of the example app alone, and check its doc");
+    shelf_step.dependOn(&b.addRunArtifact(shelf_tests).step);
+    test_step.dependOn(shelf_step);
+    const shelf_exe = b.addExecutable(.{
+        .name = "shelf",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/shelf/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "uim", .module = uim }},
+        }),
+    });
+    const shelf_run = b.addRunArtifact(shelf_exe);
+    shelf_run.stdio = .inherit;
+    b.step("shelf", "Run the example app of docs/getting-started.md in a terminal").dependOn(&shelf_run.step);
+
     // A process that ends in a session names it (src/sessions.zig): test/ends_in_session.zig
     // runs a session of each kind on a machine whose app core asserts what the third put
     // breaks. Each run passes only if it ends by the signal of an abort, with Zig's panic line
@@ -548,6 +575,41 @@ pub fn build(b: *std.Build) void {
     shells.root_module.addCSourceFile(.{ .file = b.path("test/header/windows.c"), .flags = &c_flags });
     shells.root_module.addCSourceFile(.{ .file = b.path("test/header/windows.cpp"), .flags = &cpp_flags });
     test_step.dependOn(&shells.step);
+
+    // The shelf of docs/getting-started.md over its C ABI: the header of its machine, its core as
+    // a library and a shell in C on both, which the test runs on a transcript in a folder of its
+    // own. `zig build shelf-c` runs that shell in a terminal, on the folder it runs in.
+    if (target.result.os.tag != .windows) {
+        const shelf_h = headerOf(b, b.path("src"), "shelf.h", b.path("examples/shelf/machine.zig"), &.{}, "shelf");
+        const shelf_core = b.addLibrary(.{
+            .name = "shelf_core",
+            .linkage = .static,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("examples/shelf/abi.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "uim", .module = uim }},
+            }),
+        });
+        const shelf_c = b.addExecutable(.{
+            .name = "shelf_c",
+            .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true }),
+        });
+        shelf_c.root_module.addCSourceFile(.{ .file = b.path("examples/shelf/shell.c"), .flags = &c_flags });
+        shelf_c.root_module.addIncludePath(shelf_h.dirname());
+        shelf_c.root_module.linkLibrary(shelf_core);
+        const transcript = b.addRunArtifact(shelf_c);
+        transcript.setName("run the shelf's shell in C on a transcript");
+        _ = transcript.addOutputDirectoryArg("shelf");
+        transcript.addArg("echo");
+        transcript.setStdIn(.{ .lazy_path = b.path("examples/shelf/transcript.in") });
+        transcript.expectStdOutEqual(@embedFile("examples/shelf/transcript.out"));
+        shelf_step.dependOn(&transcript.step);
+        const interactive = b.addRunArtifact(shelf_c);
+        interactive.addArg(".");
+        interactive.stdio = .inherit;
+        b.step("shelf-c", "Run the shell in C of docs/getting-started.md in a terminal").dependOn(&interactive.step);
+    }
 
     // What a shown event costs to build, with a long list in the main view's model, alone and
     // under a menu. It runs only when asked for, in the mode `-Doptimize` names.
