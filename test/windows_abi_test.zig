@@ -9,6 +9,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const uim = @import("uim");
+const recording = @import("recorder.zig");
 const windows = @import("windows_machine.zig");
 const M = windows.M;
 const Rt = uim.Runtime(M);
@@ -111,27 +112,44 @@ const Effect = struct { request: u64, step: u32, window: u64, effect: h.w_effect
 /// What the callbacks were handed, for the test thread: each event as a line, and each effect.
 const Log = struct {
     gpa: Allocator,
-    io: Io,
-    mutex: Io.Mutex = .init,
-    changed: Io.Condition = .init,
-    /// Each event, kept until the end, and its line.
-    lines: std.ArrayList(Line) = .empty,
-    cursor: usize = 0,
-    effects: std.ArrayList(Effect) = .empty,
+    seen: recording.Recorder(Seen),
     /// The event of the line `next` returned last. Test thread only.
     current: ?*const h.w_event = null,
 
     const Line = struct { text: []const u8, event: *const h.w_event };
 
-    const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } };
+    const Seen = struct {
+        /// Each event, kept until the end, and its line.
+        lines: std.ArrayList(Line) = .empty,
+        cursor: usize = 0,
+        effects: std.ArrayList(Effect) = .empty,
+
+        fn nextWith(s: *Seen, needle: []const u8) ?Line {
+            while (s.cursor < s.lines.items.len) {
+                const line = s.lines.items[s.cursor];
+                s.cursor += 1;
+                if (std.mem.indexOf(u8, line.text, needle) != null) return line;
+            }
+            return null;
+        }
+
+        fn effectAt(s: *Seen, index: usize) ?Effect {
+            return if (index < s.effects.items.len) s.effects.items[index] else null;
+        }
+    };
+
+    fn init(gpa: Allocator, io: Io) Log {
+        return .{ .gpa = gpa, .seen = .{ .io = io, .seen = .{} } };
+    }
 
     fn deinit(log: *Log) void {
-        for (log.lines.items) |line| {
+        const s = &log.seen.seen;
+        for (s.lines.items) |line| {
             log.gpa.free(line.text);
             h.w_release_event(line.event);
         }
-        log.lines.deinit(log.gpa);
-        log.effects.deinit(log.gpa);
+        s.lines.deinit(log.gpa);
+        s.effects.deinit(log.gpa);
         log.* = undefined;
     }
 
@@ -140,56 +158,40 @@ const Log = struct {
         var out: Io.Writer.Allocating = .init(log.gpa);
         describe(&out.writer, event) catch @panic("out of memory");
         const text = out.toOwnedSlice() catch @panic("out of memory");
-        log.mutex.lockUncancelable(log.io);
-        log.lines.append(log.gpa, .{ .text = text, .event = event }) catch @panic("out of memory");
-        log.mutex.unlock(log.io);
-        log.changed.broadcast(log.io);
+        defer log.seen.unlock();
+        log.seen.lock().lines.append(log.gpa, .{ .text = text, .event = event }) catch @panic("out of memory");
     }
 
     fn onEffect(ctx: ?*anyopaque, handed: [*c]const h.w_effect) callconv(.c) void {
         const log: *Log = @ptrCast(@alignCast(ctx.?));
         defer h.w_release_effect(handed);
-        log.mutex.lockUncancelable(log.io);
-        log.effects.append(log.gpa, .{
+        defer log.seen.unlock();
+        log.seen.lock().effects.append(log.gpa, .{
             .request = handed.*.request_id,
             .step = handed.*.step,
             .window = handed.*.window,
             .effect = handed.*.effect_id,
         }) catch @panic("out of memory");
-        log.mutex.unlock(log.io);
-        log.changed.broadcast(log.io);
     }
 
     /// The next line that contains `needle`; the lines before it are passed over.
     fn next(log: *Log, needle: []const u8) ![]const u8 {
-        log.mutex.lockUncancelable(log.io);
-        defer log.mutex.unlock(log.io);
-        while (true) {
-            while (log.cursor < log.lines.items.len) {
-                const line = log.lines.items[log.cursor];
-                log.cursor += 1;
-                if (std.mem.indexOf(u8, line.text, needle) != null) {
-                    log.current = line.event;
-                    return line.text;
-                }
-            }
-            log.changed.waitTimeout(log.io, &log.mutex, timeout) catch |e| {
-                const lines = log.lines.items;
-                std.debug.print("no event with {s}; the last was {s}\n", .{
-                    needle,
-                    if (lines.len == 0) "" else lines[lines.len - 1].text,
-                });
-                return e;
-            };
-        }
+        const line = log.seen.wait(needle, Seen.nextWith) catch |e| {
+            const lines = log.seen.lock().lines.items;
+            defer log.seen.unlock();
+            std.debug.print("no event with {s}; the last was {s}\n", .{
+                needle,
+                if (lines.len == 0) "" else lines[lines.len - 1].text,
+            });
+            return e;
+        };
+        log.current = line.event;
+        return line.text;
     }
 
     /// The effect number `index`, once the shell was handed it.
     fn effect(log: *Log, index: usize) !Effect {
-        log.mutex.lockUncancelable(log.io);
-        defer log.mutex.unlock(log.io);
-        while (log.effects.items.len <= index) try log.changed.waitTimeout(log.io, &log.mutex, timeout);
-        return log.effects.items[index];
+        return log.seen.wait(index, Seen.effectAt);
     }
 
     /// The window `id` of the event `next` returned last, and that event's blocking call of it.
@@ -242,7 +244,7 @@ fn offers(window: *const h.w_window, action: h.w_action_id) bool {
 
 test "the C header reads every window of an event, and a message names its window" {
     const gpa = std.testing.allocator;
-    var log: Log = .{ .gpa = gpa, .io = std.testing.io };
+    var log: Log = .init(gpa, std.testing.io);
     defer log.deinit();
     const core = h.w_create(null).?;
     defer h.w_destroy(core);
@@ -327,7 +329,7 @@ test "the C header reads every window of an event, and a message names its windo
 
 test "the C header reads the model of the app's error, which no window shows" {
     const gpa = std.testing.allocator;
-    var log: Log = .{ .gpa = gpa, .io = std.testing.io };
+    var log: Log = .init(gpa, std.testing.io);
     defer log.deinit();
     const core = h.w_create(null).?;
     defer h.w_destroy(core);
@@ -356,7 +358,7 @@ fn edits(log: *Log, id: h.w_window_id) !u64 {
 
 test "an edit the C ABI can't read counts in the form of its window, and not in the one in front" {
     const gpa = std.testing.allocator;
-    var log: Log = .{ .gpa = gpa, .io = std.testing.io };
+    var log: Log = .init(gpa, std.testing.io);
     defer log.deinit();
     const core = h.w_create(null).?;
     defer h.w_destroy(core);

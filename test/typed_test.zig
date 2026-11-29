@@ -10,6 +10,7 @@ const Io = std.Io;
 const uim = @import("uim");
 const abi = uim.abi;
 const cabi = uim.cabi;
+const recording = @import("recorder.zig");
 const types = @import("typed_machine.zig");
 const g = types.M;
 const t = types;
@@ -1020,50 +1021,40 @@ comptime {
 /// What the callbacks were handed, as lines of text, for the test thread.
 const Log = struct {
     gpa: Allocator,
-    io: Io,
-    mutex: Io.Mutex = .init,
-    changed: Io.Condition = .init,
-    lines: std.ArrayList([]const u8) = .empty,
-    /// Lines before this one were returned by `next`.
-    cursor: usize = 0,
-    /// The id of the call of the last effect, and the step of that call it is.
+    lines: recording.Recorder(recording.Lines),
+    /// The id of the call of the last effect, and the step of that call it is: written with its
+    /// line, under the lock of `lines`.
     request: u64 = 0,
     step: u32 = 0,
 
-    const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } };
+    fn init(gpa: Allocator, io: Io) Log {
+        return .{ .gpa = gpa, .lines = .{ .io = io, .seen = .{} } };
+    }
 
     fn deinit(log: *Log) void {
-        for (log.lines.items) |line| log.gpa.free(line);
-        log.lines.deinit(log.gpa);
+        log.lines.seen.deinit(log.gpa);
         log.* = undefined;
     }
 
     fn add(log: *Log, out: *Io.Writer.Allocating, effect: ?*const h.t_effect) void {
         const line = out.toOwnedSlice() catch @panic("out of memory");
-        log.mutex.lockUncancelable(log.io);
-        log.lines.append(log.gpa, line) catch @panic("out of memory");
+        log.lines.lock().add(log.gpa, line);
         if (effect) |e| {
             log.request = e.request_id;
             log.step = e.step;
         }
-        log.mutex.unlock(log.io);
-        log.changed.broadcast(log.io);
+        log.lines.unlock();
     }
 
     /// How many lines `next` has not returned yet.
     fn pending(log: *Log) usize {
-        log.mutex.lockUncancelable(log.io);
-        defer log.mutex.unlock(log.io);
-        return log.lines.items.len - log.cursor;
+        defer log.lines.unlock();
+        return log.lines.lock().pending();
     }
 
     /// The next line, once the callbacks have written it.
     fn next(log: *Log) ![]const u8 {
-        log.mutex.lockUncancelable(log.io);
-        defer log.mutex.unlock(log.io);
-        while (log.cursor == log.lines.items.len) try log.changed.waitTimeout(log.io, &log.mutex, timeout);
-        log.cursor += 1;
-        return log.lines.items[log.cursor - 1];
+        return log.lines.wait({}, recording.Lines.next);
     }
 
     fn onEvent(ctx: ?*anyopaque, event: [*c]const h.t_event) callconv(.c) void {
@@ -1273,7 +1264,7 @@ fn describeShape(w: *Io.Writer, of: [*c]const h.t_Shape) Io.Writer.Error!void {
 
 test "a session through the C header: structs in, structs out" {
     const gpa = std.testing.allocator;
-    var log: Log = .{ .gpa = gpa, .io = std.testing.io };
+    var log: Log = .init(gpa, std.testing.io);
     defer log.deinit();
     const setup: h.t_settings = .{ .label = "first", .has_limit = 1, .limit = 7 };
     const core = h.t_create(&setup).?;
@@ -1576,7 +1567,7 @@ test "a session through the C header: structs in, structs out" {
 
 test "a shell runs the sources without a route: it hears of each run and posts for it by its id" {
     const gpa = std.testing.allocator;
-    var log: Log = .{ .gpa = gpa, .io = std.testing.io };
+    var log: Log = .init(gpa, std.testing.io);
     defer log.deinit();
     const setup: h.t_settings = .{ .label = "runs", .has_limit = 0, .limit = 0 };
     const core = h.t_create(&setup).?;
@@ -1616,7 +1607,7 @@ test "a shell runs the sources without a route: it hears of each run and posts f
 
 test "a shell that destroys the core without a quit hears on_run with on 0 for each run on" {
     const gpa = std.testing.allocator;
-    var log: Log = .{ .gpa = gpa, .io = std.testing.io };
+    var log: Log = .init(gpa, std.testing.io);
     defer log.deinit();
     const setup: h.t_settings = .{ .label = "runs", .has_limit = 0, .limit = 0 };
     const core = h.t_create(&setup).?;
@@ -1633,7 +1624,7 @@ test "a shell that destroys the core without a quit hears on_run with on 0 for e
 
 test "a shell reports the progress of its effect through the C header, as an executor does" {
     const gpa = std.testing.allocator;
-    var log: Log = .{ .gpa = gpa, .io = std.testing.io };
+    var log: Log = .init(gpa, std.testing.io);
     defer log.deinit();
     const setup: h.t_settings = .{ .label = "progress", .has_limit = 0, .limit = 0 };
     const core = h.t_create(&setup).?;
@@ -1720,7 +1711,7 @@ test "a shell reports the progress of its effect through the C header, as an exe
 
 test "a shell is told through the C header to stop its effect at a cancel and at destroy, once for each" {
     const gpa = std.testing.allocator;
-    var log: Log = .{ .gpa = gpa, .io = std.testing.io };
+    var log: Log = .init(gpa, std.testing.io);
     defer log.deinit();
     const setup: h.t_settings = .{ .label = "stops", .has_limit = 0, .limit = 0 };
     const core = h.t_create(&setup).?;
@@ -1759,7 +1750,7 @@ test "a shell is told through the C header to stop its effect at a cancel and at
 
 test "a view model, the items of a list, a notification and the fields of a form as structs" {
     const gpa = std.testing.allocator;
-    var log: Log = .{ .gpa = gpa, .io = std.testing.io };
+    var log: Log = .init(gpa, std.testing.io);
     defer log.deinit();
     const setup: h.t_settings = .{ .label = "second", .has_limit = 0, .limit = 0 };
     const core = h.t_create(&setup).?;
@@ -1850,7 +1841,7 @@ fn shaped(tag: anytype, case: anytype) h.t_Shape {
 
 test "a tagged union through the C header: a field, the items of a list and a whole value" {
     const gpa = std.testing.allocator;
-    var log: Log = .{ .gpa = gpa, .io = std.testing.io };
+    var log: Log = .init(gpa, std.testing.io);
     defer log.deinit();
     const setup: h.t_settings = .{ .label = "unions", .has_limit = 0, .limit = 0 };
     const core = h.t_create(&setup).?;
@@ -1975,7 +1966,7 @@ const Keeper = struct {
 
 test "a shell effect fails as Internal when the shell passed no effect callback" {
     const gpa = std.testing.allocator;
-    var log: Log = .{ .gpa = gpa, .io = std.testing.io };
+    var log: Log = .init(gpa, std.testing.io);
     defer log.deinit();
     const setup: h.t_settings = .{ .label = "no effects", .has_limit = 0, .limit = 0 };
     const core = h.t_create(&setup).?;
@@ -2017,7 +2008,7 @@ const Appended = struct {
 
 test "a session through the C header is recorded a line at a time, with the settings, and replays" {
     const gpa = std.testing.allocator;
-    var log: Log = .{ .gpa = gpa, .io = std.testing.io };
+    var log: Log = .init(gpa, std.testing.io);
     defer log.deinit();
     var appended: Appended = .{ .gpa = gpa, .io = std.testing.io };
     defer appended.text.deinit(gpa);
@@ -2072,7 +2063,7 @@ test "a core is not created without its settings, or with settings it can't read
 
 test "a message before start is dropped where it is sent, and nothing arrives for it" {
     const gpa = std.testing.allocator;
-    var log: Log = .{ .gpa = gpa, .io = std.testing.io };
+    var log: Log = .init(gpa, std.testing.io);
     defer log.deinit();
     const setup: h.t_settings = .{ .label = "early", .has_limit = 0, .limit = 0 };
     const core = h.t_create(&setup).?;

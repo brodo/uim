@@ -12,6 +12,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const uim = @import("uim");
+const recording = @import("recorder.zig");
 const must = uim.must;
 const sim = uim.sim;
 const expect = std.testing.expect;
@@ -351,37 +352,30 @@ test "a quit stops every call: one that waited for its subject hears `Cancelled`
 /// told to stop ('s'), and whether the session finished. A stop is answered with `Cancelled`.
 const ShellSeen = struct {
     const Host = uim.Host(M);
-    mutex: std.Io.Mutex = .init,
-    changed: std.Io.Condition = .init,
     host: ?*Host = null,
-    windows: [2]u64 = .{ 0, 0 },
-    seen: [8]u8 = undefined,
-    count: usize = 0,
-    finished: bool = false,
+    shell: recording.Recorder(Shell) = .{ .io = std.testing.io, .seen = .{} },
+
+    const Shell = struct {
+        windows: [2]u64 = .{ 0, 0 },
+        marks: recording.Marks = .{},
+        finished: bool = false,
+
+        fn opened(s: *Shell, _: void) ?void {
+            return if (s.windows[0] != 0) {} else null;
+        }
+
+        fn ended(s: *Shell, _: void) ?void {
+            return if (s.finished) {} else null;
+        }
+    };
 
     fn of(ctx: ?*anyopaque) *ShellSeen {
         return @ptrCast(@alignCast(ctx.?));
     }
 
-    fn lock(s: *ShellSeen) void {
-        s.mutex.lockUncancelable(std.testing.io);
-    }
-
-    /// Unlocks what was seen, and wakes a `wait`.
-    fn unlock(s: *ShellSeen) void {
-        s.mutex.unlock(std.testing.io);
-        s.changed.broadcast(std.testing.io);
-    }
-
-    fn note(s: *ShellSeen, b: u8) void {
-        if (s.count < s.seen.len) s.seen[s.count] = b;
-        s.count += 1;
-    }
-
     fn onEvent(ctx: ?*anyopaque, event: Host.Event, _: Host.Answers) void {
-        const s = of(ctx);
-        s.lock();
-        defer s.unlock();
+        const s = of(ctx).shell.lock();
+        defer of(ctx).shell.unlock();
         switch (event) {
             .shown => |shown| if (s.windows[0] == 0 and shown.windows.len == 2) {
                 s.windows = .{ shown.windows[0].id, shown.windows[1].id };
@@ -392,35 +386,20 @@ const ShellSeen = struct {
     }
 
     fn onEffect(ctx: ?*anyopaque, _: *const Host.Request) void {
-        const s = of(ctx);
-        s.lock();
-        defer s.unlock();
-        s.note('e');
+        of(ctx).shell.lock().marks.add("e");
+        of(ctx).shell.unlock();
     }
 
     fn onEffectStop(ctx: ?*anyopaque, id: u64, step: u32) void {
         const s = of(ctx);
-        s.lock();
-        s.note('s');
-        s.unlock();
+        s.shell.lock().marks.add("s");
+        s.shell.unlock();
         _ = s.host.?.resolve(id, step, .{ .failure = .{ .name = .Cancelled, .cause = "stopped" } });
     }
 
-    /// Waits until `done` holds of what was seen, for at most 20 s.
-    fn wait(s: *ShellSeen, comptime done: fn (*const ShellSeen) bool) !void {
-        const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } };
-        const deadline = timeout.toDeadline(std.testing.io);
-        s.mutex.lockUncancelable(std.testing.io);
-        defer s.mutex.unlock(std.testing.io);
-        while (!done(s)) try s.changed.waitTimeout(std.testing.io, &s.mutex, deadline);
-    }
-
-    fn opened(s: *const ShellSeen) bool {
-        return s.windows[0] != 0;
-    }
-
-    fn ended(s: *const ShellSeen) bool {
-        return s.finished;
+    /// Waits until `look` finds what was seen as it waits for, for at most 20 s.
+    fn wait(s: *ShellSeen, comptime look: fn (*Shell, void) ?void) !void {
+        return s.shell.wait({}, look);
     }
 };
 
@@ -459,16 +438,16 @@ test "a host tells the effect a stopping call asks for to stop as it hands it ou
         defer host.destroy();
         seen.host = host;
         _ = host.start();
-        try seen.wait(ShellSeen.opened);
-        _ = host.send(seen.windows[0], .write, {}, null);
+        try seen.wait(ShellSeen.Shell.opened);
+        _ = host.send(seen.shell.seen.windows[0], .write, {}, null);
         _ = host.send(null, .quit, {}, null);
         // The write ends; its step, stopping, asks for the record, which is told to stop at once.
         x.go.store(true, .release);
-        try seen.wait(ShellSeen.ended);
+        try seen.wait(ShellSeen.Shell.ended);
         if (record_by_executor) {
             try expectEqual(2, x.record.load(.acquire));
         } else {
-            try expectEqualStrings("es", seen.seen[0..seen.count]);
+            try expectEqualStrings("es", seen.shell.seen.marks.all());
         }
     }
 }

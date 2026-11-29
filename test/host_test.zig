@@ -6,6 +6,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const uim = @import("uim");
+const recording = @import("recorder.zig");
 const types = @import("host_machine.zig");
 const g = types.M;
 const Rt = uim.Runtime(g);
@@ -218,29 +219,25 @@ const Watcher = struct {
 
 /// A count kept on the host's threads, which a test waits for.
 const Count = struct {
-    mutex: Io.Mutex = .init,
-    changed: Io.Condition = .init,
-    n: usize = 0,
+    n: recording.Recorder(usize) = .{ .io = std.testing.io, .seen = 0 },
 
     fn add(c: *Count) void {
-        c.mutex.lockUncancelable(std.testing.io);
-        c.n += 1;
-        c.mutex.unlock(std.testing.io);
-        c.changed.broadcast(std.testing.io);
+        c.n.lock().* += 1;
+        c.n.unlock();
     }
 
     fn load(c: *Count) usize {
-        c.mutex.lockUncancelable(std.testing.io);
-        defer c.mutex.unlock(std.testing.io);
-        return c.n;
+        defer c.n.unlock();
+        return c.n.lock().*;
     }
 
     /// Waits until the count is `n`, for at most 20 s.
     fn reaches(c: *Count, n: usize) !void {
-        const deadline = Recorder.timeout.toDeadline(std.testing.io);
-        c.mutex.lockUncancelable(std.testing.io);
-        defer c.mutex.unlock(std.testing.io);
-        while (c.n != n) try c.changed.waitTimeout(std.testing.io, &c.mutex, deadline);
+        return c.n.wait(n, is);
+    }
+
+    fn is(count: *usize, n: usize) ?void {
+        return if (count.* == n) {} else null;
     }
 };
 
@@ -390,25 +387,9 @@ fn nText(gpa: Allocator, n: ?i64) []const u8 {
 /// Events of the host go through the ABI's structs on the way.
 const Recorder = struct {
     gpa: Allocator,
-    io: Io,
-    mutex: Io.Mutex = .init,
-    changed: Io.Condition = .init,
-    events: std.ArrayList([]const u8) = .empty,
-    /// The message each event of `events` answers.
-    answered: std.ArrayList(abi.Answers) = .empty,
-    /// Events before this one were returned by `next`.
-    cursor: usize = 0,
-    effects: std.ArrayList(Effect) = .empty,
-    /// The runs of the shell's source turned on and off, in order.
-    runs: std.ArrayList(Rt.Switched) = .empty,
-    /// How many events came before each of `runs`.
-    events_before_run: std.ArrayList(usize) = .empty,
+    log: recording.Recorder(Seen),
     /// When set, the shell posts for each run it is told is off, from inside the callback.
     post_at_off: ?*Host = null,
-    /// The shell effects told to stop, in order.
-    stops: std.ArrayList(Stop) = .empty,
-    /// When set, the shell resolves each effect it is told to stop as `Cancelled`, from inside the callback.
-    resolve_at_stop: ?*Host = null,
     /// When set, the next event asks for a slice from inside the callback.
     slice_from_callback: ?*Host = null,
     slice_error: ?Host.SliceError = null,
@@ -423,34 +404,95 @@ const Recorder = struct {
     /// effects came before it.
     const Stop = struct { id: u64, step: u32, events_before: usize, effects_before: usize };
 
+    /// An event and the message it answers.
+    const Answered = struct { text: []const u8, answers: abi.Answers };
+
+    /// What the callbacks were handed, under the lock of `log`.
+    const Seen = struct {
+        events: std.ArrayList([]const u8) = .empty,
+        /// The message each event of `events` answers.
+        answered: std.ArrayList(abi.Answers) = .empty,
+        /// Events before this one were returned by `next`.
+        cursor: usize = 0,
+        effects: std.ArrayList(Effect) = .empty,
+        /// The runs of the shell's source turned on and off, in order.
+        runs: std.ArrayList(Rt.Switched) = .empty,
+        /// How many events came before each of `runs`.
+        events_before_run: std.ArrayList(usize) = .empty,
+        /// The shell effects told to stop, in order.
+        stops: std.ArrayList(Stop) = .empty,
+        /// When set, the shell resolves each effect it is told to stop as `Cancelled`, from inside
+        /// the callback. The test sets it while the core thread may read it.
+        resolve_at_stop: ?*Host = null,
+
+        fn stopAt(s: *Seen, index: usize) ?Stop {
+            return if (index < s.stops.items.len) s.stops.items[index] else null;
+        }
+
+        fn numberAt(s: *Seen, index: usize) ?u64 {
+            return if (index < s.answered.items.len) s.answered.items[index].number else null;
+        }
+
+        fn runAt(s: *Seen, index: usize) ?Rt.Switched {
+            return if (index < s.runs.items.len) s.runs.items[index] else null;
+        }
+
+        fn effectAt(s: *Seen, index: usize) ?Effect {
+            return if (index < s.effects.items.len) s.effects.items[index] else null;
+        }
+
+        fn answering(s: *Seen, number: u64) ?Answered {
+            for (s.events.items, s.answered.items) |text, of_event|
+                if (of_event.number == number) return .{ .text = text, .answers = of_event };
+            return null;
+        }
+
+        fn nextWith(s: *Seen, needle: []const u8) ?[]const u8 {
+            while (s.cursor < s.events.items.len) {
+                const event = s.events.items[s.cursor];
+                s.cursor += 1;
+                if (std.mem.indexOf(u8, event, needle) != null) return event;
+            }
+            return null;
+        }
+    };
+
+    fn init(gpa: Allocator, io: Io) Recorder {
+        return .{ .gpa = gpa, .log = .{ .io = io, .seen = .{} } };
+    }
+
+    /// What was recorded, for a test to read once the host is destroyed.
+    fn seen(r: *Recorder) *Seen {
+        return &r.log.seen;
+    }
+
     fn deinit(r: *Recorder) void {
-        for (r.events.items) |e| r.gpa.free(e);
-        r.events.deinit(r.gpa);
-        r.answered.deinit(r.gpa);
-        for (r.effects.items) |e| {
+        const s = r.seen();
+        for (s.events.items) |e| r.gpa.free(e);
+        s.events.deinit(r.gpa);
+        s.answered.deinit(r.gpa);
+        for (s.effects.items) |e| {
             r.gpa.free(e.effect);
             r.gpa.free(e.payload);
         }
-        r.effects.deinit(r.gpa);
-        r.runs.deinit(r.gpa);
-        r.events_before_run.deinit(r.gpa);
-        r.stops.deinit(r.gpa);
+        s.effects.deinit(r.gpa);
+        s.runs.deinit(r.gpa);
+        s.events_before_run.deinit(r.gpa);
+        s.stops.deinit(r.gpa);
         r.* = undefined;
     }
 
     fn onEffectStop(ctx: ?*anyopaque, request_id: u64, step: u32) void {
         const r: *Recorder = @ptrCast(@alignCast(ctx.?));
-        r.mutex.lockUncancelable(r.io);
-        r.stops.append(r.gpa, .{
+        const s = r.log.lock();
+        s.stops.append(r.gpa, .{
             .id = request_id,
             .step = step,
-            .events_before = r.events.items.len,
-            .effects_before = r.effects.items.len,
+            .events_before = s.events.items.len,
+            .effects_before = s.effects.items.len,
         }) catch @panic("out of memory");
-        // Read under the lock: the test sets it while the core thread may be here.
-        const resolve_at_stop = r.resolve_at_stop;
-        r.mutex.unlock(r.io);
-        r.changed.broadcast(r.io);
+        const resolve_at_stop = s.resolve_at_stop;
+        r.log.unlock();
         if (resolve_at_stop) |host| {
             _ = host.resolve(request_id, step, .{ .failure = .{ .name = .Cancelled } });
         }
@@ -458,35 +500,27 @@ const Recorder = struct {
 
     /// The stop number `index`, once the shell was told it.
     fn stop(r: *Recorder, index: usize) !Stop {
-        r.mutex.lockUncancelable(r.io);
-        defer r.mutex.unlock(r.io);
-        while (r.stops.items.len <= index) try r.changed.waitTimeout(r.io, &r.mutex, timeout);
-        return r.stops.items[index];
+        return r.log.wait(index, Seen.stopAt);
     }
 
     /// How many stops the shell was told so far.
     fn stopCount(r: *Recorder) usize {
-        r.mutex.lockUncancelable(r.io);
-        defer r.mutex.unlock(r.io);
-        return r.stops.items.len;
+        defer r.log.unlock();
+        return r.log.lock().stops.items.len;
     }
 
     /// The number of the message the event at `index` answers, once it came.
     fn numberAt(r: *Recorder, index: usize) !u64 {
-        r.mutex.lockUncancelable(r.io);
-        defer r.mutex.unlock(r.io);
-        while (r.answered.items.len <= index) try r.changed.waitTimeout(r.io, &r.mutex, timeout);
-        return r.answered.items[index].number;
+        return r.log.wait(index, Seen.numberAt);
     }
 
     /// A run of the shell's source: it has no request, so the switch holds nothing to copy.
     fn onRun(ctx: ?*anyopaque, switched: Rt.Switched) void {
         const r: *Recorder = @ptrCast(@alignCast(ctx.?));
-        r.mutex.lockUncancelable(r.io);
-        r.runs.append(r.gpa, switched) catch @panic("out of memory");
-        r.events_before_run.append(r.gpa, r.events.items.len) catch @panic("out of memory");
-        r.mutex.unlock(r.io);
-        r.changed.broadcast(r.io);
+        const s = r.log.lock();
+        s.runs.append(r.gpa, switched) catch @panic("out of memory");
+        s.events_before_run.append(r.gpa, s.events.items.len) catch @panic("out of memory");
+        r.log.unlock();
         if (r.post_at_off) |host| if (switched == .off) {
             _ = host.post(switched.off.id, .{ .seen = .{ .n = 7 } });
         };
@@ -494,10 +528,7 @@ const Recorder = struct {
 
     /// The run number `index` of the shell's source, once it was turned on or off.
     fn run(r: *Recorder, index: usize) !Rt.Switched {
-        r.mutex.lockUncancelable(r.io);
-        defer r.mutex.unlock(r.io);
-        while (r.runs.items.len <= index) try r.changed.waitTimeout(r.io, &r.mutex, timeout);
-        return r.runs.items[index];
+        return r.log.wait(index, Seen.runAt);
     }
 
     fn onEvent(ctx: ?*anyopaque, event: Rt.Event, answered: Host.Answers) void {
@@ -508,7 +539,7 @@ const Recorder = struct {
         }
         if (r.wait_from_callback) |host| {
             r.wait_from_callback = null;
-            if (host.waitUntil(.settled, timeout)) |_| {} else |e| r.wait_error = e;
+            if (host.waitUntil(.settled, recording.timeout)) |_| {} else |e| r.wait_error = e;
         }
         const written = abi.writeEvent(g, r.gpa, event, answered) catch @panic("out of memory");
         defer abi.releaseEvent(written);
@@ -519,35 +550,24 @@ const Recorder = struct {
         var out: Io.Writer.Allocating = .init(r.gpa);
         describe(&out.writer, event) catch @panic("out of memory");
         const text = out.toOwnedSlice() catch @panic("out of memory");
-        r.mutex.lockUncancelable(r.io);
-        r.events.append(r.gpa, text) catch @panic("out of memory");
-        r.answered.append(r.gpa, event.answers) catch @panic("out of memory");
-        r.mutex.unlock(r.io);
-        r.changed.broadcast(r.io);
+        const s = r.log.lock();
+        defer r.log.unlock();
+        s.events.append(r.gpa, text) catch @panic("out of memory");
+        s.answered.append(r.gpa, event.answers) catch @panic("out of memory");
     }
-
-    /// An event and the message it answers.
-    const Answered = struct { text: []const u8, answers: abi.Answers };
 
     /// The event that answers the message `number`, once it came, wherever it is among the events.
     fn answering(r: *Recorder, number: u64) !Answered {
-        r.mutex.lockUncancelable(r.io);
-        defer r.mutex.unlock(r.io);
-        while (true) {
-            for (r.events.items, r.answered.items) |text, of_event|
-                if (of_event.number == number) return .{ .text = text, .answers = of_event };
-            r.changed.waitTimeout(r.io, &r.mutex, timeout) catch |e| {
-                std.debug.print("no event answers message {d}\n", .{number});
-                return e;
-            };
-        }
+        return r.log.wait(number, Seen.answering) catch |e| {
+            std.debug.print("no event answers message {d}\n", .{number});
+            return e;
+        };
     }
 
     /// The messages the events so far answer, in order.
     fn answers(r: *Recorder, a: Allocator) ![]const abi.Answers {
-        r.mutex.lockUncancelable(r.io);
-        defer r.mutex.unlock(r.io);
-        return a.dupe(abi.Answers, r.answered.items);
+        defer r.log.unlock();
+        return a.dupe(abi.Answers, r.log.lock().answered.items);
     }
 
     fn onEffect(ctx: ?*anyopaque, request: *const Rt.Request) void {
@@ -559,59 +579,43 @@ const Recorder = struct {
     }
 
     fn addEffect(r: *Recorder, id: u64, step: u32, effect_name: []const u8, payload: []const u8) void {
-        r.mutex.lockUncancelable(r.io);
-        r.effects.append(r.gpa, .{
+        defer r.log.unlock();
+        r.log.lock().effects.append(r.gpa, .{
             .id = id,
             .step = step,
             .effect = r.gpa.dupe(u8, effect_name) catch @panic("out of memory"),
             .payload = payload,
         }) catch @panic("out of memory");
-        r.mutex.unlock(r.io);
-        r.changed.broadcast(r.io);
     }
-
-    const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } };
 
     /// The next event that contains `needle`; events before it are skipped.
     fn next(r: *Recorder, needle: []const u8) ![]const u8 {
-        r.mutex.lockUncancelable(r.io);
-        defer r.mutex.unlock(r.io);
-        while (true) {
-            while (r.cursor < r.events.items.len) {
-                const event = r.events.items[r.cursor];
-                r.cursor += 1;
-                if (std.mem.indexOf(u8, event, needle) != null) return event;
-            }
-            r.changed.waitTimeout(r.io, &r.mutex, timeout) catch |e| {
-                std.debug.print("no event with {s}; the last of {d} was {s}\n", .{
-                    needle,
-                    r.events.items.len,
-                    if (r.events.items.len == 0) "" else r.events.items[r.events.items.len - 1],
-                });
-                return e;
-            };
-        }
+        return r.log.wait(needle, Seen.nextWith) catch |e| {
+            const events = r.log.lock().events.items;
+            defer r.log.unlock();
+            std.debug.print("no event with {s}; the last of {d} was {s}\n", .{
+                needle,
+                events.len,
+                if (events.len == 0) "" else events[events.len - 1],
+            });
+            return e;
+        };
     }
 
     /// The effect number `index`, once the shell was asked to run it.
     fn effect(r: *Recorder, index: usize) !Effect {
-        r.mutex.lockUncancelable(r.io);
-        defer r.mutex.unlock(r.io);
-        while (r.effects.items.len <= index) try r.changed.waitTimeout(r.io, &r.mutex, timeout);
-        return r.effects.items[index];
+        return r.log.wait(index, Seen.effectAt);
     }
 
     fn count(r: *Recorder) usize {
-        r.mutex.lockUncancelable(r.io);
-        defer r.mutex.unlock(r.io);
-        return r.events.items.len;
+        defer r.log.unlock();
+        return r.log.lock().events.items.len;
     }
 
     /// Whether an event so far contains `needle`, without waiting for one.
     fn has(r: *Recorder, needle: []const u8) bool {
-        r.mutex.lockUncancelable(r.io);
-        defer r.mutex.unlock(r.io);
-        for (r.events.items) |event| if (std.mem.indexOf(u8, event, needle) != null) return true;
+        defer r.log.unlock();
+        for (r.log.lock().events.items) |event| if (std.mem.indexOf(u8, event, needle) != null) return true;
         return false;
     }
 };
@@ -645,7 +649,7 @@ const Fixture = struct {
         errdefer f.arena.deinit();
         f.core = .{ .a = f.arena.allocator() };
         f.gate = .{ .io = io };
-        f.recorder = .{ .gpa = gpa, .io = io };
+        f.recorder = .init(gpa, io);
         f.rt = Rt.create(gpa, .of(&f.core));
         errdefer f.rt.destroy();
         // One gate runs four effects, less those the config gives the shell; Copy is the shell's.
@@ -946,7 +950,7 @@ test "a shell effect is told to stop once at the cancel of its call, before the 
     const stop = try r.stop(0);
     try expectEqual(.{ effect.id, effect.step }, .{ stop.id, stop.step });
     // The event that says the call is cancelling comes after the stop.
-    try expectEqual(r.cursor - 1, stop.events_before);
+    try expectEqual(r.seen().cursor - 1, stop.events_before);
     // A second cancel tells the shell nothing more.
     _ = f.host.cancel(id);
     _ = f.host.resolve(effect.id, effect.step, .{ .failure = .{ .name = .Cancelled } });
@@ -1007,7 +1011,7 @@ test "at a quit that waits, a shell effect is told to stop before the event, and
     _ = try r.next("\"quitting\":true");
     const stop = try r.stop(0);
     try expectEqual(.{ effect.id, effect.step }, .{ stop.id, stop.step });
-    try expectEqual(r.cursor - 1, stop.events_before);
+    try expectEqual(r.seen().cursor - 1, stop.events_before);
     // It could not be stopped: the shell resolves it with its result.
     _ = f.host.resolve(effect.id, effect.step, .{ .result = .{ .Copy = .{} } });
     _ = try r.next("\"type\":\"finished\"");
@@ -1026,12 +1030,12 @@ test "at a failure of the session, a shell effect is told to stop before the eve
     _ = try r.next("\"type\":\"failed\"");
     const stop = try r.stop(0);
     try expectEqual(.{ effect.id, effect.step }, .{ stop.id, stop.step });
-    try expectEqual(r.cursor - 1, stop.events_before);
+    try expectEqual(r.seen().cursor - 1, stop.events_before);
     // Its outcome is late, and destroy tells it nothing more.
     _ = f.host.resolve(effect.id, effect.step, .{ .failure = .{ .name = .Cancelled } });
     f.host.destroy();
     defer f.free();
-    try expectEqual(1, r.stops.items.len);
+    try expectEqual(1, r.seen().stops.items.len);
 }
 
 test "destroy tells each shell effect not resolved to stop after the last event, once, and drops what it sends" {
@@ -1050,20 +1054,20 @@ test "destroy tells each shell effect not resolved to stop after the last event,
     // Handed during destroy: asked for by a message queued before it.
     const last = f.host.send(main, .push, {}, null);
     // What the shell sends from a stop at destroy is dropped.
-    r.mutex.lockUncancelable(r.io);
-    r.resolve_at_stop = f.host;
-    r.mutex.unlock(r.io);
+    r.log.lock().resolve_at_stop = f.host;
+    r.log.unlock();
     f.host.destroy();
     defer f.free();
-    try expectEqual(3, r.effects.items.len);
-    const handed = r.effects.items[2];
+    const s = r.seen();
+    try expectEqual(3, s.effects.items.len);
+    const handed = s.effects.items[2];
     try expectEqualStrings("Push", handed.effect);
-    try expectEqual(2, r.stops.items.len);
-    try expectEqual(.{ replaced.id, replaced.step }, .{ r.stops.items[0].id, r.stops.items[0].step });
-    const at_destroy = r.stops.items[1];
+    try expectEqual(2, s.stops.items.len);
+    try expectEqual(.{ replaced.id, replaced.step }, .{ s.stops.items[0].id, s.stops.items[0].step });
+    const at_destroy = s.stops.items[1];
     try expectEqual(.{ handed.id, handed.step }, .{ at_destroy.id, at_destroy.step });
-    try expectEqual(r.events.items.len, at_destroy.events_before);
-    try expectEqual(last, r.answered.items[r.answered.items.len - 1].number);
+    try expectEqual(s.events.items.len, at_destroy.events_before);
+    try expectEqual(last, s.answered.items[s.answered.items.len - 1].number);
 }
 
 // ---- what a correct caller doesn't send ----
@@ -1138,7 +1142,7 @@ test "slice answers from the core thread, and refuses to wait for itself" {
 test "a host tells a test once it settled, and once it is idle, with no job and no runner to return" {
     const f = try Fixture.started(.{});
     defer f.destroy();
-    const timeout = Recorder.timeout;
+    const timeout = recording.timeout;
     // Settled with its job held: the event of the load came, and the host is not idle.
     f.gate.held.store(true, .release);
     _ = f.host.send(main, .load, .{ .n = 7 }, null);
@@ -1177,10 +1181,10 @@ test "an interval starts its source's task again and again, until it is off" {
     // Off, it starts nothing more: once idle, its runner returned and the calls in flight ended, and
     // the count stays past a message more.
     _ = f.host.notify(.{ .want = .{ .tick = 0 } });
-    try f.host.waitUntil(.idle, Recorder.timeout);
+    try f.host.waitUntil(.idle, recording.timeout);
     const settled = f.gate.runs.load(.monotonic);
     _ = f.host.notify(.{ .watcher = .{} });
-    try f.host.waitUntil(.idle, Recorder.timeout);
+    try f.host.waitUntil(.idle, recording.timeout);
     try expectEqual(settled, f.gate.runs.load(.monotonic));
 }
 
@@ -1247,11 +1251,12 @@ test "destroy passes each run of the shell's to onRun as off before it returns, 
     r.post_at_off = f.host;
     f.host.destroy();
     defer f.free();
-    try expectEqual(2, r.runs.items.len);
-    try expectEqual(on.on.id, r.runs.items[1].off.id);
+    const s = r.seen();
+    try expectEqual(2, s.runs.items.len);
+    try expectEqual(on.on.id, s.runs.items[1].off.id);
     // The off comes after the event of the last message, and no event after it.
-    try expectEqual(r.events.items.len, r.events_before_run.items[1]);
-    try expectEqual(last, r.answered.items[r.answered.items.len - 1].number);
+    try expectEqual(s.events.items.len, s.events_before_run.items[1]);
+    try expectEqual(last, s.answered.items[s.answered.items.len - 1].number);
 }
 
 test "a run turned on by a message queued before destroy is turned on and off" {
@@ -1261,13 +1266,14 @@ test "a run turned on by a message queued before destroy is turned on and off" {
     const turned_on = f.host.notify(.{ .want = .{ .shell = true, .folders = &.{.{ .item = "/a" }} } });
     f.host.destroy();
     defer f.free();
-    try expectEqual(2, r.runs.items.len);
-    try expect(r.runs.items[0] == .on);
-    try expectEqual(r.runs.items[0].on.id, r.runs.items[1].off.id);
-    try expectEqual(r.events.items.len, r.events_before_run.items[1]);
+    const s = r.seen();
+    try expectEqual(2, s.runs.items.len);
+    try expect(s.runs.items[0] == .on);
+    try expectEqual(s.runs.items[0].on.id, s.runs.items[1].off.id);
+    try expectEqual(s.events.items.len, s.events_before_run.items[1]);
     // The last message answered is the one that turned the runs on, or the change the runner posted
     // where it began before the stop was queued.
-    const last = r.answered.items[r.answered.items.len - 1].number;
+    const last = s.answered.items[s.answered.items.len - 1].number;
     try expect(last == turned_on or last == turned_on + 1);
     // The runner's run is turned off as the shell's is, whether its runner began or not.
     try expectEqual(1, w.told.load());
@@ -1284,7 +1290,7 @@ test "destroy tells the shell of no run that a message turned off or that ended 
     _ = try r.run(1);
     f.host.destroy();
     defer f.free();
-    try expectEqual(2, r.runs.items.len);
+    try expectEqual(2, r.seen().runs.items.len);
     try expectEqual(0, w.told.load());
 }
 
@@ -1629,7 +1635,7 @@ const err_view = @backingInt(g.View.Err);
 
 test "the C ABI: a session through the exported functions" {
     const gpa = std.testing.allocator;
-    var recorder: Recorder = .{ .gpa = gpa, .io = std.testing.io };
+    var recorder: Recorder = .init(gpa, std.testing.io);
     defer recorder.deinit();
     const core = C.create(null).?;
     defer C.destroy(core);
@@ -1758,7 +1764,7 @@ test "the C ABI: a session through the exported functions" {
 
 test "the C ABI: a shell reports the progress of its effect, which reaches the app core" {
     const gpa = std.testing.allocator;
-    var recorder: Recorder = .{ .gpa = gpa, .io = std.testing.io };
+    var recorder: Recorder = .init(gpa, std.testing.io);
     defer recorder.deinit();
     const core = C.create(null).?;
     defer C.destroy(core);
@@ -1847,7 +1853,7 @@ const Lines = struct {
 
 test "the C ABI: a session it records, read back and replayed on a fresh runtime, reaches the same state" {
     const gpa = std.testing.allocator;
-    var r: Recorder = .{ .gpa = gpa, .io = std.testing.io };
+    var r: Recorder = .init(gpa, std.testing.io);
     defer r.deinit();
     var lines: Lines = .{ .gpa = gpa, .io = std.testing.io };
     defer lines.deinit();
@@ -1925,7 +1931,7 @@ test "the C ABI: a session it records, read back and replayed on a fresh runtime
 }
 
 test "the C ABI: recording is turned on before the session starts, or not at all" {
-    var seen: Recorder = .{ .gpa = std.testing.allocator, .io = std.testing.io };
+    var seen: Recorder = .init(std.testing.allocator, std.testing.io);
     defer seen.deinit();
     var lines: Lines = .{ .gpa = std.testing.allocator, .io = std.testing.io };
     defer lines.deinit();

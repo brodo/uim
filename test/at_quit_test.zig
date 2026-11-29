@@ -27,8 +27,8 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const Io = std.Io;
 const uim = @import("uim");
+const recording = @import("recorder.zig");
 const must = uim.must;
 const assert = std.debug.assert;
 const expect = std.testing.expect;
@@ -477,29 +477,32 @@ test "a log of a session that decided, withdrew and quit replays with every chec
 
 test "a host tells no job to stop while the app decides, and every job once the quit waits" {
     const Events = struct {
-        mutex: Io.Mutex = .init,
-        changed: Io.Condition = .init,
-        /// Of each event: 'n' for one shown before the window opens, 'd' while the app decides,
-        /// 'w' while the quit waits, 's' for any other shown, 'f' for `finished`; and 't' where a
-        /// job was told to stop.
-        seen: [32]u8 = undefined,
-        count: usize = 0,
-        /// Where `next` looks on from.
-        cursor: usize = 0,
-        /// The ids of the calls of the work and of the save, once an event listed them.
-        work: u64 = 0,
-        save: u64 = 0,
+        seen: recording.Recorder(Seen) = .{ .io = io, .seen = .{} },
+
+        const Seen = struct {
+            /// Of each event: 'n' for one shown before the window opens, 'd' while the app
+            /// decides, 'w' while the quit waits, 's' for any other shown, 'f' for `finished`; and
+            /// 't' where a job was told to stop.
+            marks: recording.Marks = .{},
+            /// The ids of the calls of the work and of the save, once an event listed them.
+            work: u64 = 0,
+            save: u64 = 0,
+
+            fn upTo(s: *Seen, one: u8) ?[]const u8 {
+                return s.marks.upTo(&.{one});
+            }
+        };
 
         fn onEvent(ctx: ?*anyopaque, event: Host.Event, _: Host.Answers) void {
             const e: *@This() = @ptrCast(@alignCast(ctx.?));
             if (event == .shown) {
-                e.mutex.lockUncancelable(io);
+                const s = e.seen.lock();
                 for (event.shown.running) |r| switch (r.op) {
-                    .@"Op.Work" => e.work = r.id,
-                    .@"Op.Save" => e.save = r.id,
+                    .@"Op.Work" => s.work = r.id,
+                    .@"Op.Save" => s.save = r.id,
                     else => {},
                 };
-                e.mutex.unlock(io);
+                e.seen.unlock();
             }
             e.note(switch (event) {
                 .shown => |s| switch (s.quit) {
@@ -513,45 +516,30 @@ test "a host tells no job to stop while the app decides, and every job once the 
         }
 
         fn note(e: *@This(), one: u8) void {
-            e.mutex.lockUncancelable(io);
-            if (e.count < e.seen.len) {
-                e.seen[e.count] = one;
-                e.count += 1;
-            }
-            e.mutex.unlock(io);
-            e.changed.broadcast(io);
+            e.seen.lock().marks.add(&.{one});
+            e.seen.unlock();
         }
 
         /// The id of the call of `op`, the work or the save, as an event listed it.
         fn idOf(e: *@This(), op: M.Operation) u64 {
-            e.mutex.lockUncancelable(io);
-            defer e.mutex.unlock(io);
-            return if (op == .@"Op.Work") e.work else e.save;
+            const s = e.seen.lock();
+            defer e.seen.unlock();
+            return if (op == .@"Op.Work") s.work else s.save;
         }
 
         /// What was seen so far.
         fn all(e: *@This()) []const u8 {
-            e.mutex.lockUncancelable(io);
-            defer e.mutex.unlock(io);
-            return e.seen[0..e.count];
+            defer e.seen.unlock();
+            return e.seen.lock().marks.all();
         }
 
         /// Waits for the next of `one`, past what was seen before it, and returns what was seen
         /// up to it.
         fn next(e: *@This(), one: u8) ![]const u8 {
-            const deadline = timeout.toDeadline(io);
-            e.mutex.lockUncancelable(io);
-            defer e.mutex.unlock(io);
-            while (true) {
-                if (std.mem.indexOfScalarPos(u8, e.seen[0..e.count], e.cursor, one)) |at| {
-                    e.cursor = at + 1;
-                    return e.seen[0..e.cursor];
-                }
-                e.changed.waitTimeout(io, &e.mutex, deadline) catch |err| {
-                    std.debug.print("no event '{c}' after {s}\n", .{ one, e.seen[0..e.count] });
-                    return err;
-                };
-            }
+            return e.seen.wait(one, Seen.upTo) catch |err| {
+                std.debug.print("no event '{c}' after {s}\n", .{ one, e.all() });
+                return err;
+            };
         }
     };
     const Executor = struct {
@@ -599,7 +587,7 @@ test "a host tells no job to stop while the app decides, and every job once the 
     _ = host.send(doc, .quit, {}, null);
     _ = try events.next('d');
     // Settled, with both writes held: a job told to stop would have been told by now.
-    try host.waitUntil(.settled, timeout);
+    try host.waitUntil(.settled, recording.timeout);
     try std.testing.expectEqualStrings("nssd", events.all());
     // The save done, the quit waits, and then the work is told to stop and goes on to its end.
     x.letGo(events.idOf(.@"Op.Save"));
@@ -607,9 +595,6 @@ test "a host tells no job to stop while the app decides, and every job once the 
     x.letGo(events.idOf(.@"Op.Work"));
     try std.testing.expectEqualStrings("nssdwtf", try events.next('f'));
 }
-
-/// How long a test of a host waits for what its threads do before it fails.
-const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } };
 
 /// The world of the simulator: every effect ends at once, and the save asks.
 const Simulated = struct {

@@ -5,8 +5,8 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const Io = std.Io;
 const uim = @import("uim");
+const recording = @import("recorder.zig");
 const types = @import("typed_machine.zig");
 const g = types.M;
 const t = types;
@@ -178,15 +178,10 @@ const Core = struct {
 /// `<view>: <error>, <cause>` for one an error led to.
 const Recorder = struct {
     gpa: Allocator,
-    io: Io,
-    mutex: Io.Mutex = .init,
-    changed: Io.Condition = .init,
-    shown: std.ArrayList([]const u8) = .empty,
-    cursor: usize = 0,
+    shown: recording.Recorder(recording.Lines),
 
     fn deinit(r: *Recorder) void {
-        for (r.shown.items) |s| r.gpa.free(s);
-        r.shown.deinit(r.gpa);
+        r.shown.seen.deinit(r.gpa);
         r.* = undefined;
     }
 
@@ -210,21 +205,13 @@ const Recorder = struct {
             r.gpa.print("{t}: {t}, {s}", .{ top.view, e.name, e.cause })
         else
             r.gpa.print("{t}", .{top.view});
-        r.mutex.lockUncancelable(r.io);
-        r.shown.append(r.gpa, text catch @panic("out of memory")) catch @panic("out of memory");
-        r.mutex.unlock(r.io);
-        r.changed.broadcast(r.io);
+        r.shown.lock().add(r.gpa, text catch @panic("out of memory"));
+        r.shown.unlock();
     }
-
-    const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } };
 
     /// The next view shown that the core isn't busy in.
     fn next(r: *Recorder) ![]const u8 {
-        r.mutex.lockUncancelable(r.io);
-        defer r.mutex.unlock(r.io);
-        while (r.cursor == r.shown.items.len) try r.changed.waitTimeout(r.io, &r.mutex, timeout);
-        r.cursor += 1;
-        return r.shown.items[r.cursor - 1];
+        return r.shown.wait({}, recording.Lines.next);
     }
 };
 
@@ -247,7 +234,7 @@ const Fixture = struct {
         f.* = .{
             .arena = .init(gpa),
             .core = undefined,
-            .recorder = .{ .gpa = gpa, .io = io },
+            .recorder = .{ .gpa = gpa, .shown = .{ .io = io, .seen = .{} } },
             .rt = undefined,
             .host = undefined,
         };
