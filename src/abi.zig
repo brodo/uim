@@ -89,6 +89,8 @@ const Allocator = std.mem.Allocator;
 const ArenaAllocator = std.heap.ArenaAllocator;
 const Io = std.Io;
 const cabi = @import("cabi.zig");
+const m = @import("machine.zig");
+const count = m.count;
 const host_mod = @import("host.zig");
 const rt_mod = @import("runtime.zig");
 const message_log = @import("message_log.zig");
@@ -634,11 +636,11 @@ fn writeActions(a: Allocator, actions: anytype) Allocator.Error![]const u32 {
 fn idOfMessage(comptime M: type, message: rt_mod.Runtime(M).Message) ?u64 {
     return switch (message) {
         .start => null,
-        .send => |action| if (action) |x| idOf(x) else null,
-        .edit => |form| if (form) |x| idOf(x) else null,
-        .notify => |kind| if (kind) |x| idOf(x) else null,
+        .send => |action| if (action) |x| m.indexOf(x) else null,
+        .edit => |form| if (form) |x| m.indexOf(x) else null,
+        .notify => |kind| if (kind) |x| m.indexOf(x) else null,
         .progress, .resolve, .cancel => |request_id| request_id,
-        .start_task => |task| idOf(task),
+        .start_task => |task| m.indexOf(task),
         .post, .post_task, .end_run => |run_id| run_id,
     };
 }
@@ -888,11 +890,6 @@ pub fn Abi(comptime Project: type) type {
             return d.post(body);
         }
 
-        fn invalid(why: *[]const u8, reason: []const u8) cabi.ReadError {
-            why.* = reason;
-            return error.Invalid;
-        }
-
         /// `window` is the id of the window the action was sent in, 0 for an
         /// action of the app sent with no window; `revision` is that of the
         /// window in the `shown` event the user acted on, which an action of
@@ -914,7 +911,7 @@ pub fn Abi(comptime Project: type) type {
             action_id: u32,
             payload: Shaped,
         ) cabi.ReadError!H.Message.Body {
-            if (action_id >= count(M.Action)) return invalid(why, "the machine has no such action");
+            if (action_id >= count(M.Action)) return cabi.invalid("the machine has no such action", why);
             const action: M.Action = @fromBackingInt(@intCast(action_id));
             return .{ .send = .{
                 .window = if (window == 0) null else window,
@@ -931,7 +928,7 @@ pub fn Abi(comptime Project: type) type {
                 inline else => |known| {
                     const T = M.PayloadOf(known);
                     if (T == void) return .none;
-                    const p = ptr orelse return invalid(why, "the payload is NULL");
+                    const p = ptr orelse return cabi.invalid("the payload is NULL", why);
                     const from: *const cabi.Held(T) = @ptrCast(@alignCast(p));
                     return M.payloadOf(known, try cabi.read(T, a, from, why));
                 },
@@ -954,7 +951,7 @@ pub fn Abi(comptime Project: type) type {
             form_id: u32,
             fields: Shaped,
         ) cabi.ReadError!H.Message.Body {
-            if (form_id >= count(M.Form)) return invalid(why, "the machine has no such form");
+            if (form_id >= count(M.Form)) return cabi.invalid("the machine has no such form", why);
             const form: M.Form = @fromBackingInt(@intCast(form_id));
             return .{ .edit = .{
                 .window = window,
@@ -1012,7 +1009,7 @@ pub fn Abi(comptime Project: type) type {
             data: Shaped,
         ) cabi.ReadError!H.Message.Body {
             if (comptime !has_effects) unreachable;
-            if (effect_id >= count(M.Effect)) return invalid(why, "the machine has no such effect");
+            if (effect_id >= count(M.Effect)) return cabi.invalid("the machine has no such effect", why);
             const effect: M.Effect = @fromBackingInt(@intCast(effect_id));
             return .{ .progress = .{
                 .id = request_id,
@@ -1072,7 +1069,7 @@ pub fn Abi(comptime Project: type) type {
         }
 
         fn failureOf(a: Allocator, e: *const OpError, why: *[]const u8) cabi.ReadError!Rt.OpError {
-            if (e.error_id >= count(M.Error)) return invalid(why, "resolved with an unknown error id");
+            if (e.error_id >= count(M.Error)) return cabi.invalid("resolved with an unknown error id", why);
             const name: M.Error = @fromBackingInt(@intCast(e.error_id));
             const cause = if (e.cause) |cause| try cabi.readText(a, "the cause of the error", cause, why) else "";
             inline for (@typeInfo(M.Failure).@"union".field_names, 0..) |with_data, i| {
@@ -1099,7 +1096,7 @@ pub fn Abi(comptime Project: type) type {
 
         fn notifyBody(a: Allocator, why: *[]const u8, kind_id: u32, data: Shaped) cabi.ReadError!H.Message.Body {
             if (kind_id >= count(M.NotificationKind))
-                return invalid(why, "the machine declares no such notification");
+                return cabi.invalid("the machine declares no such notification", why);
             const kind: M.NotificationKind = @fromBackingInt(@intCast(kind_id));
             return .{ .notify = try cabi.readCase(M.Notification, a, kind, data, why) };
         }
@@ -1121,7 +1118,7 @@ pub fn Abi(comptime Project: type) type {
             data: Shaped,
         ) cabi.ReadError!H.Message.Body {
             if (kind_id >= count(M.NotificationKind))
-                return invalid(why, "the machine declares no such notification");
+                return cabi.invalid("the machine declares no such notification", why);
             const kind: M.NotificationKind = @fromBackingInt(@intCast(kind_id));
             return .{ .post = .{
                 .run = run_id,
@@ -1138,7 +1135,7 @@ pub fn Abi(comptime Project: type) type {
         }
 
         fn postTaskBody(_: Allocator, why: *[]const u8, run_id: u64, task_id: u32) cabi.ReadError!H.Message.Body {
-            if (task_id >= count(M.Task)) return invalid(why, "the machine has no such task");
+            if (task_id >= count(M.Task)) return cabi.invalid("the machine has no such task", why);
             return .{ .post_task = .{ .run = run_id, .task = @fromBackingInt(@intCast(task_id)), .by_shell = true } };
         }
 
@@ -1345,15 +1342,4 @@ pub fn exportAll(comptime Project: type, comptime prefix: []const u8) void {
     inline for (function_names) |name| {
         @export(&@field(F, name), .{ .name = prefix ++ "_" ++ name });
     }
-}
-
-/// How many values an enum of a compiled machine has: its ids are below it.
-fn count(comptime E: type) comptime_int {
-    return @typeInfo(E).@"enum".field_names.len;
-}
-
-/// The id of a value of an enum of a compiled machine.
-fn idOf(tag: anytype) u64 {
-    if (comptime @typeInfo(@TypeOf(tag)).@"enum".field_names.len == 0) unreachable;
-    return @backingInt(tag);
 }

@@ -82,6 +82,8 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ArenaAllocator = std.heap.ArenaAllocator;
 const m = @import("machine.zig");
+const indexOf = m.indexOf;
+const toEnum = m.toEnum;
 const typed = @import("typed.zig");
 const check = @import("check.zig");
 const must = @import("must.zig").must;
@@ -5355,20 +5357,6 @@ pub fn Runtime(comptime M: type) type {
             return tables.sources[indexOf(source)].runs;
         }
     };
-}
-
-/// The index of a value of an enum of a compiled machine in the machine's tables.
-fn indexOf(tag: anytype) m.Index {
-    // An enum without values has no table entries to name.
-    if (comptime @typeInfo(@TypeOf(tag)).@"enum".field_names.len == 0) unreachable;
-    return @backingInt(tag);
-}
-
-/// The value of the enum `E` with the index `i` of a machine's table.
-fn toEnum(comptime E: type, i: usize) E {
-    // An enum without values has no table entries to name.
-    if (comptime @typeInfo(E).@"enum".field_names.len == 0) unreachable;
-    return @fromBackingInt(@intCast(i));
 }
 
 /// Whether the tagged union `U` has no case, and so no value.

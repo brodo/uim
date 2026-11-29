@@ -48,6 +48,7 @@ const Io = std.Io;
 const typed = @import("typed.zig");
 const rt_mod = @import("runtime.zig");
 const def = @import("def.zig");
+const m = @import("machine.zig");
 const check = @import("check.zig");
 const must = @import("must.zig").must;
 const assert = std.debug.assert;
@@ -187,8 +188,8 @@ pub fn Host(comptime M: type) type {
         const has_operations = M.machine.operations.len != 0;
         /// A machine without effects has no value of `M.Effect`, and so no job.
         const has_effects = effect_count != 0;
-        const effect_count = @typeInfo(M.Effect).@"enum".field_names.len;
-        const source_count = @typeInfo(M.Source).@"enum".field_names.len;
+        const effect_count = m.count(M.Effect);
+        const source_count = m.count(M.Source);
 
         gpa: Allocator,
         io: Io,

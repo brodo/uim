@@ -16,6 +16,25 @@
 
 pub const Index = u16;
 
+/// The index in the tables of `tag`, a value of an enum of a compiled machine.
+pub fn indexOf(tag: anytype) Index {
+    // An enum without values has no table entries to name.
+    if (comptime @typeInfo(@TypeOf(tag)).@"enum".field_names.len == 0) unreachable;
+    return @backingInt(tag);
+}
+
+/// The value of the enum `E` of a compiled machine with the index `i` of its table.
+pub fn toEnum(comptime E: type, i: usize) E {
+    // An enum without values has no table entries to name.
+    if (comptime @typeInfo(E).@"enum".field_names.len == 0) unreachable;
+    return @fromBackingInt(@intCast(i));
+}
+
+/// How many values the enum `E` of a compiled machine has: its indices are below it.
+pub fn count(comptime E: type) comptime_int {
+    return @typeInfo(E).@"enum".field_names.len;
+}
+
 pub const Tables = struct {
     /// Where the machine starts, in no window: `.open` of the kind `main`
     /// for a machine that names no windows.

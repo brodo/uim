@@ -365,7 +365,8 @@ fn short(comptime T: type) []const u8 {
     }
 }
 
-fn invalid(comptime reason: []const u8, why: *[]const u8) ReadError {
+/// `error.Invalid`, with `reason` in `why`.
+pub fn invalid(comptime reason: []const u8, why: *[]const u8) ReadError {
     why.* = reason;
     return error.Invalid;
 }

@@ -699,7 +699,7 @@ pub fn Simulation(comptime M: type) type {
             return tables.tasks[@backingInt(task)].while_running == .once_more;
         }
 
-        const form_count = @typeInfo(M.Form).@"enum".field_names.len;
+        const form_count = m.count(M.Form);
         const source_count = tables.sources.len;
 
         /// The place of a source and the error a run of it ended with, or none, in a record of
@@ -708,9 +708,9 @@ pub fn Simulation(comptime M: type) type {
             const e: usize = if (err) |name| @backingInt(name) else error_count;
             return @as(usize, @backingInt(source)) * (error_count + 1) + e;
         }
-        const effect_count = @typeInfo(M.Effect).@"enum".field_names.len;
-        const error_count = @typeInfo(M.Error).@"enum".field_names.len;
-        const notification_count = @typeInfo(M.NotificationKind).@"enum".field_names.len;
+        const effect_count = m.count(M.Effect);
+        const error_count = m.count(M.Error);
+        const notification_count = m.count(M.NotificationKind);
 
         /// The errors `routes` routes, each once, in their order: an index of
         /// `M.Error`, or null for any error. A route of an error named before
