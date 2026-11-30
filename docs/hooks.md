@@ -194,7 +194,8 @@ pub fn slice(
 ) ?[]const M.ItemOf(list)
 ```
 
-- Optional; without it every range is empty.
+- Optional; without it every range is null, as for a list the app core has no items for (`NULL`
+  over the C ABI).
 - A range of a long list of the view, which the view names in `lists`: what a shell reads past
   the first part its view model carries (ui-machine-format.md, section 3.4). Null where the app
   core has none.
@@ -298,7 +299,8 @@ pub fn prepare(c: *const Core, arena: Allocator, comptime op: M.Operation, call:
   step, such as a form that is not valid any more.
 - Called when the call is made, before its first step; a blocking or detached call reached while
   the slot is taken fails with `Busy` before it is prepared.
-- It changes nothing: what a call changes when it starts, its first step changes.
+- It changes nothing: what a call changes when it starts, its first step changes, which for a call
+  that waits for one of its subject is when its turn comes.
 - `arena` is the call's and lives until it ends. The runtime keeps the request as it is returned,
   without a copy: what it points at lives, and is unchanged, until the call ends. So the request
   is made in `arena` whole, or points only at what does not change: one that points into the
@@ -487,4 +489,6 @@ hook.
 call in flight as data: its id, operation, mode, window, task, `cancellable`, `cancelling`,
 subject, the effect it waits for, its latest progress and the view it asks with. Its words are
 not in it; `running[i].call(op)` reads what a call of `op` was made with, null for one of another
-operation, valid during the hook.
+operation, valid during the hook. A call that waits for one of its subject has all of it but a
+step, so a view model can say what such a call is about to change. The app core keeps no table
+of the calls of its own.
