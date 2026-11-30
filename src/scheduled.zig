@@ -105,6 +105,8 @@ pub const Scheduled = struct {
         /// The time a wait or a sleep ends by itself.
         wake_at: ?i96 = null,
         cancel_requested: bool = false,
+        /// It took a cancel in an await, and passed it on to the task or the group it awaits.
+        cancel_passed: bool = false,
         protection: Io.CancelProtection = .unblocked,
         /// Null for the task of the thread, and once the task ended and its stack is kept in
         /// `spare`.
@@ -120,8 +122,10 @@ pub const Scheduled = struct {
         ready,
         futex: struct { ptr: *const u32, cancelable: bool },
         sleeping,
-        awaiting: *Task,
-        group: *Io.Group,
+        /// A cancel of a task that waits where `cancelable` reaches what it waits for: the task
+        /// awaited, or each task of the group. One that cancels them itself waits where it is not.
+        awaiting: struct { task: *Task, cancelable: bool },
+        group: struct { group: *Io.Group, cancelable: bool },
         /// The task of the thread lets the others run until all of them ended (`drain`).
         draining,
         done,
@@ -217,7 +221,7 @@ pub const Scheduled = struct {
                     .ready => try writer.writeAll(" can go on"),
                     .futex => try writer.print(" at futex {d}", .{s.futexNumber(i)}),
                     .sleeping => try writer.writeAll(" sleeps"),
-                    .awaiting => |other| try writer.print(" for task {d}", .{other.id}),
+                    .awaiting => |a| try writer.print(" for task {d}", .{a.task.id}),
                     .group => try writer.writeAll(" for the tasks of its group"),
                     .draining => try writer.writeAll(" for every other task"),
                     .done => unreachable,
@@ -430,8 +434,8 @@ pub const Scheduled = struct {
     fn canGoOn(s: *const Scheduled, task: *const Task) bool {
         return switch (task.state) {
             .ready => true,
-            .awaiting => |other| other.state == .done,
-            .group => |g| g.state == 0,
+            .awaiting => |a| a.task.state == .done,
+            .group => |g| g.group.state == 0,
             .draining => for (s.tasks.items) |other| {
                 if (other.state != .done) break false;
             } else true,
@@ -487,19 +491,71 @@ pub const Scheduled = struct {
         return true;
     }
 
+    /// Asks `task` to stop. Where it waits at a point that takes a cancel, it takes it: a wait at
+    /// a futex or a sleep ends, and an await passes it on to what it awaits, once, as
+    /// `Io.Future.await` and `Io.Group.await` have it (`waitFor`, `waitForGroup`).
     fn requestCancel(task: *Task) void {
         if (task.state == .done) return;
         task.cancel_requested = true;
-        if (task.protection != .unblocked) return;
-        const wakes = switch (task.state) {
-            .futex => |f| f.cancelable,
-            .sleeping => true,
-            else => false,
-        };
-        if (wakes) {
-            task.state = .ready;
-            task.wake_at = null;
+        if (task.protection != .unblocked or task.cancel_passed) return;
+        switch (task.state) {
+            .futex => |f| if (f.cancelable) wake(task),
+            .sleeping => wake(task),
+            // A task that ended takes no cancel: it stays with the one that awaits it.
+            .awaiting => |a| if (a.cancelable and a.task.state != .done) {
+                task.cancel_passed = true;
+                requestCancel(a.task);
+            },
+            .group => |g| if (g.cancelable) {
+                task.cancel_passed = true;
+                task.scheduled.cancelGroup(g.group);
+            },
+            .ready, .draining, .done => {},
         }
+    }
+
+    fn wake(task: *Task) void {
+        task.state = .ready;
+        task.wake_at = null;
+    }
+
+    fn cancelGroup(s: *Scheduled, group: *Io.Group) void {
+        for (s.tasks.items) |task| switch (task.kind) {
+            .member => |m| if (m.group == group) requestCancel(task),
+            else => {},
+        };
+    }
+
+    /// The current task waits for `task` to end. Where `cancelable`, a cancel it took in the
+    /// wait went on to `task`, and stays its own after where `task` ended without taking it.
+    fn waitFor(s: *Scheduled, task: *Task, cancelable: bool) void {
+        if (task.state == .done) return;
+        const current = s.current;
+        current.state = .{ .awaiting = .{ .task = task, .cancelable = cancelable } };
+        // One asked to stop before the await takes it as the wait begins.
+        if (cancelable and current.cancel_requested) requestCancel(current);
+        s.yield();
+        if (!current.cancel_passed) return;
+        current.cancel_passed = false;
+        current.cancel_requested = task.cancel_requested;
+    }
+
+    /// The current task waits for the tasks of `group` to end. Where `cancelable`, a cancel it
+    /// took in the wait went on to each of them, and the wait ends with `error.Canceled`.
+    fn waitForGroup(s: *Scheduled, group: *Io.Group, cancelable: bool) Io.Cancelable!void {
+        if (group.state != 0) {
+            const current = s.current;
+            current.state = .{ .group = .{ .group = group, .cancelable = cancelable } };
+            if (cancelable and current.cancel_requested) requestCancel(current);
+            s.yield();
+            if (current.cancel_passed) {
+                current.cancel_passed = false;
+                current.cancel_requested = false;
+                group.token.store(null, .release);
+                return error.Canceled;
+            }
+        }
+        group.token.store(null, .release);
     }
 
     fn deadline(s: *const Scheduled, timeout: Io.Timeout) ?i96 {
@@ -549,17 +605,22 @@ pub const Scheduled = struct {
     fn await(userdata: ?*anyopaque, any_future: *Io.AnyFuture, result: []u8, _: Alignment) void {
         const s = of(userdata);
         const task: *Task = @ptrCast(@alignCast(any_future));
-        if (task.state != .done) {
-            s.current.state = .{ .awaiting = task };
-            s.yield();
-        }
-        @memcpy(result, task.closure[task.kind.future.result_at..][0..result.len]);
-        s.letGo(task);
+        s.waitFor(task, true);
+        s.handBack(task, result);
     }
 
-    fn cancel(userdata: ?*anyopaque, any_future: *Io.AnyFuture, result: []u8, alignment: Alignment) void {
-        requestCancel(@ptrCast(@alignCast(any_future)));
-        await(userdata, any_future, result, alignment);
+    fn cancel(userdata: ?*anyopaque, any_future: *Io.AnyFuture, result: []u8, _: Alignment) void {
+        const s = of(userdata);
+        const task: *Task = @ptrCast(@alignCast(any_future));
+        requestCancel(task);
+        s.waitFor(task, false);
+        s.handBack(task, result);
+    }
+
+    /// Copies the result of `task`, which ended, and frees it.
+    fn handBack(s: *Scheduled, task: *Task, result: []u8) void {
+        @memcpy(result, task.closure[task.kind.future.result_at..][0..result.len]);
+        s.letGo(task);
     }
 
     fn groupAsync(
@@ -589,21 +650,13 @@ pub const Scheduled = struct {
     }
 
     fn groupAwait(userdata: ?*anyopaque, group: *Io.Group, _: *anyopaque) Io.Cancelable!void {
-        const s = of(userdata);
-        if (group.state != 0) {
-            s.current.state = .{ .group = group };
-            s.yield();
-        }
-        group.token.store(null, .release);
+        return of(userdata).waitForGroup(group, true);
     }
 
-    fn groupCancel(userdata: ?*anyopaque, group: *Io.Group, token: *anyopaque) void {
+    fn groupCancel(userdata: ?*anyopaque, group: *Io.Group, _: *anyopaque) void {
         const s = of(userdata);
-        for (s.tasks.items) |task| switch (task.kind) {
-            .member => |m| if (m.group == group) requestCancel(task),
-            else => {},
-        };
-        groupAwait(userdata, group, token) catch unreachable;
+        s.cancelGroup(group);
+        s.waitForGroup(group, false) catch unreachable;
     }
 
     fn recancel(userdata: ?*anyopaque) void {

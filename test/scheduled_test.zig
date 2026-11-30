@@ -9,7 +9,8 @@
 //! - tasks that wait for each other end as "every task waits", which says who waits for what,
 //!   and are freed where they wait;
 //! - the time is the scheduler's: hours of sleep take no time;
-//! - a task that is cancelled leaves its wait, and a group waits for its tasks.
+//! - a task that is cancelled leaves its wait, and a group waits for its tasks;
+//! - a cancel of a task that awaits a task or a group reaches what it awaits, as on threads.
 //!
 //! Sessions of the simulator through a host on it are in hosted_test.zig, and what a run of an
 //! interval posts on it in time_test.zig.
@@ -289,6 +290,61 @@ test "a group waits for its tasks, and its cancel ends their waits" {
         try expectEqual(20, count);
         try expectEqual(10, s.started);
         try expectEqual(0, s.tasks.items.len);
+    }
+}
+
+fn awaitsGroup(io: Io, count: *usize, never: *Io.Event) bool {
+    var group: Io.Group = .init;
+    for (0..3) |_| group.concurrent(io, counts, .{ io, count, never }) catch return false;
+    group.await(io) catch return true;
+    return false;
+}
+
+test "a cancel of a task that awaits a group reaches its tasks, and the await ends Canceled" {
+    if (!Scheduled.supported) return error.SkipZigTest;
+    for (0..8) |seed| {
+        const s = try Scheduled.create(gpa, seed, .{});
+        defer s.destroy();
+        const io = s.io();
+        var count: usize = 0;
+        var never: Io.Event = .unset;
+        var task = try io.concurrent(awaitsGroup, .{ io, &count, &never });
+        try expect(task.cancel(io));
+        try expectEqual(6, count);
+        try expectEqual(0, s.tasks.items.len);
+    }
+}
+
+/// Awaits a task of its own, and says what it returned and whether a cancel was left for it after.
+/// The task it awaits takes a cancel where `takes`, and ends without a point to take one otherwise.
+fn awaitsFuture(io: Io, takes: bool, never: *Io.Event) [2]bool {
+    var future = (if (takes) io.concurrent(waitsLong, .{ io, never }) else io.concurrent(takesNoCancel, .{io})) catch
+        unreachable;
+    const cancelled = future.await(io);
+    const left = if (io.checkCancel()) false else |_| true;
+    return .{ cancelled, left };
+}
+
+fn takesNoCancel(io: Io) bool {
+    const was = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(was);
+    io.sleep(.fromMilliseconds(1), .awake) catch return false;
+    return true;
+}
+
+test "a cancel of a task that awaits another reaches it, and stays with the first where it is not taken" {
+    if (!Scheduled.supported) return error.SkipZigTest;
+    for (0..8) |seed| {
+        const s = try Scheduled.create(gpa, seed, .{});
+        defer s.destroy();
+        const io = s.io();
+        var never: Io.Event = .unset;
+        // The task it awaits takes the cancel: it is not left for the first.
+        var taken = try io.concurrent(awaitsFuture, .{ io, true, &never });
+        try expectEqual([2]bool{ true, false }, taken.cancel(io));
+        // The task it awaits ends without taking it: the first still has it after its await.
+        var left = try io.concurrent(awaitsFuture, .{ io, false, &never });
+        try expectEqual([2]bool{ true, true }, left.cancel(io));
     }
 }
 
