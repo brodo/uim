@@ -978,6 +978,21 @@ test "an unrouted error and a loop fail the machine" {
     try expectEqual(.loop, (try Loop.failed(s2.hsend(.loop, {}))).reason);
 }
 
+test "once the machine failed, every later message returns the same event, a start and a refused one too" {
+    const Unrouted = Session(rt_unrouted);
+    const s = try Unrouted.create();
+    defer s.destroy();
+    _ = s.hstart();
+    try s.world.fail.put(s.world.a, .@"Op.X", .{ .op_error = .{ .name = .Unrouted } });
+    const first = try Unrouted.failed(s.hsend(.a, {}));
+    const unreadable: Unrouted.R.Rejected = .{ .message = .{ .send = null }, .reason = .unreadable };
+    for ([_]Unrouted.R.One.Event{ s.rt.start(), s.rt.refuse(unreadable), s.rt.refresh() }) |ev| {
+        const again = try Unrouted.failed(ev);
+        try expectEqual(first.reason, again.reason);
+        try expectEqualStrings(first.cause, again.cause);
+    }
+}
+
 test "an error route that leads back to the failing operation fails the machine" {
     const ErrorLoop = Session(rt_error_loop);
     const s = try ErrorLoop.create();

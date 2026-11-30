@@ -2,15 +2,17 @@
 //! against a project's `App`, on the Zig types of that machine
 //! (ui-machine-format.md, section 10). It is pure: it never does IO, and is
 //! driven with `start`, `send` (or `sendAny`), `edit`, `resolve`, `progress`,
-//! `cancel`, `notify`, `refresh`, `startTask`, and `post`, `postTask` and
-//! `endRun` of a run of a source. Each returns the event a shell sees,
+//! `cancel`, `notify`, `refresh`, `startTask`, `post`, `postTask` and
+//! `endRun` of a run of a source, and `refuse` of a message its driver could
+//! not read. Each returns the event a shell sees,
 //! `rejected` for a message it refuses; the effects it asked for come out of
 //! `takeStarted`, and the runs of the sources it turned on and off out of
 //! `takeSources`, which the driver calls after every message. A driver that
 //! counts where the machine goes, as the simulator does, sets `probe`, which
-//! is told each case of a route and each error route taken, each call that
-//! ended without an error, each run turned on and off, and each start of a
-//! task taken while it ran and each call of one run once more. A driver that
+//! is told each way the machine goes that no event shows (`Way`): each case
+//! of a route and each error route taken, each call made, ended and let go
+//! of, each run turned on and off, each window opened and closed, each
+//! question asked, and more. A driver that
 //! records a session sets `recorder`, which is told each message the runtime
 //! receives, with its data, and what it led to (`message_log.zig` writes them
 //! and replays them).
@@ -152,7 +154,7 @@ pub const RejectedReason = enum(u32) {
     /// not the sender's to resolve.
     not_available = 5,
     /// The payload is not the case of the action, or the progress data not
-    /// that of the request's operation.
+    /// that of the effect its call waits for.
     wrong_payload = 6,
     /// No open view has the form of the edit.
     no_form = 7,
@@ -1966,9 +1968,8 @@ pub fn Runtime(comptime M: type) type {
         /// The error whose route the current message follows, which a view it shows before it
         /// reaches an operation holds; null where none is followed, and past an operation.
         routed: ?M.ViewError = null,
-        /// Told each case of a route and each error route the machine
-        /// takes, each call that ends without an error, and each run of a
-        /// source turned on and off. A host and the C ABI set none.
+        /// Told each way the machine goes that no event shows (`Way`). A host
+        /// and the C ABI set none.
         probe: ?Probe = null,
         /// Told each message the runtime receives, with its data, and what
         /// it led to. A host sets none; a driver that records a session
@@ -2222,9 +2223,11 @@ pub fn Runtime(comptime M: type) type {
 
         // ---- public API ----
 
-        /// Begins the session at the machine's `start`.
+        /// Begins the session at the machine's `start`. Once the machine failed, it returns the
+        /// event `failed`, as every message does then.
         pub fn start(rt: *Self) Event {
             rt.heard(.start);
+            if (rt.status == .failed) return rt.after(.{ .failed = rt.failed });
             if (rt.status != .new) return rt.after(reject(.start, .already_started, "the session has already started"));
             // Before the start nothing opened, no call was made and no run turned on.
             assert(rt.opened.items.len == 0 and rt.next_window == main_window);
@@ -3012,14 +3015,16 @@ pub fn Runtime(comptime M: type) type {
         }
 
         /// A message a driver could not read, as from the C ABI, sent to the
-        /// window `window`, null for none: it is rejected as `rejected` says.
-        /// An edit of a form the machine has is counted in the `edits` of the
-        /// form of the window it was sent to, as one the runtime refuses is,
+        /// window `window`, null for none: it is rejected as `rejected` says,
+        /// and once the machine failed it returns the event `failed`, as every
+        /// message does then. An edit of a form the machine has is counted in
+        /// the `edits` of the form of the window it was sent to, as one the runtime refuses is,
         /// while the session runs; one to a window that is not open counts
         /// nowhere, as a readable one does. An edit with no window, as a log
         /// written without the window holds, counts in the window in front.
         pub fn refuse(rt: *Self, window: ?u64, rejected: Rejected) Event {
             rt.heard(.{ .refuse = .of(window, rejected) });
+            if (rt.status == .failed) return rt.after(.{ .failed = rt.failed });
             if (rt.status == .running or rt.status == .deciding) switch (rejected.message) {
                 .edit => |of| if (of) |form| {
                     const w = if (window) |id| rt.openWindow(id) else rt.inFront();
