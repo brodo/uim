@@ -4834,9 +4834,46 @@ pub fn Runtime(comptime M: type) type {
             return rt.broken(print(a, "more than {d} views in a row whose `requires` does not hold", .{max_steps}));
         }
 
+        /// The first dialog the model opens (`opens`) of the kind of `w` whose condition holds
+        /// there opens over whatever `w` shows, as a dialog opens, with the window's params:
+        /// where a view is open, no close waits, the slot holds no blocking call, no question
+        /// is on top and no view the model opens is open. Did one open?
+        fn openWhatTheModelSays(rt: *Self, w: *Window) Broken!bool {
+            if (comptime M.machine.opened.len == 0) return false;
+            const on_top = w.top() orelse return false;
+            if (w.closing or w.slot.waiting() != null or asksWith(on_top.view)) return false;
+            for (w.stack.views()) |fb| if (m.openedOf(&M.machine, @backingInt(fb.frame.view)) != null) return false;
+            // A view the model opens holds no error routed before it.
+            const routed = rt.routed;
+            defer rt.routed = routed;
+            rt.routed = null;
+            const kind = indexOf(w.kind());
+            for (M.machine.opened) |o| {
+                if (std.mem.indexOfScalar(m.Index, o.kinds, kind) == null) continue;
+                const view = toEnum(M.View, o.view);
+                if (!M.conditions.opens(view, rt.stateCx(w))) continue;
+                try rt.show(w, view, windowContext(w));
+                return true;
+            }
+            return false;
+        }
+
+        /// Is `view` one an operation asks with?
+        fn asksWith(view: M.View) bool {
+            for (M.machine.operations) |op| {
+                if (std.mem.indexOfScalar(m.Index, op.asks, @backingInt(view)) != null) return true;
+            }
+            return false;
+        }
+
         fn makeShown(rt: *Self) Broken!*const Shown {
-            // While the app decides to quit, and while quitting, the views stay as they are.
-            if (!rt.quits()) for (rt.opened.items) |w| try rt.leaveViewsThatLostTheirGround(w);
+            // While the app decides to quit, and while quitting, the views stay as they are. A
+            // dialog the model opens opens once the views that lost their ground are left, and
+            // its condition is checked as any `requires` once it is open.
+            if (!rt.quits()) for (rt.opened.items) |w| {
+                try rt.leaveViewsThatLostTheirGround(w);
+                if (try rt.openWhatTheModelSays(w)) try rt.leaveViewsThatLostTheirGround(w);
+            };
             _ = rt.shown_arena.reset(.retain_capacity);
             const a = rt.shown_arena.allocator();
             const in_flight = rt.running(a);

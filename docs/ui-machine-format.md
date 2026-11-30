@@ -354,6 +354,8 @@ operation; a `.cancelOf` goes on as its target does.
   (section 3.4). Without it the view has none
 - `requires`: `.{ .holds = .condition, .otherwise = target }`: the view is shown only while
   the condition holds (section 3.3)
+- `opens`: `.{ .when = .condition, .in = &.{.Kind} }`: a dialog the model opens where the
+  condition holds, in the windows of the kinds `in` names (below)
 
 The runtime keeps a **stack** of open views, each with its **params**. The bottom of the stack is
 always a main view. Showing a view changes the stack according to its kind:
@@ -372,6 +374,30 @@ call asks. It has an action whose `do` is `.answer` and one whose `do` is `.canc
 actions stay, quit or close the window; it has no `requires` and takes no global actions but
 the ones that quit and close. So it is left only by an answer, a cancel, the end of its call or
 with its window.
+
+**A view the model opens** (`opens`) is a dialog that a fact of the model opens, such as a
+document changed on disk by another app, which a notification, a source, a task or the result of
+work beside the views makes true:
+
+```zig
+.{ .name = .ChangedOnDisk, .kind = .dialog, .opens = .{ .when = .changedOnDisk, .in = &.{.Document} }, … },
+```
+
+- **When it opens.** After every message, where a `requires` is checked (section 3.3), in each
+  open window of a kind `in` names, `in` left out in a machine that names no windows: where a
+  view is open, no close waits (section 3.5), no blocking call of the window runs, no question
+  of a call is on top (section 5) and no view the model opens is open, the first such view, in
+  the order of the machine's views, whose condition holds there opens over whatever is shown, as
+  a dialog opens: a menu, a popover or a foldout on top closes, and a dialog on top stays under
+  it, with its form. It holds its window's params and nothing else. Where something keeps it
+  out, it opens once that ends, if the condition still holds; while the app decides to quit, or
+  quits, nothing opens (section 10).
+- **Its condition** reads the live state, the window's state and the view on top, and no param,
+  params, projection or error. Read with the view open, its view is on top.
+- **When it closes.** It `requires` its condition, with `.back`: on top while the condition no
+  longer holds, it closes by itself, so its actions change the model, through an operation,
+  open a view over it, stay, quit or close the window. No action of it goes `.back`, `.home` or
+  `.replace`s, and no target opens it (section 9): it has no `requires` of its own.
 
 **A stack has a bound the machine declares**:
 `max_depth`, the most views the stack of one window holds, its main view counted, 8 where the
@@ -543,7 +569,8 @@ A view can name what it rests on. When that is gone, the machine leaves the view
   stale (section 10).
 
 Use it for views that an outside change can pull the ground from, such as a trash emptied on
-another device.
+another device. A view the model opens (section 3) `requires` the condition it opens on, with
+`.back`; once the top view is checked, such a view may open, and is checked in turn.
 
 ### 3.4 View models and lists
 
@@ -1248,9 +1275,9 @@ The variables:
 | `.state(.@"a.b")` | the value of the live state at the path through its structs, of the field's type | everywhere |
 | `.live` | the live state, whole: `State` or `*const State` | everywhere |
 | `.view` | the top view: `View`; `?View` in a route, where no view may be open yet | everywhere |
-| `.param(.name)` | a param of the top view, of its type `T` or `?T`, or of what the action is given (below); in a route, the field of the context, `?T` | not in a task or a source |
-| `.projection(.name)` | the app core's answer to a projection for its param, as `.param` reads it: `A`, or `?A` where the param may be null (section 6.1) | not in a task or a source |
-| `.params` | the params of the top view, whole: the view's params type in its own action and its `requires`, `void` for a view without one; `ViewParams` in a global action | not in a route, a task or a source |
+| `.param(.name)` | a param of the top view, of its type `T` or `?T`, or of what the action is given (below); in a route, the field of the context, `?T` | not in a task, a source or an `opens` |
+| `.projection(.name)` | the app core's answer to a projection for its param, as `.param` reads it: `A`, or `?A` where the param may be null (section 6.1) | not in a task, a source or an `opens` |
+| `.params` | the params of the top view, whole: the view's params type in its own action and its `requires`, `void` for a view without one; `ViewParams` in a global action | not in a route, a task, a source or an `opens` |
 | `.context` | the action's context: `Context` | a route |
 | `.payload` | the action's payload: `Payload` | a route |
 | `.@"error"` | in a route, the error that led there; in a view's own action and its `requires`, the error the view holds (section 5): `?ErrorInfo` | a route, a view's own action and its `requires` |
@@ -1360,8 +1387,8 @@ pub fn canSync(signed: bool, status: SyncStatus) uim.Holds(SyncWithheld) {
   words of the app core's `whyNot` hook. Where it can't hold, as where it reads a param the view
   doesn't hold, or a param it takes as a `T` is null, it gives no reason, and the action is not
   withheld but absent.
-- **The rest of the machine reads it as one that holds or not:** a `requires`, a case of a
-  route, a task and a source take `.no` as false.
+- **The rest of the machine reads it as one that holds or not:** a `requires`, an `opens`, a
+  case of a route, a task and a source take `.no` as false.
 - **Its reasons in a view are known at compile time**, where the view is: it is tried there as
   above, and the reasons the values give, where one of them holds, are its reasons in the view
   (`M.conditions.reasonsIn`). One that is not tried, as one that reads a string or the live
@@ -1794,6 +1821,20 @@ such as `views.Home.actions.open: reaches Item without its required params: id`:
   (`operations.Op.Sync: a .cancelOf is the do of an action alone, and holds no other`), or goes
   on at `.answer` or `.cancel`. In a view an operation asks with, it is refused as any target
   that does more than stay, quit or close.
+- A view the model opens (section 3) is not a dialog (`views.ChangedOnDisk: a view the model
+  opens is a dialog`), has a `requires` (`a view the model opens has no requires: its condition
+  is that`), or is one an operation asks with (`a view an operation asks with is opened by its
+  call alone`). Its condition reads a param, the params, a projection or the error
+  (`views.ChangedOnDisk.opens: the condition "changed" reads the param id, which a dialog the
+  model opens, over any view, doesn't have`); a param it holds that isn't `?T` is none of the
+  params of every kind it opens in (`views.ChangedOnDisk.opens: reaches ChangedOnDisk without
+  its required params: id`). `in` is left out where the machine names windows (`the machine
+  names windows: \`in\` names the kinds it opens in`), named where it names none, or names a
+  kind twice; a kind the machine doesn't have doesn't compile. A target opens it
+  (`views.Home.actions.reload: it opens ChangedOnDisk, which the model opens: only its condition
+  opens it`), or an action it takes goes `.back`, `.home` or `.replace`s, after a `.cancelOf`
+  too (`views.ChangedOnDisk.actions.later: a view the model opens is left when its condition
+  stops holding`).
 - A turn is named twice in `turns`, or an effect takes a turn `turns` doesn't name, such as
   `effects.Save.turn: the machine names no turn Library in \`turns\``.
 - `then` is used on an action whose `do` isn't an operation or a `.replace` of one.
@@ -1934,6 +1975,9 @@ every way what the tables don't say:
   is on top, its actions are taken as beside a detached call, a blocking one's too, and the call
   doesn't end; an answer or a cancel closes the view, the call holding the slot still. So a view
   asked with counts over every stack its operation's call can be in flight under.
+- **The views the model opens.** Each opens over every stack of its kinds between two messages
+  that holds none of them, where the slot holds no blocking call that asks nothing and no
+  question is on top; its actions are taken from there, and its `requires`, `.back`, closes it.
 - **Windows.** The target of each `.openAt` of the kind, wherever it stands in the machine, is
   followed from every stack whose slot is free. A `.reopen` and a `.reopenWith` begin at the
   `start` of the kind they name, or leave the window as it is, where another window has the
@@ -2141,7 +2185,8 @@ route, its window showing its views again as at `.stay`, and a question one asks
 once the quit is withdrawn. Where the call ends `Cancelled`, its question cancelled or its `step`
 ending it so, the quit is withdrawn: the runtime takes actions again, a window a call left with
 no view meanwhile begins again at its kind's `start`, the windows are shown as the model says,
-a view whose `requires` no longer holds left (section 3.3), the runs of the sources are on again
+a view whose `requires` no longer holds left (section 3.3), a view the model opens opened where
+its condition holds (section 3), the runs of the sources are on again
 where they hold, and `withdrawn` grows by one. Where it ends any other way, `done` or an error,
 which no error route takes, the quit waits for the calls that run. A call of it made in no window
 asks nothing: a question there fails it with `Internal`.

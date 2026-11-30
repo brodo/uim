@@ -1252,8 +1252,8 @@ pub fn Compiled(comptime d: def.Machine) type {
 
         /// The machine's conditions, by where they stand, and what they read.
         ///
-        /// `when`, `requires`, `routeCase`, `taskWhen` and `sourceWhen` say whether the
-        /// condition of a place holds, and `verdict` what the `when` of an
+        /// `when`, `requires`, `opens`, `routeCase`, `taskWhen` and `sourceWhen` say whether
+        /// the condition of a place holds, and `verdict` what the `when` of an
         /// action gives, with its reason, from `cx`, which has the fields the
         /// place may read: `state` (a `*const State`) and `view` (a `?View`)
         /// always; `params` (`ViewParams`) in a `when` and a `requires`;
@@ -1371,6 +1371,12 @@ pub fn Compiled(comptime d: def.Machine) type {
                 switch (view) {
                     inline else => |at| {
                         const dv = comptime d.views[@backingInt(at)];
+                        // A dialog the model opens rests on its condition, read with it on top.
+                        if (dv.opens != null) return opens(at, .{
+                            .state = cx.state,
+                            .view = @as(?View, at),
+                            .window = cx.window,
+                        });
                         const r = dv.requires orelse return true;
                         return holds(r.holds, .requires, at, null, .{
                             .state = cx.state,
@@ -1379,6 +1385,20 @@ pub fn Compiled(comptime d: def.Machine) type {
                             .answers = cx.answers,
                             .window = cx.window,
                         }) == .yes;
+                    },
+                }
+            }
+
+            /// The condition `view`, a dialog the model opens, opens on (`def.View.opens`), from
+            /// `cx`: `state`, `view`, the view on top (a `?View`, which is set), and `window`.
+            /// False for a view no condition opens.
+            pub fn opens(view: View, cx: anytype) bool {
+                @setEvalBranchQuota(quota);
+                switch (view) {
+                    inline else => |at| {
+                        const o = comptime d.views[@backingInt(at)].opens;
+                        if (comptime o == null) return false;
+                        return holds(o.?.when, .opens, null, null, cx) == .yes;
                     },
                 }
             }
@@ -1569,8 +1589,9 @@ pub fn Compiled(comptime d: def.Machine) type {
 
             /// Where a condition stands: the `when` of a view's own action, of
             /// a global one or of an app action, a `requires`, a case of a
-            /// route, the `when` of a task or of a source.
-            pub const Place = enum { own, global, app, requires, route, task, source };
+            /// route, the `when` of a task or of a source, and the condition a
+            /// dialog the model opens on (`opens`).
+            pub const Place = enum { own, global, app, requires, route, task, source, opens };
 
             fn placeOf(comptime owner: Owner) Place {
                 return switch (owner) {
@@ -1896,7 +1917,7 @@ pub fn Compiled(comptime d: def.Machine) type {
                 inline for (c.reads, types, 0..) |r, P, i| switch (r.of) {
                     .live => args[i] = if ((P orelse void) == State) cx.state.* else cx.state,
                     .state => args[i] = stateValue(@tagName(r.name.?), cx.state),
-                    .view => args[i] = if (view) |v| v else if (place == .task or place == .source)
+                    .view => args[i] = if (view) |v| v else if (place == .task or place == .source or place == .opens)
                         cx.view.?
                     else
                         cx.view,
@@ -2424,8 +2445,11 @@ pub fn Compiled(comptime d: def.Machine) type {
                             "\" is not one of the machine's forms",
                     ) else null,
                     .lists = &view_lists,
+                    // A dialog the model opens closes when its condition stops holding.
                     .requires = if (v.requires) |r|
                         target(r.otherwise, "views." ++ @tagName(v.name) ++ ".requires")
+                    else if (v.opens != null)
+                        .back
                     else
                         null,
                     .actions = actionsOf(v.actions, "views." ++ @tagName(v.name)),
@@ -2500,6 +2524,10 @@ pub fn Compiled(comptime d: def.Machine) type {
             const done_tasks = tasks;
             const done_sources = sources;
             const done_kinds = kinds;
+            var opened: []const m.Opened = &.{};
+            for (d.views, 0..) |v, vi| if (v.opens) |o| {
+                opened = opened ++ .{m.Opened{ .view = vi, .kinds = opensIn(o, "views." ++ @tagName(v.name)) }};
+            };
             // What a view accepts is found on the tables without it.
             const base_views = views;
             const base: m.Tables = .{
@@ -2517,6 +2545,7 @@ pub fn Compiled(comptime d: def.Machine) type {
                 .app = &.{},
                 .at_quit = if (d.at_quit) |name| indexOf(namesOf(d.operations), @tagName(name)) orelse
                     @compileError("at_quit: \"" ++ @tagName(name) ++ "\" is not an operation") else null,
+                .opened = opened,
             };
             const app_actions = actionsOf(d.app, "app");
             var app: [app_actions.len]m.Accepted = undefined;
@@ -2584,6 +2613,17 @@ pub fn Compiled(comptime d: def.Machine) type {
         /// one that closes; a view with `global` takes every one.
         fn takesGlobal(comptime view: m.View, comptime g: m.Action) bool {
             return view.global or g.do == .quit or g.do == .close;
+        }
+
+        /// The kinds of windows the dialog of `at` the model opens in (`o.in`): `main` in a
+        /// machine that names no windows, where check.zig refuses an `in`.
+        fn opensIn(comptime o: def.Opens, comptime at: []const u8) []const m.Index {
+            if (d.windows.len == 0) return &.{0};
+            var out: [o.in.len]m.Index = undefined;
+            for (&out, o.in) |*k, name| k.* = indexOf(kind_names, @tagName(name)) orelse
+                @compileError(at ++ ".opens.in: \"" ++ @tagName(name) ++ "\" is not a kind of window of the machine");
+            const done = out;
+            return &done;
         }
 
         /// The kind of window a task or a source names, `main` for every one of a machine that

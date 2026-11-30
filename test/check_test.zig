@@ -1848,3 +1848,99 @@ test "a .cancelOf is the do of an action alone, and goes on at a target that end
         "views.Home.actions.stop: \"then\" needs a \"do\" that is an operation",
     );
 }
+
+/// `Alert`, a dialog the model opens where `ok` holds, which settles it with an operation.
+const alert: View = .{ .name = .Alert, .kind = .dialog, .opens = .{ .when = .ok }, .actions = &.{
+    .{ .name = .settle, .do = .to(.@"Op.Settle") },
+} };
+const settle: Operation = .{ .name = .@"Op.Settle", .mode = .concurrent, .then = .stay };
+
+test "a view the model opens is a dialog without requires, opened by its condition alone" {
+    try expectFine(machineOf(&.{ home(&.{}), alert }, &.{settle}));
+    comptime var menu = alert;
+    menu.kind = .menu;
+    try expectProblem(machineOf(&.{ home(&.{}), menu }, &.{settle}), "views.Alert: a view the model opens is a dialog");
+    comptime var resting = alert;
+    resting.requires = .{ .holds = .ok, .otherwise = .back };
+    try expectProblem(
+        machineOf(&.{ home(&.{}), resting }, &.{settle}),
+        "views.Alert: a view the model opens has no requires: its condition is that",
+    );
+    try expectProblem(
+        machineOf(&.{ home(&.{.{ .name = .alert, .do = .to(.Alert) }}), alert }, &.{settle}),
+        "views.Home.actions.alert: it opens Alert, which the model opens: only its condition opens it",
+    );
+    // Going back from it would show it again at once.
+    comptime var later = alert;
+    later.actions = alert.actions ++ .{Action{ .name = .later, .do = .back }};
+    try expectProblem(
+        machineOf(&.{ home(&.{}), later }, &.{settle}),
+        "views.Alert.actions.later: a view the model opens is left when its condition stops holding",
+    );
+    // A view an operation asks with is opened by its call.
+    comptime var asked = alert;
+    asked.actions = &.{ .{ .name = .yes, .do = .answer }, .{ .name = .no, .do = .cancel } };
+    const fetch: Operation = .{
+        .name = .@"Op.Fetch",
+        .mode = .detached,
+        .then = .stay,
+        .cancellable = true,
+        .asks = &.{.Alert},
+    };
+    try expectProblem(
+        machineOf(&.{ home(&.{.{ .name = .fetch, .do = .to(.@"Op.Fetch") }}), asked }, &.{fetch}),
+        "views.Alert: a view an operation asks with is opened by its call alone",
+    );
+}
+
+test "the condition a view the model opens on reads no param, and it holds no params but its window's" {
+    comptime var unknown = alert;
+    unknown.opens = .{ .when = .nope };
+    try expectProblem(
+        machineOf(&.{ home(&.{}), unknown }, &.{settle}),
+        "views.Alert.opens: the conditions have no \"nope\"",
+    );
+    comptime var reads = machineOf(&.{ home(&.{}), alert }, &.{settle});
+    reads.conditions = &.{.{ .name = .ok, .reads = &.{.param(.id)} }};
+    reads.holds = struct {
+        pub fn ok(id: ?[]const u8) bool {
+            return id != null;
+        }
+    };
+    comptime var holding = alert;
+    holding.params = MaybeId;
+    reads.views = &.{ home(&.{}), holding };
+    try expectProblem(
+        reads,
+        "views.Alert.opens: the condition \"ok\" reads the param id, which a dialog the model opens, over any " ++
+            "view, doesn't have",
+    );
+    // Its params are its window's, of which a machine that names no windows has none.
+    comptime var required = alert;
+    required.params = Id;
+    try expectProblem(
+        machineOf(&.{ home(&.{}), required }, &.{settle}),
+        "views.Alert.opens: reaches Alert without its required params: id",
+    );
+}
+
+test "a view the model opens names the kinds it opens in where the machine names windows" {
+    comptime var in_one = alert;
+    in_one.opens = .{ .when = .ok, .in = &.{.main} };
+    try expectProblem(
+        machineOf(&.{ home(&.{}), in_one }, &.{settle}),
+        "views.Alert.opens.in: the machine names no windows: the view opens in its one window, and `in` is left out",
+    );
+    comptime var docs = machineOf(&.{ home(&.{}), alert }, &.{settle});
+    docs.start = .open(.Doc);
+    docs.windows = &.{.{ .name = .Doc, .start = .to(.Home) }};
+    try expectProblem(docs, "views.Alert.opens.in: the machine names windows: `in` names the kinds it opens in");
+    comptime var twice = alert;
+    twice.opens = .{ .when = .ok, .in = &.{ .Doc, .Doc } };
+    docs.views = &.{ home(&.{}), twice };
+    try expectProblem(docs, "views.Alert.opens.in.Doc: the kind is already listed");
+    comptime var in_doc = alert;
+    in_doc.opens = .{ .when = .ok, .in = &.{.Doc} };
+    docs.views = &.{ home(&.{}), in_doc };
+    try expectFine(docs);
+}

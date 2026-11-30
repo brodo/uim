@@ -65,7 +65,25 @@ pub const Tables = struct {
     /// The action that quits: the first of the app's actions whose `do` is `.quit`, else the
     /// first global one; a value of the `Action` enum, null where none quits.
     quit_action: ?Index = null,
+    /// The dialogs the model opens (`def.View.opens`), in the order of the views: after every
+    /// message, the first whose condition holds opens in a window of its kinds. The digest
+    /// hashes it where it has any (digest.zig).
+    opened: []const Opened = &.{},
 };
+
+/// A dialog the model opens: the view, a value of the `View` enum, and the kinds of windows it
+/// opens in, values of the `WindowKind` enum. Its `requires` is `.back`: it closes when its
+/// condition stops holding.
+pub const Opened = struct {
+    view: Index,
+    kinds: []const Index,
+};
+
+/// The dialog the model opens of the view `v` of `t`, null for a view no condition opens.
+pub fn openedOf(t: *const Tables, v: usize) ?*const Opened {
+    for (t.opened) |*o| if (o.view == v) return o;
+    return null;
+}
 
 /// A kind of window.
 pub const WindowKind = struct {
@@ -140,7 +158,7 @@ pub const Place = union(enum) {
     window_start: Index,
     /// The `do` or the `then` of an action.
     action: ActionPlace,
-    /// The target of a view's `requires`, by the view.
+    /// The target of a view's `requires`, by the view; `.back` for a dialog the model opens.
     requires: Index,
     /// A case of a route, by its place among the cases, or for null its `otherwise`.
     route: struct { route: Index, case: ?Index },
@@ -256,7 +274,8 @@ pub const View = struct {
     form: ?Index = null,
     /// The lists `slice` reads in the view model: values of the `List` enum.
     lists: []const Index = &.{},
-    /// Where the machine goes when the view's `requires` doesn't hold.
+    /// Where the machine goes when the view's `requires` doesn't hold: for a dialog the model
+    /// opens, `.back` where its condition stops holding.
     requires: ?Target = null,
     /// The actions the view declares.
     actions: []const Action = &.{},

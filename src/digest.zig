@@ -5,7 +5,9 @@
 //! reads a log otherwise, or takes another course on it.
 //!
 //! What is hashed: the tables (`M.machine`), with the kinds of windows, the
-//! app's actions and the targets of the windows, each enum of the machine's names
+//! app's actions and the targets of the windows, and the dialogs the model
+//! opens where the machine has any, so that one with none has the digest of
+//! the tables without them; each enum of the machine's names
 //! with its names in their order, the param each projection takes, each place
 //! an action is given something with the type it is given there, and each
 //! type of its values, the arguments and the answers of the projections
@@ -27,7 +29,13 @@ pub fn of(comptime M: type) u64 {
     comptime {
         @setEvalBranchQuota(100_000_000);
         var d: Digest = .{};
-        d.value(M.machine);
+        // The tables, the dialogs the model opens only where it has any: a machine that names
+        // none has the digest of the tables without them.
+        const t = M.machine;
+        for (@typeInfo(@TypeOf(t)).@"struct".field_names) |name| {
+            if (!std.mem.eql(u8, name, "opened")) d.value(@field(t, name));
+        }
+        if (t.opened.len != 0) d.value(t.opened);
         for (typesOf(M)) |T| d.typeOf(T);
         // The param each projection takes, whose type `Argument` holds.
         for (M.definition.projections) |p| d.bytes(@tagName(p.of.name.?));

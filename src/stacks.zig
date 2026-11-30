@@ -42,6 +42,10 @@
 //!   happens while it asks but the end of its question.
 //! - The target of each `.openAt` of the kind, wherever it stands in the
 //!   machine, is followed from every state whose slot is free.
+//! - Each dialog the model opens in the kind (`opens`) opens over every
+//!   stack between two messages that holds no such dialog, where the slot
+//!   holds no blocking call that asks nothing and no question is on top; its
+//!   actions are taken from there, and its `requires`, `.back`, closes it.
 //! - A `.reopen` and a `.reopenWith` begin at the `start` of the kind they
 //!   name, or leave the window as it is: another window has the params, or
 //!   the slot is taken, where the operation that led there fails too.
@@ -275,6 +279,12 @@ pub fn Listing(comptime max_depth: usize, comptime sizes: Sizes) type {
             return false;
         }
 
+        /// Is a dialog the model opens open in the stack at `at`?
+        fn modelOpened(e: *const Self, at: At) bool {
+            for (e.stack[0..at.len]) |v| if (m.openedOf(e.t, v) != null) return true;
+            return false;
+        }
+
         fn opensAt(e: *const Self, kind: u16) bool {
             for (e.open_ats[0..e.open_at_count]) |o| if (o.kind == kind) return true;
             return false;
@@ -430,6 +440,11 @@ pub fn Listing(comptime max_depth: usize, comptime sizes: Sizes) type {
                     e.go(at, info.def.do, e.thenOf(info.def.then), none);
                 };
                 if (top.requires) |otherwise| e.go(at, otherwise, none, none);
+                // At the end of a message, a dialog the model opens opens over the stack where no
+                // view of its kind is open, and no question is on top.
+                if (resumes == 0 and !asking and !e.modelOpened(at)) for (t.opened) |o| {
+                    if (std.mem.indexOfScalar(m.Index, o.kinds, at.kind) != null) e.show(at, o.view);
+                };
             }
             var free = at;
             free.slot = .{};

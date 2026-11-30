@@ -4167,9 +4167,10 @@ pub fn Simulation(comptime M: type) type {
             /// app's, or with no view the action that closes and the app's; `withheld` is right
             /// (`offerHolds`); a blocking call of its own keeps out every action but the one that
             /// quits, the one that closes and the app's; a view other than a main view can be
-            /// left; the form is the top view's; and a close that waits takes no action but the one
-            /// that quits, and has calls of its window to wait for but while a quit waits, which
-            /// leaves the windows as they are.
+            /// left, but a dialog the model opens, which is open where its condition holds
+            /// (`modelOpensHold`); the form is the top view's; and a close that waits takes no
+            /// action but the one that quits, and has calls of its window to wait for but while a
+            /// quit waits, which leaves the windows as they are.
             fn windowHolds(
                 sim: *Simulator,
                 shown: *const Shown,
@@ -4264,13 +4265,15 @@ pub fn Simulation(comptime M: type) type {
                     if (askedWith(under.view))
                         try problems.add("{t} is open under {t}: nothing opens over a question", .{ under.view, view });
                 };
+                try sim.modelOpensHold(shown, w, problems);
                 if (sim.rt.quitPhase() == .none and !w.closing) {
                     try sim.offerHolds(shown, w, problems);
                     // A blocking call that asks lets the actions of the view it asks with through.
+                    // A dialog the model opens is left when its condition stops holding.
                     if (shown.blocking(w.id)) |request| {
                         const waits = "actions are available while the machine waits for {t}";
                         if (acts) try problems.add(waits, .{request.op});
-                    } else if (top.kind != .main and !leaves) {
+                    } else if (top.kind != .main and !leaves and m.openedOf(&tables, @backingInt(view)) == null) {
                         const stuck = "{t} cannot be left: no available action goes back, home or to a main view";
                         try problems.add(stuck, .{view});
                     }
@@ -4530,6 +4533,54 @@ pub fn Simulation(comptime M: type) type {
 
             fn reasonName(reason: M.Reason) []const u8 {
                 return M.reason_names[M.reasonId(reason)];
+            }
+
+            /// A dialog the model opens (`opens`) is open in the open window `w` where its
+            /// condition holds and nothing keeps it out, and in no other: one at a time, in a
+            /// window of a kind it opens in; on top, its condition holds; and with none open, the
+            /// condition of none of its kind holds over the view on top. What keeps one out: a
+            /// quit on its way, a close that waits, a blocking call that asks nothing, and a
+            /// question on top.
+            fn modelOpensHold(
+                sim: *Simulator,
+                shown: *const Shown,
+                w: *const OpenWindow,
+                problems: *Problems,
+            ) Err!void {
+                if (comptime tables.opened.len == 0) return;
+                const top = w.top() orelse return;
+                var open: ?M.View = null;
+                for (w.stack) |*v| if (m.openedOf(&tables, @backingInt(v.view))) |o| {
+                    if (open) |first| try problems.add("{t} and {t} are open at once: the model opens one at a time", .{
+                        first,
+                        v.view,
+                    });
+                    open = v.view;
+                    if (std.mem.indexOfScalar(m.Index, o.kinds, @backingInt(w.kind)) == null)
+                        try problems.add("{t} is open in a window of a kind it doesn't open in", .{v.view});
+                };
+                const kept_out = sim.rt.quitPhase() != .none or w.closing or shown.blocking(w.id) != null or
+                    askedWith(top.view);
+                if (kept_out) return;
+                const cx = .{
+                    .state = sim.rt.state(),
+                    .view = @as(?M.View, top.view),
+                    .window = @as(?WindowCx, .{ .rt = sim.rt, .window = w.id }),
+                };
+                if (open) |view| {
+                    if (view == top.view and !M.conditions.opens(view, cx))
+                        try problems.add("{t} is on top, and the condition it opens on doesn't hold", .{view});
+                    return;
+                }
+                for (tables.opened) |o| {
+                    if (std.mem.indexOfScalar(m.Index, o.kinds, @backingInt(w.kind)) == null) continue;
+                    const view: M.View = @fromBackingInt(@intCast(o.view));
+                    if (M.conditions.opens(view, cx))
+                        try problems.add("{t} is not open, and the condition it opens on holds over {t}", .{
+                            view,
+                            top.view,
+                        });
+                }
             }
 
             /// Does an operation ask with `view` (`asks`)?

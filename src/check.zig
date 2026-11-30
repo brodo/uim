@@ -37,6 +37,10 @@
 //!    alone, and goes on at no `.answer`, `.cancel` or `.cancelOf`; the operation it names is
 //!    cancellable and made where the action is taken; and where a call of it holds the slot,
 //!    the target after it starts no blocking or detached operation.
+//!    The dialogs the model opens fit (`modelOpens`): a view that names `opens` is a dialog
+//!    without `requires` that no operation asks with, whose condition reads no param, params,
+//!    projection or error; `in` names its kinds where the machine names windows; no target
+//!    opens it, and no action it takes goes `.back`, `.home` or `.replace`s.
 //! 2. Every view, route and operation can be reached from `start`, an app
 //!    action or a task, some operation leaves an error to each fallback route,
 //!    a kind's or the machine's, where it is reached (`fallbacksOf`), and some
@@ -271,6 +275,7 @@ pub fn problem(comptime types: Types, comptime d: def.Machine, comptime tables: 
     if (c.asking()) |p| return p;
     if (c.quits()) |p| return p;
     if (c.cancelling()) |p| return p;
+    if (c.modelOpens()) |p| return p;
     if (c.reachability()) |p| return p;
     if (c.windows()) |p| return p;
     if (c.appError()) |p| return p;
@@ -811,8 +816,9 @@ fn Checker(comptime compiled: Types) type {
 
         /// Where a condition stands: the `when` of a view's own action, of
         /// a global action, of an app action, a `requires`, a case of a
-        /// route, a task's or a source's `when`.
-        const Place = enum { own, global, app, requires, route, task, source };
+        /// route, a task's or a source's `when`, and the condition a dialog
+        /// the model opens on (`opens`).
+        const Place = enum { own, global, app, requires, route, task, source, opens };
 
         /// The problem of the condition `name` at `place`, where the params
         /// of the top view are `Params` for a view's own action and its
@@ -846,7 +852,7 @@ fn Checker(comptime compiled: Types) type {
                         .{ n, what },
                     ),
                     .param, .params, .projection => if (place == .task or place == .source or
-                        (place == .app and !given)) return say(
+                        place == .opens or (place == .app and !given)) return say(
                         at,
                         "the condition \"{s}\" reads {s}, which {s} doesn't have",
                         .{ n, what, placeName(place) },
@@ -897,6 +903,7 @@ fn Checker(comptime compiled: Types) type {
         fn placeName(comptime place: Place) []const u8 {
             return switch (place) {
                 .app => "an app action, which acts in no window,",
+                .opens => "a dialog the model opens, over any view,",
                 else => "a " ++ @tagName(place),
             };
         }
@@ -1168,6 +1175,63 @@ fn Checker(comptime compiled: Types) type {
             return null;
         }
 
+        // ---- 1d. the dialogs the model opens ----
+
+        /// A view that names `opens` is a dialog without `requires`, and no view an operation
+        /// asks with. Its condition is one the machine declares, and reads no param, params,
+        /// projection or error: it opens over any view. `in` names each kind once; it is named
+        /// where the machine names windows, and left out where it names none. No target opens
+        /// the view, and no action it takes goes `.back`, `.home` or `.replace`s: it is left
+        /// when its condition stops holding, and would open again at once.
+        fn modelOpens(comptime c: Self) ?[]const u8 {
+            const d = c.d;
+            const t = c.t;
+            for (d.views, t.views, 0..) |v, tv, vi| {
+                const o = v.opens orelse continue;
+                const at = "views." ++ @tagName(v.name);
+                if (v.kind != .dialog) return say(at, "a view the model opens is a dialog", .{});
+                if (v.requires != null)
+                    return say(at, "a view the model opens has no requires: its condition is that", .{});
+                if (c.asked(vi)) return say(at, "a view an operation asks with is opened by its call alone", .{});
+                if (c.condition(at ++ ".opens", o.when, .opens, null, void)) |p| return p;
+                if (d.windows.len == 0 and o.in.len != 0) return say(
+                    at ++ ".opens.in",
+                    "the machine names no windows: the view opens in its one window, and `in` is left out",
+                    .{},
+                );
+                if (d.windows.len != 0 and o.in.len == 0)
+                    return say(at ++ ".opens.in", "the machine names windows: `in` names the kinds it opens in", .{});
+                var named: []const []const u8 = &.{};
+                for (o.in) |k| {
+                    if (contains(named, @tagName(k)))
+                        return say(at ++ ".opens.in." ++ @tagName(k), "the kind is already listed", .{});
+                    named = named ++ .{@tagName(k)};
+                }
+                for (tv.accepts) |info| {
+                    if (info.app) continue;
+                    switch (info.def.do.goes()) {
+                        .back, .home, .replace => {},
+                        else => continue,
+                    }
+                    const action = if (info.source != null)
+                        at ++ ".actions." ++ @tagName(v.actions[info.place].name)
+                    else
+                        "global.actions." ++ @tagName(d.global[info.place].name) ++ " (taken in " ++
+                            @tagName(v.name) ++ ")";
+                    return say(action, "a view the model opens is left when its condition stops holding", .{});
+                }
+            }
+            for (c.allTargets()) |x| switch (x.target) {
+                .view => |v| if (m.openedOf(t, v) != null) return say(
+                    x.at,
+                    "it opens {s}, which the model opens: only its condition opens it",
+                    .{t.views[v].name},
+                ),
+                else => {},
+            };
+            return null;
+        }
+
         /// The `do` of the action of a view at `a`, as the author wrote it.
         fn viewDo(comptime c: Self, comptime a: m.Place.ActionPlace) def.Target {
             return c.d.views[a.of.view].actions[a.place].do;
@@ -1215,7 +1279,8 @@ fn Checker(comptime compiled: Types) type {
                     };
                     return if (a.then) action.then.? else action.do;
                 },
-                .requires => |v| d.views[v].requires.?.otherwise,
+                // A dialog the model opens goes back where its condition stops holding.
+                .requires => |v| if (d.views[v].requires) |r| r.otherwise else .back,
                 .route => |r| if (r.case) |i| d.routes[r.route].cases[i].do else d.routes[r.route].otherwise,
                 .then => |o| d.operations[o].then,
                 .operation_error => |e| d.operations[e.of].errors[e.place].do,
@@ -1237,7 +1302,8 @@ fn Checker(comptime compiled: Types) type {
                     .view => |v| "views." ++ @tagName(d.views[v].name) ++ ".actions." ++
                         @tagName(d.views[v].actions[a.place].name),
                 },
-                .requires => |v| "views." ++ @tagName(d.views[v].name) ++ ".requires",
+                .requires => |v| "views." ++ @tagName(d.views[v].name) ++
+                    if (d.views[v].requires != null) ".requires" else ".opens",
                 .route => |r| "routes." ++ t.routes[r.route].name,
                 .then => |o| "operations." ++ t.operations[o].name,
                 .operation_error => |e| "operations." ++ t.operations[e.of].name ++ ".errors." ++
@@ -1652,6 +1718,12 @@ fn Checker(comptime compiled: Types) type {
                 if (tv.requires) |otherwise| {
                     const at = "views." ++ @tagName(v.name) ++ ".requires";
                     if (c.follow(at, &.{otherwise}, window, &required, &kind_required)) |p| return p;
+                }
+                // A dialog the model opens holds no params but its window's.
+                if (v.opens) |_| {
+                    const at = "views." ++ @tagName(v.name) ++ ".opens";
+                    const opens: m.Target = .{ .view = vi };
+                    if (c.follow(at, &.{opens}, window, &required, &kind_required)) |p| return p;
                 }
             }
             for (d.app, c.t.app) |a, info| {
@@ -2117,7 +2189,8 @@ pub fn successorsOf(comptime t: *const m.Tables, comptime n: usize, comptime at:
 /// routes, then the operations: following targets from the machine's
 /// `start`, the app's actions and the app's tasks in no window, from each
 /// kind's `start` and the target of an `.openAt` in the window they open,
-/// and from a task of a kind in a window of it. What a node leads to is
+/// from a task of a kind in a window of it, and from a dialog the model opens
+/// in each kind it opens in. What a node leads to is
 /// reached where the node is: of an operation's fallback routes, those it
 /// takes there.
 pub fn places(comptime t: *const m.Tables) []const Places {
@@ -2150,6 +2223,10 @@ fn placesWalked(comptime t: *const m.Tables, comptime tasks_go_on: bool) []const
         const kind: ?usize = if (task.window) |k| k else null;
         todo = todo ++ .{Hop{ .target = .{ .operation = task.operation }, .kind = kind, .goes_on = tasks_go_on }};
     }
+    // A dialog the model opens is shown in each kind it opens in.
+    for (t.opened) |o| for (o.kinds) |k| {
+        todo = todo ++ .{Hop{ .target = .{ .view = o.view }, .kind = k }};
+    };
     // The operation a quit runs first runs where the quit is: the action that quits is taken in
     // every window, and with none where it is the app's.
     if (t.at_quit) |q| if (t.quit_action) |action| {
@@ -2249,6 +2326,7 @@ pub fn windowReadsOf(
             stands = stands ++ .{Stand{ .at = in_view, .name = w, .kinds = kinds }};
         };
         if (v.requires) |r| stands = stands ++ .{Stand{ .at = at ++ ".requires", .name = r.holds, .kinds = kinds }};
+        if (v.opens) |o| stands = stands ++ .{Stand{ .at = at ++ ".opens", .name = o.when, .kinds = kinds }};
     }
     for (d.app) |a| if (a.when) |w| {
         const at = "app.actions." ++ @tagName(a.name);

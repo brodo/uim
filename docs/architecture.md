@@ -214,6 +214,17 @@ again when that call ends, so the read after a change is never lost to the read 
 The run hears nothing of what became of a start: what the core does with a fact from outside
 is the machine's.
 
+**A fact of the model may open a dialog.** A view that names `opens`, a condition and the kinds
+of windows, is a dialog no action leads to: after each message, where the runtime checks the top
+view's `requires`, the first such view whose condition holds in a window of its kinds opens over
+whatever the window shows, as a dialog opens, with the window's params, and it closes when the
+condition stops holding, as a `requires` with `.back` leaves a view. It waits while the window
+waits for a blocking call, while a question of a call is on top, while a close waits, while
+the app decides to quit or quits, and while another such view is open in the window
+([format](ui-machine-format.md), section 3). A document changed on disk, a sign-in that ran out
+or a download that needs a decision, which a notification, a source or a task makes true, comes
+up over a menu or a dialog that knows nothing of it.
+
 **The time is posted by a source.** A message carries no time, the runtime has none, and no
 hook is handed one. The time is a fact from outside, which an app core keeps in its model as
 what it knows of anything outside: a source run by `uim.host.every` whose one kind carries a
@@ -379,7 +390,8 @@ window (`Runtime(M).One`).
     open each other, a chain at the bound and one over it, a dialog that takes the place of
     another, the error route of a detached operation over what is shown by then, the target of
     an `.openAt`, a call that waited for its turn and ends inside the message of another, a
-    list at compile time and a machine too large for one; and to the runtime, which reaches
+    dialog the model opens over a dialog, a list at compile time and a machine too large for
+    one; and to the runtime, which reaches
     the stacks they name and fails the machine at a view past the bound, as the simulator
     reports
   - Uses: `uim.stacks.expectBounded(M)` in a test of the project, on its machine; it allocates
@@ -1253,7 +1265,10 @@ The invariants live in two places:
     it is made, before each of its steps and as it lets go of it, and the simulator takes a copy
     of the request as the call is made, compares the request with it at the others, and reports
     the first call whose request differed, at the check after that message.
-    Every view other than a main view can be left. No two writers of one subject hold its turn
+    Every view other than a main view can be left, but a dialog the model opens, which is open
+    in a window where its condition holds and nothing keeps it out, one at a time and in a kind
+    it opens in, and in no other: on top, its condition holds, and with none open, the
+    condition of none of its kinds holds over the view on top. No two writers of one subject hold its turn
     at once, a writer waits only behind a writer of its subject, and a call that only reads its
     subject never waits. No two effects of one turn are in flight at once, a step waits for its
     turn only behind steps of the turn that asked before it, and every one is handed out once

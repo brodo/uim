@@ -281,6 +281,8 @@ pub const View = struct {
     /// The long lists `slice` reads, each with the type of its items.
     lists: []const Typed = &.{},
     requires: ?Requires = null,
+    /// A dialog the model opens, by a condition and no action.
+    opens: ?Opens = null,
     actions: []const Action = &.{},
 };
 
@@ -388,6 +390,20 @@ pub const Projection = struct {
 pub const Requires = struct {
     holds: Name,
     otherwise: Target,
+};
+
+/// A dialog the model opens: after every message, in each open window of
+/// the kinds `in` where the condition `when` holds and nothing keeps it out,
+/// it opens over whatever is shown, and it closes when `when` stops holding.
+///
+///     .opens = .{ .when = .changedOnDisk, .in = &.{.Document} }
+pub const Opens = struct {
+    /// The condition it opens on. It reads the live state, the window's
+    /// state and the view on top, and no param.
+    when: Name,
+    /// The kinds of windows it opens in; left out in a machine that names
+    /// no windows.
+    in: []const Name = &.{},
 };
 
 pub const Action = struct {
