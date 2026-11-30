@@ -44,7 +44,9 @@ makes a fresh core and world, starts a `Host` on them, and plays the person and 
   one shown, value for value, but that a refused edit counts in its form's `edits`. An app core
   whose hook changes its model as the runtime refuses a message is named at that message.
 - **How it ends.** At the `finished` that follows a quit, its own once its budget of messages is
-  sent. A session that kept every invariant is replayed through its message log on a fresh core,
+  sent, where the world's `check` runs once more, on the last shown event, and what the last
+  message ended is held: no call ended in `Internal`, and no request changed. A session that kept
+  every invariant is replayed through its message log on a fresh core,
   and a message whose check differs is a violation too: an app core that decides by more than a
   log keeps of a value is found so.
 - **One seed.** Every choice comes from one seed. On a scheduler of the simulator's

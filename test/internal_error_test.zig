@@ -17,9 +17,9 @@ pub const State = struct {};
 pub const machine: uim.Machine = .{
     .start = .to(.Home),
     .state = State,
-    .views = &.{.{ .name = .Home, .kind = .main, .actions = &.{
+    .global = &.{.{ .name = .quit, .do = .quit }},
+    .views = &.{.{ .name = .Home, .kind = .main, .global = true, .actions = &.{
         .{ .name = .load, .do = .to(.@"Op.Load") },
-        .{ .name = .quit, .do = .quit },
     } }},
     .operations = &.{.{ .name = .@"Op.Load", .then = .stay, .effects = &.{.Load} }},
     .effects = &.{.{ .name = .Load }},
@@ -33,9 +33,15 @@ const Rt = S.Rt;
 const Made = @import("made.zig").Made;
 
 /// The app core, and the world of the simulator. With `breaks`, the world's load fails with an
-/// error of its own, which the simulator makes `Internal`.
+/// error of its own, which the simulator makes `Internal`. With `ends`, the world's check finds a
+/// problem once the app finished, as an invariant of the state a quit leaves does.
 const Core = struct {
     breaks: bool,
+    ends: bool = false,
+
+    pub fn check(c: *Core, sim: *const S.Simulator, _: *const Rt.Shown, problems: *uim.sim.Problems) !void {
+        if (c.ends and sim.rt.status == .finished) try problems.add("the app finished", .{});
+    }
 
     pub fn state(_: *const Core, _: Allocator, _: []const Rt.Running) State {
         return .{};
@@ -57,12 +63,34 @@ const Core = struct {
 
     const Make = struct {
         breaks: bool,
+        ends: bool = false,
 
         pub fn make(mk: *const Make, a: Allocator) !*Made(M, Core) {
-            return .create(a, .{ .breaks = mk.breaks });
+            return .create(a, .{ .breaks = mk.breaks, .ends = mk.ends });
         }
     };
 };
+
+test "the world's check runs once more at the finished, and the history replays to what it finds" {
+    if (!uim.sim.Scheduled.supported) return error.SkipZigTest;
+    const ends: Core.Make = .{ .breaks = false, .ends = true };
+    const course = try S.courseScheduled(gpa, &ends, 1, 10);
+    defer course.deinit();
+    try expectEqualStrings("the app finished", course.problem orelse return error.TestExpectedViolation);
+    const again = try S.replayHosted(gpa, &ends, course.history) orelse return error.TestExpectedViolation;
+    defer again.deinit();
+    try expectEqualStrings("the app finished", again.problem);
+    // Without the problem, the session ends there and keeps every invariant.
+    const fine: Core.Make = .{ .breaks = false };
+    for (0..4) |seed| {
+        const kept = try S.courseScheduled(gpa, &fine, seed, 10);
+        defer kept.deinit();
+        if (kept.problem) |p| {
+            std.debug.print("{s}\n", .{p});
+            return error.TestUnexpectedViolation;
+        }
+    }
+}
 
 test "the probe is told the error a call ended with, which a quiet route doesn't show" {
     const Heard = struct {

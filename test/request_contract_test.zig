@@ -140,6 +140,29 @@ test "a request that points at what changes while its call runs is a violation, 
     try expect(kept.reached.has(.{ .ended = .@"Op.Add" }));
 }
 
+test "a request that changed is reported where its call ends in the message the app finishes in" {
+    if (!uim.sim.Scheduled.supported) return error.SkipZigTest;
+    // The quit waits for the add, whose request is compared as its write ends and the app finishes.
+    const script: S.Script = .{ .name = "the title written over, and a quit while the add runs", .steps = &.{
+        .{ .edit = .{ .fields = .{ .Title = .{ .title = "one" } } } },
+        .{ .send = .{ .action = .add } },
+        .{ .hold = .Write },
+        .{ .edit = .{ .fields = .{ .Title = .{ .title = "two" } } } },
+        .{ .send = .{ .action = .quit } },
+        .{ .effect = .{ .effect = .Write } },
+    } };
+    const found = try S.courseScript(gpa, &pointing, &script, 0, .{});
+    defer found.deinit();
+    try expectEqualStrings(changed, found.problem orelse return error.TestExpectedViolation);
+    const replayed = (try S.replayHosted(gpa, &pointing, found.history)) orelse return error.TestExpectedViolation;
+    defer replayed.deinit();
+    try expectEqualStrings(changed, replayed.problem);
+
+    const kept = try S.courseScript(gpa, &copying, &script, 0, .{});
+    defer kept.deinit();
+    if (kept.problem) |p| return unexpected(p);
+}
+
 test "random sessions and an exploration find a request that points at what changes" {
     if (!uim.sim.Scheduled.supported) return error.SkipZigTest;
     const budget: S.Budget = .{ .rounds = 40, .messages = 12 };

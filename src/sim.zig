@@ -4159,7 +4159,9 @@ pub fn Simulation(comptime M: type) type {
             fn check(sim: *Simulator, shown: ?*const Shown, calls: []const Rt.InTurn) Err!void {
                 const s = shown orelse return sim.reachedNamed();
                 var problems: Problems = .{ .arena = sim.scratch.allocator() };
-                try sim.generic(s, calls, &problems);
+                // Once the runtime finished, `shown` is the last event before it: what the last
+                // message left is held, and the world's check, and nothing of what is shown.
+                if (sim.rt.status == .finished) try sim.leftHolds(&problems) else try sim.generic(s, calls, &problems);
                 sim.world.vtable.check(sim.world.ptr, sim, s, &problems) catch |e| return sim.hookFailed("check", e);
                 if (problems.list.items.len != 0) return sim.violate("{s}", .{problems.list.items[0]});
                 try sim.reachedNamed();
@@ -4179,16 +4181,7 @@ pub fn Simulation(comptime M: type) type {
             /// outlives its window, and none asks while it is being cancelled.
             fn generic(sim: *Simulator, shown: *const Shown, calls: []const Rt.InTurn, problems: *Problems) Err!void {
                 const a = problems.arena;
-                if (sim.internal) |e| {
-                    try problems.add("an operation ended in Internal: {s}", .{e.cause});
-                    sim.internal = null;
-                    _ = sim.internal_arena.reset(.retain_capacity);
-                }
-                if (sim.request_changed) |c| {
-                    try problems.add("the request of {t} #{d} changed while its call ran: what a request points " ++
-                        "at lives, unchanged, until its call ends", .{ c.op, c.id });
-                    sim.request_changed = null;
-                }
+                try sim.leftHolds(problems);
                 if (sim.not_run) |unrun| try problems.add(
                     "{t} was started while it ran, and didn't run once more after its call ended, its condition held",
                     .{unrun},
@@ -4267,6 +4260,22 @@ pub fn Simulation(comptime M: type) type {
                 for (shown.running) |r| if (r.asking) |view| if (r.cancelling)
                     try problems.add("{t} #{d} asks with {t} while it is being cancelled", .{ r.op, r.id, view });
                 if (has_operations) try turns(calls, problems);
+            }
+
+            /// What the probe was told since the last check, which no event shows: a call that
+            /// ended in `Internal`, by whatever route, and the first call whose request changed
+            /// while it ran (`heldRequest`). Each is reported once.
+            fn leftHolds(sim: *Simulator, problems: *Problems) Err!void {
+                if (sim.internal) |e| {
+                    try problems.add("an operation ended in Internal: {s}", .{e.cause});
+                    sim.internal = null;
+                    _ = sim.internal_arena.reset(.retain_capacity);
+                }
+                if (sim.request_changed) |c| {
+                    try problems.add("the request of {t} #{d} changed while its call ran: what a request points " ++
+                        "at lives, unchanged, until its call ends", .{ c.op, c.id });
+                    sim.request_changed = null;
+                }
             }
 
             /// The invariants of the open window `w` of `shown`: its stack is one main view with
@@ -6422,14 +6431,9 @@ pub fn Simulation(comptime M: type) type {
                 try s.answer(event, number);
                 if (event == .failed)
                     return sim.violate("the machine failed: {t} — {s}", .{ event.failed.reason, event.failed.cause });
-                if (event == .finished) {
-                    if (sim.rt.hasCalls()) {
-                        const left = sim.rt.calls(sim.scratch.allocator()).len;
-                        return sim.violate("the session finished, and the runtime holds {d} calls", .{left});
-                    }
-                    // What the quit reached that the maker names, after the last check.
-                    try sim.reachedNamed();
-                    return s.finish();
+                if (event == .finished and sim.rt.hasCalls()) {
+                    const left = sim.rt.calls(sim.scratch.allocator()).len;
+                    return sim.violate("the session finished, and the runtime holds {d} calls", .{left});
                 }
                 // The event is that of the last message the runtime handled, unless the host
                 // refused one of the shell's, which the runtime never saw and which shows nothing.
@@ -6439,7 +6443,10 @@ pub fn Simulation(comptime M: type) type {
                 const calls = sim.rt.calls(sim.scratch.allocator());
                 try s.handCalls(calls);
                 try s.holdPending(calls);
+                // At the `finished`, what the last message left is checked once more: a call
+                // that ended in `Internal` or whose request changed, and the world's check.
                 try s.checkNow(calls);
+                if (event == .finished) return s.finish();
                 try s.choose(calls);
             }
 
@@ -8060,12 +8067,9 @@ pub fn Simulation(comptime M: type) type {
                             const failed = ev.failed;
                             return sim.violate("the machine failed: {t} — {s}", .{ failed.reason, failed.cause });
                         }
-                        if (ev == .finished) {
-                            if (rt.hasCalls()) {
-                                const left = rt.calls(a).len;
-                                return sim.violate("the session finished, and the runtime holds {d} calls", .{left});
-                            }
-                            try sim.reachedNamed();
+                        if (ev == .finished and rt.hasCalls()) {
+                            const left = rt.calls(a).len;
+                            return sim.violate("the session finished, and the runtime holds {d} calls", .{left});
                         }
                         try sim.shownHosted(ev);
                     },

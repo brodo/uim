@@ -136,7 +136,7 @@ pub fn build(b: *std.Build) void {
             } },
             .{ .root = "test/ends_in_session.zig", .kind = "replay", .scheduler = true, .names = &.{
                 "panic: reached unreachable code",
-                "  a replay of a history of 57 entries on one thread, at entry 19\n" ++
+                "  a replay of a history of 58 entries on one thread, at entry 19\n" ++
                     "  it runs again by: replayHosted(gpa, &maker, history), with its history\n",
                 "      execute Put #3 at step 1\n      check\n    result of #3 at step 1\n\n",
             } },

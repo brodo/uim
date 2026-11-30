@@ -914,7 +914,9 @@ seed gives (**On a scheduler**, below):
   else was handled between: an action available is taken, and a message a correct shell would
   not send is refused as it must be, but for a submit its form refuses. No `failed` event; the
   quit that ends it
-  finishes, with no call held; nothing leaks; and on real threads under `-Dsanitize-thread`, no
+  finishes, with no call held, and at its `finished` the world's `check` runs once more, on the
+  last shown event, beside a call that ended in `Internal` or whose request changed in the last
+  message; nothing leaks; and on real threads under `-Dsanitize-thread`, no
   data race. On real threads it does not promise the same course twice. It never has two
   executors at work at once and shrinks nothing. A point the maker names as one no round can
   reach (`never`) is a violation where it is reached, in a session and in its replay.
