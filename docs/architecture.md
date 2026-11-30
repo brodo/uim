@@ -1566,7 +1566,8 @@ whichever machine it runs: one that names no windows has its one window in each.
   take that outcome as an executor's. A stop may cross an outcome already sent, and the shell
   passes over a stop of an effect it resolved. A shell that passes no stop callback hears of no
   stop.
-- **Sources.** A route names the runner of a source: `Host(M).sourceRoute(source, &impl)`. The
+- **Sources.** A route names the runner of a source: `Host(M).sourceRoute(source, &impl)`, one
+  route a source at most (`error.SourceRoutedTwice`). The
   host runs a source as it runs an effect: for each run the runtime turns on, it makes a `Run`
   with a copy of the run's request and runs the runner on a thread of its own, from on to off.
   What runs it posts with what it is handed, `run.post(kind, data)` and `run.start(task)`, as a
@@ -2499,7 +2500,9 @@ It says what the machine does while its call runs, whatever steps the call takes
   `Host.routesOf(effects, &impl)` routes each of `effects` to it; an effect that isn't listed is
   the shell's. The form of `run` is told by the type of its first parameter, and the wrong form
   for either is a compile error that names the form wanted. An effect listed twice doesn't
-  compile.
+  compile. One listed twice across the lists a host is given (`Options.routes`), and a source
+  twice in `Options.sources`, is refused by `Host.create`, with `error.EffectRoutedTwice` or
+  `error.SourceRoutedTwice`, and `Options.twice` names the first: no route silently wins.
 - **The compiler's limit of branches.** Where the library's own work at compile time grows with
   the machine, the library raises the limit it needs, so a project raises none for it:
   `routesOf` goes once through its list, and a machine of 200 effects compiles and routes

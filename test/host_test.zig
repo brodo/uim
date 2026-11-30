@@ -1417,6 +1417,53 @@ test "an interval starts its source's task again and again, until it is off" {
     try expectEqual(settled, f.gate.runs.load(.monotonic));
 }
 
+test "a run of `uim.host.every` with an interval of 0 ends at once with Internal, posting nothing" {
+    const Never = struct {
+        fn post(_: ?*anyopaque, _: *Host.Run, _: Host.Run.Posted) u64 {
+            @panic("a run with an interval of 0 posted");
+        }
+    };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var run: Host.Run = .{
+        .id = 1,
+        .source = .Pulse,
+        .request = .{ .Pulse = .{ .milliseconds = 0, .at_once = true } },
+        .arena = arena.allocator(),
+        .io = std.testing.io,
+        .poster = .{ .ptr = null, .post = Never.post },
+    };
+    const runner = Host.sourceRoute(.Pulse, uim.host.every).runner;
+    const ended = runner.vtable.run(runner.ptr, &run) orelse return error.TestExpectedFailure;
+    try expectEqual(.Internal, ended.name);
+}
+
+test "an effect or a source routed twice is refused as the host is created, and named" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var core: Core = .{ .a = gpa };
+    const rt = Rt.create(gpa, .of(&core));
+    defer rt.destroy();
+    var gate: Gate = .{ .io = io };
+    // Two lists, each of which routes Save once.
+    const first = Host.routesOf(&.{ .Save, .Load }, &gate);
+    const second = Host.routesOf(&.{.Save}, &gate);
+    const routes = first ++ second;
+    const effects: Host.Options = .{ .routes = &routes };
+    try expectEqual(Host.Options.Twice{ .effect = .Save }, effects.twice().?);
+    try std.testing.expectError(error.EffectRoutedTwice, Host.create(gpa, io, rt, effects));
+    const sources_twice = [_]Host.SourceRoute{
+        Host.sourceRoute(.Pulse, uim.host.every),
+        Host.sourceRoute(.Ticking, uim.host.every),
+        Host.sourceRoute(.Pulse, uim.host.every),
+    };
+    const sources: Host.Options = .{ .routes = &first, .sources = &sources_twice };
+    try expectEqual(Host.Options.Twice{ .source = .Pulse }, sources.twice().?);
+    try std.testing.expectError(error.SourceRoutedTwice, Host.create(gpa, io, rt, sources));
+    const once: Host.Options = .{ .routes = &first, .sources = sources_twice[0..2] };
+    try expectEqual(null, once.twice());
+}
+
 test "an interval posts its source's kind without data" {
     const f = try Fixture.started(.{});
     defer f.destroy();

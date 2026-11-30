@@ -726,6 +726,10 @@ pub fn Host(comptime M: type) type {
             };
         }
 
+        /// What a host is started with. An effect listed twice in `routes`, or a source twice in
+        /// `sources`, is refused by `create` (`error.EffectRoutedTwice`, `error.SourceRoutedTwice`),
+        /// and `twice` names the first; `routesOf` refuses one listed twice in its own list at
+        /// compile time.
         pub const Options = struct {
             /// The executor of each effect that has one; the others are the shell's.
             routes: []const Route = &.{},
@@ -770,6 +774,30 @@ pub fn Host(comptime M: type) type {
             /// the shell sends for it then is dropped. Without it, such a run
             /// posts nothing.
             onRun: ?*const fn (ctx: ?*anyopaque, switched: Rt.Switched) void = null,
+
+            /// An effect or a source routed twice.
+            pub const Twice = union(enum) {
+                effect: M.Effect,
+                source: M.Source,
+            };
+
+            /// The first effect listed twice in `routes`, or else the first source listed twice
+            /// in `sources`; null where each is listed once at most.
+            pub fn twice(options: *const Options) ?Twice {
+                var effects: [effect_count]bool = @splat(false);
+                for (options.routes) |route| {
+                    const i = @backingInt(route.effect);
+                    if (effects[i]) return .{ .effect = route.effect };
+                    effects[i] = true;
+                }
+                var sources: [source_count]bool = @splat(false);
+                for (options.sources) |route| {
+                    const i = @backingInt(route.source);
+                    if (sources[i]) return .{ .source = route.source };
+                    sources[i] = true;
+                }
+                return null;
+            }
         };
 
         pub const Message = struct {
@@ -860,13 +888,23 @@ pub fn Host(comptime M: type) type {
             message: Message,
         };
 
-        pub const CreateError = Allocator.Error || Io.ConcurrentError;
+        pub const CreateError = Allocator.Error || Io.ConcurrentError || error{
+            /// An effect is listed twice in `Options.routes` (`Options.twice` names it).
+            EffectRoutedTwice,
+            /// A source is listed twice in `Options.sources` (`Options.twice` names it).
+            SourceRoutedTwice,
+        };
 
         /// Starts the core thread. `runtime` must not have been started, and
-        /// must outlive the host.
+        /// must outlive the host. Options that route an effect or a source
+        /// twice are refused before anything starts.
         pub fn create(gpa: Allocator, io: Io, runtime: *Rt, options: Options) CreateError!*Self {
             // The session is the host's to start: nothing ran in the runtime yet.
             assert(runtime.status == .new);
+            if (options.twice()) |twice| return switch (twice) {
+                .effect => error.EffectRoutedTwice,
+                .source => error.SourceRoutedTwice,
+            };
             const host = try gpa.create(Self);
             errdefer gpa.destroy(host);
             host.* = .{
