@@ -69,9 +69,9 @@ const Token = std.zig.Token;
 pub const Io = enum {
     /// None: no `std.Io` but its `Writer` and `Reader`, no threads, files,
     /// network, processes, clock or randomness of the system, no `@cImport`,
-    /// no `extern` function or variable, and nothing that writes to the
-    /// standard error by itself, as `std.log` and `std.debug.print` do. The
-    /// runtime and an app core.
+    /// no `extern` function or variable, no `@extern`, no inline assembly,
+    /// and nothing that writes to the standard error by itself, as `std.log`
+    /// and `std.debug.print` do. The runtime and an app core.
     none,
     /// Threads and timers on an `Io`, but no files, network or processes. A
     /// host and the C ABI around it.
@@ -740,7 +740,7 @@ const Uses = struct {
     imports: []const Use,
     /// The paths that begin at a module or a file.
     paths: []const Use,
-    /// The lines of each `@cImport` and each `extern` function or variable.
+    /// The lines of each `@cImport`, `@extern`, `asm` and `extern` function or variable.
     foreign: []const usize,
     /// The constants that name a module, a file, or a path from one.
     aliases: []const Alias,
@@ -782,7 +782,7 @@ fn scan(arena: Allocator, from: []const u8, source: [:0]const u8) Allocator.Erro
             },
             .builtin => {
                 const name = text(source, t);
-                if (std.mem.eql(u8, name, "@cImport")) {
+                if (std.mem.eql(u8, name, "@cImport") or std.mem.eql(u8, name, "@extern")) {
                     try foreign.append(arena, line_of.at(t.loc.start));
                 } else if (std.mem.eql(u8, name, "@import") and i + 3 < ts.len and
                     ts[i + 1].tag == .l_paren and ts[i + 2].tag == .string_literal and ts[i + 3].tag == .r_paren)
@@ -818,6 +818,7 @@ fn scan(arena: Allocator, from: []const u8, source: [:0]const u8) Allocator.Erro
                     i = field.end - 1;
                 }
             },
+            .keyword_asm => try foreign.append(arena, line_of.at(t.loc.start)),
             .keyword_extern => {
                 const next = if (i + 1 < ts.len) ts[i + 1].tag else .eof;
                 switch (next) {
@@ -990,6 +991,20 @@ test "a pure file that does IO, through a name or an alias, breaks its layer" {
         "a.zig:4: a.zig uses std.Io.Dir, which its layer pure may not",
         "a.zig:4: a.zig uses std.Io.Clock.now, which its layer pure may not",
         "a.zig:5: a.zig calls foreign code, which its layer pure may not",
+    });
+}
+
+test "a pure file that reaches foreign code by @extern or inline assembly breaks its layer" {
+    try expectViolations(&.{
+        .of("a.zig", .pure,
+            \\const getpid = @extern(*const fn () callconv(.c) c_int, .{ .name = "getpid" });
+            \\fn f() void {
+            \\    asm volatile ("nop");
+            \\}
+        ),
+    }, &.{
+        "a.zig:1: a.zig calls foreign code, which its layer pure may not",
+        "a.zig:3: a.zig calls foreign code, which its layer pure may not",
     });
 }
 
