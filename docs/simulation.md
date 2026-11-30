@@ -178,7 +178,8 @@ The hooks a world may declare, each typed per effect, error or source as an app 
 - **`check(sim, shown, problems) !void`**: the project's invariants, after every event. `shown` is
   the last event, with every window and the view model of every open view, a view under another
   too. `sim.quiet()` is true while the runtime holds no call and every message the session sent
-  was handled, `sim.settled()` while every message was handled, and `sim.rt` is the runtime, whose
+  was handled, but not once the app finished, where `shown` is the last event before the end;
+  `sim.settled()` while every message was handled, and `sim.rt` is the runtime, whose
   `state()` a check may read. Each problem is a line, `problems.add(fmt, args)`.
 - **`disturb(arena, random) !S.Disturbed`**: changes the world from outside, as another program
   does, and says what the core is told: `.unchanged`, `.changed` for a change it is told nothing
@@ -324,7 +325,8 @@ test "an exploration reaches every point of the machine" {
 - **`S.simulateScheduled(gpa, &maker, seed, budget)`** runs one session of `budget` messages on a
   scheduler and returns its violation, or null. `S.simulateHosted(gpa, io, &maker, seed, budget)`
   runs it on the threads of `io`, where the same seed may take another course; run under
-  `-Dsanitize-thread`, it finds data races in the executors and the host.
+  `-Dsanitize-thread`, it finds data races in the executors and the host. `S.simulateHostedWith`
+  takes the simulator's `Options` beside, as `S.courseScheduledWith` does.
 - **A script**, `S.Script`, names the steps of a session by what they are: an action sent
   (`.send`), an edit of an open form with its fields (`.edit`) or with a value of the simulator's
   for each (`.fill`), an effect a call asked for ended as the world's `execute` ends it, aimed at

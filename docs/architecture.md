@@ -913,17 +913,17 @@ seed gives (**On a scheduler**, below):
   are those of a simulator but that an effect in flight is held, those of a task that runs once
   more (**Tasks that run once more**), and the world's `check`, with
   `sim.quiet()` true while the runtime holds no call and every message the session sent was
-  handled; `sim.settled()` says the latter alone, which a world reads where the core gets what
-  its `disturb` or `post` gave after the world gave it. The answer to a message of the session's
-  is held where no other event came between the one it was chosen on and its own, as nothing
-  else was handled between: an action available is taken, and a message a correct shell would
-  not send is refused as it must be, but for a submit its form refuses. No `failed` event; the
-  quit that ends it
-  finishes, with no call held, and at its `finished` the world's `check` runs once more, on the
-  last shown event, beside a call that ended in `Internal` or whose request changed in the last
-  message; nothing leaks; and on real threads under `-Dsanitize-thread`, no
-  data race. On real threads it does not promise the same course twice. It never has two
-  executors at work at once and shrinks nothing. A point the maker names as one no round can
+  handled, and the app has not finished; `sim.settled()` says that every message was handled,
+  which a world reads where the core gets what its `disturb` or `post` gave after the world
+  gave it. The answer to a message of the session's is held where no other event came between
+  the one it was chosen on and its own, as nothing else was handled between: an action
+  available is taken, and a message a correct shell would not send is refused as it must be,
+  but for a submit its form refuses. No `failed` event; the quit that ends it finishes, with
+  no call held, and at its `finished` the world's `check` runs once more, on the last shown
+  event, beside a call that ended in `Internal` or whose request changed in the last message;
+  nothing leaks; and on real threads under `-Dsanitize-thread`, no data race. On real threads
+  it does not promise the same course twice. It never has two executors at work at once and
+  shrinks nothing. A point the maker names as one no round can
   reach (`never`) is a violation where it is reached, in a session and in its replay.
 - **Its points.** A session counts the points it reaches (`PointSet`; `Course.reached`, and
   `simulateHostedCounting`, which adds them to a set), of every kind an exploration counts,

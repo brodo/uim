@@ -2122,10 +2122,31 @@ pub fn Simulation(comptime M: type) type {
             /// and the call's operation, of a task or not, which an exploration aims an effect
             /// for (`Simulator.aimFor`).
             asked: Maybe(std.AutoHashMapUnmanaged(Key, AskedFor), has_effects) = if (has_effects) .empty else {},
+            /// The calls the runtime let go of in the message it handles last, each by its id and
+            /// the step it was at, whose entries go once the message led to its event (`forget`):
+            /// no message about them reaches the runtime after, as a host drops it.
+            released: std.ArrayList(Key) = .empty,
 
             pub fn deinit(t: *Tally, gpa: Allocator) void {
                 if (has_effects) t.asked.deinit(gpa);
+                t.released.deinit(gpa);
                 t.* = undefined;
+            }
+
+            /// The runtime lets go of the call `r` (`Rt.Way.released`). Without memory, its
+            /// entries stay.
+            pub fn release(t: *Tally, gpa: Allocator, r: *const Request) void {
+                t.released.append(gpa, .{ .id = r.call.id, .step = r.step }) catch {};
+            }
+
+            /// Drops the entries of each step of the calls let go of in the message that led to
+            /// its event, and forgets them.
+            pub fn forget(t: *Tally) void {
+                defer t.released.clearRetainingCapacity();
+                if (comptime !has_effects) return;
+                for (t.released.items) |r| for (0..r.step + 1) |step| {
+                    _ = t.asked.remove(.{ .id = r.id, .step = @intCast(step) });
+                };
             }
 
             /// The runtime `rt` received `input` while `last` was the last event it showed, which
@@ -2260,6 +2281,7 @@ pub fn Simulation(comptime M: type) type {
             fn took(ptr: *anyopaque, way: Rt.Way) void {
                 const c: *Counter = @ptrCast(@alignCast(ptr));
                 if (c.probe) |p| p.took(p.ptr, way);
+                if (way == .released) c.tally.release(c.gpa, way.released);
                 if (pointOf(way)) |p| c.reach(p);
             }
 
@@ -2275,6 +2297,7 @@ pub fn Simulation(comptime M: type) type {
                 c.tally.led(c.gpa, what.event, what.started, c) catch {
                     c.out_of_memory = true;
                 };
+                c.tally.forget();
                 if (what.event == .shown) c.last = what.event.shown;
             }
         };
@@ -2464,6 +2487,7 @@ pub fn Simulation(comptime M: type) type {
                     .released => |r| {
                         sim.compareRequest(r);
                         if (sim.requests.fetchRemove(r.call.id)) |kept| sim.freeCopied(kept.value);
+                        sim.tally.release(sim.gpa, r);
                     },
                     else => {},
                 }
@@ -2509,9 +2533,12 @@ pub fn Simulation(comptime M: type) type {
             // ---- running ----
 
             /// True when no call is in flight, no effect is held and every message sent was
-            /// handled (`settled`).
+            /// handled (`settled`), while the app runs: not once it finished, where the event a
+            /// check is handed is the last before the end, which shows nothing of the calls that
+            /// ended in the quit.
             pub fn quiet(sim: *const Simulator) bool {
                 const rt = sim.rt;
+                if (rt.status == .finished) return false;
                 return sim.held.items.len == 0 and !rt.hasCalls() and rt.draining.count() == 0 and sim.settled();
             }
 
@@ -2844,7 +2871,8 @@ pub fn Simulation(comptime M: type) type {
                 return sim.prng.random();
             }
 
-            fn choose(sim: *Simulator, comptime T: type, items: []const T) T {
+            /// One of `items`, by the session's generator.
+            fn pickFrom(sim: *Simulator, comptime T: type, items: []const T) T {
                 return items[sim.random().uintLessThan(usize, items.len)];
             }
 
@@ -2922,11 +2950,11 @@ pub fn Simulation(comptime M: type) type {
                         var shells: std.ArrayList(usize) = .empty;
                         for (sim.held.items, 0..) |h, i| if (h.shell) try shells.append(sim.scratch.allocator(), i);
                         if (shells.items.len == 0) return false;
-                        return sim.finish(sim.choose(usize, shells.items));
+                        return sim.answerAsShell(sim.pickFrom(usize, shells.items));
                     },
                     .fail => return sim.pickFail(sim.heldUnfailed() orelse r.uintLessThan(usize, sim.held.items.len)),
                     .progress => {
-                        const index = sim.choose(usize, try sim.flyingAnswered());
+                        const index = sim.pickFrom(usize, try sim.flyingAnswered());
                         return sim.progress(index, r.int(u32));
                     },
                     .cancel => {
@@ -2966,9 +2994,9 @@ pub fn Simulation(comptime M: type) type {
                                 if (sim.lateFits(p)) try now.append(sim.scratch.allocator(), i);
                             }
                             if (now.items.len == 0) return false;
-                            break :at sim.choose(usize, now.items);
+                            break :at sim.pickFrom(usize, now.items);
                         };
-                        const late = sim.choose(Late, std.enums.values(Late));
+                        const late = sim.pickFrom(Late, std.enums.values(Late));
                         return sim.lateReport(index, late, r.int(u64));
                     },
                     .end => return sim.pickEnd(),
@@ -2987,7 +3015,7 @@ pub fn Simulation(comptime M: type) type {
                 var endable: std.ArrayList(Rt.Run) = .empty;
                 for (sim.rt.runsOn(a)) |on| if (endsSource(on.source)) try endable.append(a, on);
                 if (endable.items.len == 0) return false;
-                const on = sim.choose(Rt.Run, endable.items);
+                const on = sim.pickFrom(Rt.Run, endable.items);
                 var errors: std.ArrayList(?M.Error) = .empty;
                 try errors.append(a, null);
                 for (std.enums.values(M.Error)) |name| {
@@ -3000,9 +3028,9 @@ pub fn Simulation(comptime M: type) type {
                     for (errors.items) |err| {
                         if (!sim.runEndedWith(on.source, err)) try untried.append(a, err);
                     }
-                    if (untried.items.len != 0) return sim.end(on, sim.choose(?M.Error, untried.items));
+                    if (untried.items.len != 0) return sim.end(on, sim.pickFrom(?M.Error, untried.items));
                 }
-                return sim.end(on, sim.choose(?M.Error, errors.items));
+                return sim.end(on, sim.pickFrom(?M.Error, errors.items));
             }
 
             /// In an exploration, did a run of `source` end by itself with `err`, or none?
@@ -3096,7 +3124,7 @@ pub fn Simulation(comptime M: type) type {
 
             /// Keeps the step `request` waited for, which ended with `outcome`, if the runtime
             /// still holds its call, which is then at a later step.
-            fn pass(sim: *Simulator, request: *const Request, outcome: Outcome) Allocator.Error!void {
+            fn keepPassed(sim: *Simulator, request: *const Request, outcome: Outcome) Allocator.Error!void {
                 if (comptime !has_effects) unreachable;
                 if (sim.rt.turnOf(request.call.id) == null) return;
                 const p = try sim.gpa.create(Passed);
@@ -3297,7 +3325,7 @@ pub fn Simulation(comptime M: type) type {
                     for (quits.items) |x| if (try sim.trySend(shown, x.window, x.action)) |sent| return sent;
                 }
                 if (places.items.len == 0) return false;
-                const place = if (places.items.len == 1) places.items[0] else sim.choose(Offered, places.items);
+                const place = if (places.items.len == 1) places.items[0] else sim.pickFrom(Offered, places.items);
                 sim.shuffle(M.Action, place.actions);
                 for (place.actions[0..@min(5, place.actions.len)]) |action| {
                     if (try sim.trySend(shown, place.window, action)) |sent| return sent;
@@ -3365,31 +3393,56 @@ pub fn Simulation(comptime M: type) type {
                 } else null;
                 const whole = sim.exploring() and
                     sim.random().uintLessThan(u8, 4) < @as(u8, if (missing == null) 1 else 3);
-                const chosen = missing orelse sim.choose(Open, forms.items);
+                const chosen = missing orelse sim.pickFrom(Open, forms.items);
                 switch (chosen.form) {
                     inline else => |form| {
                         const F = @FieldType(M.Fields, @tagName(form));
                         if (F == void) return false;
                         const info = @typeInfo(F).@"struct";
                         if (info.field_names.len == 0) return false;
-                        // One field changes, or every one; a field that must be there is sent
-                        // with it. Of a whole form, a field with nothing to pick is left out.
-                        const at = if (whole) 0 else sim.random().uintLessThan(usize, info.field_names.len);
-                        var fields: F = undefined;
-                        inline for (info.field_names, info.field_types, 0..) |name, Field, i| {
-                            const optional = @typeInfo(Field) == .optional;
-                            const Child = if (optional) @typeInfo(Field).optional.child else Field;
-                            @field(fields, name) = if (optional and !whole and i != at)
-                                null
-                            else
-                                sim.typedText(Child, .{ .form = form }, name, chosen.window) catch |e| switch (e) {
-                                    error.NoValue => if (optional and whole) null else return false,
-                                    else => |other| return other,
-                                };
-                        }
+                        // One field changes, or every one.
+                        const only = if (whole) null else sim.random().uintLessThan(usize, info.field_names.len);
+                        const fields = switch (try sim.formFields(form, chosen.window, only)) {
+                            .fields => |fields| fields,
+                            .missing => return false,
+                        };
                         return sim.edit(atOf(shown, chosen.window), @unionInit(M.Fields, @tagName(form), fields));
                     },
                 }
+            }
+
+            /// The fields of an edit of `form`, or the name of a field the world has no value for
+            /// now (`formFields`).
+            fn Filled(comptime form: M.Form) type {
+                return union(enum) { fields: @FieldType(M.Fields, @tagName(form)), missing: []const u8 };
+            }
+
+            /// The fields of an edit of `form` in the window `w`, each a value of the maker
+            /// (`typedText`): every one where `only` is null, else the field at `only` and every
+            /// one that must be there, the others left out. A field that may be left out is, in a
+            /// whole form, where the world has no value for it now; any other such field is
+            /// `.missing`.
+            fn formFields(
+                sim: *Simulator,
+                comptime form: M.Form,
+                w: *const OpenWindow,
+                only: ?usize,
+            ) Err!Filled(form) {
+                const F = @FieldType(M.Fields, @tagName(form));
+                const info = @typeInfo(F).@"struct";
+                var fields: F = undefined;
+                inline for (info.field_names, info.field_types, 0..) |name, Field, i| {
+                    const optional = @typeInfo(Field) == .optional;
+                    const Child = if (optional) @typeInfo(Field).optional.child else Field;
+                    @field(fields, name) = if (optional and only != null and i != only.?)
+                        null
+                    else
+                        sim.typedText(Child, .{ .form = form }, name, w) catch |e| switch (e) {
+                            error.NoValue => if (optional and only == null) null else return .{ .missing = name },
+                            else => |other| return other,
+                        };
+                }
+                return .{ .fields = fields };
             }
 
             /// A value for a form field: text a validator may refuse for a
@@ -3403,7 +3456,7 @@ pub fn Simulation(comptime M: type) type {
             ) GenError!T {
                 if (T != []const u8) return sim.value(T, place, name, window, 0);
                 if (try sim.picked(T, place, name, window)) |text| return text;
-                return sim.choose([]const u8, &.{ "", "topic", "two words", long_text });
+                return sim.pickFrom([]const u8, &.{ "", "topic", "two words", long_text });
             }
 
             /// Messages a correct shell would not send, to a window with a view open. They must be
@@ -3415,7 +3468,7 @@ pub fn Simulation(comptime M: type) type {
                 var viewed: std.ArrayList(*const OpenWindow) = .empty;
                 for (shown.windows) |*w| if (w.top() != null) try viewed.append(a, w);
                 if (viewed.items.len == 0) return false;
-                const w = if (viewed.items.len == 1) viewed.items[0] else sim.choose(*const OpenWindow, viewed.items);
+                const w = if (viewed.items.len == 1) viewed.items[0] else sim.pickFrom(*const OpenWindow, viewed.items);
                 const at = atOf(shown, w);
                 const view = w.top().?.view;
                 var unavailable: std.ArrayList(M.Action) = .empty;
@@ -3429,12 +3482,15 @@ pub fn Simulation(comptime M: type) type {
                 if (own.items.len != 0) try kinds.append(a, .stale);
                 if (w.actions.len != 0) try kinds.append(a, .payload);
                 if (kinds.items.len == 0) return false;
-                switch (sim.choose(Misuse, kinds.items)) {
-                    .unavailable => return sim.misuse(at, .unavailable, sim.choose(M.Action, unavailable.items), .none),
-                    .stale => return sim.misuse(at, .stale, sim.choose(M.Action, own.items), .none),
+                switch (sim.pickFrom(Misuse, kinds.items)) {
+                    .unavailable => {
+                        const action = sim.pickFrom(M.Action, unavailable.items);
+                        return sim.misuse(at, .unavailable, action, .none);
+                    },
+                    .stale => return sim.misuse(at, .stale, sim.pickFrom(M.Action, own.items), .none),
                     .payload => {
                         // No payload for an action that takes one, and another action's for one that takes none.
-                        const action = sim.choose(M.Action, w.actions);
+                        const action = sim.pickFrom(M.Action, w.actions);
                         if (findAction(view, action).?.payload != 0) return sim.misuse(at, .payload, action, .none);
                         inline for (@typeInfo(M.Payload).@"union".field_names) |name| {
                             const T = @FieldType(M.Payload, name);
@@ -3482,12 +3538,12 @@ pub fn Simulation(comptime M: type) type {
                             if (!sim.tried(effect, name)) try untried.append(a, name);
                         }
                         if (untried.items.len != 0)
-                            return sim.fail(index, sim.choose(M.Error, untried.items), sim.leftSeed());
+                            return sim.fail(index, sim.pickFrom(M.Error, untried.items), sim.leftSeed());
                     }
                 }
-                if (others.items.len != 0) try names.append(a, sim.choose(M.Error, others.items));
+                if (others.items.len != 0) try names.append(a, sim.pickFrom(M.Error, others.items));
                 if (names.items.len == 0) return false;
-                return sim.fail(index, sim.choose(M.Error, names.items), sim.leftSeed());
+                return sim.fail(index, sim.pickFrom(M.Error, names.items), sim.leftSeed());
             }
 
             // ---- sending messages (each returns false if it doesn't apply now) ----
@@ -3562,7 +3618,7 @@ pub fn Simulation(comptime M: type) type {
             }
 
             /// The shell runs the held effect at `index` in `held` and reports its outcome.
-            fn finish(sim: *Simulator, index: usize) Err!bool {
+            fn answerAsShell(sim: *Simulator, index: usize) Err!bool {
                 if (comptime !has_operations) return false;
                 if (!sim.held.items[index].shell) return false;
                 const h = sim.held.orderedRemove(index);
@@ -3585,7 +3641,7 @@ pub fn Simulation(comptime M: type) type {
                 const err = failed orelse return false;
                 const h = sim.held.orderedRemove(index);
                 defer sim.freeHeld(h);
-                try sim.askLeft(h, err, seed);
+                try sim.askLeft(h.arena.allocator(), h.request, err, seed);
                 const call = &h.request.call;
                 const effect = h.request.waitsFor().?;
                 sim.effectEnded(effect, .{ .failure = err });
@@ -3696,7 +3752,7 @@ pub fn Simulation(comptime M: type) type {
                 defer sim.freeHeld(h);
                 const cause = try a.print("{t} was cancelled", .{h.request.call.op});
                 const failure: OpError = .{ .name = .Cancelled, .cause = cause };
-                try sim.askLeft(h, failure, seed);
+                try sim.askLeft(h.arena.allocator(), h.request, failure, seed);
                 sim.effectEnded(h.request.waitsFor().?, .{ .failure = failure });
                 const step = h.request.step;
                 const gave_up: HistoryEntry = .{ .cancel = .{ .id = id, .step = step, .seed = seed } };
@@ -3753,12 +3809,14 @@ pub fn Simulation(comptime M: type) type {
                 return if (sim.world.leaves) sim.random().int(u64) else 0;
             }
 
-            /// The world is told what the held effect `h` left, which ends with `failure`, before
-            /// the call is handed it: from a generator of the step's own `seed`.
-            fn askLeft(sim: *Simulator, h: *Held, failure: OpError, seed: u64) Err!void {
+            /// The world is told what the effect `request` waits for left, which ends with
+            /// `failure`, before the call is handed it: from a generator of the step's own `seed`,
+            /// with `a` for what it allocates. A session asks so of an effect it holds, and its
+            /// replay where the history says so.
+            fn askLeft(sim: *Simulator, a: Allocator, request: *const Request, failure: OpError, seed: u64) Err!void {
                 var prng: std.Random.DefaultPrng = .init(seed);
                 const world = sim.world;
-                world.vtable.left(h.arena.allocator(), world.ptr, h.request, failure, prng.random()) catch |e|
+                world.vtable.left(a, world.ptr, request, failure, prng.random()) catch |e|
                     return sim.hookFailed("left", e);
             }
 
@@ -3775,7 +3833,7 @@ pub fn Simulation(comptime M: type) type {
                 const w = if (of_kind.items.len == 1)
                     of_kind.items[0]
                 else
-                    sim.choose(*const OpenWindow, of_kind.items);
+                    sim.pickFrom(*const OpenWindow, of_kind.items);
                 return sim.task(atOf(shown, w), which);
             }
 
@@ -3813,6 +3871,7 @@ pub fn Simulation(comptime M: type) type {
             /// one outcome of a step and no second. Every refusal is held to what is shown
             /// (`heldToLast`), the one reading of the runtime here.
             fn ledHosted(sim: *Simulator, ev: Event, started: []const *const Request, last: ?*const Shown) Err!void {
+                defer sim.forgetReleased();
                 if (comptime has_effects) if (sim.explorer) |ex| for (started) |asks| {
                     const effect = asks.waitsFor().?;
                     ex.asks(effect);
@@ -3851,6 +3910,23 @@ pub fn Simulation(comptime M: type) type {
                     .end => |e| if (taken) if (e.source) |source| sim.endedRun(source, e.@"error"),
                     else => {},
                 }
+            }
+
+            /// Drops what is kept of each step of the calls the runtime let go of in the message
+            /// that led to its event: the tally's, the outcomes taken, and in a session what its
+            /// executors ran, what it was handed, told to stop of and decided. No message about
+            /// such a call reaches the runtime after, as a host drops it (`Runtime.isLate`).
+            fn forgetReleased(sim: *Simulator) void {
+                for (sim.tally.released.items) |r| for (0..r.step + 1) |step| {
+                    const key: Key = .{ .id = r.id, .step = @intCast(step) };
+                    _ = sim.resolved.remove(key);
+                    const s = sim.session orelse continue;
+                    _ = s.ran.remove(key);
+                    _ = s.handed.remove(key);
+                    _ = s.stopped.remove(key);
+                    _ = s.decided.remove(key);
+                };
+                sim.tally.forget();
             }
 
             /// A message the runtime refused, as `refused` says, changed nothing shown: the
@@ -4060,8 +4136,8 @@ pub fn Simulation(comptime M: type) type {
                     return sim.violate("the candidates for {s} are not of its type, {s}", .{ name, case });
                 const picks = @field(candidates, case);
                 if (picks.len == 0) return error.NoValue;
-                if (T == []const u8) return sim.choose(T, picks);
-                const chosen = sim.choose(i64, picks);
+                if (T == []const u8) return sim.pickFrom(T, picks);
+                const chosen = sim.pickFrom(i64, picks);
                 return std.math.cast(T, chosen) orelse
                     sim.violate("the candidate {d} for {s} is not a {s}", .{ chosen, name, @typeName(T) });
             }
@@ -5521,7 +5597,7 @@ pub fn Simulation(comptime M: type) type {
 
             /// The prefix the next round replays, by weight (`weight`). Null
             /// to start from nothing, if no prefix can go on.
-            fn choose(ex: *Explorer, r: std.Random) Allocator.Error!?usize {
+            fn choosePrefix(ex: *Explorer, r: std.Random) Allocator.Error!?usize {
                 const gpa = ex.gpa;
                 const worth = try gpa.alloc(u64, points.len);
                 defer gpa.free(worth);
@@ -6432,7 +6508,7 @@ pub fn Simulation(comptime M: type) type {
                 if (comptime !has_effects) unreachable;
                 const key: Key = .{ .id = request.call.id, .step = request.step };
                 try s.ran.put(s.sim.gpa, key, {});
-                try s.sim.pass(request, outcome);
+                try s.sim.keepPassed(request, outcome);
                 _ = try s.queue(.{ .resolve = .{ .id = key.id, .step = key.step, .outcome = outcome } }, .{
                     .expect = .any,
                     .what = what,
@@ -6452,7 +6528,7 @@ pub fn Simulation(comptime M: type) type {
                         continue;
                     }
                     any = true;
-                    _ = try sim.finish(index);
+                    _ = try sim.answerAsShell(index);
                 }
                 return any;
             }
@@ -6510,7 +6586,7 @@ pub fn Simulation(comptime M: type) type {
                 // that ended in `Internal` or whose request changed, and the world's check.
                 try s.checkNow(calls);
                 if (event == .finished) return s.finish();
-                try s.choose(calls);
+                try s.chooseMessages(calls);
             }
 
             /// Holds the answer to the session's own message `number`: those before it were
@@ -6608,7 +6684,7 @@ pub fn Simulation(comptime M: type) type {
             /// Chooses messages (`Simulator.pickOne`) until one leads to an event for sure, the
             /// budget is sent or there is nothing to send now. `calls` are those the runtime
             /// holds, which no message the session sends changes before it reacts again.
-            fn choose(s: *Session, calls: []const Rt.InTurn) Err!void {
+            fn chooseMessages(s: *Session, calls: []const Rt.InTurn) Err!void {
                 const sim = s.sim;
                 // A script's steps come first, each once the last was answered.
                 if (s.scripting()) {
@@ -6798,22 +6874,11 @@ pub fn Simulation(comptime M: type) type {
                     return try a.print("no view has {t} open", .{x.form});
                 switch (x.form) {
                     inline else => |form| {
-                        const F = @FieldType(M.Fields, @tagName(form));
-                        if (F == void) return "the form has no fields";
-                        const info = @typeInfo(F).@"struct";
-                        var fields: F = undefined;
-                        inline for (info.field_names, info.field_types) |name, Field| {
-                            const optional = @typeInfo(Field) == .optional;
-                            const Child = if (optional) @typeInfo(Field).optional.child else Field;
-                            const place: Place = .{ .form = form };
-                            @field(fields, name) = sim.typedText(Child, place, name, w) catch |e| switch (e) {
-                                error.NoValue => if (optional) null else return try a.print(
-                                    "the world has no value for {s} now",
-                                    .{name},
-                                ),
-                                else => |other| return other,
-                            };
-                        }
+                        if (@FieldType(M.Fields, @tagName(form)) == void) return "the form has no fields";
+                        const fields = switch (try sim.formFields(form, w, null)) {
+                            .fields => |fields| fields,
+                            .missing => |name| return try a.print("the world has no value for {s} now", .{name}),
+                        };
                         const all = @unionInit(M.Fields, @tagName(form), fields);
                         if (!try sim.edit(Simulator.atOf(shown, w), all))
                             return try a.print("{t} takes no edit", .{form});
@@ -7219,8 +7284,21 @@ pub fn Simulation(comptime M: type) type {
         /// `replayHosted` replays to it. On an `Io` of real threads the same seed may take another
         /// course; `simulateScheduled` runs the session on one where it takes the same.
         pub fn simulateHosted(gpa: Allocator, io: std.Io, maker: anytype, seed: u64, budget: usize) !?HostedViolation {
+            return simulateHostedWith(gpa, io, maker, seed, budget, .{});
+        }
+
+        /// `simulateHosted`, with the simulator's options, as `courseScheduledWith` takes them. A
+        /// `Swarm.messages` of 0 is refused with `error.SwarmMessagesZero`.
+        pub fn simulateHostedWith(
+            gpa: Allocator,
+            io: std.Io,
+            maker: anytype,
+            seed: u64,
+            budget: usize,
+            options: Options,
+        ) !?HostedViolation {
             var reached: PointSet = .{};
-            return simulateHostedCounting(gpa, io, maker, seed, budget, &reached);
+            return hostedOn(gpa, io, maker, seed, budget, options, &reached);
         }
 
         /// `simulateHosted`, and the points the session reached are added to `reached`: a view
@@ -7239,9 +7317,24 @@ pub fn Simulation(comptime M: type) type {
             budget: usize,
             reached: *PointSet,
         ) !?HostedViolation {
+            return hostedOn(gpa, io, maker, seed, budget, .{}, reached);
+        }
+
+        /// A session through a host on the threads of `io`, with `options`, whose points are
+        /// added to `reached`.
+        fn hostedOn(
+            gpa: Allocator,
+            io: std.Io,
+            maker: anytype,
+            seed: u64,
+            budget: usize,
+            options: Options,
+            reached: *PointSet,
+        ) !?HostedViolation {
+            try refuseSwarm(options.swarm);
             var locked: Locked = .{ .parent = gpa, .io = io };
             const turns: []const Turn = &.{.{ .at = 0, .seed = seed }};
-            const asked: Asked = .{ .turns = turns, .budget = budget, .options = .{} };
+            const asked: Asked = .{ .turns = turns, .budget = budget, .options = options };
             const went = try sessionOn(gpa, locked.allocator(), io, null, null, maker, asked);
             reached.add(&went.reached);
             return went.violation(seed);
@@ -7520,7 +7613,7 @@ pub fn Simulation(comptime M: type) type {
         /// Explores the machine with sessions through a host on a scheduler, from the places of
         /// sessions that reached something new. Each round is
         /// a session on a scheduler (`courseTurns`) with a fresh core, world and host: from
-        /// nothing, of a seed of its own, or from a prefix chosen by weight (`Explorer.choose`):
+        /// nothing, of a seed of its own, or from a prefix chosen by weight (`Explorer.choosePrefix`):
         /// by the actions never sent at its end, and by how few rounds reached what it is kept
         /// for and how many messages it replays (`Explorer.power`), or, one round in eight, at
         /// random,
@@ -7642,7 +7735,7 @@ pub fn Simulation(comptime M: type) type {
                 const script: ?u32 = if (scripted < scripts.len) @intCast(scripted) else null;
                 const after = rounds - scripted;
                 const from_nothing = budget.starts != 0 and (after - 1) % budget.starts == 0;
-                const chosen = if (script != null or after == 1 or from_nothing) null else try ex.choose(r);
+                const chosen = if (script != null or after == 1 or from_nothing) null else try ex.choosePrefix(r);
                 ex.begin();
                 turns.clearRetainingCapacity();
                 if (script) |i| {
@@ -7950,103 +8043,66 @@ pub fn Simulation(comptime M: type) type {
                 };
             }
 
-            /// Gives the scheduler a turn, and returns the world of the hook.
-            fn turn(p: *anyopaque) *const Turned {
-                const t: *const Turned = @ptrCast(@alignCast(p));
-                t.scheduled.turn();
-                return t;
-            }
-
-            fn execute(
-                a: Allocator,
-                p: *anyopaque,
-                request: *const Request,
-                told: bool,
-                aiming: *Aiming,
-            ) anyerror!Outcome {
-                const t = turn(p);
-                defer t.scheduled.turn();
-                return t.inner.vtable.execute(a, t.inner.ptr, request, told, aiming);
-            }
-
-            fn candidates(
-                a: Allocator,
-                p: *anyopaque,
-                place: Place,
-                name: []const u8,
-                window: ?*const OpenWindow,
-            ) anyerror!?Candidates {
-                const t = turn(p);
-                defer t.scheduled.turn();
-                return t.inner.vtable.candidates(a, t.inner.ptr, place, name, window);
-            }
-
-            fn begin(p: *anyopaque, seed: u64) anyerror!void {
-                const t = turn(p);
-                defer t.scheduled.turn();
-                return t.inner.vtable.begin(t.inner.ptr, seed);
-            }
-
-            fn disturb(a: Allocator, p: *anyopaque, random: std.Random) anyerror!Disturbed {
-                const t = turn(p);
-                defer t.scheduled.turn();
-                return t.inner.vtable.disturb(a, t.inner.ptr, random);
-            }
-
-            fn fail(a: Allocator, p: *anyopaque, request: *const Request, name: M.Error) anyerror!?OpError {
-                const t = turn(p);
-                defer t.scheduled.turn();
-                return t.inner.vtable.fail(a, t.inner.ptr, request, name);
-            }
-
-            fn check(p: *anyopaque, sim: *const Simulator, shown: *const Shown, problems: *Problems) anyerror!void {
-                const t = turn(p);
-                defer t.scheduled.turn();
-                return t.inner.vtable.check(t.inner.ptr, sim, shown, problems);
-            }
-
-            fn post(a: Allocator, p: *anyopaque, run: Rt.Run, random: std.Random) anyerror!?Posted {
-                const t = turn(p);
-                defer t.scheduled.turn();
-                return t.inner.vtable.post(a, t.inner.ptr, run, random);
-            }
-
-            fn left(
-                a: Allocator,
-                p: *anyopaque,
-                request: *const Request,
-                failure: OpError,
-                random: std.Random,
-            ) anyerror!void {
-                const t = turn(p);
-                defer t.scheduled.turn();
-                return t.inner.vtable.left(a, t.inner.ptr, request, failure, random);
-            }
-
-            fn calls(p: *anyopaque, held: []const Rt.InTurn) anyerror!void {
-                const t = turn(p);
-                defer t.scheduled.turn();
-                return t.inner.vtable.calls(t.inner.ptr, held);
-            }
-
-            fn ended(a: Allocator, p: *anyopaque, run: Rt.Run, name: M.Error) anyerror!?OpError {
-                const t = turn(p);
-                defer t.scheduled.turn();
-                return t.inner.vtable.ended(a, t.inner.ptr, run, name);
-            }
-
-            const vtable: World.VTable = .{
-                .execute = execute,
-                .candidates = candidates,
-                .begin = begin,
-                .disturb = disturb,
-                .fail = fail,
-                .check = check,
-                .post = post,
-                .left = left,
-                .calls = calls,
-                .ended = ended,
+            /// Every hook of `World.VTable`, each forwarded to `inner` (`Forward`).
+            const vtable: World.VTable = blk: {
+                const info = @typeInfo(World.VTable).@"struct";
+                var out: World.VTable = undefined;
+                for (info.field_names) |name| @field(out, name) = Forward(name).hook;
+                const done = out;
+                break :blk done;
             };
+
+            /// The hook `name` of `World.VTable`, which gives the scheduler a turn, runs the hook of
+            /// `inner` with its world in place of the `*anyopaque` it is handed, and gives the
+            /// scheduler a turn again.
+            fn Forward(comptime name: []const u8) type {
+                const Hook = @typeInfo(@FieldType(World.VTable, name)).pointer.child;
+                const info = @typeInfo(Hook).@"fn";
+                const Out = info.return_type.?;
+                const self = for (info.param_types, 0..) |T, i| {
+                    if (T.? == *anyopaque) break i;
+                } else @compileError("the hook " ++ name ++ " takes no world");
+                const P = struct {
+                    fn of(comptime i: usize) type {
+                        return info.param_types[i].?;
+                    }
+                };
+                return struct {
+                    fn forward(args: std.meta.ArgsTuple(Hook)) Out {
+                        const t: *const Turned = @ptrCast(@alignCast(args[self]));
+                        t.scheduled.turn();
+                        defer t.scheduled.turn();
+                        var inner = args;
+                        inner[self] = t.inner.ptr;
+                        return @call(.auto, @field(t.inner.vtable, name), inner);
+                    }
+
+                    const hook = switch (info.param_types.len) {
+                        2 => struct {
+                            fn f(a0: P.of(0), a1: P.of(1)) Out {
+                                return forward(.{ a0, a1 });
+                            }
+                        }.f,
+                        3 => struct {
+                            fn f(a0: P.of(0), a1: P.of(1), a2: P.of(2)) Out {
+                                return forward(.{ a0, a1, a2 });
+                            }
+                        }.f,
+                        4 => struct {
+                            fn f(a0: P.of(0), a1: P.of(1), a2: P.of(2), a3: P.of(3)) Out {
+                                return forward(.{ a0, a1, a2, a3 });
+                            }
+                        }.f,
+                        5 => struct {
+                            fn f(a0: P.of(0), a1: P.of(1), a2: P.of(2), a3: P.of(3), a4: P.of(4)) Out {
+                                return forward(.{ a0, a1, a2, a3, a4 });
+                            }
+                        }.f,
+                        else => @compileError("no hook of the world takes " ++
+                            std.fmt.comptimePrint("{d}", .{info.param_types.len}) ++ " parameters"),
+                    };
+                };
+            }
         };
 
         /// Replays the history of a hosted session on a fresh core of `maker` (`simulateHosted`),
@@ -8169,7 +8225,7 @@ pub fn Simulation(comptime M: type) type {
                                 x.step,
                                 x.id,
                             });
-                        try leftOf(sim, request, failure, x.seed);
+                        try sim.askLeft(a, request, failure, x.seed);
                         sim.effectEnded(request.waitsFor().?, .{ .failure = failure });
                     },
                     .cancel => |x| {
@@ -8180,7 +8236,7 @@ pub fn Simulation(comptime M: type) type {
                             });
                         const cause = try a.print("{t} was cancelled", .{request.call.op});
                         const failure: OpError = .{ .name = .Cancelled, .cause = cause };
-                        try leftOf(sim, request, failure, x.seed);
+                        try sim.askLeft(a, request, failure, x.seed);
                         sim.effectEnded(request.waitsFor().?, .{ .failure = failure });
                     },
                     .change => |seed| {
@@ -8210,13 +8266,6 @@ pub fn Simulation(comptime M: type) type {
                     if (r.call.id == id and r.step == step and r.effect != null) return r;
                 }
                 return null;
-            }
-
-            fn leftOf(sim: *Simulator, request: *const Request, failure: OpError, seed: u64) Err!void {
-                var prng: std.Random.DefaultPrng = .init(seed);
-                const world = sim.world;
-                world.vtable.left(sim.scratch.allocator(), world.ptr, request, failure, prng.random()) catch |e|
-                    return sim.hookFailed("left", e);
             }
         };
 

@@ -156,3 +156,16 @@ test "a session through a host reports a call that ends in Internal by a quiet r
         return error.TestUnexpectedViolation;
     };
 }
+
+test "a session on the host's threads takes the simulator's options" {
+    const broken: Core.Make = .{ .breaks = true };
+    try std.testing.expectError(
+        error.SwarmMessagesZero,
+        S.simulateHostedWith(gpa, io, &broken, 1, 40, .{ .swarm = .{ .messages = 0 } }),
+    );
+    // Where the shell runs every effect, the session finds the fault as the shell.
+    const found = try S.simulateHostedWith(gpa, io, &broken, 1, 40, .{ .shell_chance = 1, .swarm = .off }) orelse
+        return error.TestExpectedViolation;
+    defer found.deinit();
+    try expectEqualStrings("an operation ended in Internal: Broken", found.problem);
+}
