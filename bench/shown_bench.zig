@@ -1,7 +1,8 @@
 //! What a `Shown` event costs to build when the main view's model holds a long list: per
 //! message, with the main view alone and with a menu over it, whose event builds the main
-//! view's model as well. `zig build bench` runs it; `-Doptimize=ReleaseFast` measures what a
-//! release build costs.
+//! view's model as well. `zig build bench` runs it in Debug, and `-Doptimize=` in the mode it
+//! names: the cost in an app is that of the mode the app is built in, `ReleaseSafe` with the
+//! library's assertions and Zig's safety checks, `ReleaseFast` without them.
 //!
 //! Each message is a `notify` that changes nothing the list shows. The main view's model holds
 //! every row of the list, or the first range of it and the count (`range`), as the rows of

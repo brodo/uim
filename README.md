@@ -237,10 +237,11 @@ The API of each part is described at the top of its file and on its declarations
 cd uim; zig build test
 ```
 
-`zig build bench` runs the benchmark, in Debug; `zig build bench -Doptimize=ReleaseFast` in a
-release build. `zig build shelf-tests` runs the tests of the example app alone and checks the
-docs that show its code; `zig build shelf` and `zig build shelf-c` run its shell in Zig and its
-shell in C in a terminal.
+`zig build bench` runs the benchmark, in Debug; `-Doptimize=` runs it in the mode it names, so
+it measures what an app costs in the mode the app is built in: `ReleaseSafe` keeps the library's
+assertions and Zig's safety checks, `ReleaseFast` leaves them out. `zig build shelf-tests` runs the tests of the
+example app alone and checks the docs that show its code; `zig build shelf` and `zig build
+shelf-c` run its shell in Zig and its shell in C in a terminal.
 
 ## Use in a project
 
