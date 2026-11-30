@@ -2264,8 +2264,10 @@ static inline const char *app_SortOrder_help(app_SortOrder value);  /* and one p
   the settings are `app_settings`, whatever their Zig type is called.
   Only the types a value of the ABI has are declared. A character of a view, operation, error
   or case name that can't be part of a C identifier becomes `_`. Two things that need the same
-  C name don't compile, and neither does a field of a declared struct that is called as a word
-  C reserves.
+  C name don't compile, and neither does a field of a declared struct, or a case with a value
+  of a union, whose name C can't write or that is called as a word C, up to C23, or C++, up to
+  C++20, reserves, a struct with a field `has_x` beside a `?T` called `x` or `x_len` beside a
+  list `x`, or a prefix without a lowercase letter, whose names would meet its constants.
 - **Words.** Each text of the machine's `texts` is a string constant
   `APP_TEXT_<name>`, a `#define` of a string literal, which C99, C++17 and Swift read as a
   constant (Swift as a `String`). An enum among the types that cross that declares

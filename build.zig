@@ -240,6 +240,28 @@ pub fn build(b: *std.Build) void {
                 "a case is a field beside the tag of the C struct, so it can't be called tag",
         },
         .{
+            .name = "has_beside_optional",
+            .@"error" = "error: views.Home.actions.pick.payload: in has_beside_optional.Pick.count: " ++
+                "C holds a ?T with a has_count in front of it, which is a field of Pick too; " ++
+                "one of the two is named otherwise",
+        },
+        .{
+            .name = "len_beside_list",
+            .@"error" = "error: views.Home.actions.pick.payload: in len_beside_list.Pick.lines: " ++
+                "C holds a list with a lines_len beside it, which is a field of Pick too; " ++
+                "one of the two is named otherwise",
+        },
+        .{
+            .name = "field_not_an_identifier",
+            .@"error" = "error: views.Home.actions.pick.payload: in field_not_an_identifier.Pick.first line: " ++
+                "C can't call a field so: its name has letters, digits and _ alone",
+        },
+        .{
+            .name = "case_called_as_cpp_word",
+            .@"error" = "error: views.Home.actions.pick.payload: in case_called_as_cpp_word.Pick.shape.concept: " ++
+                "C or C++ reserves the word, so a field can't be called so",
+        },
+        .{
             .name = "case_of_list",
             .@"error" = "error: views.Home.actions.pick.payload: in case_of_list.Pick.shape.lines: " ++
                 "a case is a value, a *const to a struct or a union, " ++

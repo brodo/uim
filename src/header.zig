@@ -25,9 +25,11 @@
 //!   `<prefix>_<Name>_tag` with a constant `<PREFIX>_<Name>_<case>` per case,
 //!   and a pointer per case that holds a value, named for the case
 //! - a character of a name that can't be part of a C identifier becomes `_`
+//!   in the name of an id, a type and a constant
 //!
-//! Two things that need the same C name, and a field called as a word C
-//! reserves, are compile errors.
+//! Two things that need the same C name, and a field or a case with a value
+//! that C or C++ can't call by its name (`cabi.nameRefusal`), are compile
+//! errors.
 //!
 //! `writeDocumented` writes the doc comments of the machine's source above
 //! what each documents, which `uim-gen` reads from the source (docs.zig).
@@ -56,11 +58,20 @@ pub fn documented(comptime M: type) []const []const u8 {
 pub const max_prefix_len = 64;
 
 /// Is `prefix` one a header can be written for: a C identifier of at most
-/// `max_prefix_len` characters?
+/// `max_prefix_len` characters with a lowercase letter? The names of the
+/// header follow the prefix as it is and the constants follow it in capitals,
+/// so the two differ.
 pub fn isPrefix(prefix: []const u8) bool {
-    if (prefix.len > max_prefix_len or !isFieldName(prefix)) return false;
-    for (prefix) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '_') return false;
-    return true;
+    if (prefix.len > max_prefix_len or cabi.nameRefusal(prefix) != null) return false;
+    for (prefix) |ch| if (std.ascii.isLower(ch)) return true;
+    return false;
+}
+
+test "a prefix is a C identifier with a lowercase letter" {
+    for ([_][]const u8{ "t", "app", "my_app2", "uI" }) |prefix| try std.testing.expect(isPrefix(prefix));
+    const long: [max_prefix_len + 1]u8 = @splat('a');
+    for ([_][]const u8{ "", "T", "APP_2", "2app", "my-app", "int", "concept", &long }) |prefix|
+        try std.testing.expect(!isPrefix(prefix));
 }
 
 /// Writes the header of the compiled machine `M` for the prefix `prefix`,
@@ -75,7 +86,7 @@ pub fn write(comptime M: type, prefix: []const u8, w: *Writer) Writer.Error!void
 pub fn writeDocumented(comptime M: type, prefix: []const u8, docs: ?*const Docs, w: *Writer) Writer.Error!void {
     const S = SettingsOf(M.definition);
     @setEvalBranchQuota(100_000_000);
-    comptime cabi.requireLayouts(M.crossing);
+    comptime cabi.requireNames(M.crossing);
     const types = comptime typesOf(M);
     comptime checkNames(M, types);
     const d = M.definition;
@@ -1175,8 +1186,7 @@ fn upperOf(comptime text: []const u8) []const u8 {
     return &done;
 }
 
-/// Fails the compilation if two things of the header need the same C name,
-/// or a field is called as a word C reserves.
+/// Fails the compilation if two things of the header need the same C name.
 fn checkNames(comptime M: type, comptime types: Types) void {
     const S = SettingsOf(M.definition);
     @setEvalBranchQuota(100_000_000);
@@ -1210,15 +1220,8 @@ fn checkNames(comptime M: type, comptime types: Types) void {
             lower.add(cName(S, T) ++ "_tag", "the type " ++ @typeName(T));
             for (check.wordsOf(T)) |word|
                 lower.add(cName(S, T) ++ "_" ++ ident(word), "the " ++ word ++ " of " ++ @typeName(T));
-            for (@typeInfo(T).@"union".field_names) |case| {
+            for (@typeInfo(T).@"union".field_names) |case|
                 upper.add(cName(S, T) ++ "_" ++ ident(case), "the type " ++ @typeName(T));
-                if (cabi.caseShapeOf(T, case) != .none and !isFieldName(case))
-                    @compileError(@typeName(T) ++ "." ++ case ++ ": the case has no C name");
-            }
-            continue;
-        }
-        for (@typeInfo(T).@"struct".field_names) |name| {
-            if (!isFieldName(name)) @compileError(@typeName(T) ++ "." ++ name ++ ": the field has no C name");
         }
     }
     // The typed functions.
@@ -1287,25 +1290,6 @@ const Declared = struct {
         into.origins.put(name, origin);
     }
 };
-
-/// What a field can't be called in C or C++.
-const reserved = [_][]const u8{
-    "auto",     "break",   "case",      "char",     "const",    "continue", "default",  "do",
-    "double",   "else",    "enum",      "extern",   "float",    "for",      "goto",     "if",
-    "inline",   "int",     "long",      "register", "restrict", "return",   "short",    "signed",
-    "sizeof",   "static",  "struct",    "switch",   "typedef",  "union",    "unsigned", "void",
-    "volatile", "while",   "bool",      "true",     "false",    "class",    "delete",   "friend",
-    "new",      "private", "protected", "public",   "template", "this",     "throw",    "try",
-    "catch",    "virtual", "namespace", "operator", "using",    "typename", "explicit", "export",
-    "mutable",  "and",     "or",        "not",      "xor",      "typeof",   "nullptr",  "alignas",
-    "alignof",  "asm",
-};
-
-fn isFieldName(name: []const u8) bool {
-    if (name.len == 0 or std.ascii.isDigit(name[0])) return false;
-    for (reserved) |word| if (std.mem.eql(u8, word, name)) return false;
-    return true;
-}
 
 const fixed_types =
     \\typedef struct $p_core $p_core;

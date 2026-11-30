@@ -22,9 +22,13 @@
 //!
 //! Any other type has no C layout: the C ABI and the header refuse it with a
 //! compile error that names where it is (`requireLayouts`), an untagged,
-//! `extern` or `packed` union among them. A built struct can't name itself,
-//! so every pointer of a C struct to a struct is a `?*const anyopaque` here;
-//! the layout is the same.
+//! `extern` or `packed` union among them. Nor has a struct with a field
+//! `has_x` beside a `?T` called `x`, or `x_len` beside a list `x`: its C
+//! struct would have two fields of one name. The header refuses besides a
+//! field and a case with a value that C or C++ can't call by its name
+//! (`requireNames`). A built struct can't name itself, so every pointer of
+//! a C struct to a struct is a `?*const anyopaque` here; the layout is the
+//! same.
 //!
 //! Reading checks what C can get wrong: a string that is NULL or not UTF-8,
 //! an array that is NULL though its count is not 0, an enum or a tag out of
@@ -49,6 +53,17 @@ pub const ReadError = error{
 /// the names of fields and cases, with `[]` for the items of a list, as in
 /// `views.Home.actions.pick.payload: in app.Pick.where.line: C has no type for a u7`.
 pub fn requireLayouts(comptime crossing: anytype) void {
+    require(crossing, false);
+}
+
+/// `requireLayouts`, which refuses besides, with the place, a field and a
+/// case with a value that C and C++ can't call by its name (`nameRefusal`):
+/// what a header that declares the structs needs.
+pub fn requireNames(comptime crossing: anytype) void {
+    require(crossing, true);
+}
+
+fn require(comptime crossing: anytype, comptime names: bool) void {
     comptime {
         var types: [crossing.len]type = undefined;
         var ins: [crossing.len][]const u8 = undefined;
@@ -56,13 +71,13 @@ pub fn requireLayouts(comptime crossing: anytype) void {
             T.* = c.T;
             in.* = c.at ++ ": in ";
         }
-        requireIn(&types, &ins);
+        requireIn(&types, &ins, names);
     }
 }
 
-/// `requireLayouts`, with the errors of a type of `types` starting with the
-/// text of the same index in `ins`.
-fn requireIn(comptime types: []const type, comptime ins: []const []const u8) void {
+/// `requireLayouts`, and `requireNames` where `names` is set, with the errors
+/// of a type of `types` starting with the text of the same index in `ins`.
+fn requireIn(comptime types: []const type, comptime ins: []const []const u8, comptime names: bool) void {
     comptime {
         @setEvalBranchQuota(1_000_000);
         var seen: []const type = &.{};
@@ -73,7 +88,7 @@ fn requireIn(comptime types: []const type, comptime ins: []const []const u8) voi
                 queue = queue[1..];
                 if (std.mem.indexOfScalar(type, seen, place.T) != null) continue;
                 seen = seen ++ .{place.T};
-                queue = queue ++ placesIn(place.T, place.at);
+                queue = queue ++ placesIn(place.T, place.at, names);
             }
         }
         for (types) |T| _ = Held(T);
@@ -85,8 +100,9 @@ fn requireIn(comptime types: []const type, comptime ins: []const []const u8) voi
 const Place = struct { T: type, at: []const u8 };
 
 /// The places of the types `T` holds, which is at `at`. Refuses `T` with a
-/// compile error that names the place if C has no layout for it.
-fn placesIn(comptime T: type, comptime at: []const u8) []const Place {
+/// compile error that names the place if C has no layout for it, or where
+/// `names` is set, a field or a case with a value C can't call by its name.
+fn placesIn(comptime T: type, comptime at: []const u8, comptime names: bool) []const Place {
     if (refusal(T)) |why| @compileError(at ++ ": " ++ why);
     if (T == []const u8) return &.{};
     var out: []const Place = &.{};
@@ -94,6 +110,7 @@ fn placesIn(comptime T: type, comptime at: []const u8) []const Place {
         .@"struct" => |s| for (s.field_names) |name| {
             const field_at = at ++ "." ++ name;
             if (fieldRefusal(T, name)) |why| @compileError(field_at ++ ": " ++ why);
+            if (names) if (nameRefusal(name)) |why| @compileError(field_at ++ ": " ++ why);
             const F = @FieldType(T, name);
             out = out ++ .{switch (shapeOf(T, name)) {
                 .plain => Place{ .T = F, .at = field_at },
@@ -106,6 +123,9 @@ fn placesIn(comptime T: type, comptime at: []const u8) []const Place {
             const case_at = at ++ "." ++ name;
             if (std.mem.eql(u8, name, "tag")) @compileError(case_at ++ ": " ++ tag_case);
             if (caseRefusal(T, name)) |why| @compileError(case_at ++ ": " ++ why);
+            // A case without a value has no field of the C struct to call.
+            if (names and caseShapeOf(T, name) != .none) if (nameRefusal(name)) |why|
+                @compileError(case_at ++ ": " ++ why);
             switch (caseShapeOf(T, name)) {
                 .none, .text => {},
                 .value, .ref => out = out ++ .{Place{ .T = CaseValue(T, name), .at = case_at }},
@@ -119,9 +139,43 @@ fn placesIn(comptime T: type, comptime at: []const u8) []const Place {
 /// Refuses `T`, which C has no layout for, with the compile error of
 /// `requireLayouts`, which names the place in `T` C lacks a layout for.
 fn refused(comptime T: type) noreturn {
-    requireIn(&.{T}, &.{""});
+    requireIn(&.{T}, &.{""}, false);
     unreachable;
 }
+
+/// Why C or C++ can't call a field `name`, or null if both can: it is no
+/// identifier, of ASCII letters, digits and `_` that doesn't begin with a
+/// digit, or a word one of them reserves, up to C23 and C++20.
+pub fn nameRefusal(name: []const u8) ?[]const u8 {
+    if (name.len == 0 or std.ascii.isDigit(name[0]))
+        return "C can't call a field so: its name begins with a letter or _";
+    for (name) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '_')
+        return "C can't call a field so: its name has letters, digits and _ alone";
+    for (reserved) |word| if (std.mem.eql(u8, word, name))
+        return "C or C++ reserves the word, so a field can't be called so";
+    return null;
+}
+
+/// The words C, up to C23, and C++, up to C++20, reserve: their keywords and C++'s alternative
+/// tokens.
+const reserved = [_][]const u8{
+    "alignas",       "alignof",   "and",              "and_eq",       "asm",           "auto",
+    "bitand",        "bitor",     "bool",             "break",        "case",          "catch",
+    "char",          "char8_t",   "char16_t",         "char32_t",     "class",         "compl",
+    "concept",       "const",     "consteval",        "constexpr",    "constinit",     "const_cast",
+    "continue",      "co_await",  "co_return",        "co_yield",     "decltype",      "default",
+    "delete",        "do",        "double",           "dynamic_cast", "else",          "enum",
+    "explicit",      "export",    "extern",           "false",        "float",         "for",
+    "friend",        "goto",      "if",               "inline",       "int",           "long",
+    "mutable",       "namespace", "new",              "noexcept",     "not",           "not_eq",
+    "nullptr",       "operator",  "or",               "or_eq",        "private",       "protected",
+    "public",        "register",  "reinterpret_cast", "requires",     "restrict",      "return",
+    "short",         "signed",    "sizeof",           "static",       "static_assert", "static_cast",
+    "struct",        "switch",    "template",         "this",         "thread_local",  "throw",
+    "true",          "try",       "typedef",          "typeid",       "typename",      "typeof",
+    "typeof_unqual", "union",     "unsigned",         "using",        "virtual",       "void",
+    "volatile",      "wchar_t",   "while",            "xor",          "xor_eq",
+};
 
 /// Why C has no layout for a value of `T` itself, not counting its fields and
 /// cases, or null if it has one.
@@ -281,12 +335,21 @@ pub fn shapeOf(comptime Owner: type, comptime name: []const u8) Shape {
     };
 }
 
-/// Why the pointer in the field `name` of `Owner` has no C layout, not
-/// counting what it points to, or null if it has one or is no pointer.
+/// Why the field `name` of `Owner` has no C layout, not counting what it
+/// holds, or null if it has one: a pointer C can't hold, or a field the C
+/// struct adds beside it, `has_<name>` or `<name>_len`, that `Owner` has too.
 fn fieldRefusal(comptime Owner: type, comptime name: []const u8) ?[]const u8 {
     const F = @FieldType(Owner, name);
     const optional = @typeInfo(F) == .optional;
     const B = if (optional) @typeInfo(F).optional.child else F;
+    const list = B != []const u8 and @typeInfo(B) == .pointer and @typeInfo(B).pointer.size == .slice;
+    const boxed = @typeInfo(B) == .pointer and @typeInfo(B).pointer.size == .one;
+    if (optional and !boxed and @hasField(Owner, "has_" ++ name))
+        return "C holds a ?T with a has_" ++ name ++ " in front of it, which is a field of " ++ short(Owner) ++
+            " too; one of the two is named otherwise";
+    if (list and @hasField(Owner, name ++ "_len"))
+        return "C holds a list with a " ++ name ++ "_len beside it, which is a field of " ++ short(Owner) ++
+            " too; one of the two is named otherwise";
     if (B == []const u8 or @typeInfo(B) != .pointer) return null;
     const p = @typeInfo(B).pointer;
     return switch (p.size) {

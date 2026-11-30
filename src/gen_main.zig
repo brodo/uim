@@ -43,7 +43,8 @@ pub fn main(init: std.process.Init) !u8 {
     }
     if (!uim.header.isPrefix(prefix.?)) {
         std.debug.print(
-            "uim-gen: the prefix \"{s}\" is not a C identifier of at most {d} characters\n",
+            "uim-gen: the prefix \"{s}\" is not a C identifier of at most {d} characters with a lowercase " ++
+                "letter, which keeps the names after it apart from the constants after its capitals\n",
             .{ prefix.?, uim.header.max_prefix_len },
         );
         return 1;
