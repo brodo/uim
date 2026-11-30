@@ -814,11 +814,8 @@ fn Checker(comptime compiled: Types) type {
             return if (T) |P| @typeName(P) else "no payload";
         }
 
-        /// Where a condition stands: the `when` of a view's own action, of
-        /// a global action, of an app action, a `requires`, a case of a
-        /// route, a task's or a source's `when`, and the condition a dialog
-        /// the model opens on (`opens`).
-        const Place = enum { own, global, app, requires, route, task, source, opens };
+        /// Where a condition stands (`conditions.Place` of the compiled machine).
+        const Place = compiled.conditions.Place;
 
         /// The problem of the condition `name` at `place`, where the params
         /// of the top view are `Params` for a view's own action and its
@@ -1757,8 +1754,7 @@ fn Checker(comptime compiled: Types) type {
             if (a.when == null) return 0;
             const at: ?compiled.View = if (view) |i| @fromBackingInt(i) else null;
             var out: Names = 0;
-            const of = @field(compiled.conditions.Place, @tagName(place));
-            for (compiled.conditions.proven(at, of, a)) |name| out |= bit(name);
+            for (compiled.conditions.proven(at, place, a)) |name| out |= bit(name);
             return out;
         }
 
