@@ -589,6 +589,9 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(options_tests).step);
 
+    // A machine whose header holds what the typed machine's doesn't: its shells compile it alone.
+    const shapes_h = headerOf(b, b.path("src"), "shapes.h", b.path("test/header_machine.zig"), &.{}, "s");
+
     // A shell in C and one in C++ on each of those headers, with every warning an error.
     const shells = b.addObject(.{
         .name = "header_shells",
@@ -596,6 +599,7 @@ pub fn build(b: *std.Build) void {
     });
     shells.root_module.addIncludePath(typed_h.dirname());
     shells.root_module.addIncludePath(windowed_h.dirname());
+    shells.root_module.addIncludePath(shapes_h.dirname());
     const warnings = [_][]const u8{ "-Wall", "-Wextra", "-Wpedantic", "-Werror" };
     const c_flags = warnings ++ .{"-std=c99"};
     const cpp_flags = warnings ++ .{"-std=c++17"};
@@ -603,6 +607,8 @@ pub fn build(b: *std.Build) void {
     shells.root_module.addCSourceFile(.{ .file = b.path("test/header/shell.cpp"), .flags = &cpp_flags });
     shells.root_module.addCSourceFile(.{ .file = b.path("test/header/windows.c"), .flags = &c_flags });
     shells.root_module.addCSourceFile(.{ .file = b.path("test/header/windows.cpp"), .flags = &cpp_flags });
+    shells.root_module.addCSourceFile(.{ .file = b.path("test/header/shapes.c"), .flags = &c_flags });
+    shells.root_module.addCSourceFile(.{ .file = b.path("test/header/shapes.cpp"), .flags = &cpp_flags });
     test_step.dependOn(&shells.step);
 
     // The shelf of docs/getting-started.md over its C ABI: the header of its machine, its core as

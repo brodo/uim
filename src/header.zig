@@ -273,7 +273,8 @@ const intro =
     \\ * of an error and of a notification, the progress of a call in flight,
     \\ * the request of a run of a source and the model of the app's error of a
     \\ * shown event. The `static inline`
-    \\ * functions at the end read and pass each as its struct:
+    \\ * functions at the end read and pass each as its struct, and a value that
+    \\ * is a string or a number as a pointer to its `const char *` or its number:
     \\ * $p_window_params_<Kind>, $p_shown_<View>,
     \\ * $p_shown_as_<Type>, $p_params_<View>, $p_model_<View>, $p_model_as_<Type>,
     \\ * $p_view_params_<View>, $p_form_<Form>, $p_effect_<Effect>, $p_effect_subject,
@@ -883,24 +884,36 @@ fn namesOfKind(comptime M: type, comptime kind: IdKind) []const []const u8 {
 }
 
 /// The C type a `const void *` of `T` points to, with `$p` for the prefix,
-/// or null where nothing is passed: no type, or a struct without fields.
+/// or null where nothing is passed: no type, or a struct without fields. A
+/// string is a `const char *`, so a pointer to one is a `const char *const *`.
 fn pointer(comptime S: type, comptime T: ?type) ?[]const u8 {
     const t = T orelse return null;
+    if (t == []const u8) return "char *const";
     return switch (@typeInfo(t)) {
         .void => null,
         .@"struct" => |s| if (s.field_names.len == 0) null else "$p_" ++ cName(S, t),
-        .@"enum", .@"union" => "$p_" ++ cName(S, t),
-        else => @compileError("a value of the ABI is a struct, an enum or a union, not a " ++ @typeName(t)),
+        .@"enum", .@"union", .int, .float, .bool => cType(S, t),
+        else => comptime unreachable, // `write` refused it (`cabi.requireLayouts`)
+    };
+}
+
+/// Is `T` declared by the header, under a name of its own: a struct, an enum or a union?
+fn isNamed(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .@"struct", .@"enum", .@"union" => true,
+        else => false,
     };
 }
 
 /// The types that the effects of the machine `d` report progress with and that pass something,
-/// each once, in the order of the first effect that reports it.
+/// each once, in the order of the first effect that reports it: the structs, enums and unions,
+/// which have a name of their own.
 fn progressTypes(comptime S: type, comptime d: anytype) []const type {
     var out: []const type = &.{};
     for (d.effects) |e| {
         const T = e.progress orelse continue;
-        if (pointer(S, T) != null and std.mem.indexOfScalar(type, out, T) == null) out = out ++ .{T};
+        if (!isNamed(T) or pointer(S, T) == null) continue;
+        if (std.mem.indexOfScalar(type, out, T) == null) out = out ++ .{T};
     }
     return out;
 }
@@ -972,6 +985,7 @@ fn shownAs(comptime S: type, comptime d: anytype, comptime T: type) []const u8 {
 /// What a `const void *` of `T` points to, for a note.
 fn pointee(comptime S: type, comptime T: ?type) []const u8 {
     const p = pointer(S, T) orelse return "NULL";
+    if (T.? == []const u8) return "const char *, a string";
     return switch (@typeInfo(T.?)) {
         .@"enum" => p ++ ", an enum",
         .@"union" => p ++ ", a union",
@@ -1098,6 +1112,9 @@ fn typesOf(comptime M: type) Types {
     return types;
 }
 
+/// Adds `T` and the types it holds to `types`. A struct is added after the types it holds by
+/// value, and before those it reaches through a pointer, which a declaration is enough for: a
+/// struct may hold by value one that holds a list of it.
 fn visit(comptime T: type, comptime types: *Types, comptime seen: *[]const type) void {
     if (T == []const u8) return;
     switch (@typeInfo(T)) {
@@ -1109,17 +1126,25 @@ fn visit(comptime T: type, comptime types: *Types, comptime seen: *[]const type)
         .@"struct" => |s| {
             if (std.mem.indexOfScalar(type, seen.*, T) != null) return;
             seen.* = seen.* ++ .{T};
-            for (s.field_types) |F| visit(F, types, seen);
+            for (s.field_types) |F| if (!throughPointer(F)) visit(F, types, seen);
             types.structs = types.structs ++ .{T};
+            for (s.field_types) |F| if (throughPointer(F)) visit(F, types, seen);
         },
+        // A union holds the value of each case through a pointer.
         .@"union" => |u| {
             if (std.mem.indexOfScalar(type, seen.*, T) != null) return;
             seen.* = seen.* ++ .{T};
-            for (u.field_types) |F| visit(F, types, seen);
             types.structs = types.structs ++ .{T};
+            for (u.field_types) |F| visit(F, types, seen);
         },
         else => {},
     }
+}
+
+/// Does a field of the type `F` hold its value through a pointer: a list, a box or a string?
+fn throughPointer(comptime F: type) bool {
+    const B = if (@typeInfo(F) == .optional) @typeInfo(F).optional.child else F;
+    return @typeInfo(B) == .pointer;
 }
 
 /// The type of the settings of the machine `d`, `void` for none.

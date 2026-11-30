@@ -2115,9 +2115,13 @@ static inline const char *app_SortOrder_help(app_SortOrder value);  /* and one p
   - a struct, if the type is a struct with fields
   - a `uint32_t`, the index of the case, if the type is an enum
   - the struct of a union, if the type is a tagged union
+  - a `const char *`, if the type is a string, and the number, if it is a number or a `bool`, as
+    the items of a list, the request, the result and the progress of an effect, the subject,
+    the data of an error and of a notification, and the request of a run of a source may be
   - `NULL` without a type, or for a struct without fields, since there is nothing to pass
 
-  A shell doesn't cast one by an id. The header's typed functions read each as its struct, or
+  A shell doesn't cast one by an id. The header's typed functions read each as its struct, a
+  string as a `const char *const *` and a number as a pointer to it, or
   `NULL` for a value of another kind of window, view, form, effect, list or source:
   `app_window_params_<Kind>`, `app_shown_<View>`,
   `app_shown_as_<Type>`, `app_params_<View>`, `app_model_<View>`, `app_model_as_<Type>`,
@@ -2224,7 +2228,7 @@ static inline const char *app_SortOrder_help(app_SortOrder value);  /* and one p
     Zig gives it, with a constant `<PREFIX>_<type>_<case>` for each case; a non-exhaustive one
     doesn't cross
   - `[]const T` is a pointer `x` and a `size_t x_len`; its items are strings, numbers, bools,
-    enums or structs
+    enums, structs or tagged unions
   - `?T` has a `uint8_t has_x` in front of it. With `has_x` 0 the value is absent, and `x` must
     not be read
   - `?*const T`, for a struct that holds itself, is a pointer, `NULL` when absent
